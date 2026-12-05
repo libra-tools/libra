@@ -416,6 +416,10 @@ current identity/date or `GIT_COMMITTER_*`).
 When the index tree and message are unchanged, `--amend --no-edit` still rewrites the commit
 and refreshes committer metadata; it never reports a successful amend while leaving `HEAD`
 unchanged.
+After `--amend` completes (including `-a --reset-author --amend --no-edit` and `--amend`
+with `pre-commit` staging updates), the index remains consistent with the new `HEAD`, so an
+immediate `libra switch` or `libra checkout` is not blocked by stale index state (real
+unstaged edits on conflicting paths remain rejected).
 With `agent.commit_trailer=true`, amend carries forward still-authorized
 sessions linked to the replaced commit and adds newly eligible sessions. Both
 `--amend --no-edit` and `--amend -m` get any missing automatic trailers; the
@@ -518,6 +522,11 @@ network-denied sandbox. See [Repository hooks](repository-hooks.md) for argument
 resolution, output behavior, and escape valves.
 The `commit-msg` hook does not see the automatic agent trailer; conventional
 validation checks the subject after insertion.
+`prepare-commit-msg` receives Git-aligned message-source arguments: explicit `-m`/`-F`/
+`--fixup`/`--squash` pass `message` (taking precedence over `--amend`), `-t`/`commit.template`
+passes `template`, `-C`/`-c` passes `commit <oid>`, `--amend` without an explicit message or
+template passes `commit HEAD` (literal `HEAD`, not the parent commit OID), and merge commits
+pass `merge`.
 
 ### `--author <AUTHOR>`
 
@@ -584,11 +593,50 @@ degrades to `whitespace` and preserves the cut-line and lines below it).
 
 After a successful `libra commit --amend`, Libra copies notes from the amended commit
 to the new commit when `notes.rewriteRef` is configured (unset by default) and
-`notes.rewrite.amend` is not `false` (defaults to `true`). Only refs under
+`notes.rewrite.amend` is not `false` (defaults to `true`). `notes.rewriteRef` accepts
+multiple config values and glob patterns (such as `refs/notes/*`), expanded over the
+existing `notes_ref` namespaces in the repository's `notes` table. Only refs under
 `refs/notes/` are accepted; any value outside `refs/notes/` is refused with the warning
 `Refusing to rewrite notes in <ref> (outside of refs/notes/)`. When the new commit
-already has a note in that ref, the existing and copied notes are combined using Git's
-default `concatenate` mode.
+already has a note in a matched ref, the existing and copied notes are combined using
+Git's default `concatenate` mode; non-default `notes.rewriteMode` values (`overwrite`,
+`ignore`, `cat_sort_uniq`, or any other non-`concatenate` value) emit the warning
+`notes.rewriteMode '<mode>' is not supported; notes not rewritten` and skip the entire
+notes rewrite phase without modifying `notes`.
+
+Notes rewriting runs as a second phase after the amended commit and its operation-log
+entry are finalized and the phase-1 worktree lease is released: phase 1 snapshots all
+rows in every matched `notes_ref` before advancing `HEAD`, and phase 2 acquires the
+repository lease before the worktree lease (non-blocking) and re-verifies that full
+per-ref baseline under held locks before writing. On lock contention or concurrent
+notes changes in any matched `notes_ref`, Libra emits `warning: notes rewrite skipped`,
+leaves `HEAD` at the amended commit without modifying `notes`, and keeps the amend
+operation-log entry isolated from phase 2.
+
+### Nested `libra commit` Inside the Commit Editor
+
+When `libra commit` launches an external editor, it issues a restricted single-use
+reentry token (`LIBRA_INTERNAL_COMMIT_EDITOR_REENTRY_TOKEN`) bound to the outer
+`ScopeLease` and editor lifecycle so a nested `libra commit` inside the editor can run
+and record its own independent operation-log entry. Only `commit` may claim the token
+atomically once (a duplicate claim fails with `commit editor reentry token already claimed`,
+and post-revoke reuse fails with `commit editor reentry token is not active`); non-`commit`
+write commands inside the editor (such as `libra branch`) and external concurrent writers
+continue to fail with `operation scope lease is already held`.
+
+When the editor exits, the outer `commit` atomically revokes an unclaimed token or waits
+with a bounded timeout (30 seconds by default) for a claimed nested `commit` to exit while
+continuously holding `ScopeLease`. On timeout, the outer `commit` terminates the verified
+controlled process tree (checking non-reusable process identity) and waits for exit
+confirmation before failing with `timed out waiting for nested commit`. If the outer
+process crashes while a nested writer is active, or if PID reuse or termination failure
+prevents safe exit confirmation, exclusive lockout is preserved without signaling
+unrelated processes. After the editor and any nested `commit` exit, if `HEAD`/refs, the
+index, or any tracked working-tree file changed while the editor was open, the outer
+`commit` aborts with `LBR-CONFLICT-002` while preserving the nested commit, its
+independent operation-log entry, and all nested ref/index/worktree changes; the outer
+operation-log entry's before/after snapshot does not absorb nested ref changes, and
+`ScopeLease` stays held through finalization.
 
 When `--cleanup` is not given, the `commit.cleanup` config value is used as the
 default (config cascade: local repo, then global), falling back to `default`

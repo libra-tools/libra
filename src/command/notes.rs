@@ -1049,48 +1049,270 @@ fn concatenate_notes(existing: &str, incoming: &str) -> String {
     out
 }
 
-/// Insert a `(notes_ref, object, blob)` mapping directly, reusing an existing
-/// blob OID without writing a duplicate object file.
-async fn insert_note_blob_ref(
-    notes_ref: &str,
-    object_oid: &str,
-    blob_oid: &str,
-) -> Result<(), notes::NotesError> {
+/// Prepared phase-1 state for `commit --amend` notes rewriting (`CS-19`,
+/// `CS-19c`, `CS-19b`, `CS-19a`). Captured BEFORE the amended commit object
+/// is written and HEAD advances.
+pub(crate) struct PreparedAmendNotesRewrite {
+    old_oid: String,
+    patterns: Vec<String>,
+    /// Complete `(object -> blob)` snapshot for every matched `notes_ref`
+    /// captured in phase 1 (before HEAD advances).
+    baseline: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// Exact `(notes_ref -> source_blob_oid)` mappings on `old_oid` to copy
+    /// in phase 2.
+    source_notes: std::collections::BTreeMap<String, String>,
+    /// Pinned request scope + repository identity for phase-2 lock acquisition.
+    scope: Option<crate::internal::operation::PinnedRequestScope>,
+    repo_id: Option<String>,
+    shared_repository: Option<String>,
+}
+
+pub(crate) struct AmendNotesRewritePrep {
+    pub warnings: Vec<String>,
+    pub plan: Option<PreparedAmendNotesRewrite>,
+}
+
+fn is_notes_ref_glob(pattern: &str) -> bool {
+    pattern.ends_with('/')
+        || pattern.contains('*')
+        || pattern.contains('?')
+        || pattern.contains('[')
+}
+
+/// Git-style wildcard matcher for `notes.rewriteRef` globs (`wildmatch` without
+/// `WM_PATHNAME`, so `*` matches across `/` as in Git's `for_each_glob_ref_in`).
+fn glob_match_notes_ref(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (plen, tlen) = (p.len(), t.len());
+
+    // Parse pattern tokens from left to right so bracket expressions and escapes
+    // advance by their exact token width.
+    enum Token {
+        Star,
+        Any,
+        Literal(char),
+        Class {
+            negated: bool,
+            ranges: Vec<(char, char)>,
+        },
+    }
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < plen {
+        match p[i] {
+            '*' => {
+                tokens.push(Token::Star);
+                i += 1;
+            }
+            '?' => {
+                tokens.push(Token::Any);
+                i += 1;
+            }
+            '\\' if i + 1 < plen => {
+                tokens.push(Token::Literal(p[i + 1]));
+                i += 2;
+            }
+            '[' => {
+                let start = i;
+                i += 1;
+                let negated = if i < plen && (p[i] == '!' || p[i] == '^') {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                let mut ranges = Vec::new();
+                let mut closed = false;
+                let mut first = true;
+                while i < plen {
+                    if p[i] == ']' && !first {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    first = false;
+                    let c = if p[i] == '\\' && i + 1 < plen {
+                        i += 1;
+                        p[i]
+                    } else {
+                        p[i]
+                    };
+                    if i + 2 < plen && p[i + 1] == '-' && p[i + 2] != ']' {
+                        let end_ch = if p[i + 2] == '\\' && i + 3 < plen {
+                            i += 3;
+                            p[i]
+                        } else {
+                            i += 2;
+                            p[i]
+                        };
+                        ranges.push((c, end_ch));
+                        i += 1;
+                    } else {
+                        ranges.push((c, c));
+                        i += 1;
+                    }
+                }
+                if closed {
+                    tokens.push(Token::Class { negated, ranges });
+                } else {
+                    tokens.push(Token::Literal('['));
+                    i = start + 1;
+                }
+            }
+            ch => {
+                tokens.push(Token::Literal(ch));
+                i += 1;
+            }
+        }
+    }
+
+    let m = tokens.len();
+    let mut cur = vec![false; tlen + 1];
+    let mut next = vec![false; tlen + 1];
+    next[tlen] = true;
+    for ti in (0..m).rev() {
+        cur.fill(false);
+        match &tokens[ti] {
+            Token::Star => {
+                cur[tlen] = next[tlen];
+                for j in (0..tlen).rev() {
+                    cur[j] = next[j] || cur[j + 1];
+                }
+            }
+            Token::Any => {
+                cur[..tlen].copy_from_slice(&next[1..=tlen]);
+            }
+            Token::Literal(expected) => {
+                for j in 0..tlen {
+                    if t[j] == *expected {
+                        cur[j] = next[j + 1];
+                    }
+                }
+            }
+            Token::Class { negated, ranges } => {
+                for j in 0..tlen {
+                    let ch = t[j];
+                    let in_set = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                    if in_set != *negated {
+                        cur[j] = next[j + 1];
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    next[0]
+}
+
+fn expand_notes_rewrite_patterns(
+    patterns: &[String],
+    all_notes: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
+    let mut matched = std::collections::BTreeMap::new();
+    for pat in patterns {
+        if !is_notes_ref_glob(pat) {
+            matched
+                .entry(pat.clone())
+                .or_insert_with(|| all_notes.get(pat).cloned().unwrap_or_default());
+        } else {
+            let norm = if pat.ends_with('/') {
+                format!("{pat}*")
+            } else {
+                pat.clone()
+            };
+            for (notes_ref, objects) in all_notes {
+                if notes_ref.starts_with("refs/notes/") && glob_match_notes_ref(&norm, notes_ref) {
+                    matched
+                        .entry(notes_ref.clone())
+                        .or_insert_with(|| objects.clone());
+                }
+            }
+        }
+    }
+    matched
+}
+
+async fn load_all_notes_by_ref() -> Result<
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    notes::NotesError,
+> {
     use sea_orm::{ConnectionTrait, Statement};
 
+    let mut by_ref: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> =
+        std::collections::BTreeMap::new();
     match crate::storage::runtime::detect_current_repo_backend()
         .map_err(|err| notes::NotesError::from(sea_orm::DbErr::Custom(err.to_string())))?
     {
         crate::storage::StorageBackendKind::Redb => {
-            let store = crate::storage::runtime::open_current_git_store_read_write()
+            let store = crate::storage::runtime::open_current_git_store_read_only()
                 .await
                 .map_err(|err| notes::NotesError::from(sea_orm::DbErr::Custom(err.to_string())))?;
-            notes::add_with_store(store.as_ref(), notes_ref, object_oid, blob_oid, false).await?;
-            Ok(())
+            let rows = store
+                .list_all_notes()
+                .await
+                .map_err(|err| notes::NotesError::from(sea_orm::DbErr::Custom(err.to_string())))?;
+            for row in rows {
+                by_ref
+                    .entry(row.notes_ref)
+                    .or_default()
+                    .insert(row.object, row.blob);
+            }
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db = crate::internal::db::get_db_conn_instance().await;
-            db.execute_raw(Statement::from_sql_and_values(
-                sea_orm::DatabaseBackend::Sqlite,
-                "INSERT OR IGNORE INTO notes (notes_ref, object, blob) VALUES (?, ?, ?)",
-                [notes_ref.into(), object_oid.into(), blob_oid.into()],
-            ))
-            .await?;
-            Ok(())
+            let rows = db
+                .query_all_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT notes_ref, object, blob FROM notes ORDER BY notes_ref, object",
+                ))
+                .await?;
+            for row in rows {
+                let notes_ref: String = row.try_get("", "notes_ref")?;
+                let object: String = row.try_get("", "object")?;
+                let blob: String = row.try_get("", "blob")?;
+                by_ref.entry(notes_ref).or_default().insert(object, blob);
+            }
         }
+    }
+    Ok(by_ref)
+}
+
+async fn maybe_pause_notes_rewrite_test_hook(ready_env: &str, go_env: &str) {
+    if std::env::var_os("LIBRA_TEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let Some(ready_path) = std::env::var_os(ready_env).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let ready_path = std::path::PathBuf::from(ready_path);
+    if let Some(parent) = ready_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = ready_path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, std::process::id().to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &ready_path);
+    } else {
+        let _ = std::fs::write(&ready_path, std::process::id().to_string());
+    }
+    let Some(go_path) = std::env::var_os(go_env).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let go_path = std::path::PathBuf::from(go_path);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !go_path.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
-/// Copy notes from `old_oid` to `new_oid` after a successful `commit --amend`,
-/// respecting `notes.rewrite.amend` (default `true`) and `notes.rewriteRef`
-/// (no default; refs outside `refs/notes/` are refused with Git's warning).
-/// Returns advisory warnings to surface on stderr after commit completion.
-pub(crate) async fn rewrite_notes_for_amend(old_oid: &str, new_oid: &str) -> Vec<String> {
-    use crate::internal::config::{LocalIdentityTarget, read_cascaded_config_value};
-
-    if old_oid == new_oid {
-        return Vec::new();
-    }
+/// Phase 1 (before writing the amended commit and moving HEAD): resolve
+/// `notes.rewrite.amend`, `notes.rewriteMode`, and multi-value/glob
+/// `notes.rewriteRef`, and snapshot all rows in every matched `notes_ref` as
+/// the baseline for Phase 2 (`CS-19`, `CS-19c`, `CS-19b`, `CS-19a`).
+pub(crate) async fn prepare_amend_notes_rewrite(old_oid: &str) -> AmendNotesRewritePrep {
+    use crate::internal::config::{
+        LocalIdentityTarget, read_cascaded_config_value, read_cascaded_config_values_strict,
+    };
 
     let rewrite_enabled =
         match read_cascaded_config_value(LocalIdentityTarget::CurrentRepo, "notes.rewrite.amend")
@@ -1105,53 +1327,340 @@ pub(crate) async fn rewrite_notes_for_amend(old_oid: &str, new_oid: &str) -> Vec
             None => true,
         };
     if !rewrite_enabled {
-        return Vec::new();
+        return AmendNotesRewritePrep {
+            warnings: Vec::new(),
+            plan: None,
+        };
     }
 
-    let Some(rewrite_ref) =
-        read_cascaded_config_value(LocalIdentityTarget::CurrentRepo, "notes.rewriteRef")
+    let raw_refs: Vec<String> = match read_cascaded_config_values_strict(
+        LocalIdentityTarget::CurrentRepo,
+        "notes.rewriteRef",
+    )
+    .await
+    {
+        Ok(values) => values
+            .into_iter()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect(),
+        Err(_) => {
+            // Fallback to single-value best-effort lookup if global/local
+            // strict read failed on an unrelated layer.
+            read_cascaded_config_value(LocalIdentityTarget::CurrentRepo, "notes.rewriteRef")
+                .await
+                .ok()
+                .flatten()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .into_iter()
+                .collect()
+        }
+    };
+    if raw_refs.is_empty() {
+        return AmendNotesRewritePrep {
+            warnings: Vec::new(),
+            plan: None,
+        };
+    }
+
+    // CS-19c: non-default `notes.rewriteMode` (`overwrite`, `ignore`,
+    // `cat_sort_uniq`, or any value other than `concatenate`) warns and skips
+    // the entire notes rewrite phase without mutating the `notes` table.
+    if let Some(raw_mode) =
+        read_cascaded_config_value(LocalIdentityTarget::CurrentRepo, "notes.rewriteMode")
             .await
             .ok()
             .flatten()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    else {
-        return Vec::new();
-    };
-
-    if !rewrite_ref.starts_with("refs/notes/") {
-        return vec![format!(
-            "Refusing to rewrite notes in {rewrite_ref} (outside of refs/notes/)"
-        )];
+    {
+        let mode = raw_mode.trim();
+        if !mode.is_empty() && !mode.eq_ignore_ascii_case("concatenate") {
+            return AmendNotesRewritePrep {
+                warnings: vec![format!(
+                    "notes.rewriteMode '{mode}' is not supported; notes not rewritten"
+                )],
+                plan: None,
+            };
+        }
     }
 
-    let (_old_obj, src_blob, src_text) = match notes::show(&rewrite_ref, Some(old_oid)).await {
-        Ok(found) => found,
-        Err(notes::NotesError::NotFound { .. }) => return Vec::new(),
-        Err(err) => return vec![format!("notes rewrite skipped: {err}")],
-    };
-
-    match notes::show(&rewrite_ref, Some(new_oid)).await {
-        Err(notes::NotesError::NotFound { .. }) => {
-            if let Err(err) = insert_note_blob_ref(&rewrite_ref, new_oid, &src_blob).await {
-                return vec![format!("notes rewrite skipped: {err}")];
-            }
+    let mut warnings = Vec::new();
+    let mut patterns = Vec::new();
+    for raw_ref in raw_refs {
+        if !raw_ref.starts_with("refs/notes/") {
+            warnings.push(format!(
+                "Refusing to rewrite notes in {raw_ref} (outside of refs/notes/)"
+            ));
+            continue;
         }
-        Ok((_, _, existing_text)) => {
-            let merged = concatenate_notes(&existing_text, &src_text);
-            if let Err(err) = notes::add(&rewrite_ref, new_oid, &merged, true).await {
-                return vec![format!("notes rewrite skipped: {err}")];
-            }
+        if !patterns.contains(&raw_ref) {
+            patterns.push(raw_ref);
         }
-        Err(err) => return vec![format!("notes rewrite skipped: {err}")],
+    }
+    if patterns.is_empty() {
+        return AmendNotesRewritePrep {
+            warnings,
+            plan: None,
+        };
     }
 
-    Vec::new()
+    let all_notes = match load_all_notes_by_ref().await {
+        Ok(map) => map,
+        Err(_) => {
+            warnings.push("notes rewrite skipped".to_string());
+            return AmendNotesRewritePrep {
+                warnings,
+                plan: None,
+            };
+        }
+    };
+
+    let baseline = expand_notes_rewrite_patterns(&patterns, &all_notes);
+    let mut source_notes = std::collections::BTreeMap::new();
+    for (notes_ref, objects) in &baseline {
+        if let Some(src_blob) = objects.get(old_oid) {
+            source_notes.insert(notes_ref.clone(), src_blob.clone());
+        }
+    }
+    if source_notes.is_empty() {
+        return AmendNotesRewritePrep {
+            warnings,
+            plan: None,
+        };
+    }
+
+    let scope = crate::internal::worktree_scope::WorktreeScope::request_scope();
+    let repo_id = crate::internal::config::ConfigKv::get("libra.repoid")
+        .await
+        .ok()
+        .flatten()
+        .map(|e| e.value);
+    let shared_repository = crate::internal::config::ConfigKv::get("core.sharedRepository")
+        .await
+        .ok()
+        .flatten()
+        .filter(|e| !e.encrypted)
+        .map(|e| e.value);
+
+    AmendNotesRewritePrep {
+        warnings,
+        plan: Some(PreparedAmendNotesRewrite {
+            old_oid: old_oid.to_string(),
+            patterns,
+            baseline,
+            source_notes,
+            scope,
+            repo_id,
+            shared_repository,
+        }),
+    }
+}
+
+/// Phase 2 (after amend HEAD advance, operation-log publication, and worktree
+/// lease release): acquire `repository -> worktree` leases non-blocking,
+/// re-verify the full per-ref baseline under held locks, and copy/concatenate
+/// notes (`CS-19a`). Contention or baseline drift emits
+/// `warning: notes rewrite skipped` and leaves HEAD untouched.
+pub(crate) async fn execute_amend_notes_rewrite_phase2(
+    plan: PreparedAmendNotesRewrite,
+    new_oid: String,
+) {
+    if plan.old_oid == new_oid {
+        return;
+    }
+
+    maybe_pause_notes_rewrite_test_hook(
+        "LIBRA_TEST_NOTES_REWRITE_PRE_PHASE2_READY_PATH",
+        "LIBRA_TEST_NOTES_REWRITE_PRE_PHASE2_GO_PATH",
+    )
+    .await;
+
+    struct OrderedPhase2Leases {
+        // Declared first so worktree lease always drops before repository lease.
+        _worktree: crate::internal::operation::ScopeLease,
+        _repository: crate::internal::operation::ScopeLease,
+    }
+
+    let scope_for_task = plan.scope.clone();
+    crate::internal::worktree_scope::with_request_scope(scope_for_task, async move {
+        let leases = if let Some(scope) = plan.scope.as_ref() {
+            match crate::internal::operation::ScopeLease::acquire_repository_then_worktree_nonblocking(
+                scope,
+                plan.repo_id.as_deref().unwrap_or("repo"),
+                plan.shared_repository.as_deref(),
+            )
+            .await
+            {
+                Ok((repository, worktree)) => Some(OrderedPhase2Leases {
+                    _worktree: worktree,
+                    _repository: repository,
+                }),
+                Err(_) => {
+                    crate::utils::error::emit_post_envelope_warning("notes rewrite skipped");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let all_notes = match load_all_notes_by_ref().await {
+            Ok(map) => map,
+            Err(_) => {
+                drop(leases);
+                crate::utils::error::emit_post_envelope_warning("notes rewrite skipped");
+                return;
+            }
+        };
+        let current = expand_notes_rewrite_patterns(&plan.patterns, &all_notes);
+        if current != plan.baseline {
+            drop(leases);
+            crate::utils::error::emit_post_envelope_warning("notes rewrite skipped");
+            return;
+        }
+
+        maybe_pause_notes_rewrite_test_hook(
+            "LIBRA_TEST_NOTES_REWRITE_POST_BASELINE_READY_PATH",
+            "LIBRA_TEST_NOTES_REWRITE_POST_BASELINE_GO_PATH",
+        )
+        .await;
+
+        // Pre-compute and persist any concatenated blobs before mutating any
+        // row in the `notes` table, then commit ALL matched refs in a single
+        // atomic multi-ref CAS transaction so a failure on a later ref never
+        // leaves earlier refs partially rewritten.
+        let mut batch_ops: Vec<(String, crate::storage::NoteCasOp)> =
+            Vec::with_capacity(plan.source_notes.len());
+        let mut storage_handle: Option<crate::utils::client_storage::ClientStorage> = None;
+        for (notes_ref, src_blob) in &plan.source_notes {
+            let existing_target = current.get(notes_ref).and_then(|m| m.get(&new_oid));
+            match existing_target {
+                None => {
+                    batch_ops.push((
+                        notes_ref.clone(),
+                        crate::storage::NoteCasOp::InsertIfAbsent {
+                            object: new_oid.clone(),
+                            blob: src_blob.clone(),
+                        },
+                    ));
+                }
+                Some(existing_blob) => {
+                    let src_text = match notes::show(notes_ref, Some(&plan.old_oid)).await {
+                        Ok((_, _, text)) => text,
+                        Err(_) => {
+                            drop(leases);
+                            crate::utils::error::emit_post_envelope_warning(
+                                "notes rewrite skipped",
+                            );
+                            return;
+                        }
+                    };
+                    let existing_text = match notes::show(notes_ref, Some(&new_oid)).await {
+                        Ok((_, _, text)) => text,
+                        Err(_) => {
+                            drop(leases);
+                            crate::utils::error::emit_post_envelope_warning(
+                                "notes rewrite skipped",
+                            );
+                            return;
+                        }
+                    };
+                    let merged = concatenate_notes(&existing_text, &src_text);
+                    let blob = git_internal::internal::object::blob::Blob::from_content(&merged);
+                    let storage = match storage_handle.as_ref() {
+                        Some(s) => s,
+                        None => match crate::utils::client_storage::ClientStorage::try_init(
+                            crate::utils::path::objects(),
+                        ) {
+                            Ok(s) => storage_handle.insert(s),
+                            Err(_) => {
+                                drop(leases);
+                                crate::utils::error::emit_post_envelope_warning(
+                                    "notes rewrite skipped",
+                                );
+                                return;
+                            }
+                        },
+                    };
+                    if storage
+                        .put(
+                            &blob.id,
+                            &blob.data,
+                            git_internal::internal::object::types::ObjectType::Blob,
+                        )
+                        .is_err()
+                    {
+                        drop(leases);
+                        crate::utils::error::emit_post_envelope_warning("notes rewrite skipped");
+                        return;
+                    }
+                    batch_ops.push((
+                        notes_ref.clone(),
+                        crate::storage::NoteCasOp::UpdateIfMatches {
+                            object: new_oid.clone(),
+                            expected_blob: existing_blob.clone(),
+                            new_blob: blob.id.to_string(),
+                        },
+                    ));
+                }
+            }
+        }
+
+        let applied = match crate::storage::runtime::open_current_git_store_read_write().await {
+            Ok(store) => matches!(
+                store.apply_multi_ref_notes_cas_batch(&batch_ops).await,
+                Ok(crate::storage::NoteBatchOutcome::Applied { .. })
+            ),
+            Err(_) => false,
+        };
+        if !applied {
+            drop(leases);
+            crate::utils::error::emit_post_envelope_warning("notes rewrite skipped");
+            return;
+        }
+
+        drop(leases);
+    })
+    .await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_rewrite_glob_matcher_covers_star_question_and_classes() {
+        assert!(glob_match_notes_ref("refs/notes/*", "refs/notes/commits"));
+        assert!(glob_match_notes_ref("refs/notes/*", "refs/notes/review"));
+        assert!(glob_match_notes_ref("refs/notes/*", "refs/notes/sub/deep"));
+        assert!(!glob_match_notes_ref(
+            "refs/notes/rev*",
+            "refs/notes/commits"
+        ));
+        assert!(glob_match_notes_ref("refs/notes/rev*", "refs/notes/review"));
+        assert!(glob_match_notes_ref("refs/notes/?", "refs/notes/a"));
+        assert!(!glob_match_notes_ref("refs/notes/?", "refs/notes/ab"));
+        assert!(glob_match_notes_ref(
+            "refs/notes/[cr]*",
+            "refs/notes/commits"
+        ));
+        assert!(glob_match_notes_ref(
+            "refs/notes/[cr]*",
+            "refs/notes/review"
+        ));
+        assert!(!glob_match_notes_ref(
+            "refs/notes/[cr]*",
+            "refs/notes/other"
+        ));
+        assert!(glob_match_notes_ref(
+            "refs/notes/[!o]*",
+            "refs/notes/commits"
+        ));
+        assert!(!glob_match_notes_ref(
+            "refs/notes/[!o]*",
+            "refs/notes/other"
+        ));
+    }
 
     /// G53: bare `notes` follows `execute_safe`'s list default. Prune is
     /// read-only only with `--dry-run`.

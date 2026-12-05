@@ -804,6 +804,12 @@ pub enum CommitError {
     EditorFailed(String),
 
     #[error("{0}")]
+    NestedEditorConflict(String),
+
+    #[error("{0}")]
+    NestedEditorReentry(crate::utils::error::CliError),
+
+    #[error("{0}")]
     InvalidConfig(String),
 
     #[error("gpg.format '{0}' is not supported")]
@@ -933,6 +939,10 @@ impl From<CommitError> for CliError {
             CommitError::EditorFailed(..) => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::IoReadFailed)
                 .with_hint("set $EDITOR/core.editor, or pass -m to provide the message directly"),
+            CommitError::NestedEditorConflict(..) => CliError::conflict(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_hint("inspect the nested repository changes with 'libra status' and 'libra log' before retrying your commit"),
+            CommitError::NestedEditorReentry(inner) => inner.clone(),
             CommitError::TreeCreation(..) => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::InternalInvariant)
                 .with_hint(format!("this is a bug; please report it at {ISSUE_URL}")),
@@ -2809,7 +2819,7 @@ async fn run_commit_with_index(
     }
     .await;
 
-    let (index, storage, status_section, mut porcelain_text) = prepared?;
+    let (mut index, storage, status_section, mut porcelain_text) = prepared?;
 
     // INVARIANT: hooks and message validation must run before creating the
     // commit object or updating HEAD; once those writes happen, hook failure can
@@ -2818,6 +2828,22 @@ async fn run_commit_with_index(
     // Dry-runs therefore skip them entirely, keeping the live index unreachable.
     if !dry_run && !skip_pre_commit {
         run_pre_commit_hook(output).await?;
+        // Reload the live index after `pre-commit` so any staging updates made
+        // by the hook are reflected in the commit tree and do not leave the
+        // index out of sync with the new HEAD (`CS-20`).
+        if partial_live_index_sync.is_none() {
+            index =
+                Index::load(path::index()).map_err(|e| CommitError::IndexLoad(e.to_string()))?;
+            let unresolved = crate::command::merge::unresolved_conflicted_paths(&index, &[]);
+            if !unresolved.is_empty() {
+                return Err(CommitError::UnresolvedConflicts(unresolved.join(", ")));
+            }
+            crate::internal::layer::reject_layer_owned_entries(&index, "to commit")
+                .await
+                .map_err(CommitError::IndexLoad)?;
+            tree_plumbing::validate_index_objects(&index)
+                .map_err(|error| CommitError::IndexObjectInvalid(error.to_string()))?;
+        }
     }
 
     // Resolve parent commits (needed to seed the editor with the amend parent's
@@ -3114,6 +3140,12 @@ async fn run_commit_with_index(
             &format_commit_msg(&commit_message, gpg_sig.as_deref()),
         );
 
+        // CS-19a/19b/19c Phase 1: snapshot notes rewrite config and per-ref
+        // baseline BEFORE writing the amended commit object and moving HEAD.
+        let notes_rewrite_prep =
+            crate::command::notes::prepare_amend_notes_rewrite(&parents_commit_ids[0].to_string())
+                .await;
+
         // INVARIANT: persist the commit object before moving HEAD so a crash
         // after ref update never points the branch at a missing object.
         let journal_snapshot = args
@@ -3184,12 +3216,18 @@ async fn run_commit_with_index(
         } else {
             AdvisoryOutcome::NotRun
         };
-        let notes_warnings = crate::command::notes::rewrite_notes_for_amend(
-            &parents_commit_ids[0].to_string(),
-            &commit.id.to_string(),
-        )
-        .await;
-        sequence_warnings.extend(notes_warnings);
+        sequence_warnings.extend(notes_rewrite_prep.warnings);
+        if let Some(plan) = notes_rewrite_prep.plan {
+            let new_oid = commit.id.to_string();
+            let phase2: crate::internal::operation::PostOperationPhase = Box::new(move || {
+                Box::pin(crate::command::notes::execute_amend_notes_rewrite_phase2(
+                    plan, new_oid,
+                ))
+            });
+            if let Err(phase2) = crate::internal::operation::register_post_operation_phase(phase2) {
+                phase2().await;
+            }
+        }
 
         let conventional_result = if is_conventional && !skip_conventional_check {
             Some(true)
@@ -3681,9 +3719,55 @@ async fn resolve_final_message(
     };
 
     let resolved = if let Some(editor_cmd) = editor_cmd {
-        let raw = editor::edit_message(&message_path, &prepared_buffer, &editor_cmd, true)
-            .await
-            .map_err(|e| CommitError::EditorFailed(e.to_string()))?;
+        let pre_editor_state = if !dry_run {
+            Some(capture_editor_repo_state(None).await?)
+        } else {
+            None
+        };
+        let mut reentry_session = if !dry_run
+            && !crate::internal::operation::is_nested_commit_editor_reentry()
+            && let Ok(gitdir) = util::try_get_worktree_gitdir(None)
+            && crate::internal::operation::held_worktree_scope_lease_matches(&gitdir)
+        {
+            Some(
+                crate::internal::operation::begin_commit_editor_reentry(&gitdir).map_err(
+                    |err| {
+                        CommitError::NestedEditorReentry(
+                            CliError::conflict(err.to_string())
+                                .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+                        )
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
+        let launch_opts = editor::EditorLaunchOptions {
+            suppress_output: false,
+            extra_env: reentry_session
+                .as_ref()
+                .map(|session| vec![session.env_pair()])
+                .unwrap_or_default(),
+        };
+        let edit_result = editor::edit_message_with_options(
+            &message_path,
+            &prepared_buffer,
+            &editor_cmd,
+            true,
+            &launch_opts,
+        )
+        .await;
+        if let Some(session) = reentry_session.as_mut() {
+            session
+                .finish_after_editor()
+                .await
+                .map_err(CommitError::NestedEditorReentry)?;
+        }
+        let raw = edit_result.map_err(|e| CommitError::EditorFailed(e.to_string()))?;
+        if let Some(pre_state) = pre_editor_state {
+            let post_state = capture_editor_repo_state(Some(&pre_state)).await?;
+            detect_nested_editor_state_change(&pre_state, &post_state)?;
+        }
         // `-v` only appends the staged diff below a scissors marker — drop that
         // diff first, then apply the SELECTED cleanup to the edited message. `-v`
         // does not force a strip, so `--cleanup=verbatim`/`whitespace -v` still keep
@@ -4603,6 +4687,228 @@ fn read_commit_message_file(path: &std::path::Path) -> Result<String, CommitErro
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct EditorIndexEntry {
+    name: String,
+    stage: u8,
+    mode: u32,
+    hash: String,
+    assume_valid: bool,
+    extended: bool,
+    skip_worktree: bool,
+    intent_to_add: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EditorIndexSnapshot {
+    Absent,
+    Parsed(Vec<EditorIndexEntry>),
+    RawSha256([u8; 32]),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EditorWorktreeEntry {
+    Absent,
+    Dir,
+    Symlink(Vec<u8>),
+    File {
+        sha256: [u8; 32],
+        len: u64,
+        executable: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct EditorRepoStateSnapshot {
+    refs: serde_json::Value,
+    live_index: EditorIndexSnapshot,
+    override_index: Option<EditorIndexSnapshot>,
+    tracked_worktree: std::collections::BTreeMap<String, EditorWorktreeEntry>,
+}
+
+fn sha256_bytes_commit(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn snapshot_index_for_editor_check(
+    index_path: &std::path::Path,
+) -> (EditorIndexSnapshot, Vec<String>) {
+    if !index_path.exists() {
+        return (EditorIndexSnapshot::Absent, Vec::new());
+    }
+    match Index::load(index_path) {
+        Ok(index) => {
+            let mut entries = Vec::new();
+            let mut tracked_paths = Vec::new();
+            for stage in 0u8..=3u8 {
+                for entry in index.tracked_entries(stage) {
+                    entries.push(EditorIndexEntry {
+                        name: entry.name.clone(),
+                        stage,
+                        mode: entry.mode,
+                        hash: entry.hash.to_string(),
+                        assume_valid: entry.flags.assume_valid,
+                        extended: entry.flags.extended,
+                        skip_worktree: entry.flags.skip_worktree,
+                        intent_to_add: entry.flags.intent_to_add,
+                    });
+                    if stage == 0 {
+                        tracked_paths.push(entry.name.clone());
+                    }
+                }
+            }
+            entries.sort();
+            tracked_paths.sort();
+            tracked_paths.dedup();
+            (EditorIndexSnapshot::Parsed(entries), tracked_paths)
+        }
+        Err(_) => match std::fs::read(index_path) {
+            Ok(bytes) => (
+                EditorIndexSnapshot::RawSha256(sha256_bytes_commit(&bytes)),
+                Vec::new(),
+            ),
+            Err(_) => (EditorIndexSnapshot::Absent, Vec::new()),
+        },
+    }
+}
+
+fn snapshot_worktree_entry_for_editor_check(
+    workdir: &std::path::Path,
+    rel_path: &str,
+) -> Result<EditorWorktreeEntry, CommitError> {
+    let abs = workdir.join(rel_path);
+    match std::fs::symlink_metadata(&abs) {
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(EditorWorktreeEntry::Absent)
+        }
+        Err(err) => Err(CommitError::NestedEditorConflict(format!(
+            "failed to inspect working tree path '{rel_path}' after commit editor exited: {err}"
+        ))),
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                let target = std::fs::read_link(&abs).map_err(|err| {
+                    CommitError::NestedEditorConflict(format!(
+                        "failed to read symlink '{rel_path}' after commit editor exited: {err}"
+                    ))
+                })?;
+                #[cfg(unix)]
+                let bytes = {
+                    use std::os::unix::ffi::OsStrExt;
+                    target.as_os_str().as_bytes().to_vec()
+                };
+                #[cfg(not(unix))]
+                let bytes = target.to_string_lossy().as_bytes().to_vec();
+                Ok(EditorWorktreeEntry::Symlink(bytes))
+            } else if ft.is_dir() {
+                Ok(EditorWorktreeEntry::Dir)
+            } else {
+                let bytes = std::fs::read(&abs).map_err(|err| {
+                    CommitError::NestedEditorConflict(format!(
+                        "failed to read working tree file '{rel_path}' after commit editor exited: {err}"
+                    ))
+                })?;
+                #[cfg(unix)]
+                let executable = {
+                    use std::os::unix::fs::PermissionsExt;
+                    (meta.permissions().mode() & 0o111) != 0
+                };
+                #[cfg(not(unix))]
+                let executable = false;
+                Ok(EditorWorktreeEntry::File {
+                    sha256: sha256_bytes_commit(&bytes),
+                    len: bytes.len() as u64,
+                    executable,
+                })
+            }
+        }
+    }
+}
+
+async fn capture_editor_repo_state(
+    baseline: Option<&EditorRepoStateSnapshot>,
+) -> Result<EditorRepoStateSnapshot, CommitError> {
+    let refs = if let Some(scope) = crate::internal::worktree_scope::WorktreeScope::request_scope()
+    {
+        crate::internal::operation::capture_current_repo_reference_state(&scope)
+            .await
+            .map_err(|err| {
+                CommitError::NestedEditorConflict(format!(
+                    "failed to inspect repository references across commit editor: {err}"
+                ))
+            })?
+    } else {
+        let head = Head::current_commit_result()
+            .await
+            .map_err(|err| CommitError::HeadUpdate(format!("failed to resolve HEAD: {err}")))?;
+        serde_json::json!({ "head": head.map(|oid| oid.to_string()) })
+    };
+
+    let gitdir = util::try_get_worktree_gitdir(None)
+        .map_err(|err| CommitError::IndexLoad(err.to_string()))?;
+    let live_index_path = gitdir.join("index");
+    let active_index_path = path::index();
+    let (live_index, mut tracked_paths) = snapshot_index_for_editor_check(&live_index_path);
+    let override_index = if active_index_path != live_index_path {
+        let (snap, extra_paths) = snapshot_index_for_editor_check(&active_index_path);
+        tracked_paths.extend(extra_paths);
+        Some(snap)
+    } else {
+        None
+    };
+
+    let mut path_set: std::collections::BTreeSet<String> = tracked_paths.into_iter().collect();
+    if let Some(prev) = baseline {
+        for existing in prev.tracked_worktree.keys() {
+            path_set.insert(existing.clone());
+        }
+    }
+
+    let workdir = util::working_dir();
+    let mut tracked_worktree = std::collections::BTreeMap::new();
+    for rel_path in path_set {
+        let entry = snapshot_worktree_entry_for_editor_check(&workdir, &rel_path)?;
+        tracked_worktree.insert(rel_path, entry);
+    }
+
+    Ok(EditorRepoStateSnapshot {
+        refs,
+        live_index,
+        override_index,
+        tracked_worktree,
+    })
+}
+
+fn detect_nested_editor_state_change(
+    pre: &EditorRepoStateSnapshot,
+    post: &EditorRepoStateSnapshot,
+) -> Result<(), CommitError> {
+    if pre.refs != post.refs {
+        return Err(CommitError::NestedEditorConflict(
+            "HEAD or repository references changed while the commit editor was open; aborting outer commit to preserve nested changes".to_string(),
+        ));
+    }
+    if pre.live_index != post.live_index || pre.override_index != post.override_index {
+        return Err(CommitError::NestedEditorConflict(
+            "repository index changed while the commit editor was open; aborting outer commit to preserve nested changes".to_string(),
+        ));
+    }
+    if pre.tracked_worktree != post.tracked_worktree {
+        return Err(CommitError::NestedEditorConflict(
+            "working tree changed while the commit editor was open; aborting outer commit to preserve nested changes".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn prepare_commit_msg_hook_args(
     args: &CommitArgs,
     parent_ids: &[ObjectHash],
@@ -4620,7 +4926,16 @@ async fn prepare_commit_msg_hook_args(
         })?;
     let mut hook_args = vec![message_path.to_string()];
 
-    if let Some(spec) = args.reuse_message.as_ref().or(args.reedit_message.as_ref()) {
+    // Align with Git `builtin/commit.c:800-908` (`hook_arg1`/`hook_arg2`):
+    // explicit message options (`-m`/`-F`/`--fixup`/`--squash`) take precedence
+    // over `--amend`; explicit/config template yields `template`; `-C`/`-c`
+    // yields `commit <oid>`; `--amend` without explicit message/template yields
+    // `commit HEAD` (literal `HEAD`, not parent OID).
+    if args.has_message() || args.file.is_some() || args.fixup.is_some() || args.squash.is_some() {
+        hook_args.push("message".to_string());
+    } else if template_seeded {
+        hook_args.push("template".to_string());
+    } else if let Some(spec) = args.reuse_message.as_ref().or(args.reedit_message.as_ref()) {
         let commit = util::get_commit_base_typed(spec).await.map_err(|error| {
             CommitError::ParentCommitLoad {
                 commit_id: spec.clone(),
@@ -4629,19 +4944,9 @@ async fn prepare_commit_msg_hook_args(
         })?;
         hook_args.push("commit".to_string());
         hook_args.push(commit.to_string());
-    } else if args.amend
-        && let Some(parent) = parent_ids.first()
-    {
+    } else if args.amend && !parent_ids.is_empty() {
         hook_args.push("commit".to_string());
-        hook_args.push(parent.to_string());
-    } else if args.has_message()
-        || args.file.is_some()
-        || args.fixup.is_some()
-        || args.squash.is_some()
-    {
-        hook_args.push("message".to_string());
-    } else if template_seeded {
-        hook_args.push("template".to_string());
+        hook_args.push("HEAD".to_string());
     } else if parent_ids.len() > 1 {
         hook_args.push("merge".to_string());
     }

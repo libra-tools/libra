@@ -7,7 +7,7 @@ and uses the same parser as `libra am`.
 ## Synopsis
 
 ```text
-libra mailinfo <MSG> <PATCH> < mail
+libra mailinfo [--quoted-cr=strip] <MSG> <PATCH> < mail
 ```
 
 `MSG` and `PATCH` are output file paths. The mail is always read from standard
@@ -21,6 +21,18 @@ Supported transfer encodings are `7bit`, `8bit`, `binary`,
 required. Folded headers, UTF-8/US-ASCII RFC 2047 B/Q encoded words, an
 optional mbox `From ` envelope line, a leading `[PATCH ...]` subject marker,
 and the standard in-body `From:` override are handled.
+
+With `--quoted-cr=strip` (or `mailinfo.quotedCr=strip` read strictly across
+`local -> global -> system` inside a repository, or `global -> system` outside
+a repository, with explicit CLI values taking precedence), quoted carriage returns
+ending `quoted-printable` or `base64` transfer-decoded CRLF lines are removed
+while preserving LF and any embedded standalone CR bytes. Validation happens
+before staging or replacing `MSG` and `PATCH`, so an invalid `mailinfo.quotedCr`
+config or unsupported `--quoted-cr` value fails closed without touching existing
+output files. When neither `--quoted-cr` nor `mailinfo.quotedCr` is set, Libra
+retains transfer-decoded CRLF verbatim without emitting warnings or altering
+`--quiet`/`--machine` output (an intentional divergence from Git's default `warn`,
+tracked under `DEFER-AM-01`; explicit `warn` and `nowarn` currently fail closed).
 
 On success:
 
@@ -40,6 +52,7 @@ two separate filesystem paths cannot form one cross-file atomic transaction.
 
 | Option | Meaning |
 |---|---|
+| `--quoted-cr=strip` | Strip trailing CR from `quoted-printable`/`base64` transfer-decoded CRLF line endings while keeping LF and embedded standalone CR (overrides `mailinfo.quotedCr`; other explicit values fail closed; unset retains decoded CRLF without warning). |
 | `--quiet` | Write `MSG` and `PATCH` without metadata on stdout. |
 | `--json` / `--machine` | Emit the parsed metadata, output paths, and byte counts in the standard JSON envelope. Files are still written. |
 
@@ -65,6 +78,8 @@ libra --json mailinfo message.txt patch.diff < 0001-fix.patch
 ## Current limitations
 
 The minimal P2-02 surface exposes no Git `mailinfo` options such as `-k`,
-`-b`, `-m`, `-u`, `--encoding`, `--scissors`, or `--quoted-cr`. MIME
+`-b`, `-m`, `-u`, `--encoding`, or `--scissors`, and `--quoted-cr` /
+`mailinfo.quotedCr` currently accepts only `strip` (retaining decoded CRLF
+without warning when unset rather than Git's default `warn`). MIME
 multipart messages, attachments, charsets other than UTF-8/US-ASCII/ISO-8859-1, multi-message mboxes,
 binary patches, and patch text without a `diff --git` section are rejected.

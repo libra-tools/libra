@@ -5309,7 +5309,20 @@ impl GitStore for RedbGitStore {
         ops: &[NoteCasOp],
     ) -> StorageResult<NoteBatchOutcome> {
         validate_notes_ref(notes_ref)?;
-        for op in ops {
+        let multi: Vec<(String, NoteCasOp)> = ops
+            .iter()
+            .cloned()
+            .map(|op| (notes_ref.to_string(), op))
+            .collect();
+        self.apply_multi_ref_notes_cas_batch(&multi).await
+    }
+
+    async fn apply_multi_ref_notes_cas_batch(
+        &self,
+        ops: &[(String, NoteCasOp)],
+    ) -> StorageResult<NoteBatchOutcome> {
+        for (notes_ref, op) in ops {
+            validate_notes_ref(notes_ref)?;
             validate_note_cas_op(op)?;
         }
         if ops.is_empty() {
@@ -5320,7 +5333,6 @@ impl GitStore for RedbGitStore {
                 deleted: 0,
             });
         }
-        let ref_owned = notes_ref.to_string();
         let ops_owned = ops.to_vec();
 
         self.run_write_conditional(move |wtx| {
@@ -5331,11 +5343,11 @@ impl GitStore for RedbGitStore {
             let mut updated = 0usize;
             let mut deleted = 0usize;
 
-            for op in ops_owned {
+            for (notes_ref, op) in ops_owned {
                 match op {
                     NoteCasOp::InsertIfAbsent { object, blob } => {
                         let actual = match table
-                            .get((ref_owned.as_str(), object.as_str()))
+                            .get((notes_ref.as_str(), object.as_str()))
                             .map_err(|err| map_redb_storage_err(err, "read note for insert CAS"))?
                         {
                             Some(guard) => Some(decode_note_row(guard.value())?),
@@ -5353,7 +5365,7 @@ impl GitStore for RedbGitStore {
                         let encoded =
                             encode_versioned(GIT_NOTES_CODEC_VERSION, &NoteStoredRow { blob })?;
                         table
-                            .insert((ref_owned.as_str(), object.as_str()), encoded.as_slice())
+                            .insert((notes_ref.as_str(), object.as_str()), encoded.as_slice())
                             .map_err(|err| map_redb_storage_err(err, "batch insert note"))?;
                         inserted += 1;
                     }
@@ -5363,7 +5375,7 @@ impl GitStore for RedbGitStore {
                         new_blob,
                     } => {
                         let actual = match table
-                            .get((ref_owned.as_str(), object.as_str()))
+                            .get((notes_ref.as_str(), object.as_str()))
                             .map_err(|err| map_redb_storage_err(err, "read note for update CAS"))?
                         {
                             Some(guard) => Some(decode_note_row(guard.value())?),
@@ -5383,7 +5395,7 @@ impl GitStore for RedbGitStore {
                             &NoteStoredRow { blob: new_blob },
                         )?;
                         table
-                            .insert((ref_owned.as_str(), object.as_str()), encoded.as_slice())
+                            .insert((notes_ref.as_str(), object.as_str()), encoded.as_slice())
                             .map_err(|err| map_redb_storage_err(err, "batch update note"))?;
                         updated += 1;
                     }
@@ -5392,7 +5404,7 @@ impl GitStore for RedbGitStore {
                         expected_blob,
                     } => {
                         let actual = match table
-                            .get((ref_owned.as_str(), object.as_str()))
+                            .get((notes_ref.as_str(), object.as_str()))
                             .map_err(|err| map_redb_storage_err(err, "read note for delete CAS"))?
                         {
                             Some(guard) => Some(decode_note_row(guard.value())?),
@@ -5408,7 +5420,7 @@ impl GitStore for RedbGitStore {
                             ));
                         }
                         let _ = table
-                            .remove((ref_owned.as_str(), object.as_str()))
+                            .remove((notes_ref.as_str(), object.as_str()))
                             .map_err(|err| map_redb_storage_err(err, "batch delete note"))?;
                         deleted += 1;
                     }

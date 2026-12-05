@@ -527,7 +527,7 @@ fn pull_rebase_invalid_config_is_usage_error() {
 
 #[test]
 fn pull_rebase_unsupported_modes_are_reported_explicitly() {
-    for mode in ["merges", "interactive", "m", "i"] {
+    for mode in ["merges", "m"] {
         let fixture = Fixture::new();
         let repo = fixture.path(&format!("pull-rebase-{mode}"));
         fixture.init_repo(&repo);

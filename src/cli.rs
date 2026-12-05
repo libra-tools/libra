@@ -1040,7 +1040,7 @@ pub(crate) struct Cli {
     /// Suppress standard stdout output; keep warnings/errors on stderr.
     /// This includes primary command results, unlike some Git per-command
     /// `--quiet` flags that only suppress informational chatter.
-    #[arg(long, short = 'q', global = true)]
+    #[arg(long, short = 'q', global = true, overrides_with = "quiet")]
     quiet: bool,
 
     /// Return non-zero exit code (exit 9) when a warning is emitted.
@@ -2546,6 +2546,235 @@ fn rewrite_clone_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::O
         }
     }
     out
+}
+
+/// Rewrite `libra pull` short `-r<value>` options and `-q`/`-v` verbosity order
+/// before clap parses `Cli` (issues/532 ADR-PL-03 / PL-04, ADR-PL-06 / PL-07).
+///
+/// Only acts when the resolved subcommand is `pull` (never touches other
+/// subcommands or tokens after `--`):
+/// - Short `-r` follows Git's `PARSE_OPT_OPTARG` rule: `-r` alone becomes
+///   `--rebase`, and `-r<rest>` (including `-rtrue`, `-ri`, `-rv`) becomes
+///   `--rebase=<rest>`.
+/// - Short bundles whose characters before `r` (or in full when no `r` is
+///   present) are strictly `q`/`v` (e.g. `-qv`, `-vq`, `-vv`, `-qri`) fold
+///   their `q`/`v` flags into Git's `OPT__VERBOSITY` counter in argv order and
+///   rewrite any trailing `r...` in place.
+/// - Root-level `-q`/`--quiet` before `pull` and post-`pull` `-q`/`--quiet`/
+///   `-v`/`--verbose` (before `--`) are folded using Git's rule (`-v` resets a
+///   negative verbosity to `1` else increments; `-q` resets a positive
+///   verbosity to `-1` else decrements), stripped from their original
+///   positions, and when the final verbosity is non-zero a single `--quiet` or
+///   `--verbose` is inserted immediately after `pull`.
+fn rewrite_pull_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let Some((pull_index, from_double_dash)) = find_subcommand_index(&args) else {
+        return args;
+    };
+    if from_double_dash || !matches!(args.get(pull_index), Some(name) if name == "pull") {
+        return args;
+    }
+
+    let root_cmd = <Cli as clap::CommandFactory>::command();
+    let mut verbosity: i32 = 0;
+    let apply_quiet = |v: &mut i32| {
+        if *v > 0 {
+            *v = -1;
+        } else {
+            *v -= 1;
+        }
+    };
+    let apply_verbose = |v: &mut i32| {
+        if *v < 0 {
+            *v = 1;
+        } else {
+            *v += 1;
+        }
+    };
+
+    let mut prefix_out: Vec<std::ffi::OsString> = Vec::with_capacity(pull_index + 2);
+    if let Some(first) = args.first() {
+        prefix_out.push(first.clone());
+    }
+    let mut index = 1usize;
+    while index < pull_index {
+        let tok = &args[index];
+        if tok == "-q" || tok == "--quiet" {
+            apply_quiet(&mut verbosity);
+            index += 1;
+            continue;
+        }
+        prefix_out.push(tok.clone());
+        if tok
+            .to_str()
+            .is_some_and(|s| root_option_takes_separate_value(&root_cmd, s))
+            && index + 1 < pull_index
+        {
+            prefix_out.push(args[index + 1].clone());
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    // Keep the `pull` subcommand token itself.
+    prefix_out.push(args[pull_index].clone());
+
+    let mut post_out: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() - pull_index);
+    let mut after_double_dash = false;
+    let rest = &args[pull_index + 1..];
+    let mut offset = 0usize;
+    while offset < rest.len() {
+        let arg = &rest[offset];
+        if after_double_dash {
+            post_out.push(arg.clone());
+            offset += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            post_out.push(arg.clone());
+            offset += 1;
+            continue;
+        }
+        if matches!(arg.to_str(), Some("--depth" | "--progress")) {
+            post_out.push(arg.clone());
+            if let Some(next) = rest.get(offset + 1) {
+                post_out.push(next.clone());
+                offset += 2;
+            } else {
+                offset += 1;
+            }
+            continue;
+        }
+        if arg == "-q" || arg == "--quiet" {
+            apply_quiet(&mut verbosity);
+            offset += 1;
+            continue;
+        }
+        if arg == "-v" || arg == "--verbose" {
+            apply_verbose(&mut verbosity);
+            offset += 1;
+            continue;
+        }
+        if let Some(s) = arg.to_str()
+            && s.starts_with('-')
+            && !s.starts_with("--")
+            && s.len() > 1
+        {
+            let chars_str = &s[1..];
+            if let Some(r_pos) = chars_str.find('r') {
+                let before_r = &chars_str[..r_pos];
+                if before_r.bytes().all(|b| b == b'q' || b == b'v') {
+                    for b in before_r.bytes() {
+                        if b == b'q' {
+                            apply_quiet(&mut verbosity);
+                        } else {
+                            apply_verbose(&mut verbosity);
+                        }
+                    }
+                    let value = &chars_str[r_pos + 1..];
+                    if value.is_empty() {
+                        post_out.push(std::ffi::OsString::from("--rebase"));
+                    } else {
+                        post_out.push(std::ffi::OsString::from(format!("--rebase={value}")));
+                    }
+                    offset += 1;
+                    continue;
+                }
+            } else if chars_str.bytes().all(|b| b == b'q' || b == b'v') {
+                for b in chars_str.bytes() {
+                    if b == b'q' {
+                        apply_quiet(&mut verbosity);
+                    } else {
+                        apply_verbose(&mut verbosity);
+                    }
+                }
+                offset += 1;
+                continue;
+            }
+        }
+        post_out.push(arg.clone());
+        offset += 1;
+    }
+
+    if verbosity < 0 {
+        prefix_out.push(std::ffi::OsString::from("--quiet"));
+    } else if verbosity > 0 {
+        prefix_out.push(std::ffi::OsString::from("--verbose"));
+    }
+    prefix_out.extend(post_out);
+    prefix_out
+}
+
+/// Resolve effective `quiet` for `libra am` by comparing the last command-line
+/// position of `-q`/`--quiet` (root or subcommand) against `--no-quiet` via
+/// `clap::ArgMatches::indices_of` (issues/547 AM-08).
+///
+/// `--machine` ALWAYS forces `quiet = true` and is never overridden by
+/// `--no-quiet` (preserving the `OutputConfig::resolve` contract).
+fn resolve_am_quiet_from_argv(
+    args_quiet: bool,
+    args_machine: bool,
+    am_no_quiet: bool,
+    argv: &[std::ffi::OsString],
+) -> CliResult<bool> {
+    if args_machine {
+        return Ok(true);
+    }
+    if !am_no_quiet {
+        return Ok(args_quiet);
+    }
+    if !args_quiet {
+        return Ok(false);
+    }
+    let Some((am_index, from_double_dash)) = find_subcommand_index(argv) else {
+        return Ok(args_quiet);
+    };
+    if from_double_dash || !matches!(argv.get(am_index), Some(name) if name == "am") {
+        return Ok(args_quiet);
+    }
+    let mut root_cmd = <Cli as clap::CommandFactory>::command();
+    root_cmd.build();
+    let am_cmd = root_cmd
+        .find_subcommand("am")
+        .ok_or_else(|| {
+            CliError::fatal("failed to locate `am` command definition for quiet resolution")
+                .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+        })?
+        .clone();
+    let am_matches = am_cmd
+        .try_get_matches_from(&argv[am_index..])
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to recover `am` quiet option order after successful CLI parsing: {error}"
+            ))
+            .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+        })?;
+    let last_no_quiet = (am_matches.value_source("no_quiet")
+        == Some(clap::parser::ValueSource::CommandLine))
+    .then(|| {
+        am_matches
+            .indices_of("no_quiet")
+            .and_then(|indices| indices.max())
+    })
+    .flatten();
+    let last_sub_quiet = (am_matches.value_source("quiet")
+        == Some(clap::parser::ValueSource::CommandLine))
+    .then(|| {
+        am_matches
+            .indices_of("quiet")
+            .and_then(|indices| indices.max())
+    })
+    .flatten();
+    match (last_sub_quiet, last_no_quiet) {
+        // A `-q`/`--quiet` appeared after `am`: compare indices in the same
+        // subcommand argv slice; last one wins.
+        (Some(q_idx), Some(nq_idx)) => Ok(q_idx > nq_idx),
+        // Only root-level `-q`/`--quiet` appeared (before `am`), while
+        // `--no-quiet` appeared after `am`: `--no-quiet` wins.
+        (None, Some(_)) => Ok(false),
+        // Defensive fallback if `--no-quiet` wasn't matched.
+        (_, None) => Ok(args_quiet),
+    }
 }
 
 fn rewrite_reset_pathspec_separator_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
@@ -5170,7 +5399,7 @@ async fn sequencer_control_for(
         } else {
             SequencerControl::Start(SequenceKind::Rebase)
         }),
-        Commands::Am(args) => Some(if args.continue_am {
+        Commands::Am(args) => Some(if args.continue_am || args.retry {
             SequencerControl::AmContinue
         } else if args.skip {
             SequencerControl::AmSkip
@@ -6747,6 +6976,7 @@ async fn parse_async_scoped_inner(
     let argv = rewrite_fsck_progress_args(argv)?;
     let argv = rewrite_push_progress_args(argv);
     let argv = rewrite_clone_progress_args(argv);
+    let argv = rewrite_pull_args(argv);
     let argv = rewrite_reset_pathspec_separator_args(argv);
     let argv = rewrite_show_pathspec_separator_args(argv);
     // §B.4.3 (R0-4): rewrite the status/st argument slice so Git's raw
@@ -7146,12 +7376,17 @@ async fn parse_async_scoped_inner(
         } else {
             args.color.as_str()
         };
+        let effective_quiet = if let Commands::Am(ref am_args) = args.command {
+            resolve_am_quiet_from_argv(args.quiet, args.machine, am_args.no_quiet, &argv)?
+        } else {
+            args.quiet
+        };
         let output = OutputConfig::resolve(
             args.json.as_deref(),
             args.machine,
             args.no_pager,
             color,
-            args.quiet,
+            effective_quiet,
             args.exit_code_on_warning,
             &args.progress,
         );
@@ -7339,7 +7574,9 @@ async fn parse_async_scoped_inner(
                     command::format_patch::execute_safe(cmd_args, &output).await?
                 }
                 Commands::Am(cmd_args) => command::am::execute_safe(cmd_args, &output).await?,
-                Commands::Mailinfo(cmd_args) => command::mailinfo::execute_safe(cmd_args, &output)?,
+                Commands::Mailinfo(cmd_args) => {
+                    command::mailinfo::execute_safe(cmd_args, &output).await?
+                }
                 Commands::ForEachRef(cmd_args) => {
                     command::for_each_ref::execute_safe(cmd_args, &output).await?
                 }
@@ -8454,6 +8691,10 @@ mod tests {
                 Some(SequencerControl::Continue(SequenceKind::Rebase)),
             ),
             (&["libra", "am", "--abort"], Some(SequencerControl::AmAbort)),
+            (
+                &["libra", "am", "--retry"],
+                Some(SequencerControl::AmContinue),
+            ),
             (
                 &["libra", "bisect", "reset"],
                 Some(SequencerControl::BisectReset),
@@ -11777,6 +12018,88 @@ mod tests {
             }
             other => panic!("expected Archive, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pl04_rewrite_short_r_value() {
+        assert_eq!(
+            rewrite_pull_args(os_vec(&["libra", "pull", "-ri", ".", "side"])),
+            os_vec(&["libra", "pull", "--rebase=i", ".", "side"])
+        );
+    }
+
+    #[test]
+    fn pl04_rewrite_bundle_q_then_r() {
+        assert_eq!(
+            rewrite_pull_args(os_vec(&["libra", "pull", "-qri", ".", "side"])),
+            os_vec(&["libra", "pull", "--quiet", "--rebase=i", ".", "side"])
+        );
+    }
+
+    #[test]
+    fn pl04_rewrite_stops_at_double_dash() {
+        let input = os_vec(&["libra", "pull", ".", "side", "--", "-ri"]);
+        assert_eq!(rewrite_pull_args(input.clone()), input);
+    }
+
+    #[test]
+    fn pl04_rewrite_other_commands_untouched() {
+        let input = os_vec(&["libra", "log", "-r1"]);
+        assert_eq!(rewrite_pull_args(input.clone()), input);
+    }
+
+    #[test]
+    fn pl07_rewrite_global_q_then_pull_v() {
+        assert_eq!(
+            rewrite_pull_args(os_vec(&["libra", "-q", "pull", "-v", "../parent"])),
+            os_vec(&["libra", "pull", "--verbose", "../parent"])
+        );
+    }
+
+    #[test]
+    fn pl07_rewrite_qri() {
+        assert_eq!(
+            rewrite_pull_args(os_vec(&["libra", "pull", "-qri", ".", "side"])),
+            os_vec(&["libra", "pull", "--quiet", "--rebase=i", ".", "side"])
+        );
+    }
+
+    #[test]
+    fn pl07_rewrite_after_double_dash_untouched() {
+        let input = os_vec(&["libra", "pull", ".", "side", "--", "-v"]);
+        assert_eq!(rewrite_pull_args(input.clone()), input);
+    }
+
+    #[test]
+    fn pl07_rewrite_other_commands_untouched() {
+        let input = os_vec(&["libra", "fetch", "-q", "-v", "origin"]);
+        assert_eq!(rewrite_pull_args(input.clone()), input);
+    }
+
+    #[test]
+    fn am08_resolve_quiet_cross_layer_and_machine() {
+        let check = |raw: &[&str], expected_quiet: bool| {
+            let argv = os_vec(raw);
+            let parsed = Cli::try_parse_from(argv.clone()).expect("am argv must parse");
+            let Commands::Am(ref am_args) = parsed.command else {
+                panic!("expected Commands::Am for {raw:?}");
+            };
+            let actual =
+                resolve_am_quiet_from_argv(parsed.quiet, parsed.machine, am_args.no_quiet, &argv)
+                    .expect("resolve am quiet");
+            assert_eq!(actual, expected_quiet, "argv={raw:?}");
+        };
+        check(&["libra", "-q", "am", "--no-quiet"], false);
+        check(&["libra", "-C", "/tmp", "-q", "am", "--no-quiet"], false);
+        check(&["libra", "am", "--quiet", "--no-quiet"], false);
+        check(&["libra", "am", "--no-quiet", "--quiet"], true);
+        check(&["libra", "am", "--no-quiet", "-q"], true);
+        check(&["libra", "-q", "am", "--no-quiet", "-q"], true);
+        check(
+            &["libra", "-q", "am", "--no-quiet", "--quiet", "--no-quiet"],
+            false,
+        );
+        check(&["libra", "--machine", "am", "--no-quiet"], true);
     }
 }
 

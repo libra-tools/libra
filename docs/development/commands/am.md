@@ -64,6 +64,9 @@
   - `AM-07`：新增 `--directory=<dir>`（`AmPayload::directory` 持久化），复用 `apply::normalize_optional_directory` 与 `patch_targets_with_directory` 统一 `-p` 后目录投影、安全检查、`from_sequence` 规范性重检、3-way lookup 与 abort/skip 定向清理。
   - `AM-09`：新增 `-s`/`--signoff`/`--no-signoff`（最后值优先，`AmPayload::signoff` 持久化），复用 committer 身份与 `commit::append_trailers` / `ends_with_trailer_block` 尾部去重，在 `applypatch-msg` 前呈现并在 `--continue` 上支持仅作用于当前邮件的一次性覆盖。
   - `AM-10`：新增 `--whitespace=fix`（`AmPayload::whitespace` 持久化，其余值 fail-closed），通过共享 `apply::preprocess_patch_pipeline` 严格按 ADR-AP-03 顺序执行（quoted-prefix → SVN 空删除元数据投影 → hunk 校验/可选 recount → 新增行 whitespace fix → strip/directory/安全校验 → prepare/write，含 EOF 新增空行清理）。
-  - 延后至 Wave Z（需改动 `src/cli.rs` / `src/command/mailinfo.rs`）：`AM-02`（`--retry`）、`AM-08`（`--no-quiet`）、`AM-11`（`--quoted-cr`）。
+  - 2026-12-05（Wave Y 收口 `AM-02`/`AM-08`/`AM-11`）：
+    - `AM-02`：新增 `--retry`（与 `patches`/`--continue`/`--skip`/`--abort` 互斥，允许一次性 `-3`/`--3way`/`--no-3way` 覆盖当前邮件而不改写持久化 `three_way`），接入 `src/cli.rs::sequencer_control_for`（`SequencerControl::AmContinue`）；复用并加固 `recovery_state_is_pristine`（含显式 1..=3 stage 检查与全部目标路径可读/未跟踪碰撞检查）作为 R1–R4 安全前置门，所有拒绝早于任何写入与 hook 调用，绝不执行 `reset --hard` 或删除未跟踪文件。回归 `compat_mail_am_basic::am02_*`（33 项）。
+    - `AM-08`：新增 `--no-quiet`，并在 `src/cli.rs::resolve_am_quiet_from_argv` 中基于 `clap::ArgMatches::value_source`/`indices_of` 按真实跨层级 argv 顺序合成根级 `-q`/`--quiet` 与子命令 `--no-quiet`/`-q`，同时保持 `--machine` 强制 quiet/NDJSON 不可被覆盖。回归 `cli::tests::am08_resolve_quiet_cross_layer_and_machine` 与 `compat_mail_am_basic::am08_*`（10 项）。
+    - `AM-11`：新增 `--quoted-cr=strip` 与 `mailinfo.quotedCr=strip` 严格级联配置解析（复用 `mailinfo::resolve_quoted_cr`），在 `read_mail_patches` 与 claim state 之前校验并拒绝其他显式值（含 `warn`/`nowarn`）；未设置时保留解码后的 CRLF 且不告警（见 `DEFER-AM-01`）。回归 `compat_mail_am_basic::am11_*`（5 项）。
 
 am applies mail series to an unborn branch.

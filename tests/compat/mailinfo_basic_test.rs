@@ -429,3 +429,624 @@ fn two_argument_form_and_single_argument_usage() {
         "failed single-argument invocation must not create output file"
     );
 }
+
+// ===========================================================================
+// AM-11: `mailinfo` `--quoted-cr=strip` & `mailinfo.quotedCr` cascade
+// ===========================================================================
+
+struct IsolatedMailinfoEnv {
+    _root: tempfile::TempDir,
+    root: std::path::PathBuf,
+    home: std::path::PathBuf,
+    xdg: std::path::PathBuf,
+    global_db: std::path::PathBuf,
+    system_db: std::path::PathBuf,
+}
+
+impl IsolatedMailinfoEnv {
+    fn new() -> Self {
+        let root_dir = tempdir().expect("create isolated mailinfo tempdir");
+        let root = root_dir.path().to_path_buf();
+        let home = root.join("home");
+        let xdg = home.join(".config");
+        let global_db = home.join(".libra").join("config.db");
+        let system_db = home.join(".libra").join("system-config.db");
+        fs::create_dir_all(&xdg).expect("create isolated xdg dir");
+        Self {
+            _root: root_dir,
+            root,
+            home,
+            xdg,
+            global_db,
+            system_db,
+        }
+    }
+
+    fn command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", &self.xdg)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &self.global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &self.system_db)
+            .env("LIBRA_TEST", "1")
+            .env("LANG", "C")
+            .env("LC_ALL", "C");
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        if let Some(backend) = std::env::var_os("LIBRA_STORAGE_BACKEND") {
+            command.env("LIBRA_STORAGE_BACKEND", backend);
+        }
+        command
+    }
+
+    fn ok(&self, cwd: &Path, args: &[&str]) -> Output {
+        let out = self.command(cwd, args).output().expect("spawn libra");
+        assert_success(&out);
+        out
+    }
+
+    fn run_mailinfo(&self, cwd: &Path, args: &[&str], stdin: &[u8]) -> Output {
+        let mut child = self
+            .command(cwd, args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn isolated mailinfo");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stdin)
+            .expect("write mailinfo stdin");
+        child.wait_with_output().expect("wait isolated mailinfo")
+    }
+
+    fn init_repo(&self, name: &str) -> std::path::PathBuf {
+        let repo = self.root.join(name);
+        fs::create_dir_all(&repo).expect("create repo dir");
+        self.ok(&repo, &["init", "--vault", "false"]);
+        repo
+    }
+}
+
+const QP_CRLF_MAIL: &str = concat!(
+    "From 0123456789 Mon Sep 17 00:00:00 2001\n",
+    "From: Alice Example <alice@example.com>\n",
+    "Date: Tue, 14 Jul 2026 10:00:00 +0800\n",
+    "Subject: [PATCH] qp crlf\n",
+    "Content-Type: text/plain; charset=UTF-8\n",
+    "Content-Transfer-Encoding: quoted-printable\n",
+    "\n",
+    "First line=0D\n",
+    "Second line=0D\n",
+    "---=0D\n",
+    "diff --git a/file.txt b/file.txt=0D\n",
+    "--- a/file.txt=0D\n",
+    "+++ b/file.txt=0D\n",
+    "@@ -1 +1 @@=0D\n",
+    "-old=0D\n",
+    "+new=0D\n",
+);
+
+fn b64_encode_bytes(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_mail(decoded_body: &[u8]) -> String {
+    format!(
+        "From 0123456789 Mon Sep 17 00:00:00 2001\n\
+From: Alice Example <alice@example.com>\n\
+Date: Tue, 14 Jul 2026 10:00:00 +0800\n\
+Subject: [PATCH] base64 crlf\n\
+Content-Type: text/plain; charset=UTF-8\n\
+Content-Transfer-Encoding: base64\n\
+\n\
+{}\n",
+        b64_encode_bytes(decoded_body)
+    )
+}
+
+#[test]
+fn am11_quoted_cr_mailinfo_local() {
+    let env = IsolatedMailinfoEnv::new();
+    let repo = env.init_repo("repo");
+    env.ok(&repo, &["config", "set", "mailinfo.quotedCr", "strip"]);
+    let out = env.run_mailinfo(
+        &repo,
+        &["mailinfo", "msg", "patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_success(&out);
+    assert_eq!(
+        fs::read(repo.join("msg")).unwrap(),
+        b"First line\nSecond line\n"
+    );
+    let patch = fs::read_to_string(repo.join("patch")).unwrap();
+    assert!(
+        !patch.contains('\r'),
+        "patch should have CR stripped: {patch:?}"
+    );
+    assert!(patch.contains("-old\n+new\n"), "{patch:?}");
+}
+
+#[test]
+fn am11_quoted_cr_mailinfo_outside_repo() {
+    let env = IsolatedMailinfoEnv::new();
+    let outside = env.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    env.ok(
+        &outside,
+        &["config", "set", "--global", "mailinfo.quotedCr", "strip"],
+    );
+    let out = env.run_mailinfo(
+        &outside,
+        &["mailinfo", "msg", "patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_success(&out);
+    assert_eq!(
+        fs::read(outside.join("msg")).unwrap(),
+        b"First line\nSecond line\n"
+    );
+    let patch = fs::read_to_string(outside.join("patch")).unwrap();
+    assert!(!patch.contains('\r'), "{patch:?}");
+}
+
+#[test]
+fn am11_quoted_cr_decoded_line_end() {
+    let env = IsolatedMailinfoEnv::new();
+    let dir = env.root.join("work");
+    fs::create_dir_all(&dir).unwrap();
+    let out = env.run_mailinfo(
+        &dir,
+        &["mailinfo", "--quoted-cr=strip", "msg", "patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_success(&out);
+    assert_eq!(
+        fs::read(dir.join("msg")).unwrap(),
+        b"First line\nSecond line\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("patch")).unwrap(),
+        "---\ndiff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    );
+}
+
+#[test]
+fn am11_quoted_cr_embedded_preserved() {
+    let env = IsolatedMailinfoEnv::new();
+    let dir = env.root.join("work");
+    fs::create_dir_all(&dir).unwrap();
+    let mail = concat!(
+        "From 0123456789 Mon Sep 17 00:00:00 2001\n",
+        "From: Alice Example <alice@example.com>\n",
+        "Date: Tue, 14 Jul 2026 10:00:00 +0800\n",
+        "Subject: [PATCH] embedded cr\n",
+        "Content-Type: text/plain; charset=UTF-8\n",
+        "Content-Transfer-Encoding: quoted-printable\n",
+        "\n",
+        "mid=0Dcr=0D\n",
+        "---=0D\n",
+        "diff --git a/file.txt b/file.txt=0D\n",
+        "--- a/file.txt=0D\n",
+        "+++ b/file.txt=0D\n",
+        "@@ -1 +1 @@=0D\n",
+        "-old=0D\n",
+        "+in=0Dline=0D\n",
+    );
+    let out = env.run_mailinfo(
+        &dir,
+        &["mailinfo", "--quoted-cr=strip", "msg", "patch"],
+        mail.as_bytes(),
+    );
+    assert_success(&out);
+    assert_eq!(fs::read(dir.join("msg")).unwrap(), b"mid\rcr\n");
+    let patch = fs::read_to_string(dir.join("patch")).unwrap();
+    assert!(
+        patch.contains("+in\rline\n"),
+        "embedded CR must stay: {patch:?}"
+    );
+    assert!(
+        !patch.contains("\r\n"),
+        "line-ending CRLF must be stripped: {patch:?}"
+    );
+}
+
+#[test]
+fn am11_quoted_cr_raw_input_regression() {
+    let env = IsolatedMailinfoEnv::new();
+    let dir = env.root.join("work");
+    fs::create_dir_all(&dir).unwrap();
+    let raw_crlf = MAIL.replace('\n', "\r\n");
+    let out_default = env.run_mailinfo(&dir, &["mailinfo", "msg1", "patch1"], raw_crlf.as_bytes());
+    assert_success(&out_default);
+    let out_strip = env.run_mailinfo(
+        &dir,
+        &["mailinfo", "--quoted-cr=strip", "msg2", "patch2"],
+        raw_crlf.as_bytes(),
+    );
+    assert_success(&out_strip);
+    assert_eq!(
+        fs::read_to_string(dir.join("msg1")).unwrap(),
+        "Explain why.\n\nSecond paragraph.\n"
+    );
+    assert_eq!(
+        fs::read(dir.join("msg1")).unwrap(),
+        fs::read(dir.join("msg2")).unwrap()
+    );
+    assert_eq!(
+        fs::read(dir.join("patch1")).unwrap(),
+        fs::read(dir.join("patch2")).unwrap()
+    );
+}
+
+#[test]
+fn am11_quoted_cr_local_precedence() {
+    // Local=strip overrides invalid global/system.
+    let env = IsolatedMailinfoEnv::new();
+    let repo = env.init_repo("repo");
+    env.ok(
+        &repo,
+        &["config", "set", "--system", "mailinfo.quotedCr", "bogus"],
+    );
+    env.ok(
+        &repo,
+        &["config", "set", "--global", "mailinfo.quotedCr", "bogus"],
+    );
+    env.ok(&repo, &["config", "set", "mailinfo.quotedCr", "strip"]);
+    let out = env.run_mailinfo(
+        &repo,
+        &["mailinfo", "msg", "patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_success(&out);
+    assert_eq!(
+        fs::read(repo.join("msg")).unwrap(),
+        b"First line\nSecond line\n"
+    );
+
+    // Local=bogus overrides valid global/system and fails closed.
+    let env2 = IsolatedMailinfoEnv::new();
+    let repo2 = env2.init_repo("repo2");
+    env2.ok(
+        &repo2,
+        &["config", "set", "--system", "mailinfo.quotedCr", "strip"],
+    );
+    env2.ok(
+        &repo2,
+        &["config", "set", "--global", "mailinfo.quotedCr", "strip"],
+    );
+    env2.ok(&repo2, &["config", "set", "mailinfo.quotedCr", "bogus"]);
+    let out2 = env2.run_mailinfo(
+        &repo2,
+        &["mailinfo", "msg", "patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_failure(&out2, "mailinfo.quotedCr");
+}
+
+#[test]
+fn am11_quoted_cr_outside_system() {
+    let env = IsolatedMailinfoEnv::new();
+    let outside = env.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    env.ok(
+        &outside,
+        &["config", "set", "--system", "mailinfo.quotedCr", "strip"],
+    );
+    assert!(!env.global_db.exists(), "global DB should not exist");
+    let out = env.run_mailinfo(
+        &outside,
+        &["mailinfo", "msg", "patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_success(&out);
+    assert_eq!(
+        fs::read(outside.join("msg")).unwrap(),
+        b"First line\nSecond line\n"
+    );
+}
+
+#[test]
+fn am11_quoted_cr_lf_preserved() {
+    let env = IsolatedMailinfoEnv::new();
+    let dir = env.root.join("work");
+    fs::create_dir_all(&dir).unwrap();
+    let out = env.run_mailinfo(
+        &dir,
+        &["mailinfo", "--quoted-cr=strip", "msg", "patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_success(&out);
+    let msg = fs::read(dir.join("msg")).unwrap();
+    assert_eq!(msg, b"First line\nSecond line\n");
+    assert_eq!(msg.iter().filter(|&&b| b == b'\n').count(), 2);
+}
+
+#[test]
+fn am11_quoted_cr_base64_line_end() {
+    let env = IsolatedMailinfoEnv::new();
+    let dir = env.root.join("work");
+    fs::create_dir_all(&dir).unwrap();
+    let body = b"First line\r\nSecond line\r\n---\r\ndiff --git a/file.txt b/file.txt\r\n--- a/file.txt\r\n+++ b/file.txt\r\n@@ -1 +1 @@\r\n-old\r\n+new\r\n";
+    let mail = base64_mail(body);
+    let out = env.run_mailinfo(
+        &dir,
+        &["mailinfo", "--quoted-cr=strip", "msg", "patch"],
+        mail.as_bytes(),
+    );
+    assert_success(&out);
+    assert_eq!(
+        fs::read(dir.join("msg")).unwrap(),
+        b"First line\nSecond line\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("patch")).unwrap(),
+        "---\ndiff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    );
+}
+
+#[test]
+fn am11_quoted_cr_base64_embedded_preserved() {
+    let env = IsolatedMailinfoEnv::new();
+    let dir = env.root.join("work");
+    fs::create_dir_all(&dir).unwrap();
+    let body = b"foo\rbar\r\n---\r\ndiff --git a/file.txt b/file.txt\r\n--- a/file.txt\r\n+++ b/file.txt\r\n@@ -1 +1 @@\r\n-old\r\n+a\rb\r\n";
+    let mail = base64_mail(body);
+    let out = env.run_mailinfo(
+        &dir,
+        &["mailinfo", "--quoted-cr=strip", "msg", "patch"],
+        mail.as_bytes(),
+    );
+    assert_success(&out);
+    assert_eq!(fs::read(dir.join("msg")).unwrap(), b"foo\rbar\n");
+    let patch = fs::read_to_string(dir.join("patch")).unwrap();
+    assert!(
+        patch.contains("+a\rb\n"),
+        "base64 embedded CR must stay: {patch:?}"
+    );
+    assert!(
+        !patch.contains("\r\n"),
+        "base64 line-ending CRLF must be stripped: {patch:?}"
+    );
+}
+
+#[test]
+fn am11_quoted_cr_global_overrides_system() {
+    // 1. Global=strip overrides System=bogus.
+    let env = IsolatedMailinfoEnv::new();
+    let outside = env.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    env.ok(
+        &outside,
+        &["config", "set", "--system", "mailinfo.quotedCr", "bogus"],
+    );
+    env.ok(
+        &outside,
+        &["config", "set", "--global", "mailinfo.quotedCr", "strip"],
+    );
+    let out = env.run_mailinfo(
+        &outside,
+        &["mailinfo", "msg", "patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_success(&out);
+    assert_eq!(
+        fs::read(outside.join("msg")).unwrap(),
+        b"First line\nSecond line\n"
+    );
+
+    // 2. Global=bogus overrides System=strip and fails closed.
+    let env2 = IsolatedMailinfoEnv::new();
+    let outside2 = env2.root.join("outside2");
+    fs::create_dir_all(&outside2).unwrap();
+    env2.ok(
+        &outside2,
+        &["config", "set", "--system", "mailinfo.quotedCr", "strip"],
+    );
+    env2.ok(
+        &outside2,
+        &["config", "set", "--global", "mailinfo.quotedCr", "bogus"],
+    );
+    let out2 = env2.run_mailinfo(
+        &outside2,
+        &["mailinfo", "msg", "patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_failure(&out2, "mailinfo.quotedCr");
+}
+
+#[test]
+fn am11_quoted_cr_global_missing_falls_back_to_system() {
+    let env = IsolatedMailinfoEnv::new();
+    let outside = env.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    env.ok(
+        &outside,
+        &["config", "set", "--system", "mailinfo.quotedCr", "strip"],
+    );
+    // Create global DB with an unrelated key (no mailinfo.quotedCr).
+    env.ok(
+        &outside,
+        &["config", "set", "--global", "user.name", "Global User"],
+    );
+    assert!(env.global_db.exists(), "global DB must exist");
+    let out = env.run_mailinfo(
+        &outside,
+        &["mailinfo", "msg", "patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_success(&out);
+    assert_eq!(
+        fs::read(outside.join("msg")).unwrap(),
+        b"First line\nSecond line\n"
+    );
+}
+
+#[test]
+fn am11_quoted_cr_default_qp_preserves_cr() {
+    let env = IsolatedMailinfoEnv::new();
+    let dir = env.root.join("work");
+    fs::create_dir_all(&dir).unwrap();
+
+    // Default human mode: preserves decoded CRLF verbatim and emits no extra stderr warning.
+    let out = env.run_mailinfo(&dir, &["mailinfo", "msg", "patch"], QP_CRLF_MAIL.as_bytes());
+    assert_success(&out);
+    assert!(
+        out.stderr.is_empty(),
+        "default mode must not warn on stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read(dir.join("msg")).unwrap(),
+        b"First line\r\nSecond line\r\n"
+    );
+    let patch = fs::read(dir.join("patch")).unwrap();
+    assert!(
+        patch.windows(2).any(|w| w == b"\r\n"),
+        "default qp patch must retain decoded CRLF: {:?}",
+        String::from_utf8_lossy(&patch)
+    );
+
+    // `--quiet` stdout empty and stderr empty.
+    let quiet = env.run_mailinfo(
+        &dir,
+        &["--quiet", "mailinfo", "q.msg", "q.patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_success(&quiet);
+    assert!(quiet.stdout.is_empty());
+    assert!(quiet.stderr.is_empty());
+
+    // `--machine` single-line JSON unchanged and stderr empty.
+    let machine = env.run_mailinfo(
+        &dir,
+        &["--machine", "mailinfo", "m.msg", "m.patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_success(&machine);
+    assert!(machine.stderr.is_empty());
+    let stdout = String::from_utf8(machine.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "machine stdout:\n{stdout}");
+    let json: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["command"], "mailinfo");
+}
+
+#[test]
+fn am11_quoted_cr_default_base64_preserves_cr() {
+    let env = IsolatedMailinfoEnv::new();
+    let dir = env.root.join("work");
+    fs::create_dir_all(&dir).unwrap();
+    let body = b"First line\r\nSecond line\r\n---\r\ndiff --git a/file.txt b/file.txt\r\n--- a/file.txt\r\n+++ b/file.txt\r\n@@ -1 +1 @@\r\n-old\r\n+new\r\n";
+    let mail = base64_mail(body);
+
+    let out = env.run_mailinfo(&dir, &["mailinfo", "msg", "patch"], mail.as_bytes());
+    assert_success(&out);
+    assert!(
+        out.stderr.is_empty(),
+        "default mode must not warn on stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read(dir.join("msg")).unwrap(),
+        b"First line\r\nSecond line\r\n"
+    );
+    let patch = fs::read(dir.join("patch")).unwrap();
+    assert!(
+        patch.windows(2).any(|w| w == b"\r\n"),
+        "default base64 patch must retain decoded CRLF: {:?}",
+        String::from_utf8_lossy(&patch)
+    );
+
+    let quiet = env.run_mailinfo(
+        &dir,
+        &["--quiet", "mailinfo", "q.msg", "q.patch"],
+        mail.as_bytes(),
+    );
+    assert_success(&quiet);
+    assert!(quiet.stdout.is_empty());
+    assert!(quiet.stderr.is_empty());
+
+    let machine = env.run_mailinfo(
+        &dir,
+        &["--machine", "mailinfo", "m.msg", "m.patch"],
+        mail.as_bytes(),
+    );
+    assert_success(&machine);
+    assert!(machine.stderr.is_empty());
+    let stdout = String::from_utf8(machine.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "machine stdout:\n{stdout}");
+    let json: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["command"], "mailinfo");
+}
+
+#[test]
+fn am11_quoted_cr_mailinfo_invalid_config_no_write() {
+    let orig_msg = b"ORIGINAL MSG BYTES\x00\r\n";
+    let orig_patch = b"ORIGINAL PATCH BYTES\x00\r\n";
+
+    // 1. Invalid local config inside repo preserves <msg> and <patch> byte-for-byte.
+    let env = IsolatedMailinfoEnv::new();
+    let repo = env.init_repo("repo");
+    env.ok(&repo, &["config", "set", "mailinfo.quotedCr", "bogus"]);
+    fs::write(repo.join("msg"), orig_msg).unwrap();
+    fs::write(repo.join("patch"), orig_patch).unwrap();
+    let out = env.run_mailinfo(
+        &repo,
+        &["mailinfo", "msg", "patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_failure(&out, "mailinfo.quotedCr");
+    assert_eq!(fs::read(repo.join("msg")).unwrap(), orig_msg);
+    assert_eq!(fs::read(repo.join("patch")).unwrap(), orig_patch);
+
+    // 2. Invalid global config outside repo preserves <msg> and <patch> byte-for-byte.
+    let env2 = IsolatedMailinfoEnv::new();
+    let outside = env2.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    env2.ok(
+        &outside,
+        &["config", "set", "--global", "mailinfo.quotedCr", "warn"],
+    );
+    fs::write(outside.join("msg"), orig_msg).unwrap();
+    fs::write(outside.join("patch"), orig_patch).unwrap();
+    let out2 = env2.run_mailinfo(
+        &outside,
+        &["mailinfo", "msg", "patch"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert_failure(&out2, "mailinfo.quotedCr");
+    assert_eq!(fs::read(outside.join("msg")).unwrap(), orig_msg);
+    assert_eq!(fs::read(outside.join("patch")).unwrap(), orig_patch);
+}

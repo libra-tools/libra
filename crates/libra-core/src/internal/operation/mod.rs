@@ -26,9 +26,14 @@ pub use history::{
     operation_history_entry_from_row, operation_snapshot_rows,
 };
 pub use middleware::{
-    ClassificationError, MutationClass, OperationError, OperationFuture, OperationResult,
-    OperationTxn, ScopeLease, classify_command, current_operation_id,
-    held_worktree_scope_lease_matches, run_with_operation,
+    COMMIT_EDITOR_REENTRY_TOKEN_ENV, ClassificationError, CommitEditorReentryOutcome,
+    CommitEditorReentrySession, MutationClass, OperationError, OperationFuture, OperationResult,
+    OperationTxn, PostOperationPhase, ProcessLiveness, ReentryGuardRecord, ReentryGuardState,
+    ReentryProcessIdentity, ScopeLease, TEST_COMMIT_NESTED_WAIT_MS_ENV,
+    begin_commit_editor_reentry, capture_current_repo_reference_state, classify_command,
+    current_operation_id, current_process_identity, held_worktree_scope_lease_matches,
+    inspect_process_identity, is_nested_commit_editor_reentry, register_post_operation_phase,
+    resolve_commit_nested_wait_timeout, run_with_operation,
 };
 pub use reconcile::{ReconcileEngine, ReconcileError, ReconcileOutcome, RefConflict};
 pub use restore::{

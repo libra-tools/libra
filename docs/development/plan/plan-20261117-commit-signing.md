@@ -3337,7 +3337,7 @@
 ### Task CS-19c: amend notes 复制对非默认 `notes.rewriteMode` 警告并放弃（#777）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted` (2026-12-05 UTC)
 **Description:** 自 `CS-19` 拆出：`notes.rewriteMode` 为 `overwrite`、`ignore` 或 `cat_sort_uniq`（Git `notes-utils.c:108-118` 支持）时，Libra 不实现这些合并方式：输出警告 `notes.rewriteMode '<mode>' is not supported; notes not rewritten` 并放弃整个复制阶段，不改写 `notes` 表；差异登记 `COMPATIBILITY.md`。
 **Out of scope:** 默认 `concatenate` 复制（由 `CS-19` 承接）；多值与 glob（由 `CS-19b` 承接）；锁与基线比较（由 `CS-19a` 承接）。
 
@@ -3346,24 +3346,26 @@
 | 事实 | 证据 |
 |---|---|
 | Git 支持的 rewrite 模式 | `notes-utils.c:108-118,144` @ `6de20f6092` |
+| `notes::prepare_amend_notes_rewrite` 在第一阶段读取 `notes.rewriteMode`（默认 `concatenate`），任何非 `concatenate` 值输出 `notes.rewriteMode '<mode>' is not supported; notes not rewritten` 并跳过整个复制阶段，不改动 `notes` 表 | `src/command/notes.rs`, `src/command/commit.rs`, `tests/command/commit_test.rs` |
+| 2026-12-05 01:10:30 UTC 本地验收：`commit_amend_notes_rewrite_unsupported_modes` 1/1 PASS（SQLite 含全量 SNAP-Δ + pure-Redb PASS）；A 组 focused `commit_test` + `commit_editor_test` + `notes_test` 257/257 PASS；仓库内命令文档已同步（SHA-256：`docs/commands/commit.md`=`9c5176b9…`，`docs/commands/zh-CN/commit.md`=`a278a314…`，`docs/development/commands/commit.md`=`e71a7d9e…`）；`COMPATIBILITY.md` 与网站 `commit.en.md` 交由 Coordinator 收口 | Wave-Y `Y2` 本地验证（2026-12-05） |
 
 **夹具（FX-BASE 之外的差异化条件）:** 原提交在 `refs/notes/commits` 上有 note `n1`；无关提交带 note `m1`；新提交 OID（预先在独立副本上以固定日期求得）已有 note `t1`；`notes.rewriteRef=refs/notes/commits`；三个独立副本分别设 `notes.rewriteMode=overwrite`、`ignore`、`cat_sort_uniq`。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`notes.rewriteMode=overwrite` 时 `libra commit --amend -m x` 的 stderr 含 `notes.rewriteMode 'overwrite' is not supported`。
-- [ ] AC2：同一 amend 前后 SNAP-Δ 只含当前分支 ref 及其 reflog 与新提交对象的变化（⑨ `notes` 表全量行不变，`n1`、`m1`、`t1` 原样保留）。
-- [ ] AC3：`notes.rewriteMode=ignore` 时 amend 的 stderr 含 `notes.rewriteMode 'ignore' is not supported`。
-- [ ] AC4：同一 amend 前后 SNAP-Δ 只含当前分支 ref 及其 reflog 与新提交对象的变化。
-- [ ] AC5：`notes.rewriteMode=cat_sort_uniq` 时 amend 的 stderr 含 `notes.rewriteMode 'cat_sort_uniq' is not supported`。
-- [ ] AC6：同一 amend 前后 SNAP-Δ 只含当前分支 ref 及其 reflog 与新提交对象的变化。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`notes.rewriteMode=overwrite` 时 `libra commit --amend -m x` 的 stderr 含 `notes.rewriteMode 'overwrite' is not supported`。
+- [x] AC2：同一 amend 前后 SNAP-Δ 只含当前分支 ref 及其 reflog 与新提交对象的变化（⑨ `notes` 表全量行不变，`n1`、`m1`、`t1` 原样保留）。
+- [x] AC3：`notes.rewriteMode=ignore` 时 amend 的 stderr 含 `notes.rewriteMode 'ignore' is not supported`。
+- [x] AC4：同一 amend 前后 SNAP-Δ 只含当前分支 ref 及其 reflog 与新提交对象的变化。
+- [x] AC5：`notes.rewriteMode=cat_sort_uniq` 时 amend 的 stderr 含 `notes.rewriteMode 'cat_sort_uniq' is not supported`。
+- [x] AC6：同一 amend 前后 SNAP-Δ 只含当前分支 ref 及其 reflog 与新提交对象的变化。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。（仓库内 EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站待 Coordinator 收口）
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_amend_notes_rewrite_unsupported_modes)'`（V-2；new；覆盖 AC1–AC6）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_amend_notes_rewrite_unsupported_modes)'`（V-2；new；覆盖 AC1–AC6）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::notes_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::notes_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-08` 的 `T-2` 覆盖）
 **Dependencies:** `CS-19`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-08`）, `DEP-CS-07`
@@ -3384,7 +3386,7 @@
 ### Task CS-19b: amend notes 复制支持多值与 glob 形式的 `notes.rewriteRef`（#777）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted` (2026-12-05 UTC)
 **Description:** 自 `CS-19` 拆出：按 Git `notes-utils.c:120-126,178-184`，`notes.rewriteRef` 可配置多条值且每条可为 glob；复制时对每个匹配的 notes ref（glob 在 `notes` 表现有的 `notes_ref` 取值集合上展开）分别把原提交的 note 复制到新提交。
 **Out of scope:** 单 ref 语义与命名空间校验（由 `CS-19` 承接）；锁与基线比较（由 `CS-19a` 承接）。
 
@@ -3394,26 +3396,28 @@
 |---|---|
 | Git 对每条 `notes.rewriteRef` 展开 glob 并遍历所有 notes 树 | `notes-utils.c:120-126,178-184` @ `6de20f6092` |
 | Libra notes 以 blob 存储、映射写入 SQLite `notes` 表（`notes_ref`、`object`、`blob`，唯一键 `(notes_ref, object)`），不建立 `refs/notes/*` ref、notes 树或提交对象 | `src/internal/notes.rs:1-5,212,567-584`; `sql/migrations/2026061401_notes.sql:1-9` |
+| `notes::prepare_amend_notes_rewrite` 通过 `read_cascaded_config_values_strict` 读取多值 `notes.rewriteRef` 并以 `O(N*M)` DP glob 匹配器（支持 `*`/`?`/`[...]`）在 SQLite/Redb `notes` 表的 `notes_ref` 集合上展开并去重排序 | `src/command/notes.rs`, `src/command/commit.rs`, `tests/command/commit_test.rs` |
+| 2026-12-05 01:10:30 UTC 本地验收：`commit_amend_notes_rewrite_multi_and_glob` 1/1 PASS（SQLite 含全量 SNAP-Δ + pure-Redb PASS）+ 单测 `command::notes::tests` 2/2 PASS；A 组 focused `commit_test` + `commit_editor_test` + `notes_test` 257/257 PASS；仓库内命令文档已同步（SHA-256：`docs/commands/commit.md`=`9c5176b9…`，`docs/commands/zh-CN/commit.md`=`a278a314…`，`docs/development/commands/commit.md`=`e71a7d9e…`）；`COMPATIBILITY.md` 与网站 `commit.en.md` 交由 Coordinator 收口 | Wave-Y `Y2` 本地验证（2026-12-05） |
 
 **夹具（FX-BASE 之外的差异化条件）:** 原提交在 `refs/notes/commits` 上有 note `n1`、在 `refs/notes/review` 上有 note `r1`、在 `refs/notes/other` 上有 note `o1`；另有无关提交在 `refs/notes/commits` 上带 note `m1`。夹具一配置两条 `notes.rewriteRef`（`refs/notes/commits`、`refs/notes/review`）；夹具二配置一条 glob `refs/notes/*`。两夹具相互独立。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：夹具一中 `libra commit --amend -m x` 后新提交在 `refs/notes/commits` 上的 note 内容为 `n1`。
-- [ ] AC2：夹具一中新提交在 `refs/notes/review` 上的 note 内容为 `r1`。
-- [ ] AC3：夹具一中新提交在 `refs/notes/other` 上无 note。
-- [ ] AC4：夹具一 amend 前后 SNAP-Δ 只含：① 当前分支 ref、② 其 reflog、⑤ 新提交对象、⑨ `notes` 表新增两行 `(refs/notes/commits, <新提交>, <n1 的 blob>)` 与 `(refs/notes/review, <新提交>, <r1 的 blob>)`（`refs/notes/other` 的行、原 note 行与 `m1` 行不变）。
-- [ ] AC5：夹具二中 `libra commit --amend -m y` 后新提交在 `refs/notes/commits` 上的 note 内容为 `n1`。
-- [ ] AC6：夹具二中新提交在 `refs/notes/review` 上的 note 内容为 `r1`。
-- [ ] AC7：夹具二中新提交在 `refs/notes/other` 上的 note 内容为 `o1`。
-- [ ] AC8：夹具二 amend 前后 SNAP-Δ 只含：① 当前分支 ref、② 其 reflog、⑤ 新提交对象、⑨ `notes` 表为新提交新增三行（分别指向 `n1`、`r1`、`o1` 的 blob）（原 note 行与 `m1` 行不变）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：夹具一中 `libra commit --amend -m x` 后新提交在 `refs/notes/commits` 上的 note 内容为 `n1`。
+- [x] AC2：夹具一中新提交在 `refs/notes/review` 上的 note 内容为 `r1`。
+- [x] AC3：夹具一中新提交在 `refs/notes/other` 上无 note。
+- [x] AC4：夹具一 amend 前后 SNAP-Δ 只含：① 当前分支 ref、② 其 reflog、⑤ 新提交对象、⑨ `notes` 表新增两行 `(refs/notes/commits, <新提交>, <n1 的 blob>)` 与 `(refs/notes/review, <新提交>, <r1 的 blob>)`（`refs/notes/other` 的行、原 note 行与 `m1` 行不变）。
+- [x] AC5：夹具二中 `libra commit --amend -m y` 后新提交在 `refs/notes/commits` 上的 note 内容为 `n1`。
+- [x] AC6：夹具二中新提交在 `refs/notes/review` 上的 note 内容为 `r1`。
+- [x] AC7：夹具二中新提交在 `refs/notes/other` 上的 note 内容为 `o1`。
+- [x] AC8：夹具二 amend 前后 SNAP-Δ 只含：① 当前分支 ref、② 其 reflog、⑤ 新提交对象、⑨ `notes` 表为新提交新增三行（分别指向 `n1`、`r1`、`o1` 的 blob）（原 note 行与 `m1` 行不变）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。（仓库内 EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站待 Coordinator 收口）
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_amend_notes_rewrite_multi_and_glob)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_amend_notes_rewrite_multi_and_glob)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::notes_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::notes_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-08` 的 `T-2` 覆盖）
 **Dependencies:** `CS-19c`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-08`）, `DEP-CS-07`
@@ -3434,7 +3438,7 @@
 ### Task CS-19a: amend notes 复制阶段的锁序、持锁基线比较与失败语义（#777）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted` (2026-12-05 UTC)
 **Description:** 自 `CS-19` 拆出：第二阶段以非阻塞 try-acquire 严格按 `src/internal/operation/middleware.rs:389-398`「repository lease 先于 worktree lease」锁序取锁，与 `notes` 命令的全部写入共用同一 repository lease（`notes` 属 `command_may_mutate_shared_refs`，取锁失败报 `operation scope lease is already held`），第一阶段（写入新提交、推进 HEAD 之前）记录 `notes` 表中 `notes.rewriteRef` 对应 `notes_ref` 的全部行作为基线，第二阶段持锁后比较同一 `notes_ref` 的全部行，与基线不一致（含其它提交的 note 变化）即放弃，因而两阶段之间的任何同 ref notes 写入都会被检出；持锁期间 notes 写入被租约排斥；锁竞争或基线变化时输出 `warning: notes rewrite skipped` 并放弃复制，不影响已推进的 HEAD；operation-log 的 amend 条目不吸收第二阶段的 notes 变化。不把 `commit` 加入 `command_may_mutate_shared_refs`（`middleware.rs:125-154`），避免跨编辑器持锁影响 `REL-CS-05`。
 **Out of scope:** 复制语义与配置（由 `CS-19` 承接）。
 
@@ -3444,26 +3448,28 @@
 |---|---|
 | repository 先于 worktree 的锁序；`command_may_mutate_shared_refs` 不含 `commit` | `src/internal/operation/middleware.rs:125-154,389-398` |
 | `notes` 取 repository lease；租约忙时报 `LeaseBusy` | `src/internal/operation/middleware.rs:125-154,185-195` |
+| 第一阶段在写入新提交与推进 HEAD 前采集每个目标 `notes_ref` 全量行基线并通过 `register_post_operation_phase` 注册第二阶段回调；`run_with_persistent_operation` 在发布 amend op-log 并释放 DB/Redb 句柄与 worktree 租约后执行第二阶段，`ScopeLease::acquire_repository_then_worktree_nonblocking` 严格按 `repository -> worktree` 非阻塞取锁并持锁比对全量行基线，锁竞争或基线漂移时输出 `warning: notes rewrite skipped` 并放弃复制且不影响 HEAD | `crates/libra-core/src/internal/operation/middleware.rs`, `crates/libra-core/src/internal/operation/middleware/lease.rs`, `src/command/notes.rs`, `src/command/commit.rs`, `tests/command/commit_test.rs` |
+| 2026-12-05 01:10:30 UTC 本地验收：`commit_amend_notes_rewrite_contention` 1/1 PASS（SQLite 含全量 SNAP-Δ/SNAP-EQ/op-log 隔离 + pure-Redb PASS）；`libra-core` middleware 单测 38/38 PASS（SQLite + pure-Redb）；A 组 focused `commit_test` + `commit_editor_test` + `notes_test` 257/257 PASS；仓库内命令文档已同步（SHA-256：`docs/commands/commit.md`=`9c5176b9…`，`docs/commands/zh-CN/commit.md`=`a278a314…`，`docs/development/commands/commit.md`=`e71a7d9e…`）；`COMPATIBILITY.md` 与网站 `commit.en.md` 交由 Coordinator 收口 | Wave-Y `Y2` 本地验证（2026-12-05） |
 
 **夹具（FX-BASE 之外的差异化条件）:** 原提交在 `refs/notes/commits` 上有 note `n1`，另有两个无关提交各带 note `m1`、`m2`；`notes.rewriteRef=refs/notes/commits`；以测试钩子在第一阶段记录基线之后、第二阶段开始之前注入受控交错（持有 repository lease，或并发 `libra notes add` 给第三个提交加 note `m3`，同属 `refs/notes/commits`）；另以测试钩子使第二阶段在取得 repository lease 并完成基线比较之后、写入 `notes` 表之前暂停。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：第二阶段开始前 repository lease 被测试持有时，`libra commit --amend -m x` 的 stderr 含 `warning: notes rewrite skipped`。
-- [ ] AC2：同一场景 amend 前后 SNAP-Δ（① 当前分支 ref 变为本次 amend 生成的新提交、② 新增其 reflog 条目、⑤ 新增该提交对象；⑨ `notes` 表全量行不变）。
-- [ ] AC3：第一阶段记录基线之后、第二阶段开始之前并发 `libra notes add` 为第三个提交写入 note `m3`（同一 `refs/notes/commits`）时，`libra commit --amend -m y` 的 stderr 含 `warning: notes rewrite skipped`。
-- [ ] AC4：同一场景以并发 `notes add` 完成后、第二阶段开始前取得的快照 S_c 为基线，amend 结束时相对 S_c 为 SNAP-EQ（第二阶段未写入任何状态；⑦ 按统一口径；`n1`、`m1`、`m2`、`m3` 全部保留）。
-- [ ] AC5：第二阶段失败时 operation-log 中 amend 条目的 before/after 只包含 HEAD 与当前分支 ref 的变化。
-- [ ] AC6：第二阶段结束（成功或失败）后紧接的 `libra notes add` 立即成功（repository 与 worktree lease 均已释放）。
-- [ ] AC7：第二阶段暂停于完成基线比较之后、写入之前时，并发 `libra notes add` 以 stderr 含 `operation scope lease is already held` 的错误失败（竞争窗口内无并发 notes 写入）。
-- [ ] AC8：并发 `notes add` 改变基线的场景中，`libra commit --amend -m y` 结束后 HEAD 指向本次 amend 生成的新提交（退出码 0 为执行条件）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：第二阶段开始前 repository lease 被测试持有时，`libra commit --amend -m x` 的 stderr 含 `warning: notes rewrite skipped`。
+- [x] AC2：同一场景 amend 前后 SNAP-Δ（① 当前分支 ref 变为本次 amend 生成的新提交、② 新增其 reflog 条目、⑤ 新增该提交对象；⑨ `notes` 表全量行不变）。
+- [x] AC3：第一阶段记录基线之后、第二阶段开始之前并发 `libra notes add` 为第三个提交写入 note `m3`（同一 `refs/notes/commits`）时，`libra commit --amend -m y` 的 stderr 含 `warning: notes rewrite skipped`。
+- [x] AC4：同一场景以并发 `notes add` 完成后、第二阶段开始前取得的快照 S_c 为基线，amend 结束时相对 S_c 为 SNAP-EQ（第二阶段未写入任何状态；⑦ 按统一口径；`n1`、`m1`、`m2`、`m3` 全部保留）。
+- [x] AC5：第二阶段失败时 operation-log 中 amend 条目的 before/after 只包含 HEAD 与当前分支 ref 的变化。
+- [x] AC6：第二阶段结束（成功或失败）后紧接的 `libra notes add` 立即成功（repository 与 worktree lease 均已释放）。
+- [x] AC7：第二阶段暂停于完成基线比较之后、写入之前时，并发 `libra notes add` 以 stderr 含 `operation scope lease is already held` 的错误失败（竞争窗口内无并发 notes 写入）。
+- [x] AC8：并发 `notes add` 改变基线的场景中，`libra commit --amend -m y` 结束后 HEAD 指向本次 amend 生成的新提交（退出码 0 为执行条件）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。（仓库内 EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站待 Coordinator 收口）
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_amend_notes_rewrite_contention)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_amend_notes_rewrite_contention)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::notes_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::notes_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-08` 的 `T-2` 覆盖）
 **Dependencies:** `CS-19b`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-08`）, `DEP-CS-04`, `DEP-CS-07`
@@ -3539,7 +3545,7 @@
 ### Task CS-20: 修复 `libra commit --amend` 后索引状态残留导致后续 `checkout` 被阻塞（#779）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted` (2026-12-05 UTC)
 **Description:** 排查并修复 `commit --amend`（含 `-a --reset-author --amend`）完成后 index 条目或 stat 缓存与新 HEAD 不一致，导致紧接的 `libra checkout` / `libra switch` 误报已暂存修改并阻塞切换的问题；真实未暂存修改仍按既有安全检查拒绝。
 **Out of scope:** 修改 `checkout`/`switch` 的脏工作区检查契约。
 
@@ -3547,23 +3553,24 @@
 
 | 事实 | 证据 |
 |---|---|
-| amend 完成后未刷新 index 与新提交树及工作区 stat 的一致性 | `src/command/commit.rs:1538-1610` |
+| `commit.rs` 在 `run_pre_commit_hook` 完成后、构建提交树前重新加载并校验 live index（针对非 dry-run、非 partial-index 路径），消除 `pre-commit` 修改暂存区后写入提交树与磁盘索引不一致造成的残留脏状态，并验证 `--amend`（含 `-a --reset-author --amend --no-edit`）后索引与新 HEAD/工作区 stat 一致 | `src/command/commit.rs`, `tests/compat/commit_amend_no_edit_test.rs` |
+| 2026-12-05 01:10:30 UTC 本地验收：`compat_commit_amend_no_edit` 4/4 PASS（SQLite + pure-Redb，含 `amend_does_not_leave_index_dirty_for_checkout` AC1–AC5，真实未暂存修改保持 `LBR-CONFLICT-002`）+ `production_index_publish_census` 1/1 PASS（SQLite + pure-Redb）；仓库内命令文档已同步（SHA-256：`docs/commands/commit.md`=`9c5176b9…`，`docs/commands/zh-CN/commit.md`=`a278a314…`，`docs/development/commands/commit.md`=`e71a7d9e…`）；`COMPATIBILITY.md` 与网站 `commit.en.md` 交由 Coordinator 收口 | Wave-Y `Y2` 本地验证（2026-12-05） |
 
 **夹具（FX-BASE 之外的差异化条件）:** 分支 `other` 与当前分支在文件 `f` 上内容不同；amend 前修改并暂存 `g`；对照：在 `f` 上留有真实未暂存修改。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit -a --reset-author --amend --no-edit` 后 `libra status --porcelain` 输出为空。
-- [ ] AC2：`libra commit --amend -m x` 后 `libra status --porcelain` 输出为空。
-- [ ] AC3：AC1 之后紧接 `libra switch other` 成功。
-- [ ] AC4：AC2 之后紧接 `libra checkout other` 成功。
-- [ ] AC5：`f` 有真实未暂存修改时 `libra switch other` 失败，其稳定错误码与本卡改动前在同一夹具上实测的错误码相同（实测值写入用例常量）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit -a --reset-author --amend --no-edit` 后 `libra status --porcelain` 输出为空。
+- [x] AC2：`libra commit --amend -m x` 后 `libra status --porcelain` 输出为空。
+- [x] AC3：AC1 之后紧接 `libra switch other` 成功。
+- [x] AC4：AC2 之后紧接 `libra checkout other` 成功。
+- [x] AC5：`f` 有真实未暂存修改时 `libra switch other` 失败，其稳定错误码与本卡改动前在同一夹具上实测的错误码相同（实测值写入用例常量）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。（仓库内 EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站待 Coordinator 收口）
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test compat_commit_amend_no_edit -E 'test(=amend_does_not_leave_index_dirty_for_checkout)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V1 `source .env.test && cargo nextest run --test compat_commit_amend_no_edit -E 'test(=amend_does_not_leave_index_dirty_for_checkout)'`（V-2；new；覆盖 AC1–AC5）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test compat_commit_amend_no_edit`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test compat_commit_amend_no_edit`（V-3 共享回归组）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `REL-CS-08`, `DEP-CS-07`
@@ -3681,7 +3688,7 @@
 ### Task CS-22a: 对齐 `prepare-commit-msg` 参数与 Git 消息来源优先级，并登记 hooks 的 PD-08 边界（#767, #778）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted` (2026-12-05 UTC)
 **Description:** 按 Git `builtin/commit.c:800-908` 的 `hook_arg1/hook_arg2`，`-m`/`-F` 优先于 `--amend`（第二参数 `message`），`-t` 为 `template`，`--amend` 无消息选项时为 `commit` 与字面 `HEAD`；修正 `src/command/commit.rs:2615-2639` 中 `--amend` 优先且传父提交 OID 的偏差。同卡在 `COMPATIBILITY.md` hooks 行（`COMPATIBILITY.md:260`）登记 PD-08 边界：`#767`/`#778` 的上游用例把 hook 写入 `.git/hooks`，Libra 只执行 `.libra/hooks`（`prepare-commit-msg` 的调用与改写、`commit-msg` 的失败中止已由 `compat_libra_hooks_lifecycle` 覆盖），按 `intentionally-different` 收口；`--no-verify` 在 Libra 中是跳过全部 hooks 的完整逃生阀（Git 只跳过 `pre-commit` 与 `commit-msg`），该差异不在本计划改变，由 `DEFER-CS-09` 承接。原 `CS-22` 已撤回。
 **Out of scope:** `--no-verify` 对齐 Git（`DEFER-CS-09`）；执行 `.git/hooks` 或 `core.hooksPath`（`DEFER-CS-01`）。
 
@@ -3689,27 +3696,28 @@
 
 | 事实 | 证据 |
 |---|---|
-| Libra 在 `--amend` 时优先传 `commit <父 OID>` | `src/command/commit.rs:2615-2639` |
 | Git hook 参数 | `builtin/commit.c:800-908` @ `6de20f6092` |
-| `COMPATIBILITY.md` 规定仅执行 `.libra/hooks` | `COMPATIBILITY.md:260` |
+| `COMPATIBILITY.md` 规定仅执行 `.libra/hooks` | `COMPATIBILITY.md:294` |
 | `--no-verify` 被既有测试固定为跳过全部 hooks 的完整逃生阀 | `tests/compat/libra_hooks_lifecycle_test.rs:163-172` |
+| `prepare_commit_msg_hook_args` 已对齐 Git 优先级：`-m`/`-F`/`--fixup`/`--squash` -> `message`（优先于 `--amend`），`-t`/模板 -> `template`，`-C`/`-c` -> `commit <oid>`，`--amend` 无消息选项 -> `commit HEAD`（字面 `HEAD`），merge -> `merge` | `src/command/commit.rs`, `tests/command/commit_test.rs` |
+| 2026-12-05 01:10:30 UTC 本地验收：`commit_prepare_commit_msg_hook_args` 1/1 PASS（SQLite + pure-Redb）；A 组 focused `compat_libra_hooks_lifecycle` 8/8 PASS（SQLite + pure-Redb）；仓库内命令文档已同步（SHA-256：`docs/commands/commit.md`=`9c5176b9…`，`docs/commands/zh-CN/commit.md`=`a278a314…`，`docs/development/commands/commit.md`=`e71a7d9e…`）；`COMPATIBILITY.md` hooks 行与网站 `commit.en.md` 交由 Coordinator 收口 | Wave-Y `Y2` 本地验证（2026-12-05） |
 
 **夹具（FX-BASE 之外的差异化条件）:** `.libra/hooks/prepare-commit-msg` 为把全部参数写入测试文件的脚本。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit -m x` 时 `prepare-commit-msg` 的第二个参数为 `message`。
-- [ ] AC2：`echo y | libra commit -F -` 时第二个参数为 `message`。
-- [ ] AC3：`libra commit --amend -m z` 时第二个参数为 `message`。
-- [ ] AC4：`libra commit -t <tmpl>`（编辑器修改正文）时第二个参数为 `template`。
-- [ ] AC5：`libra commit --amend --no-edit` 时第二个参数为 `commit`。
-- [ ] AC6：同一调用的第三个参数为字面 `HEAD`（而非父提交 OID）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit -m x` 时 `prepare-commit-msg` 的第二个参数为 `message`。
+- [x] AC2：`echo y | libra commit -F -` 时第二个参数为 `message`。
+- [x] AC3：`libra commit --amend -m z` 时第二个参数为 `message`。
+- [x] AC4：`libra commit -t <tmpl>`（编辑器修改正文）时第二个参数为 `template`。
+- [x] AC5：`libra commit --amend --no-edit` 时第二个参数为 `commit`。
+- [x] AC6：同一调用的第三个参数为字面 `HEAD`（而非父提交 OID）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。（仓库内 EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站待 Coordinator 收口）
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_prepare_commit_msg_hook_args)'`（V-2；new；覆盖 AC1–AC6）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_prepare_commit_msg_hook_args)'`（V-2；new；覆盖 AC1–AC6）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test compat_libra_hooks_lifecycle`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test compat_libra_hooks_lifecycle`（V-3 共享回归组）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-21a`, `DEP-CS-07`
@@ -3730,7 +3738,7 @@
 ### Task CS-23: 解除编辑器内嵌套 `libra commit` 被操作锁阻塞的问题（#784）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted` (2026-12-05 UTC)
 **Description:** 按 `ADR-CS-04` 在 `Commands::Commit` 启动外部编辑器时签发受限单次重入令牌：只有 `commit` 子命令经原子单次认领后可在外层 `ScopeLease` 保护下写入，并登记不可复用进程身份，重复认领以 `commit editor reentry token already claimed` 失败、撤销后使用以 `commit editor reentry token is not active` 失败；编辑器退出时原子撤销未认领令牌。已认领后台嵌套 `commit` 的等待、超时终止与状态/op-log 隔离由 `CS-23a` 承接。
 **Out of scope:** 非编辑器场景的并发互斥策略（不改变）；`CS-23a` 的等待与终止。
 
@@ -3738,27 +3746,27 @@
 
 | 事实 | 证据 |
 |---|---|
-| 非 worktree 命令以非等待方式获取 `ScopeLease`，嵌套 commit 以 `operation scope lease is already held` 失败 | `src/internal/operation/middleware.rs:192-196,411-416`; `src/internal/operation/middleware/lease.rs:83,130-153` |
-| 外层录制 before/after ref 快照 | `src/internal/operation/middleware.rs:457,714` |
+| 按 `ADR-CS-04` 实现受限单次重入令牌状态机（`LIBRA_INTERNAL_COMMIT_EDITOR_REENTRY_TOKEN=<lease_id>:<nonce>` 仅通过 `EditorLaunchOptions.extra_env` 注入编辑器子进程；`commit-editor-reentry.lock` 跨进程互斥 + 原子 `commit-editor-reentry.json` + 跨 `SIGKILL` 独占 `commit-editor-nested.lock`；仅 `command_name == "commit"` 原子单次认领并登记 `pid + start_time + claim_id`；重入认领在 `run_with_persistent_operation` 顶部、打开 SQLite/Redb 句柄前线性化执行） | `crates/libra-core/src/internal/operation/middleware/lease.rs`, `crates/libra-core/src/internal/operation/middleware.rs`, `crates/libra-core/src/internal/operation/mod.rs`, `src/command/commit.rs`, `tests/command/commit_editor_test.rs` |
+| 2026-12-05 01:10:30 UTC 本地验收：`commit_nested_in_editor_reentry_token` 1/1 PASS（SQLite 含 AC7 SNAP-EQ + pure-Redb PASS，覆盖 AC1–AC8 含认领/撤销双顺序交错）；`libra-core` middleware 单测 38/38 PASS（SQLite + pure-Redb）；A 组 focused `commit_editor_test` + `commit_test` + `notes_test` 257/257 PASS；仓库内命令文档已同步（SHA-256：`docs/commands/commit.md`=`9c5176b9…`，`docs/commands/zh-CN/commit.md`=`a278a314…`，`docs/development/commands/commit.md`=`e71a7d9e…`）；`COMPATIBILITY.md` 与网站 `commit.en.md` 交由 Coordinator 收口 | Wave-Y `Y2` 本地验证（2026-12-05） |
 
 **夹具（FX-BASE 之外的差异化条件）:** `GIT_EDITOR` 为测试脚本，可在编辑期间执行嵌套命令、启动后台进程或在受控点暂停；认领与撤销通过测试钩子在两种先后顺序下交错。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：编辑器脚本内执行的 `libra commit -m nested`（另一已暂存变更）完成后、外层编辑器返回前，HEAD 指向该嵌套提交。
-- [ ] AC2：嵌套提交在 operation-log 中有独立条目。
-- [ ] AC3：两个编辑器内进程并发认领同一令牌时恰好产生一个嵌套提交。
-- [ ] AC4：AC3 中未认领成功的进程以 stderr 含 `commit editor reentry token already claimed` 的错误失败。
-- [ ] AC5：编辑器内执行的非 `commit` 写命令 `libra branch x` 以 stderr 含 `operation scope lease is already held` 的错误失败。
-- [ ] AC6：外层持锁期间外部（非编辑器子进程）`libra commit` 以 stderr 含 `operation scope lease is already held` 的错误失败。
-- [ ] AC7：编辑器退出后才启动的进程携带原令牌执行 `libra commit` 时以 stderr 含 `commit editor reentry token is not active` 的错误失败。
-- [ ] AC8：认领与撤销按两种先后顺序受控交错时，均不存在「嵌套写入成功但无认领与身份登记」的结果。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：编辑器脚本内执行的 `libra commit -m nested`（另一已暂存变更）完成后、外层编辑器返回前，HEAD 指向该嵌套提交。
+- [x] AC2：嵌套提交在 operation-log 中有独立条目。
+- [x] AC3：两个编辑器内进程并发认领同一令牌时恰好产生一个嵌套提交。
+- [x] AC4：AC3 中未认领成功的进程以 stderr 含 `commit editor reentry token already claimed` 的错误失败。
+- [x] AC5：编辑器内执行的非 `commit` 写命令 `libra branch x` 以 stderr 含 `operation scope lease is already held` 的错误失败。
+- [x] AC6：外层持锁期间外部（非编辑器子进程）`libra commit` 以 stderr 含 `operation scope lease is already held` 的错误失败。
+- [x] AC7：编辑器退出后才启动的进程携带原令牌执行 `libra commit` 时以 stderr 含 `commit editor reentry token is not active` 的错误失败。
+- [x] AC8：认领与撤销按两种先后顺序受控交错时，均不存在「嵌套写入成功但无认领与身份登记」的结果。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。（仓库内 EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站待 Coordinator 收口）
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_nested_in_editor_reentry_token)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_nested_in_editor_reentry_token)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-05` 的 `T-2` 覆盖）
 **Dependencies:** `CS-22a`, `DEP-CS-07`
@@ -3779,7 +3787,7 @@
 ### Task CS-23a: 外层 `commit` 有界等待、超时终止与进程身份安全（#784）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted` (2026-12-05 UTC)
 **Description:** 自 `CS-23` 拆出：按 `ADR-CS-04` 的竞态与进程身份合同，已认领嵌套 `commit` 仍在运行时外层在检查状态与释放 `ScopeLease` 前带界等待；超时后按登记的不可复用身份终止受控进程树并确认退出，期间持续持租；外层崩溃、PID 复用或终止失败时保持互斥。状态检查与 op-log 隔离由 `CS-23b` 承接。
 **Out of scope:** 令牌签发与认领（由 `CS-23` 承接）；嵌套变更检测与 op-log 隔离（由 `CS-23b` 承接）。
 
@@ -3787,26 +3795,27 @@
 
 | 事实 | 证据 |
 |---|---|
-| 外层在命令结束时录制 after 快照并释放租约，无嵌套等待 | `src/internal/operation/middleware.rs:411-416,714`; `src/internal/operation/middleware/lease.rs:83` |
+| `CommitEditorReentrySession::finish_after_editor` 实现有界等待（默认 30s；`LIBRA_TEST_COMMIT_NESTED_WAIT_MS` 仅在 `LIBRA_TEST=1` 时生效）、Linux `pidfd_open` + `/proc/<pid>/stat` `starttime` 无 TOCTOU 身份校验与受控进程树 `SIGTERM`→`SIGKILL` 终止及退出确认、`commit-editor-nested.lock` 跨外层 `SIGKILL` 互斥，以及 PID 复用/终止失败时的 `safety_lockout` 持久互斥守卫 | `crates/libra-core/src/internal/operation/middleware/lease.rs`, `crates/libra-core/src/internal/operation/middleware.rs`, `src/command/commit.rs`, `tests/command/commit_editor_test.rs` |
+| 2026-12-05 01:10:30 UTC 本地验收：`commit_nested_editor_wait_and_termination` 1/1 PASS（SQLite + pure-Redb，覆盖 AC1–AC8 含宿主机 PID 命名空间受控子进程树确认、`SIGKILL` 外层、PID 复用与终止失败互斥）+ `reentry_unit_tests` 2/2 PASS（含 `LIBRA_TEST=1` 守卫与 `starttime` 校验）；A 组 focused `commit_editor_test` + `commit_test` + `notes_test` 257/257 PASS；仓库内命令文档已同步（SHA-256：`docs/commands/commit.md`=`9c5176b9…`，`docs/commands/zh-CN/commit.md`=`a278a314…`，`docs/development/commands/commit.md`=`e71a7d9e…`）；`COMPATIBILITY.md` 与网站 `commit.en.md` 交由 Coordinator 收口 | Wave-Y `Y2` 本地验证（2026-12-05） |
 
 **夹具（FX-BASE 之外的差异化条件）:** 嵌套 `commit` 可在写入前受控暂停；等待时限通过测试环境变量 `LIBRA_TEST_COMMIT_NESTED_WAIT_MS` 缩短（仅在测试哨兵 `LIBRA_TEST=1` 时读取，生产环境忽略）；以测试钩子模拟外层被 SIGKILL、登记 PID 被其它进程复用与终止调用失败。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：已认领嵌套 `commit` 暂停期间，外层在其退出前不返回。
-- [ ] AC2：等待超时且嵌套进程仍存活时，外层在确认该受控进程树已退出之后才返回。
-- [ ] AC3：AC2 的外层以 stderr 含 `timed out waiting for nested commit` 的错误失败。
-- [ ] AC4：超时等待与终止期间外部并发 `libra commit` 以 stderr 含 `operation scope lease is already held` 的错误失败。
-- [ ] AC5：外层被 SIGKILL 而嵌套写入暂停时，外部并发 `libra commit` 在嵌套进程退出前以 stderr 含 `operation scope lease is already held` 的错误失败。
-- [ ] AC6：登记 PID 被其它进程复用时，该进程未收到终止信号。
-- [ ] AC7：AC6 场景中外部并发 `libra commit` 以 stderr 含 `operation scope lease is already held` 的错误失败。
-- [ ] AC8：终止调用失败时外部并发 `libra commit` 以 stderr 含 `operation scope lease is already held` 的错误失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：已认领嵌套 `commit` 暂停期间，外层在其退出前不返回。
+- [x] AC2：等待超时且嵌套进程仍存活时，外层在确认该受控进程树已退出之后才返回。
+- [x] AC3：AC2 的外层以 stderr 含 `timed out waiting for nested commit` 的错误失败。
+- [x] AC4：超时等待与终止期间外部并发 `libra commit` 以 stderr 含 `operation scope lease is already held` 的错误失败。
+- [x] AC5：外层被 SIGKILL 而嵌套写入暂停时，外部并发 `libra commit` 在嵌套进程退出前以 stderr 含 `operation scope lease is already held` 的错误失败。
+- [x] AC6：登记 PID 被其它进程复用时，该进程未收到终止信号。
+- [x] AC7：AC6 场景中外部并发 `libra commit` 以 stderr 含 `operation scope lease is already held` 的错误失败。
+- [x] AC8：终止调用失败时外部并发 `libra commit` 以 stderr 含 `operation scope lease is already held` 的错误失败。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。（仓库内 EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站待 Coordinator 收口）
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_nested_editor_wait_and_termination)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_nested_editor_wait_and_termination)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-05` 的 `T-2` 覆盖）
 **Dependencies:** `CS-23`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-05`）, `DEP-CS-07`
@@ -3827,7 +3836,7 @@
 ### Task CS-23b: 外层 `commit` 嵌套变更检测与 operation-log 隔离（#784）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted` (2026-12-05 UTC)
 **Description:** 自 `CS-23a` 拆出：确认嵌套进程退出后，外层在租约保护内检测 `HEAD`/refs/index/worktree 的嵌套变更；有变更则外层以 `LBR-CONFLICT-002` 中止，operation-log 收尾不覆盖、不回滚嵌套提交，外层条目不吸收嵌套 ref 变化，收尾完成前持续持租。本卡的失败路径以「嵌套提交完成、外层编辑器返回前」的快照 S_n 为 V-6 基线。
 **Out of scope:** 等待与终止（由 `CS-23a` 承接）。
 
@@ -3835,25 +3844,26 @@
 
 | 事实 | 证据 |
 |---|---|
-| 外层 before/after ref 快照录制点 | `src/internal/operation/middleware.rs:457,714` |
+| `capture_editor_repo_state` 在编辑器前后无锁只读采集 `HEAD`/全部 refs（经 `capture_current_repo_reference_state` 兼容 SQLite/Redb）、live/override index 与全部已跟踪工作区文件 SHA-256/权限；任意维度变化均使外层在持租下以 `CommitError::NestedEditorConflict`（`LBR-CONFLICT-002`）中止，保留嵌套提交及其独立 operation-log 条目，外层失败收尾保持 `pre_view_oid == post_view_oid` 不吸收嵌套 ref 变化且全程持租直至收尾完成 | `src/command/commit.rs`, `crates/libra-core/src/internal/operation/middleware.rs`, `tests/command/commit_editor_test.rs` |
+| 2026-12-05 01:10:30 UTC 本地验收：`commit_nested_editor_state_and_oplog_isolation` 1/1 PASS（SQLite 含相对 `S_n` 的全量 SNAP-EQ、`pre_view_oid == post_view_oid` 与 refs facet 校验 + pure-Redb PASS，覆盖 AC1–AC7）；A 组 focused `commit_editor_test` + `commit_test` + `notes_test` 257/257 PASS；仓库内命令文档已同步（SHA-256：`docs/commands/commit.md`=`9c5176b9…`，`docs/commands/zh-CN/commit.md`=`a278a314…`，`docs/development/commands/commit.md`=`e71a7d9e…`）；`COMPATIBILITY.md` 与网站 `commit.en.md` 交由 Coordinator 收口 | Wave-Y `Y2` 本地验证（2026-12-05） |
 
 **夹具（FX-BASE 之外的差异化条件）:** 三个相互独立的场景，测试钩子在嵌套动作完成后、外层编辑器返回前取快照 S_n：①ref 场景——嵌套 `libra commit` 只推进 HEAD；②index 场景——编辑器脚本不调用任何 Libra 写命令，直接把预先准备的索引文件字节（仅暂存一个已跟踪文件的修改）复制到 `.libra/index`，模拟外部工具改动（HEAD 与 refs 不变，不涉及 `CS-23` 的令牌）；③worktree 场景——编辑器脚本直接改写一个已跟踪文件（HEAD、refs 与索引不变）；另有组合场景（嵌套提交并额外改写工作区与索引）用于 operation-log 与并发检查；收尾阶段可受控暂停以注入并发写命令。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：ref 场景中外层 `libra commit` 以 `LBR-CONFLICT-002` 失败。
-- [ ] AC2：index 场景中外层 `libra commit` 以 `LBR-CONFLICT-002` 失败。
-- [ ] AC3：worktree 场景中外层 `libra commit` 以 `LBR-CONFLICT-002` 失败。
-- [ ] AC4：组合场景外层中止后的快照以 S_n 为基线 SNAP-EQ（⑦ 按统一口径，只允许外层 commit 自身已登记的 `running` operation 转为终态及其 journal 行；不得覆盖或回滚嵌套产生的 refs、索引与工作区变化）。
-- [ ] AC5：组合场景外层中止后嵌套提交的 operation-log 条目仍存在。
-- [ ] AC6：组合场景外层 operation-log 条目的 before/after 不含嵌套提交带来的 ref 变化。
-- [ ] AC7：外层收尾受控暂停期间外部并发 `libra commit` 以 stderr 含 `operation scope lease is already held` 的错误失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：ref 场景中外层 `libra commit` 以 `LBR-CONFLICT-002` 失败。
+- [x] AC2：index 场景中外层 `libra commit` 以 `LBR-CONFLICT-002` 失败。
+- [x] AC3：worktree 场景中外层 `libra commit` 以 `LBR-CONFLICT-002` 失败。
+- [x] AC4：组合场景外层中止后的快照以 S_n 为基线 SNAP-EQ（⑦ 按统一口径，只允许外层 commit 自身已登记的 `running` operation 转为终态及其 journal 行；不得覆盖或回滚嵌套产生的 refs、索引与工作区变化）。
+- [x] AC5：组合场景外层中止后嵌套提交的 operation-log 条目仍存在。
+- [x] AC6：组合场景外层 operation-log 条目的 before/after 不含嵌套提交带来的 ref 变化。
+- [x] AC7：外层收尾受控暂停期间外部并发 `libra commit` 以 stderr 含 `operation scope lease is already held` 的错误失败。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。（仓库内 EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站待 Coordinator 收口）
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_nested_editor_state_and_oplog_isolation)'`（V-2；new；覆盖 AC1–AC7）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_nested_editor_state_and_oplog_isolation)'`（V-2；new；覆盖 AC1–AC7）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-05` 的 `T-2` 覆盖）
 **Dependencies:** `CS-23a`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-05`）, `DEP-CS-07`

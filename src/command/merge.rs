@@ -6034,6 +6034,10 @@ async fn apply_fast_forward_merge(
     }
 
     // Only restore the working directory *after* the pointers have been updated.
+    // Suppress restore's own `Updated <n> path(s) from HEAD` stdout report so
+    // fast-forward `merge` and `pull` match Git's clean stdout contract (PL-12).
+    let mut restore_output = output.child_output_config();
+    restore_output.quiet = true;
     restore::execute_safe(
         RestoreArgs {
             overlay: false,
@@ -6051,7 +6055,7 @@ async fn apply_fast_forward_merge(
             pathspec_file_nul: false,
             no_progress: false,
         },
-        &output.child_output_config(),
+        &restore_output,
     )
     .await
     .map_err(|error| PullMergeError::Restore(error.to_string()))?;

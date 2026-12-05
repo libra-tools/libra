@@ -458,3 +458,146 @@ fn amend_date_matches_t7501_fix_date() {
         "AC7: commit object outside author/committer lines must be byte-identical"
     );
 }
+
+/// CS-20 AC1–AC5 (#779): `libra commit --amend` (including
+/// `-a --reset-author --amend --no-edit` and `--amend -m x`) must leave the
+/// index consistent with the new `HEAD` so `status --porcelain` is empty and
+/// an immediate `libra switch` / `libra checkout` to another branch succeeds,
+/// while a real unstaged edit on a conflicting path is still refused with the
+/// pre-existing stable error code.
+#[test]
+fn amend_does_not_leave_index_dirty_for_checkout() {
+    // Baseline error code measured on `switch.rs::plan_two_way_switch` for a
+    // conflicting local modification on `f` (`StableErrorCode::ConflictOperationBlocked`).
+    const EXPECTED_DIRTY_SWITCH_ERROR_CODE: &str = "LBR-CONFLICT-002";
+
+    fn setup_two_branch_repo() -> CliFixture {
+        let fixture = CliFixture::new();
+        fixture.init_repo();
+
+        fs::write(fixture.repo.join("f"), "base-f\n").expect("write f");
+        fs::write(fixture.repo.join("g"), "base-g\n").expect("write g");
+        fixture.success(&fixture.repo, &["add", "f", "g"]);
+        fixture.success(
+            &fixture.repo,
+            &["commit", "--no-gpg-sign", "--no-verify", "-m", "base"],
+        );
+
+        // Create branch `other` with different content in `f`.
+        fixture.success(&fixture.repo, &["switch", "-c", "other"]);
+        fs::write(fixture.repo.join("f"), "other-f\n").expect("write other f");
+        fixture.success(&fixture.repo, &["add", "f"]);
+        fixture.success(
+            &fixture.repo,
+            &["commit", "--no-gpg-sign", "--no-verify", "-m", "other f"],
+        );
+
+        // Return to `main` and make a commit changing `f` so `main` and `other`
+        // diverge on `f`.
+        fixture.success(&fixture.repo, &["switch", "main"]);
+        fs::write(fixture.repo.join("f"), "main-f\n").expect("write main f");
+        fixture.success(&fixture.repo, &["add", "f"]);
+        fixture.success(
+            &fixture.repo,
+            &["commit", "--no-gpg-sign", "--no-verify", "-m", "main f"],
+        );
+        fixture
+    }
+
+    // AC1 & AC3: modify & stage `g`, run `commit -a --reset-author --amend --no-edit`,
+    // then verify `status --porcelain` is empty and `switch other` succeeds.
+    let f1 = setup_two_branch_repo();
+    fs::write(f1.repo.join("g"), "amended-g-ac1\n").expect("modify g");
+    f1.success(&f1.repo, &["add", "g"]);
+    f1.success(
+        &f1.repo,
+        &[
+            "commit",
+            "-a",
+            "--reset-author",
+            "--amend",
+            "--no-edit",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    let status1 = stdout_trim(&f1.success(&f1.repo, &["status", "--porcelain"]));
+    assert!(
+        status1.is_empty(),
+        "AC1: status --porcelain must be empty after -a --reset-author --amend --no-edit, got:\n{status1}"
+    );
+    f1.success(&f1.repo, &["switch", "other"]);
+    assert_eq!(
+        fs::read_to_string(f1.repo.join("f")).expect("read f on other"),
+        "other-f\n",
+        "AC3: switch other must check out other's content for f"
+    );
+
+    // AC2 & AC4: modify & stage `g`, run `commit --amend -m x`, verify
+    // `status --porcelain` is empty and `checkout other` succeeds.
+    let f2 = setup_two_branch_repo();
+    fs::write(f2.repo.join("g"), "amended-g-ac2\n").expect("modify g");
+    f2.success(&f2.repo, &["add", "g"]);
+    f2.success(
+        &f2.repo,
+        &[
+            "commit",
+            "--amend",
+            "-m",
+            "x",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    let status2 = stdout_trim(&f2.success(&f2.repo, &["status", "--porcelain"]));
+    assert!(
+        status2.is_empty(),
+        "AC2: status --porcelain must be empty after --amend -m x, got:\n{status2}"
+    );
+    f2.success(&f2.repo, &["checkout", "other"]);
+    assert_eq!(
+        fs::read_to_string(f2.repo.join("f")).expect("read f after checkout other"),
+        "other-f\n",
+        "AC4: checkout other must check out other's content for f"
+    );
+
+    // AC5: real unstaged edit on conflicting file `f` must still fail
+    // `libra switch other` with the unchanged stable error code.
+    let f3 = setup_two_branch_repo();
+    fs::write(f3.repo.join("g"), "amended-g-ac5\n").expect("modify g");
+    f3.success(&f3.repo, &["add", "g"]);
+    f3.success(
+        &f3.repo,
+        &[
+            "commit",
+            "--amend",
+            "-m",
+            "x",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    fs::write(f3.repo.join("f"), "unstaged-dirty-f\n").expect("dirty f");
+    let switch_fail = f3
+        .command(&f3.repo, &["switch", "other"])
+        .env("LIBRA_ERROR_JSON", "1")
+        .output()
+        .expect("run switch other with dirty f");
+    assert!(
+        !switch_fail.status.success(),
+        "AC5: switch other must fail when f has a real unstaged modification"
+    );
+    let stderr_json = String::from_utf8_lossy(&switch_fail.stderr);
+    let json_line = stderr_json
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with('{'))
+        .unwrap_or_else(|| panic!("AC5: expected JSON error line in stderr:\n{stderr_json}"));
+    let parsed: serde_json::Value = serde_json::from_str(json_line)
+        .unwrap_or_else(|e| panic!("AC5: expected valid JSON error line ({e}):\n{stderr_json}"));
+    assert_eq!(
+        parsed["error_code"].as_str(),
+        Some(EXPECTED_DIRTY_SWITCH_ERROR_CODE),
+        "AC5: dirty switch stable error_code mismatch:\n{stderr_json}"
+    );
+}

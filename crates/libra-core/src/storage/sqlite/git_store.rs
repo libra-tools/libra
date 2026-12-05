@@ -3908,9 +3908,22 @@ impl GitStore for SqliteGitStore {
         notes_ref: &str,
         ops: &[NoteCasOp],
     ) -> StorageResult<NoteBatchOutcome> {
-        self.ensure_writable()?;
         validate_notes_ref(notes_ref)?;
-        for op in ops {
+        let multi: Vec<(String, NoteCasOp)> = ops
+            .iter()
+            .cloned()
+            .map(|op| (notes_ref.to_string(), op))
+            .collect();
+        self.apply_multi_ref_notes_cas_batch(&multi).await
+    }
+
+    async fn apply_multi_ref_notes_cas_batch(
+        &self,
+        ops: &[(String, NoteCasOp)],
+    ) -> StorageResult<NoteBatchOutcome> {
+        self.ensure_writable()?;
+        for (notes_ref, op) in ops {
+            validate_notes_ref(notes_ref)?;
             validate_note_cas_op(op)?;
         }
         if ops.is_empty() {
@@ -3924,7 +3937,7 @@ impl GitStore for SqliteGitStore {
         let txn = begin_write_transaction(&self.conn).await.map_err(|err| {
             map_sqlite_db_err(
                 DatabaseRole::Repository,
-                "begin apply_notes_cas_batch transaction",
+                "begin apply_multi_ref_notes_cas_batch transaction",
                 err,
             )
         })?;
@@ -3933,7 +3946,7 @@ impl GitStore for SqliteGitStore {
         let mut updated = 0usize;
         let mut deleted = 0usize;
 
-        for op in ops {
+        for (notes_ref, op) in ops {
             match op {
                 NoteCasOp::InsertIfAbsent { object, blob } => {
                     if let Some(actual) = find_note_blob_in_conn(&txn, notes_ref, object).await? {
@@ -3946,7 +3959,11 @@ impl GitStore for SqliteGitStore {
                     txn.execute_raw(Statement::from_sql_and_values(
                         backend,
                         "INSERT INTO notes (notes_ref, object, blob) VALUES (?, ?, ?)",
-                        [notes_ref.into(), object.clone().into(), blob.clone().into()],
+                        [
+                            notes_ref.clone().into(),
+                            object.clone().into(),
+                            blob.clone().into(),
+                        ],
                     ))
                     .await
                     .map_err(|err| {
@@ -3972,7 +3989,7 @@ impl GitStore for SqliteGitStore {
                         "UPDATE notes SET blob = ? WHERE notes_ref = ? AND object = ? AND blob = ?",
                         [
                             new_blob.clone().into(),
-                            notes_ref.into(),
+                            notes_ref.clone().into(),
                             object.clone().into(),
                             expected_blob.clone().into(),
                         ],
@@ -3999,7 +4016,7 @@ impl GitStore for SqliteGitStore {
                         backend,
                         "DELETE FROM notes WHERE notes_ref = ? AND object = ? AND blob = ?",
                         [
-                            notes_ref.into(),
+                            notes_ref.clone().into(),
                             object.clone().into(),
                             expected_blob.clone().into(),
                         ],
@@ -4016,7 +4033,7 @@ impl GitStore for SqliteGitStore {
         txn.commit().await.map_err(|err| {
             map_sqlite_db_err(
                 DatabaseRole::Repository,
-                "commit apply_notes_cas_batch transaction",
+                "commit apply_multi_ref_notes_cas_batch transaction",
                 err,
             )
         })?;

@@ -964,6 +964,7 @@ index {full_pre}..{full_post} 100644\n\
         libra::command::am::AmArgs {
             patches: vec![patch_path.to_string_lossy().into_owned()],
             continue_am: false,
+            retry: false,
             skip: false,
             abort: false,
             three_way: true,
@@ -971,9 +972,11 @@ index {full_pre}..{full_post} 100644\n\
             strip: None,
             context: None,
             directory: None,
+            no_quiet: false,
             signoff: false,
             no_signoff: false,
             whitespace: None,
+            quoted_cr: None,
         },
         &libra::utils::output::OutputConfig::default(),
     )

@@ -133,7 +133,9 @@ libra commit -t .libra/commit-template.txt
 通过创建新提交替换当前分支 tip。新提交拥有与被替换提交相同的父提交。不能 amend merge commits（有多个父提交的提交）。
 与 Git 一致，`--amend` 始终丢弃原提交的 `gpgsig` 头，仅在本次调用启用签名（`-S`、`commit.gpgSign=true` 或显式 `vault.signing=true`）时重新签名。`--amend --no-edit --date=<DATE>` 仅替换 author 时间与时区，保留原提交的 author 姓名与邮箱。
 当 index tree 与提交消息都未变化时，`--amend --no-edit` 仍会重写提交并刷新 committer metadata；
-不会打印成功但让 `HEAD` 保持不变。
+不会打印成功但让 `HEAD` 保持不变。`--amend` 完成后（含 `-a --reset-author --amend --no-edit`
+以及 `pre-commit` hook 暂存改动场景），索引与新 `HEAD` 保持一致，紧接的 `libra switch` /
+`libra checkout` 不会被残留索引状态误阻（冲突文件上的真实未暂存修改仍按既有安全检查拒绝）。
 启用 `agent.commit_trailer` 后，amend 继承被替换提交中仍授权的会话关联，
 也加入本次新符合条件的会话；`--amend --no-edit` 和 `--amend -m` 都会补入缺少的自动 trailer，旧提交
 原有的本地关联行不会删除。
@@ -228,7 +230,10 @@ libra commit --no-agent-trailer -m "仅保留本地关联"
 以 advisory 方式运行。所有 hook 都经过强制 workspace-only、禁网 sandbox。参数、
 解析顺序、输出行为与逃逸阀见[仓库 hooks](repository-hooks.md)。
 `commit-msg` hook 看不到随后自动加入的 agent trailer；conventional 校验在注入后
-检查提交主题。
+检查提交主题。`prepare-commit-msg` 的参数遵循 Git 消息来源优先级：显式 `-m`/`-F`/
+`--fixup`/`--squash` 传 `message`（优先于 `--amend`），`-t`/`commit.template` 传
+`template`，`-C`/`-c` 传 `commit <oid>`，无显式消息/模板的 `--amend` 传 `commit HEAD`
+（第三参数为字面 `HEAD` 而非父提交 OID），合并提交传 `merge`。
 
 ### `--dry-run`
 
@@ -562,7 +567,8 @@ cleanup 在该 fence 下重新核验精确候选 OID，并一直持有到 prune 
 - 支持 `--fixup` 和 `--squash`（autosquash 提交重组）
 - Vault signing 替代外部 keyring；`commit.gpgSign` 已生效，`user.signingkey` 仍由 vault 管理
 - 支持 `--cleanup=<mode>` 消息清理（`default` / `whitespace` / `strip` / `verbatim` / `scissors`），未给时回退到 `commit.cleanup` 配置，再回退到 `default`（打开编辑器时等同 `strip`，不经编辑器时等同 `whitespace`）。`whitespace` 去除行尾空白、首尾空行并合并连续空行为一行，同时保留全部注释行；`strip` 在此基础上按 `core.commentChar`（经 local → global → system 级联读取，默认 `#`）删除注释行（`core.commentChar=auto` 尚未实现）；`scissors` 在打开编辑器时插入以 `core.commentChar` 开头的 cut-line（`<commentChar> ------------------------ >8 ------------------------`），截断 cut-line 及其以下内容并保留其上注释行，不打开编辑器时（`-F`、`--no-edit` 含 `MERGE_MSG`/`SQUASH_MSG`）退化为 `whitespace` 并保留 cut-line 及以下内容。`commit.verbose` 配置可使 `-v` 成为默认
-- `libra commit --amend` 成功后，若配置了 `notes.rewriteRef`（无默认值）且 `notes.rewrite.amend` 未设为 `false`（默认 `true`），会将原提交在该 notes ref 上的 note 复制到新提交；目标提交已有 note 时按 Git 默认 `concatenate` 合并；`refs/notes/` 之外的 ref 会输出警告 `Refusing to rewrite notes in <ref> (outside of refs/notes/)` 并拒绝复制。
+- `libra commit --amend` 成功后，若配置了 `notes.rewriteRef`（无默认值，支持多值与 `refs/notes/*` 等 glob 展开）且 `notes.rewrite.amend` 未设为 `false`（默认 `true`），会在第二阶段将原提交在各匹配 notes ref 上的 note 复制到新提交；目标提交已有 note 时仅支持 Git 默认 `concatenate` 合并，非默认 `notes.rewriteMode`（如 `overwrite`/`ignore`/`cat_sort_uniq`）会输出 `notes.rewriteMode '<mode>' is not supported; notes not rewritten` 警告并放弃整个复制阶段；`refs/notes/` 之外的 ref 会输出警告 `Refusing to rewrite notes in <ref> (outside of refs/notes/)` 并拒绝复制。第二阶段在 amend 的 HEAD 推进、operation-log 落盘及工作区租约释放后执行，按「repository lease 先于 worktree lease」非阻塞取锁并在持锁后重验每个匹配 `notes_ref` 的完整基线，遇锁竞争或并发改动时输出 `warning: notes rewrite skipped` 并放弃复制，不影响已推进的 `HEAD` 与 amend 的 operation-log 条目。
+- 打开外部提交编辑器时，外层 `libra commit` 会向编辑器子进程签发绑定外层 `ScopeLease` 与编辑器生命周期的受限单次重入令牌（`LIBRA_INTERNAL_COMMIT_EDITOR_REENTRY_TOKEN`），仅允许嵌套 `libra commit` 原子认领一次（重复认领报 `commit editor reentry token already claimed`，撤销后使用报 `commit editor reentry token is not active`）；编辑器内其它写命令（如 `libra branch`）与外部并发写命令继续以 `operation scope lease is already held` 拒绝。编辑器退出后，外层原子撤销未认领令牌或对已认领嵌套 `commit` 带界等待（默认 30 秒），超时按不可复用进程身份终止受控进程树并确认退出后以 `timed out waiting for nested commit` 失败；外层崩溃、PID 复用或终止失败时保持互斥且不向无关进程发信号。若编辑期间 `HEAD`/refs、索引或已跟踪工作区文件发生变更，外层在持租状态下以 `LBR-CONFLICT-002` 中止，完整保留嵌套提交与其独立 operation-log 条目，且外层 operation-log 的 before/after 不吸收嵌套 ref 变化。
 - Change identity 仅写入 sidecar 投影（`change_identity`/`change_revision`）；Libra 不向 Git commit 写入 `change-id` header。已有 header 只用于导入兼容。
 - 支持 `-p`/`--patch` 与 `--interactive` 隔离临时索引交互暂存（`-i` 保持 `--include`）；其余仍延后的 D15 交互入口（`add -i`、`stash -p`）继续以 `LBR-UNSUPPORTED-001` 拒绝。
 

@@ -779,23 +779,6 @@ async fn test_pull_ff_only_diverged_remote_rejects_without_changing_head_or_work
     );
 }
 
-#[tokio::test]
-#[serial(cwd)]
-async fn test_pull_detached_head_returns_repo_exit_code() {
-    let repo = create_committed_repo_via_cli();
-    let _guard = ChangeDirGuard::new(repo.path());
-
-    let head = Head::current_commit().await.expect("repo should have HEAD");
-    Head::update(Head::Detached(head), None).await;
-
-    let output = run_libra_command(&["pull"], repo.path());
-    let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-
-    assert_eq!(output.status.code(), Some(128));
-    assert_eq!(report.error_code, "LBR-REPO-003");
-    assert!(stderr.contains("you are not currently on a branch"));
-}
-
 #[test]
 #[serial(env)]
 fn test_pull_quiet_suppresses_stdout() {
@@ -841,9 +824,10 @@ fn test_pull_human_output_reports_update_range_after_follow_up_fast_forward() {
     assert_cli_success(&output, "follow-up pull");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stdout.contains("From "),
-        "pull should include the fetched remote, stdout: {stdout}"
+        stderr.contains("From "),
+        "pull should report the fetched remote on stderr, stderr: {stderr}"
     );
     assert!(
         stdout.contains(&format!(
@@ -3116,6 +3100,816 @@ macro_rules! pull_refusal_gates {
             );
         }
     };
+    (
+        u,
+        names = [
+            $msg_fn:ident,
+            $code_fn:ident,
+            $exit_fn:ident,
+            $stdout_fn:ident,
+            $state_fn:ident,
+            $state_sentinel_fn:ident,
+            $json_fn:ident,
+            $machine_lines_fn:ident,
+            $machine_json_fn:ident
+        ],
+        setup = $setup:expr,
+        setup_sentinel = $setup_sentinel:expr,
+        sentinel_ref = $sentinel_ref:expr,
+        argv = $argv:expr,
+        msg = $msg:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(
+                first,
+                format!("error: {}", $msg),
+                "unexpected first stderr line:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(
+                second,
+                "Error-Code: LBR-CLI-002",
+                "unexpected second stderr line:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert_eq!(
+                out.status.code(),
+                Some(129),
+                "expected exit 129, stderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert!(
+                out.stdout.is_empty(),
+                "expected 0-byte stdout, got:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_fn() {
+            let (env, repo) = ($setup)();
+            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            let _out = env.run(&repo, $argv);
+            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            assert_eq!(
+                after, before,
+                "U-type refusal must leave repo state unchanged"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_sentinel_fn() {
+            let (env, repo) = ($setup_sentinel)();
+            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            let _out = env.run(&repo, $argv);
+            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            assert_eq!(
+                after, before,
+                "U-type refusal must leave sentinel ref and repo state unchanged"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let (env, repo) = ($setup)();
+            let mut json_argv = vec!["--json"];
+            json_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &json_argv);
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "invalid --json stderr ({e}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                },
+            );
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-CLI-002",
+                "category": "cli",
+                "exit_code": 129,
+                "severity": "error",
+                "message": $msg,
+            });
+            assert_eq!(parsed, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let (env, repo) = ($setup)();
+            let mut machine_argv = vec!["--machine"];
+            machine_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &machine_argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().count(),
+                1,
+                "expected single-line --machine stderr, got:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let (env, repo) = ($setup)();
+            let mut machine_argv = vec!["--machine"];
+            machine_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &machine_argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid --machine json ({e}): {stderr}"));
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-CLI-002",
+                "category": "cli",
+                "exit_code": 129,
+                "severity": "error",
+                "message": $msg,
+            });
+            assert_eq!(parsed, expected);
+        }
+    };
+    (
+        x,
+        names = [
+            $msg_fn:ident,
+            $code_fn:ident,
+            $exit_fn:ident,
+            $stdout_fn:ident,
+            $state_fn:ident,
+            $state_sentinel_fn:ident,
+            $json_fn:ident,
+            $machine_lines_fn:ident,
+            $machine_json_fn:ident,
+            $hint_fn:ident
+        ],
+        setup = $setup:expr,
+        setup_sentinel = $setup_sentinel:expr,
+        sentinel_ref = $sentinel_ref:expr,
+        argv = $argv:expr,
+        msg = $msg:expr,
+        hint = $hint:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(
+                first,
+                format!("error: {}", $msg),
+                "unexpected first stderr line:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(
+                second,
+                "Error-Code: LBR-UNSUPPORTED-001",
+                "unexpected second stderr line:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "expected exit 128, stderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert!(
+                out.stdout.is_empty(),
+                "expected 0-byte stdout, got:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_fn() {
+            let (env, repo) = ($setup)();
+            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            let _out = env.run(&repo, $argv);
+            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            assert_eq!(
+                after, before,
+                "X-type refusal must leave repo state unchanged"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_sentinel_fn() {
+            let (env, repo) = ($setup_sentinel)();
+            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            let _out = env.run(&repo, $argv);
+            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            assert_eq!(
+                after, before,
+                "X-type refusal must leave sentinel ref and repo state unchanged"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let (env, repo) = ($setup)();
+            let mut json_argv = vec!["--json"];
+            json_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &json_argv);
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "invalid --json stderr ({e}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                },
+            );
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-UNSUPPORTED-001",
+                "category": "internal",
+                "exit_code": 128,
+                "severity": "error",
+                "message": $msg,
+                "hints": [$hint],
+            });
+            assert_eq!(parsed, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let (env, repo) = ($setup)();
+            let mut machine_argv = vec!["--machine"];
+            machine_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &machine_argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().count(),
+                1,
+                "expected single-line --machine stderr, got:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let (env, repo) = ($setup)();
+            let mut machine_argv = vec!["--machine"];
+            machine_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &machine_argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid --machine json ({e}): {stderr}"));
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-UNSUPPORTED-001",
+                "category": "internal",
+                "exit_code": 128,
+                "severity": "error",
+                "message": $msg,
+                "hints": [$hint],
+            });
+            assert_eq!(parsed, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $hint_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let expected = format!("Hint: {}", $hint);
+            let matches = stderr.lines().filter(|line| *line == expected).count();
+            assert_eq!(
+                matches, 1,
+                "expected exactly one `{expected}` line in stderr:\n{stderr}"
+            );
+        }
+    };
+    (
+        s,
+        names = [
+            $msg_fn:ident,
+            $code_fn:ident,
+            $exit_fn:ident,
+            $stdout_fn:ident,
+            $state_fn:ident,
+            $state_sentinel_fn:ident,
+            $json_fn:ident,
+            $machine_lines_fn:ident,
+            $machine_json_fn:ident
+        ],
+        setup = $setup:expr,
+        setup_sentinel = $setup_sentinel:expr,
+        sentinel_ref = $sentinel_ref:expr,
+        argv = $argv:expr,
+        msg = $msg:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(
+                first,
+                format!("fatal: {}", $msg),
+                "unexpected first stderr line:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(
+                second,
+                "Error-Code: LBR-REPO-003",
+                "unexpected second stderr line:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "expected exit 128, stderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert!(
+                out.stdout.is_empty(),
+                "expected 0-byte stdout, got:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_fn() {
+            let (env, repo) = ($setup)();
+            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            let _out = env.run(&repo, $argv);
+            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            assert_eq!(
+                after, before,
+                "S-type refusal must leave repo state unchanged"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_sentinel_fn() {
+            let (env, repo) = ($setup_sentinel)();
+            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            let _out = env.run(&repo, $argv);
+            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            assert_eq!(
+                after, before,
+                "S-type refusal must leave sentinel ref and repo state unchanged"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let (env, repo) = ($setup)();
+            let mut json_argv = vec!["--json"];
+            json_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &json_argv);
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "invalid --json stderr ({e}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                },
+            );
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-REPO-003",
+                "category": "repo",
+                "exit_code": 128,
+                "severity": "fatal",
+                "message": $msg,
+            });
+            assert_eq!(parsed, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let (env, repo) = ($setup)();
+            let mut machine_argv = vec!["--machine"];
+            machine_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &machine_argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().count(),
+                1,
+                "expected single-line --machine stderr, got:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let (env, repo) = ($setup)();
+            let mut machine_argv = vec!["--machine"];
+            machine_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &machine_argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid --machine json ({e}): {stderr}"));
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-REPO-003",
+                "category": "repo",
+                "exit_code": 128,
+                "severity": "fatal",
+                "message": $msg,
+            });
+            assert_eq!(parsed, expected);
+        }
+    };
+    (
+        a,
+        names = [
+            $msg_fn:ident,
+            $code_fn:ident,
+            $exit_fn:ident,
+            $stdout_fn:ident,
+            $state_fn:ident,
+            $state_sentinel_fn:ident,
+            $json_fn:ident,
+            $machine_lines_fn:ident,
+            $machine_json_fn:ident
+        ],
+        setup = $setup:expr,
+        setup_sentinel = $setup_sentinel:expr,
+        sentinel_ref = $sentinel_ref:expr,
+        argv = $argv:expr,
+        msg = $msg:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr
+                .lines()
+                .take_while(|line| !line.starts_with("Error-Code:"))
+                .collect();
+            let expected: Vec<&str> = $msg.lines().collect();
+            assert_eq!(lines, expected, "unexpected A-type block in stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let matches = stderr
+                .lines()
+                .filter(|line| *line == "Error-Code: LBR-REPO-003")
+                .count();
+            assert_eq!(
+                matches, 1,
+                "expected exactly one `Error-Code: LBR-REPO-003` line in stderr:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "expected exit 128, stderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert!(
+                out.stdout.is_empty(),
+                "expected 0-byte stdout, got:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_fn() {
+            let (env, repo) = ($setup)();
+            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            let _out = env.run(&repo, $argv);
+            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            assert_eq!(
+                after, before,
+                "A-type refusal must leave repo state unchanged"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_sentinel_fn() {
+            let (env, repo) = ($setup_sentinel)();
+            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            let _out = env.run(&repo, $argv);
+            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            assert_eq!(
+                after, before,
+                "A-type refusal must leave sentinel ref and repo state unchanged"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let (env, repo) = ($setup)();
+            let mut json_argv = vec!["--json"];
+            json_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &json_argv);
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "invalid --json stderr ({e}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                },
+            );
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-REPO-003",
+                "category": "repo",
+                "exit_code": 128,
+                "severity": "error",
+                "message": $msg,
+            });
+            assert_eq!(parsed, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let (env, repo) = ($setup)();
+            let mut machine_argv = vec!["--machine"];
+            machine_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &machine_argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().count(),
+                1,
+                "expected single-line --machine stderr, got:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let (env, repo) = ($setup)();
+            let mut machine_argv = vec!["--machine"];
+            machine_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &machine_argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid --machine json ({e}): {stderr}"));
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-REPO-003",
+                "category": "repo",
+                "exit_code": 128,
+                "severity": "error",
+                "message": $msg,
+            });
+            assert_eq!(parsed, expected);
+        }
+    };
+    (
+        m,
+        names = [
+            $msg_fn:ident,
+            $code_fn:ident,
+            $exit_fn:ident,
+            $stdout_fn:ident,
+            $state_fn:ident,
+            $json_fn:ident,
+            $machine_lines_fn:ident,
+            $machine_json_fn:ident
+        ],
+        setup = $setup:expr,
+        argv = $argv:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let (env, repo, expected_msg) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(
+                first,
+                format!("error: {expected_msg}"),
+                "unexpected first stderr line:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let (env, repo, _expected_msg) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(
+                second,
+                "Error-Code: LBR-REPO-003",
+                "unexpected second stderr line:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let (env, repo, _expected_msg) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "expected exit 128, stderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let (env, repo, _expected_msg) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert!(
+                out.stdout.is_empty(),
+                "expected 0-byte stdout, got:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_fn() {
+            let (env, repo, _expected_msg) = ($setup)();
+            let before = pl_state_snapshot(&env, &repo, true, None);
+            let _out = env.run(&repo, $argv);
+            let after = pl_state_snapshot(&env, &repo, true, None);
+            assert_eq!(
+                after, before,
+                "M-type refusal must leave repo state unchanged"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let (env, repo, expected_msg) = ($setup)();
+            let mut json_argv = vec!["--json"];
+            json_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &json_argv);
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "invalid --json stderr ({e}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                },
+            );
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-REPO-003",
+                "category": "repo",
+                "exit_code": 128,
+                "severity": "error",
+                "message": expected_msg,
+                "details": { "phase": "merge" },
+            });
+            assert_eq!(parsed, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let (env, repo, _expected_msg) = ($setup)();
+            let mut machine_argv = vec!["--machine"];
+            machine_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &machine_argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().count(),
+                1,
+                "expected single-line --machine stderr, got:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let (env, repo, expected_msg) = ($setup)();
+            let mut machine_argv = vec!["--machine"];
+            machine_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &machine_argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid --machine json ({e}): {stderr}"));
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-REPO-003",
+                "category": "repo",
+                "exit_code": 128,
+                "severity": "error",
+                "message": expected_msg,
+                "details": { "phase": "merge" },
+            });
+            assert_eq!(parsed, expected);
+        }
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -3708,3 +4502,2583 @@ pull_refusal_gates!(
     msg = "cannot pull with rebase: You have unstaged changes.",
     hint = "Please commit or stash them."
 );
+
+// ---------------------------------------------------------------------------
+// PL-04: `--rebase[=<mode>]` / `-r[=<mode>]` value grammar
+// (Interactive mode is covered by the PL-13 test suite below.)
+// ---------------------------------------------------------------------------
+
+fn pl04_setup_f1_c2_sentinel() -> (PlEnv, PathBuf) {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(
+        &f1.repo,
+        &["fetch", ".", "refs/heads/side:refs/remotes/local/side"],
+    );
+    f1.env.ok(
+        &f1.repo,
+        &["rev-parse", "--verify", "refs/remotes/local/side"],
+    );
+    (f1.env, f1.repo)
+}
+
+#[test]
+fn pl04_rebase_true_rebases() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["pull", "--rebase=true", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl04_rebase_false_merges() {
+    let f1 = PlFixtureF1::new();
+    f1.env
+        .ok(&f1.repo, &["pull", "--rebase=false", ".", "side"]);
+    let line = f1
+        .env
+        .ok(&f1.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(line.split_whitespace().count(), 3, "line={line}");
+}
+
+#[test]
+fn pl04_rebase_empty_merges() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["pull", "--rebase=", ".", "side"]);
+    let line = f1
+        .env
+        .ok(&f1.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(line.split_whitespace().count(), 3, "line={line}");
+}
+
+#[test]
+fn pl04_rebase_uppercase_yes_rebases() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["pull", "--rebase=YES", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl04_rebase_off_merges() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["pull", "--rebase=off", ".", "side"]);
+    let line = f1
+        .env
+        .ok(&f1.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(line.split_whitespace().count(), 3, "line={line}");
+}
+
+#[test]
+fn pl04_last_rebase_wins() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(
+        &f1.repo,
+        &[
+            "pull",
+            "--no-rebase",
+            "--rebase=false",
+            "--rebase",
+            ".",
+            "side",
+        ],
+    );
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl04_last_no_rebase_wins() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(
+        &f1.repo,
+        &["pull", "--rebase=true", "--no-rebase", ".", "side"],
+    );
+    let line = f1
+        .env
+        .ok(&f1.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(line.split_whitespace().count(), 3, "line={line}");
+}
+
+#[test]
+fn pl04_short_rtrue_rebases() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["pull", "-rtrue", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+pull_refusal_gates!(
+    u,
+    names = [
+        pl04_invalid__msg,
+        pl04_invalid__code,
+        pl04_invalid__exit,
+        pl04_invalid__stdout,
+        pl04_invalid__state,
+        pl04_invalid__state_sentinel,
+        pl04_invalid__json,
+        pl04_invalid__machine_lines,
+        pl04_invalid__machine_json
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::new();
+        (f1.env, f1.repo)
+    },
+    setup_sentinel = pl04_setup_f1_c2_sentinel,
+    sentinel_ref = Some("refs/remotes/local/side"),
+    argv = &["pull", "--rebase=invalid", ".", "side"],
+    msg = "invalid value for '--rebase': 'invalid'"
+);
+
+pull_refusal_gates!(
+    x,
+    names = [
+        pl04_merges__msg,
+        pl04_merges__code,
+        pl04_merges__exit,
+        pl04_merges__stdout,
+        pl04_merges__state,
+        pl04_merges__state_sentinel,
+        pl04_merges__json,
+        pl04_merges__machine_lines,
+        pl04_merges__machine_json,
+        pl04_merges__hint
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::new();
+        (f1.env, f1.repo)
+    },
+    setup_sentinel = pl04_setup_f1_c2_sentinel,
+    sentinel_ref = Some("refs/remotes/local/side"),
+    argv = &["pull", "--rebase=merges", ".", "side"],
+    msg = "--rebase=merges (rebase-merges) is not supported by libra pull",
+    hint = "use --rebase for a linear replay, or --no-rebase to merge"
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn pl04_cfg_capital_merges__msg() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["config", "pull.rebase", "Merges"]);
+    let out = f1.env.run(&f1.repo, &["pull", ".", "side"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: bad config value 'Merges' for 'pull.rebase' (expected a Git boolean)",
+        "stderr:\n{stderr}"
+    );
+}
+
+pull_refusal_gates!(
+    r,
+    names = [
+        pl04_cfg_capital_merges__code,
+        pl04_cfg_capital_merges__exit,
+        pl04_cfg_capital_merges__stdout,
+        pl04_cfg_capital_merges__state
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::new();
+        f1.env.ok(&f1.repo, &["config", "pull.rebase", "Merges"]);
+        (f1.env, f1.repo)
+    },
+    argv = &["pull", ".", "side"],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn pl04_m__msg() {
+    let f1 = PlFixtureF1::new();
+    let out = f1.env.run(&f1.repo, &["pull", "--rebase=m", ".", "side"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: --rebase=m (rebase-merges) is not supported by libra pull",
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl04_preserve__msg() {
+    let f1 = PlFixtureF1::new();
+    let out = f1
+        .env
+        .run(&f1.repo, &["pull", "--rebase=preserve", ".", "side"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: invalid value for '--rebase': 'preserve'",
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl04_short_rv__msg() {
+    let f1 = PlFixtureF1::new();
+    let out = f1.env.run(&f1.repo, &["pull", "-rv", ".", "side"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: invalid value for '--rebase': 'v'",
+        "stderr:\n{stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PL-05: Unborn branch rebase-mode pull
+// ---------------------------------------------------------------------------
+
+fn pl05_setup_staged() -> (PlEnv, PathBuf, String) {
+    let f3 = PlFixtureF3::new();
+    fs::write(f3.child.join("staged-file"), "staged\n").expect("write staged-file");
+    f3.env.ok(&f3.child, &["add", "staged-file"]);
+    (f3.env, f3.child, f3.p1)
+}
+
+fn pl05_setup_staged_sentinel() -> (PlEnv, PathBuf) {
+    let f3 = PlFixtureF3::new();
+    f3.env.ok(
+        &f3.child,
+        &[
+            "fetch",
+            "../parent",
+            "refs/heads/main:refs/remotes/parent/main",
+        ],
+    );
+    f3.env.ok(
+        &f3.child,
+        &["rev-parse", "--verify", "refs/remotes/parent/main"],
+    );
+    fs::write(f3.child.join("staged-file"), "staged\n").expect("write staged-file");
+    f3.env.ok(&f3.child, &["add", "staged-file"]);
+    (f3.env, f3.child)
+}
+
+#[test]
+fn pl05_unborn_rebase_sets_head() {
+    let f3 = PlFixtureF3::new();
+    f3.env.ok(&f3.child, &["pull", "--rebase", "../parent"]);
+    assert_eq!(f3.env.ok(&f3.child, &["rev-parse", "HEAD"]), f3.p1);
+}
+
+#[test]
+fn pl05_unborn_rebase_checks_out_file() {
+    let f3 = PlFixtureF3::new();
+    f3.env.ok(&f3.child, &["pull", "--rebase", "../parent"]);
+    assert_eq!(
+        fs::read_to_string(f3.child.join("file")).expect("read checked out file"),
+        "one\n"
+    );
+}
+
+#[test]
+fn pl05_unborn_rebase_twice_keeps_head() {
+    let f3 = PlFixtureF3::new();
+    f3.env.ok(&f3.child, &["pull", "--rebase", "../parent"]);
+    f3.env.ok(&f3.child, &["pull", "--rebase", "../parent"]);
+    assert_eq!(f3.env.ok(&f3.child, &["rev-parse", "HEAD"]), f3.p1);
+}
+
+#[test]
+fn pl05_unborn_rebase_keeps_untracked() {
+    let f3 = PlFixtureF3::new();
+    fs::write(f3.child.join("zzz"), "local\n").expect("write untracked zzz");
+    f3.env.ok(&f3.child, &["pull", "--rebase", "../parent"]);
+    assert_eq!(
+        fs::read_to_string(f3.child.join("zzz")).expect("read zzz"),
+        "local\n"
+    );
+}
+
+#[test]
+fn pl05_unborn_rebase_json_old_commit_null() {
+    let f3 = PlFixtureF3::new();
+    let out = f3
+        .env
+        .run(&f3.child, &["--json", "pull", "--rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse pull --json stdout");
+    assert!(
+        parsed["data"]["merge"]["old_commit"].is_null(),
+        "expected data.merge.old_commit == null, got: {parsed}"
+    );
+}
+
+#[test]
+fn pl05_unborn_rebase_quiet_stdout_empty() {
+    let f3 = PlFixtureF3::new();
+    let out = f3
+        .env
+        .run(&f3.child, &["pull", "-q", "--rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn pl05_unborn_rebase_quiet_stderr_empty() {
+    let f3 = PlFixtureF3::new();
+    let out = f3
+        .env
+        .run(&f3.child, &["pull", "-q", "--rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pl05_unborn_rebase_quiet_rerun_stderr_empty() {
+    let f3 = PlFixtureF3::new();
+    f3.env
+        .ok(&f3.child, &["pull", "-q", "--rebase", "../parent"]);
+    let out = f3
+        .env
+        .run(&f3.child, &["pull", "-q", "--rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pl05_fetch_witness_control() {
+    let f3 = PlFixtureF3::new();
+    f3.env.ok(&f3.child, &["pull", "--rebase", "../parent"]);
+    let witness = f3.env.run(&f3.child, &["cat-file", "-e", &f3.p1]);
+    assert!(
+        witness.status.success(),
+        "expected fetched parent commit {} to exist in child",
+        f3.p1
+    );
+}
+
+pull_refusal_gates!(
+    s,
+    names = [
+        pl05_unborn_staged__msg,
+        pl05_unborn_staged__code,
+        pl05_unborn_staged__exit,
+        pl05_unborn_staged__stdout,
+        pl05_unborn_staged__state,
+        pl05_unborn_staged__state_sentinel,
+        pl05_unborn_staged__json,
+        pl05_unborn_staged__machine_lines,
+        pl05_unborn_staged__machine_json
+    ],
+    setup = || {
+        let (env, child, _) = pl05_setup_staged();
+        (env, child)
+    },
+    setup_sentinel = pl05_setup_staged_sentinel,
+    sentinel_ref = Some("refs/remotes/parent/main"),
+    argv = &["pull", "--rebase", "../parent"],
+    msg = "Updating an unborn branch with changes added to the index."
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn pl05_unborn_staged__no_fetch() {
+    let (env, child, p1) = pl05_setup_staged();
+    let _out = env.run(&child, &["pull", "--rebase", "../parent"]);
+    let witness = env.run(&child, &["cat-file", "-e", &p1]);
+    assert!(
+        !witness.status.success(),
+        "refused unborn pull --rebase must not fetch parent commit {p1}"
+    );
+}
+
+pull_refusal_gates!(
+    s,
+    names = [
+        pl05_unborn_staged_ff_only__msg,
+        pl05_unborn_staged_ff_only__code,
+        pl05_unborn_staged_ff_only__exit,
+        pl05_unborn_staged_ff_only__stdout,
+        pl05_unborn_staged_ff_only__state,
+        pl05_unborn_staged_ff_only__state_sentinel,
+        pl05_unborn_staged_ff_only__json,
+        pl05_unborn_staged_ff_only__machine_lines,
+        pl05_unborn_staged_ff_only__machine_json
+    ],
+    setup = || {
+        let (env, child, _) = pl05_setup_staged();
+        (env, child)
+    },
+    setup_sentinel = pl05_setup_staged_sentinel,
+    sentinel_ref = Some("refs/remotes/parent/main"),
+    argv = &["pull", "--rebase", "--ff-only", "../parent"],
+    msg = "Updating an unborn branch with changes added to the index."
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn pl05_unborn_staged_ff_only__no_fetch() {
+    let (env, child, p1) = pl05_setup_staged();
+    let _out = env.run(&child, &["pull", "--rebase", "--ff-only", "../parent"]);
+    let witness = env.run(&child, &["cat-file", "-e", &p1]);
+    assert!(
+        !witness.status.success(),
+        "refused unborn pull --rebase --ff-only must not fetch parent commit {p1}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PL-06: Pull human output channels
+// ---------------------------------------------------------------------------
+
+fn is_restore_report_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("Updated ") else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix(" path(s) from HEAD") else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn pl06_setup_f2_ff() -> (PlFixtureF2, String) {
+    let f2 = PlFixtureF2::new();
+    let m3 = f2.env.commit(&f2.up, "m3.txt", "m3\n", "m3");
+    (f2, m3)
+}
+
+#[test]
+fn pl06_ff_stderr_first_line_from() {
+    let (f2, _m3) = pl06_setup_f2_ff();
+    let out = f2.env.run(&f2.d, &["pull"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().next().unwrap_or("").starts_with("From "),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn pl06_ff_stderr_ref_update_line() {
+    let (f2, m3) = pl06_setup_f2_ff();
+    let out = f2.env.run(&f2.d, &["pull"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().nth(1).unwrap_or(""),
+        format!("   {}..{}  origin/main", &f2.m2[..7], &m3[..7]),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn pl06_ff_stdout_rendered_lines() {
+    let (f2, m3) = pl06_setup_f2_ff();
+    let out = f2.env.run(&f2.d, &["pull"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let rendered: Vec<&str> = stdout
+        .lines()
+        .filter(|line| !is_restore_report_line(line))
+        .collect();
+    assert_eq!(
+        rendered,
+        vec![
+            format!("Updating {}..{}", &f2.m2[..7], &m3[..7]),
+            "Fast-forward".to_string(),
+            " 1 file changed".to_string(),
+        ],
+        "stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn pl06_rebase_stdout_empty() {
+    let (f2, _m3) = pl06_setup_f2_ff();
+    let _local = f2.env.commit(&f2.d, "local.txt", "local\n", "local");
+    let out = f2.env.run(&f2.d, &["pull", "--rebase"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout on rebase pull, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn pl06_rebase_stderr_summary_last_line() {
+    let (f2, _m3) = pl06_setup_f2_ff();
+    let local = f2.env.commit(&f2.d, "local.txt", "local\n", "local");
+    let out = f2.env.run(&f2.d, &["pull", "--rebase"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let new_head = f2.env.ok(&f2.d, &["rev-parse", "HEAD"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().last().unwrap_or(""),
+        format!(
+            "Successfully rebased 1 commit onto 'origin/main' ({}..{}).",
+            &local[..7],
+            &new_head[..7]
+        ),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn pl06_initial_pull_rendered_stdout_empty() {
+    let f3 = PlFixtureF3::new();
+    let out = f3.env.run(&f3.child, &["pull", "--no-rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let rendered: Vec<&str> = stdout
+        .lines()
+        .filter(|line| !is_restore_report_line(line))
+        .collect();
+    assert!(rendered.is_empty(), "stdout:\n{stdout}");
+}
+
+#[test]
+fn pl06_initial_pull_stderr_from() {
+    let f3 = PlFixtureF3::new();
+    let out = f3.env.run(&f3.child, &["pull", "--no-rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().next().unwrap_or("").starts_with("From "),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn pl06_json_ff_stderr_empty() {
+    let (f2, _m3) = pl06_setup_f2_ff();
+    let out = f2.env.run(&f2.d, &["--json", "pull"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PL-07: `-v` / `-q` ordering semantics
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pl07_verbose_no_rebase_reports_on_stderr() {
+    let f3 = PlFixtureF3::new();
+    let out = f3
+        .env
+        .run(&f3.child, &["pull", "-v", "--no-rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().next().unwrap_or("").starts_with("From "),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn pl07_verbose_rebase_reports_on_stderr() {
+    let f3 = PlFixtureF3::new();
+    let out = f3
+        .env
+        .run(&f3.child, &["pull", "-v", "--rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().next().unwrap_or("").starts_with("From "),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn pl07_v_then_q_stdout_empty() {
+    let f3 = PlFixtureF3::new();
+    let out = f3
+        .env
+        .run(&f3.child, &["pull", "-v", "-q", "--no-rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn pl07_v_then_q_stderr_empty() {
+    let f3 = PlFixtureF3::new();
+    let out = f3
+        .env
+        .run(&f3.child, &["pull", "-v", "-q", "--no-rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pl07_q_then_v_reports_on_stderr() {
+    let f3 = PlFixtureF3::new();
+    let out = f3
+        .env
+        .run(&f3.child, &["pull", "-q", "-v", "--no-rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().next().unwrap_or("").starts_with("From "),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn pl07_bundle_qv_reports_on_stderr() {
+    let f3 = PlFixtureF3::new();
+    let out = f3
+        .env
+        .run(&f3.child, &["pull", "-qv", "--no-rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().next().unwrap_or("").starts_with("From "),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn pl07_bundle_vq_stderr_empty() {
+    let f3 = PlFixtureF3::new();
+    let out = f3
+        .env
+        .run(&f3.child, &["pull", "-vq", "--no-rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pl07_help_lists_verbose() {
+    let f3 = PlFixtureF3::new();
+    let out = f3.env.run(&f3.child, &["pull", "--help"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("-v, --verbose"),
+        "expected `-v, --verbose` in pull --help:\n{stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PL-08: `--log[=<n>]` / `--no-log` and `merge.log` (Fixture F4)
+// ---------------------------------------------------------------------------
+
+struct PlFixtureF4 {
+    env: PlEnv,
+    repo: PathBuf,
+    side_tip: String,
+}
+
+impl PlFixtureF4 {
+    fn new() -> Self {
+        let env = PlEnv::new();
+        let repo = env.root.join("f4");
+        env.init_repo(&repo);
+        let _initial = env.commit(&repo, "afile", "original\n", "initial");
+        env.ok(&repo, &["branch", "side"]);
+        env.ok(&repo, &["switch", "side"]);
+        let _s1 = env.commit(&repo, "s1.txt", "second\n", "second commit");
+        let side_tip = env.commit(&repo, "s2.txt", "dollar\n", "do not clobber $Dollar signs");
+        env.ok(&repo, &["tag", "t-up"]);
+        env.ok(&repo, &["switch", "main"]);
+        let _b = env.commit(&repo, "bfile", "b\n", "add bfile");
+        Self {
+            env,
+            repo,
+            side_tip,
+        }
+    }
+}
+
+fn pl_head_commit_message(env: &PlEnv, repo: &Path) -> String {
+    let out = env.run(repo, &["cat-file", "-p", "HEAD"]);
+    assert!(
+        out.status.success(),
+        "cat-file -p HEAD failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = String::from_utf8_lossy(&out.stdout);
+    raw.split_once("\n\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default()
+}
+
+fn pl08_setup_f4_sentinel() -> (PlEnv, PathBuf) {
+    let f4 = PlFixtureF4::new();
+    f4.env.ok(
+        &f4.repo,
+        &["fetch", ".", "refs/heads/side:refs/remotes/local/side"],
+    );
+    f4.env.ok(
+        &f4.repo,
+        &["rev-parse", "--verify", "refs/remotes/local/side"],
+    );
+    (f4.env, f4.repo)
+}
+
+#[test]
+fn pl08_log_full() {
+    let f4 = PlFixtureF4::new();
+    f4.env
+        .ok(&f4.repo, &["pull", "--no-rebase", "--log", ".", "side"]);
+    let msg = pl_head_commit_message(&f4.env, &f4.repo);
+    assert!(
+        msg.lines().any(|l| l == "  second commit"),
+        "commit message:\n{msg}"
+    );
+}
+
+#[test]
+fn pl08_log_one_keeps_newest() {
+    let f4 = PlFixtureF4::new();
+    f4.env
+        .ok(&f4.repo, &["pull", "--no-rebase", "--log=1", ".", "side"]);
+    let msg = pl_head_commit_message(&f4.env, &f4.repo);
+    assert!(
+        msg.lines().any(|l| l == "  do not clobber $Dollar signs"),
+        "commit message:\n{msg}"
+    );
+}
+
+#[test]
+fn pl08_log_one_drops_older() {
+    let f4 = PlFixtureF4::new();
+    f4.env
+        .ok(&f4.repo, &["pull", "--no-rebase", "--log=1", ".", "side"]);
+    let msg = pl_head_commit_message(&f4.env, &f4.repo);
+    assert!(!msg.contains("second commit"), "commit message:\n{msg}");
+}
+
+#[test]
+fn pl08_log_then_no_log() {
+    let f4 = PlFixtureF4::new();
+    f4.env.ok(
+        &f4.repo,
+        &["pull", "--no-rebase", "--log", "--no-log", ".", "side"],
+    );
+    let msg = pl_head_commit_message(&f4.env, &f4.repo);
+    assert!(!msg.contains("second commit"), "commit message:\n{msg}");
+}
+
+#[test]
+fn pl08_no_log_then_log() {
+    let f4 = PlFixtureF4::new();
+    f4.env.ok(
+        &f4.repo,
+        &["pull", "--no-rebase", "--no-log", "--log", ".", "side"],
+    );
+    let msg = pl_head_commit_message(&f4.env, &f4.repo);
+    assert!(
+        msg.lines().any(|l| l == "  second commit"),
+        "commit message:\n{msg}"
+    );
+}
+
+#[test]
+fn pl08_cfg_merge_log() {
+    let f4 = PlFixtureF4::new();
+    f4.env.ok(&f4.repo, &["config", "merge.log", "true"]);
+    f4.env.ok(&f4.repo, &["pull", "--no-rebase", ".", "side"]);
+    let msg = pl_head_commit_message(&f4.env, &f4.repo);
+    assert!(
+        msg.lines().any(|l| l == "  second commit"),
+        "commit message:\n{msg}"
+    );
+}
+
+#[test]
+fn pl08_cfg_merge_log_no_log() {
+    let f4 = PlFixtureF4::new();
+    f4.env.ok(&f4.repo, &["config", "merge.log", "true"]);
+    f4.env
+        .ok(&f4.repo, &["pull", "--no-rebase", "--no-log", ".", "side"]);
+    let msg = pl_head_commit_message(&f4.env, &f4.repo);
+    assert!(!msg.contains("second commit"), "commit message:\n{msg}");
+}
+
+#[test]
+fn pl08_log_zero() {
+    let f4 = PlFixtureF4::new();
+    f4.env
+        .ok(&f4.repo, &["pull", "--no-rebase", "--log=0", ".", "side"]);
+    let msg = pl_head_commit_message(&f4.env, &f4.repo);
+    assert!(!msg.contains("second commit"), "commit message:\n{msg}");
+}
+
+#[test]
+fn pl08_log_negative() {
+    let f4 = PlFixtureF4::new();
+    f4.env
+        .ok(&f4.repo, &["pull", "--no-rebase", "--log=-1", ".", "side"]);
+    let msg = pl_head_commit_message(&f4.env, &f4.repo);
+    assert!(!msg.contains("second commit"), "commit message:\n{msg}");
+}
+
+#[test]
+fn pl08_log_k_suffix() {
+    let f4 = PlFixtureF4::new();
+    f4.env
+        .ok(&f4.repo, &["pull", "--no-rebase", "--log=1k", ".", "side"]);
+    let msg = pl_head_commit_message(&f4.env, &f4.repo);
+    assert!(
+        msg.lines().any(|l| l == "  second commit"),
+        "commit message:\n{msg}"
+    );
+}
+
+#[test]
+fn pl08_rebase_ignores_log() {
+    let f4 = PlFixtureF4::new();
+    f4.env
+        .ok(&f4.repo, &["pull", "--rebase", "--log", ".", "side"]);
+    assert_eq!(f4.env.ok(&f4.repo, &["rev-parse", "HEAD~1"]), f4.side_tip);
+}
+
+pull_refusal_gates!(
+    u,
+    names = [
+        pl08_log_invalid__msg,
+        pl08_log_invalid__code,
+        pl08_log_invalid__exit,
+        pl08_log_invalid__stdout,
+        pl08_log_invalid__state,
+        pl08_log_invalid__state_sentinel,
+        pl08_log_invalid__json,
+        pl08_log_invalid__machine_lines,
+        pl08_log_invalid__machine_json
+    ],
+    setup = || {
+        let f4 = PlFixtureF4::new();
+        (f4.env, f4.repo)
+    },
+    setup_sentinel = pl08_setup_f4_sentinel,
+    sentinel_ref = Some("refs/remotes/local/side"),
+    argv = &["pull", "--no-rebase", "--log=x", ".", "side"],
+    msg = "option `log' expects an integer value with an optional k/m/g suffix"
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn pl08_cfg_merge_log_invalid__msg() {
+    let f4 = PlFixtureF4::new();
+    f4.env.ok(&f4.repo, &["config", "merge.log", "bogus"]);
+    let out = f4.env.run(&f4.repo, &["pull", "--no-rebase", ".", "side"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: bad config value 'bogus' for 'merge.log' (expected a boolean or non-negative integer)",
+        "stderr:\n{stderr}"
+    );
+}
+
+pull_refusal_gates!(
+    r,
+    names = [
+        pl08_cfg_merge_log_invalid__code,
+        pl08_cfg_merge_log_invalid__exit,
+        pl08_cfg_merge_log_invalid__stdout,
+        pl08_cfg_merge_log_invalid__state
+    ],
+    setup = || {
+        let f4 = PlFixtureF4::new();
+        f4.env.ok(&f4.repo, &["config", "merge.log", "bogus"]);
+        (f4.env, f4.repo)
+    },
+    argv = &["pull", "--no-rebase", ".", "side"],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn pl08_cfg_merge_log_invalid_with_no_log__exit() {
+    let f4 = PlFixtureF4::new();
+    f4.env.ok(&f4.repo, &["config", "merge.log", "bogus"]);
+    let out = f4
+        .env
+        .run(&f4.repo, &["pull", "--no-rebase", "--no-log", ".", "side"]);
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl08_cfg_merge_log_read_failure__code() {
+    let f4 = PlFixtureF4::new();
+    let out = f4.env.run_with_env(
+        &f4.repo,
+        &["pull", "--no-rebase", ".", "side"],
+        &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "merge.log")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| *l == "Error-Code: LBR-IO-001")
+            .count(),
+        1,
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl08_cfg_merge_log_read_failure__exit() {
+    let f4 = PlFixtureF4::new();
+    let out = f4.env.run_with_env(
+        &f4.repo,
+        &["pull", "--no-rebase", ".", "side"],
+        &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "merge.log")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl08_cfg_merge_log_read_failure__msg() {
+    let f4 = PlFixtureF4::new();
+    let out = f4.env.run_with_env(
+        &f4.repo,
+        &["pull", "--no-rebase", ".", "side"],
+        &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "merge.log")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "fatal: failed to read config 'merge.log': injected failpoint",
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn pl08_cfg_read_failpoint_control() {
+    let f4 = PlFixtureF4::new();
+    let out = f4.env.run_with_env(
+        &f4.repo,
+        &["pull", "--no-rebase", ".", "side"],
+        &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "unused.key")],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = f4
+        .env
+        .ok(&f4.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(line.split_whitespace().count(), 3, "line={line}");
+}
+
+#[test]
+fn pl08_cfg_merge_log_invalid_rebase_ok() {
+    let f4 = PlFixtureF4::new();
+    f4.env.ok(&f4.repo, &["config", "merge.log", "bogus"]);
+    f4.env.ok(&f4.repo, &["pull", "--rebase", ".", "side"]);
+    assert_eq!(f4.env.ok(&f4.repo, &["rev-parse", "HEAD~1"]), f4.side_tip);
+}
+
+// ---------------------------------------------------------------------------
+// PL-09: `--verify-signatures` / `--no-verify-signatures` & `merge.verifySignatures`
+// (Fixture F5)
+// ---------------------------------------------------------------------------
+
+struct PlFixtureF5 {
+    env: PlEnv,
+    repo: PathBuf,
+    c0: String,
+    c1: String,
+    s1: String,
+    s1x: String,
+}
+
+impl PlFixtureF5 {
+    fn new() -> Self {
+        let env = PlEnv::new();
+        let repo = env.root.join("f5");
+        fs::create_dir_all(&repo).expect("create f5 repo dir");
+        env.ok(&repo, &["init"]);
+        env.ok(&repo, &["config", "user.name", "PL Tester"]);
+        env.ok(&repo, &["config", "user.email", "pl@example.test"]);
+        env.ok(&repo, &["config", "vault.signing", "true"]);
+
+        let c0 = env.commit(&repo, "c0.c", "c0\n", "c0");
+        env.ok(&repo, &["branch", "side"]);
+        env.ok(&repo, &["switch", "side"]);
+        fs::write(repo.join("c1.c"), "c1\n").expect("write c1.c");
+        env.ok(&repo, &["add", "c1.c"]);
+        env.ok(
+            &repo,
+            &["commit", "-m", "c1", "--no-gpg-sign", "--no-verify"],
+        );
+        let c1 = env.ok(&repo, &["rev-parse", "HEAD"]);
+        env.ok(&repo, &["tag", "t-up"]);
+
+        env.ok(&repo, &["switch", "main"]);
+        env.ok(&repo, &["branch", "signed"]);
+        env.ok(&repo, &["switch", "signed"]);
+        let s1 = env.commit(&repo, "s1.c", "s1\n", "s1");
+
+        // Build `bad` pointing to `s1x`: identical to `s1` except one character
+        // changed in the commit message so the PGP signature is invalid.
+        let raw_out = env.run(&repo, &["cat-file", "-p", &s1]);
+        assert!(
+            raw_out.status.success(),
+            "cat-file -p s1 failed: {}",
+            String::from_utf8_lossy(&raw_out.stderr)
+        );
+        let raw_s1 = String::from_utf8(raw_out.stdout).expect("utf8 commit payload");
+        let (header, body) = raw_s1
+            .split_once("\n\n")
+            .expect("commit payload has header/body separator");
+        let mutated_body = if let Some(rest) = body.strip_prefix("s1") {
+            format!("s1x{rest}")
+        } else {
+            format!("tampered-{body}")
+        };
+        let mutated = format!("{header}\n\n{mutated_body}");
+        let bad_payload_path = env.root.join("_bad_commit.txt");
+        fs::write(&bad_payload_path, mutated.as_bytes()).expect("write bad commit payload");
+        let s1x = env.ok(
+            &repo,
+            &[
+                "hash-object",
+                "-t",
+                "commit",
+                "-w",
+                "--literally",
+                bad_payload_path.to_str().expect("utf8 path"),
+            ],
+        );
+        env.ok(&repo, &["branch", "bad", &s1x]);
+
+        env.ok(&repo, &["switch", "main"]);
+        let _c2 = env.commit(&repo, "c2.c", "c2\n", "c2");
+        Self {
+            env,
+            repo,
+            c0,
+            c1,
+            s1,
+            s1x,
+        }
+    }
+
+    fn from_c0() -> Self {
+        let f5 = Self::new();
+        f5.env.ok(&f5.repo, &["reset", "--hard", &f5.c0]);
+        f5
+    }
+}
+
+#[test]
+fn pl09_signed_tip_passes() {
+    let f5 = PlFixtureF5::from_c0();
+    f5.env.ok(
+        &f5.repo,
+        &["pull", "--ff-only", "--verify-signatures", ".", "signed"],
+    );
+    assert_eq!(f5.env.ok(&f5.repo, &["rev-parse", "HEAD"]), f5.s1);
+}
+
+#[test]
+fn pl09_no_verify_overrides_flag() {
+    let f5 = PlFixtureF5::from_c0();
+    f5.env.ok(
+        &f5.repo,
+        &[
+            "pull",
+            "--verify-signatures",
+            "--no-verify-signatures",
+            ".",
+            "side",
+        ],
+    );
+    assert_eq!(f5.env.ok(&f5.repo, &["rev-parse", "HEAD"]), f5.c1);
+}
+
+#[test]
+fn pl09_no_verify_overrides_config() {
+    let f5 = PlFixtureF5::from_c0();
+    f5.env
+        .ok(&f5.repo, &["config", "merge.verifySignatures", "true"]);
+    f5.env
+        .ok(&f5.repo, &["pull", "--no-verify-signatures", ".", "side"]);
+    assert_eq!(f5.env.ok(&f5.repo, &["rev-parse", "HEAD"]), f5.c1);
+}
+
+#[test]
+fn pl09_rebase_warns() {
+    let f5 = PlFixtureF5::new();
+    let out = f5.env.run(
+        &f5.repo,
+        &["pull", "--rebase", "--verify-signatures", ".", "side"],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let count = stderr
+        .lines()
+        .filter(|l| *l == "warning: ignoring --verify-signatures for rebase")
+        .count();
+    assert_eq!(count, 1, "stderr:\n{stderr}");
+}
+
+#[test]
+fn pl09_rebase_still_rebases() {
+    let f5 = PlFixtureF5::new();
+    f5.env.ok(
+        &f5.repo,
+        &["pull", "--rebase", "--verify-signatures", ".", "side"],
+    );
+    assert_eq!(f5.env.ok(&f5.repo, &["rev-parse", "HEAD~1"]), f5.c1);
+}
+
+#[test]
+fn pl09_rebase_no_verify_no_warning() {
+    let f5 = PlFixtureF5::new();
+    let out = f5.env.run(
+        &f5.repo,
+        &["pull", "--rebase", "--no-verify-signatures", ".", "side"],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr
+            .lines()
+            .any(|l| l.contains("ignoring --verify-signatures")),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn pl09_rebase_config_no_warning() {
+    let f5 = PlFixtureF5::new();
+    f5.env
+        .ok(&f5.repo, &["config", "merge.verifySignatures", "true"]);
+    let out = f5.env.run(&f5.repo, &["pull", "--rebase", ".", "side"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr
+            .lines()
+            .any(|l| l.contains("ignoring --verify-signatures")),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn pl09_rebase_ff_signed_no_warning() {
+    let f5 = PlFixtureF5::from_c0();
+    let out = f5.env.run(
+        &f5.repo,
+        &["pull", "--rebase", "--verify-signatures", ".", "signed"],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr
+            .lines()
+            .any(|l| l.contains("ignoring --verify-signatures")),
+        "stderr:\n{stderr}"
+    );
+}
+
+pull_refusal_gates!(
+    m,
+    names = [
+        pl09_unsigned_flag__msg,
+        pl09_unsigned_flag__code,
+        pl09_unsigned_flag__exit,
+        pl09_unsigned_flag__stdout,
+        pl09_unsigned_flag__state,
+        pl09_unsigned_flag__json,
+        pl09_unsigned_flag__machine_lines,
+        pl09_unsigned_flag__machine_json
+    ],
+    setup = || {
+        let f5 = PlFixtureF5::from_c0();
+        let msg = format!("commit {} does not have a GPG signature", f5.c1);
+        (f5.env, f5.repo, msg)
+    },
+    argv = &["pull", "--ff-only", "--verify-signatures", ".", "side"]
+);
+
+pull_refusal_gates!(
+    m,
+    names = [
+        pl09_unsigned_config__msg,
+        pl09_unsigned_config__code,
+        pl09_unsigned_config__exit,
+        pl09_unsigned_config__stdout,
+        pl09_unsigned_config__state,
+        pl09_unsigned_config__json,
+        pl09_unsigned_config__machine_lines,
+        pl09_unsigned_config__machine_json
+    ],
+    setup = || {
+        let f5 = PlFixtureF5::from_c0();
+        f5.env
+            .ok(&f5.repo, &["config", "merge.verifySignatures", "true"]);
+        let msg = format!("commit {} does not have a GPG signature", f5.c1);
+        (f5.env, f5.repo, msg)
+    },
+    argv = &["pull", "--ff-only", ".", "side"]
+);
+
+pull_refusal_gates!(
+    m,
+    names = [
+        pl09_bad_signature__msg,
+        pl09_bad_signature__code,
+        pl09_bad_signature__exit,
+        pl09_bad_signature__stdout,
+        pl09_bad_signature__state,
+        pl09_bad_signature__json,
+        pl09_bad_signature__machine_lines,
+        pl09_bad_signature__machine_json
+    ],
+    setup = || {
+        let f5 = PlFixtureF5::from_c0();
+        let msg = format!("commit {} has a bad GPG signature", f5.s1x);
+        (f5.env, f5.repo, msg)
+    },
+    argv = &["pull", "--ff-only", "--verify-signatures", ".", "bad"]
+);
+
+pull_refusal_gates!(
+    m,
+    names = [
+        pl09_rebase_ff_unsigned__msg,
+        pl09_rebase_ff_unsigned__code,
+        pl09_rebase_ff_unsigned__exit,
+        pl09_rebase_ff_unsigned__stdout,
+        pl09_rebase_ff_unsigned__state,
+        pl09_rebase_ff_unsigned__json,
+        pl09_rebase_ff_unsigned__machine_lines,
+        pl09_rebase_ff_unsigned__machine_json
+    ],
+    setup = || {
+        let f5 = PlFixtureF5::from_c0();
+        let msg = format!("commit {} does not have a GPG signature", f5.c1);
+        (f5.env, f5.repo, msg)
+    },
+    argv = &["pull", "--rebase", "--verify-signatures", ".", "side"]
+);
+
+pull_refusal_gates!(
+    m,
+    names = [
+        pl09_rebase_ff_config_unsigned__msg,
+        pl09_rebase_ff_config_unsigned__code,
+        pl09_rebase_ff_config_unsigned__exit,
+        pl09_rebase_ff_config_unsigned__stdout,
+        pl09_rebase_ff_config_unsigned__state,
+        pl09_rebase_ff_config_unsigned__json,
+        pl09_rebase_ff_config_unsigned__machine_lines,
+        pl09_rebase_ff_config_unsigned__machine_json
+    ],
+    setup = || {
+        let f5 = PlFixtureF5::from_c0();
+        f5.env
+            .ok(&f5.repo, &["config", "merge.verifySignatures", "true"]);
+        let msg = format!("commit {} does not have a GPG signature", f5.c1);
+        (f5.env, f5.repo, msg)
+    },
+    argv = &["pull", "--rebase", ".", "side"]
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn pl09_cfg_verify_invalid__msg() {
+    let f5 = PlFixtureF5::from_c0();
+    f5.env
+        .ok(&f5.repo, &["config", "merge.verifySignatures", "bogus"]);
+    let out = f5.env.run(&f5.repo, &["pull", ".", "side"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: bad config value 'bogus' for 'merge.verifySignatures' (expected a Git boolean)",
+        "stderr:\n{stderr}"
+    );
+}
+
+pull_refusal_gates!(
+    r,
+    names = [
+        pl09_cfg_verify_invalid__code,
+        pl09_cfg_verify_invalid__exit,
+        pl09_cfg_verify_invalid__stdout,
+        pl09_cfg_verify_invalid__state
+    ],
+    setup = || {
+        let f5 = PlFixtureF5::from_c0();
+        f5.env
+            .ok(&f5.repo, &["config", "merge.verifySignatures", "bogus"]);
+        (f5.env, f5.repo)
+    },
+    argv = &["pull", ".", "side"],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn pl09_cfg_verify_invalid_with_override__exit() {
+    let f5 = PlFixtureF5::from_c0();
+    f5.env
+        .ok(&f5.repo, &["config", "merge.verifySignatures", "bogus"]);
+    let out = f5
+        .env
+        .run(&f5.repo, &["pull", "--no-verify-signatures", ".", "side"]);
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl09_cfg_verify_read_failure__code() {
+    let f5 = PlFixtureF5::from_c0();
+    let out = f5.env.run_with_env(
+        &f5.repo,
+        &["pull", ".", "side"],
+        &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "merge.verifySignatures")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| *l == "Error-Code: LBR-IO-001")
+            .count(),
+        1,
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl09_cfg_verify_read_failure__exit() {
+    let f5 = PlFixtureF5::from_c0();
+    let out = f5.env.run_with_env(
+        &f5.repo,
+        &["pull", ".", "side"],
+        &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "merge.verifySignatures")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl09_cfg_verify_read_failure__msg() {
+    let f5 = PlFixtureF5::from_c0();
+    let out = f5.env.run_with_env(
+        &f5.repo,
+        &["pull", ".", "side"],
+        &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "merge.verifySignatures")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "fatal: failed to read config 'merge.verifySignatures': injected failpoint",
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn pl09_cfg_read_failpoint_control() {
+    let f5 = PlFixtureF5::from_c0();
+    let out = f5.env.run_with_env(
+        &f5.repo,
+        &["pull", ".", "side"],
+        &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "unused.key")],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(f5.env.ok(&f5.repo, &["rev-parse", "HEAD"]), f5.c1);
+}
+
+#[test]
+fn pl09_cfg_verify_invalid_rebase_ok() {
+    let f5 = PlFixtureF5::new();
+    f5.env
+        .ok(&f5.repo, &["config", "merge.verifySignatures", "bogus"]);
+    f5.env.ok(&f5.repo, &["pull", "--rebase", ".", "side"]);
+    assert_eq!(f5.env.ok(&f5.repo, &["rev-parse", "HEAD~1"]), f5.c1);
+}
+
+// ---------------------------------------------------------------------------
+// PL-10: Anonymous repository without refspec pulls remote `HEAD`
+// ---------------------------------------------------------------------------
+
+fn pl10_setup_downstream_on_feat_m1() -> PlFixtureF2 {
+    let f2 = PlFixtureF2::new();
+    f2.env.ok(&f2.d, &["branch", "feat", &f2.m1]);
+    f2.env.ok(&f2.d, &["switch", "feat"]);
+    f2
+}
+
+fn pl10_remote_tracking_lines(env: &PlEnv, repo: &Path) -> Vec<String> {
+    let out = env.run(repo, &["show-ref"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines: Vec<String> = stdout
+        .lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .is_some_and(|refname| refname.starts_with("refs/remotes/"))
+        })
+        .map(str::to_string)
+        .collect();
+    // `show-ref` enumerates configured remotes only; also probe anonymous
+    // `refs/remotes/up/*` refs directly so the guard observes both configured
+    // and unconfigured remote-tracking writes.
+    for anon_ref in [
+        "refs/remotes/up/HEAD",
+        "refs/remotes/up/main",
+        "refs/remotes/up/feat",
+    ] {
+        let probe = env.run(repo, &["rev-parse", "--verify", anon_ref]);
+        if probe.status.success() {
+            let oid = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+            let entry = format!("{oid} {anon_ref}");
+            if !lines.contains(&entry) {
+                lines.push(entry);
+            }
+        }
+    }
+    lines.sort();
+    lines
+}
+
+#[test]
+fn pl10_default_ref_is_remote_head() {
+    let f2 = pl10_setup_downstream_on_feat_m1();
+    f2.env.ok(&f2.d, &["pull", "--ff-only", "../up"]);
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), f2.m2);
+}
+
+#[test]
+fn pl10_detached_remote_head_oid() {
+    let f2 = PlFixtureF2::new();
+    f2.env.ok(&f2.up, &["switch", "--detach", "main"]);
+    let detached_x = f2.env.commit(&f2.up, "x.txt", "x\n", "detached X");
+    f2.env.ok(&f2.d, &["pull", "--ff-only", "../up"]);
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), detached_x);
+}
+
+#[test]
+fn pl10_no_tracking_ref_written() {
+    let f2 = pl10_setup_downstream_on_feat_m1();
+    let before = pl10_remote_tracking_lines(&f2.env, &f2.d);
+    assert!(
+        !before.is_empty(),
+        "F2 downstream must already have refs/remotes/origin/*"
+    );
+    f2.env.ok(&f2.d, &["pull", "--ff-only", "../up"]);
+    let after = pl10_remote_tracking_lines(&f2.env, &f2.d);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn pl10_tracking_guard_detects_write() {
+    let f2 = pl10_setup_downstream_on_feat_m1();
+    let before = pl10_remote_tracking_lines(&f2.env, &f2.d);
+    assert!(
+        !before
+            .iter()
+            .any(|line| line.ends_with(" refs/remotes/up/feat")),
+        "unexpected pre-existing refs/remotes/up/feat: {before:?}"
+    );
+    f2.env.ok(
+        &f2.d,
+        &["fetch", "../up", "refs/heads/feat:refs/remotes/up/feat"],
+    );
+    let after = pl10_remote_tracking_lines(&f2.env, &f2.d);
+    assert_ne!(after, before);
+}
+
+#[test]
+fn pl10_json_upstream_head() {
+    let f2 = pl10_setup_downstream_on_feat_m1();
+    let out = f2.env.run(&f2.d, &["--json", "pull", "--ff-only", "../up"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse pull --json stdout");
+    assert_eq!(parsed["data"]["upstream"], "../up/HEAD");
+}
+
+#[test]
+fn pl10_rebase_onto_remote_head() {
+    let f2 = pl10_setup_downstream_on_feat_m1();
+    let _local = f2.env.commit(&f2.d, "local_f.txt", "lf\n", "local feat");
+    f2.env.ok(&f2.d, &["pull", "--rebase", "../up"]);
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD~1"]), f2.m2);
+}
+
+#[test]
+fn pl10_configured_remote_unchanged() {
+    let f2 = pl10_setup_downstream_on_feat_m1();
+    f2.env.ok(&f2.d, &["pull", "--ff-only", "origin"]);
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), f2.f1);
+}
+
+pull_refusal_gates!(
+    r,
+    names = [
+        pl10_empty_remote__code,
+        pl10_empty_remote__exit,
+        pl10_empty_remote__stdout,
+        pl10_empty_remote__state
+    ],
+    setup = || {
+        let f2 = PlFixtureF2::new();
+        let empty = f2.env.root.join("empty");
+        f2.env.init_repo(&empty);
+        (f2.env, f2.d)
+    },
+    argv = &["pull", "../empty"],
+    code = "LBR-CLI-003",
+    exit = 129
+);
+
+pull_refusal_gates!(
+    r,
+    names = [
+        pl10_fetch_head_refspec__code,
+        pl10_fetch_head_refspec__exit,
+        pl10_fetch_head_refspec__stdout,
+        pl10_fetch_head_refspec__state
+    ],
+    setup = || {
+        let f2 = PlFixtureF2::new();
+        (f2.env, f2.d)
+    },
+    argv = &["fetch", "../up", "HEAD"],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+
+// ---------------------------------------------------------------------------
+// PL-11: Detached HEAD pull
+// ---------------------------------------------------------------------------
+
+const PL11_DETACHED_MERGE_BLOCK: &str = concat!(
+    "You are not currently on a branch.\n",
+    "Please specify which branch you want to merge with.\n",
+    "See git-pull(1) for details.\n\n",
+    "    libra pull <remote> <branch>"
+);
+
+const PL11_DETACHED_REBASE_BLOCK: &str = concat!(
+    "You are not currently on a branch.\n",
+    "Please specify which branch you want to rebase against.\n",
+    "See git-pull(1) for details.\n\n",
+    "    libra pull <remote> <branch>"
+);
+
+fn pl11_setup_detached() -> PlFixtureF2 {
+    let f2 = PlFixtureF2::new();
+    f2.env.ok(&f2.d, &["switch", "--detach", &f2.m1]);
+    f2
+}
+
+fn pl11_setup_detached_unfetched_origin() -> (PlEnv, PathBuf) {
+    let env = PlEnv::new();
+    let up = env.root.join("up");
+    env.init_repo(&up);
+    let m1 = env.commit(&up, "m1.txt", "m1\n", "m1");
+    env.ok(&up, &["branch", "feat"]);
+    env.ok(&up, &["switch", "feat"]);
+    let _f1 = env.commit(&up, "f1.txt", "f1\n", "f1");
+    env.ok(&up, &["switch", "main"]);
+    let _m2 = env.commit(&up, "m2.txt", "m2\n", "m2");
+
+    let d = env.root.join("d");
+    env.init_repo(&d);
+    env.ok(&d, &["pull", "--no-rebase", "../up", "main"]);
+    env.ok(&d, &["remote", "add", "origin", "../up"]);
+    env.ok(&d, &["switch", "--detach", &m1]);
+    (env, d)
+}
+
+#[test]
+fn pl11_detached_ff_only_target() {
+    let f2 = pl11_setup_detached();
+    f2.env.ok(&f2.d, &["pull", "--ff-only", "../up", "feat"]);
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), f2.f1);
+}
+
+#[test]
+fn pl11_detached_stays_detached() {
+    let f2 = pl11_setup_detached();
+    f2.env.ok(&f2.d, &["pull", "--ff-only", "../up", "feat"]);
+    let sym = f2.env.run(&f2.d, &["symbolic-ref", "HEAD"]);
+    assert!(
+        !sym.status.success(),
+        "HEAD must stay detached, symbolic-ref stdout: {}",
+        String::from_utf8_lossy(&sym.stdout)
+    );
+}
+
+#[test]
+fn pl11_detached_remote_head() {
+    let f2 = pl11_setup_detached();
+    f2.env.ok(&f2.d, &["pull", "--ff-only", "../up"]);
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), f2.m2);
+}
+
+#[test]
+fn pl11_detached_no_ff_merges() {
+    let f2 = pl11_setup_detached();
+    f2.env.ok(&f2.d, &["pull", "--no-ff", "../up", "feat"]);
+    let line = f2
+        .env
+        .ok(&f2.d, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(line.split_whitespace().count(), 3, "line={line}");
+}
+
+#[test]
+fn pl11_detached_json_branch_null() {
+    let f2 = pl11_setup_detached();
+    let out = f2
+        .env
+        .run(&f2.d, &["--json", "pull", "--ff-only", "../up", "feat"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse pull --json stdout");
+    assert!(
+        parsed["data"]["branch"].is_null(),
+        "expected data.branch == null, got: {parsed}"
+    );
+}
+
+#[test]
+fn pl11_detached_ff_only_beats_rebase() {
+    let f2 = pl11_setup_detached();
+    f2.env
+        .ok(&f2.d, &["pull", "--ff-only", "--rebase", "../up", "feat"]);
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), f2.f1);
+}
+
+#[test]
+fn pl11_branch_json_branch_name() {
+    let f2 = PlFixtureF2::new();
+    let out = f2.env.run(&f2.d, &["--json", "pull"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse pull --json stdout");
+    assert_eq!(parsed["data"]["branch"], "main");
+}
+
+pull_refusal_gates!(
+    a,
+    names = [
+        pl11_bare__msg,
+        pl11_bare__code,
+        pl11_bare__exit,
+        pl11_bare__stdout,
+        pl11_bare__state,
+        pl11_bare__state_sentinel,
+        pl11_bare__json,
+        pl11_bare__machine_lines,
+        pl11_bare__machine_json
+    ],
+    setup = || {
+        let f2 = pl11_setup_detached();
+        (f2.env, f2.d)
+    },
+    setup_sentinel = || {
+        let f2 = pl11_setup_detached();
+        fs::write(f2.d.join("pl-sentinel.txt"), "sentinel\n").expect("write sentinel");
+        (f2.env, f2.d)
+    },
+    sentinel_ref = None,
+    argv = &["pull"],
+    msg = PL11_DETACHED_MERGE_BLOCK
+);
+
+pull_refusal_gates!(
+    a,
+    names = [
+        pl11_bare_rebase__msg,
+        pl11_bare_rebase__code,
+        pl11_bare_rebase__exit,
+        pl11_bare_rebase__stdout,
+        pl11_bare_rebase__state,
+        pl11_bare_rebase__state_sentinel,
+        pl11_bare_rebase__json,
+        pl11_bare_rebase__machine_lines,
+        pl11_bare_rebase__machine_json
+    ],
+    setup = || {
+        let f2 = pl11_setup_detached();
+        (f2.env, f2.d)
+    },
+    setup_sentinel = || {
+        let f2 = pl11_setup_detached();
+        fs::write(f2.d.join("pl-sentinel.txt"), "sentinel\n").expect("write sentinel");
+        (f2.env, f2.d)
+    },
+    sentinel_ref = None,
+    argv = &["pull", "--rebase"],
+    msg = PL11_DETACHED_REBASE_BLOCK
+);
+
+pull_refusal_gates!(
+    a,
+    names = [
+        pl11_configured_remote__msg,
+        pl11_configured_remote__code,
+        pl11_configured_remote__exit,
+        pl11_configured_remote__stdout,
+        pl11_configured_remote__state,
+        pl11_configured_remote__state_sentinel,
+        pl11_configured_remote__json,
+        pl11_configured_remote__machine_lines,
+        pl11_configured_remote__machine_json
+    ],
+    setup = pl11_setup_detached_unfetched_origin,
+    setup_sentinel = || {
+        let f2 = pl11_setup_detached();
+        (f2.env, f2.d)
+    },
+    sentinel_ref = Some("refs/remotes/origin/main"),
+    argv = &["pull", "origin"],
+    msg = PL11_DETACHED_MERGE_BLOCK
+);
+
+pull_refusal_gates!(
+    x,
+    names = [
+        pl11_rebase_target__msg,
+        pl11_rebase_target__code,
+        pl11_rebase_target__exit,
+        pl11_rebase_target__stdout,
+        pl11_rebase_target__state,
+        pl11_rebase_target__state_sentinel,
+        pl11_rebase_target__json,
+        pl11_rebase_target__machine_lines,
+        pl11_rebase_target__machine_json,
+        pl11_rebase_target__hint
+    ],
+    setup = || {
+        let f2 = pl11_setup_detached();
+        (f2.env, f2.d)
+    },
+    setup_sentinel = || {
+        let f2 = pl11_setup_detached();
+        f2.env.ok(
+            &f2.d,
+            &["fetch", "../up", "refs/heads/feat:refs/remotes/up/feat"],
+        );
+        f2.env
+            .ok(&f2.d, &["rev-parse", "--verify", "refs/remotes/up/feat"]);
+        (f2.env, f2.d)
+    },
+    sentinel_ref = Some("refs/remotes/up/feat"),
+    argv = &["pull", "--rebase", "../up", "feat"],
+    msg = "pull --rebase is not supported on a detached HEAD",
+    hint = "check out a branch first, or pull without --rebase"
+);
+
+// ---------------------------------------------------------------------------
+// PL-12: Suppress restore report on fast-forward merge / pull
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pl12_ff_pull_has_no_restore_report() {
+    let (f2, _m3) = pl06_setup_f2_ff();
+    let out = f2.env.run(&f2.d, &["pull"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.lines().any(is_restore_report_line),
+        "fast-forward pull stdout must not include restore report:\n{stdout}"
+    );
+}
+
+#[test]
+fn pl12_initial_pull_stdout_empty() {
+    let f3 = PlFixtureF3::new();
+    let out = f3.env.run(&f3.child, &["pull", "--no-rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "initial pull stdout must be empty, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn pl12_initial_rebase_pull_stdout_empty() {
+    let f3 = PlFixtureF3::new();
+    let out = f3.env.run(&f3.child, &["pull", "--rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "initial rebase pull stdout must be empty, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn pl12_q_then_v_initial_pull_stdout_empty() {
+    let f3 = PlFixtureF3::new();
+    let out = f3
+        .env
+        .run(&f3.child, &["pull", "-q", "-v", "--no-rebase", "../parent"]);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "initial pull -q -v stdout must be empty, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PL-13: `interactive` / `i` rebase mode in `pull`
+// ---------------------------------------------------------------------------
+
+fn pl13_write_editor_script(env: &PlEnv, name: &str, body: &str) -> String {
+    let dir = env.root.join("_editors");
+    fs::create_dir_all(&dir).expect("create editor dir outside repo");
+    let path = dir.join(name);
+    fs::write(&path, body).expect("write editor script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("chmod +x editor script");
+    }
+    path.to_str().expect("utf8 editor path").to_string()
+}
+
+fn pl13_fail_editor(env: &PlEnv) -> (String, PathBuf) {
+    let editor = pl13_write_editor_script(
+        env,
+        "fail_editor.sh",
+        "#!/bin/sh\nprintf 'I was here\\n' > \"$PL_MARKER\"\nexit 1\n",
+    );
+    let marker = env.root.join("_pl13_marker.txt");
+    (editor, marker)
+}
+
+fn pl13_drop_editor(env: &PlEnv) -> String {
+    pl13_write_editor_script(
+        env,
+        "drop_editor.sh",
+        "#!/bin/sh\nsed -i 's/^pick /drop /' \"$1\"\nexit 0\n",
+    )
+}
+
+fn pl13_noisy_editor(env: &PlEnv) -> String {
+    pl13_write_editor_script(
+        env,
+        "noisy_editor.sh",
+        "#!/bin/sh\nprintf 'EDOUT\\n'\nprintf 'EDERR\\n' >&2\nexit 0\n",
+    )
+}
+
+fn pl13_noisy_fail_editor(env: &PlEnv) -> String {
+    pl13_write_editor_script(
+        env,
+        "noisy_fail_editor.sh",
+        "#!/bin/sh\nprintf 'EDOUT\\n'\nprintf 'EDERR\\n' >&2\nexit 1\n",
+    )
+}
+
+#[test]
+fn pl13_accepting_editor_rebases() {
+    let f1 = PlFixtureF1::new();
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", "true")],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl13_todo_edit_drops_commit() {
+    let f1 = PlFixtureF1::new();
+    let drop_editor = pl13_drop_editor(&f1.env);
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", &drop_editor)],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]), f1.c1);
+}
+
+#[test]
+fn pl13_json_single_envelope() {
+    let f1 = PlFixtureF1::new();
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--json", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", "true")],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout must parse as a single JSON object ({e}):\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert!(parsed.is_object(), "expected JSON object, got: {parsed}");
+}
+
+#[test]
+fn pl13_json_status_completed() {
+    let f1 = PlFixtureF1::new();
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--json", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", "true")],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse --json stdout");
+    assert_eq!(parsed["data"]["rebase"]["status"], "completed");
+}
+
+#[test]
+fn pl13_quiet_stdout_empty() {
+    let f1 = PlFixtureF1::new();
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["pull", "-q", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", "true")],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn pl13_quiet_stderr_empty() {
+    let f1 = PlFixtureF1::new();
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["pull", "-q", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", "true")],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pl13_json_stderr_empty() {
+    let f1 = PlFixtureF1::new();
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--json", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", "true")],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pl13_machine_one_line() {
+    let f1 = PlFixtureF1::new();
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--machine", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", "true")],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "stdout:\n{stdout}");
+}
+
+#[test]
+fn pl13_machine_is_json() {
+    let f1 = PlFixtureF1::new();
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--machine", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", "true")],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout.lines().next().unwrap_or("");
+    let parsed: serde_json::Value =
+        serde_json::from_str(line).expect("parse --machine stdout line");
+    assert!(parsed.is_object(), "expected JSON object, got: {parsed}");
+}
+
+#[test]
+fn pl13_noisy_editor_json_one_object() {
+    let f1 = PlFixtureF1::new();
+    let noisy = pl13_noisy_editor(&f1.env);
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--json", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", &noisy)],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "noisy editor must not corrupt --json stdout ({e}):\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert!(parsed.is_object(), "expected JSON object, got: {parsed}");
+}
+
+#[test]
+fn pl13_noisy_editor_json_stdout_clean() {
+    let f1 = PlFixtureF1::new();
+    let noisy = pl13_noisy_editor(&f1.env);
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--json", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", &noisy)],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.lines().any(|l| l == "EDOUT"),
+        "noisy editor stdout leaked into --json stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn pl13_noisy_editor_json_stderr_empty() {
+    let f1 = PlFixtureF1::new();
+    let noisy = pl13_noisy_editor(&f1.env);
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--json", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", &noisy)],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "noisy editor stderr leaked into --json stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pl13_noisy_editor_human_inherits() {
+    let f1 = PlFixtureF1::new();
+    let noisy = pl13_noisy_editor(&f1.env);
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", &noisy)],
+    );
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|l| l == "EDOUT"),
+        "human mode must inherit editor stdout, got:\n{stdout}"
+    );
+}
+
+macro_rules! pl13_fail_editor_gates {
+    (
+        names = [$code_fn:ident, $exit_fn:ident, $stdout_fn:ident, $state_fn:ident, $editor_ran_fn:ident],
+        setup = $setup:expr,
+        argv = $argv:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let (env, repo) = ($setup)();
+            let (editor, marker) = pl13_fail_editor(&env);
+            let marker_str = marker.to_str().expect("utf8 marker");
+            let out = env.run_with_env(
+                &repo,
+                $argv,
+                &[("EDITOR", &editor), ("PL_MARKER", marker_str)],
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr
+                    .lines()
+                    .filter(|l| *l == "Error-Code: LBR-REPO-003")
+                    .count(),
+                1,
+                "stderr:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let (env, repo) = ($setup)();
+            let (editor, marker) = pl13_fail_editor(&env);
+            let marker_str = marker.to_str().expect("utf8 marker");
+            let out = env.run_with_env(
+                &repo,
+                $argv,
+                &[("EDITOR", &editor), ("PL_MARKER", marker_str)],
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "stderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let (env, repo) = ($setup)();
+            let (editor, marker) = pl13_fail_editor(&env);
+            let marker_str = marker.to_str().expect("utf8 marker");
+            let out = env.run_with_env(
+                &repo,
+                $argv,
+                &[("EDITOR", &editor), ("PL_MARKER", marker_str)],
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "stdout:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_fn() {
+            let (env, repo) = ($setup)();
+            let (editor, marker) = pl13_fail_editor(&env);
+            let marker_str = marker.to_str().expect("utf8 marker");
+            let before = pl_state_snapshot(&env, &repo, true, None);
+            let _out = env.run_with_env(
+                &repo,
+                $argv,
+                &[("EDITOR", &editor), ("PL_MARKER", marker_str)],
+            );
+            let after = pl_state_snapshot(&env, &repo, true, None);
+            assert_eq!(
+                after, before,
+                "failed interactive sequence editor must leave repo state unchanged"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $editor_ran_fn() {
+            let (env, repo) = ($setup)();
+            let (editor, marker) = pl13_fail_editor(&env);
+            let marker_str = marker.to_str().expect("utf8 marker");
+            let _out = env.run_with_env(
+                &repo,
+                $argv,
+                &[("EDITOR", &editor), ("PL_MARKER", marker_str)],
+            );
+            assert_eq!(
+                fs::read_to_string(&marker).expect("editor marker file should exist"),
+                "I was here\n"
+            );
+        }
+    };
+}
+
+pl13_fail_editor_gates!(
+    names = [
+        pl13_cli_interactive__code,
+        pl13_cli_interactive__exit,
+        pl13_cli_interactive__stdout,
+        pl13_cli_interactive__state,
+        pl13_cli_interactive__editor_ran
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::new();
+        (f1.env, f1.repo)
+    },
+    argv = &["pull", "--rebase=interactive", ".", "side"]
+);
+
+pl13_fail_editor_gates!(
+    names = [
+        pl13_cli_i__code,
+        pl13_cli_i__exit,
+        pl13_cli_i__stdout,
+        pl13_cli_i__state,
+        pl13_cli_i__editor_ran
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::new();
+        (f1.env, f1.repo)
+    },
+    argv = &["pull", "--rebase=i", ".", "side"]
+);
+
+pl13_fail_editor_gates!(
+    names = [
+        pl13_cfg_interactive__code,
+        pl13_cfg_interactive__exit,
+        pl13_cfg_interactive__stdout,
+        pl13_cfg_interactive__state,
+        pl13_cfg_interactive__editor_ran
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::new();
+        f1.env
+            .ok(&f1.repo, &["config", "pull.rebase", "interactive"]);
+        (f1.env, f1.repo)
+    },
+    argv = &["pull", ".", "side"]
+);
+
+pl13_fail_editor_gates!(
+    names = [
+        pl13_branch_cfg_i__code,
+        pl13_branch_cfg_i__exit,
+        pl13_branch_cfg_i__stdout,
+        pl13_branch_cfg_i__state,
+        pl13_branch_cfg_i__editor_ran
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::new();
+        f1.env.ok(&f1.repo, &["config", "branch.main.rebase", "i"]);
+        (f1.env, f1.repo)
+    },
+    argv = &["pull", ".", "side"]
+);
+
+pl13_fail_editor_gates!(
+    names = [
+        pl13_short_ri__code,
+        pl13_short_ri__exit,
+        pl13_short_ri__stdout,
+        pl13_short_ri__state,
+        pl13_short_ri__editor_ran
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::new();
+        (f1.env, f1.repo)
+    },
+    argv = &["pull", "-ri", ".", "side"]
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn pl13_noisy_fail_editor__exit() {
+    let f1 = PlFixtureF1::new();
+    let editor = pl13_noisy_fail_editor(&f1.env);
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", &editor)],
+    );
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl13_noisy_fail_editor__json_stdout() {
+    let f1 = PlFixtureF1::new();
+    let editor = pl13_noisy_fail_editor(&f1.env);
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--json", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", &editor)],
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl13_noisy_fail_editor__json_one_object() {
+    let f1 = PlFixtureF1::new();
+    let editor = pl13_noisy_fail_editor(&f1.env);
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--json", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", &editor)],
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
+        panic!(
+            "stderr must parse as a single JSON object ({e}):\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert!(parsed.is_object(), "expected JSON object, got: {parsed}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl13_noisy_fail_editor__json_code() {
+    let f1 = PlFixtureF1::new();
+    let editor = pl13_noisy_fail_editor(&f1.env);
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--json", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", &editor)],
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("parse --json stderr");
+    assert_eq!(parsed["error_code"], "LBR-REPO-003");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl13_noisy_fail_editor__machine_lines() {
+    let f1 = PlFixtureF1::new();
+    let editor = pl13_noisy_fail_editor(&f1.env);
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--machine", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", &editor)],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "stderr:\n{stderr}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl13_noisy_fail_editor__machine_json() {
+    let f1 = PlFixtureF1::new();
+    let editor = pl13_noisy_fail_editor(&f1.env);
+    let out = f1.env.run_with_env(
+        &f1.repo,
+        &["--machine", "pull", "--rebase=interactive", ".", "side"],
+        &[("EDITOR", &editor)],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = stderr.lines().next().unwrap_or("");
+    let parsed: serde_json::Value =
+        serde_json::from_str(line).expect("parse --machine stderr line");
+    assert!(parsed.is_object(), "expected JSON object, got: {parsed}");
+}

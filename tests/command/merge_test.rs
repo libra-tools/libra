@@ -18220,3 +18220,127 @@ fn merge_conflict_df_cleanup_with_many_paths() {
         );
     }
 }
+
+fn pl12_setup_f1_from_c0() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let root = tempfile::tempdir().expect("create pl12 tempdir");
+    let home = root.path().join("_home");
+    let xdg = home.join(".config");
+    let global_db = home.join(".libra").join("config.db");
+    let system_db = home.join(".libra").join("system.db");
+    let repo = root.path().join("f1");
+    fs::create_dir_all(&xdg).expect("create xdg dir");
+    fs::create_dir_all(&repo).expect("create f1 repo dir");
+
+    let run = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+        cmd.args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .env("LIBRA_TEST", "1");
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", profile);
+        }
+        if let Some(backend) = std::env::var_os("LIBRA_STORAGE_BACKEND") {
+            cmd.env("LIBRA_STORAGE_BACKEND", backend);
+        }
+        let out = cmd.output().expect("spawn isolated libra");
+        assert!(
+            out.status.success(),
+            "libra {:?} failed: stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run(&["init", "--vault", "false"]);
+    run(&["config", "user.name", "PL12 Tester"]);
+    run(&["config", "user.email", "pl12@example.test"]);
+    fs::write(repo.join("c0.c"), "c0\n").expect("write c0.c");
+    run(&["add", "c0.c"]);
+    run(&["commit", "-m", "c0", "--no-verify"]);
+    let c0 = run(&["rev-parse", "HEAD"]);
+    run(&["branch", "side"]);
+    run(&["switch", "side"]);
+    fs::write(repo.join("c1.c"), "c1\n").expect("write c1.c");
+    run(&["add", "c1.c"]);
+    run(&["commit", "-m", "c1", "--no-verify"]);
+    run(&["switch", "main"]);
+    fs::write(repo.join("c2.c"), "c2\n").expect("write c2.c");
+    run(&["add", "c2.c"]);
+    run(&["commit", "-m", "c2", "--no-verify"]);
+    run(&["reset", "--hard", &c0]);
+    (root, home, repo)
+}
+
+fn pl12_run_merge_side(home: &std::path::Path, repo: &std::path::Path) -> std::process::Output {
+    let xdg = home.join(".config");
+    let global_db = home.join(".libra").join("config.db");
+    let system_db = home.join(".libra").join("system.db");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+    cmd.args(["merge", "side"])
+        .current_dir(repo)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env("LIBRA_TEST", "1");
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    if let Some(backend) = std::env::var_os("LIBRA_STORAGE_BACKEND") {
+        cmd.env("LIBRA_STORAGE_BACKEND", backend);
+    }
+    cmd.output().expect("spawn libra merge side")
+}
+
+#[test]
+fn pl12_ff_merge_has_no_restore_report() {
+    let (_root, home, repo) = pl12_setup_f1_from_c0();
+    let out = pl12_run_merge_side(&home, &repo);
+    assert!(
+        out.status.success(),
+        "merge side failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let has_restore_line = stdout.lines().any(|line| {
+        let Some(rest) = line.strip_prefix("Updated ") else {
+            return false;
+        };
+        let Some(digits) = rest.strip_suffix(" path(s) from HEAD") else {
+            return false;
+        };
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    });
+    assert!(
+        !has_restore_line,
+        "fast-forward merge must not print restore report to stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn pl12_ff_merge_still_restores_worktree() {
+    let (_root, home, repo) = pl12_setup_f1_from_c0();
+    let out = pl12_run_merge_side(&home, &repo);
+    assert!(
+        out.status.success(),
+        "merge side failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let content = fs::read_to_string(repo.join("c1.c")).expect("read c1.c after ff merge");
+    assert_eq!(content, "c1\n");
+}

@@ -2221,3 +2221,1575 @@ async fn commit_optional_template_prefix() {
         );
     }
 }
+
+// ===========================================================================
+// CS-23 / CS-23a / CS-23b verification tests (ADR-CS-04)
+// ===========================================================================
+
+#[cfg(unix)]
+struct NestedTestChildGuard(Option<std::process::Child>);
+
+#[cfg(unix)]
+impl NestedTestChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut std::process::Child> {
+        self.0.as_mut()
+    }
+
+    fn take(&mut self) -> Option<std::process::Child> {
+        self.0.take()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NestedTestChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn build_nested_editor_cmd(
+    args: &[&str],
+    cwd: &Path,
+    env_root: &Path,
+    extra_env: &[(&str, &str)],
+) -> Command {
+    let home = env_root.join("home");
+    let config_home = home.join(".config");
+    let global_db = env_root.join("global.db");
+    let system_db = env_root.join("system.db");
+    fs::create_dir_all(&config_home).unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+        .env("LIBRA_TEST", "1")
+        .env("LIBRA_NO_AUTO_MAINTENANCE", "1")
+        .env("LIBRA_COMMITTER_NAME", "Nested Tester")
+        .env("LIBRA_COMMITTER_EMAIL", "nested@example.com")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+        .env_remove("RUST_LOG")
+        .env_remove("LIBRA_LOG")
+        .env_remove("GIT_EDITOR")
+        .env_remove("VISUAL")
+        .env_remove("EDITOR")
+        .env_remove(libra::internal::operation::COMMIT_EDITOR_REENTRY_TOKEN_ENV);
+    for (k, v) in extra_env {
+        command.env(k, v);
+    }
+    command
+}
+
+#[cfg(unix)]
+fn run_nested_editor_cmd(
+    args: &[&str],
+    cwd: &Path,
+    env_root: &Path,
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
+    build_nested_editor_cmd(args, cwd, env_root, extra_env)
+        .output()
+        .expect("run libra")
+}
+
+#[cfg(unix)]
+fn init_nested_editor_repo(repo: &Path, env_root: &Path) -> String {
+    fs::create_dir_all(repo).unwrap();
+    let out = run_nested_editor_cmd(&["init"], repo, env_root, &[]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        run_nested_editor_cmd(
+            &["config", "user.name", "Nested Tester"],
+            repo,
+            env_root,
+            &[]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_nested_editor_cmd(
+            &["config", "user.email", "nested@example.com"],
+            repo,
+            env_root,
+            &[],
+        )
+        .status
+        .success()
+    );
+    fs::write(repo.join("a.txt"), "base-a\n").unwrap();
+    fs::write(repo.join("b.txt"), "base-b\n").unwrap();
+    assert!(
+        run_nested_editor_cmd(&["add", "a.txt", "b.txt"], repo, env_root, &[])
+            .status
+            .success()
+    );
+    let c0_out = run_nested_editor_cmd(
+        &["commit", "--no-gpg-sign", "--no-verify", "-m", "base"],
+        repo,
+        env_root,
+        &[],
+    );
+    assert!(
+        c0_out.status.success(),
+        "base commit failed: {}",
+        String::from_utf8_lossy(&c0_out.stderr)
+    );
+    String::from_utf8_lossy(
+        &run_nested_editor_cmd(&["rev-parse", "HEAD"], repo, env_root, &[]).stdout,
+    )
+    .trim()
+    .to_string()
+}
+
+#[cfg(unix)]
+fn write_exec_script(path: &Path, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[cfg(unix)]
+async fn wait_for_marker_file(path: &Path, label: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for marker {label} at {}",
+            path.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// CS-23 AC1–AC8 (#784, ADR-CS-04): outer `commit` issues a restricted
+/// single-use reentry token bound to `ScopeLease` + editor lifecycle.
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_nested_in_editor_reentry_token() {
+    use std::process::Stdio;
+
+    let tmp = tempdir().unwrap();
+    let env_root = tmp.path().join("env");
+    let libra_bin = env!("CARGO_BIN_EXE_libra");
+
+    // --- AC1, AC2, AC5, AC6, AC7 ---
+    {
+        let repo = tmp.path().join("repo-main");
+        let c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "staged-for-nested\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+
+        let token_file = tmp.path().join("ac1-token.txt");
+        let branch_rc = tmp.path().join("ac5-branch.rc");
+        let branch_err = tmp.path().join("ac5-branch.err");
+        let ext_ready = tmp.path().join("ac6-ext.ready");
+        let ext_go = tmp.path().join("ac6-ext.go");
+        let nested_rc = tmp.path().join("ac1-nested.rc");
+        let nested_err = tmp.path().join("ac1-nested.err");
+        let head_before_ret = tmp.path().join("ac1-head.txt");
+        let oplog_before_ret = tmp.path().join("ac2-oplog.json");
+
+        let editor_script = write_exec_script(
+            &tmp.path().join("ed-ac1.sh"),
+            &format!(
+                r#"#!/bin/sh
+printf '%s' "$LIBRA_INTERNAL_COMMIT_EDITOR_REENTRY_TOKEN" > '{token_file}'
+'{libra_bin}' branch x >/dev/null 2>'{branch_err}'
+printf '%s' "$?" > '{branch_rc}'
+printf 'ready' > '{ext_ready}'
+while [ ! -f '{ext_go}' ]; do sleep 0.01; done
+'{libra_bin}' commit --no-gpg-sign --no-verify -m nested >/dev/null 2>'{nested_err}'
+printf '%s' "$?" > '{nested_rc}'
+'{libra_bin}' rev-parse HEAD > '{head_before_ret}'
+'{libra_bin}' op log --json > '{oplog_before_ret}'
+printf 'outer subject\n' > "$1"
+"#,
+                token_file = token_file.display(),
+                libra_bin = libra_bin,
+                branch_err = branch_err.display(),
+                branch_rc = branch_rc.display(),
+                ext_ready = ext_ready.display(),
+                ext_go = ext_go.display(),
+                nested_err = nested_err.display(),
+                nested_rc = nested_rc.display(),
+                head_before_ret = head_before_ret.display(),
+                oplog_before_ret = oplog_before_ret.display(),
+            ),
+        );
+
+        let mut outer = NestedTestChildGuard::new(
+            build_nested_editor_cmd(
+                &["commit", "--no-gpg-sign", "--no-verify"],
+                &repo,
+                &env_root,
+                &[("GIT_EDITOR", &editor_script)],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn outer commit"),
+        );
+
+        wait_for_marker_file(&ext_ready, "AC6 ext_ready").await;
+
+        // AC6: external (non-editor, no token) `libra commit` fails while outer holds lease.
+        let ext_out = run_nested_editor_cmd(
+            &[
+                "commit",
+                "--no-gpg-sign",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                "ext",
+            ],
+            &repo,
+            &env_root,
+            &[],
+        );
+        assert!(!ext_out.status.success(), "AC6: external commit must fail");
+        let ext_stderr = String::from_utf8_lossy(&ext_out.stderr);
+        assert!(
+            ext_stderr.contains("operation scope lease is already held"),
+            "AC6: expected 'operation scope lease is already held', got:\n{ext_stderr}"
+        );
+
+        fs::write(&ext_go, "go").unwrap();
+        let _outer_out = outer
+            .take()
+            .unwrap()
+            .wait_with_output()
+            .expect("wait outer");
+
+        // AC5: non-`commit` write command (`libra branch x`) inside editor failed with lease busy.
+        assert_ne!(
+            fs::read_to_string(&branch_rc).unwrap().trim(),
+            "0",
+            "AC5: libra branch x inside editor must fail"
+        );
+        let branch_stderr = fs::read_to_string(&branch_err).unwrap();
+        assert!(
+            branch_stderr.contains("operation scope lease is already held"),
+            "AC5: expected 'operation scope lease is already held', got:\n{branch_stderr}"
+        );
+
+        // AC1: nested `libra commit -m nested` succeeded and moved HEAD before editor returned.
+        assert_eq!(
+            fs::read_to_string(&nested_rc).unwrap().trim(),
+            "0",
+            "AC1: nested commit failed: {}",
+            fs::read_to_string(&nested_err).unwrap()
+        );
+        let nested_head = fs::read_to_string(&head_before_ret)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_ne!(nested_head, c0, "AC1: HEAD must move to nested commit");
+        let subj = String::from_utf8_lossy(
+            &run_nested_editor_cmd(
+                &["log", "-1", "--format=%s", &nested_head],
+                &repo,
+                &env_root,
+                &[],
+            )
+            .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(subj, "nested", "AC1: nested commit subject");
+
+        // AC2: nested commit has an independent entry in operation-log.
+        let oplog_raw = fs::read_to_string(&oplog_before_ret).unwrap();
+        let oplog_json: serde_json::Value =
+            serde_json::from_str(oplog_raw.trim()).expect("parse op log json");
+        let entries = oplog_json["data"]["entries"]
+            .as_array()
+            .or_else(|| oplog_json["data"]["operations"].as_array())
+            .unwrap_or_else(|| panic!("AC2: unexpected op log json shape: {oplog_raw}"));
+        let has_nested_commit_op = entries.iter().any(|entry| {
+            let cmd = entry["command_name"]
+                .as_str()
+                .or_else(|| entry["command"].as_str());
+            let status = entry["status"].as_str();
+            cmd == Some("commit")
+                && matches!(
+                    status,
+                    Some("succeeded" | "success" | "Success" | "completed")
+                )
+        });
+        assert!(
+            has_nested_commit_op,
+            "AC2: nested commit must have an independent succeeded operation-log entry:\n{oplog_raw}"
+        );
+
+        // AC7: after editor exits, carrying the old token fails with
+        // `commit editor reentry token is not active` (plus V-6 SNAP-EQ).
+        let saved_token = fs::read_to_string(&token_file).unwrap();
+        assert!(
+            !saved_token.is_empty(),
+            "editor must have received reentry token"
+        );
+        #[cfg(feature = "storage-sqlite")]
+        let snap_pre_ac7 = if repo.join(".libra/libra.db").exists() {
+            Some(
+                super::snapshot::capture_snapshot(&repo)
+                    .await
+                    .expect("snap pre AC7"),
+            )
+        } else {
+            None
+        };
+        let late_out = run_nested_editor_cmd(
+            &[
+                "commit",
+                "--no-gpg-sign",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                "late",
+            ],
+            &repo,
+            &env_root,
+            &[(
+                libra::internal::operation::COMMIT_EDITOR_REENTRY_TOKEN_ENV,
+                &saved_token,
+            )],
+        );
+        assert!(
+            !late_out.status.success(),
+            "AC7: post-revoke token reuse must fail"
+        );
+        let late_stderr = String::from_utf8_lossy(&late_out.stderr);
+        assert!(
+            late_stderr.contains("commit editor reentry token is not active"),
+            "AC7: expected 'commit editor reentry token is not active', got:\n{late_stderr}"
+        );
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(before) = snap_pre_ac7 {
+            let after = super::snapshot::capture_snapshot(&repo)
+                .await
+                .expect("snap post AC7");
+            super::snapshot::assert_snap_eq(
+                &before,
+                &after,
+                &super::snapshot::SnapCompareOptions::failed_command("commit"),
+            );
+        }
+    }
+
+    // --- AC3 & AC4: two concurrent nested commits race for the same token ---
+    {
+        let repo = tmp.path().join("repo-race");
+        let c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "race-content\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+
+        let rc1 = tmp.path().join("ac3-rc1");
+        let rc2 = tmp.path().join("ac3-rc2");
+        let err1 = tmp.path().join("ac3-err1");
+        let err2 = tmp.path().join("ac3-err2");
+        let editor_race = write_exec_script(
+            &tmp.path().join("ed-race.sh"),
+            &format!(
+                r#"#!/bin/sh
+'{libra_bin}' commit --no-gpg-sign --no-verify --allow-empty -m nested1 >/dev/null 2>'{err1}' &
+p1=$!
+'{libra_bin}' commit --no-gpg-sign --no-verify --allow-empty -m nested2 >/dev/null 2>'{err2}' &
+p2=$!
+wait "$p1"; printf '%s' "$?" > '{rc1}'
+wait "$p2"; printf '%s' "$?" > '{rc2}'
+printf 'outer\n' > "$1"
+"#,
+                libra_bin = libra_bin,
+                err1 = err1.display(),
+                err2 = err2.display(),
+                rc1 = rc1.display(),
+                rc2 = rc2.display(),
+            ),
+        );
+
+        let _ = run_nested_editor_cmd(
+            &["commit", "--no-gpg-sign", "--no-verify"],
+            &repo,
+            &env_root,
+            &[("GIT_EDITOR", &editor_race)],
+        );
+        let code1: i32 = fs::read_to_string(&rc1).unwrap().trim().parse().unwrap();
+        let code2: i32 = fs::read_to_string(&rc2).unwrap().trim().parse().unwrap();
+        let stderr1 = fs::read_to_string(&err1).unwrap();
+        let stderr2 = fs::read_to_string(&err2).unwrap();
+        assert!(
+            (code1 == 0) ^ (code2 == 0),
+            "AC3: exactly one racing nested commit must succeed (rc1={code1}, rc2={code2})\nerr1:\n{stderr1}\nerr2:\n{stderr2}"
+        );
+        let loser_stderr = if code1 != 0 { &stderr1 } else { &stderr2 };
+        assert!(
+            loser_stderr.contains("commit editor reentry token already claimed"),
+            "AC4: loser stderr must contain 'commit editor reentry token already claimed', got:\n{loser_stderr}"
+        );
+        // Verify exactly 1 nested commit was created on top of c0.
+        let log_lines: Vec<String> = String::from_utf8_lossy(
+            &run_nested_editor_cmd(&["log", "--oneline"], &repo, &env_root, &[]).stdout,
+        )
+        .lines()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(
+            log_lines.len(),
+            2,
+            "AC3: expected exactly 2 commits total (c0 + 1 nested), got:\n{log_lines:?} (c0={c0})"
+        );
+    }
+
+    // --- AC8: claim vs revoke interleaving in BOTH orders ---
+    // Order 1: Revoke wins (nested pauses before claim -> outer revokes & commits -> nested rejected)
+    {
+        let repo = tmp.path().join("repo-ac8-revoke-wins");
+        let _c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "ac8-1\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+
+        let before_claim_ready = tmp.path().join("ac8-1-before-claim.ready");
+        let before_claim_go = tmp.path().join("ac8-1-before-claim.go");
+        let nested_pid_file = tmp.path().join("ac8-1-nested.pid");
+        let nested_err = tmp.path().join("ac8-1-nested.err");
+        let nested_done = tmp.path().join("ac8-1-nested.done");
+
+        let editor_script = write_exec_script(
+            &tmp.path().join("ed-ac8-1.sh"),
+            &format!(
+                r#"#!/bin/sh
+(
+  LIBRA_TEST_COMMIT_REENTRY_PAUSE_BEFORE_CLAIM_READY_PATH='{ready}' \
+  LIBRA_TEST_COMMIT_REENTRY_PAUSE_BEFORE_CLAIM_GO_PATH='{go}' \
+  '{libra_bin}' commit --no-gpg-sign --no-verify --allow-empty -m nested-lost >/dev/null 2>'{err}' </dev/null
+  printf '%s' "$?" > '{done}'
+) >/dev/null 2>&1 </dev/null &
+printf '%s' "$!" > '{pid_file}'
+while [ ! -f '{ready}' ]; do sleep 0.01; done
+printf 'outer wins\n' > "$1"
+"#,
+                ready = before_claim_ready.display(),
+                go = before_claim_go.display(),
+                libra_bin = libra_bin,
+                err = nested_err.display(),
+                done = nested_done.display(),
+                pid_file = nested_pid_file.display(),
+            ),
+        );
+
+        let outer_out = run_nested_editor_cmd(
+            &["commit", "--no-gpg-sign", "--no-verify"],
+            &repo,
+            &env_root,
+            &[("GIT_EDITOR", &editor_script)],
+        );
+        assert!(
+            outer_out.status.success(),
+            "AC8 Order 1: outer commit must succeed when revoke wins: {}",
+            String::from_utf8_lossy(&outer_out.stderr)
+        );
+        fs::write(&before_claim_go, "go").unwrap();
+        wait_for_marker_file(&nested_done, "AC8-1 nested done").await;
+        assert_ne!(
+            fs::read_to_string(&nested_done).unwrap().trim(),
+            "0",
+            "AC8 Order 1: nested commit after revoke must fail"
+        );
+        let n_err = fs::read_to_string(&nested_err).unwrap();
+        assert!(
+            n_err.contains("commit editor reentry token is not active"),
+            "AC8 Order 1: expected inactive token error, got:\n{n_err}"
+        );
+        let subj = String::from_utf8_lossy(
+            &run_nested_editor_cmd(&["log", "-1", "--format=%s"], &repo, &env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(subj, "outer wins", "AC8 Order 1: HEAD must be outer commit");
+    }
+
+    // Order 2: Claim wins (nested claims & registers identity before outer tries to revoke)
+    {
+        let repo = tmp.path().join("repo-ac8-claim-wins");
+        let _c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "ac8-2\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+
+        let after_claim_ready = tmp.path().join("ac8-2-after-claim.ready");
+        let after_claim_go = tmp.path().join("ac8-2-after-claim.go");
+        let before_revoke_ready = tmp.path().join("ac8-2-before-revoke.ready");
+        let before_revoke_go = tmp.path().join("ac8-2-before-revoke.go");
+        let nested_done = tmp.path().join("ac8-2-nested.done");
+
+        let editor_script = write_exec_script(
+            &tmp.path().join("ed-ac8-2.sh"),
+            &format!(
+                r#"#!/bin/sh
+(
+  LIBRA_TEST_COMMIT_REENTRY_PAUSE_AFTER_CLAIM_READY_PATH='{ac_ready}' \
+  LIBRA_TEST_COMMIT_REENTRY_PAUSE_AFTER_CLAIM_GO_PATH='{ac_go}' \
+  '{libra_bin}' commit --no-gpg-sign --no-verify -m nested-claimed-first >/dev/null 2>&1 </dev/null
+  printf '%s' "$?" > '{done}'
+) >/dev/null 2>&1 </dev/null &
+while [ ! -f '{ac_ready}' ]; do sleep 0.01; done
+printf 'outer loses\n' > "$1"
+"#,
+                ac_ready = after_claim_ready.display(),
+                ac_go = after_claim_go.display(),
+                libra_bin = libra_bin,
+                done = nested_done.display(),
+            ),
+        );
+
+        let mut outer = NestedTestChildGuard::new(
+            build_nested_editor_cmd(
+                &["commit", "--no-gpg-sign", "--no-verify"],
+                &repo,
+                &env_root,
+                &[
+                    ("GIT_EDITOR", &editor_script),
+                    (
+                        "LIBRA_TEST_COMMIT_REENTRY_PAUSE_BEFORE_REVOKE_READY_PATH",
+                        before_revoke_ready.to_str().unwrap(),
+                    ),
+                    (
+                        "LIBRA_TEST_COMMIT_REENTRY_PAUSE_BEFORE_REVOKE_GO_PATH",
+                        before_revoke_go.to_str().unwrap(),
+                    ),
+                ],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn outer AC8-2"),
+        );
+
+        wait_for_marker_file(&before_revoke_ready, "AC8-2 before_revoke_ready").await;
+
+        // Inspect persisted reentry guard BEFORE outer proceeds and BEFORE nested mutates.
+        let guard_bytes = fs::read(repo.join(".libra/info/commit-editor-reentry.json"))
+            .expect("AC8-2 guard file must exist");
+        let guard: libra::internal::operation::ReentryGuardRecord =
+            serde_json::from_slice(&guard_bytes).expect("parse guard json");
+        let claimed_pid: u32 = fs::read_to_string(&after_claim_ready)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            guard.state,
+            libra::internal::operation::ReentryGuardState::Claimed,
+            "AC8 Order 2: guard must be claimed before nested writes"
+        );
+        let claim = guard
+            .claim
+            .as_ref()
+            .expect("AC8 Order 2: claim identity must be registered");
+        assert_eq!(claim.pid, claimed_pid, "AC8 Order 2: registered PID");
+        #[cfg(target_os = "linux")]
+        assert!(
+            claim.start_time.is_some(),
+            "AC8 Order 2: registered non-reusable start_time"
+        );
+
+        fs::write(&before_revoke_go, "go").unwrap();
+        fs::write(&after_claim_go, "go").unwrap();
+        let outer_out = outer
+            .take()
+            .unwrap()
+            .wait_with_output()
+            .expect("wait outer AC8-2");
+        wait_for_marker_file(&nested_done, "AC8-2 nested done").await;
+        assert_eq!(
+            fs::read_to_string(&nested_done).unwrap().trim(),
+            "0",
+            "AC8 Order 2: claimed nested commit must succeed"
+        );
+        assert!(
+            !outer_out.status.success(),
+            "AC8 Order 2: outer must abort after nested commit mutated HEAD"
+        );
+        let subj = String::from_utf8_lossy(
+            &run_nested_editor_cmd(&["log", "-1", "--format=%s"], &repo, &env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(subj, "nested-claimed-first");
+    }
+}
+
+/// CS-23a AC1–AC8 (#784, ADR-CS-04): outer `commit` bounded wait, timeout
+/// termination of verified controlled process tree, crash safety (SIGKILL on
+/// outer), PID reuse protection, and termination-failure safety.
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_nested_editor_wait_and_termination() {
+    use std::process::Stdio;
+
+    let tmp = tempdir().unwrap();
+    let env_root = tmp.path().join("env");
+    let libra_bin = env!("CARGO_BIN_EXE_libra");
+
+    // --- AC1: outer waits while claimed nested commit is paused ---
+    {
+        let repo = tmp.path().join("repo-ac1");
+        let _c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "ac1\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+
+        let ready = tmp.path().join("ac1.ready");
+        let go = tmp.path().join("ac1.go");
+        let ed_exited = tmp.path().join("ac1.ed-exited");
+        let editor = write_exec_script(
+            &tmp.path().join("ed-23a-ac1.sh"),
+            &format!(
+                r#"#!/bin/sh
+LIBRA_TEST_COMMIT_REENTRY_PAUSE_AFTER_CLAIM_READY_PATH='{ready}' \
+LIBRA_TEST_COMMIT_REENTRY_PAUSE_AFTER_CLAIM_GO_PATH='{go}' \
+'{libra_bin}' commit --no-gpg-sign --no-verify -m nested-ac1 >/dev/null 2>&1 </dev/null &
+while [ ! -f '{ready}' ]; do sleep 0.01; done
+printf 'outer\n' > "$1"
+printf 'done' > '{ed_exited}'
+"#,
+                ready = ready.display(),
+                go = go.display(),
+                libra_bin = libra_bin,
+                ed_exited = ed_exited.display(),
+            ),
+        );
+
+        let mut outer = NestedTestChildGuard::new(
+            build_nested_editor_cmd(
+                &["commit", "--no-gpg-sign", "--no-verify"],
+                &repo,
+                &env_root,
+                &[
+                    ("GIT_EDITOR", &editor),
+                    (
+                        libra::internal::operation::TEST_COMMIT_NESTED_WAIT_MS_ENV,
+                        "5000",
+                    ),
+                ],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn outer AC1"),
+        );
+
+        wait_for_marker_file(&ed_exited, "AC1 editor exited").await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            outer.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "AC1: outer must not return while claimed nested commit is still paused"
+        );
+        fs::write(&go, "go").unwrap();
+        let _out = outer
+            .take()
+            .unwrap()
+            .wait_with_output()
+            .expect("wait outer AC1");
+        let subj = String::from_utf8_lossy(
+            &run_nested_editor_cmd(&["log", "-1", "--format=%s"], &repo, &env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(subj, "nested-ac1");
+    }
+
+    // --- AC2, AC3, AC4: bounded timeout terminates controlled tree & holds lease ---
+    {
+        let repo = tmp.path().join("repo-ac234");
+        let _c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "ac234\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+
+        // Controlled descendant child spawned by nested commit's pre-commit hook.
+        // Place marker files inside `repo` so the repository-hook Landlock
+        // sandbox permits the hook to write them.
+        let hook_ready = repo.join(".ac234-hook.ready");
+        let child_pid_file = repo.join(".ac234-child.pid");
+        let _hook = write_exec_script(
+            &repo.join(".libra/hooks/pre-commit"),
+            &format!(
+                r#"#!/bin/sh
+sleep 60 </dev/null >/dev/null 2>&1 &
+spid=$!
+printf '%s' "$spid" > '{child_pid_file}'
+printf 'hook-ready' > '{hook_ready}'
+wait "$spid"
+"#,
+                child_pid_file = child_pid_file.display(),
+                hook_ready = hook_ready.display(),
+            ),
+        );
+
+        let nested_pid_file = tmp.path().join("ac234-nested.pid");
+        let editor = write_exec_script(
+            &tmp.path().join("ed-23a-ac234.sh"),
+            &format!(
+                r#"#!/bin/sh
+'{libra_bin}' commit --no-gpg-sign -m nested-hang >/dev/null 2>&1 </dev/null &
+printf '%s' "$!" > '{nested_pid_file}'
+while [ ! -f '{hook_ready}' ]; do sleep 0.01; done
+printf 'outer\n' > "$1"
+"#,
+                libra_bin = libra_bin,
+                nested_pid_file = nested_pid_file.display(),
+                hook_ready = hook_ready.display(),
+            ),
+        );
+
+        let mut outer = NestedTestChildGuard::new(
+            build_nested_editor_cmd(
+                &["commit", "--no-gpg-sign", "--no-verify"],
+                &repo,
+                &env_root,
+                &[
+                    ("GIT_EDITOR", &editor),
+                    (
+                        libra::internal::operation::TEST_COMMIT_NESTED_WAIT_MS_ENV,
+                        "500",
+                    ),
+                ],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn outer AC234"),
+        );
+
+        wait_for_marker_file(&hook_ready, "AC234 hook_ready").await;
+        let nested_pid: u32 = fs::read_to_string(&nested_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _inner_child_pid = fs::read_to_string(&child_pid_file).unwrap();
+        let guard_bytes = fs::read(repo.join(".libra/info/commit-editor-reentry.json"))
+            .expect("guard file during wait");
+        let guard: libra::internal::operation::ReentryGuardRecord =
+            serde_json::from_slice(&guard_bytes).expect("parse guard");
+        let nested_ident = guard.claim.expect("nested claim identity");
+        assert_eq!(nested_ident.pid, nested_pid);
+
+        // Collect all live host-namespace descendants of `nested_pid` (hook
+        // sandbox wrapper, shell, and `sleep 60`) with their non-reusable start
+        // times so we verify real host-PID tree termination (not PID-namespace
+        // local PIDs from inside bwrap).
+        #[cfg(target_os = "linux")]
+        let host_descendants: Vec<libra::internal::operation::ReentryProcessIdentity> = {
+            let mut procs: Vec<(u32, u32, u64)> = Vec::new();
+            for entry in fs::read_dir("/proc").unwrap().flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/stat"))
+                    && let Some(rparen) = raw.rfind(')')
+                    && let Some(after) = raw.get(rparen + 1..)
+                {
+                    let fields: Vec<&str> = after.split_ascii_whitespace().collect();
+                    if fields.len() > 19
+                        && let (Some(st), Ok(ppid), Ok(starttime)) = (
+                            fields[0].chars().next(),
+                            fields[1].parse::<u32>(),
+                            fields[19].parse::<u64>(),
+                        )
+                        && !matches!(st, 'Z' | 'X' | 'x')
+                    {
+                        procs.push((pid, ppid, starttime));
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            let mut queue = std::collections::VecDeque::new();
+            let mut seen = std::collections::HashSet::new();
+            queue.push_back(nested_pid);
+            seen.insert(nested_pid);
+            while let Some(parent) = queue.pop_front() {
+                for &(pid, ppid, starttime) in &procs {
+                    if ppid == parent && seen.insert(pid) {
+                        out.push(libra::internal::operation::ReentryProcessIdentity {
+                            pid,
+                            start_time: Some(starttime),
+                            claim_id: format!("desc-{pid}"),
+                        });
+                        queue.push_back(pid);
+                    }
+                }
+            }
+            assert!(
+                !out.is_empty(),
+                "AC2: expected at least one live host-namespace descendant of nested commit {nested_pid}"
+            );
+            out
+        };
+
+        // AC4: external concurrent `libra commit` fails while outer waits & terminates.
+        let ext = run_nested_editor_cmd(
+            &[
+                "commit",
+                "--no-gpg-sign",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                "ext-ac4",
+            ],
+            &repo,
+            &env_root,
+            &[],
+        );
+        assert!(
+            !ext.status.success(),
+            "AC4: external commit must fail during wait"
+        );
+        assert!(
+            String::from_utf8_lossy(&ext.stderr).contains("operation scope lease is already held"),
+            "AC4 stderr: {}",
+            String::from_utf8_lossy(&ext.stderr)
+        );
+
+        let outer_out = outer
+            .take()
+            .unwrap()
+            .wait_with_output()
+            .expect("wait outer AC234");
+        assert!(
+            !outer_out.status.success(),
+            "AC3: outer must fail on timeout"
+        );
+        let outer_stderr = String::from_utf8_lossy(&outer_out.stderr);
+        assert!(
+            outer_stderr.contains("timed out waiting for nested commit"),
+            "AC3: expected 'timed out waiting for nested commit', got:\n{outer_stderr}"
+        );
+
+        // AC2: controlled process tree (both nested commit and every verified
+        // host-namespace descendant) must ALREADY be exited when outer returns.
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                libra::internal::operation::inspect_process_identity(&nested_ident),
+                libra::internal::operation::ProcessLiveness::Exited,
+                "AC2: nested commit process must already be exited before outer returns"
+            );
+            for desc in &host_descendants {
+                assert_eq!(
+                    libra::internal::operation::inspect_process_identity(desc),
+                    libra::internal::operation::ProcessLiveness::Exited,
+                    "AC2: controlled descendant process {} must already be exited before outer returns",
+                    desc.pid
+                );
+            }
+        }
+    }
+
+    // --- AC5: SIGKILL on outer keeps exclusive guard alive while nested is paused ---
+    {
+        let repo = tmp.path().join("repo-ac5");
+        let _c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "ac5\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+
+        let ready = tmp.path().join("ac5.ready");
+        let go = tmp.path().join("ac5.go");
+        let ed_hold = tmp.path().join("ac5.ed-hold");
+        let editor = write_exec_script(
+            &tmp.path().join("ed-23a-ac5.sh"),
+            &format!(
+                r#"#!/bin/sh
+LIBRA_TEST_COMMIT_REENTRY_PAUSE_AFTER_CLAIM_READY_PATH='{ready}' \
+LIBRA_TEST_COMMIT_REENTRY_PAUSE_AFTER_CLAIM_GO_PATH='{go}' \
+'{libra_bin}' commit --no-gpg-sign --no-verify -m nested-survives-sigkill >/dev/null 2>&1 </dev/null &
+while [ ! -f '{ready}' ]; do sleep 0.01; done
+while [ ! -f '{ed_hold}' ]; do sleep 0.01; done
+printf 'outer\n' > "$1"
+"#,
+                ready = ready.display(),
+                go = go.display(),
+                libra_bin = libra_bin,
+                ed_hold = ed_hold.display(),
+            ),
+        );
+
+        let mut outer = NestedTestChildGuard::new(
+            build_nested_editor_cmd(
+                &["commit", "--no-gpg-sign", "--no-verify"],
+                &repo,
+                &env_root,
+                &[("GIT_EDITOR", &editor)],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn outer AC5"),
+        );
+
+        wait_for_marker_file(&ready, "AC5 nested ready").await;
+        let nested_pid: u32 = fs::read_to_string(&ready).unwrap().trim().parse().unwrap();
+        let guard_bytes =
+            fs::read(repo.join(".libra/info/commit-editor-reentry.json")).expect("AC5 guard file");
+        let guard: libra::internal::operation::ReentryGuardRecord =
+            serde_json::from_slice(&guard_bytes).expect("parse AC5 guard");
+        let nested_ident = guard.claim.expect("AC5 claim identity");
+        assert_eq!(nested_ident.pid, nested_pid);
+
+        // SIGKILL outer and reap it so its `operation-v2.lock` flock is released by the OS.
+        let mut outer_child = outer.take().unwrap();
+        outer_child.kill().expect("SIGKILL outer");
+        let _ = outer_child.wait().expect("reap SIGKILLed outer");
+        fs::write(&ed_hold, "go").unwrap();
+
+        // While nested is STILL paused, external concurrent `libra commit` must fail.
+        let ext = run_nested_editor_cmd(
+            &[
+                "commit",
+                "--no-gpg-sign",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                "intruder",
+            ],
+            &repo,
+            &env_root,
+            &[],
+        );
+        assert!(
+            !ext.status.success(),
+            "AC5: external commit must fail while nested commit is still active after outer SIGKILL"
+        );
+        assert!(
+            String::from_utf8_lossy(&ext.stderr).contains("operation scope lease is already held"),
+            "AC5 stderr: {}",
+            String::from_utf8_lossy(&ext.stderr)
+        );
+
+        // Unblock nested commit and wait until it exits cleanly.
+        fs::write(&go, "go").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while libra::internal::operation::inspect_process_identity(&nested_ident)
+            == libra::internal::operation::ProcessLiveness::AliveMatch
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let subj = String::from_utf8_lossy(
+            &run_nested_editor_cmd(&["log", "-1", "--format=%s"], &repo, &env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(subj, "nested-survives-sigkill");
+    }
+
+    // --- AC6 & AC7: PID reuse protection (decoy receives NO signal + mutex kept) ---
+    {
+        let repo = tmp.path().join("repo-ac67");
+        let _c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "ac67\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+
+        let mut decoy = NestedTestChildGuard::new(
+            Command::new("sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn decoy process"),
+        );
+        let decoy_pid = decoy.as_mut().unwrap().id();
+
+        let ready = tmp.path().join("ac67.ready");
+        let go = tmp.path().join("ac67.go");
+        let ed_go = tmp.path().join("ac67.ed-go");
+        let editor = write_exec_script(
+            &tmp.path().join("ed-23a-ac67.sh"),
+            &format!(
+                r#"#!/bin/sh
+LIBRA_TEST_COMMIT_REENTRY_PAUSE_AFTER_CLAIM_READY_PATH='{ready}' \
+LIBRA_TEST_COMMIT_REENTRY_PAUSE_AFTER_CLAIM_GO_PATH='{go}' \
+'{libra_bin}' commit --no-gpg-sign --no-verify -m nested-reused >/dev/null 2>&1 </dev/null &
+while [ ! -f '{ready}' ]; do sleep 0.01; done
+while [ ! -f '{ed_go}' ]; do sleep 0.01; done
+printf 'outer\n' > "$1"
+"#,
+                ready = ready.display(),
+                go = go.display(),
+                libra_bin = libra_bin,
+                ed_go = ed_go.display(),
+            ),
+        );
+
+        let mut outer = NestedTestChildGuard::new(
+            build_nested_editor_cmd(
+                &["commit", "--no-gpg-sign", "--no-verify"],
+                &repo,
+                &env_root,
+                &[
+                    ("GIT_EDITOR", &editor),
+                    (
+                        libra::internal::operation::TEST_COMMIT_NESTED_WAIT_MS_ENV,
+                        "200",
+                    ),
+                ],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn outer AC67"),
+        );
+
+        wait_for_marker_file(&ready, "AC67 nested ready").await;
+        let real_nested_pid: u32 = fs::read_to_string(&ready).unwrap().trim().parse().unwrap();
+
+        // Simulate registered PID being reused by `decoy_pid` (distinct start_time).
+        let guard_path = repo.join(".libra/info/commit-editor-reentry.json");
+        let mut guard: libra::internal::operation::ReentryGuardRecord =
+            serde_json::from_slice(&fs::read(&guard_path).unwrap()).unwrap();
+        if let Some(claim) = guard.claim.as_mut() {
+            claim.pid = decoy_pid;
+            // Ensure guaranteed start_time mismatch even if started on same tick.
+            claim.start_time = Some(1);
+        }
+        let tmp_guard = guard_path.with_extension("json.patch");
+        fs::write(&tmp_guard, serde_json::to_vec(&guard).unwrap()).unwrap();
+        fs::rename(&tmp_guard, &guard_path).unwrap();
+
+        fs::write(&ed_go, "go").unwrap();
+        let outer_out = outer
+            .take()
+            .unwrap()
+            .wait_with_output()
+            .expect("wait outer AC67");
+        assert!(
+            !outer_out.status.success(),
+            "AC6/AC7: outer must fail on PID reuse"
+        );
+
+        // AC6: decoy process MUST still be alive (never received any termination signal).
+        assert!(
+            decoy.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "AC6: unrelated process reusing PID must NOT receive termination signal"
+        );
+
+        // AC7: external concurrent `libra commit` fails with scope lease held (safety lockout).
+        let ext = run_nested_editor_cmd(
+            &[
+                "commit",
+                "--no-gpg-sign",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                "ext-ac7",
+            ],
+            &repo,
+            &env_root,
+            &[],
+        );
+        assert!(
+            !ext.status.success(),
+            "AC7: external commit must remain locked out"
+        );
+        assert!(
+            String::from_utf8_lossy(&ext.stderr).contains("operation scope lease is already held"),
+            "AC7 stderr: {}",
+            String::from_utf8_lossy(&ext.stderr)
+        );
+
+        // Clean up paused nested child so tempdir drops cleanly.
+        let _ = Command::new("kill")
+            .args(["-9", &real_nested_pid.to_string()])
+            .status();
+    }
+
+    // --- AC8: termination failure keeps mutex held ---
+    {
+        let repo = tmp.path().join("repo-ac8");
+        let _c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "ac8\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+
+        let ready = tmp.path().join("ac8.ready");
+        let go = tmp.path().join("ac8.go");
+        let editor = write_exec_script(
+            &tmp.path().join("ed-23a-ac8.sh"),
+            &format!(
+                r#"#!/bin/sh
+LIBRA_TEST_COMMIT_REENTRY_PAUSE_AFTER_CLAIM_READY_PATH='{ready}' \
+LIBRA_TEST_COMMIT_REENTRY_PAUSE_AFTER_CLAIM_GO_PATH='{go}' \
+'{libra_bin}' commit --no-gpg-sign --no-verify -m nested-termfail >/dev/null 2>&1 </dev/null &
+while [ ! -f '{ready}' ]; do sleep 0.01; done
+printf 'outer\n' > "$1"
+"#,
+                ready = ready.display(),
+                go = go.display(),
+                libra_bin = libra_bin,
+            ),
+        );
+
+        let outer_out = run_nested_editor_cmd(
+            &["commit", "--no-gpg-sign", "--no-verify"],
+            &repo,
+            &env_root,
+            &[
+                ("GIT_EDITOR", &editor),
+                (
+                    libra::internal::operation::TEST_COMMIT_NESTED_WAIT_MS_ENV,
+                    "150",
+                ),
+                ("LIBRA_TEST_COMMIT_NESTED_FAIL_TERMINATE", "1"),
+            ],
+        );
+        assert!(
+            !outer_out.status.success(),
+            "AC8: outer must fail when termination fails"
+        );
+        let real_nested_pid: u32 = fs::read_to_string(&ready).unwrap().trim().parse().unwrap();
+
+        let ext = run_nested_editor_cmd(
+            &[
+                "commit",
+                "--no-gpg-sign",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                "ext-ac8",
+            ],
+            &repo,
+            &env_root,
+            &[],
+        );
+        assert!(
+            !ext.status.success(),
+            "AC8: external commit must remain locked out after termination failure"
+        );
+        assert!(
+            String::from_utf8_lossy(&ext.stderr).contains("operation scope lease is already held"),
+            "AC8 stderr: {}",
+            String::from_utf8_lossy(&ext.stderr)
+        );
+
+        let _ = Command::new("kill")
+            .args(["-9", &real_nested_pid.to_string()])
+            .status();
+    }
+}
+
+/// CS-23b AC1–AC7 (#784, ADR-CS-04): outer `commit` detects nested changes in
+/// HEAD/refs, index, and worktree under held `ScopeLease`, aborts with
+/// `LBR-CONFLICT-002`, preserves nested commit & independent operation-log entry,
+/// keeps outer operation-log before/after isolated from nested ref changes, and
+/// holds `ScopeLease` until finalization completes.
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_nested_editor_state_and_oplog_isolation() {
+    use std::process::Stdio;
+
+    let tmp = tempdir().unwrap();
+    let env_root = tmp.path().join("env");
+    let libra_bin = env!("CARGO_BIN_EXE_libra");
+
+    fn assert_conflict_002(out: &std::process::Output, label: &str) {
+        assert!(!out.status.success(), "{label}: outer commit must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let json_line = stderr
+            .lines()
+            .rev()
+            .find(|line| line.trim_start().starts_with('{'))
+            .unwrap_or_else(|| panic!("{label}: expected JSON error line in stderr:\n{stderr}"));
+        let parsed: serde_json::Value = serde_json::from_str(json_line)
+            .unwrap_or_else(|e| panic!("{label}: expected valid JSON error line ({e}):\n{stderr}"));
+        assert_eq!(
+            parsed["error_code"].as_str(),
+            Some("LBR-CONFLICT-002"),
+            "{label}: expected LBR-CONFLICT-002, got:\n{stderr}"
+        );
+    }
+
+    // --- AC1: ref scenario (nested commit advances HEAD) ---
+    {
+        let repo = tmp.path().join("repo-ref");
+        let _c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "ref-v2\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+        let editor = write_exec_script(
+            &tmp.path().join("ed-23b-ref.sh"),
+            &format!(
+                "#!/bin/sh\n'{libra_bin}' commit --no-gpg-sign --no-verify -m nested-ref >/dev/null 2>&1\nprintf 'outer\\n' > \"$1\"\n"
+            ),
+        );
+        let out = run_nested_editor_cmd(
+            &["commit", "--no-gpg-sign", "--no-verify"],
+            &repo,
+            &env_root,
+            &[("GIT_EDITOR", &editor), ("LIBRA_ERROR_JSON", "1")],
+        );
+        assert_conflict_002(&out, "AC1 ref scenario");
+    }
+
+    // --- AC2: index scenario (raw `.libra/index` copy without Libra write command) ---
+    {
+        let repo = tmp.path().join("repo-index");
+        let _c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "idx-a-v2\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+        let original_index_bytes = fs::read(repo.join(".libra/index")).unwrap();
+        // Prepare an index snapshot that also stages a change to `b.txt`, then
+        // restore the worktree & original index so HEAD/refs/worktree are unchanged.
+        fs::write(repo.join("b.txt"), "idx-b-v2\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "b.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+        let prepared_index = tmp.path().join("ac2-prepared.index");
+        fs::copy(repo.join(".libra/index"), &prepared_index).unwrap();
+        fs::write(repo.join("b.txt"), "base-b\n").unwrap();
+        fs::write(repo.join(".libra/index"), &original_index_bytes).unwrap();
+
+        let editor = write_exec_script(
+            &tmp.path().join("ed-23b-index.sh"),
+            &format!(
+                "#!/bin/sh\ncp '{}' '{}'\nprintf 'outer\\n' > \"$1\"\n",
+                prepared_index.display(),
+                repo.join(".libra/index").display(),
+            ),
+        );
+        let out = run_nested_editor_cmd(
+            &["commit", "--no-gpg-sign", "--no-verify"],
+            &repo,
+            &env_root,
+            &[("GIT_EDITOR", &editor), ("LIBRA_ERROR_JSON", "1")],
+        );
+        assert_conflict_002(&out, "AC2 index scenario");
+    }
+
+    // --- AC3: worktree scenario (tracked file edited directly; HEAD/refs/index unchanged) ---
+    {
+        let repo = tmp.path().join("repo-wt");
+        let _c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "wt-a-v2\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+        let editor = write_exec_script(
+            &tmp.path().join("ed-23b-wt.sh"),
+            &format!(
+                "#!/bin/sh\nprintf 'worktree-edited\\n' > '{}'\nprintf 'outer\\n' > \"$1\"\n",
+                repo.join("b.txt").display(),
+            ),
+        );
+        let out = run_nested_editor_cmd(
+            &["commit", "--no-gpg-sign", "--no-verify"],
+            &repo,
+            &env_root,
+            &[("GIT_EDITOR", &editor), ("LIBRA_ERROR_JSON", "1")],
+        );
+        assert_conflict_002(&out, "AC3 worktree scenario");
+    }
+
+    // --- AC4, AC5, AC6, AC7: combined scenario + S_n SNAP-EQ + op-log isolation + finalize lock ---
+    {
+        let repo = tmp.path().join("repo-combined");
+        let c0 = init_nested_editor_repo(&repo, &env_root);
+        fs::write(repo.join("a.txt"), "comb-a-v2\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "a.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+        let orig_idx = fs::read(repo.join(".libra/index")).unwrap();
+        // Pre-prepare index bytes with `b.txt` staged too so blob exists in objects.
+        fs::write(repo.join("b.txt"), "comb-b-staged\n").unwrap();
+        assert!(
+            run_nested_editor_cmd(&["add", "b.txt"], &repo, &env_root, &[])
+                .status
+                .success()
+        );
+        let prepared_idx = tmp.path().join("ac4-prepared.index");
+        fs::copy(repo.join(".libra/index"), &prepared_idx).unwrap();
+        fs::write(repo.join("b.txt"), "base-b\n").unwrap();
+        fs::write(repo.join(".libra/index"), &orig_idx).unwrap();
+
+        let sn_ready = tmp.path().join("ac4-sn.ready");
+        let sn_go = tmp.path().join("ac4-sn.go");
+        let fin_ready = tmp.path().join("ac7-fin.ready");
+        let fin_go = tmp.path().join("ac7-fin.go");
+
+        let editor = write_exec_script(
+            &tmp.path().join("ed-23b-comb.sh"),
+            &format!(
+                r#"#!/bin/sh
+'{libra_bin}' commit --no-gpg-sign --no-verify -m nested-combined >/dev/null 2>&1
+cp '{prepared_idx}' '{live_idx}'
+printf 'comb-b-worktree\n' > '{b_path}'
+printf 'outer\n' > "$1"
+printf 'sn' > '{sn_ready}'
+while [ ! -f '{sn_go}' ]; do sleep 0.01; done
+"#,
+                libra_bin = libra_bin,
+                prepared_idx = prepared_idx.display(),
+                live_idx = repo.join(".libra/index").display(),
+                b_path = repo.join("b.txt").display(),
+                sn_ready = sn_ready.display(),
+                sn_go = sn_go.display(),
+            ),
+        );
+
+        let mut outer = NestedTestChildGuard::new(
+            build_nested_editor_cmd(
+                &["commit", "--no-gpg-sign", "--no-verify"],
+                &repo,
+                &env_root,
+                &[
+                    ("GIT_EDITOR", &editor),
+                    ("LIBRA_ERROR_JSON", "1"),
+                    (
+                        "LIBRA_TEST_COMMIT_OUTER_FINALIZE_PAUSE_READY_PATH",
+                        fin_ready.to_str().unwrap(),
+                    ),
+                    (
+                        "LIBRA_TEST_COMMIT_OUTER_FINALIZE_PAUSE_GO_PATH",
+                        fin_go.to_str().unwrap(),
+                    ),
+                ],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn outer combined"),
+        );
+
+        wait_for_marker_file(&sn_ready, "AC4 S_n ready").await;
+        let nested_head = String::from_utf8_lossy(
+            &run_nested_editor_cmd(&["rev-parse", "HEAD"], &repo, &env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_ne!(
+            nested_head, c0,
+            "nested commit must advance HEAD before S_n"
+        );
+
+        #[cfg(feature = "storage-sqlite")]
+        let snap_sn = if repo.join(".libra/libra.db").exists() {
+            Some(
+                super::snapshot::capture_snapshot(&repo)
+                    .await
+                    .expect("capture S_n"),
+            )
+        } else {
+            None
+        };
+
+        // Allow editor to return so outer detects changes and enters finalization pause.
+        fs::write(&sn_go, "go").unwrap();
+        wait_for_marker_file(&fin_ready, "AC7 finalize pause ready").await;
+
+        // AC7: during outer finalization pause, external concurrent `libra commit` must fail.
+        let ext = run_nested_editor_cmd(
+            &[
+                "commit",
+                "--no-gpg-sign",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                "ext-ac7",
+            ],
+            &repo,
+            &env_root,
+            &[],
+        );
+        assert!(
+            !ext.status.success(),
+            "AC7: external commit must fail during finalize"
+        );
+        assert!(
+            String::from_utf8_lossy(&ext.stderr).contains("operation scope lease is already held"),
+            "AC7 stderr: {}",
+            String::from_utf8_lossy(&ext.stderr)
+        );
+
+        fs::write(&fin_go, "go").unwrap();
+        let outer_out = outer
+            .take()
+            .unwrap()
+            .wait_with_output()
+            .expect("wait outer combined");
+        assert_conflict_002(&outer_out, "AC4 combined outer");
+
+        // Verify nested commit + worktree edit are preserved.
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_nested_editor_cmd(&["rev-parse", "HEAD"], &repo, &env_root, &[]).stdout
+            )
+            .trim(),
+            nested_head,
+            "AC4: nested HEAD must be preserved"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("b.txt")).unwrap(),
+            "comb-b-worktree\n",
+            "AC4: nested worktree change must be preserved"
+        );
+
+        // AC5 (works on both SQLite & Redb via `op log --json`):
+        let oplog_out = run_nested_editor_cmd(&["op", "log", "--json"], &repo, &env_root, &[]);
+        assert!(oplog_out.status.success(), "AC5 op log");
+        let oplog_json: serde_json::Value =
+            serde_json::from_slice(&oplog_out.stdout).expect("parse op log json");
+        let entries = oplog_json["data"]["entries"]
+            .as_array()
+            .or_else(|| oplog_json["data"]["operations"].as_array())
+            .expect("op log entries array");
+        assert!(
+            entries.iter().any(|e| {
+                let cmd = e["command_name"].as_str().or_else(|| e["command"].as_str());
+                let st = e["status"].as_str();
+                cmd == Some("commit")
+                    && matches!(st, Some("succeeded" | "success" | "Success" | "completed"))
+            }),
+            "AC5: nested commit operation-log entry must still exist:\n{}",
+            String::from_utf8_lossy(&oplog_out.stdout)
+        );
+
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(sn) = snap_sn {
+            use std::str::FromStr;
+
+            use libra::internal::operation::view::RepoViewV2;
+
+            let s_after = super::snapshot::capture_snapshot(&repo)
+                .await
+                .expect("capture S_after");
+
+            // AC4: SNAP-EQ against S_n (allowing only outer commit's running -> failed transition).
+            super::snapshot::assert_snap_eq(
+                &sn,
+                &s_after,
+                &super::snapshot::SnapCompareOptions::failed_command("commit"),
+            );
+
+            // AC5: nested commit operation row still exists in SQLite `operation` table.
+            let nested_op = s_after
+                .operation_log
+                .operations
+                .iter()
+                .find(|op| {
+                    op.command_name.as_deref() == Some("commit")
+                        && matches!(op.status.as_str(), "succeeded" | "success")
+                })
+                .expect("AC5: nested commit succeeded op row must exist");
+            assert!(matches!(nested_op.status.as_str(), "succeeded" | "success"));
+
+            // AC6: outer operation-log entry's before/after must NOT absorb nested ref changes.
+            let outer_op_id = sn
+                .operation_log
+                .operations
+                .iter()
+                .find(|op| op.command_name.as_deref() == Some("commit") && op.status == "running")
+                .expect("outer running op row in S_n")
+                .op_id
+                .clone();
+            let outer_op = s_after
+                .operation_log
+                .operations
+                .iter()
+                .find(|op| op.op_id == outer_op_id)
+                .expect("outer op row in S_after");
+            assert_eq!(
+                outer_op.status, "failed",
+                "AC6: outer op status must be failed"
+            );
+            assert_eq!(
+                outer_op.pre_view_oid, outer_op.post_view_oid,
+                "AC6: outer op pre_view_oid must equal post_view_oid (no absorbed nested diff)"
+            );
+            let storage =
+                libra::utils::client_storage::ClientStorage::try_init(repo.join(".libra/objects"))
+                    .expect("open objects");
+            let view_oid = git_internal::hash::ObjectHash::from_str(&outer_op.post_view_oid)
+                .expect("outer view oid");
+            let view = RepoViewV2::from_canonical_bytes(&storage.get(&view_oid).expect("view"))
+                .expect("decode outer view");
+            let refs_bytes = storage.get(&view.refs_facet_oid).expect("refs facet");
+            let refs_text = String::from_utf8_lossy(&refs_bytes);
+            assert!(
+                !refs_text.contains(&nested_head),
+                "AC6: outer operation-log view must not contain nested commit OID {nested_head}:\n{refs_text}"
+            );
+        }
+    }
+}

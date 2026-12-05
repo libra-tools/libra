@@ -8,9 +8,11 @@ and `Date:` metadata while using the current Libra identity as committer.
 
 ```text
 libra am [-3 | --3way | --no-3way] [-p<n>] [-C<n>] [--directory=<dir>]
-         [-s | --signoff | --no-signoff] [--whitespace=fix] [<patch|mbox|->...]
-libra am [--signoff | --no-signoff] --continue
-libra am --skip
+         [-q | --quiet | --no-quiet] [-s | --signoff | --no-signoff]
+         [--whitespace=fix] [--quoted-cr=strip] [<patch|mbox|->...]
+libra am [-q | --quiet | --no-quiet] [--signoff | --no-signoff] --continue
+libra am [-3 | --3way | --no-3way] [-q | --quiet | --no-quiet] [--signoff | --no-signoff] --retry
+libra am [-q | --quiet | --no-quiet] --skip
 libra am --abort
 ```
 
@@ -65,7 +67,14 @@ supported text part (`text/plain`, `text/x-patch`, `text/x-diff`) is
 decoded with its own transfer encoding and concatenated in order, HTML
 alternatives and binary attachments are skipped, and a multipart mail
 with no supported text part fails closed. `format-patch --attach` output
-therefore applies directly. It reads `From:`,
+therefore applies directly. With `--quoted-cr=strip` (or `mailinfo.quotedCr=strip`
+following the strict `local -> global -> system` cascade, CLI taking precedence),
+quoted carriage returns ending transfer-decoded (`quoted-printable` and `base64`)
+CRLF lines are stripped while keeping LF and any embedded standalone CR bytes;
+when unset, Libra retains transfer-decoded CRLF verbatim without extra stderr
+warnings (an intentional divergence from Git's default `warn`, tracked under
+`DEFER-AM-01`; other explicit `--quoted-cr` / `mailinfo.quotedCr` values such as
+`warn` and `nowarn` fail closed before claiming sequencer state). It reads `From:`,
 `Date:`, and `Subject:`, removes a leading `[PATCH ...]` subject marker, honors
 the standard in-body `From:` override, and extracts the text `diff --git`
 section after the `---` separator. UTF-8/US-ASCII RFC 2047 `B` and `Q` encoded
@@ -132,6 +141,14 @@ leaves the current HEAD unchanged and keeps the series resumable:
 2. stage only paths named by the current patch with `libra add`;
 3. run `libra am --continue`.
 
+Use `--retry` (optionally with `-3`/`--3way` or `--no-3way` as a one-shot
+override for the current mail without mutating the saved series policy) to
+retry the current patch when the session paused without conflict markers and
+both the index and working tree are pristine. `--retry` refuses fail-closed
+before any write or hook invocation if there is no session, HEAD/branch identity
+drifted, the session paused in conflict, any unmerged/staged/unstaged tracked
+change exists, any untracked path collides with a patch target, or index/target
+inspection fails — it never runs `reset --hard` or deletes untracked files.
 Use `--skip` to discard the current patch and continue with the next one, or
 `--abort` to discard the entire series and restore the pre-`am` state.
 
@@ -150,13 +167,17 @@ The clean-worktree preflight honors explicit `text`/`eol` rules, so an equivalen
 | `-p <n>` | Strip `<n>` leading path components (`strip path components`, default `1`); persisted across target discovery, state reload, prepare, and three-way lookup. |
 | `-C <n>` | Require at least `<n>` surrounding context lines before and after each hunk change (non-negative integer; `-C0` performs bounded matching and still rejects mismatched deletions or out-of-bounds insertions). |
 | `--directory=<dir>` | Prepend normalized relative `<dir>` to all targets after `-p<n>` stripping (rejects absolute paths and leading `../` escapes). |
-| `-s`, `--signoff` | Append a committer `Signed-off-by` sign-off trailer (deduplicating an identical trailing line). On `--continue`, applies as a one-shot override to the current mail only. |
-| `--no-signoff` | Do not append a `Signed-off-by` sign-off trailer (overrides earlier `-s`/`--signoff`, or disables sign-off for the current mail on `--continue`). |
+| `-q`, `--quiet` | Suppress `Applying:` progress messages. Combines last-one-wins with `--no-quiet` across both root (`libra -q am --no-quiet`) and subcommand (`libra am --no-quiet -q`) positions. |
+| `--no-quiet` | Restore `Applying:` progress messages when `-q`/`--quiet` appeared earlier (including on `--continue`/`--retry`/`--skip`). Does not override `--machine` (NDJSON stays single-line). |
+| `-s`, `--signoff` | Append a committer `Signed-off-by` sign-off trailer (deduplicating an identical trailing line). On `--continue`/`--retry`, applies as a one-shot override to the current mail only. |
+| `--no-signoff` | Do not append a `Signed-off-by` sign-off trailer (overrides earlier `-s`/`--signoff`, or disables sign-off for the current mail on `--continue`/`--retry`). |
 | `--whitespace=fix` | Fix trailing whitespace, space-before-tab indentation, and newly added blank lines at EOF in added lines through the shared `apply` pipeline. Other `--whitespace` actions are rejected fail-closed. |
+| `--quoted-cr=strip` | Strip trailing CR from transfer-decoded (`quoted-printable`/`base64`) CRLF line endings while preserving LF and embedded standalone CR (overrides `mailinfo.quotedCr`; other explicit values fail closed; unset retains decoded CRLF without warning). |
 | `--continue` | Commit the fully staged resolution and continue. Unstaged current-patch paths, unrelated tracked changes, unresolved index entries, an empty resolution, or staged unrelated paths are rejected. A pristine recovery state retries the current mail. |
+| `--retry` | Safely retry the current patch when paused without conflicts and the index/working tree are pristine (mutually exclusive with patch arguments, `--continue`, `--skip`, `--abort`). Accepts one-shot `-3`/`--3way`/`--no-3way` without altering persisted series config. |
 | `--skip` | Reset the current patch and continue with the remaining mails. |
 | `--abort` | Restore the original HEAD tip, index, and tracked worktree and clear the sequencer. |
-| `--json` / `--machine` | Emit the action, applied source files/subjects/commit IDs, and optional restored HEAD in the standard envelope. |
+| `--json` / `--machine` | Emit the action, applied source files/subjects/commit IDs, and optional restored HEAD in the standard envelope (`--machine` forces quiet NDJSON and cannot be disabled by `--no-quiet`). |
 
 ## Examples
 
@@ -184,8 +205,10 @@ libra am --abort
 ## Current limitations
 
 This is not yet full Git `am` parity. It does not expose Git's wider
-flag set (`--retry`, `--no-quiet`, `--quoted-cr`, `--keep`, `--scissors`,
-`--empty`, and others), and `--whitespace` currently accepts only `fix`.
+flag set (`--keep`, `--scissors`, `--empty`, and others), `--whitespace`
+currently accepts only `fix`, and `--quoted-cr` / `mailinfo.quotedCr` currently
+accepts only `strip` (retaining decoded CRLF without warning when unset rather
+than Git's default `warn`).
 The shared parser is also available as the standalone
 [`libra mailinfo`](mailinfo.md) command.
 

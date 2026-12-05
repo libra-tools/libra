@@ -7,7 +7,7 @@ patch 文本。这是 `git mailinfo` 的小型、可脚本化子集，并与 `li
 ## 用法
 
 ```text
-libra mailinfo <MSG> <PATCH> < mail
+libra mailinfo [--quoted-cr=strip] <MSG> <PATCH> < mail
 ```
 
 `MSG` 和 `PATCH` 是输出文件路径；邮件固定从 stdin 读取，因此命令可以在
@@ -20,6 +20,14 @@ Libra 仓库外运行。
 `From:`、`Date:`、`Subject:`。parser 支持 folded header、UTF-8/US-ASCII
 RFC 2047 B/Q encoded words、可选 mbox `From ` envelope、开头的
 `[PATCH ...]` subject marker，以及标准 in-body `From:` override。
+
+指定 `--quoted-cr=strip`（或在仓内按 `local → global → system`、仓外按
+`global → system` 严格读取的 `mailinfo.quotedCr=strip`，CLI 显式值优先）时，
+会删除 `quoted-printable` 与 `base64` 传输解码后行尾 CRLF 中的 CR，同时保留
+LF 与行内独立 CR。配置与选项校验发生在暂存或替换 `MSG`/`PATCH` 之前，非法配置或
+不支持的显式值（如 `warn`/`nowarn`）会 fail-closed 且不改写已有输出文件。未设置时
+原样保留解码后的 CRLF 且不输出额外警告、不改变 `--quiet`/`--machine` 输出（相对
+Git 默认 `warn` 的有意兼容差异，见 `DEFER-AM-01`）。
 
 成功时：
 
@@ -38,6 +46,7 @@ RFC 2047 B/Q encoded words、可选 mbox `From ` envelope、开头的
 
 | 选项 | 含义 |
 |---|---|
+| `--quoted-cr=strip` | 删除 `quoted-printable`/`base64` 解码后行尾 CRLF 中的 CR，保留 LF 与行内独立 CR（覆盖 `mailinfo.quotedCr`；其他显式值 fail-closed；未设置时原样保留且不告警）。 |
 | `--quiet` | 写入 `MSG`/`PATCH`，不在 stdout 输出 metadata。 |
 | `--json` / `--machine` | 在标准 JSON envelope 中输出 metadata、目标路径和字节数；仍会写文件。 |
 
@@ -63,6 +72,7 @@ libra --json mailinfo message.txt patch.diff < 0001-fix.patch
 ## 当前限制
 
 P2-02 最小 surface 不提供 Git `mailinfo` 的 `-k`、`-b`、`-m`、`-u`、
-`--encoding`、`--scissors`、`--quoted-cr` 等选项。MIME multipart、
+`--encoding`、`--scissors` 等选项，`--quoted-cr` / `mailinfo.quotedCr` 当前仅支持
+`strip`（未设置时原样保留解码后的 CRLF 且不告警，而非 Git 默认的 `warn`）。MIME multipart、
 attachment、UTF-8/US-ASCII/ISO-8859-1 之外的 charset、多消息 mbox、binary patch，以及没有
 `diff --git` section 的 patch 文本都会被拒绝。

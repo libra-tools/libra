@@ -10918,3 +10918,1456 @@ async fn trace2_event_emission() {
         "AC8 projected lifecycle events for status"
     );
 }
+
+// ===========================================================================
+// CS-19c / CS-19b / CS-19a / CS-22a verification tests
+// ===========================================================================
+
+#[cfg(feature = "storage-sqlite")]
+fn collect_amend_oplog_metadata_oids(
+    repo: &Path,
+    before: &super::snapshot::RepoSnapshot,
+    after: &super::snapshot::RepoSnapshot,
+) -> std::collections::BTreeSet<String> {
+    use std::str::FromStr;
+
+    use libra::internal::operation::view::{RepoViewV2, WorkspaceSnapshotV2};
+
+    let before_op_ids: std::collections::BTreeSet<&str> = before
+        .operation_log
+        .operations
+        .iter()
+        .map(|op| op.op_id.as_str())
+        .collect();
+    let storage =
+        libra::utils::client_storage::ClientStorage::try_init(repo.join(".libra/objects"))
+            .expect("open objects for op-log view inspection");
+    let mut oids = std::collections::BTreeSet::new();
+    for op in &after.operation_log.operations {
+        if before_op_ids.contains(op.op_id.as_str()) {
+            continue;
+        }
+        if let Some(pred) = &op.predecessor_map_oid {
+            oids.insert(pred.clone());
+        }
+        for view_oid in [&op.pre_view_oid, &op.post_view_oid] {
+            if view_oid.chars().all(|c| c == '0') {
+                continue;
+            }
+            oids.insert(view_oid.clone());
+            let Ok(oid) = git_internal::hash::ObjectHash::from_str(view_oid) else {
+                continue;
+            };
+            let Ok(bytes) = storage.get(&oid) else {
+                continue;
+            };
+            let Ok(view) = RepoViewV2::from_canonical_bytes(&bytes) else {
+                continue;
+            };
+            oids.insert(view.refs_facet_oid.to_string());
+            for facet_oid in view.extension_facets.values() {
+                oids.insert(facet_oid.to_string());
+            }
+            for ws_oid in view.workspaces.values() {
+                oids.insert(ws_oid.to_string());
+                if let Ok(ws_bytes) = storage.get(ws_oid)
+                    && let Ok(ws) = WorkspaceSnapshotV2::from_canonical_bytes(&ws_bytes)
+                {
+                    oids.insert(ws.raw_index_blob_oid.to_string());
+                    oids.insert(ws.untracked_manifest_oid.to_string());
+                    if let Some(sparse) = ws.sparse_facet_oid {
+                        oids.insert(sparse.to_string());
+                    }
+                    if let Some(seq) = ws.sequencer_facet_oid {
+                        oids.insert(seq.to_string());
+                    }
+                }
+            }
+        }
+    }
+    oids
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn assert_notes_amend_snap_delta(
+    repo: &Path,
+    before: &super::snapshot::RepoSnapshot,
+    after: &super::snapshot::RepoSnapshot,
+    new_commit_oid: &str,
+    expected_notes: &[(&str, &str, &str)],
+    label: &str,
+) {
+    use super::snapshot::{NoteRow, SnapCompareOptions, diff_snapshots};
+
+    let mut normalized_after = after.clone();
+
+    // ① Only `main` Branch ref moves to `new_commit_oid`.
+    let mut expected_refs = before.refs.clone();
+    let mut moved = false;
+    for r in &mut expected_refs {
+        if r.kind == "Branch" && r.name.as_deref() == Some("main") && r.remote.is_none() {
+            r.commit = Some(new_commit_oid.to_string());
+            moved = true;
+        }
+    }
+    assert!(moved, "{label}: main branch row must exist");
+    assert_eq!(after.refs, expected_refs, "{label}: ① refs delta mismatch");
+    normalized_after.refs = before.refs.clone();
+
+    // ② Reflog grows only with entries pointing to `new_commit_oid`.
+    assert!(
+        after.reflog.len() > before.reflog.len(),
+        "{label}: ② reflog must grow"
+    );
+    assert_eq!(
+        &after.reflog[..before.reflog.len()],
+        before.reflog.as_slice(),
+        "{label}: ② existing reflog entries must not change"
+    );
+    for entry in &after.reflog[before.reflog.len()..] {
+        assert_eq!(
+            entry.new_oid, new_commit_oid,
+            "{label}: ② unexpected reflog entry: {entry:?}"
+        );
+    }
+    normalized_after.reflog = before.reflog.clone();
+
+    // ⑤ & ⑧ Only `new_commit_oid` (if newly created) + op-log view metadata blobs.
+    let mut expected_new_oids = std::collections::BTreeSet::new();
+    if !before.objects.contains_key(new_commit_oid) {
+        expected_new_oids.insert(new_commit_oid.to_string());
+    }
+    for oid in collect_amend_oplog_metadata_oids(repo, before, after) {
+        if !before.objects.contains_key(&oid) {
+            assert_eq!(
+                after.objects.get(&oid).map(|o| o.obj_type.as_str()),
+                Some("blob"),
+                "{label}: op-log metadata object {oid} must be a blob"
+            );
+            expected_new_oids.insert(oid);
+        }
+    }
+    for (oid, info) in &before.objects {
+        assert_eq!(
+            after.objects.get(oid),
+            Some(info),
+            "{label}: ⑤ existing object {oid} mutated"
+        );
+    }
+    let actual_new_oids: std::collections::BTreeSet<String> = after
+        .objects
+        .keys()
+        .filter(|k| !before.objects.contains_key(*k))
+        .cloned()
+        .collect();
+    assert_eq!(
+        actual_new_oids, expected_new_oids,
+        "{label}: ⑤ new objects set mismatch"
+    );
+    assert_eq!(
+        after.objects[new_commit_oid].obj_type, "commit",
+        "{label}: new commit object type"
+    );
+    assert_eq!(
+        after.pack_files, before.pack_files,
+        "{label}: ⑧ pack_files must not change"
+    );
+    for (rel, hash) in &before.loose_files {
+        assert_eq!(
+            after.loose_files.get(rel),
+            Some(hash),
+            "{label}: ⑧ existing loose file {rel} mutated"
+        );
+    }
+    let actual_new_loose_oids: std::collections::BTreeSet<String> = after
+        .loose_files
+        .keys()
+        .filter(|k| !before.loose_files.contains_key(*k))
+        .map(|k| k.replace('/', ""))
+        .collect();
+    assert_eq!(
+        actual_new_loose_oids, expected_new_oids,
+        "{label}: ⑧ new loose files must correspond 1-to-1 with ⑤"
+    );
+    normalized_after.objects = before.objects.clone();
+    normalized_after.loose_files = before.loose_files.clone();
+
+    // ⑨ Exact notes table rows (ignoring autoincrement id).
+    let mut actual_notes: Vec<(String, String, String)> = after
+        .notes
+        .iter()
+        .map(|n: &NoteRow| (n.notes_ref.clone(), n.object.clone(), n.blob.clone()))
+        .collect();
+    actual_notes.sort();
+    let mut want_notes: Vec<(String, String, String)> = expected_notes
+        .iter()
+        .map(|(r, o, b)| ((*r).to_string(), (*o).to_string(), (*b).to_string()))
+        .collect();
+    want_notes.sort();
+    assert_eq!(actual_notes, want_notes, "{label}: ⑨ notes rows mismatch");
+    normalized_after.notes = before.notes.clone();
+
+    let diffs = diff_snapshots(
+        before,
+        &normalized_after,
+        &SnapCompareOptions::succeeded_command("commit"),
+    );
+    assert!(
+        diffs.is_empty(),
+        "{label}: unexpected SNAP-Δ diffs:\n{}",
+        diffs.join("\n")
+    );
+}
+
+fn run_notes_iso(
+    args: &[&str],
+    cwd: &Path,
+    env_root: &Path,
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
+    let home = env_root.join("home");
+    let global_db = env_root.join("global.db");
+    let system_db = env_root.join("system.db");
+    let _ = fs::create_dir_all(&home);
+    let home_s = home.to_string_lossy().into_owned();
+    let global_s = global_db.to_string_lossy().into_owned();
+    let system_s = system_db.to_string_lossy().into_owned();
+    let mut env = vec![
+        ("HOME", home_s.as_str()),
+        ("XDG_CONFIG_HOME", home_s.as_str()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_s.as_str()),
+        ("LIBRA_CONFIG_SYSTEM_DB", system_s.as_str()),
+        ("LIBRA_COMMITTER_NAME", "Notes Tester"),
+        ("LIBRA_COMMITTER_EMAIL", "notes@example.com"),
+        ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+        ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+    ];
+    env.extend_from_slice(extra_env);
+    run_libra_command_with_env(args, cwd, &env)
+}
+
+/// CS-19c AC1–AC6 (#777): non-default `notes.rewriteMode` (`overwrite`,
+/// `ignore`, `cat_sort_uniq`) warns and skips the entire amend notes rewrite
+/// phase without mutating the `notes` table.
+#[tokio::test]
+async fn commit_amend_notes_rewrite_unsupported_modes() {
+    let tmp = tempdir().unwrap();
+    let env_root = tmp.path().join("env");
+
+    fn build_base_repo(repo: &Path, env_root: &Path) -> (String, String) {
+        fs::create_dir_all(repo).unwrap();
+        assert_cli_success(&run_notes_iso(&["init"], repo, env_root, &[]), "init");
+        assert_cli_success(
+            &run_notes_iso(
+                &["config", "user.name", "Notes Tester"],
+                repo,
+                env_root,
+                &[],
+            ),
+            "user.name",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["config", "user.email", "notes@example.com"],
+                repo,
+                env_root,
+                &[],
+            ),
+            "user.email",
+        );
+        fs::write(repo.join("f.txt"), "v0\n").unwrap();
+        assert_cli_success(
+            &run_notes_iso(&["add", "f.txt"], repo, env_root, &[]),
+            "add v0",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["commit", "--no-gpg-sign", "-m", "base"],
+                repo,
+                env_root,
+                &[],
+            ),
+            "commit c0",
+        );
+        let c0 = String::from_utf8_lossy(
+            &run_notes_iso(&["rev-parse", "HEAD"], repo, env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_cli_success(
+            &run_notes_iso(&["notes", "add", "-m", "m1", &c0], repo, env_root, &[]),
+            "add m1",
+        );
+        fs::write(repo.join("f.txt"), "v1\n").unwrap();
+        assert_cli_success(
+            &run_notes_iso(&["add", "f.txt"], repo, env_root, &[]),
+            "add v1",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["commit", "--no-gpg-sign", "-m", "orig"],
+                repo,
+                env_root,
+                &[],
+            ),
+            "commit c1",
+        );
+        let c1 = String::from_utf8_lossy(
+            &run_notes_iso(&["rev-parse", "HEAD"], repo, env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_cli_success(
+            &run_notes_iso(&["notes", "add", "-m", "n1", &c1], repo, env_root, &[]),
+            "add n1",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["config", "notes.rewriteRef", "refs/notes/commits"],
+                repo,
+                env_root,
+                &[],
+            ),
+            "set notes.rewriteRef",
+        );
+        (c0, c1)
+    }
+
+    for (mode, label) in [
+        ("overwrite", "AC1-AC2"),
+        ("ignore", "AC3-AC4"),
+        ("cat_sort_uniq", "AC5-AC6"),
+    ] {
+        let repo = tmp.path().join(format!("repo-{mode}"));
+        let (c0, c1) = build_base_repo(&repo, &env_root);
+        // Materialize the deterministic amended commit object in the ODB first
+        // (with rewriteRef unset) and reset HEAD back to `c1` so `notes add`
+        // can attach pre-existing note `t1` to that exact future commit OID.
+        assert_cli_success(
+            &run_notes_iso(
+                &["config", "--unset", "notes.rewriteRef"],
+                &repo,
+                &env_root,
+                &[],
+            ),
+            "unset notes.rewriteRef for pre-seed",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["commit", "--no-gpg-sign", "--amend", "-m", "x"],
+                &repo,
+                &env_root,
+                &[],
+            ),
+            "materialize future amended commit OID",
+        );
+        let predicted_new_oid = String::from_utf8_lossy(
+            &run_notes_iso(&["rev-parse", "HEAD"], &repo, &env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_cli_success(
+            &run_notes_iso(&["reset", "--soft", &c1], &repo, &env_root, &[]),
+            "reset soft back to c1",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["config", "notes.rewriteRef", "refs/notes/commits"],
+                &repo,
+                &env_root,
+                &[],
+            ),
+            "restore notes.rewriteRef",
+        );
+        // Pre-seed note `t1` on the deterministic future amended commit OID.
+        assert_cli_success(
+            &run_notes_iso(
+                &["notes", "add", "-m", "t1", &predicted_new_oid],
+                &repo,
+                &env_root,
+                &[],
+            ),
+            "pre-seed t1 on predicted OID",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["config", "notes.rewriteMode", mode],
+                &repo,
+                &env_root,
+                &[],
+            ),
+            "set notes.rewriteMode",
+        );
+
+        #[cfg(feature = "storage-sqlite")]
+        let snap_before = if repo.join(".libra/libra.db").exists() {
+            Some(
+                super::snapshot::capture_snapshot(&repo)
+                    .await
+                    .expect("snap before"),
+            )
+        } else {
+            None
+        };
+
+        let out = run_notes_iso(
+            &["commit", "--no-gpg-sign", "--amend", "-m", "x"],
+            &repo,
+            &env_root,
+            &[],
+        );
+        assert_cli_success(&out, &format!("{label} amend with mode={mode}"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let expected_warn = format!("notes.rewriteMode '{mode}' is not supported");
+        assert!(
+            stderr.contains(&expected_warn),
+            "{label}: expected warning {expected_warn:?} in stderr:\n{stderr}"
+        );
+
+        let actual_new_oid = String::from_utf8_lossy(
+            &run_notes_iso(&["rev-parse", "HEAD"], &repo, &env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(
+            actual_new_oid, predicted_new_oid,
+            "{label}: deterministic OID"
+        );
+
+        // All three notes (`m1`, `n1`, `t1`) must remain untouched.
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_notes_iso(&["notes", "show", &c0], &repo, &env_root, &[]).stdout
+            ),
+            "m1",
+            "{label}: m1 preserved"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_notes_iso(&["notes", "show", &c1], &repo, &env_root, &[]).stdout
+            ),
+            "n1",
+            "{label}: n1 preserved"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_notes_iso(&["notes", "show", &actual_new_oid], &repo, &env_root, &[]).stdout
+            ),
+            "t1",
+            "{label}: pre-existing t1 preserved unchanged"
+        );
+
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(before) = snap_before {
+            let after = super::snapshot::capture_snapshot(&repo)
+                .await
+                .expect("snap after");
+            let expected_notes: Vec<(&str, &str, &str)> = before
+                .notes
+                .iter()
+                .map(|n| (n.notes_ref.as_str(), n.object.as_str(), n.blob.as_str()))
+                .collect();
+            assert_notes_amend_snap_delta(
+                &repo,
+                &before,
+                &after,
+                &actual_new_oid,
+                &expected_notes,
+                label,
+            );
+        }
+    }
+}
+
+/// CS-19b AC1–AC8 (#777): `notes.rewriteRef` supports multiple config values
+/// and glob expansion over existing `notes_ref` namespaces in `notes`.
+#[tokio::test]
+async fn commit_amend_notes_rewrite_multi_and_glob() {
+    let tmp = tempdir().unwrap();
+    let env_root = tmp.path().join("env");
+
+    fn build_multi_ref_repo(repo: &Path, env_root: &Path) -> (String, String) {
+        fs::create_dir_all(repo).unwrap();
+        assert_cli_success(&run_notes_iso(&["init"], repo, env_root, &[]), "init");
+        assert_cli_success(
+            &run_notes_iso(
+                &["config", "user.name", "Notes Tester"],
+                repo,
+                env_root,
+                &[],
+            ),
+            "user.name",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["config", "user.email", "notes@example.com"],
+                repo,
+                env_root,
+                &[],
+            ),
+            "user.email",
+        );
+        fs::write(repo.join("f.txt"), "v0\n").unwrap();
+        assert_cli_success(
+            &run_notes_iso(&["add", "f.txt"], repo, env_root, &[]),
+            "add v0",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["commit", "--no-gpg-sign", "-m", "base"],
+                repo,
+                env_root,
+                &[],
+            ),
+            "commit c0",
+        );
+        let c0 = String::from_utf8_lossy(
+            &run_notes_iso(&["rev-parse", "HEAD"], repo, env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_cli_success(
+            &run_notes_iso(&["notes", "add", "-m", "m1", &c0], repo, env_root, &[]),
+            "add m1",
+        );
+        fs::write(repo.join("f.txt"), "v1\n").unwrap();
+        assert_cli_success(
+            &run_notes_iso(&["add", "f.txt"], repo, env_root, &[]),
+            "add v1",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["commit", "--no-gpg-sign", "-m", "orig"],
+                repo,
+                env_root,
+                &[],
+            ),
+            "commit c1",
+        );
+        let c1 = String::from_utf8_lossy(
+            &run_notes_iso(&["rev-parse", "HEAD"], repo, env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_cli_success(
+            &run_notes_iso(
+                &[
+                    "notes",
+                    "--ref",
+                    "refs/notes/commits",
+                    "add",
+                    "-m",
+                    "n1",
+                    &c1,
+                ],
+                repo,
+                env_root,
+                &[],
+            ),
+            "add n1",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &[
+                    "notes",
+                    "--ref",
+                    "refs/notes/review",
+                    "add",
+                    "-m",
+                    "r1",
+                    &c1,
+                ],
+                repo,
+                env_root,
+                &[],
+            ),
+            "add r1",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["notes", "--ref", "refs/notes/other", "add", "-m", "o1", &c1],
+                repo,
+                env_root,
+                &[],
+            ),
+            "add o1",
+        );
+        (c0, c1)
+    }
+
+    // --- Fixture 1 (AC1–AC4): two multi-valued `notes.rewriteRef` entries ---
+    let repo1 = tmp.path().join("multi");
+    let (c0_1, c1_1) = build_multi_ref_repo(&repo1, &env_root);
+    let _ = (&c0_1, &c1_1);
+    assert_cli_success(
+        &run_notes_iso(
+            &["config", "--add", "notes.rewriteRef", "refs/notes/commits"],
+            &repo1,
+            &env_root,
+            &[],
+        ),
+        "add rewriteRef commits",
+    );
+    assert_cli_success(
+        &run_notes_iso(
+            &["config", "--add", "notes.rewriteRef", "refs/notes/review"],
+            &repo1,
+            &env_root,
+            &[],
+        ),
+        "add rewriteRef review",
+    );
+
+    #[cfg(feature = "storage-sqlite")]
+    let snap_b1 = if repo1.join(".libra/libra.db").exists() {
+        Some(
+            super::snapshot::capture_snapshot(&repo1)
+                .await
+                .expect("snap_b1"),
+        )
+    } else {
+        None
+    };
+
+    assert_cli_success(
+        &run_notes_iso(
+            &["commit", "--no-gpg-sign", "--amend", "-m", "x"],
+            &repo1,
+            &env_root,
+            &[],
+        ),
+        "Fixture 1 amend",
+    );
+    let new1 = String::from_utf8_lossy(
+        &run_notes_iso(&["rev-parse", "HEAD"], &repo1, &env_root, &[]).stdout,
+    )
+    .trim()
+    .to_string();
+
+    // AC1: refs/notes/commits -> n1
+    let show_c1 = run_notes_iso(
+        &["notes", "--ref", "refs/notes/commits", "show", &new1],
+        &repo1,
+        &env_root,
+        &[],
+    );
+    assert_cli_success(&show_c1, "AC1 show commits");
+    assert_eq!(String::from_utf8_lossy(&show_c1.stdout), "n1");
+
+    // AC2: refs/notes/review -> r1
+    let show_r1 = run_notes_iso(
+        &["notes", "--ref", "refs/notes/review", "show", &new1],
+        &repo1,
+        &env_root,
+        &[],
+    );
+    assert_cli_success(&show_r1, "AC2 show review");
+    assert_eq!(String::from_utf8_lossy(&show_r1.stdout), "r1");
+
+    // AC3: refs/notes/other -> absent
+    let show_o1 = run_notes_iso(
+        &["notes", "--ref", "refs/notes/other", "show", &new1],
+        &repo1,
+        &env_root,
+        &[],
+    );
+    assert!(
+        !show_o1.status.success(),
+        "AC3: refs/notes/other must NOT be copied on new commit"
+    );
+
+    // AC4: SNAP-Δ
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(before) = snap_b1 {
+        let after = super::snapshot::capture_snapshot(&repo1)
+            .await
+            .expect("snap_a1");
+        let blob_of = |r: &str, o: &str| -> String {
+            before
+                .notes
+                .iter()
+                .find(|n| n.notes_ref == r && n.object == o)
+                .unwrap_or_else(|| panic!("missing baseline note ({r}, {o})"))
+                .blob
+                .clone()
+        };
+        let m1_blob = blob_of("refs/notes/commits", &c0_1);
+        let n1_blob = blob_of("refs/notes/commits", &c1_1);
+        let r1_blob = blob_of("refs/notes/review", &c1_1);
+        let o1_blob = blob_of("refs/notes/other", &c1_1);
+        assert_notes_amend_snap_delta(
+            &repo1,
+            &before,
+            &after,
+            &new1,
+            &[
+                ("refs/notes/commits", &c0_1, &m1_blob),
+                ("refs/notes/commits", &c1_1, &n1_blob),
+                ("refs/notes/review", &c1_1, &r1_blob),
+                ("refs/notes/other", &c1_1, &o1_blob),
+                ("refs/notes/commits", &new1, &n1_blob),
+                ("refs/notes/review", &new1, &r1_blob),
+            ],
+            "AC4",
+        );
+    }
+
+    // --- Fixture 2 (AC5–AC8): glob `refs/notes/*` ---
+    let repo2 = tmp.path().join("glob");
+    let (c0_2, c1_2) = build_multi_ref_repo(&repo2, &env_root);
+    let _ = (&c0_2, &c1_2);
+    assert_cli_success(
+        &run_notes_iso(
+            &["config", "notes.rewriteRef", "refs/notes/*"],
+            &repo2,
+            &env_root,
+            &[],
+        ),
+        "set glob rewriteRef",
+    );
+
+    #[cfg(feature = "storage-sqlite")]
+    let snap_b2 = if repo2.join(".libra/libra.db").exists() {
+        Some(
+            super::snapshot::capture_snapshot(&repo2)
+                .await
+                .expect("snap_b2"),
+        )
+    } else {
+        None
+    };
+
+    assert_cli_success(
+        &run_notes_iso(
+            &["commit", "--no-gpg-sign", "--amend", "-m", "y"],
+            &repo2,
+            &env_root,
+            &[],
+        ),
+        "Fixture 2 amend",
+    );
+    let new2 = String::from_utf8_lossy(
+        &run_notes_iso(&["rev-parse", "HEAD"], &repo2, &env_root, &[]).stdout,
+    )
+    .trim()
+    .to_string();
+
+    for (ref_name, expected, label) in [
+        ("refs/notes/commits", "n1", "AC5"),
+        ("refs/notes/review", "r1", "AC6"),
+        ("refs/notes/other", "o1", "AC7"),
+    ] {
+        let show = run_notes_iso(
+            &["notes", "--ref", ref_name, "show", &new2],
+            &repo2,
+            &env_root,
+            &[],
+        );
+        assert_cli_success(&show, &format!("{label} show {ref_name}"));
+        assert_eq!(String::from_utf8_lossy(&show.stdout), expected, "{label}");
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(before) = snap_b2 {
+        let after = super::snapshot::capture_snapshot(&repo2)
+            .await
+            .expect("snap_a2");
+        let blob_of = |r: &str, o: &str| -> String {
+            before
+                .notes
+                .iter()
+                .find(|n| n.notes_ref == r && n.object == o)
+                .unwrap_or_else(|| panic!("missing baseline note ({r}, {o})"))
+                .blob
+                .clone()
+        };
+        let m1_blob = blob_of("refs/notes/commits", &c0_2);
+        let n1_blob = blob_of("refs/notes/commits", &c1_2);
+        let r1_blob = blob_of("refs/notes/review", &c1_2);
+        let o1_blob = blob_of("refs/notes/other", &c1_2);
+        assert_notes_amend_snap_delta(
+            &repo2,
+            &before,
+            &after,
+            &new2,
+            &[
+                ("refs/notes/commits", &c0_2, &m1_blob),
+                ("refs/notes/commits", &c1_2, &n1_blob),
+                ("refs/notes/review", &c1_2, &r1_blob),
+                ("refs/notes/other", &c1_2, &o1_blob),
+                ("refs/notes/commits", &new2, &n1_blob),
+                ("refs/notes/review", &new2, &r1_blob),
+                ("refs/notes/other", &new2, &o1_blob),
+            ],
+            "AC8",
+        );
+    }
+}
+
+/// CS-19a AC1–AC8 (#777): amend notes copy Phase 2 strict `repository -> worktree`
+/// non-blocking lock ordering, held-lock baseline comparison, contention &
+/// baseline-drift skip warning, op-log isolation, and immediate post-phase lease
+/// release.
+#[tokio::test]
+async fn commit_amend_notes_rewrite_contention() {
+    use std::process::{Command, Stdio};
+
+    let tmp = tempdir().unwrap();
+    let env_root = tmp.path().join("env");
+
+    fn build_contention_repo(repo: &Path, env_root: &Path) -> (String, String, String, String) {
+        fs::create_dir_all(repo).unwrap();
+        assert_cli_success(&run_notes_iso(&["init"], repo, env_root, &[]), "init");
+        assert_cli_success(
+            &run_notes_iso(
+                &["config", "user.name", "Notes Tester"],
+                repo,
+                env_root,
+                &[],
+            ),
+            "user.name",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["config", "user.email", "notes@example.com"],
+                repo,
+                env_root,
+                &[],
+            ),
+            "user.email",
+        );
+        let mut commits = Vec::new();
+        for (idx, content) in ["c0", "c2", "c3", "c1"].iter().enumerate() {
+            fs::write(repo.join("f.txt"), format!("{content}\n")).unwrap();
+            assert_cli_success(
+                &run_notes_iso(&["add", "f.txt"], repo, env_root, &[]),
+                "add",
+            );
+            let date = format!("{} +0000", 1_700_000_000 + idx * 60);
+            assert_cli_success(
+                &run_notes_iso(
+                    &["commit", "--no-gpg-sign", "-m", content],
+                    repo,
+                    env_root,
+                    &[("GIT_AUTHOR_DATE", &date), ("GIT_COMMITTER_DATE", &date)],
+                ),
+                "commit",
+            );
+            let oid = String::from_utf8_lossy(
+                &run_notes_iso(&["rev-parse", "HEAD"], repo, env_root, &[]).stdout,
+            )
+            .trim()
+            .to_string();
+            commits.push(oid);
+        }
+        let (c0, c2, c3, c1) = (
+            commits[0].clone(),
+            commits[1].clone(),
+            commits[2].clone(),
+            commits[3].clone(),
+        );
+        assert_cli_success(
+            &run_notes_iso(&["notes", "add", "-m", "m1", &c0], repo, env_root, &[]),
+            "add m1",
+        );
+        assert_cli_success(
+            &run_notes_iso(&["notes", "add", "-m", "m2", &c2], repo, env_root, &[]),
+            "add m2",
+        );
+        assert_cli_success(
+            &run_notes_iso(&["notes", "add", "-m", "n1", &c1], repo, env_root, &[]),
+            "add n1",
+        );
+        assert_cli_success(
+            &run_notes_iso(
+                &["config", "notes.rewriteRef", "refs/notes/commits"],
+                repo,
+                env_root,
+                &[],
+            ),
+            "set notes.rewriteRef",
+        );
+        (c0, c2, c3, c1)
+    }
+
+    fn spawn_notes_iso(
+        args: &[&str],
+        cwd: &Path,
+        env_root: &Path,
+        extra_env: &[(&str, &str)],
+    ) -> std::process::Child {
+        let home = env_root.join("home");
+        let global_db = env_root.join("global.db");
+        let system_db = env_root.join("system.db");
+        let _ = fs::create_dir_all(&home);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+            .env("LIBRA_COMMITTER_NAME", "Notes Tester")
+            .env("LIBRA_COMMITTER_EMAIL", "notes@example.com")
+            .env("GIT_AUTHOR_DATE", "1700001000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700001000 +0000")
+            .env("LIBRA_TEST", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.spawn().expect("spawn libra")
+    }
+
+    async fn wait_for_file(path: &Path, label: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for rendezvous file {label}: {}",
+                path.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    fn assert_amend_oplog_only_changed_head_and_main(
+        repo: &Path,
+        before: &super::snapshot::RepoSnapshot,
+        after: &super::snapshot::RepoSnapshot,
+        new_head: &str,
+        label: &str,
+    ) {
+        use std::str::FromStr;
+
+        use libra::internal::operation::view::RepoViewV2;
+
+        let before_ids: std::collections::BTreeSet<&str> = before
+            .operation_log
+            .operations
+            .iter()
+            .map(|o| o.op_id.as_str())
+            .collect();
+        let amend_op = after
+            .operation_log
+            .operations
+            .iter()
+            .find(|o| {
+                !before_ids.contains(o.op_id.as_str())
+                    && o.command_name.as_deref() == Some("commit")
+            })
+            .unwrap_or_else(|| panic!("{label}: missing amend operation row"));
+        let storage =
+            libra::utils::client_storage::ClientStorage::try_init(repo.join(".libra/objects"))
+                .expect("open objects");
+        let load_view = |oid_str: &str| -> (RepoViewV2, serde_json::Value) {
+            let oid = git_internal::hash::ObjectHash::from_str(oid_str).expect("view oid");
+            let view = RepoViewV2::from_canonical_bytes(&storage.get(&oid).expect("view bytes"))
+                .expect("decode view");
+            let refs_json: serde_json::Value =
+                serde_json::from_slice(&storage.get(&view.refs_facet_oid).expect("refs blob"))
+                    .expect("decode refs facet");
+            (view, refs_json)
+        };
+        let (pre_view, pre_refs) = load_view(&amend_op.pre_view_oid);
+        let (post_view, post_refs) = load_view(&amend_op.post_view_oid);
+        // Workspace snapshots (index/worktree) must be unchanged on this message-only amend.
+        assert_eq!(
+            pre_view.workspaces, post_view.workspaces,
+            "{label}: amend op-log before/after workspaces should be unchanged"
+        );
+        // Only the `main` branch commit moved to `new_head`.
+        let pre_arr = pre_refs["references"].as_array().expect("pre references");
+        let post_arr = post_refs["references"].as_array().expect("post references");
+        assert_eq!(pre_arr.len(), post_arr.len(), "{label}: ref row count");
+        let mut changed_count = 0usize;
+        for (pre_r, post_r) in pre_arr.iter().zip(post_arr.iter()) {
+            if pre_r != post_r {
+                assert_eq!(
+                    pre_r["kind"], "Branch",
+                    "{label}: only branch ref may change"
+                );
+                assert_eq!(
+                    pre_r["name"], "main",
+                    "{label}: only main branch may change"
+                );
+                assert_eq!(
+                    post_r["commit"].as_str(),
+                    Some(new_head),
+                    "{label}: post commit OID must equal new HEAD"
+                );
+                changed_count += 1;
+            }
+        }
+        assert_eq!(
+            changed_count, 1,
+            "{label}: exactly one branch ref change expected"
+        );
+    }
+
+    // --- Scenario A (AC1, AC2, AC5, AC6): repository lease held before Phase 2 ---
+    {
+        let repo = tmp.path().join("repo-lock-busy");
+        let (_c0, _c2, c3, _c1) = build_contention_repo(&repo, &env_root);
+        #[cfg(feature = "storage-sqlite")]
+        let snap_before = if repo.join(".libra/libra.db").exists() {
+            Some(
+                super::snapshot::capture_snapshot(&repo)
+                    .await
+                    .expect("snap_before A"),
+            )
+        } else {
+            None
+        };
+
+        let ready = tmp.path().join("a-pre-phase2.ready");
+        let go = tmp.path().join("a-pre-phase2.go");
+        let child = spawn_notes_iso(
+            &["commit", "--no-gpg-sign", "--amend", "-m", "x"],
+            &repo,
+            &env_root,
+            &[
+                (
+                    "LIBRA_TEST_NOTES_REWRITE_PRE_PHASE2_READY_PATH",
+                    ready.to_str().unwrap(),
+                ),
+                (
+                    "LIBRA_TEST_NOTES_REWRITE_PRE_PHASE2_GO_PATH",
+                    go.to_str().unwrap(),
+                ),
+            ],
+        );
+        wait_for_file(&ready, "A pre-phase2").await;
+
+        let scope = libra::internal::worktree_scope::RequestScope {
+            scope: libra::internal::worktree_scope::WorktreeScope::Main,
+            workdir: repo.clone(),
+            gitdir: repo.join(".libra"),
+            storage: repo.join(".libra"),
+            worktree_root: repo.clone(),
+        };
+        let held_repo_lease =
+            libra::internal::operation::ScopeLease::acquire_repository(&scope, "test-repo", None)
+                .await
+                .expect("acquire repository lease before phase 2");
+        fs::write(&go, "go").unwrap();
+        let out = child.wait_with_output().expect("wait amend A");
+        drop(held_repo_lease);
+
+        assert_cli_success(&out, "AC1 amend under repo lease contention");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("warning: notes rewrite skipped"),
+            "AC1: expected 'warning: notes rewrite skipped', got stderr:\n{stderr}"
+        );
+        let new_head = String::from_utf8_lossy(
+            &run_notes_iso(&["rev-parse", "HEAD"], &repo, &env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert!(
+            !run_notes_iso(&["notes", "show", &new_head], &repo, &env_root, &[])
+                .status
+                .success(),
+            "AC2: new HEAD must have no note when phase 2 was skipped"
+        );
+
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(before) = snap_before {
+            let after = super::snapshot::capture_snapshot(&repo)
+                .await
+                .expect("snap_after A");
+            let expected_notes: Vec<(&str, &str, &str)> = before
+                .notes
+                .iter()
+                .map(|n| (n.notes_ref.as_str(), n.object.as_str(), n.blob.as_str()))
+                .collect();
+            assert_notes_amend_snap_delta(
+                &repo,
+                &before,
+                &after,
+                &new_head,
+                &expected_notes,
+                "AC2",
+            );
+            assert_amend_oplog_only_changed_head_and_main(
+                &repo, &before, &after, &new_head, "AC5-A",
+            );
+        }
+
+        // AC6: immediately subsequent `libra notes add` must succeed.
+        assert_cli_success(
+            &run_notes_iso(
+                &["notes", "add", "-m", "after-a", &c3],
+                &repo,
+                &env_root,
+                &[],
+            ),
+            "AC6 notes add after skipped phase 2",
+        );
+    }
+
+    // --- Scenario B (AC3, AC4, AC5, AC6, AC8): concurrent `notes add` mutates baseline ---
+    {
+        let repo = tmp.path().join("repo-baseline-drift");
+        let (c0, c2, c3, c1) = build_contention_repo(&repo, &env_root);
+        #[cfg(feature = "storage-sqlite")]
+        let snap_pre_amend = if repo.join(".libra/libra.db").exists() {
+            Some(
+                super::snapshot::capture_snapshot(&repo)
+                    .await
+                    .expect("snap_pre_amend B"),
+            )
+        } else {
+            None
+        };
+
+        let ready = tmp.path().join("b-pre-phase2.ready");
+        let go = tmp.path().join("b-pre-phase2.go");
+        let child = spawn_notes_iso(
+            &["commit", "--no-gpg-sign", "--amend", "-m", "y"],
+            &repo,
+            &env_root,
+            &[
+                (
+                    "LIBRA_TEST_NOTES_REWRITE_PRE_PHASE2_READY_PATH",
+                    ready.to_str().unwrap(),
+                ),
+                (
+                    "LIBRA_TEST_NOTES_REWRITE_PRE_PHASE2_GO_PATH",
+                    go.to_str().unwrap(),
+                ),
+            ],
+        );
+        wait_for_file(&ready, "B pre-phase2").await;
+
+        // Concurrent `libra notes add` adds `m3` to `c3` on the same `refs/notes/commits`.
+        assert_cli_success(
+            &run_notes_iso(&["notes", "add", "-m", "m3", &c3], &repo, &env_root, &[]),
+            "concurrent notes add m3",
+        );
+
+        #[cfg(feature = "storage-sqlite")]
+        let snap_sc = if repo.join(".libra/libra.db").exists() {
+            Some(
+                super::snapshot::capture_snapshot(&repo)
+                    .await
+                    .expect("snap S_c"),
+            )
+        } else {
+            None
+        };
+
+        fs::write(&go, "go").unwrap();
+        let out = child.wait_with_output().expect("wait amend B");
+        assert_cli_success(&out, "AC8 amend exits 0 despite baseline drift");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("warning: notes rewrite skipped"),
+            "AC3: expected 'warning: notes rewrite skipped', got stderr:\n{stderr}"
+        );
+
+        let new_head = String::from_utf8_lossy(
+            &run_notes_iso(&["rev-parse", "HEAD"], &repo, &env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_ne!(new_head, c1, "AC8: HEAD must point to amended commit");
+        let subj = String::from_utf8_lossy(
+            &run_notes_iso(&["log", "-1", "--format=%s"], &repo, &env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(
+            subj, "y",
+            "AC8: HEAD must be the amend commit with message y"
+        );
+
+        // All existing + concurrent notes (`n1`, `m1`, `m2`, `m3`) preserved; new_head has none.
+        for (oid, want) in [(&c0, "m1"), (&c2, "m2"), (&c3, "m3"), (&c1, "n1")] {
+            assert_eq!(
+                String::from_utf8_lossy(
+                    &run_notes_iso(&["notes", "show", oid], &repo, &env_root, &[]).stdout
+                ),
+                want,
+                "AC4: preserved note on {oid}"
+            );
+        }
+        assert!(
+            !run_notes_iso(&["notes", "show", &new_head], &repo, &env_root, &[])
+                .status
+                .success(),
+            "AC4: new_head must not receive rewritten note after baseline drift"
+        );
+
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(sc) = snap_sc {
+            let after = super::snapshot::capture_snapshot(&repo)
+                .await
+                .expect("snap_after B");
+            super::snapshot::assert_snap_eq(
+                &sc,
+                &after,
+                &super::snapshot::SnapCompareOptions::strict(),
+            );
+            if let Some(pre) = snap_pre_amend {
+                assert_amend_oplog_only_changed_head_and_main(
+                    &repo, &pre, &after, &new_head, "AC5-B",
+                );
+            }
+        }
+
+        // AC6: immediately subsequent `libra notes add` succeeds.
+        assert_cli_success(
+            &run_notes_iso(
+                &["notes", "add", "-m", "after-b", &new_head],
+                &repo,
+                &env_root,
+                &[],
+            ),
+            "AC6 notes add after baseline drift skip",
+        );
+    }
+
+    // --- Scenario C (AC7, AC6): Phase 2 holds repository lease across baseline -> write ---
+    {
+        let repo = tmp.path().join("repo-held-lock");
+        let (_c0, _c2, c3, _c1) = build_contention_repo(&repo, &env_root);
+
+        let ready = tmp.path().join("c-post-baseline.ready");
+        let go = tmp.path().join("c-post-baseline.go");
+        let child = spawn_notes_iso(
+            &["commit", "--no-gpg-sign", "--amend", "-m", "z"],
+            &repo,
+            &env_root,
+            &[
+                (
+                    "LIBRA_TEST_NOTES_REWRITE_POST_BASELINE_READY_PATH",
+                    ready.to_str().unwrap(),
+                ),
+                (
+                    "LIBRA_TEST_NOTES_REWRITE_POST_BASELINE_GO_PATH",
+                    go.to_str().unwrap(),
+                ),
+            ],
+        );
+        wait_for_file(&ready, "C post-baseline").await;
+
+        // While Phase 2 holds repository+worktree leases, concurrent `libra notes add` must fail.
+        let racing = run_notes_iso(
+            &["notes", "add", "-m", "racing", &c3],
+            &repo,
+            &env_root,
+            &[],
+        );
+        assert!(
+            !racing.status.success(),
+            "AC7: concurrent notes add during phase 2 critical section must fail"
+        );
+        let racing_stderr = String::from_utf8_lossy(&racing.stderr);
+        assert!(
+            racing_stderr.contains("operation scope lease is already held"),
+            "AC7: expected 'operation scope lease is already held', got:\n{racing_stderr}"
+        );
+
+        fs::write(&go, "go").unwrap();
+        let out = child.wait_with_output().expect("wait amend C");
+        assert_cli_success(&out, "AC7 amend completes cleanly after unpause");
+
+        let new_head = String::from_utf8_lossy(
+            &run_notes_iso(&["rev-parse", "HEAD"], &repo, &env_root, &[]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_notes_iso(&["notes", "show", &new_head], &repo, &env_root, &[]).stdout
+            ),
+            "n1",
+            "AC7: phase 2 successfully copied note n1"
+        );
+
+        // AC6: immediately subsequent `libra notes add` succeeds.
+        assert_cli_success(
+            &run_notes_iso(
+                &["notes", "add", "-m", "after-c", &c3],
+                &repo,
+                &env_root,
+                &[],
+            ),
+            "AC6 notes add after successful phase 2",
+        );
+    }
+}
+
+/// CS-22a AC1–AC6 (#767, #778): `prepare-commit-msg` hook receives Git-aligned
+/// message-source precedence (`-m`/`-F` -> `message` over `--amend`,
+/// `-t` -> `template`, `--amend` without message source -> `commit HEAD` with
+/// literal `HEAD` instead of the parent commit OID).
+#[cfg(unix)]
+#[test]
+fn commit_prepare_commit_msg_hook_args() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let env_root = tmp.path().join("env");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    assert_cli_success(&run_notes_iso(&["init"], &repo, &env_root, &[]), "init");
+    assert_cli_success(
+        &run_notes_iso(
+            &["config", "user.name", "Hook Tester"],
+            &repo,
+            &env_root,
+            &[],
+        ),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_notes_iso(
+            &["config", "user.email", "hooks@example.com"],
+            &repo,
+            &env_root,
+            &[],
+        ),
+        "user.email",
+    );
+
+    let args_log = repo.join("hook_args.txt");
+    let hook_path = repo.join(".libra/hooks/prepare-commit-msg");
+    fs::write(
+        &hook_path,
+        "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$#\" \"$2\" \"$3\" > \"$LIBRA_WORK_TREE/hook_args.txt\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // AC1: `libra commit -m x` -> $2 == "message"
+    fs::write(repo.join("a.txt"), "1\n").unwrap();
+    assert_cli_success(
+        &run_notes_iso(&["add", "a.txt"], &repo, &env_root, &[]),
+        "add a",
+    );
+    assert_cli_success(
+        &run_notes_iso(
+            &["commit", "--no-gpg-sign", "-m", "x"],
+            &repo,
+            &env_root,
+            &[],
+        ),
+        "AC1 commit -m x",
+    );
+    assert_eq!(
+        fs::read_to_string(&args_log).unwrap().trim(),
+        "2|message|",
+        "AC1: -m x must pass source 'message' with no third arg"
+    );
+
+    // AC2: `echo y | libra commit -F -` -> $2 == "message"
+    fs::write(repo.join("a.txt"), "2\n").unwrap();
+    assert_cli_success(
+        &run_notes_iso(&["add", "a.txt"], &repo, &env_root, &[]),
+        "add a2",
+    );
+    let home = env_root.join("home");
+    let global_db = env_root.join("global.db");
+    let system_db = env_root.join("system.db");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+    cmd.args(["commit", "--no-gpg-sign", "-F", "-"])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+        .env("LIBRA_TEST", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn commit -F -");
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"y\n")
+            .expect("write stdin");
+    }
+    let ac2_out = child.wait_with_output().expect("wait commit -F -");
+    assert_cli_success(&ac2_out, "AC2 commit -F -");
+    assert_eq!(
+        fs::read_to_string(&args_log).unwrap().trim(),
+        "2|message|",
+        "AC2: -F - must pass source 'message' with no third arg"
+    );
+
+    // AC3: `libra commit --amend -m z` -> $2 == "message" (message wins over --amend)
+    assert_cli_success(
+        &run_notes_iso(
+            &["commit", "--no-gpg-sign", "--amend", "-m", "z"],
+            &repo,
+            &env_root,
+            &[],
+        ),
+        "AC3 commit --amend -m z",
+    );
+    assert_eq!(
+        fs::read_to_string(&args_log).unwrap().trim(),
+        "2|message|",
+        "AC3: --amend -m z must pass source 'message' (not 'commit')"
+    );
+
+    // AC4: `libra commit -t <tmpl>` (editor modifies body) -> $2 == "template"
+    fs::write(repo.join("a.txt"), "3\n").unwrap();
+    assert_cli_success(
+        &run_notes_iso(&["add", "a.txt"], &repo, &env_root, &[]),
+        "add a3",
+    );
+    let tmpl = tmp.path().join("template.txt");
+    fs::write(&tmpl, "template seed\n").unwrap();
+    let editor = tmp.path().join("ed.sh");
+    fs::write(
+        &editor,
+        "#!/bin/sh\nprintf 'edited template body\\n' > \"$1\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_cli_success(
+        &run_notes_iso(
+            &["commit", "--no-gpg-sign", "-t", tmpl.to_str().unwrap()],
+            &repo,
+            &env_root,
+            &[("GIT_EDITOR", editor.to_str().unwrap())],
+        ),
+        "AC4 commit -t",
+    );
+    assert_eq!(
+        fs::read_to_string(&args_log).unwrap().trim(),
+        "2|template|",
+        "AC4: -t <tmpl> must pass source 'template'"
+    );
+
+    // AC5 & AC6: `libra commit --amend --no-edit` -> $2 == "commit", $3 == "HEAD" (literal!)
+    let head_before = String::from_utf8_lossy(
+        &run_notes_iso(&["rev-parse", "HEAD"], &repo, &env_root, &[]).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_notes_iso(
+            &["commit", "--no-gpg-sign", "--amend", "--no-edit"],
+            &repo,
+            &env_root,
+            &[],
+        ),
+        "AC5-AC6 commit --amend --no-edit",
+    );
+    let ac56_raw = fs::read_to_string(&args_log).unwrap();
+    assert_eq!(
+        ac56_raw.trim(),
+        "3|commit|HEAD",
+        "AC5/AC6: --amend --no-edit must pass 'commit' and literal 'HEAD' (not parent OID {head_before})"
+    );
+}

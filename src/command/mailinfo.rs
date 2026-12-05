@@ -26,12 +26,18 @@ use crate::{
 pub const MAILINFO_EXAMPLES: &str = "\
 EXAMPLES:
     libra mailinfo message patch < 0001-fix.patch
+    libra mailinfo --quoted-cr=strip message patch < mail
     libra --quiet mailinfo message patch < mail
     libra --json mailinfo message patch < mail";
 
 #[derive(Parser, Debug)]
 #[command(after_help = MAILINFO_EXAMPLES)]
 pub struct MailinfoArgs {
+    /// Control handling of quoted carriage returns decoded from base64 or
+    /// quoted-printable bodies (currently supports `strip`).
+    #[arg(long = "quoted-cr", value_name = "ACTION")]
+    pub quoted_cr: Option<String>,
+
     /// File that receives the decoded commit-message body.
     #[arg(value_name = "MSG")]
     pub message: PathBuf,
@@ -39,6 +45,61 @@ pub struct MailinfoArgs {
     /// File that receives the extracted patch, beginning at the `---` separator.
     #[arg(value_name = "PATCH")]
     pub patch: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum QuotedCrMode {
+    /// Retain transfer-decoded CRLF unchanged (no strip, no extra warning).
+    #[default]
+    Default,
+    /// Strip the trailing CR from CRLF line endings produced by base64 or
+    /// quoted-printable transfer decoding, keeping LF and embedded CR intact.
+    Strip,
+}
+
+pub(crate) fn parse_quoted_cr_cli(raw: Option<&str>) -> CliResult<Option<QuotedCrMode>> {
+    match raw {
+        None => Ok(None),
+        Some("strip") => Ok(Some(QuotedCrMode::Strip)),
+        Some(other) => Err(CliError::command_usage(format!(
+            "unsupported --quoted-cr action '{other}' (only 'strip' is supported)"
+        ))),
+    }
+}
+
+pub(crate) fn parse_quoted_cr_config(raw: &str) -> CliResult<QuotedCrMode> {
+    match raw.trim() {
+        "strip" => Ok(QuotedCrMode::Strip),
+        other => Err(CliError::command_usage(format!(
+            "invalid or unsupported config value '{other}' for 'mailinfo.quotedCr' (only 'strip' is supported)"
+        ))),
+    }
+}
+
+/// Resolve the effective `quoted-cr` mode from an explicit CLI option or
+/// cascaded `mailinfo.quotedCr` configuration (`local -> global -> system`
+/// inside a repo; `global -> system` outside a repo).
+pub(crate) async fn resolve_quoted_cr(
+    cli_raw: Option<&str>,
+    allow_local_repo: bool,
+) -> CliResult<QuotedCrMode> {
+    if let Some(mode) = parse_quoted_cr_cli(cli_raw)? {
+        return Ok(mode);
+    }
+    let target = if allow_local_repo && crate::utils::util::try_get_storage_path(None).is_ok() {
+        crate::internal::config::LocalIdentityTarget::CurrentRepo
+    } else {
+        crate::internal::config::LocalIdentityTarget::None
+    };
+    match crate::internal::config::read_cascaded_config_value_strict(target, "mailinfo.quotedCr")
+        .await
+    {
+        Ok(Some(raw)) => parse_quoted_cr_config(&raw),
+        Ok(None) => Ok(QuotedCrMode::Default),
+        Err(error) => Err(CliError::fatal(format!(
+            "failed to read config 'mailinfo.quotedCr': {error}"
+        ))),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -84,12 +145,17 @@ struct MailinfoOutput<'a> {
 ///
 /// # Side Effects
 /// Replaces `MSG` and `PATCH` independently with same-directory atomic renames.
-/// No repository, index, worktree, or object storage is accessed.
+/// Reads `mailinfo.quotedCr` from cascaded config (`local -> global -> system`
+/// when invoked inside a repository, or `global -> system` outside a repository)
+/// before staging or writing either output file. No index, worktree, or object
+/// storage is modified.
 ///
 /// # Errors
-/// Rejects oversized/non-UTF-8 input, unsupported mail encodings, malformed
-/// metadata, unsafe or aliased output destinations, and output I/O failures.
-pub fn execute_safe(args: MailinfoArgs, output: &OutputConfig) -> CliResult<()> {
+/// Rejects invalid/unsupported `--quoted-cr` or `mailinfo.quotedCr`, oversized
+/// or non-UTF-8 input, unsupported mail encodings, malformed metadata, unsafe
+/// or aliased output destinations, and output I/O failures.
+pub async fn execute_safe(args: MailinfoArgs, output: &OutputConfig) -> CliResult<()> {
+    let quoted_cr = resolve_quoted_cr(args.quoted_cr.as_deref(), true).await?;
     let (message_identity, message_parent) = validate_output_path(&args.message, "message")?;
     let (patch_identity, patch_parent) = validate_output_path(&args.patch, "patch")?;
     if message_identity == patch_identity {
@@ -99,7 +165,7 @@ pub fn execute_safe(args: MailinfoArgs, output: &OutputConfig) -> CliResult<()> 
     }
 
     let raw = read_mail_from_stdin()?;
-    let parsed = parse_mail("stdin", &raw)?;
+    let parsed = parse_mail_with_options("stdin", &raw, quoted_cr)?;
     let message = if parsed.body_message.is_empty() {
         Vec::new()
     } else {
@@ -253,7 +319,16 @@ fn output_write_error(label: &str, path: &Path, parent: &Path, error: io::Error)
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn parse_mail(source: &str, raw: &str) -> CliResult<ParsedMail> {
+    parse_mail_with_options(source, raw, QuotedCrMode::Default)
+}
+
+pub(crate) fn parse_mail_with_options(
+    source: &str,
+    raw: &str,
+    quoted_cr: QuotedCrMode,
+) -> CliResult<ParsedMail> {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let without_envelope = normalized
         .strip_prefix("From ")
@@ -265,7 +340,7 @@ pub(crate) fn parse_mail(source: &str, raw: &str) -> CliResult<ParsedMail> {
     let headers = parse_headers(raw_headers).map_err(|detail| invalid_mail(source, &detail))?;
     let content_type = header(&headers, "content-type").unwrap_or("text/plain");
     let transfer = header(&headers, "content-transfer-encoding").unwrap_or("8bit");
-    let body = extract_text_body(content_type, transfer, encoded_body, 0)
+    let body = extract_text_body(content_type, transfer, encoded_body, 0, quoted_cr)
         .map_err(|detail| invalid_mail(source, &detail))?;
     if body.contains('\0') {
         return Err(invalid_mail(
@@ -290,18 +365,26 @@ pub(crate) fn parse_mail(source: &str, raw: &str) -> CliResult<ParsedMail> {
         return Err(invalid_mail(source, "patch subject is empty"));
     }
 
-    let lines: Vec<&str> = body.lines().collect();
+    // Split on LF only (never `str::lines()`, which silently strips `\r` before
+    // `\n`) so transfer-decoded CRLF sequences are preserved intact when
+    // `QuotedCrMode::Default` is active (AM-11).
+    let body_trimmed_final_lf = body.strip_suffix('\n').unwrap_or(&body);
+    let lines: Vec<&str> = if body.is_empty() {
+        Vec::new()
+    } else {
+        body_trimmed_final_lf.split('\n').collect()
+    };
     let diff_start = lines
         .iter()
         .position(|line| line.starts_with("diff --git "))
         .ok_or_else(|| invalid_mail(source, "mail body contains no 'diff --git' patch"))?;
     let separator = lines[..diff_start]
         .iter()
-        .rposition(|line| *line == "---")
+        .rposition(|line| line.strip_suffix('\r').unwrap_or(line) == "---")
         .ok_or_else(|| invalid_mail(source, "mail patch is missing the '---' separator"))?;
     let mut message_start = lines[..separator]
         .iter()
-        .position(|line| !line.is_empty())
+        .position(|line| !line.strip_suffix('\r').unwrap_or(line).is_empty())
         .unwrap_or(separator);
     let author = if let Some(in_body_from) = lines
         .get(message_start)
@@ -310,7 +393,10 @@ pub(crate) fn parse_mail(source: &str, raw: &str) -> CliResult<ParsedMail> {
         let decoded = decode_encoded_words(in_body_from.trim())
             .map_err(|detail| invalid_mail(source, &detail))?;
         message_start += 1;
-        if lines.get(message_start).is_some_and(|line| line.is_empty()) {
+        if lines
+            .get(message_start)
+            .is_some_and(|line| line.strip_suffix('\r').unwrap_or(line).is_empty())
+        {
             message_start += 1;
         }
         decoded
@@ -319,14 +405,23 @@ pub(crate) fn parse_mail(source: &str, raw: &str) -> CliResult<ParsedMail> {
     };
     let (author_name, author_email) =
         split_author(&author).map_err(|detail| invalid_mail(source, &detail))?;
-    let body_message = lines[message_start..separator]
-        .join("\n")
-        .trim()
-        .to_string();
+    let mut message_end = separator;
+    while message_end > message_start
+        && lines[message_end - 1]
+            .strip_suffix('\r')
+            .unwrap_or(lines[message_end - 1])
+            .is_empty()
+    {
+        message_end -= 1;
+    }
+    let body_message = lines[message_start..message_end].join("\n");
 
     let mailinfo_patch = format!("{}\n", lines[separator..].join("\n"));
     let mut apply_patch = format!("{}\n", lines[diff_start..].join("\n"));
-    if let Some(signature) = apply_patch.find("\n-- \n") {
+    if let Some(signature) = apply_patch
+        .find("\n-- \n")
+        .or_else(|| apply_patch.find("\n-- \r\n"))
+    {
         apply_patch.truncate(signature + 1);
     }
     Ok(ParsedMail {
@@ -383,6 +478,7 @@ fn extract_text_body(
     transfer: &str,
     encoded: &str,
     depth: usize,
+    quoted_cr: QuotedCrMode,
 ) -> Result<String, String> {
     if depth > MAX_MULTIPART_DEPTH {
         return Err("multipart mail nests too deep".to_string());
@@ -391,7 +487,7 @@ fn extract_text_body(
     if !media.starts_with("multipart/") {
         validate_content_type(content_type)?;
         let charset = text_charset(content_type);
-        return decode_transfer(encoded, transfer, &charset);
+        return decode_transfer(encoded, transfer, &charset, quoted_cr);
     }
     // RFC 2045: a multipart container itself must use an identity
     // transfer encoding.
@@ -430,7 +526,8 @@ fn extract_text_body(
         let part_transfer = header(&part_headers, "content-transfer-encoding").unwrap_or("8bit");
         let part_media = media_type_of(part_type);
         if part_media.starts_with("multipart/") {
-            let nested = extract_text_body(part_type, part_transfer, part_body, depth + 1)?;
+            let nested =
+                extract_text_body(part_type, part_transfer, part_body, depth + 1, quoted_cr)?;
             push_text_part(&mut collected, &nested);
             continue;
         }
@@ -444,7 +541,7 @@ fn extract_text_body(
         }
         validate_text_charset(part_type)?;
         let charset = text_charset(part_type);
-        let decoded = decode_transfer(part_body, part_transfer, &charset)?;
+        let decoded = decode_transfer(part_body, part_transfer, &charset, quoted_cr)?;
         push_text_part(&mut collected, &decoded);
     }
     if collected.trim().is_empty() {
@@ -655,10 +752,42 @@ fn is_supported_charset(charset: &str) -> bool {
     )
 }
 
-/// Decode transfer encoding to raw bytes, then transcoding `charset` to UTF-8.
-fn decode_transfer(body: &str, encoding: &str, charset: &str) -> Result<String, String> {
-    let bytes = decode_transfer_bytes(body, encoding)?;
-    charset_bytes_to_utf8(bytes, charset)
+/// Strip only the trailing CR from CRLF line endings produced by transfer
+/// decoding (`base64` / `quoted-printable`), keeping LF intact and preserving
+/// embedded standalone CRs and any unpaired CR at EOF (Git
+/// `mailinfo.c:1004-1017,1087-1112`).
+fn strip_quoted_cr_line_endings(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for segment in text.split_inclusive('\n') {
+        if let Some(without_crlf) = segment.strip_suffix("\r\n") {
+            out.push_str(without_crlf);
+            out.push('\n');
+        } else {
+            out.push_str(segment);
+        }
+    }
+    out
+}
+
+/// Decode transfer encoding to raw bytes, then transcode `charset` to UTF-8.
+/// When `quoted_cr` is [`QuotedCrMode::Strip`] and `encoding` is `base64` or
+/// `quoted-printable`, strips line-ending CRLF CRs after decoding.
+fn decode_transfer(
+    body: &str,
+    encoding: &str,
+    charset: &str,
+    quoted_cr: QuotedCrMode,
+) -> Result<String, String> {
+    let normalized_encoding = encoding.trim().to_ascii_lowercase();
+    let bytes = decode_transfer_bytes(body, &normalized_encoding)?;
+    let decoded = charset_bytes_to_utf8(bytes, charset)?;
+    if quoted_cr == QuotedCrMode::Strip
+        && matches!(normalized_encoding.as_str(), "base64" | "quoted-printable")
+    {
+        Ok(strip_quoted_cr_line_endings(&decoded))
+    } else {
+        Ok(decoded)
+    }
 }
 
 fn decode_transfer_bytes(body: &str, encoding: &str) -> Result<Vec<u8>, String> {

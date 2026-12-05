@@ -21,10 +21,41 @@ use uuid::Uuid;
 pub const REPOSITORY_REF_LEASE_HELD_ENV: &str = "LIBRA_INTERNAL_REPOSITORY_REF_LEASE_HELD";
 pub const OPERATION_SCOPE_LEASE_HELD_ENV: &str = "LIBRA_INTERNAL_OPERATION_SCOPE_LEASE_HELD";
 
+pub type PostOperationPhase = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
 tokio::task_local! {
     static CURRENT_OPERATION_ID: String;
     static CURRENT_REPOSITORY_REF_LEASE: ();
     static CURRENT_WORKTREE_SCOPE_LEASE_GITDIR: std::path::PathBuf;
+    static CURRENT_POST_OPERATION_PHASES: std::sync::Arc<std::sync::Mutex<Vec<PostOperationPhase>>>;
+    static CURRENT_COMMIT_EDITOR_NESTED_REENTRY: bool;
+}
+
+/// Register a phase-2 callback to run AFTER the current operation-log entry is
+/// published and all operation leases (worktree + repository) and Redb handles
+/// have been dropped. Returns `Err(phase)` if called outside
+/// [`run_with_operation`].
+pub fn register_post_operation_phase(phase: PostOperationPhase) -> Result<(), PostOperationPhase> {
+    let mut pending = Some(phase);
+    let _ = CURRENT_POST_OPERATION_PHASES.try_with(|slot| {
+        if let Ok(mut guard) = slot.lock()
+            && let Some(cb) = pending.take()
+        {
+            guard.push(cb);
+        }
+    });
+    match pending {
+        None => Ok(()),
+        Some(unregistered) => Err(unregistered),
+    }
+}
+
+/// Whether the current async command entered via the restricted single-use
+/// editor nested `commit` reentry token (ADR-CS-04).
+pub fn is_nested_commit_editor_reentry() -> bool {
+    CURRENT_COMMIT_EDITOR_NESTED_REENTRY
+        .try_with(|flag| *flag)
+        .unwrap_or(false)
 }
 
 fn normalize_lease_gitdir(gitdir: &std::path::Path) -> std::path::PathBuf {
@@ -76,8 +107,13 @@ pub async fn with_repository_ref_lease<T>(future: impl Future<Output = T>) -> T 
 }
 
 mod lease;
-use lease::LeaseFilePermissions;
-pub use lease::ScopeLease;
+pub use lease::{
+    COMMIT_EDITOR_REENTRY_TOKEN_ENV, CommitEditorReentryOutcome, CommitEditorReentrySession,
+    ProcessLiveness, ReentryGuardRecord, ReentryGuardState, ReentryProcessIdentity, ScopeLease,
+    TEST_COMMIT_NESTED_WAIT_MS_ENV, begin_commit_editor_reentry, current_process_identity,
+    inspect_process_identity, resolve_commit_nested_wait_timeout,
+};
+use lease::{LeaseFilePermissions, NestedCommitLease};
 
 use super::{
     Completeness, JournalEntry, JournalPhase, OperationKind, OperationMetaV2, OperationStatusV2,
@@ -201,6 +237,12 @@ fn is_worktree_lifecycle_command(meta: &OperationMetaV2) -> bool {
     meta.command_name
         .as_deref()
         .is_some_and(|command| command.split_ascii_whitespace().next() == Some("worktree"))
+}
+
+fn is_commit_command(meta: &OperationMetaV2) -> bool {
+    meta.command_name
+        .as_deref()
+        .is_some_and(|command| command.split_ascii_whitespace().next() == Some("commit"))
 }
 
 #[derive(Debug, Error)]
@@ -412,6 +454,25 @@ where
         return Box::pin(run_ephemeral_operation(class, f)).await;
     }
 
+    // ADR-CS-04: when `commit` is invoked with the restricted editor reentry
+    // token, claim it atomically BEFORE opening Redb/SQLite handles so racing
+    // or post-revoke nested `commit` processes serialize on the reentry mutex
+    // and never collide on backend DB locks. Non-`commit` commands intentionally
+    // ignore this token and must acquire the normal `ScopeLease`.
+    let commit_cmd = is_commit_command(&meta);
+    let mut nested_commit_lease: Option<NestedCommitLease> = if commit_cmd
+        && let Ok(token) = std::env::var(COMMIT_EDITOR_REENTRY_TOKEN_ENV)
+        && !token.is_empty()
+    {
+        Some(
+            lease::claim_commit_editor_reentry(&scope.gitdir, &token, LeaseFilePermissions::Umask)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let is_nested_reentry = nested_commit_lease.is_some();
+
     let backend = crate::storage::runtime::detect_repo_backend(&scope.storage)
         .map_err(|error| OperationError::Storage(error.to_string()))?;
     let (db_opt, mut git_store_opt, mut state_store_opt, identity, shared_repository) =
@@ -528,7 +589,9 @@ where
     // commands, use trylock-and-backoff on the worktree lease so no caller ever
     // blocks on `ScopeLease::worktree` while holding `ScopeLease::repository`
     // (eliminating the AB-BA deadlock ring with `middleware.rs:1110`, ADR-WC-02).
-    let (_repository_lease, _lease) = if worktree_lifecycle {
+    let (_repository_lease, _lease) = if is_nested_reentry {
+        (None, None)
+    } else if worktree_lifecycle {
         loop {
             let repo_lease = if needs_repository_lease {
                 Some(
@@ -822,10 +885,18 @@ where
     // out of release builds and requires the existing LIBRA_TEST marker.
     #[cfg(debug_assertions)]
     hold_test_operation_claim().await;
+    let post_op_phases =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::<PostOperationPhase>::new()));
     // Box `operation_future` once so the 4 lease-combination `.await` arms do
     // not duplicate `Fut`'s state machine inside `run_with_persistent_operation`
     // in unoptimized debug builds (prevents overflowing `CLI_STACK_SIZE`).
-    let operation_future = Box::pin(with_operation_id(txn.op_id.clone(), f(&mut txn)));
+    let operation_future = Box::pin(CURRENT_POST_OPERATION_PHASES.scope(
+        post_op_phases.clone(),
+        CURRENT_COMMIT_EDITOR_NESTED_REENTRY.scope(
+            is_nested_reentry,
+            with_operation_id(txn.op_id.clone(), f(&mut txn)),
+        ),
+    ));
     let operation_result = match (_repository_lease.is_some(), _lease.is_some()) {
         (true, true) => {
             Box::pin(with_repository_ref_lease(with_worktree_scope_lease(
@@ -861,6 +932,13 @@ where
     let value = match operation_result {
         Ok(value) => value,
         Err(error) => {
+            if commit_cmd && !is_nested_reentry {
+                lease::maybe_pause_at_test_hook(
+                    "LIBRA_TEST_COMMIT_OUTER_FINALIZE_PAUSE_READY_PATH",
+                    "LIBRA_TEST_COMMIT_OUTER_FINALIZE_PAUSE_GO_PATH",
+                )
+                .await;
+            }
             persist_failed_operation(
                 &store,
                 &operation_id,
@@ -870,6 +948,9 @@ where
                 &owner,
             )
             .await?;
+            if let Some(mut nested) = nested_commit_lease.take() {
+                nested.mark_completed();
+            }
             return Err(error);
         }
     };
@@ -1030,11 +1111,55 @@ where
         .update_operation_status(&operation_id, OperationStatusV2::Success)
         .await
         .map_err(|error| OperationError::Storage(error.to_string()))?;
+    // Release DB/Redb handles and operation leases BEFORE executing any
+    // registered phase-2 callbacks (e.g. `CS-19a` amend notes rewrite) so they
+    // observe finalized operation-log state and acquire locks strictly in
+    // `repository -> worktree` order without overlapping phase 1.
+    if let Some(mut nested) = nested_commit_lease.take() {
+        nested.mark_completed();
+        drop(nested);
+    }
+    drop(store);
+    drop(git_store_opt);
+    drop(db_opt);
+    drop(_lease);
+    drop(_repository_lease);
+    let phases: Vec<PostOperationPhase> = post_op_phases
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default();
+    for phase in phases {
+        phase().await;
+    }
     Ok(OperationResult {
         value,
         operation_id: Some(operation_id),
         recorded: true,
     })
+}
+
+/// Capture the current repository reference state (HEAD + all refs across
+/// SQLite or Redb) without mutating any state or acquiring extra locks.
+pub async fn capture_current_repo_reference_state(
+    scope: &PinnedRequestScope,
+) -> Result<serde_json::Value, OperationError> {
+    let backend = crate::storage::runtime::detect_repo_backend(&scope.storage)
+        .map_err(|error| OperationError::Storage(error.to_string()))?;
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let git_store = crate::storage::runtime::open_git_store_read_only(&scope.storage)
+                .await
+                .map_err(|error| OperationError::Storage(error.to_string()))?;
+            capture_reference_state_with_store(git_store.as_ref()).await
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = scope.storage.join(DATABASE);
+            let db = get_db_conn_instance_for_path(&db_path)
+                .await
+                .map_err(|error| OperationError::Storage(error.to_string()))?;
+            capture_reference_state(&db).await
+        }
+    }
 }
 
 #[cfg(debug_assertions)]

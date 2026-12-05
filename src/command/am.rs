@@ -41,7 +41,9 @@ use crate::{
             stage_conflict_sides, validate_patch_target,
         },
         commit::{append_trailers, create_commit_signatures},
-        mailinfo::{invalid_mail, parse_mail, validate_author},
+        mailinfo::{
+            QuotedCrMode, invalid_mail, parse_mail_with_options, resolve_quoted_cr, validate_author,
+        },
         restore::RestoreArgs,
         save_object, status,
     },
@@ -80,6 +82,10 @@ EXAMPLES:
     libra am --directory=sub series.mbox Prepend 'sub/' after path stripping
     libra am -s series.mbox              Append a Signed-off-by trailer to each commit
     libra am --whitespace=fix series.mbox Fix whitespace errors in added lines
+    libra am --quoted-cr=strip mail.mbox Strip trailing CR from decoded CRLF lines
+    libra am --no-quiet --continue       Show Applying lines while resuming
+    libra am --retry                     Retry the current patch on a pristine tree
+    libra am --retry -3                  Retry the current patch with one-shot three-way fallback
     libra am --continue                  Commit a staged conflict resolution
     libra am --skip                      Skip the current mail
     libra am --abort                     Restore the pre-am branch tip";
@@ -98,28 +104,36 @@ pub struct AmArgs {
     /// Commit the staged resolution and resume the mail series.
     #[clap(
         long = "continue",
-        conflicts_with_all = ["patches", "skip", "abort"]
+        conflicts_with_all = ["patches", "skip", "abort", "retry"]
     )]
     pub continue_am: bool,
+
+    /// Retry the current patch when the working tree and index are pristine.
+    #[clap(
+        long,
+        conflicts_with_all = ["patches", "continue_am", "skip", "abort"]
+    )]
+    pub retry: bool,
 
     /// Discard the current mail's changes and resume with the next mail.
     #[clap(
         long,
-        conflicts_with_all = ["patches", "continue_am", "abort"]
+        conflicts_with_all = ["patches", "continue_am", "abort", "retry"]
     )]
     pub skip: bool,
 
     /// Restore the original branch tip, index, and tracked worktree.
     #[clap(
         long,
-        conflicts_with_all = ["patches", "continue_am", "skip"]
+        conflicts_with_all = ["patches", "continue_am", "skip", "retry"]
     )]
     pub abort: bool,
 
     /// When a patch does not apply, fall back to a three-way merge using
     /// the blob baselines recorded in its `index` headers (PD-09 ③).
     /// A conflicting merge writes conflict markers, records unmerged index
-    /// stages, and pauses; the choice persists for the whole series.
+    /// stages, and pauses; the choice persists for the whole series (or
+    /// applies once to the current mail when paired with `--retry`).
     #[clap(
         short = '3',
         long = "3way",
@@ -129,7 +143,7 @@ pub struct AmArgs {
     pub three_way: bool,
 
     /// Disable three-way merge fallback, overriding `am.threeWay` and any
-    /// earlier `-3`/`--3way`.
+    /// earlier `-3`/`--3way` (or disabling three-way for the current mail on `--retry`).
     #[clap(
         long = "no-3way",
         overrides_with_all = ["three_way", "no_three_way"],
@@ -141,7 +155,7 @@ pub struct AmArgs {
     #[clap(
         short = 'p',
         value_name = "N",
-        conflicts_with_all = ["continue_am", "skip", "abort"]
+        conflicts_with_all = ["continue_am", "skip", "abort", "retry"]
     )]
     pub strip: Option<u32>,
 
@@ -150,7 +164,7 @@ pub struct AmArgs {
     #[clap(
         short = 'C',
         value_name = "N",
-        conflicts_with_all = ["continue_am", "skip", "abort"]
+        conflicts_with_all = ["continue_am", "skip", "abort", "retry"]
     )]
     pub context: Option<usize>,
 
@@ -158,9 +172,13 @@ pub struct AmArgs {
     #[clap(
         long = "directory",
         value_name = "DIR",
-        conflicts_with_all = ["continue_am", "skip", "abort"]
+        conflicts_with_all = ["continue_am", "skip", "abort", "retry"]
     )]
     pub directory: Option<String>,
+
+    /// Show `Applying:` progress messages even if `-q`/`--quiet` appeared earlier.
+    #[clap(long = "no-quiet", overrides_with = "no_quiet")]
+    pub no_quiet: bool,
 
     /// Add a `Signed-off-by` trailer by the committer at the end of the commit
     /// log message. On `--continue`, overrides sign-off for the current mail only.
@@ -186,9 +204,18 @@ pub struct AmArgs {
     #[clap(
         long = "whitespace",
         value_name = "ACTION",
-        conflicts_with_all = ["continue_am", "skip", "abort"]
+        conflicts_with_all = ["continue_am", "skip", "abort", "retry"]
     )]
     pub whitespace: Option<String>,
+
+    /// Control handling of quoted carriage returns decoded from base64 or
+    /// quoted-printable mail bodies (currently supports `strip`).
+    #[clap(
+        long = "quoted-cr",
+        value_name = "ACTION",
+        conflicts_with_all = ["continue_am", "skip", "abort", "retry"]
+    )]
+    pub quoted_cr: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -431,6 +458,8 @@ pub async fn execute_safe(args: AmArgs, output: &OutputConfig) -> CliResult<()> 
 
     let result = if args.continue_am {
         continue_am(&args, output).await?
+    } else if args.retry {
+        retry_am(&args, output).await?
     } else if args.skip {
         skip_am(output).await?
     } else if args.abort {
@@ -439,7 +468,7 @@ pub async fn execute_safe(args: AmArgs, output: &OutputConfig) -> CliResult<()> 
         sequencer::ensure_none_for_am().await?;
         if AmState::load().await?.is_some() {
             return Err(CliError::conflict("an am operation is already in progress")
-                .with_hint("use 'libra am --continue', '--skip', or '--abort'"));
+                .with_hint("use 'libra am --continue', '--retry', '--skip', or '--abort'"));
         }
         start_am(&args, output).await?
     };
@@ -514,6 +543,7 @@ async fn start_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
     let directory =
         normalize_optional_directory(args.directory.as_deref()).map_err(CliError::command_usage)?;
     let whitespace = parse_whitespace_option(args.whitespace.as_deref())?;
+    let quoted_cr = resolve_quoted_cr(args.quoted_cr.as_deref(), true).await?;
     let signoff = args.signoff;
 
     let implicit_stdin = [String::from("-")];
@@ -522,7 +552,7 @@ async fn start_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
     } else {
         &args.patches
     };
-    let patches = read_mail_patches(sources, strip, directory.as_deref())?;
+    let patches = read_mail_patches(sources, strip, directory.as_deref(), quoted_cr)?;
     ensure_clean_start(&patches).await?;
     let head_identity = current_head_identity().await?;
     let head_orig = Head::current_commit_result()
@@ -565,9 +595,49 @@ async fn start_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
         .with_hint("run 'libra am --continue' to resume the mail series")
         .with_hint("or run 'libra am --abort' to restore the original branch"));
     }
-    let applied = apply_remaining(&mut state, None, output).await?;
+    let applied = apply_remaining(&mut state, None, None, output).await?;
     Ok(AmOutput {
         action: "apply".to_string(),
+        applied,
+        restored_head: None,
+    })
+}
+
+async fn retry_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
+    let mut state = load_state_or_error().await?;
+    ensure_state_head(&state).await?;
+    ensure_expected_head(&state).await?;
+    if state.payload.paused_in_conflict {
+        return Err(CliError::conflict(
+            "cannot retry while the current am patch is paused in conflict",
+        )
+        .with_hint(
+            "resolve the conflicts and run 'libra am --continue', or discard with 'libra am --skip' or '--abort'",
+        ));
+    }
+    let mail = state.payload.patches[state.payload.current].clone();
+    if !recovery_state_is_pristine(&mail.targets).await? {
+        return Err(
+            CliError::conflict("cannot retry am: working tree or index is not pristine")
+                .with_hint(
+                    "restore the working tree and index to the paused HEAD before running 'libra am --retry'",
+                )
+                .with_hint("or use 'libra am --continue', '--skip', or '--abort'"),
+        );
+    }
+    // Single-use three-way override applies ONLY to the current mail; the
+    // persisted `state.payload.three_way` for subsequent mails stays unchanged.
+    let one_shot_three_way = if args.three_way {
+        Some(true)
+    } else if args.no_three_way {
+        Some(false)
+    } else {
+        None
+    };
+    let one_shot_signoff = resume_signoff_override(args);
+    let applied = apply_remaining(&mut state, one_shot_signoff, one_shot_three_way, output).await?;
+    Ok(AmOutput {
+        action: "retry".to_string(),
         applied,
         restored_head: None,
     })
@@ -580,7 +650,7 @@ async fn continue_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput
     let one_shot_signoff = resume_signoff_override(args);
     let mail = state.payload.patches[state.payload.current].clone();
     if !state.payload.paused_in_conflict && recovery_state_is_pristine(&mail.targets).await? {
-        let applied = apply_remaining(&mut state, one_shot_signoff, output).await?;
+        let applied = apply_remaining(&mut state, one_shot_signoff, None, output).await?;
         return Ok(AmOutput {
             action: "continue".to_string(),
             applied,
@@ -599,7 +669,7 @@ async fn continue_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput
     let first = commit_current(&mut state, mail, effective_signoff).await?;
     run_advisory_repo_hook(RepoHook::PostApplypatch, &[], None, output).await;
     let mut applied = vec![first];
-    applied.extend(apply_remaining(&mut state, None, output).await?);
+    applied.extend(apply_remaining(&mut state, None, None, output).await?);
     Ok(AmOutput {
         action: "continue".to_string(),
         applied,
@@ -628,7 +698,7 @@ async fn skip_am(output: &OutputConfig) -> CliResult<AmOutput> {
         });
     }
     state.save().await?;
-    let applied = apply_remaining(&mut state, None, output).await?;
+    let applied = apply_remaining(&mut state, None, None, output).await?;
     Ok(AmOutput {
         action: "skip".to_string(),
         applied,
@@ -1265,6 +1335,7 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
 async fn apply_remaining(
     state: &mut AmState,
     mut one_shot_signoff: Option<bool>,
+    mut one_shot_three_way: Option<bool>,
     output: &OutputConfig,
 ) -> CliResult<Vec<AppliedMail>> {
     let mut applied = Vec::new();
@@ -1272,11 +1343,12 @@ async fn apply_remaining(
         ensure_expected_head(state).await?;
         let mut mail = state.payload.patches[state.payload.current].clone();
         let effective_signoff = one_shot_signoff.take().unwrap_or(state.payload.signoff);
+        let effective_three_way = one_shot_three_way.take().unwrap_or(state.payload.three_way);
         // PD-09 ③ (#9): pre-resolve every `index` old-blob id through the
         // FULL object store (packs included, abbreviations expanded via
         // object search) so the three-way fallback also works in cloned /
         // repacked repos where nothing is loose.
-        let resolved_bases = if state.payload.three_way {
+        let resolved_bases = if effective_three_way {
             resolve_three_way_bases(&mail.patch, state.payload.strip).await?
         } else {
             std::collections::HashMap::new()
@@ -1322,7 +1394,7 @@ async fn apply_remaining(
             &mail.patch,
             state.payload.strip,
             &util::working_dir(),
-            state.payload.three_way.then_some(resolver),
+            effective_three_way.then_some(resolver),
             state.payload.directory.as_deref(),
             state.payload.context,
             state.payload.whitespace,
@@ -1753,7 +1825,9 @@ async fn recovery_state_is_pristine(targets: &[String]) -> CliResult<bool> {
             "failed to load the index for am --continue: {error}"
         ))
     })?;
-    if !crate::command::merge::unresolved_conflicted_paths(&index, &[]).is_empty() {
+    if (1..=3).any(|stage| !index.tracked_entries(stage).is_empty())
+        || !crate::command::merge::unresolved_conflicted_paths(&index, &[]).is_empty()
+    {
         return Ok(false);
     }
     let staged = status::changes_to_be_committed_safe()
@@ -1770,10 +1844,54 @@ async fn recovery_state_is_pristine(targets: &[String]) -> CliResult<bool> {
         return Ok(false);
     }
     let expected: HashSet<&str> = targets.iter().map(String::as_str).collect();
-    Ok(!unstaged
+    if unstaged
         .new
         .iter()
-        .any(|path| expected.contains(path.to_string_lossy().as_ref())))
+        .any(|path| expected.contains(path.to_string_lossy().as_ref()))
+    {
+        return Ok(false);
+    }
+    let workdir = util::working_dir();
+    let mut checked = HashSet::new();
+    for target in targets {
+        if !checked.insert(target.as_str()) {
+            continue;
+        }
+        let absolute = validate_patch_target(target, &workdir).map_err(|error| {
+            am_state_error(format!("unsafe mail patch target '{target}': {error}"))
+        })?;
+        if index.tracked(target, 0) {
+            match fs::symlink_metadata(&absolute) {
+                Ok(meta) if meta.is_file() => {
+                    fs::File::open(&absolute).map_err(|error| {
+                        am_state_error(format!(
+                            "failed to read tracked patch target '{target}': {error}"
+                        ))
+                    })?;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(false);
+                }
+                Err(error) => {
+                    return Err(am_state_error(format!(
+                        "failed to inspect tracked patch target '{target}': {error}"
+                    )));
+                }
+            }
+            continue;
+        }
+        match fs::symlink_metadata(&absolute) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(am_state_error(format!(
+                    "failed to inspect untracked patch target '{target}': {error}"
+                )));
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn test_failpoint_enabled(name: &str) -> bool {
@@ -2034,6 +2152,7 @@ fn read_mail_patches(
     paths: &[String],
     strip: u32,
     directory: Option<&str>,
+    quoted_cr: QuotedCrMode,
 ) -> CliResult<Vec<MailPatch>> {
     if paths.len() > MAX_MAILS {
         return Err(CliError::command_usage(format!(
@@ -2095,7 +2214,7 @@ fn read_mail_patches(
                     "am accepts at most {MAX_MAILS} mails per invocation"
                 )));
             }
-            let parsed = parse_mail(&label, message)?;
+            let parsed = parse_mail_with_options(&label, message, quoted_cr)?;
             let author = parsed.author();
             let commit_message = parsed.commit_message();
             let targets = patch_targets_with_directory(&parsed.apply_patch, strip, directory)

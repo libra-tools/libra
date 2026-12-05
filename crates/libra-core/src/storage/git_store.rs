@@ -1790,6 +1790,14 @@ pub trait GitStore: Send + Sync + fmt::Debug {
         ops: &[NoteCasOp],
     ) -> StorageResult<NoteBatchOutcome>;
 
+    /// Atomically apply a batch of CAS note mutations across one or more
+    /// `notes_ref` namespaces inside a single transaction, rolling back every
+    /// ref completely on the first CAS conflict or storage error.
+    async fn apply_multi_ref_notes_cas_batch(
+        &self,
+        ops: &[(String, NoteCasOp)],
+    ) -> StorageResult<NoteBatchOutcome>;
+
     // -------------------------------------------------------------------------
     // `revision_ordinal` & `revision_ordinal_meta` (`RB-04b` AC5)
     // -------------------------------------------------------------------------
@@ -4106,6 +4114,99 @@ mod tests {
                     .remove_note_cas(notes_commits, &obj2, Some(&blob1))
                     .await
                     .expect("cas match remove")
+            );
+
+            // Multi-ref atomic CAS batch: conflict on second ref (`notes_review`)
+            // must roll back earlier insert on first ref (`notes_commits`).
+            let multi_conflict = store
+                .apply_multi_ref_notes_cas_batch(&[
+                    (
+                        notes_commits.to_string(),
+                        NoteCasOp::InsertIfAbsent {
+                            object: obj2.clone(),
+                            blob: blob1.clone(),
+                        },
+                    ),
+                    (
+                        notes_review.to_string(),
+                        NoteCasOp::UpdateIfMatches {
+                            object: obj1.clone(),
+                            expected_blob: blob1.clone(), // stale; absent or different in notes_review
+                            new_blob: blob3.clone(),
+                        },
+                    ),
+                ])
+                .await
+                .expect("multi-ref CAS conflict returns Ok(CasConflict)");
+            assert!(
+                matches!(multi_conflict, NoteBatchOutcome::CasConflict { .. }),
+                "expected CasConflict, got {multi_conflict:?}"
+            );
+            assert_eq!(
+                store
+                    .get_note(notes_commits, &obj2)
+                    .await
+                    .expect("first-ref insert rolled back"),
+                None,
+                "multi-ref batch conflict must roll back earlier refs atomically"
+            );
+
+            // Multi-ref atomic CAS batch succeeds across distinct notes refs in one transaction.
+            let multi_applied = store
+                .apply_multi_ref_notes_cas_batch(&[
+                    (
+                        notes_commits.to_string(),
+                        NoteCasOp::InsertIfAbsent {
+                            object: obj2.clone(),
+                            blob: blob1.clone(),
+                        },
+                    ),
+                    (
+                        notes_review.to_string(),
+                        NoteCasOp::InsertIfAbsent {
+                            object: obj2.clone(),
+                            blob: blob2.clone(),
+                        },
+                    ),
+                ])
+                .await
+                .expect("multi-ref CAS batch apply");
+            assert_eq!(
+                multi_applied,
+                NoteBatchOutcome::Applied {
+                    inserted: 2,
+                    updated: 0,
+                    deleted: 0,
+                }
+            );
+            assert_eq!(
+                store
+                    .get_note(notes_commits, &obj2)
+                    .await
+                    .expect("read multi-ref commits")
+                    .map(|r| r.blob),
+                Some(blob1.clone())
+            );
+            assert_eq!(
+                store
+                    .get_note(notes_review, &obj2)
+                    .await
+                    .expect("read multi-ref review")
+                    .map(|r| r.blob),
+                Some(blob2.clone())
+            );
+            // Clean up `obj2` from both refs so downstream assertions see unchanged fixture state.
+            assert!(
+                store
+                    .remove_note_cas(notes_commits, &obj2, Some(&blob1))
+                    .await
+                    .expect("cleanup multi-ref commits")
+            );
+            assert!(
+                store
+                    .remove_note_cas(notes_review, &obj2, Some(&blob2))
+                    .await
+                    .expect("cleanup multi-ref review")
             );
         }
 

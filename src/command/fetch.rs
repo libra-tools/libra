@@ -3595,6 +3595,59 @@ where
     transport().await
 }
 
+#[derive(Debug, Clone)]
+enum FetchPlanMode<'a> {
+    Standard {
+        branch: Option<String>,
+        single_branch: bool,
+        refmap: Option<&'a str>,
+    },
+    /// Pull from an anonymous repository without a refspec (ADR-PL-07 / PL-10):
+    /// reuse a single discovery to fetch the remote's advertised `HEAD`
+    /// (symbolic or detached) without writing any remote-tracking ref.
+    RemoteHeadOnly,
+}
+
+/// Fetch the remote's advertised `HEAD` (symbolic or detached) for `libra pull`
+/// against an anonymous repository with no refspec (ADR-PL-07 / PL-10).
+///
+/// Reuses one discovery, updates no remote-tracking references, and returns the
+/// fetch summary together with the fetched `HEAD` commit OID. Returns
+/// [`FetchError::RemoteBranchNotFound`] (`couldn't find remote ref HEAD`) when
+/// the remote advertises no `HEAD`.
+pub(crate) async fn fetch_remote_head_for_pull(
+    remote_config: RemoteConfig,
+    depth: Option<usize>,
+    notes: bool,
+    output: &OutputConfig,
+) -> Result<(FetchRepositoryResult, String), FetchError> {
+    let remote_name = remote_config.name.clone();
+    let (result, head_oid) = fetch_repository_with_result_internal(
+        remote_config,
+        FetchPlanMode::RemoteHeadOnly,
+        depth,
+        false,
+        None,
+        false,
+        false,
+        false,
+        notes,
+        output,
+        false,
+        &[],
+        false,
+        &[],
+        None,
+        None,
+    )
+    .await?;
+    let head_oid = head_oid.ok_or(FetchError::RemoteBranchNotFound {
+        branch: HEAD.to_string(),
+        remote: remote_name,
+    })?;
+    Ok((result, head_oid))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_repository_with_result_reusing(
     remote_config: RemoteConfig,
@@ -3616,14 +3669,70 @@ async fn fetch_repository_with_result_reusing(
     filter: Option<ObjectFilter>,
     bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
 ) -> Result<FetchRepositoryResult, FetchError> {
+    let (result, _) = fetch_repository_with_result_internal(
+        remote_config,
+        FetchPlanMode::Standard {
+            branch,
+            single_branch,
+            refmap,
+        },
+        depth,
+        dry_run,
+        tag_cli,
+        force,
+        prune,
+        prune_tags,
+        notes,
+        output,
+        update_head_ok,
+        negotiation_tip,
+        unshallow,
+        prior_results,
+        filter,
+        bundle_verification,
+    )
+    .await?;
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_repository_with_result_internal(
+    remote_config: RemoteConfig,
+    plan_mode: FetchPlanMode<'_>,
+    depth: Option<usize>,
+    dry_run: bool,
+    tag_cli: Option<TagFetchMode>,
+    force: bool,
+    prune: bool,
+    prune_tags: bool,
+    notes: bool,
+    output: &OutputConfig,
+    update_head_ok: bool,
+    negotiation_tip: &[String],
+    unshallow: bool,
+    prior_results: &[FetchRepositoryResult],
+    filter: Option<ObjectFilter>,
+    bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
+) -> Result<(FetchRepositoryResult, Option<String>), FetchError> {
+    let remote_head_only = matches!(plan_mode, FetchPlanMode::RemoteHeadOnly);
+    let (branch, single_branch, refmap) = match plan_mode {
+        FetchPlanMode::Standard {
+            branch,
+            single_branch,
+            refmap,
+        } => (branch, single_branch, refmap),
+        FetchPlanMode::RemoteHeadOnly => (None, true, None),
+    };
     let cli_prune_refspec = branch.clone();
 
-    if single_branch {
-        if let Some(requested) = branch.as_deref() {
-            parse_fetch_refspec(requested, &remote_config.name)?;
+    if !remote_head_only {
+        if single_branch {
+            if let Some(requested) = branch.as_deref() {
+                parse_fetch_refspec(requested, &remote_config.name)?;
+            }
+        } else if branch.is_none() {
+            validate_configured_fetch_refspecs(&remote_config.name).await?;
         }
-    } else if branch.is_none() {
-        validate_configured_fetch_refspecs(&remote_config.name).await?;
     }
     let host_key_confirmation =
         crate::internal::protocol::ssh_client::host_key_confirmation_for_output(output);
@@ -3652,6 +3761,12 @@ async fn fetch_repository_with_result_reusing(
     set_wire_hash_kind(discovery.hash_kind);
 
     if discovery.refs.is_empty() {
+        if remote_head_only {
+            return Err(FetchError::RemoteBranchNotFound {
+                branch: HEAD.to_string(),
+                remote: remote_config.name.clone(),
+            });
+        }
         // A single-branch request names one exact ref; an empty advertisement
         // means that ref is absent, so `pull`/`fetch` must report Git's
         // `couldn't find remote ref` instead of silently succeeding. Wildcard
@@ -3670,17 +3785,20 @@ async fn fetch_repository_with_result_reusing(
         // Conservatively skip pruning when the remote advertises no refs at all
         // (a transient/broken advertisement) so a single empty response cannot
         // wipe every remote-tracking ref.
-        return Ok(FetchRepositoryResult {
-            pack_keep_sentinel: None,
-            pack_keep_lock: None,
-            remote: remote_config.name,
-            url: normalized_url,
-            refs_updated: Vec::new(),
-            objects_fetched: 0,
-            bytes_received: 0,
-            pruned: Vec::new(),
-            fetch_head_records: Vec::new(),
-        });
+        return Ok((
+            FetchRepositoryResult {
+                pack_keep_sentinel: None,
+                pack_keep_lock: None,
+                remote: remote_config.name,
+                url: normalized_url,
+                refs_updated: Vec::new(),
+                objects_fetched: 0,
+                bytes_received: 0,
+                pruned: Vec::new(),
+                fetch_head_records: Vec::new(),
+            },
+            None,
+        ));
     }
 
     let remote_head = discovery
@@ -3688,23 +3806,42 @@ async fn fetch_repository_with_result_reusing(
         .iter()
         .find(|reference| reference._ref == HEAD)
         .cloned();
+    let remote_head_oid = remote_head
+        .as_ref()
+        .map(|reference| reference._hash.clone());
     let ref_heads = discovery
         .refs
         .iter()
         .filter(|reference| reference._ref.starts_with("refs/heads/"))
         .cloned()
         .collect::<Vec<_>>();
-    let ref_plans = build_fetch_ref_plans(
-        &remote_config.name,
-        &discovery.refs,
-        branch.as_deref(),
-        single_branch,
-        refmap,
-    )
-    .await?;
+    let ref_plans = if remote_head_only {
+        let Some(head_ref) = remote_head.clone() else {
+            return Err(FetchError::RemoteBranchNotFound {
+                branch: HEAD.to_string(),
+                remote: remote_config.name.clone(),
+            });
+        };
+        vec![FetchRefPlan {
+            reference: head_ref,
+            destination: format!("refs/remotes/{}/HEAD", remote_config.name),
+            force: true,
+            extra_wants: Vec::new(),
+            update_tracking: false,
+        }]
+    } else {
+        build_fetch_ref_plans(
+            &remote_config.name,
+            &discovery.refs,
+            branch.as_deref(),
+            single_branch,
+            refmap,
+        )
+        .await?
+    };
     let mut prune_branch_names =
         mapped_remote_tracking_branch_names(&remote_config.name, &ref_plans);
-    if single_branch {
+    if !remote_head_only && single_branch {
         // An explicit refspec narrows this fetch, not the remote's prune
         // scope. Preserve ordinary and configured tracking destinations while
         // also retaining any custom destination updated by this fetch.
@@ -3794,17 +3931,20 @@ async fn fetch_repository_with_result_reusing(
         } else {
             Vec::new()
         };
-        return Ok(FetchRepositoryResult {
-            pack_keep_sentinel: None,
-            pack_keep_lock: None,
-            remote: remote_config.name,
-            url: normalized_url,
-            refs_updated,
-            objects_fetched: 0,
-            bytes_received: 0,
-            pruned,
-            fetch_head_records: Vec::new(),
-        });
+        return Ok((
+            FetchRepositoryResult {
+                pack_keep_sentinel: None,
+                pack_keep_lock: None,
+                remote: remote_config.name,
+                url: normalized_url,
+                refs_updated,
+                objects_fetched: 0,
+                bytes_received: 0,
+                pruned,
+                fetch_head_records: Vec::new(),
+            },
+            remote_head_oid,
+        ));
     }
 
     let configured_storage =
@@ -3813,17 +3953,21 @@ async fn fetch_repository_with_result_reusing(
         })?;
 
     if refs.is_empty() {
-        let refs_updated = update_references(
-            &remote_config,
-            &ref_plans,
-            &ref_heads,
-            remote_head,
-            branch,
-            discovery.capabilities.clone(),
-            force,
-            update_head_ok,
-        )
-        .await?;
+        let refs_updated = if remote_head_only {
+            Vec::new()
+        } else {
+            update_references(
+                &remote_config,
+                &ref_plans,
+                &ref_heads,
+                remote_head,
+                branch,
+                discovery.capabilities.clone(),
+                force,
+                update_head_ok,
+            )
+            .await?
+        };
         let pruned = if prune {
             prune_after_fetch(
                 &remote_config.name,
@@ -3836,17 +3980,20 @@ async fn fetch_repository_with_result_reusing(
         } else {
             Vec::new()
         };
-        return Ok(FetchRepositoryResult {
-            pack_keep_sentinel: None,
-            pack_keep_lock: None,
-            remote: remote_config.name,
-            url: normalized_url,
-            refs_updated,
-            objects_fetched: 0,
-            bytes_received: 0,
-            pruned,
-            fetch_head_records: Vec::new(),
-        });
+        return Ok((
+            FetchRepositoryResult {
+                pack_keep_sentinel: None,
+                pack_keep_lock: None,
+                remote: remote_config.name,
+                url: normalized_url,
+                refs_updated,
+                objects_fetched: 0,
+                bytes_received: 0,
+                pruned,
+                fetch_head_records: Vec::new(),
+            },
+            remote_head_oid,
+        ));
     }
 
     let mut want = refs
@@ -4139,17 +4286,23 @@ async fn fetch_repository_with_result_reusing(
         ensure_tag_plan_targets_commit(plan).await?;
     }
 
-    let mut refs_updated = update_references(
-        &remote_config,
-        &ref_plans,
-        &ref_heads,
-        remote_head,
-        branch.clone(),
-        discovery.capabilities.clone(),
-        force,
-        update_head_ok,
-    )
-    .await?;
+    let mut refs_updated = if remote_head_only {
+        // ADR-PL-07 / PL-10: anonymous remote HEAD fetch writes no tracking
+        // refs and must not mutate or remove any existing `refs/remotes/*`.
+        Vec::new()
+    } else {
+        update_references(
+            &remote_config,
+            &ref_plans,
+            &ref_heads,
+            remote_head,
+            branch.clone(),
+            discovery.capabilities.clone(),
+            force,
+            update_head_ok,
+        )
+        .await?
+    };
 
     // Persist tags per the resolved mode. `All`: every advertised tag (already
     // in `want`). `AutoFollow`: tags whose object/target is now present locally
@@ -4235,17 +4388,20 @@ async fn fetch_repository_with_result_reusing(
         Some(PackKeepHold::Shared { lease, sentinel }) => (Some(lease), sentinel),
         None => (None, None),
     };
-    Ok(FetchRepositoryResult {
-        pack_keep_sentinel: keep_sentinel,
-        pack_keep_lock,
-        remote: remote_config.name,
-        url: normalized_url,
-        refs_updated,
-        objects_fetched,
-        bytes_received,
-        pruned,
-        fetch_head_records,
-    })
+    Ok((
+        FetchRepositoryResult {
+            pack_keep_sentinel: keep_sentinel,
+            pack_keep_lock,
+            remote: remote_config.name,
+            url: normalized_url,
+            refs_updated,
+            objects_fetched,
+            bytes_received,
+            pruned,
+            fetch_head_records,
+        },
+        remote_head_oid,
+    ))
 }
 
 /// Effective `--notes` opt-in for a remote: the CLI flag OR the persisted

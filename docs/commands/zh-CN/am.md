@@ -6,9 +6,11 @@
 
 ```text
 libra am [-3 | --3way | --no-3way] [-p<n>] [-C<n>] [--directory=<dir>]
-         [-s | --signoff | --no-signoff] [--whitespace=fix] [<patch|mbox|->...]
-libra am [--signoff | --no-signoff] --continue
-libra am --skip
+         [-q | --quiet | --no-quiet] [-s | --signoff | --no-signoff]
+         [--whitespace=fix] [--quoted-cr=strip] [<patch|mbox|->...]
+libra am [-q | --quiet | --no-quiet] [--signoff | --no-signoff] --continue
+libra am [-3 | --3way | --no-3way] [-q | --quiet | --no-quiet] [--signoff | --no-signoff] --retry
+libra am [-q | --quiet | --no-quiet] --skip
 libra am --abort
 ```
 
@@ -33,7 +35,7 @@ base64 transfer encoding——single-part `text/plain`，或 MIME multipart 容�
 每个受支持的 text part（`text/plain`、`text/x-patch`、`text/x-diff`）按各自的
 transfer encoding 解码并按序拼接，HTML alternative 与二进制附件被跳过，没有任何
 受支持 text part 的 multipart 邮件 fail-closed。因此 `format-patch --attach`
-的输出可直接应用。它读取 `From:`、`Date:`、`Subject:`，清理前导 `[PATCH ...]`，支持标准 in-body `From:` 覆盖，并从 `---` 分隔线之后提取文本 `diff --git`。UTF-8/US-ASCII 的 RFC 2047 `B`/`Q` encoded word 会被解码。
+的输出可直接应用。使用 `--quoted-cr=strip`（或按 `local → global → system` 严格级联配置的 `mailinfo.quotedCr=strip`，CLI 显式值优先）时，会删除 `quoted-printable` 与 `base64` 传输解码后行尾 CRLF 中的 CR，同时保留 LF 与行内独立 CR；未设置时原样保留解码后的 CRLF 且不输出额外 stderr 警告（相对 Git 默认 `warn` 的有意兼容差异，见 `DEFER-AM-01`；其他显式值如 `warn`/`nowarn` 会在写入 sequencer 状态前明确拒绝）。它读取 `From:`、`Date:`、`Subject:`，清理前导 `[PATCH ...]`，支持标准 in-body `From:` 覆盖，并从 `---` 分隔线之后提取文本 `diff --git`。UTF-8/US-ASCII 的 RFC 2047 `B`/`Q` encoded word 会被解码。
 
 每个目标都会拒绝绝对路径、空/`.`/`..` 路径组件、NUL、`.libra/` 和已有 symlink 路径组件。单封邮件中的所有文件会先全部试应用，再进行第一次写入。文件替换使用原子 rename；内容补丁保留已有 permission bits。
 
@@ -62,7 +64,7 @@ hooks 同一契约；`LIBRA_NO_HOOKS=1` 可旁路）：
 2. 用 `libra add` 只 stage 当前补丁包含的路径；
 3. 运行 `libra am --continue`。
 
-`--skip` 丢弃当前补丁并继续下一封邮件；`--abort` 丢弃整个 series 并恢复 `am` 前状态。
+当会话在无冲突标记且索引与工作树均洁净的状态下暂停时，可使用 `--retry`（可选配合一次性 `-3`/`--3way`/`--no-3way` 覆盖当前邮件，不修改持久化的 series 配置）安全重试当前补丁；若无会话、HEAD/分支身份漂移、处于冲突暂停态、存在任何 unmerged/staged/unstaged tracked 改动、存在与补丁目标冲突的未跟踪路径，或索引/目标读取失败，会在任何写入或 hook 执行前拒绝，绝不执行 `reset --hard` 或删除未跟踪文件。`--skip` 丢弃当前补丁并继续下一封邮件；`--abort` 丢弃整个 series 并恢复 `am` 前状态。
 
 **unborn 起点 `--abort`：** 当 `am` 在 unborn 分支上于首封邮件即暂停（当前 `HEAD` 缺失）或于后续邮件暂停时，没有 `am` 前的 tip 可恢复。`--abort` 会把索引与 tracked 工作树复原到空树、删除已应用邮件创建的分支引用（首封暂停时无需删除）、保持 `HEAD` 符号指向该分支（保持或回到 unborn），保留无关未跟踪文件，并清除 `am` sequencer 状态。在 SQLite 后端，空树复原后的分支删除与 sequencer 清除在同一写事务提交；删除前会再次比较分支引用，若被并发移动则回滚并以同一 `LBR-REPO-003` 保护拒绝，保留移动后的分支与会话。如果 `HEAD` 已存在且不等于暂停点（例如首封失败后用户另行提交），`--abort` 会以既有 `LBR-REPO-003` 保护拒绝，并给出 unborn 专用提示，不会删除用户提交；请先把提交保存到另一分支（与 Git 告警后清除状态、不回退的行为有意不同）。unborn 起点暂停后的 `--continue`/`--skip` 尚未支持（DEFER-SA-20）；请用 `--abort` 退出，且存在暂停的 unborn 起点 `am` 会话时须先执行 `libra am --abort` 再降级 Libra。
 
@@ -79,13 +81,17 @@ hooks 同一契约；`LIBRA_NO_HOOKS=1` 可旁路）：
 | `-p <n>` | 剥离补丁路径的前 `<n>` 级组件（默认 `1`），持久化用于目标发现、状态重载、prepare 与三方 base 查找。 |
 | `-C <n>` | 要求每个 hunk 变更前后至少匹配 `<n>` 行上下文（非负整数；`-C0` 执行有界匹配，仍拒绝不匹配删除行或越界插入）。 |
 | `--directory=<dir>` | 在 `-p<n>` 剥离后向所有目标路径前置规范化相对目录 `<dir>`（拒绝绝对路径与前导 `../` 逃逸）。 |
-| `-s`, `--signoff` | 追加 committer 身份的 `Signed-off-by` 签名 trailer（尾部已有相同行时不重复）；配合 `--continue` 仅一次性覆盖当前邮件。 |
-| `--no-signoff` | 不追加 `Signed-off-by` trailer（覆盖更早的 `-s`/`--signoff`，或在 `--continue` 时仅对当前邮件禁用）。 |
+| `-q`, `--quiet` | 抑制 `Applying:` 进度输出；与 `--no-quiet` 按跨层级真实命令行最后出现者生效（如 `libra -q am --no-quiet` 与 `libra am --no-quiet -q`）。 |
+| `--no-quiet` | 覆盖更早出现的 `-q`/`--quiet` 并恢复 `Applying:` 输出（含 `--continue`/`--retry`/`--skip`）；不解除 `--machine` 模式的单行 NDJSON 输出。 |
+| `-s`, `--signoff` | 追加 committer 身份的 `Signed-off-by` 签名 trailer（尾部已有相同行时不重复）；配合 `--continue`/`--retry` 仅一次性覆盖当前邮件。 |
+| `--no-signoff` | 不追加 `Signed-off-by` trailer（覆盖更早的 `-s`/`--signoff`，或在 `--continue`/`--retry` 时仅对当前邮件禁用）。 |
 | `--whitespace=fix` | 通过共享 `apply` 管线修复新增行的尾随空白、缩进中 tab 前空格及 EOF 新增空行；其他值明确拒绝。 |
+| `--quoted-cr=strip` | 删除 `quoted-printable`/`base64` 解码后行尾 CRLF 中的 CR，保留 LF 与行内独立 CR（覆盖 `mailinfo.quotedCr`；其他显式值 fail-closed；未设置时原样保留且不告警）。 |
 | `--continue` | 提交完整 staged resolution 并继续。当前补丁仍有 unstaged 路径、无关 tracked 改动、unresolved index entry、空 resolution 或无关 staged 路径时会拒绝；pristine recovery state 会重试当前邮件。 |
+| `--retry` | 在无冲突暂停且索引/工作树洁净时安全重试当前补丁（与补丁参数、`--continue`、`--skip`、`--abort` 互斥）；支持一次性 `-3`/`--3way`/`--no-3way` 覆盖而不改动已保存配置。 |
 | `--skip` | reset 当前补丁并继续剩余邮件。 |
 | `--abort` | 恢复原始 HEAD、index 和 tracked 工作树并清除 sequencer。 |
-| `--json` / `--machine` | 在标准 envelope 中输出 action、已应用邮件的源文件/subject/commit ID，以及可选 restored HEAD。 |
+| `--json` / `--machine` | 在标准 envelope 中输出 action、已应用邮件的源文件/subject/commit ID，以及可选 restored HEAD（`--machine` 强制 quiet NDJSON，不被 `--no-quiet` 解除）。 |
 
 ## 示例
 
@@ -112,6 +118,6 @@ libra am --abort
 
 ## 当前限制
 
-尚未达到完整 Git `am` parity。当前不公开 Git 的完整 flag 集（`--retry`、`--no-quiet`、`--quoted-cr`、`--keep`、`--scissors`、`--empty` 等），且 `--whitespace` 当前仅支持 `fix`。共享 parser 也通过独立的 [`libra mailinfo`](mailinfo.md) 命令公开。
+尚未达到完整 Git `am` parity。当前不公开 Git 的完整 flag 集（`--keep`、`--scissors`、`--empty` 等），`--whitespace` 当前仅支持 `fix`，`--quoted-cr` / `mailinfo.quotedCr` 当前仅支持 `strip`（未设置时原样保留解码后的 CRLF 且不告警，而非 Git 默认的 `warn`）。共享 parser 也通过独立的 [`libra mailinfo`](mailinfo.md) 命令公开。
 
 am applies mail series to an unborn branch.

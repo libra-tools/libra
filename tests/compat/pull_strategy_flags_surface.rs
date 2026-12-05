@@ -95,7 +95,18 @@ fn pull_help_exposes_squash_and_no_commit() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for flag in ["--squash", "--no-commit", "--commit", "--autostash"] {
+    for flag in [
+        "--squash",
+        "--no-commit",
+        "--commit",
+        "--autostash",
+        "-v",
+        "--verbose",
+        "--log",
+        "--no-log",
+        "--verify-signatures",
+        "--no-verify-signatures",
+    ] {
         assert!(
             stdout.contains(flag),
             "pull --help must expose the implemented `{flag}` flag; stdout: {stdout}"

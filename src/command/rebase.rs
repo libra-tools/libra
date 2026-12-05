@@ -611,11 +611,57 @@ pub(crate) enum RebaseError {
     /// Interactive `exec` failed (HF-23 / I12). Remaining commands wait for `--continue`.
     #[error("execution failed: {command}{detail}")]
     InteractiveExecFailed { command: String, detail: String },
+    /// No sequence editor was configured for interactive rebase (PL-13).
+    #[error("no sequence editor configured")]
+    NoSequenceEditor,
+    /// Failed to create the directory holding the interactive todo buffer (PL-13).
+    #[error("failed to create the interactive rebase todo directory '{path}': {detail}")]
+    TodoDirCreate { path: String, detail: String },
+    /// Sequence editor failed while editing the interactive todo list (PL-13).
+    #[error("{0}")]
+    SequenceEditor(#[from] editor::EditorError),
+    /// Interactive todo buffer had no instructions to execute (PL-13).
+    #[error("nothing to do")]
+    InteractiveNothingToDo,
+    /// Interactive todo failed to parse (PL-13).
+    #[error("{0}")]
+    InteractiveTodoParse(rebase_todo::TodoParseError),
+    /// Interactive todo referenced an invalid commit or leading squash/fixup (PL-13).
+    #[error("{0}")]
+    InteractiveReplay(InteractiveReplayError),
+    /// Switching to an explicit `<branch>` before interactive replay failed (PL-13).
+    #[error("{0}")]
+    BranchSwitch(Box<CliError>),
 }
 
 impl From<RebaseError> for CliError {
     fn from(error: RebaseError) -> Self {
+        if let RebaseError::BranchSwitch(cli) = error {
+            return *cli;
+        }
+        if let RebaseError::SequenceEditor(editor_err) = error {
+            return editor_error_to_cli(editor_err);
+        }
+        if let RebaseError::InteractiveTodoParse(parse_err) = error {
+            return todo_parse_error_to_cli(parse_err);
+        }
+        if let RebaseError::InteractiveReplay(replay_err) = error {
+            return interactive_replay_error_to_cli(replay_err);
+        }
         match &error {
+            RebaseError::NoSequenceEditor => CliError::failure("no sequence editor configured")
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+                .with_hint(
+                    "set GIT_SEQUENCE_EDITOR, sequence.editor, GIT_EDITOR, core.editor, VISUAL, or EDITOR",
+                ),
+            RebaseError::TodoDirCreate { .. } => CliError::fatal(error.to_string())
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+            RebaseError::InteractiveNothingToDo => CliError::failure("nothing to do")
+                .with_stable_code(StableErrorCode::RepoStateInvalid),
+            RebaseError::SequenceEditor(_)
+            | RebaseError::InteractiveTodoParse(_)
+            | RebaseError::InteractiveReplay(_)
+            | RebaseError::BranchSwitch(_) => unreachable!("handled before match"),
             RebaseError::NoRebaseInProgress => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid),
             RebaseError::StateCheck(..)
@@ -1015,67 +1061,57 @@ pub async fn execute_safe(args: RebaseArgs, output: &OutputConfig) -> CliResult<
     Ok(())
 }
 
-/// HF-28: generate / edit / parse a todo, then replay `pick`/`drop`/reorder.
-async fn run_rebase_interactive_hidden(
+/// HF-28 / PL-13: non-rendering interactive rebase core (todo generation,
+/// sequence editor invocation, validation, and replay). `rebase -i` renders
+/// the returned [`RebaseOutput`] itself; `pull --rebase=interactive` wraps the
+/// summary into its own human / JSON envelope and sets `suppress_editor_output`
+/// when structured output is active so noisy editors never corrupt JSON/NDJSON.
+async fn run_rebase_interactive_core(
     spec: &RebaseStartSpec,
     args: &RebaseArgs,
     output: &OutputConfig,
-) -> CliResult<()> {
+    suppress_editor_output: bool,
+) -> Result<RebaseOutput, RebaseError> {
     let Some(editor_cmd) = editor::resolve_sequence_editor().await else {
-        return Err(CliError::failure("no sequence editor configured")
-            .with_stable_code(StableErrorCode::RepoStateInvalid)
-            .with_hint(
-                "set GIT_SEQUENCE_EDITOR, sequence.editor, GIT_EDITOR, core.editor, VISUAL, or EDITOR",
-            ));
+        return Err(RebaseError::NoSequenceEditor);
     };
 
-    let plan = collect_interactive_todo_plan(spec)
-        .await
-        .map_err(CliError::from)?;
-    let text = generate_interactive_todo_text(&plan, args)
-        .await
-        .map_err(CliError::from)?;
+    let plan = collect_interactive_todo_plan(spec).await?;
+    let text = generate_interactive_todo_text(&plan, args).await?;
 
     let path = interactive_todo_path();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            CliError::fatal(format!(
-                "failed to create the interactive rebase todo directory '{}': {error}",
-                parent.display()
-            ))
-            .with_stable_code(StableErrorCode::IoWriteFailed)
+        fs::create_dir_all(parent).map_err(|error| RebaseError::TodoDirCreate {
+            path: parent.display().to_string(),
+            detail: error.to_string(),
         })?;
     }
     let _cleanup = InteractiveTodoBufferGuard { path: path.clone() };
 
-    let edited = match editor::edit_message(&path, &text, &editor_cmd, true).await {
-        Ok(body) => body,
-        Err(error) => return Err(editor_error_to_cli(error)),
+    let launch_options = editor::EditorLaunchOptions {
+        suppress_output: suppress_editor_output,
+        ..Default::default()
     };
+    let edited =
+        editor::edit_message_with_options(&path, &text, &editor_cmd, true, &launch_options)
+            .await
+            .map_err(RebaseError::SequenceEditor)?;
     let parsed = match rebase_todo::parse_todo(&edited) {
         Ok(instructions) => instructions,
         Err(error) => {
-            persist_interactive_parse_failure(&plan, spec, &error, &edited)
-                .await
-                .map_err(CliError::from)?;
-            return Err(todo_parse_error_to_cli(error));
+            persist_interactive_parse_failure(&plan, spec, &error, &edited).await?;
+            return Err(RebaseError::InteractiveTodoParse(error));
         }
     };
     if parsed.is_empty() {
-        return Err(
-            CliError::failure("nothing to do").with_stable_code(StableErrorCode::RepoStateInvalid)
-        );
+        return Err(RebaseError::InteractiveNothingToDo);
     }
 
-    let picks = match interactive_replay_items(&parsed, &plan.commits) {
-        Ok(picks) => picks,
-        Err(error) => return Err(interactive_replay_error_to_cli(error)),
-    };
+    let picks =
+        interactive_replay_items(&parsed, &plan.commits).map_err(RebaseError::InteractiveReplay)?;
 
     let hook_upstream = spec.upstream.as_deref().unwrap_or("--root");
-    run_pre_rebase_hook(hook_upstream, spec.branch.as_deref(), output)
-        .await
-        .map_err(CliError::from)?;
+    run_pre_rebase_hook(hook_upstream, spec.branch.as_deref(), output).await?;
     preflight_rebase_gitlinks(
         spec.upstream.as_deref(),
         spec.onto.as_deref(),
@@ -1084,34 +1120,41 @@ async fn run_rebase_interactive_hidden(
         args.no_keep_empty,
         spec.root,
     )
-    .await
-    .map_err(CliError::from)?;
+    .await?;
 
-    prepare_interactive_start_aux(args)
-        .await
-        .map_err(CliError::from)?;
-    persist_interactive_aux(parsed, None, None, Some(interactive_known_from_plan(&plan)))
-        .map_err(CliError::from)?;
+    prepare_interactive_start_aux(args).await?;
+    persist_interactive_aux(parsed, None, None, Some(interactive_known_from_plan(&plan)))?;
     let _picks = picks;
 
     let start_result = async {
         if let Some(branch) = spec.branch.as_deref() {
-            switch_to_rebase_branch(branch, output).await?;
+            switch_to_rebase_branch(branch, output)
+                .await
+                .map_err(|err| RebaseError::BranchSwitch(Box::new(err)))?;
         }
-        run_interactive_replay(&plan, spec, output)
-            .await
-            .map_err(CliError::from)
+        run_interactive_replay(&plan, spec, output).await
     }
     .await;
 
     let in_progress = RebaseState::is_in_progress()
         .await
-        .map_err(|detail| CliError::from(RebaseError::StateCheck(detail)))?;
+        .map_err(RebaseError::StateCheck)?;
     if !in_progress {
-        resolve_rebase_autostash().await.map_err(CliError::from)?;
-        RebaseAuxState::cleanup().map_err(CliError::from)?;
+        resolve_rebase_autostash().await?;
+        RebaseAuxState::cleanup()?;
     }
-    let result = start_result?;
+    start_result
+}
+
+/// HF-28: generate / edit / parse a todo, then replay `pick`/`drop`/reorder.
+async fn run_rebase_interactive_hidden(
+    spec: &RebaseStartSpec,
+    args: &RebaseArgs,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    let result = run_rebase_interactive_core(spec, args, output, false)
+        .await
+        .map_err(CliError::from)?;
     render_rebase_output(&result, output)
 }
 
@@ -1301,10 +1344,13 @@ fn decode_todo_actions_blob(content: &str) -> (bool, Vec<&str>) {
     (interactive, tokens)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum InteractiveReplayError {
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum InteractiveReplayError {
+    #[error("could not resolve '{0}' in the interactive todo")]
     Unresolved(String),
+    #[error("commit '{0}' is ambiguous in the interactive todo")]
     Ambiguous(String),
+    #[error("cannot '{0}' without a previous commit")]
     LeadingFold(&'static str),
 }
 
@@ -1430,7 +1476,18 @@ async fn edit_interactive_commit_message(commit_id: ObjectHash) -> Result<Object
     };
     let path = util::request_worktree_gitdir_strict().join("COMMIT_EDITMSG");
     let (clean, _) = parse_commit_msg(&commit.message);
-    let edited = match editor::edit_message(&path, clean, &editor_cmd, true).await {
+    let edited = match editor::edit_message_with_options(
+        &path,
+        clean,
+        &editor_cmd,
+        true,
+        &editor::EditorLaunchOptions {
+            suppress_output: crate::utils::output::structured_output_active(),
+            ..Default::default()
+        },
+    )
+    .await
+    {
         Ok(body) => body,
         Err(editor::EditorError::Aborted { .. }) => {
             return Err(RebaseError::InteractiveTodoHalted(
@@ -4132,6 +4189,67 @@ pub(crate) async fn run_rebase_for_pull(
         commit: output.commit,
         onto: output.onto.unwrap_or_else(|| upstream.to_string()),
         replay_count: output.replay_count.unwrap_or(0),
+    })
+}
+
+/// Run interactive rebase for `libra pull --rebase=interactive|i` (PL-13) and
+/// return the slim [`PullRebaseSummary`] without rendering output.
+///
+/// Suppresses editor stdout/stderr when `output.is_json()` (which covers both
+/// `--json` and `--machine`) so noisy editors cannot corrupt structured
+/// envelopes; human and `--quiet` modes let the editor inherit the terminal.
+pub(crate) async fn run_interactive_rebase_for_pull(
+    upstream: &str,
+    output: &OutputConfig,
+) -> Result<PullRebaseSummary, RebaseError> {
+    let spec = RebaseStartSpec {
+        upstream: Some(upstream.to_string()),
+        onto: None,
+        branch: None,
+        root: false,
+    };
+    let args = RebaseArgs {
+        upstream: Some(upstream.to_string()),
+        onto: None,
+        branch: None,
+        continue_rebase: false,
+        abort: false,
+        skip: false,
+        root: false,
+        force_rebase: false,
+        autosquash: false,
+        no_autosquash: false,
+        reapply_cherry_picks: false,
+        autostash: false,
+        no_autostash: false,
+        exec: Vec::new(),
+        merge_backend: false,
+        apply_backend: false,
+        signoff: false,
+        update_refs: false,
+        no_update_refs: false,
+        fork_point: false,
+        no_fork_point: false,
+        rerere_autoupdate: false,
+        no_rerere_autoupdate: false,
+        keep_empty: false,
+        no_keep_empty: false,
+        empty: None,
+        interactive: true,
+        edit_todo: false,
+    };
+    let result = run_rebase_interactive_core(&spec, &args, output, output.is_json()).await?;
+    let old_commit = result
+        .previous_commit
+        .clone()
+        .unwrap_or_else(|| result.commit.clone());
+    Ok(PullRebaseSummary {
+        status: result.status,
+        branch: result.branch,
+        old_commit,
+        commit: result.commit,
+        onto: result.onto.unwrap_or_else(|| upstream.to_string()),
+        replay_count: result.replay_count.unwrap_or(0),
     })
 }
 

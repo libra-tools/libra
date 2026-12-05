@@ -721,7 +721,6 @@ test_open_remote_origin	lane:cwd	changes the process working directory (ChangeDi
 test_parts_of_switch_module_function	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_prefetch_releases_pack_keep_pins	lane:env	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper)
 test_pull_conflict_error_includes_merge_phase_and_hints	lane:env	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper)
-test_pull_detached_head_returns_repo_exit_code	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_pull_diverged_remote_creates_three_way_merge	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_pull_fast_forward_materializes_executable_bit	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_pull_fast_forward_skips_untracked_artifacts_during_restore	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
