@@ -123,7 +123,7 @@ pub fn render(s: &Desktop, cx: &Context<Desktop>, p: &Palette) -> AnyElement {
                                     *who,
                                     if *who == "CC" { 0xc2410c } else { 0x334155 },
                                     if *who == "CC" { 0xfff1e8 } else { 0xe2e8f0 },
-                                ).px_1().py_0().whitespace_nowrap())))
+                                ).compact())))
                                 .child(muted(format!("{:>2}", i + 1), p).w(px(25.0)))
                                 .child(mono(if who.is_empty() { " " } else { "+" }))
                                 .child(mono(*text).flex_1())

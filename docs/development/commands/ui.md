@@ -26,16 +26,19 @@ Cargo feature 控制。
 
 ## 当前状态
 
-`libra ui` 打开桌面 History 页面。`src/gui/data/` 提供只读数据接缝：单一后台 worker
-（`with_request_scope` 把读取 future 绑定到请求 scope；spawn 出的任务不继承、需显式重绑；注入的无 schema 管理连接；进程级 handle registry）按请求序号投递
-仓库上下文快照，源级状态按 ADR-UID-06 分类；主线程只渲染快照，不做 I/O。
-`src/gui/desktop.rs` 管理页面与本地预览状态，
-`src/gui/screens/` 放各设计页面，`widgets.rs` 提供原生 GPUI 布局和 Ely 控件。
-Sessions 由 `src/gui/data/sessions.rs` 从只读 capture 目录读取（按仓库 scope 过滤、倒序、200 行上限、默认脱敏），不再使用 `sessions.json`；Operations 由 `src/gui/data/operations.rs` 读取 Operation v2 快照（共享 `operation_snapshot_rows`、50k 上限与 truncated、按 200 行切片翻页）；状态页（Splash/Welcome/About/能力地图/搜索）由 `src/gui/data/context.rs` 从快照派生可用性，早期探针只做有界 metadata/数据库检查，`sessions.json` 与 `model::catalog()` 已删除；Reviews/Investigate 由 `src/gui/data/runs.rs` 逐项读取 run 目录（metadata 5000/state 500/单文件 64 KiB 上限，kind 先校验，条目级状态）；Memory 由 `src/gui/data/memory.rs` 读取有界 episode 投影（`list_episodes_bounded`，保留原 `list_episodes` 签名；过期投影 fail-closed 显示零行）；能力地图由真实可用性状态生成（`src/gui/data/context.rs`）。官网 Logo 内嵌在
-`src/gui/assets/libra-logo.svg`，通过组合 AssetSource 与 Ely 的字体、图标一起加载。
+`libra ui` 打开全视口工程数据网格（Deep Cobalt Blueprint）无边框桌面窗口（位于 `crates/libra-gui/`）：顶部 42px 透明单行标签栏（`Overview`、`History`、`Sessions`、`Operations`、`Memory`、`Reviews`、`Investigate` + `Tools ⌘K` + 全局缩放器 `75%–150%` + 状态胶囊 + 刷新/主题/设置），默认在仓库内进入可展开/缩放的 **Overview 遥测主控台**，在非仓库目录启动时自动进入 `Welcome` 启动引导页。
 
-2026-11-01 桌面设计来自 `libra-desktop-gui.zip`。`.dc.html` 是设计资料，
-不是运行时依赖；UI 不使用浏览器或 WebView。依赖更新到 Ely `dd727f4` 与 GPUI 0.3.10。
+- **工程数据网格与双模式缩放（`crates/libra-gui/src/blueprint.rs`、`theme.rs`、`widgets.rs`）**：底层全屏 GPUI `canvas` 绘制随缩放联动的工程坐标网格（次网格、主网格、十字标线、大气微光与四角校准框），默认深钴蓝工程模式并支持浅色蓝晒图纸模式；支持 `⌘+` / `⌘−` / `⌘0` 及顶栏/设置页全局布局缩放（`75%–150%`，联动 `window.set_rem_size` 与布局尺度），并在 Overview 拓扑画布支持滚轮缩放（`55%–280%`）、鼠标拖拽平移及 `⌘E` 一键切换均衡六宫格与大画布展开态。
+- **后台数据接缝与事件驱动刷新（`crates/libra-gui/src/data/`）**：单一后台 worker（`with_request_scope` 绑定请求 scope；只读、无 schema 升级；进程级 handle registry）通过 `tokio::sync::watch` 通知通道即时唤醒 GPUI 主线程（消除 100ms 轮询），支持 `⌘R` 手动刷新；主线程只渲染快照，不做 I/O。
+- **六大实时数据面与跨表面溯源联动**：
+  - **History**（`screens/history.rs`）：使用 `ely_git::lanes` 渲染真实多泳道分支/合并拓扑图；右侧 Creation Inspector 仅呈现真实提交元数据、可点击父提交与真实关联的 captured sessions（点击直达 Sessions），移除了所有示例文件/工具事件假数据。
+  - **Sessions**（`view.rs`）：去除重复顶栏，采用可拖拽 `SplitPane`、`Select` 工作树切换、下划线 `Tabs`、4 列细线状态摘要带，以及可点击跳回 History 的关联提交 SHA。
+  - **Operations / Memory / Reviews / Investigate**：统一可拖拽主从分栏、无缝列表行与 `Select` 过滤；仅在真实退化状态（如 `Stale` / `Busy` / `Corrupt`）展示语义提示条（附一键复制 CLI 修复命令）。
+  - **浮层命令面板（`⌘K`）与键盘流**：`desktop.rs` 提供覆盖式命令面板（搜索视图、真实提交、会话与快捷动作），支持 `⌘1`–`⌘6`、`⌘\`、`⌘R`、`⌘,` 与 `↑`/`↓` 列表导航，并为各核心页面维护独立选择/筛选状态。
+- 官网 Logo 内嵌在 `crates/libra-gui/src/assets/libra-logo.svg`，通过组合 AssetSource 与 Ely 的字体、Lucide 图标离线加载。
+
+2026-11-01 桌面设计基础来自 `libra-desktop-gui.zip`。`.dc.html` 是设计资料，
+不是运行时依赖；UI 不使用浏览器或 WebView。依赖钉在 Ely `dd727f4` 与 GPUI 0.3.10。
 
 ## 还未实现的功能
 
