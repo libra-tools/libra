@@ -2075,6 +2075,16 @@ pub trait GitStore: Send + Sync + fmt::Debug {
         limit: Option<usize>,
     ) -> StorageResult<Vec<ReflogEntry>>;
 
+    /// Return `(total_count, newest_entry)` for `(ref_name, worktree_id)` in
+    /// bounded `O(1)` memory without materializing the full reflog history.
+    ///
+    /// Validates `ref_name` and `worktree_id` identically to [`Self::list_reflog`].
+    async fn reflog_fence_summary(
+        &self,
+        ref_name: &str,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<(usize, Option<ReflogEntry>)>;
+
     /// Atomically delete specific reflog entries (by primary `id`) belonging to
     /// `(ref_name, worktree_id)` in a single write transaction, returning the
     /// number of deleted rows.
@@ -8302,5 +8312,202 @@ mod tests {
             .expect("init redb repo");
         let git = RedbGitStore::open_read_write(&paths.git_db_path).expect("open redb git store");
         assert_generic_ref_branch_isolation_and_atomic_notes_sync("redb", &git).await;
+    }
+
+    #[cfg(any(feature = "storage-sqlite", feature = "storage-redb"))]
+    async fn assert_reflog_fence_summary_matches_list_reflog(label: &str, git: &dyn GitStore) {
+        // Validation must match `list_reflog`: reject empty ref_name, NUL, and non-HEAD worktree_id.
+        assert!(
+            git.reflog_fence_summary("", None).await.is_err(),
+            "{label}: empty ref_name must fail"
+        );
+        assert!(
+            git.reflog_fence_summary("HE\0AD", None).await.is_err(),
+            "{label}: NUL in ref_name must fail"
+        );
+        assert!(
+            git.reflog_fence_summary("refs/heads/main", Some("wt-1"))
+                .await
+                .is_err(),
+            "{label}: non-HEAD ref with worktree_id must fail"
+        );
+
+        // 1. Empty reflog -> (0, None).
+        let (count, latest) = git
+            .reflog_fence_summary("HEAD", None)
+            .await
+            .expect("empty HEAD reflog_fence_summary");
+        assert_eq!(count, 0, "{label}: empty reflog count must be 0");
+        assert_eq!(latest, None, "{label}: empty reflog latest must be None");
+
+        // 2. Single-entry reflog -> (1, Some(entry)) matching `list_reflog`.
+        let head_key = RefKey::LocalHead { worktree_id: None };
+        let branch_key = RefKey::LocalBranch {
+            name: "main".to_string(),
+        };
+        let log1 = make_reflog("HEAD", 0, 1, "commit", "initial head", None);
+        git.update_ref_cas(
+            &head_key,
+            None,
+            Some(&RefTarget::Direct(oid(1))),
+            std::slice::from_ref(&log1),
+        )
+        .await
+        .expect("seed 1st HEAD reflog");
+        let full_1 = git
+            .list_reflog("HEAD", None, None)
+            .await
+            .expect("list_reflog 1-entry");
+        let summary_1 = git
+            .reflog_fence_summary("HEAD", None)
+            .await
+            .expect("reflog_fence_summary 1-entry");
+        assert_eq!(summary_1.0, 1, "{label}: 1-entry count");
+        assert_eq!(
+            summary_1,
+            (full_1.len(), full_1.first().cloned()),
+            "{label}: 1-entry summary must match list_reflog"
+        );
+
+        // 3. Multi-entry reflog across main HEAD, linked worktree HEAD, and branch ref.
+        for step in 2u64..=5 {
+            let log = make_reflog(
+                "HEAD",
+                step - 1,
+                step,
+                "commit",
+                &format!("head step {step}"),
+                None,
+            );
+            git.update_ref_cas(
+                &head_key,
+                Some(&RefTarget::Direct(oid(step - 1))),
+                Some(&RefTarget::Direct(oid(step))),
+                std::slice::from_ref(&log),
+            )
+            .await
+            .expect("append main HEAD reflog");
+        }
+        let wt_head_key = RefKey::LocalHead {
+            worktree_id: Some("wt-linked".to_string()),
+        };
+        let wt_log1 = make_reflog("HEAD", 0, 10, "checkout", "wt init", Some("wt-linked"));
+        let wt_log2 = make_reflog("HEAD", 10, 11, "commit", "wt second", Some("wt-linked"));
+        git.update_ref_cas(
+            &wt_head_key,
+            None,
+            Some(&RefTarget::Direct(oid(10))),
+            std::slice::from_ref(&wt_log1),
+        )
+        .await
+        .expect("seed wt HEAD #1");
+        git.update_ref_cas(
+            &wt_head_key,
+            Some(&RefTarget::Direct(oid(10))),
+            Some(&RefTarget::Direct(oid(11))),
+            std::slice::from_ref(&wt_log2),
+        )
+        .await
+        .expect("seed wt HEAD #2");
+
+        let br_log1 = make_reflog("refs/heads/main", 0, 20, "commit", "br 1", None);
+        let br_log2 = make_reflog("refs/heads/main", 20, 21, "commit", "br 2", None);
+        let br_log3 = make_reflog("refs/heads/main", 21, 22, "commit", "br 3", None);
+        git.update_ref_cas(
+            &branch_key,
+            None,
+            Some(&RefTarget::Direct(oid(20))),
+            std::slice::from_ref(&br_log1),
+        )
+        .await
+        .expect("seed branch #1");
+        git.update_ref_cas(
+            &branch_key,
+            Some(&RefTarget::Direct(oid(20))),
+            Some(&RefTarget::Direct(oid(21))),
+            std::slice::from_ref(&br_log2),
+        )
+        .await
+        .expect("seed branch #2");
+        git.update_ref_cas(
+            &branch_key,
+            Some(&RefTarget::Direct(oid(21))),
+            Some(&RefTarget::Direct(oid(22))),
+            std::slice::from_ref(&br_log3),
+        )
+        .await
+        .expect("seed branch #3");
+
+        for (ref_name, wt, expected_count) in [
+            ("HEAD", None, 5usize),
+            ("HEAD", Some("wt-linked"), 2usize),
+            ("refs/heads/main", None, 3usize),
+        ] {
+            let full = git
+                .list_reflog(ref_name, wt, None)
+                .await
+                .expect("list_reflog multi");
+            let summary = git
+                .reflog_fence_summary(ref_name, wt)
+                .await
+                .expect("reflog_fence_summary multi");
+            assert_eq!(
+                summary.0, expected_count,
+                "{label}: count mismatch for ({ref_name}, {wt:?})"
+            );
+            assert_eq!(
+                summary,
+                (full.len(), full.first().cloned()),
+                "{label}: summary mismatch for ({ref_name}, {wt:?})"
+            );
+        }
+
+        // Deleting the newest entry updates both count and newest entry.
+        let main_before = git
+            .reflog_fence_summary("HEAD", None)
+            .await
+            .expect("summary before delete");
+        let newest_id = main_before.1.expect("newest HEAD entry").id;
+        let deleted = git
+            .delete_reflog_entries("HEAD", None, &[newest_id])
+            .await
+            .expect("delete newest HEAD reflog");
+        assert_eq!(deleted, 1);
+        let full_after = git
+            .list_reflog("HEAD", None, None)
+            .await
+            .expect("list_reflog after delete");
+        let summary_after = git
+            .reflog_fence_summary("HEAD", None)
+            .await
+            .expect("summary after delete");
+        assert_eq!(summary_after.0, 4, "{label}: post-delete count");
+        assert_eq!(
+            summary_after,
+            (full_after.len(), full_after.first().cloned()),
+            "{label}: post-delete summary must match list_reflog"
+        );
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn sqlite_reflog_fence_summary_matches_list_reflog() {
+        let dir = tempfile::tempdir().expect("create sqlite reflog_fence_summary test dir");
+        let db_path = dir.path().join("libra.db");
+        let git = SqliteGitStore::create(&db_path)
+            .await
+            .expect("create sqlite git store");
+        assert_reflog_fence_summary_matches_list_reflog("sqlite", &git).await;
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn redb_reflog_fence_summary_matches_list_reflog() {
+        let dir = tempfile::tempdir().expect("create redb reflog_fence_summary test dir");
+        let paths = crate::storage::runtime::init_redb_repository_storage(dir.path())
+            .await
+            .expect("init redb repo");
+        let git = RedbGitStore::open_read_write(&paths.git_db_path).expect("open redb git store");
+        assert_reflog_fence_summary_matches_list_reflog("redb", &git).await;
     }
 }

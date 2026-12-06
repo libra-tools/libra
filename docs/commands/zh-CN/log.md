@@ -904,3 +904,11 @@ libra log --format=format:
 ## 分页器优先级（Wave AC `LSD-11`）
 
 - 交互分页遵循 Git 优先级 `GIT_PAGER` > `core.pager` > `PAGER` > 默认 `less`，未设置时默认注入 `LESS=FRX` 与 `LV=-c`，解析为 `""` 或 `"cat"` 时绕过分页器。
+
+## Wave AD 补充说明（`DFP-15`、`LSD-09`、`LSD-10`、`LSD-14`、`LSD-16`）
+
+- 与 `diff`/`show` 统一支持 `--color-moved`（`blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved`、`MIN_ALNUM_COUNT=20` 回退；`DFP-15`）。
+- `--simplify-by-decoration` 改为迭代 Kahn 拓扑排序与父提交重写、先筛选后截断（pre-limit）并支持隐藏引用过滤（`LSD-09`）。
+- 装饰解析新增 `ReferenceKind::Other` 与 `Stash`，按从左到右命令行顺序处理 `--clear-decorations`（清除之前、保留之后的装饰选项），并对非法 `log.initialDecorationSet` fail-closed（`LSD-10`）。
+- 支持 `color.decorate.stash`、`color.decorate.grafted`、规范 SGR 顺序以及 `refs/stash` 与 grafted 装饰（`LSD-14`）。
+- `-L` 支持 `+count`/`-count` 行数范围、基于树的 EOF 与无法追踪校验，并新增 `--full-diff`（与 `-L` 组合时在路径解析前以退出码 128 拒绝；`LSD-16`）。

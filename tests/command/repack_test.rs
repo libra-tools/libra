@@ -1464,3 +1464,321 @@ fn repack_t5003_chain_length_two_objects() {
         "expected chain length = 2: 1 object, got counts: {counts:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PLM-08 (#674): `repack --cruft` (`.mtimes`), `--cruft-expiration`, and
+// `-b`/`--write-bitmap-index` (`.bitmap`) — TC-0129, TC-3010, TC-3471.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plm08_repack_cruft_quiet_writes_valid_mtimes_and_expires_unreachable() {
+    let repo = repo_with_history();
+    let p = repo.path();
+
+    // Create an unreachable loose blob.
+    let orphan_out =
+        run_libra_with_stdin(&["hash-object", "-w", "--stdin"], p, b"cruft orphan 1\n");
+    assert_cli_success(&orphan_out, "hash-object orphan");
+    let orphan_oid = String::from_utf8_lossy(&orphan_out.stdout)
+        .trim()
+        .to_string();
+    assert!(loose_object_exists(p, &orphan_oid));
+
+    // TC-3010: `repack --cruft -d --quiet` produces zero stdout and zero stderr.
+    let repack = run_libra_command(&["repack", "--cruft", "-d", "--quiet"], p);
+    assert_cli_success(&repack, "repack --cruft -d --quiet");
+    assert!(
+        repack.stdout.is_empty(),
+        "repack --cruft --quiet must emit zero stdout, got: {}",
+        String::from_utf8_lossy(&repack.stdout)
+    );
+    assert!(
+        repack.stderr.is_empty(),
+        "repack --cruft --quiet must emit zero stderr, got: {}",
+        String::from_utf8_lossy(&repack.stderr)
+    );
+
+    // Loose objects were pruned, including the unreachable blob (now in cruft pack).
+    assert!(
+        loose_object_ids(p).is_empty(),
+        "repack --cruft -d must prune loose objects covered by reachable/cruft packs"
+    );
+
+    let packs = pack_files(p);
+    assert_eq!(
+        packs.len(),
+        2,
+        "expected 1 reachable pack + 1 cruft pack, got: {packs:?}"
+    );
+    let mtimes_files: Vec<_> = packs
+        .iter()
+        .map(|pk| pk.with_extension("mtimes"))
+        .filter(|m| m.exists())
+        .collect();
+    assert_eq!(
+        mtimes_files.len(),
+        1,
+        "exactly one cruft pack must have a .mtimes sidecar"
+    );
+
+    // Verify exact Git `.mtimes` v1 binary header, length, and checksums.
+    let mtimes_path = &mtimes_files[0];
+    let idx_path = mtimes_path.with_extension("idx");
+    let raw = fs::read(mtimes_path).expect("read .mtimes");
+    assert_eq!(&raw[0..4], b"MTME", ".mtimes magic must be MTME");
+    assert_eq!(
+        u32::from_be_bytes(raw[4..8].try_into().unwrap()),
+        1,
+        ".mtimes version must be 1"
+    );
+    assert_eq!(
+        u32::from_be_bytes(raw[8..12].try_into().unwrap()),
+        1,
+        ".mtimes hash_id must be 1 for SHA-1"
+    );
+    // 1 unreachable object => 12 header + 4 mtime + 20 pack checksum + 20 file checksum = 56 bytes.
+    assert_eq!(
+        raw.len(),
+        56,
+        "single-object SHA-1 .mtimes must be 56 bytes"
+    );
+
+    let parsed =
+        libra::internal::pack_writer::read_mtimes_file(mtimes_path, &idx_path, HashKind::Sha1)
+            .expect("read_mtimes_file must validate checksums and parse mtimes");
+    let orphan_hash: ObjectHash = orphan_oid.parse().expect("parse orphan oid");
+    assert!(
+        parsed.contains_key(&orphan_hash),
+        "cruft .mtimes must contain the unreachable orphan OID"
+    );
+
+    // Unreachable blob remains readable from the cruft pack, and fsck passes.
+    let cat = run_libra_command(&["cat-file", "-p", &orphan_oid], p);
+    assert_cli_success(&cat, "cat-file orphan from cruft pack");
+    assert_eq!(cat.stdout, b"cruft orphan 1\n");
+    assert_cli_success(&run_libra_command(&["fsck"], p), "fsck with cruft pack");
+
+    // `--cruft-expiration=now` expires the unreachable object and removes the cruft pack + `.mtimes`.
+    let expire = run_libra_command(
+        &[
+            "repack",
+            "--cruft",
+            "-d",
+            "--cruft-expiration=now",
+            "--quiet",
+        ],
+        p,
+    );
+    assert_cli_success(&expire, "repack --cruft -d --cruft-expiration=now");
+    assert_eq!(
+        pack_files(p).len(),
+        1,
+        "expired cruft pack must be deleted, leaving only the reachable pack"
+    );
+    assert!(
+        !mtimes_path.exists(),
+        "stale .mtimes sidecar must be removed when cruft pack is expired"
+    );
+    let cat_after = run_libra_command(&["cat-file", "-p", &orphan_oid], p);
+    assert!(
+        !cat_after.status.success(),
+        "expired unreachable object must no longer exist"
+    );
+
+    // `-A --cruft` is rejected with exit 128 matching Git.
+    let conflict = run_libra_command(&["repack", "-A", "--cruft"], p);
+    assert_eq!(
+        conflict.status.code(),
+        Some(128),
+        "-A --cruft must exit 128, stderr: {}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+}
+
+#[test]
+fn plm08_repack_write_bitmap_index_verifies_with_git_test_bitmap() {
+    let repo = repo_with_history();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "topic"], p),
+        "create branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1.0", "-m", "release v1.0"], p),
+        "create annotated tag",
+    );
+
+    // Incremental `-b` without `-a`/`-A`/`--cruft` fails with exit 128.
+    let inc = run_libra_command(&["repack", "-b"], p);
+    assert_eq!(
+        inc.status.code(),
+        Some(128),
+        "repack -b without -a/-A/--cruft must exit 128, stderr: {}",
+        String::from_utf8_lossy(&inc.stderr)
+    );
+
+    // TC-3471: `repack -adb` writes a valid `.bitmap` index.
+    let out = run_libra_command(&["repack", "-adb"], p);
+    assert_cli_success(&out, "repack -adb");
+
+    let packs = pack_files(p);
+    assert_eq!(packs.len(), 1, "repack -adb leaves one consolidated pack");
+    let pack = &packs[0];
+    let idx = pack.with_extension("idx");
+    let bitmap = pack.with_extension("bitmap");
+    assert!(idx.exists(), "repack -adb must write an .idx file");
+    assert!(bitmap.exists(), "repack -adb must write a .bitmap file");
+
+    let bm_bytes = fs::read(&bitmap).expect("read .bitmap");
+    let parsed = libra_core::internal::pack_bitmap::parse_pack_bitmap(&bm_bytes, HashKind::Sha1)
+        .expect("parse_pack_bitmap must validate header, EWAH bitmaps, and checksum");
+    assert_eq!(parsed.version, 1);
+    assert_eq!(
+        parsed.flags,
+        libra_core::internal::pack_bitmap::BITMAP_OPT_FULL_DAG
+    );
+    assert!(
+        !parsed.commit_bitmaps.is_empty(),
+        "bitmap must contain commit reachability bitmaps"
+    );
+    assert!(
+        parsed.tags_type.count_ones() >= 1,
+        "annotated tag object must appear in tags type bitmap"
+    );
+
+    // Verify with real `/usr/bin/git rev-list --use-bitmap-index --test-bitmap HEAD`
+    // in an isolated temp git repo populated with Libra's generated pack/idx/bitmap.
+    if Path::new("/usr/bin/git").exists() {
+        let head_out = run_libra_command(&["rev-parse", "HEAD"], p);
+        assert_cli_success(&head_out, "rev-parse HEAD");
+        let head_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+        let git_dir = tempdir().expect("git verify tempdir");
+        let init = std::process::Command::new("/usr/bin/git")
+            .args(["init", "-q", "--bare"])
+            .current_dir(git_dir.path())
+            .output()
+            .expect("spawn git init");
+        assert!(init.status.success(), "git init --bare");
+
+        let git_pack_dir = git_dir.path().join("objects").join("pack");
+        for ext in ["pack", "idx", "bitmap"] {
+            let src = pack.with_extension(ext);
+            let dst = git_pack_dir.join(src.file_name().expect("file name"));
+            fs::copy(&src, &dst).expect("copy pack artifact to temp git repo");
+        }
+        fs::write(
+            git_dir.path().join("refs/heads/main"),
+            format!("{head_oid}\n"),
+        )
+        .expect("write refs/heads/main");
+        fs::write(git_dir.path().join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+
+        let test_bm = std::process::Command::new("/usr/bin/git")
+            .args(["rev-list", "--use-bitmap-index", "--test-bitmap", "HEAD"])
+            .current_dir(git_dir.path())
+            .output()
+            .expect("spawn git rev-list --test-bitmap");
+        assert!(
+            test_bm.status.success(),
+            "git rev-list --use-bitmap-index --test-bitmap HEAD failed!\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&test_bm.stdout),
+            String::from_utf8_lossy(&test_bm.stderr)
+        );
+    }
+}
+
+#[test]
+fn plm08_repack_cruft_and_bitmap_sha256() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--object-format=sha256", "--vault", "false"], p),
+        "init sha256",
+    );
+    configure_identity_via_cli(p);
+    fs::write(p.join("a.txt"), "sha256 content\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sha256 commit", "--no-verify"], p),
+        "commit",
+    );
+    let orphan = run_libra_with_stdin(&["hash-object", "-w", "--stdin"], p, b"sha256 orphan\n");
+    assert_cli_success(&orphan, "hash-object sha256 orphan");
+
+    let out = run_libra_command(&["repack", "--cruft", "-d", "-b", "--quiet"], p);
+    assert_cli_success(&out, "repack --cruft -d -b on sha256");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+
+    let packs = pack_files(p);
+    assert_eq!(packs.len(), 2, "expected reachable + cruft pack in sha256");
+    let mtimes: Vec<_> = packs
+        .iter()
+        .map(|pk| pk.with_extension("mtimes"))
+        .filter(|m| m.exists())
+        .collect();
+    let bitmaps: Vec<_> = packs
+        .iter()
+        .map(|pk| pk.with_extension("bitmap"))
+        .filter(|b| b.exists())
+        .collect();
+    assert_eq!(mtimes.len(), 1, "one .mtimes for cruft pack");
+    assert_eq!(bitmaps.len(), 1, "one .bitmap for reachable pack");
+
+    let mtimes_raw = fs::read(&mtimes[0]).expect("read sha256 .mtimes");
+    assert_eq!(
+        u32::from_be_bytes(mtimes_raw[8..12].try_into().unwrap()),
+        2,
+        "SHA-256 .mtimes hash_id must be 2"
+    );
+    // 12 + 4 + 32 + 32 = 80 bytes
+    assert_eq!(mtimes_raw.len(), 80);
+    libra::internal::pack_writer::read_mtimes_file(
+        &mtimes[0],
+        &mtimes[0].with_extension("idx"),
+        HashKind::Sha256,
+    )
+    .expect("sha256 .mtimes validates");
+
+    let bm_raw = fs::read(&bitmaps[0]).expect("read sha256 .bitmap");
+    let parsed_bm = libra_core::internal::pack_bitmap::parse_pack_bitmap(&bm_raw, HashKind::Sha256)
+        .expect("sha256 .bitmap validates");
+    assert!(!parsed_bm.commit_bitmaps.is_empty());
+}
+
+#[test]
+fn plm08_tc0129_repack_ad_verify_pack_and_big_file_archive_zip() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let big_content = "line of content for tc0129 bigFileThreshold test\n".repeat(100);
+    fs::write(p.join("big.txt"), &big_content).expect("write big.txt");
+    assert_cli_success(&run_libra_command(&["add", "big.txt"], p), "add big.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add big file", "--no-verify"], p),
+        "commit big.txt",
+    );
+
+    let repack = run_libra_command(&["repack", "-Ad"], p);
+    assert_cli_success(&repack, "repack -Ad");
+    let packs = pack_files(p);
+    assert_eq!(packs.len(), 1);
+    let idx = packs[0].with_extension("idx");
+    let verify = run_libra_command(&["verify-pack", "-v", idx.to_str().unwrap()], p);
+    assert_cli_success(&verify, "verify-pack -v");
+
+    let archive = run_libra_command(
+        &[
+            "-c",
+            "core.bigFileThreshold=1k",
+            "archive",
+            "--format=zip",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&archive, "archive --format=zip with bigFileThreshold=1k");
+    assert!(
+        archive.stdout.starts_with(b"PK\x03\x04"),
+        "zip archive must start with PK\\x03\\x04"
+    );
+}

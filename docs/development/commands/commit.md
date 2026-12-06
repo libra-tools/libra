@@ -215,3 +215,5 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
   - `GIT_TRACE2_EVENT` 最小事件子系统（`CS-24`）：新增 `src/utils/trace2.rs` 并在 `src/cli.rs::parse_async_scoped` 统一写入 `version`/`start`/`cmd_name`/`exit` 生命周期事件，提供 `Trace2Session::run_child`/`run_git_child` 写配对 `child_start`/`child_exit`（未设零 I/O，目标不可写静默禁用）。回归：`utils::trace2::tests::*`、`commit_test::trace2_event_emission`。
 
 - 2026-12-06（Wave AC `CSN-06` / `CSN-10`）：① `CSN-06` 落地沙箱化 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 级联（空 `core.hooksPath` 禁用）、`GIT_EDITOR` 透传、原子 `$1` 暂存与 Git 对齐的 `--no-verify`（仍运行 `prepare-commit-msg`，`LIBRA_NO_HOOKS=1` 跳过全部）；② `CSN-10` 提取共享 `verify_commit_signature_detailed` / `extract_unsigned_commit_payload` 服务新命令 `verify-commit` 与 `log`/`show --show-signature`。
+
+- 2026-12-06（Wave AD `DFP-04` / `SAA-05`）：① `DFP-04`（`#785`）在 `commit` 提交后摘要中排除 `rewrite` 行以对齐 `t7524`；② `SAA-05`（`#728`）在冲突 `revert` 后执行 `commit -a` 时使用 `MERGE_MSG` 默认 revert 消息。

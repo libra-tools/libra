@@ -112,3 +112,5 @@ single conflict-label helper
 - 2026-12-01（#631 / `I631-02`）：`run_cherry_pick` 在非 `-n` 启动前通过 `resolve_cherry_pick_signing_snapshot` 按「`-S`/`--no-gpg-sign` > `commit.gpgSign` > `vault.signing`（Git bool-or-int）」解析签名决策并快照入 `CherryPickOpts.signing_policy` / `signing_resolved`（冲突后 `--continue` 沿用快照，不受中途配置更改影响，旧状态行无此字段则回退现场解析）；新增领域错误 `CherryPickError::CommitSigning`（`LBR-AUTH-001`，修复此前 `SaveFailed`→`LBR-IO-002` 误映）与 `CherryPickError::HistoryConfig`（读失败 `LBR-IO-001`、非法布尔 `LBR-CLI-002`）；签名失败在 `save_object` 之前返回，HEAD 与提交计数不变。
 
 - 2026-12-06（Wave AC `SAA-03`/`SAA-04`/`SAA-06`）：① `SAA-03` 落地 `--empty` 与 sequencer 控制选项互斥校验、显式 `--empty=stop` 与多提交空停止恢复；② `SAA-04` 接入 `rev-list --reverse` 非线性范围序与 `..B`/`A..`/`A...B`/`^A B` 语法及 Git >= 2.21 `-m`/`--mainline`；③ `SAA-06` 落地 `--[no-]rerere-autoupdate` 互斥与多冲突持久化、通用 unborn `HEAD` 支持、`ORIG_HEAD` 抑制及 `--ff` 暂存条目保护。
+
+- 2026-12-06（Wave AD `MP2-21` / `#1028`）：冲突 `cherry-pick` 与 `cherry-pick -n` 统一对齐 Git 退出码 `1`。

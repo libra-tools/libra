@@ -7,7 +7,7 @@ List local refs with filtering and custom formatting.
 ## Synopsis
 
 ```sh
-libra for-each-ref [--heads] [--tags] [--remotes] [--all] [--format=<format>] [--sort=<key>] [--count=<n>] [--points-at=<object>] [--start-after=<marker>] [--shell | --perl | --python | --tcl] [<pattern>...]
+libra for-each-ref [--heads] [--tags] [--remotes] [--all] [--include-root-refs] [--format=<format>] [--sort=<key>] [--count=<n>] [--points-at=<object>] [--start-after=<marker>] [--shell | --perl | --python | --tcl] [<pattern>...]
 ```
 
 ## Description
@@ -96,6 +96,7 @@ The `%(if[:equals=<v>|:notequals=<v>])` … `%(then)` … [`%(else)` …] `%(end
 | `--tags` | List tag refs under `refs/tags/`. |
 | `--remotes` | List remote-tracking refs under `refs/remotes/`. |
 | `--all` | List all supported ref namespaces. This is the default when no namespace flag is given. |
+| `--include-root-refs` | Include root-level refs (`HEAD`, worktree pseudo-refs such as `ORIG_HEAD`/`CHERRY_PICK_HEAD`, and resolved root symbolic refs) in addition to `refs/*`; dangling root symrefs are omitted (`RBT-04` / `#556`). |
 | `--format=<format>` | Render simple atoms. Supported atoms: `%(refname)`, `%(refname:short)`, `%(refname:lstrip=N)`, `%(refname:rstrip=N)`, `%(objectname)`, `%(objectname:short)` (7-char), `%(objectname:short=N)`, `%(objecttype)`, `%(type)`, `%(objectsize)`, `%(*objectname)`, `%(*objectname:short)`, `%(*objecttype)`, `%(*objectsize)`, `%(HEAD)`, `%(ahead-behind:<committish>)`, `%(upstream)`, `%(upstream:short)`, `%(push)`, `%(push:short)`, `%(subject)`, `%(contents)`, `%(contents:subject)`, `%(body)`, `%(contents:body)`, `%(contents:lines=N)`, `%(authorname)`, `%(authoremail)`, `%(committername)`, `%(committeremail)`, `%(taggername)`, `%(taggeremail)`, `%(authordate)`, `%(committerdate)`, `%(taggerdate)`, `%(creatordate)` (all four also accept a `:<format>` modifier, e.g. `%(committerdate:iso)`), `%(tree)`, `%(tree:short)`, `%(parent)`, `%(parent:short)`, `%(numparent)`, `%(color:<spec>)`, `%(raw)`, `%(raw:size)`, `%(describe[:<opts>])` (runs `git describe` per ref; options `tags`/`abbrev=<n>`/`match=<glob>`/`exclude=<glob>`), `%(symref)`, `%(symref:short)`, `%(symref:lstrip=N)`, `%(symref:rstrip=N)` (the target a symbolic ref such as `refs/remotes/<remote>/HEAD` points to; empty for ordinary refs). |
 | `--sort=<key>` | Sort by `refname`, `objectname`, `version:refname` (alias `v:refname`; orders embedded numbers numerically, so `v1.9` precedes `v1.10`), a date key — `committerdate`, `authordate`, or `creatordate` — `objectsize` (the ref object's byte size), `type` (annotated-tag target type; empty for non-tag refs, tie-broken by ascending `refname`), or the dereference keys `*objectname` / `*objecttype` / `*objectsize` (an annotated tag's target object id / type / byte size — empty for non-tag refs, so they sort first). Date keys peel annotated tags to the commit; `creatordate` uses an annotated tag's own tagger date. Prefix any key with `-` to reverse. |
 | `--count=<n>` | Limit output to at most `n` refs after filtering and sorting. |

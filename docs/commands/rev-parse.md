@@ -69,14 +69,12 @@ tree, including conflict markers. It disappears after `merge --continue`,
 six historical pseudo-refs (`ORIG_HEAD`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`,
 `REVERT_HEAD`, `REBASE_HEAD`, and `FETCH_HEAD`) remain rejected as revisions.
 
-### `--show-ref-storage-format`
+### `--show-ref-storage-format` / `--show-ref-format`
 
-Print the repository's ref storage backend. Libra stores refs in SQLite, so this
-always prints `sqlite` (Git's `files`/`reftable` backends are not implemented —
-see `COMPATIBILITY.md`, intentionally-different). `--json` returns
-`{"ref_storage_format": "sqlite"}`.
+Print the repository's active ref storage backend (`sqlite` or `redb` across dual-backend repositories; Git's `--show-ref-format` spelling is accepted as an alias as of Wave AD `PLM-10`). `--json` returns `{"ref_storage_format": "<sqlite|redb>"}`.
 
 ```bash
+libra rev-parse --show-ref-format
 libra rev-parse --show-ref-storage-format
 ```
 
@@ -228,3 +226,8 @@ A short object name that matches multiple **distinct** objects fails with `error
 rev-parse resolves MERGE_AUTOSTASH while held.
 
 Symmetric-difference `A...B` (an omitted side resolves as `HEAD`) prints `<B_oid>`, `<A_oid>`, then `^<merge-base>` for every best common ancestor; unrelated histories print only the two commit ids.
+
+## Wave AD Notes (`PLM-10`)
+
+- `--show-ref-format` (alias of `--show-ref-storage-format`) reports the active dual-backend storage format (`sqlite` or `redb`).
+- Adds ref-selection pseudo-options `--all`, `--branches[=<pattern>]`, `--tags[=<pattern>]`, `--remotes[=<pattern>]`, `--glob=<pattern>`, `--exclude=<glob>`, `--exclude-hidden=<section>`, and `--not` (toggling `^` negation for subsequent revision outputs).

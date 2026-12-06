@@ -3337,8 +3337,11 @@ fn get_working_tree_files_with_untracked(
     let pathspecs = compile_repo_pathspecs(pathspec)?;
 
     let (mut files, _) = tracked_files_from_index(&index, &pathspecs, false);
-    let tracked: std::collections::HashSet<PathBuf> =
-        files.iter().map(|file| file.path.clone()).collect();
+    let tracked: std::collections::HashSet<PathBuf> = index
+        .tracked_entries(0)
+        .into_iter()
+        .map(|entry| PathBuf::from(&entry.name))
+        .collect();
 
     // `list_workdir_files` returns non-ignored working-tree files (tracked and
     // untracked); `list_workdir_files_unfiltered` also returns ignored files
@@ -3685,9 +3688,18 @@ fn tracked_files_from_index(
 ) -> (Vec<SearchFile>, Vec<PathBuf>) {
     let mut files = Vec::new();
     let mut gitlinks = Vec::new();
-    let workdir = (!include_blob_hash).then(util::working_dir);
+    let workdir = util::working_dir();
     for entry in index.tracked_entries(0) {
-        if include_blob_hash && entry.flags.intent_to_add {
+        // Git `builtin/grep.c:grep_cache`:
+        // - Under `--cached`, skip `intent-to-add` entries (placeholder only)
+        //   and read index blobs for all others (including entries carrying
+        //   both `CE_VALID` and `SKIP_WORKTREE`, TC-1590).
+        // - Under worktree grep, entries carrying `CE_VALID` (`assume_valid`)
+        //   are read from the index blob rather than the working tree
+        //   (TC-1593); if `intent_to_add` is ALSO set on an `assume_valid`
+        //   entry, skip it completely so `grep -L` excludes it (#918 / GAW-09).
+        let read_from_index = include_blob_hash || entry.flags.assume_valid;
+        if entry.flags.intent_to_add && read_from_index {
             continue;
         }
         if is_gitlink_mode(entry.mode) {
@@ -3699,12 +3711,12 @@ fn tracked_files_from_index(
         }
         let rel = PathBuf::from(&entry.name);
         files.push(SearchFile {
-            beneath_root: workdir.clone(),
-            beneath_rel: (!include_blob_hash).then(|| rel.clone()),
+            beneath_root: (!read_from_index).then(|| workdir.clone()),
+            beneath_rel: (!read_from_index).then(|| rel.clone()),
             path: rel,
             revision: None,
             apply_cwd_display: true,
-            blob_hash: include_blob_hash.then_some(entry.hash),
+            blob_hash: read_from_index.then_some(entry.hash),
             read_override: None,
             attr_mode: GrepAttrMode::WorktreeOrIndex,
             attr_path: None,

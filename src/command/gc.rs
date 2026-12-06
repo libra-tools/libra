@@ -255,6 +255,9 @@ pub async fn execute_safe(args: GcArgs, output: &OutputConfig) -> CliResult<()> 
             local: false,
             window: args.aggressive.then_some(250),
             depth: args.aggressive.then_some(50),
+            cruft: false,
+            cruft_expiration: None,
+            write_bitmap_index: false,
         },
         &child,
     )

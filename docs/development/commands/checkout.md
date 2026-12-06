@@ -148,3 +148,9 @@ same-name unborn orphan without -f clears the index.
 - `CFP-05`：多远端 DWIM 歧义遵循 `advice.checkoutAmbiguousRemoteBranchName` 并输出 `hint:` 提示。
 - `CSR2-11`：同提交 `checkout -B`/`--detach`/`-b` 保留暂存与工作区改动。
 - `CSR2-12`：unborn `HEAD` 下索引匹配 `<start-point>` 时允许 `checkout -b/-B <new> <start-point>`。
+
+## Wave AD（2026-12-06，`RBT-04` / `RBT-08` / `CSR2-13`）
+
+- `RBT-04`（`#556`）：支持非 `refs/heads/*` 符号 `HEAD` 与检出（`TC-0347`）。
+- `RBT-08`（`#685`）：`-b`/`-B`/`--orphan` 即使上一个分支已删除仍展开 `@{-1}`。
+- `CSR2-13`（`#724`）：支持自定义 `remote.<name>.fetch` DWIM refspec 与 `checkout <branch> --` 显式分隔（新增隐藏标记 `has_double_dash`）。

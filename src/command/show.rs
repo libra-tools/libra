@@ -76,11 +76,12 @@ pub struct ShowArgs {
     /// Only show files matching the diff-filter letters (lowercase excludes)
     #[clap(long = "diff-filter", value_name = "FILTER")]
     pub diff_filter: Option<String>,
-    /// Apply `diff.<driver>.textconv` filters (the default for commit diffs)
-    #[clap(long = "textconv", overrides_with = "no_textconv")]
+    /// Apply `diff.<driver>.textconv` filters (the default for commit diffs;
+    /// must be passed explicitly for `<rev>:<path>` and `:<path>` blobs)
+    #[clap(long = "textconv", overrides_with_all = ["textconv", "no_textconv"])]
     pub textconv: bool,
     /// Do not run `diff.<driver>.textconv` filters
-    #[clap(long = "no-textconv", overrides_with = "textconv")]
+    #[clap(long = "no-textconv", overrides_with_all = ["textconv", "no_textconv"])]
     pub no_textconv: bool,
     /// Colour moved lines differently (Git's `--color-moved[=<mode>]`)
     #[clap(
@@ -88,7 +89,7 @@ pub struct ShowArgs {
         value_name = "mode",
         num_args = 0..=1,
         require_equals = true,
-        default_missing_value = "default",
+        default_missing_value = "",
         overrides_with_all = ["color_moved", "no_color_moved"]
     )]
     pub color_moved: Option<String>,
@@ -462,9 +463,134 @@ pub async fn execute_safe(mut args: ShowArgs, output: &OutputConfig) -> CliResul
         return Ok(());
     }
 
-    let mut pager = Pager::with_config(output)?;
-    pager.write_str(&rendered)?;
-    pager.finish()
+    write_show_bytes(&rendered, output).await
+}
+
+async fn write_show_bytes(bytes: &[u8], output: &OutputConfig) -> CliResult<()> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let mut pager = Pager::with_config(output)?;
+        pager.write_str(text)?;
+        return pager.finish();
+    }
+
+    // Raw non-UTF-8 blob bytes: write verbatim without lossy conversion or
+    // placeholder text (`t/t4030-diff-textconv.sh#13`, LSD-06).
+    #[cfg(unix)]
+    if should_page_raw_show_bytes(output) {
+        let resolved = crate::utils::pager::resolve_pager_command().await?;
+        if !resolved.is_empty() && resolved != "cat" {
+            return write_raw_bytes_to_pager(&resolved, bytes);
+        }
+    }
+
+    write_raw_bytes_to_stdout(bytes)
+}
+
+#[cfg(unix)]
+fn should_page_raw_show_bytes(output: &OutputConfig) -> bool {
+    if !output.pager || output.is_json() {
+        return false;
+    }
+    match std::env::var(crate::utils::pager::LIBRA_PAGER_ENV) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "always" => true,
+            "never" => false,
+            _ => {
+                std::io::stdout().is_terminal()
+                    && std::env::var_os(crate::utils::pager::LIBRA_TEST_ENV).is_none()
+            }
+        },
+        Err(_) => {
+            std::io::stdout().is_terminal()
+                && std::env::var_os(crate::utils::pager::LIBRA_TEST_ENV).is_none()
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_raw_bytes_to_pager(command_str: &str, bytes: &[u8]) -> CliResult<()> {
+    use std::{
+        io::Write as _,
+        process::{Command, Stdio},
+    };
+
+    let needs_shell = command_str.chars().any(|ch| {
+        matches!(
+            ch,
+            ' ' | '\t'
+                | '\n'
+                | '\r'
+                | '|'
+                | '&'
+                | ';'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '$'
+                | '`'
+                | '\\'
+                | '"'
+                | '\''
+                | '*'
+                | '?'
+                | '['
+                | '#'
+                | '~'
+                | '='
+                | '%'
+        )
+    });
+    let mut cmd = if needs_shell {
+        let mut sh = Command::new("/bin/sh");
+        sh.arg("-c").arg(command_str);
+        sh
+    } else {
+        Command::new(command_str)
+    };
+    if std::env::var_os("LESS").is_none() {
+        cmd.env("LESS", crate::utils::pager::DEFAULT_LESS_ENV);
+    }
+    if std::env::var_os("LV").is_none() {
+        cmd.env("LV", crate::utils::pager::DEFAULT_LV_ENV);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::inherit());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => return write_raw_bytes_to_stdout(bytes),
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(err) = stdin.write_all(bytes)
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        let _ = child.wait();
+        return Err(CliError::fatal(format!("failed to write output: {err}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+    }
+    child.wait().map(|_| ()).map_err(|err| {
+        CliError::fatal(format!("failed to wait for pager: {err}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })
+}
+
+fn write_raw_bytes_to_stdout(bytes: &[u8]) -> CliResult<()> {
+    use std::io::Write as _;
+
+    let mut stdout = std::io::stdout();
+    match stdout.write_all(bytes) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+        Err(err) => {
+            return Err(CliError::fatal(format!("failed to write output: {err}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+    }
+    match stdout.flush() {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(CliError::fatal(format!("failed to flush stdout: {err}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)),
+    }
 }
 
 fn color_enabled_for_output(output: &OutputConfig) -> bool {
@@ -550,7 +676,27 @@ fn resolve_show_path_prefix(path: &str, cur_dir: &Path, worktree: &Path) -> CliR
     }
 }
 
-async fn render_show_human(args: &ShowArgs, color_enabled: bool) -> CliResult<String> {
+/// Extract the repository-relative path from an index object spec (`:<path>` or
+/// `:<stage>:<path>`) so `--textconv` can consult `.gitattributes`.
+fn extract_index_blob_path(object_ref: &str) -> CliResult<Option<PathBuf>> {
+    let Some(rest) = object_ref.strip_prefix(':') else {
+        return Ok(None);
+    };
+    let raw_path = if rest.len() >= 2
+        && matches!(rest.as_bytes()[0], b'0'..=b'3')
+        && rest.as_bytes()[1] == b':'
+    {
+        &rest[2..]
+    } else {
+        rest
+    };
+    if raw_path.is_empty() {
+        return Ok(None);
+    }
+    resolve_show_path_prefix(raw_path, &util::cur_dir(), &util::working_dir()).map(Some)
+}
+
+async fn render_show_human(args: &ShowArgs, color_enabled: bool) -> CliResult<Vec<u8>> {
     let object_ref = args.object.as_deref().unwrap_or("HEAD");
 
     // `:<path>` / `:<n>:<path>` read the blob straight from the index.
@@ -558,7 +704,9 @@ async fn render_show_human(args: &ShowArgs, color_enabled: bool) -> CliResult<St
         let hash = util::resolve_object_spec_typed(object_ref)
             .await
             .map_err(|err| map_index_spec_error(object_ref, err))?;
-        return show_object_by_hash(&hash, object_ref, args, color_enabled).await;
+        let blob_path = extract_index_blob_path(object_ref)?;
+        return show_object_by_hash(&hash, object_ref, blob_path.as_deref(), args, color_enabled)
+            .await;
     }
 
     // Handle `<revision>:<path>` lookups before generic revision resolution.
@@ -566,7 +714,7 @@ async fn render_show_human(args: &ShowArgs, color_enabled: bool) -> CliResult<St
     if let Some((rev, path)) =
         util::split_tree_path_spec(object_ref).filter(|(rev, _)| !rev.is_empty())
     {
-        return show_commit_file(rev, path).await;
+        return show_commit_file(rev, path, args).await;
     }
 
     // Peel suffixes (`^{tree}`, `^{commit}`, `^{}`) resolve through the shared
@@ -575,13 +723,13 @@ async fn render_show_human(args: &ShowArgs, color_enabled: bool) -> CliResult<St
         let hash = util::resolve_object_spec_typed(object_ref)
             .await
             .map_err(|_| show_bad_revision_error(object_ref))?;
-        return show_object_by_hash(&hash, object_ref, args, color_enabled).await;
+        return show_object_by_hash(&hash, object_ref, None, args, color_enabled).await;
     }
 
     // Raw object IDs should keep their native schema, including annotated tag
     // objects, but hash-like ref names must still fall back to ref resolution.
     if let Some(hash) = resolve_existing_object_hash(object_ref)? {
-        return show_object_by_hash(&hash, object_ref, args, color_enabled).await;
+        return show_object_by_hash(&hash, object_ref, None, args, color_enabled).await;
     }
 
     // Resolve refs first so tags keep their custom rendering.
@@ -600,7 +748,9 @@ async fn render_show_human(args: &ShowArgs, color_enabled: bool) -> CliResult<St
                 }
                 _ => {
                     // Not a tag, lightweight tag, or tag doesn't exist: show as commit.
-                    return show_commit(&commit_hash, args, color_enabled).await;
+                    return show_commit(&commit_hash, args, color_enabled)
+                        .await
+                        .map(String::into_bytes);
                 }
             }
         }
@@ -706,9 +856,10 @@ async fn render_show_quiet_commit_header(
 fn show_object_by_hash<'a>(
     hash: &'a ObjectHash,
     display_name: &'a str,
+    blob_path: Option<&'a Path>,
     args: &'a ShowArgs,
     color_enabled: bool,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = CliResult<String>> + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = CliResult<Vec<u8>>> + 'a>> {
     Box::pin(async move {
         let storage = ClientStorage::try_init(path::objects())?;
 
@@ -717,10 +868,12 @@ fn show_object_by_hash<'a>(
             .map_err(|e| show_object_load_error(hash, e))?;
 
         match obj_type {
-            ObjectType::Commit => show_commit(hash, args, color_enabled).await,
+            ObjectType::Commit => show_commit(hash, args, color_enabled)
+                .await
+                .map(String::into_bytes),
             ObjectType::Tag => show_tag_by_hash(hash, args, color_enabled).await,
-            ObjectType::Tree => show_tree(hash, display_name).await,
-            ObjectType::Blob => show_blob(hash).await,
+            ObjectType::Tree => show_tree(hash, display_name).await.map(String::into_bytes),
+            ObjectType::Blob => show_blob(hash, blob_path, args).await,
             _ => Err(show_unsupported_object_type_error(format!("{obj_type:?}"))),
         }
     })
@@ -1107,7 +1260,7 @@ async fn show_tag_by_hash(
     hash: &ObjectHash,
     args: &ShowArgs,
     color_enabled: bool,
-) -> CliResult<String> {
+) -> CliResult<Vec<u8>> {
     match tag::load_object_trait(hash).await {
         Ok(tag::TagObject::Tag(tag_obj)) => {
             let mut output = String::new();
@@ -1131,20 +1284,23 @@ async fn show_tag_by_hash(
             output.push_str("\n\n");
 
             // Continue with the tagged object.
-            output.push_str(
-                &show_object_by_hash(
-                    &tag_obj.object_hash,
-                    &tag_obj.object_hash.to_string(),
-                    args,
-                    color_enabled,
-                )
-                .await?,
-            );
-            Ok(output)
+            let mut bytes = output.into_bytes();
+            let target_bytes = show_object_by_hash(
+                &tag_obj.object_hash,
+                &tag_obj.object_hash.to_string(),
+                None,
+                args,
+                color_enabled,
+            )
+            .await?;
+            bytes.extend_from_slice(&target_bytes);
+            Ok(bytes)
         }
         Ok(tag::TagObject::Commit(commit)) => {
             // Lightweight tags point directly to commits.
-            show_commit(&commit.id, args, color_enabled).await
+            show_commit(&commit.id, args, color_enabled)
+                .await
+                .map(String::into_bytes)
         }
         Ok(_) => Err(show_unsupported_object_type_error("tag target")),
         Err(e) => Err(show_object_load_error(hash, e)),
@@ -1187,15 +1343,83 @@ fn validate_tree(hash: &ObjectHash) -> CliResult<()> {
     Ok(())
 }
 
-/// Shows a blob as text when possible.
-async fn show_blob(hash: &ObjectHash) -> CliResult<String> {
+/// Execute a configured `diff.<driver>.textconv` command against raw blob bytes
+/// (`t/t4030-diff-textconv.sh#12`, LSD-06).
+fn run_blob_textconv(command: &str, content: &[u8]) -> CliResult<Vec<u8>> {
+    use std::io::Write as _;
+
+    let fail = |detail: String| {
+        CliError::fatal(format!("textconv filter '{command}' failed: {detail}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+            .with_hint(
+                "check the diff.<driver>.textconv command, or pass --no-textconv to show raw content",
+            )
+    };
+    let mut tmp = tempfile::NamedTempFile::new()
+        .map_err(|e| fail(format!("could not create temp file: {e}")))?;
+    tmp.write_all(content)
+        .map_err(|e| fail(format!("could not write temp file: {e}")))?;
+    tmp.flush()
+        .map_err(|e| fail(format!("could not flush temp file: {e}")))?;
+    // Close the write handle before spawning the textconv filter while keeping
+    // automatic temp-file cleanup on drop.
+    let tmp_path = tmp.into_temp_path();
+    let tmp_path_str = tmp_path.to_string_lossy().into_owned();
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{command} \"$@\""))
+        .arg(command)
+        .arg(&tmp_path_str)
+        .output()
+        .map_err(|e| fail(format!("could not run command: {e}")))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(fail(format!(
+            "command exited with {}{}",
+            output.status,
+            if stderr.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", stderr.trim())
+            }
+        )))
+    }
+}
+
+/// Shows a blob verbatim as raw bytes, or through `diff.<driver>.textconv` when
+/// `--textconv` is explicitly active for a path-addressed blob (`<rev>:<path>`
+/// or `:<path>`).
+async fn show_blob(
+    hash: &ObjectHash,
+    blob_path: Option<&Path>,
+    args: &ShowArgs,
+) -> CliResult<Vec<u8>> {
     let blob = load_object::<Blob>(hash).map_err(|e| show_object_load_error(hash, e))?;
 
-    // Print text blobs directly and summarize binary blobs.
-    match String::from_utf8(blob.data.clone()) {
-        Ok(text) => Ok(text),
-        Err(_) => Ok(format!("Binary file (size: {} bytes)\n", blob.data.len())),
+    if args.textconv
+        && !args.no_textconv
+        && let Some(path) = blob_path
+        && let Some(driver) = crate::utils::attributes::diff_driver_for_path(path)
+    {
+        let key = format!("diff.{driver}.textconv");
+        let command = crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            &key,
+        )
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!("failed to read config '{key}': {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?
+        .filter(|cmd| !cmd.trim().is_empty());
+        if let Some(cmd) = command {
+            return run_blob_textconv(&cmd, &blob.data);
+        }
     }
+
+    Ok(blob.data)
 }
 
 fn validate_blob(hash: &ObjectHash) -> CliResult<()> {
@@ -1204,7 +1428,7 @@ fn validate_blob(hash: &ObjectHash) -> CliResult<()> {
 }
 
 /// Shows a file from a specific revision.
-async fn show_commit_file(rev: &str, file_path: &str) -> CliResult<String> {
+async fn show_commit_file(rev: &str, file_path: &str, args: &ShowArgs) -> CliResult<Vec<u8>> {
     // ADR-I1043-01: resolve `./` / `../` prefixes before loading any revision or tree.
     let target_path = resolve_show_path_prefix(file_path, &util::cur_dir(), &util::working_dir())?;
     let resolved_owned = target_path.to_string_lossy().replace('\\', "/");
@@ -1245,19 +1469,21 @@ async fn show_commit_file(rev: &str, file_path: &str) -> CliResult<String> {
                         found_tree = true;
                     }
                 }
-                _ if last => return show_blob(&item.id).await,
+                _ if last => return show_blob(&item.id, Some(&target_path), args).await,
                 _ => return Err(show_path_not_found_error(file_path, rev)),
             }
         }
     }
     if found_tree {
-        return show_tree(&tree_hash, &format!("{rev}:{file_path}")).await;
+        return show_tree(&tree_hash, &format!("{rev}:{file_path}"))
+            .await
+            .map(String::into_bytes);
     }
 
     // `get_plain_items` also covers the empty path (the commit's root tree).
     let items = tree.get_plain_items()?;
     if let Some((_, blob_hash)) = items.iter().find(|(path, _)| path == &target_path) {
-        show_blob(blob_hash).await
+        show_blob(blob_hash, Some(&target_path), args).await
     } else {
         Err(show_path_not_found_error(file_path, rev))
     }
@@ -1498,6 +1724,7 @@ fn display_commit_info(
 /// walk or rendering so invalid modes fail deterministically with `LBR-CLI-002`.
 fn validate_color_moved_args(args: &ShowArgs) -> CliResult<()> {
     if let Some(mode) = args.color_moved.as_deref()
+        && !mode.is_empty()
         && !matches!(
             mode,
             "no" | "default" | "plain" | "blocks" | "zebra" | "dimmed-zebra" | "dimmed_zebra"
@@ -1630,16 +1857,28 @@ async fn show_patch(
 
     // `--color-moved` is inert whenever word-diff rendering is active
     // (`t/t4015-diff-whitespace.sh#119`, LS-24).
-    let moved_active = !word_diff_active
-        && !args.no_color_moved
-        && args.color_moved.as_deref().is_some_and(|mode| mode != "no");
-    if moved_active && color_enabled && !patch.is_empty() {
+    let moved_mode = if word_diff_active {
+        crate::command::diff::ColorMovedMode::No
+    } else {
+        crate::command::diff::options::resolve_effective_color_moved_parts(
+            args.color_moved.as_deref(),
+            args.no_color_moved,
+            true,
+        )
+        .await
+        .map_err(CliError::from)?
+    };
+    if moved_mode != crate::command::diff::ColorMovedMode::No && color_enabled && !patch.is_empty()
+    {
         let ws = crate::command::diff::options::parse_color_moved_ws(&args.color_moved_ws)
             .map_err(|error| {
                 CliError::command_usage(error.to_string())
                     .with_stable_code(StableErrorCode::CliInvalidArguments)
             })?;
-        let mut colored = crate::command::diff::render::maybe_colorize_diff(&patch, true, true, ws);
+        let mut colored = crate::command::diff::render::colorize_diff_output_with_repo_config(
+            &output, moved_mode, ws,
+        )
+        .await?;
         // `libra diff` terminates the patch block with a blank line; match it
         // so the diff section is byte-identical.
         if !colored.ends_with("\n\n") {

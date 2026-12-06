@@ -368,3 +368,9 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 - 远端跟踪分支 DWIM 歧义遵循 `advice.checkoutAmbiguousRemoteBranchName`（默认输出 Git 风格 `hint:` 提示；`CFP-05`）。
 - 目标与当前提交相同时，`checkout -B`、`--detach` 与 `-b` 保留已暂存与未暂存的本地改动（`CSR2-11`）。
 - 在 unborn `HEAD` 上，当索引与 `<start-point>` 一致时允许执行 `checkout -b/-B <new> <start-point>`（`CSR2-12`）。
+
+## Wave AD 补充说明（`RBT-04`、`RBT-08`、`CSR2-13`）
+
+- 支持指向非 `refs/heads/*` 的符号 `HEAD` 及对应检出（`RBT-04` / `TC-0347`）。
+- `-b`、`-B` 与 `--orphan` 中即使上一个分支已被删除仍展开 `@{-1}`（`RBT-08`）。
+- 支持自定义 `remote.<name>.fetch` 的 DWIM refspec，以及 `checkout <branch> --` 显式分隔不回退为 pathspec（`CSR2-13`）。

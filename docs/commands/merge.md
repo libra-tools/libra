@@ -680,3 +680,11 @@ The squash conflict comment block uses `core.commentChar` (single-character valu
 ## Repository Hooks (Wave AC `CSN-06`)
 
 - Merge commits resolve hooks via sandboxed `core.hooksPath` -> `.libra/hooks` -> `.git/hooks` precedence (empty `core.hooksPath` disables hooks without fallback), export `GIT_EDITOR`, run `prepare-commit-msg` before the merge editor on `MERGE_MSG` with atomic `$1` staging, and align `--no-verify` with Git (skipping `pre-merge-commit` and `commit-msg` while still running `prepare-commit-msg`; `LIBRA_NO_HOOKS=1` skips all hooks). See [Repository hooks](repository-hooks.md).
+
+## Wave AD Notes (`MP2-04`, `MP2-11`, `MP2-12`, `MP2-15`, `MP2-17`, `MP2-18`)
+
+- Emits Git-aligned `CONFLICT (add/add)`, `Auto-merging <path>`, and the conflicted `--squash` notice (`MP2-04`).
+- Argumentless `libra merge` defaults to the configured upstream branch on both unborn and born branches (`MP2-11`).
+- `--verify-signatures` distinguishes `UntrustedMergeSignature` from `BadMergeSignature` (`MP2-12`).
+- Handles clean and conflicted rename/directory collisions (including `newfile~HEAD`) (`MP2-15`), plus transitive and dual directory-rename `CONFLICT (file location)` with 3-way conflict preservation (`MP2-17`).
+- Multi-head merges with an explicit two-head-only strategy return exit code `2` and support multi-`-s` strategy fallback chains (`MP2-18`).

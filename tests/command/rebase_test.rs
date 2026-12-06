@@ -2003,7 +2003,8 @@ async fn test_basic_rebase() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -2100,7 +2101,8 @@ async fn test_basic_rebase() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -2156,7 +2158,8 @@ async fn test_basic_rebase() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -2290,7 +2293,8 @@ async fn test_rebase_preserves_untracked_files() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -2346,7 +2350,8 @@ async fn test_rebase_preserves_untracked_files() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -2402,7 +2407,8 @@ async fn test_rebase_preserves_untracked_files() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -2551,7 +2557,8 @@ async fn test_rebase_already_up_to_date() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -2650,7 +2657,8 @@ async fn test_rebase_abort_when_no_rebase_in_progress() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -2706,7 +2714,8 @@ async fn test_rebase_abort_when_no_rebase_in_progress() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -2762,7 +2771,8 @@ async fn test_rebase_abort_when_no_rebase_in_progress() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -2917,7 +2927,8 @@ async fn test_rebase_abort_restores_branch_after_finalize_failure() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -2973,7 +2984,8 @@ async fn test_rebase_abort_restores_branch_after_finalize_failure() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -3029,7 +3041,8 @@ async fn test_rebase_abort_restores_branch_after_finalize_failure() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -3372,7 +3385,8 @@ async fn test_rebase_with_conflict_and_abort() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -3432,7 +3446,8 @@ async fn test_rebase_with_conflict_and_abort() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -3488,7 +3503,8 @@ async fn test_rebase_with_conflict_and_abort() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -3662,7 +3678,8 @@ async fn test_rebase_binary_conflict_writes_markers() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -3717,7 +3734,8 @@ async fn test_rebase_binary_conflict_writes_markers() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -3772,7 +3790,8 @@ async fn test_rebase_binary_conflict_writes_markers() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -3922,7 +3941,8 @@ async fn test_rebase_with_conflict_and_skip() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -4028,7 +4048,8 @@ async fn test_rebase_with_conflict_and_skip() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -4084,7 +4105,8 @@ async fn test_rebase_with_conflict_and_skip() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -4229,7 +4251,8 @@ async fn test_rebase_with_conflict_and_continue() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -4289,7 +4312,8 @@ async fn test_rebase_with_conflict_and_continue() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -4345,7 +4369,8 @@ async fn test_rebase_with_conflict_and_continue() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -4538,7 +4563,8 @@ async fn test_rebase_multiple_commits_partial_conflict() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -4681,7 +4707,8 @@ async fn test_rebase_multiple_commits_partial_conflict() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -4737,7 +4764,8 @@ async fn test_rebase_multiple_commits_partial_conflict() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -4899,7 +4927,8 @@ async fn test_rebase_state_persistence() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -4955,7 +4984,8 @@ async fn test_rebase_state_persistence() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5011,7 +5041,8 @@ async fn test_rebase_state_persistence() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5174,7 +5205,8 @@ async fn test_rebase_fast_forward_branch_behind() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5190,7 +5222,8 @@ async fn test_rebase_fast_forward_branch_behind() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5248,7 +5281,8 @@ async fn test_rebase_fast_forward_branch_behind() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5358,7 +5392,8 @@ async fn test_rebase_fast_forward_blocks_dirty_workdir() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5374,7 +5409,8 @@ async fn test_rebase_fast_forward_blocks_dirty_workdir() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5430,7 +5466,8 @@ async fn test_rebase_fast_forward_blocks_dirty_workdir() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5543,7 +5580,8 @@ async fn test_rebase_fast_forward_blocks_untracked_overwrite() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5559,7 +5597,8 @@ async fn test_rebase_fast_forward_blocks_untracked_overwrite() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5615,7 +5654,8 @@ async fn test_rebase_fast_forward_blocks_untracked_overwrite() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5728,7 +5768,8 @@ async fn test_rebase_blocks_dirty_workdir_non_fast_forward() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5784,7 +5825,8 @@ async fn test_rebase_blocks_dirty_workdir_non_fast_forward() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5840,7 +5882,8 @@ async fn test_rebase_blocks_dirty_workdir_non_fast_forward() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -5960,7 +6003,8 @@ async fn test_rebase_conflict_preserves_non_conflicting_workdir() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -6017,7 +6061,8 @@ async fn test_rebase_conflict_preserves_non_conflicting_workdir() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -6073,7 +6118,8 @@ async fn test_rebase_conflict_preserves_non_conflicting_workdir() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -6212,7 +6258,8 @@ async fn test_rebase_conflict_does_not_overwrite_untracked_paths() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -6287,7 +6334,8 @@ async fn test_rebase_conflict_does_not_overwrite_untracked_paths() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -6343,7 +6391,8 @@ async fn test_rebase_conflict_does_not_overwrite_untracked_paths() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -6481,7 +6530,8 @@ async fn test_rebase_continue_requires_resolution() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -6537,7 +6587,8 @@ async fn test_rebase_continue_requires_resolution() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -6593,7 +6644,8 @@ async fn test_rebase_continue_requires_resolution() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -10352,4 +10404,674 @@ fn rebase_t3424_empty_drop_and_same_commit_checkout_b() {
         st_after.contains("M  numbers"),
         "staged numbers must be preserved on same-commit checkout -B:\n{st_after}"
     );
+}
+
+// ============================================================================
+// SAA-08 (#780): -r/--rebase-merges, -s/--strategy, -X/--strategy-option,
+// --show-current-patch, SSH/GPG -f + verify-tag, DEFER-SA-08 signing recovery
+// ============================================================================
+
+/// SAA-08 AC1/AC2/AC4: CLI flag matrix — `-s`/`--strategy` (freeing `-s` from
+/// `--signoff`), `-X`/`--strategy-option`, `-r`/`--rebase-merges`, `-f`/`--force-rebase`
+/// in `--help`, `--show-current-patch` conflict/onto flow (`TC-2289` / `t3400#31`),
+/// and deterministic `--apply` refusal (`LBR-UNSUPPORTED-001`).
+#[test]
+fn saa08_rebase_cli_flags_strategy_options_and_show_current_patch_t3400_31() {
+    let repo = tempdir().expect("saa08 cli tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    // 1. `--help` advertises `-f`/`--force-rebase`, `-s`/`--strategy`, `-X`/`--strategy-option`,
+    //    `-r`/`--rebase-merges`, `--show-current-patch`, and `--signoff` is long-only.
+    let help = run_libra_command(&["rebase", "--help"], p);
+    assert_cli_success(&help, "rebase --help");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_text.contains("-f, --force-rebase"),
+        "help must advertise -f, --force-rebase:\n{help_text}"
+    );
+    assert!(
+        help_text.contains("-s, --strategy"),
+        "help must bind -s to --strategy:\n{help_text}"
+    );
+    assert!(
+        !help_text.contains("-s, --signoff"),
+        "--signoff must not steal -s:\n{help_text}"
+    );
+    assert!(
+        help_text.contains("-X, --strategy-option")
+            && help_text.contains("-r, --rebase-merges")
+            && help_text.contains("--show-current-patch"),
+        "help missing SAA-08 flags:\n{help_text}"
+    );
+
+    commit_file_via_cli(p, "f.txt", "init\n", "init");
+    let init_oid = rev_parse_cli(p, "HEAD");
+    commit_file_via_cli(p, "f.txt", "c1\n", "c1");
+    commit_file_via_cli(p, "f.txt", "c2\n", "c2");
+    let c2_oid = rev_parse_cli(p, "HEAD");
+
+    // 2. Unknown `-s`, `-X`, `--rebase-merges=` fail closed with exit 129 (`LBR-CLI-002`).
+    for (args, needle) in [
+        (&["rebase", "-s", "bogus", "HEAD~1"][..], "bogus"),
+        (&["rebase", "-X", "bogus", "HEAD~1"][..], "bogus"),
+        (&["rebase", "--rebase-merges=bogus", "HEAD~1"][..], "bogus"),
+    ] {
+        let out = run_libra_command(args, p);
+        assert_eq!(out.status.code(), Some(129), "bad option {args:?}");
+        let (stderr, rep) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(rep.error_code, "LBR-CLI-002", "{args:?}: {stderr}");
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+    }
+
+    // 3. `--apply` remains explicitly classified as `LBR-UNSUPPORTED-001`.
+    let apply_out = run_libra_command(
+        &["rebase", "--apply", "-f", "--onto", &init_oid, "HEAD^"],
+        p,
+    );
+    assert_eq!(apply_out.status.code(), Some(128));
+    let (_, apply_rep) = parse_cli_error_stderr(&apply_out.stderr);
+    assert_eq!(apply_rep.error_code, "LBR-UNSUPPORTED-001");
+
+    // 4. `--show-current-patch` fails with exit 128 when idle.
+    let idle = run_libra_command(&["rebase", "--show-current-patch"], p);
+    assert_eq!(idle.status.code(), Some(128), "idle show-current-patch");
+    assert!(
+        String::from_utf8_lossy(&idle.stderr).contains("no rebase in progress"),
+        "idle stderr: {}",
+        String::from_utf8_lossy(&idle.stderr)
+    );
+
+    // 5. TC-2289 (`t3400#31`): `rebase -f --onto init HEAD^` conflicts on c2,
+    //    `--show-current-patch` renders c2's commit header + diff hunk.
+    let conflict = run_libra_command(&["rebase", "-f", "--onto", &init_oid, "HEAD^"], p);
+    assert!(!conflict.status.success(), "c2 onto init should conflict");
+
+    let patch = run_libra_command(&["rebase", "--show-current-patch"], p);
+    assert_cli_success(&patch, "rebase --show-current-patch during conflict");
+    let patch_stdout = String::from_utf8_lossy(&patch.stdout);
+    assert!(
+        patch_stdout.contains(&c2_oid)
+            && patch_stdout.contains("c2")
+            && patch_stdout.contains("-c1")
+            && patch_stdout.contains("+c2"),
+        "unexpected --show-current-patch output:\n{patch_stdout}"
+    );
+
+    assert_cli_success(&run_libra_command(&["rebase", "--abort"], p), "abort");
+    let after_abort = run_libra_command(&["rebase", "--show-current-patch"], p);
+    assert_eq!(after_abort.status.code(), Some(128));
+
+    // 6. `-X theirs` and `-X ours` resolution direction on linear rebase + persistence.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "feat", &init_oid], p),
+        "branch feat",
+    );
+    commit_file_via_cli(p, "f.txt", "feat-val\n", "feat change");
+    assert_cli_success(
+        &run_libra_command(&["rebase", "-s", "recursive", "-X", "theirs", "main"], p),
+        "rebase -s recursive -X theirs main",
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("f.txt")).unwrap(),
+        "feat-val\n",
+        "-X theirs selects replayed commit"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "feat-ours", &init_oid], p),
+        "branch feat-ours",
+    );
+    commit_file_via_cli(p, "f.txt", "feat-ours-val\n", "feat ours change");
+    assert_cli_success(
+        &run_libra_command(
+            &["rebase", "-s", "ort", "-X", "theirs", "-X", "ours", "main"],
+            p,
+        ),
+        "rebase -X theirs -X ours (last wins)",
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("f.txt")).unwrap(),
+        "c2\n",
+        "-X ours (last wins) selects new base"
+    );
+}
+
+/// SAA-08 AC1: non-interactive `-r`/`--rebase-merges` preserves merge commits,
+/// pauses on conflict, supports `--show-current-patch` and `--continue`/`--abort`.
+#[test]
+fn saa08_rebase_merges_non_interactive_conflict_continue_and_abort() {
+    let repo = tempdir().expect("saa08 -r tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    commit_file_via_cli(p, "f.txt", "base\n", "base");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "side"], p),
+        "checkout -b side",
+    );
+    commit_file_via_cli(p, "f.txt", "side-v1\n", "side1");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    commit_file_via_cli(p, "f.txt", "main-v1\n", "main1");
+
+    let m = run_libra_command(&["merge", "--no-ff", "side", "-m", "merge side"], p);
+    if !m.status.success() {
+        std::fs::write(p.join("f.txt"), "merged-v1\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f.txt");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "merge side"], p),
+            "commit merge side",
+        );
+    }
+    let orig_head = rev_parse_cli(p, "HEAD");
+
+    // 1. `rebase -f -r HEAD~1` pauses on the merge conflict, `--show-current-patch` works,
+    //    and `--abort` restores `orig_head` cleanly.
+    let stop = run_libra_command(&["rebase", "-f", "-r", "HEAD~1"], p);
+    assert!(
+        !stop.status.success(),
+        "conflicting merge replay must pause"
+    );
+    let patch = run_libra_command(&["rebase", "--show-current-patch"], p);
+    assert_cli_success(&patch, "show-current-patch on merge stop");
+    assert!(
+        String::from_utf8_lossy(&patch.stdout).contains(&orig_head),
+        "patch should reference stopped merge commit"
+    );
+    assert_cli_success(&run_libra_command(&["rebase", "--abort"], p), "abort -r");
+    assert_eq!(rev_parse_cli(p, "HEAD"), orig_head);
+
+    // 2. `rebase -f -r HEAD~1`, resolve manually, `--continue` completes preserving 2 parents.
+    let stop2 = run_libra_command(&["rebase", "-f", "-r", "HEAD~1"], p);
+    assert!(
+        !stop2.status.success(),
+        "conflicting merge replay must pause"
+    );
+    std::fs::write(p.join("f.txt"), "resolved-after-r\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "stage resolved");
+    assert_cli_success(
+        &run_libra_command(&["rebase", "--continue"], p),
+        "continue -r merge",
+    );
+    let parents = run_libra_command(&["rev-list", "--parents", "-n", "1", "HEAD"], p);
+    assert_cli_success(&parents, "rev-list --parents");
+    let tokens: Vec<&str> = String::from_utf8_lossy(&parents.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+        .leak()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(tokens.len(), 3, "continued merge must keep 2 parents");
+    assert_eq!(
+        std::fs::read_to_string(p.join("f.txt")).unwrap(),
+        "resolved-after-r\n"
+    );
+}
+
+/// SAA-08 AC4 (`TC-0931` `t7528#1`, `TC-2972` `t7030#2`, `TC-2974` `t7031#1`):
+/// `libra rebase -f HEAD^^` under both SSH signing (`gpg.format=ssh`) and vault
+/// OpenPGP signing re-signs commits, produces verifiable `sixth-signed` and
+/// `seventh-signed` tags via `libra verify-tag` and `libra log --show-signature`.
+#[test]
+fn saa08_rebase_force_ssh_and_openpgp_signed_tags_t7528_t7030_t7031() {
+    // --- Part 1: SSH signing (`t7528#1` TC-0931 & `t7031#1` TC-2974) ---
+    let home_ssh = tempdir().expect("ssh home");
+    let env_ssh = rebase_signing_env(home_ssh.path());
+    let (_key_dir, priv_key, allowed_signers) = generate_ssh_signing_key();
+    let repo_ssh = tempdir().expect("ssh repo");
+    let ps = repo_ssh.path();
+
+    assert_cli_success(
+        &run_with_env(ps, &["init", "-q", "."], &env_ssh),
+        "init ssh",
+    );
+    assert_cli_success(
+        &run_with_env(ps, &["config", "user.name", "Test User"], &env_ssh),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_with_env(ps, &["config", "user.email", "test@example.com"], &env_ssh),
+        "user.email",
+    );
+    assert_cli_success(
+        &run_with_env(ps, &["config", "gpg.format", "ssh"], &env_ssh),
+        "gpg.format=ssh",
+    );
+    assert_cli_success(
+        &run_with_env(
+            ps,
+            &["config", "user.signingkey", &priv_key.display().to_string()],
+            &env_ssh,
+        ),
+        "user.signingkey",
+    );
+    assert_cli_success(
+        &run_with_env(
+            ps,
+            &[
+                "config",
+                "gpg.ssh.allowedSignersFile",
+                &allowed_signers.display().to_string(),
+            ],
+            &env_ssh,
+        ),
+        "allowedSignersFile",
+    );
+    assert_cli_success(
+        &run_with_env(ps, &["config", "commit.gpgSign", "false"], &env_ssh),
+        "initial unsigned",
+    );
+    for (file, body, msg) in [
+        ("a.txt", "1\n", "fifth"),
+        ("b.txt", "2\n", "sixth"),
+        ("c.txt", "3\n", "seventh"),
+    ] {
+        std::fs::write(ps.join(file), body).unwrap();
+        assert_cli_success(&run_with_env(ps, &["add", file], &env_ssh), "add");
+        assert_cli_success(
+            &run_with_env(ps, &["commit", "-m", msg, "--no-verify"], &env_ssh),
+            msg,
+        );
+    }
+    let old_sixth =
+        String::from_utf8_lossy(&run_with_env(ps, &["rev-parse", "HEAD^"], &env_ssh).stdout)
+            .trim()
+            .to_string();
+    let old_seventh =
+        String::from_utf8_lossy(&run_with_env(ps, &["rev-parse", "HEAD"], &env_ssh).stdout)
+            .trim()
+            .to_string();
+
+    assert_cli_success(
+        &run_with_env(ps, &["config", "commit.gpgSign", "true"], &env_ssh),
+        "commit.gpgSign=true",
+    );
+    assert_cli_success(
+        &run_with_env(ps, &["rebase", "-f", "HEAD^^"], &env_ssh),
+        "ssh rebase -f HEAD^^",
+    );
+    let new_sixth =
+        String::from_utf8_lossy(&run_with_env(ps, &["rev-parse", "HEAD^"], &env_ssh).stdout)
+            .trim()
+            .to_string();
+    let new_seventh =
+        String::from_utf8_lossy(&run_with_env(ps, &["rev-parse", "HEAD"], &env_ssh).stdout)
+            .trim()
+            .to_string();
+    assert_ne!(new_sixth, old_sixth, "HEAD^ must be rewritten & SSH-signed");
+    assert_ne!(
+        new_seventh, old_seventh,
+        "HEAD must be rewritten & SSH-signed"
+    );
+    verify_ssh_signed_commit(ps, &env_ssh, &allowed_signers);
+
+    let log_sig = run_with_env(ps, &["log", "-n", "2", "--show-signature"], &env_ssh);
+    assert_cli_success(&log_sig, "log --show-signature ssh");
+    let log_sig_text = String::from_utf8_lossy(&log_sig.stdout);
+    assert!(
+        log_sig_text.contains("Good \"git\" signature"),
+        "SSH log --show-signature should report valid signature:\n{log_sig_text}"
+    );
+
+    // Create & verify SSH-signed tags `sixth-signed` and `seventh-signed` (TC-0931 / TC-2974).
+    assert_cli_success(
+        &run_with_env(ps, &["verify-commit", "HEAD^", "HEAD"], &env_ssh),
+        "verify-commit HEAD^ HEAD (ssh)",
+    );
+    assert_cli_success(
+        &run_with_env(
+            ps,
+            &["tag", "-s", "sixth-signed", "-m", "sixth", "HEAD^"],
+            &env_ssh,
+        ),
+        "tag -s sixth-signed",
+    );
+    assert_cli_success(
+        &run_with_env(
+            ps,
+            &["tag", "-s", "seventh-signed", "-m", "seventh", "HEAD"],
+            &env_ssh,
+        ),
+        "tag -s seventh-signed",
+    );
+    assert_cli_success(
+        &run_with_env(ps, &["tag", "-v", "sixth-signed"], &env_ssh),
+        "tag -v sixth-signed (ssh)",
+    );
+    assert_cli_success(
+        &run_with_env(ps, &["tag", "-v", "seventh-signed"], &env_ssh),
+        "tag -v seventh-signed (ssh)",
+    );
+
+    // --- Part 2: OpenPGP / vault signing (`t7510#2` TC-0911 & `t7030#2` TC-2972) ---
+    let home_pgp = tempdir().expect("pgp home");
+    let env_pgp = rebase_signing_env(home_pgp.path());
+    let (repo_pgp, _upstream) = signing_rebase_fixture(true, false, &env_pgp);
+    let pp = repo_pgp.path();
+    std::fs::write(pp.join("extra.txt"), "extra\n").unwrap();
+    assert_cli_success(
+        &run_with_env(pp, &["add", "extra.txt"], &env_pgp),
+        "add extra",
+    );
+    assert_cli_success(
+        &run_with_env(pp, &["commit", "-m", "seventh", "--no-verify"], &env_pgp),
+        "commit seventh",
+    );
+    assert_cli_success(
+        &run_with_env(pp, &["config", "commit.gpgSign", "true"], &env_pgp),
+        "gpgSign=true",
+    );
+    let old_head_pgp =
+        String::from_utf8_lossy(&run_with_env(pp, &["rev-parse", "HEAD"], &env_pgp).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_with_env(pp, &["rebase", "-f", "HEAD^^"], &env_pgp),
+        "pgp rebase -f HEAD^^",
+    );
+    let new_head_pgp =
+        String::from_utf8_lossy(&run_with_env(pp, &["rev-parse", "HEAD"], &env_pgp).stdout)
+            .trim()
+            .to_string();
+    assert_ne!(new_head_pgp, old_head_pgp);
+    assert!(rebased_has_gpgsig(pp, &env_pgp));
+    assert_cli_success(
+        &run_with_env(pp, &["verify-commit", "HEAD^", "HEAD"], &env_pgp),
+        "verify-commit HEAD^ HEAD (pgp)",
+    );
+    assert_cli_success(
+        &run_with_env(
+            pp,
+            &["tag", "-s", "sixth-signed", "-m", "sixth", "HEAD^"],
+            &env_pgp,
+        ),
+        "pgp tag -s sixth-signed",
+    );
+    assert_cli_success(
+        &run_with_env(
+            pp,
+            &["tag", "-s", "seventh-signed", "-m", "seventh", "HEAD"],
+            &env_pgp,
+        ),
+        "pgp tag -s seventh-signed",
+    );
+    assert_cli_success(
+        &run_with_env(pp, &["tag", "-v", "sixth-signed"], &env_pgp),
+        "tag -v sixth-signed (pgp)",
+    );
+    assert_cli_success(
+        &run_with_env(pp, &["tag", "-v", "seventh-signed"], &env_pgp),
+        "tag -v seventh-signed (pgp)",
+    );
+}
+
+/// SAA-08 AC5 (`DEFER-SA-08`): `rebase --skip` from a `ReplayErrorKind::Sign`
+/// stop state, plus signing-failure stop & `--continue`/`--skip`/`--abort`
+/// recovery for `reword`, `edit`, `amend!`, `fixup -C`, and `fixup -c`.
+#[cfg(unix)]
+#[test]
+fn saa08_rebase_sign_failure_skip_and_interactive_rewrite_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // --- Part A: `--skip` from `ReplayErrorKind::Sign` stop ---
+    let home = tempdir().expect("skip sign home");
+    let env = rebase_signing_env(home.path());
+    let fx = sa08j_setup_fixture(true, false, &env);
+    let p = fx.repo.path();
+    let (_t1, t2, _t3) = (&fx.commits[0], &fx.commits[1], &fx.commits[2]);
+    let fail_t2 = sa08j_env_with_failpoint(&env, t2);
+    let stop = run_with_env(p, &["rebase", &fx.upstream], &fail_t2);
+    let (_, rep) = parse_cli_error_stderr(&stop.stderr);
+    assert_eq!(rep.error_code, "LBR-AUTH-001", "Part A sign stop");
+
+    let skipped = run_with_env(p, &["rebase", "--skip"], &env);
+    assert_cli_success(&skipped, "Part A rebase --skip from Sign stop");
+    let log = String::from_utf8_lossy(
+        &run_with_env(
+            p,
+            &["log", "--format=%s", &format!("{}..HEAD", fx.upstream)],
+            &env,
+        )
+        .stdout,
+    )
+    .into_owned();
+    assert!(
+        log.contains("t1") && !log.contains("t2") && log.contains("t3"),
+        "Part A skipped t2, kept t1 & t3:\n{log}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("g.txt")).unwrap(),
+        "base-g\n",
+        "Part A skipped t2's tree must be rolled back"
+    );
+    assert!(rebased_has_gpgsig(p, &env), "Part A tip must be signed");
+
+    // --- Part B: interactive `reword` signing failure -> `--continue` (without
+    // reopening editor), `--skip`, and `--abort` ---
+    let make_reword_env = |dir: &std::path::Path, base_env: &[(String, String)]| {
+        let seq = dir.join("seq-reword.sh");
+        std::fs::write(&seq, "#!/bin/sh\nsed -i '1s/^pick /reword /' \"$1\"\n").unwrap();
+        std::fs::set_permissions(&seq, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let msg = dir.join("msg-reword.sh");
+        std::fs::write(&msg, "#!/bin/sh\nprintf 'reworded-by-editor\\n' > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&msg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut e = base_env.to_vec();
+        e.push(("GIT_SEQUENCE_EDITOR".into(), seq.display().to_string()));
+        e.push(("GIT_EDITOR".into(), msg.display().to_string()));
+        e
+    };
+
+    // B1: reword sign-stop -> `--continue` preserves edited message with `GIT_EDITOR=false`.
+    let home_b1 = tempdir().expect("b1");
+    let env_b1 = rebase_signing_env(home_b1.path());
+    let (repo_b1, up_b1) = signing_rebase_fixture(true, false, &env_b1);
+    let pb1 = repo_b1.path();
+    assert_cli_success(
+        &run_with_env(pb1, &["config", "commit.gpgSign", "true"], &env_b1),
+        "gpgSign=true",
+    );
+    let orig_b1 =
+        String::from_utf8_lossy(&run_with_env(pb1, &["rev-parse", "HEAD"], &env_b1).stdout)
+            .trim()
+            .to_string();
+    let e_b1 = sa08j_env_with_failpoint(&make_reword_env(home_b1.path(), &env_b1), &orig_b1);
+    let stop_b1 = run_with_env(pb1, &["rebase", "-i", &up_b1], &e_b1);
+    let (_, rep_b1) = parse_cli_error_stderr(&stop_b1.stderr);
+    assert_eq!(rep_b1.error_code, "LBR-AUTH-001", "B1 reword sign stop");
+
+    let mut cont_env_b1 = env_b1.clone();
+    cont_env_b1.push(("GIT_EDITOR".into(), "false".into()));
+    assert_cli_success(
+        &run_with_env(pb1, &["rebase", "--continue"], &cont_env_b1),
+        "B1 continue without re-opening editor",
+    );
+    let msg_b1 =
+        String::from_utf8_lossy(&run_with_env(pb1, &["log", "-1", "--format=%s"], &env_b1).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(msg_b1, "reworded-by-editor", "B1 preserved edited message");
+    assert_signed_tip(pb1, &up_b1, &env_b1);
+
+    // B2: reword sign-stop -> `--skip` and `--abort`.
+    let home_b2 = tempdir().expect("b2");
+    let env_b2 = rebase_signing_env(home_b2.path());
+    let (repo_b2, up_b2) = signing_rebase_fixture(true, false, &env_b2);
+    let pb2 = repo_b2.path();
+    assert_cli_success(
+        &run_with_env(pb2, &["config", "commit.gpgSign", "true"], &env_b2),
+        "gpgSign=true",
+    );
+    let orig_b2 =
+        String::from_utf8_lossy(&run_with_env(pb2, &["rev-parse", "HEAD"], &env_b2).stdout)
+            .trim()
+            .to_string();
+    let e_b2 = sa08j_env_with_failpoint(&make_reword_env(home_b2.path(), &env_b2), &orig_b2);
+    let stop_b2 = run_with_env(pb2, &["rebase", "-i", &up_b2], &e_b2);
+    let (_, rep_b2) = parse_cli_error_stderr(&stop_b2.stderr);
+    assert_eq!(rep_b2.error_code, "LBR-AUTH-001", "B2 reword sign stop");
+    assert_cli_success(
+        &run_with_env(pb2, &["rebase", "--abort"], &env_b2),
+        "B2 abort from reword sign stop",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_with_env(pb2, &["rev-parse", "HEAD"], &env_b2).stdout).trim(),
+        orig_b2
+    );
+    let stop_b2_skip = run_with_env(pb2, &["rebase", "-i", &up_b2], &e_b2);
+    let (_, rep_b2s) = parse_cli_error_stderr(&stop_b2_skip.stderr);
+    assert_eq!(rep_b2s.error_code, "LBR-AUTH-001");
+    assert_cli_success(
+        &run_with_env(pb2, &["rebase", "--skip"], &env_b2),
+        "B2 skip from reword sign stop",
+    );
+    let up_b2_oid =
+        String::from_utf8_lossy(&run_with_env(pb2, &["rev-parse", &up_b2], &env_b2).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        String::from_utf8_lossy(&run_with_env(pb2, &["rev-parse", "HEAD"], &env_b2).stdout).trim(),
+        up_b2_oid
+    );
+
+    // --- Part C: interactive `edit` staged-amend signing failure -> `--continue` & `--skip` ---
+    let home_c = tempdir().expect("c");
+    let env_c = rebase_signing_env(home_c.path());
+    let (repo_c, up_c) = signing_rebase_fixture(true, false, &env_c);
+    let pc = repo_c.path();
+    assert_cli_success(
+        &run_with_env(pc, &["config", "commit.gpgSign", "true"], &env_c),
+        "gpgSign=true",
+    );
+    let orig_c = String::from_utf8_lossy(&run_with_env(pc, &["rev-parse", "HEAD"], &env_c).stdout)
+        .trim()
+        .to_string();
+    let seq_edit = home_c.path().join("seq-edit.sh");
+    std::fs::write(&seq_edit, "#!/bin/sh\nsed -i 's/^pick /edit /' \"$1\"\n").unwrap();
+    std::fs::set_permissions(&seq_edit, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut e_c = env_c.clone();
+    e_c.push(("GIT_SEQUENCE_EDITOR".into(), seq_edit.display().to_string()));
+    assert_cli_success(
+        &run_with_env(pc, &["rebase", "-i", &up_c], &e_c),
+        "Part C edit pause",
+    );
+    std::fs::write(pc.join("f.txt"), "staged-edit-c\n").unwrap();
+    assert_cli_success(&run_with_env(pc, &["add", "f.txt"], &env_c), "stage f.txt");
+    let fail_c = sa08j_env_with_failpoint(&env_c, &orig_c);
+    let stop_c = run_with_env(pc, &["rebase", "--continue"], &fail_c);
+    let (_, rep_c) = parse_cli_error_stderr(&stop_c.stderr);
+    assert_eq!(
+        rep_c.error_code, "LBR-AUTH-001",
+        "Part C edit amend sign stop"
+    );
+    assert_cli_success(
+        &run_with_env(pc, &["rebase", "--continue"], &env_c),
+        "Part C continue after sign fix",
+    );
+    assert_eq!(
+        std::fs::read_to_string(pc.join("f.txt")).unwrap(),
+        "staged-edit-c\n"
+    );
+    assert_signed_tip(pc, &up_c, &env_c);
+
+    // --- Part D: `amend!`, `fixup -C`, and `fixup -c` signing failure -> `--continue` ---
+    let home_d = tempdir().expect("d");
+    let env_d = rebase_signing_env(home_d.path());
+    let (repo_d, up_d) = signing_rebase_fixture(true, false, &env_d);
+    let pd = repo_d.path();
+    std::fs::write(pd.join("g.txt"), "amend-g\n").unwrap();
+    assert_cli_success(&run_with_env(pd, &["add", "g.txt"], &env_d), "add g.txt");
+    assert_cli_success(
+        &run_with_env(
+            pd,
+            &["commit", "-m", "amend! T\n\namended-subject", "--no-verify"],
+            &env_d,
+        ),
+        "commit amend! T",
+    );
+    let amend_oid =
+        String::from_utf8_lossy(&run_with_env(pd, &["rev-parse", "HEAD"], &env_d).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_with_env(pd, &["config", "commit.gpgSign", "true"], &env_d),
+        "gpgSign=true",
+    );
+    let fail_d = sa08j_env_with_failpoint(&env_d, &amend_oid);
+    let stop_d = run_with_env(pd, &["rebase", "--autosquash", &up_d], &fail_d);
+    let (_, rep_d) = parse_cli_error_stderr(&stop_d.stderr);
+    assert_eq!(rep_d.error_code, "LBR-AUTH-001", "Part D amend! sign stop");
+    assert_cli_success(
+        &run_with_env(pd, &["rebase", "--continue"], &env_d),
+        "Part D amend! continue",
+    );
+    let msg_d =
+        String::from_utf8_lossy(&run_with_env(pd, &["log", "-1", "--format=%s"], &env_d).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(msg_d, "amended-subject");
+    assert_signed_tip(pd, &up_d, &env_d);
+
+    // Interactive `fixup -C` and `fixup -c` signing failure -> `--continue`.
+    for (flag, expected_msg) in [("-C", "fixup-src-msg"), ("-c", "fixup-c-edited")] {
+        let home_f = tempdir().expect("fixup-f");
+        let env_f = rebase_signing_env(home_f.path());
+        let (repo_f, up_f) = signing_rebase_fixture(true, false, &env_f);
+        let pf = repo_f.path();
+        std::fs::write(pf.join("g.txt"), "fix-g\n").unwrap();
+        assert_cli_success(&run_with_env(pf, &["add", "g.txt"], &env_f), "add g.txt");
+        assert_cli_success(
+            &run_with_env(
+                pf,
+                &["commit", "-m", "fixup-src-msg", "--no-verify"],
+                &env_f,
+            ),
+            "commit fixup-src-msg",
+        );
+        let fix_oid =
+            String::from_utf8_lossy(&run_with_env(pf, &["rev-parse", "HEAD"], &env_f).stdout)
+                .trim()
+                .to_string();
+        assert_cli_success(
+            &run_with_env(pf, &["config", "commit.gpgSign", "true"], &env_f),
+            "gpgSign=true",
+        );
+        let seq_f = home_f.path().join("seq-fix.sh");
+        std::fs::write(
+            &seq_f,
+            format!("#!/bin/sh\nsed -i '2s/^pick /fixup {flag} /' \"$1\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&seq_f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let msg_f = home_f.path().join("msg-fix.sh");
+        std::fs::write(&msg_f, "#!/bin/sh\nprintf 'fixup-c-edited\\n' > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&msg_f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut e_f = sa08j_env_with_failpoint(&env_f, &fix_oid);
+        e_f.push(("GIT_SEQUENCE_EDITOR".into(), seq_f.display().to_string()));
+        e_f.push(("GIT_EDITOR".into(), msg_f.display().to_string()));
+
+        let stop_f = run_with_env(pf, &["rebase", "-i", &up_f], &e_f);
+        let (_, rep_f) = parse_cli_error_stderr(&stop_f.stderr);
+        assert_eq!(rep_f.error_code, "LBR-AUTH-001", "fixup {flag} sign stop");
+
+        let mut cont_f = env_f.clone();
+        cont_f.push(("GIT_EDITOR".into(), "false".into()));
+        assert_cli_success(
+            &run_with_env(pf, &["rebase", "--continue"], &cont_f),
+            &format!("fixup {flag} continue"),
+        );
+        let got_msg = String::from_utf8_lossy(
+            &run_with_env(pf, &["log", "-1", "--format=%s"], &env_f).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(got_msg, expected_msg, "fixup {flag} message");
+        assert_signed_tip(pf, &up_f, &env_f);
+    }
 }

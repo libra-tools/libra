@@ -141,3 +141,7 @@ With `--3way`, a payloadless full-index binary patch whose target does not match
 
 - Malformed text and binary patches report Git-exact `error: corrupt patch at <file>:<line>` (including `<stdin>:<line>` and under `--stat`, `--numstat`, and `--summary`).
 - `--summary` renders `rename` and `copy` lines using Git's brace prefix folding (`{old => new}`).
+
+## Wave AD Notes (`SAA-01`)
+
+- The shared patch preprocessing pipeline supports Git's full `WhitespaceMode` set (`nowarn`, `warn`, `fix`, `strip`, `error`, and `error-all`), used directly by `apply` and `am --whitespace`.

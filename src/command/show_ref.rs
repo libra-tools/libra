@@ -375,6 +375,44 @@ pub(crate) fn resolve_symref_target_hash(
     None
 }
 
+async fn peel_symref_tag_hash(
+    mut object_hash: git_internal::hash::ObjectHash,
+    refname: &str,
+) -> CliResult<Option<String>> {
+    let mut seen = HashSet::new();
+    let mut peeled = false;
+    loop {
+        if !seen.insert(object_hash) {
+            return Err(
+                CliError::fatal(format!("detected cycle while peeling tag '{refname}'"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt),
+            );
+        }
+        match tag::load_object_trait(&object_hash).await {
+            Ok(tag::TagObject::Tag(tag_obj)) => {
+                peeled = true;
+                object_hash = tag_obj.object_hash;
+            }
+            Ok(tag::TagObject::Commit(commit)) => {
+                return Ok(peeled.then(|| commit.id.to_string()));
+            }
+            Ok(tag::TagObject::Tree(tree)) => {
+                return Ok(peeled.then(|| tree.id.to_string()));
+            }
+            Ok(tag::TagObject::Blob(blob)) => {
+                return Ok(peeled.then(|| blob.id.to_string()));
+            }
+            Err(_) if !peeled => return Ok(None),
+            Err(error) => {
+                return Err(CliError::fatal(format!(
+                    "failed to peel annotated tag '{refname}': {error}"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+        }
+    }
+}
+
 pub(crate) async fn collect_raw_show_ref_entries(
     include_head: bool,
     show_heads: bool,
@@ -426,7 +464,9 @@ async fn collect_raw_show_ref_entries_scoped(
                 });
             }
         }
+    }
 
+    if include_other_refs {
         let remote_branches = Branch::list_all_remote_branches_result()
             .await
             .map_err(|error| show_ref_branch_store_error("list remote-tracking branches", error))?;
@@ -535,8 +575,13 @@ async fn collect_raw_show_ref_entries_scoped(
                 }
             }
         }
+    }
 
-        // Resolve `refs/*` symbolic references that point to an existing direct ref.
+    // Resolve `refs/*` symbolic references in the requested scope (`--heads`,
+    // `--tags`, or all refs), falling back to full cross-namespace resolution
+    // so e.g. `refs/heads/alias -> refs/remotes/origin/main` resolves cleanly
+    // under `show-ref --heads` on both SQLite and Redb.
+    if show_heads || show_tags || include_other_refs {
         let sym_rows = list_symbolic_refs_for_show_ref().await?;
         if !sym_rows.is_empty() {
             let direct_map: HashMap<String, String> = entries
@@ -549,13 +594,48 @@ async fn collect_raw_show_ref_entries_scoped(
                 if !name.starts_with("refs/") || seen.contains(name) {
                     continue;
                 }
-                if let Some(hash) = resolve_symref_target_hash(name, &sym_map, &direct_map)
+                let in_scope = if name.starts_with("refs/heads/") {
+                    show_heads
+                } else if name.starts_with("refs/tags/") {
+                    show_tags
+                } else {
+                    include_other_refs
+                };
+                if !in_scope {
+                    continue;
+                }
+                let resolved_hash = match resolve_symref_target_hash(name, &sym_map, &direct_map) {
+                    Some(hash) => Some(hash),
+                    None => Branch::resolve_full_ref_oid_result(name)
+                        .await
+                        .map_err(|error| {
+                            show_ref_branch_store_error("resolve symbolic ref", error)
+                        })?
+                        .map(|oid| oid.to_string()),
+                };
+                if let Some(hash) = resolved_hash
                     && seen.insert(name.clone())
                 {
+                    let peeled_hash = if dereference_tags
+                        && let Ok(oid) = crate::internal::object_format::parse_repo_oid(&hash)
+                    {
+                        peel_symref_tag_hash(oid, name).await?
+                    } else {
+                        None
+                    };
                     entries.push(ShowRefEntry {
                         hash,
                         refname: name.clone(),
                     });
+                    if let Some(peeled) = peeled_hash {
+                        let peeled_name = format!("{name}^{{}}");
+                        if seen.insert(peeled_name.clone()) {
+                            entries.push(ShowRefEntry {
+                                hash: peeled,
+                                refname: peeled_name,
+                            });
+                        }
+                    }
                 }
             }
         }

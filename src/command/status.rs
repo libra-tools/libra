@@ -1817,6 +1817,65 @@ fn reconcile_df_replaced_blocked_paths_with_budget(
 ) {
     reconcile_enotdir_replaced_blocked_paths(data, budget);
     reconcile_unmerged_untracked_dirs_with_budget(data, budget);
+    filter_assume_valid_worktree_changes(data);
+}
+
+/// Suppress unstaged worktree changes for stage-0 index entries marked
+/// assume-unchanged (`CE_VALID`), matching Git `diff-files` / `status`
+/// semantics (PLM-05 / GAW-09). Staged (`HEAD` vs index) differences remain
+/// visible.
+fn filter_assume_valid_worktree_changes(data: &mut StatusData) {
+    let Ok(index_path) = path::try_index() else {
+        return;
+    };
+    let Ok(index) = Index::load(&index_path) else {
+        return;
+    };
+    let assume_valid_workdir: HashSet<PathBuf> = index
+        .tracked_entries(0)
+        .into_iter()
+        .filter(|entry| entry.flags.assume_valid)
+        .map(|entry| crate::utils::index_path::native_path(Path::new(&entry.name)))
+        .collect();
+    if assume_valid_workdir.is_empty() {
+        return;
+    }
+    let assume_valid_display: HashSet<PathBuf> = assume_valid_workdir
+        .iter()
+        .map(util::workdir_to_current)
+        .collect();
+
+    data.unstaged
+        .modified
+        .retain(|p| !assume_valid_display.contains(p));
+    data.unstaged
+        .deleted
+        .retain(|p| !assume_valid_display.contains(p));
+    data.intent_to_add
+        .retain(|p| !assume_valid_display.contains(p));
+    data.mode_fix_candidates
+        .retain(|p| !assume_valid_workdir.contains(p));
+
+    let mut dropped_warnings: HashSet<(StatusWarningCode, String)> = HashSet::new();
+    data.io_blocked.retain(|event| {
+        if assume_valid_workdir.contains(&event.path) {
+            let (reason, code) = io_blocked_reason_and_code(event.reason);
+            dropped_warnings.insert((
+                code,
+                format!(
+                    "cannot inspect '{}': {reason}",
+                    quote_pathname(&event.path, data.quote_path),
+                ),
+            ));
+            false
+        } else {
+            true
+        }
+    });
+    if !dropped_warnings.is_empty() {
+        data.warnings
+            .retain(|warning| !dropped_warnings.contains(&(warning.code, warning.message.clone())));
+    }
 }
 
 fn reconcile_enotdir_replaced_blocked_paths(
@@ -1851,6 +1910,7 @@ fn reconcile_enotdir_replaced_blocked_paths(
             let path_key = util::path_to_string(&event.path);
             if let Some(entry) = index.get(&path_key, 0)
                 && !entry.flags.skip_worktree
+                && !entry.flags.assume_valid
                 && entry.mode & 0o170000 != 0o160000
             {
                 let display_path = util::workdir_to_current(&event.path);
@@ -3013,10 +3073,10 @@ fn changes_to_be_staged_split_with_index_inner(
         };
         let file_str = file_key.as_str();
         let stage0_entry = index.get(file_str, 0);
-        // ADR-SW-04 item 1: a skip-worktree entry is a sparse-checkout path —
-        // its worktree copy may legitimately be absent or stale, so neither
-        // shape is a change. add -u/-A and commit -a share this computation.
-        if stage0_entry.is_some_and(|entry| entry.flags.skip_worktree) {
+        // ADR-SW-04 item 1 & PLM-05/GAW-09: skip-worktree and assume-unchanged
+        // (`CE_VALID`) stage-0 entries are treated as clean against the working
+        // tree without hashing. add -u/-A and commit -a share this computation.
+        if stage0_entry.is_some_and(|entry| entry.flags.skip_worktree || entry.flags.assume_valid) {
             continue;
         }
         // Git's `has_symlink_leading_path`: a tracked path (including a nested

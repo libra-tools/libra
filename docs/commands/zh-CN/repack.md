@@ -6,7 +6,8 @@
 
 ```
 libra repack [-a|--all] [-A] [-d|--delete] [-l|--local] [-q|--quiet]
-             [--window <N>] [--depth <N>]
+             [--window <N>] [--depth <N>] [--cruft] [--cruft-expiration <APPROXIDATE>]
+             [-b|--write-bitmap-index]
 ```
 
 ## 说明
@@ -30,6 +31,9 @@ libra repack [-a|--all] [-A] [-d|--delete] [-l|--local] [-q|--quiet]
 | `-q`, `--quiet` | 抑制信息摘要。 |
 | `--window <N>` | delta 压缩窗口大小（默认：`pack.window`，再默认 10；`0` 禁用 delta）。 |
 | `--depth <N>` | 最大 delta 链深度（默认：`pack.depth`，再默认 50）。 |
+| `--cruft` | 将不可达对象打包至独立的 cruft pack 并生成配套的 `.mtimes` v1 边车文件（`PLM-08`）。 |
+| `--cruft-expiration <APPROXIDATE>` | 在 `--cruft` 模式下清理早于 `<APPROXIDATE>` 的不可达对象（`PLM-08`）。 |
+| `-b`, `--write-bitmap-index` | 随新 pack 一并写出 Git v1 可达性位图索引（`.bitmap`，需配合 `-a`、`-A` 或 `--cruft`；`PLM-08`）。 |
 
 带 `--json` / `--machine` 时，命令输出一个信封，其 `data` 对象包含 `pack`（新 pack 名称）、`objects_packed`、`loose_removed`、`packs_removed`，以及解析后的 `window` / `depth`。
 
@@ -40,7 +44,7 @@ libra repack [-a|--all] [-A] [-d|--delete] [-l|--local] [-q|--quiet]
 
 ## 兼容性
 
-这是 Git `git repack` 的聚焦子集。Libra 每次运行通过共享 writer 写出一个新 pack，支持 `--window`/`--depth` delta 调优（以及 `-a -d` 的冗余 *pack* 删除、`-A -d` 的不可达对象 loose 化与 `.keep` 保留）；geometric repacking（`--geometric`）与 bitmap 生成未实现。见 [`COMPATIBILITY.md`](../../../COMPATIBILITY.md)。
+这是 Git `git repack` 的聚焦子集。Libra 每次运行通过共享 writer 写出新 pack，支持 `--window`/`--depth` delta 调优（以及 `-a -d` 的冗余 *pack* 删除、`-A -d` 的不可达对象 loose 化与 `.keep` 保留；Wave AD `PLM-08` 新增 `--cruft`/`--cruft-expiration` `.mtimes` v1 与 `-b`/`--write-bitmap-index` `.bitmap` v1）；geometric repacking（`--geometric`）未实现。见 [`COMPATIBILITY.md`](../../../COMPATIBILITY.md)。
 
 ## 示例
 

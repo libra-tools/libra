@@ -2,7 +2,7 @@
 
 mod state;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
 };
@@ -75,6 +75,10 @@ pub enum ReplayResult {
     /// index/worktree already match the new parent (the merged tree is identical),
     /// so no mutation is needed. Carries the dropped commit's subject for reporting.
     BecameEmptyDropped { subject: String },
+    /// The tree merge succeeded for an interactive step (`reword`, `fixup -c`,
+    /// or final `squash`) that must run the message editor BEFORE the single
+    /// signing exit (`DEFER-SA-08`).
+    ReadyForMessageEdit { new_tree_id: ObjectHash },
 }
 
 /// Policy for a commit that *becomes* empty after replay (Git's `--empty`).
@@ -267,7 +271,7 @@ EXAMPLES:
 pub struct RebaseArgs {
     /// The upstream branch to rebase the current branch onto.
     /// This can be a branch name, commit hash, or other Git reference.
-    #[clap(required_unless_present_any = ["continue_rebase", "abort", "skip", "root", "edit_todo"])]
+    #[clap(required_unless_present_any = ["continue_rebase", "abort", "skip", "root", "edit_todo", "show_current_patch"])]
     pub upstream: Option<String>,
 
     #[cfg_attr(
@@ -286,7 +290,7 @@ pub struct RebaseArgs {
         not(doc),
         doc = " <upstream> (the replayed range is still <upstream>..HEAD)."
     )]
-    #[clap(long, value_name = "NEWBASE", conflicts_with_all = ["continue_rebase", "abort", "skip"])]
+    #[clap(long, value_name = "NEWBASE", conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"])]
     pub onto: Option<String>,
 
     #[cfg_attr(
@@ -297,26 +301,26 @@ pub struct RebaseArgs {
         not(doc),
         doc = " Check out <branch> before rebasing; defaults to the current branch."
     )]
-    #[clap(value_name = "BRANCH", conflicts_with_all = ["continue_rebase", "abort", "skip"])]
+    #[clap(value_name = "BRANCH", conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"])]
     pub branch: Option<String>,
 
     /// Continue an in-progress rebase after resolving conflicts
-    #[clap(long = "continue", conflicts_with_all = ["abort", "skip", "upstream"])]
+    #[clap(long = "continue", conflicts_with_all = ["abort", "skip", "upstream", "show_current_patch"])]
     pub continue_rebase: bool,
 
     /// Abort the current rebase and restore the original branch
-    #[clap(long, conflicts_with_all = ["continue_rebase", "skip", "upstream"])]
+    #[clap(long, conflicts_with_all = ["continue_rebase", "skip", "upstream", "show_current_patch"])]
     pub abort: bool,
 
     /// Skip the current commit and continue with the next
-    #[clap(long, conflicts_with_all = ["continue_rebase", "abort", "upstream"])]
+    #[clap(long, conflicts_with_all = ["continue_rebase", "abort", "upstream", "show_current_patch"])]
     pub skip: bool,
 
     /// Replay every commit from the root commit. The optional positional is
     /// `<branch>` (checked out first), not `<upstream>`. Combined with an
     /// `<upstream>` positional it is a usage error. Without `--onto` the root
     /// is replayed as a parentless commit; unchanged picks keep their hashes.
-    #[clap(long, conflicts_with_all = ["continue_rebase", "abort", "skip"])]
+    #[clap(long, conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"])]
     pub root: bool,
 
     /// Individually replay all rebased commits even if the current branch is
@@ -325,7 +329,7 @@ pub struct RebaseArgs {
     #[clap(
         short = 'f',
         long = "force-rebase",
-        conflicts_with_all = ["continue_rebase", "abort", "skip", "edit_todo"]
+        conflicts_with_all = ["continue_rebase", "abort", "skip", "edit_todo", "show_current_patch"]
     )]
     pub force_rebase: bool,
 
@@ -337,7 +341,7 @@ pub struct RebaseArgs {
     #[clap(
         long,
         overrides_with = "no_autosquash",
-        conflicts_with_all = ["continue_rebase", "abort", "skip"]
+        conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"]
     )]
     pub autosquash: bool,
 
@@ -347,28 +351,28 @@ pub struct RebaseArgs {
     #[clap(
         long = "no-autosquash",
         overrides_with = "autosquash",
-        conflicts_with_all = ["continue_rebase", "abort", "skip"]
+        conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"]
     )]
     pub no_autosquash: bool,
 
     /// Explicitly replay clean cherry-pick commits instead of dropping them
-    #[clap(long = "reapply-cherry-picks", conflicts_with_all = ["continue_rebase", "abort", "skip"])]
+    #[clap(long = "reapply-cherry-picks", conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"])]
     pub reapply_cherry_picks: bool,
 
     /// Automatically stash tracked working-tree and index changes before the
     /// rebase, then re-apply them after completion or abort. A conflicting
     /// re-apply is preserved in the normal stash list.
-    #[clap(long = "autostash", overrides_with = "no_autostash", conflicts_with_all = ["continue_rebase", "abort", "skip"])]
+    #[clap(long = "autostash", overrides_with = "no_autostash", conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"])]
     pub autostash: bool,
 
     /// Disable autostash. Last one wins when combined with `--autostash`.
-    #[clap(long = "no-autostash", overrides_with = "autostash", conflicts_with_all = ["continue_rebase", "abort", "skip"])]
+    #[clap(long = "no-autostash", overrides_with = "autostash", conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"])]
     pub no_autostash: bool,
 
     /// Run a shell command after each successfully replayed commit. Commands
     /// execute in a required workspace-write, network-denied Libra sandbox; a
     /// non-zero result stops the rebase and is retried by `--continue`.
-    #[clap(short = 'x', long = "exec", value_name = "cmd", action = clap::ArgAction::Append, conflicts_with_all = ["continue_rebase", "abort", "skip"])]
+    #[clap(short = 'x', long = "exec", value_name = "cmd", action = clap::ArgAction::Append, conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"])]
     pub exec: Vec<String>,
 
     /// Force the merge backend (Git's `--merge` / `-m`). Libra's rebase always
@@ -385,28 +389,68 @@ pub struct RebaseArgs {
     pub apply_backend: bool,
 
     /// Append a `Signed-off-by:` trailer to every replayed commit, using the
-    /// configured `user.name` / `user.email` (Git's `--signoff` / `-s`).
-    #[clap(short = 's', long = "signoff")]
+    /// configured `user.name` / `user.email` (Git's `--signoff`).
+    #[clap(long = "signoff")]
     pub signoff: bool,
+
+    /// Use the given merge strategy (`ort` or `recursive`).
+    #[clap(
+        short = 's',
+        long = "strategy",
+        value_name = "strategy",
+        conflicts_with_all = ["continue_rebase", "abort", "skip", "edit_todo", "show_current_patch"]
+    )]
+    pub strategy: Option<String>,
+
+    /// Pass a strategy-specific option through to the merge engine (`ours` or
+    /// `theirs`). May be given multiple times; the last value wins.
+    #[clap(
+        short = 'X',
+        long = "strategy-option",
+        value_name = "option",
+        action = clap::ArgAction::Append,
+        conflicts_with_all = ["continue_rebase", "abort", "skip", "edit_todo", "show_current_patch"]
+    )]
+    pub strategy_option: Vec<String>,
+
+    /// Recreate merge commits instead of flattening history (`no-rebase-cousins`
+    /// by default, or `rebase-cousins`).
+    #[clap(
+        short = 'r',
+        long = "rebase-merges",
+        value_name = "mode",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "no-rebase-cousins",
+        conflicts_with_all = ["continue_rebase", "abort", "skip", "edit_todo", "show_current_patch"]
+    )]
+    pub rebase_merges: Option<String>,
+
+    /// Show the current commit/patch in a paused rebase (`REBASE_HEAD`).
+    #[clap(
+        long = "show-current-patch",
+        conflicts_with_all = ["continue_rebase", "abort", "skip", "edit_todo", "upstream", "onto", "branch", "root", "interactive"]
+    )]
+    pub show_current_patch: bool,
 
     /// Update other local branches that point into the rewritten commit range.
     /// Branches checked out in any worktree are never moved.
-    #[clap(long = "update-refs", overrides_with = "no_update_refs", conflicts_with_all = ["continue_rebase", "abort", "skip"])]
+    #[clap(long = "update-refs", overrides_with = "no_update_refs", conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"])]
     pub update_refs: bool,
 
     /// Disable automatic branch updates. Last one wins with `--update-refs`.
-    #[clap(long = "no-update-refs", overrides_with = "update_refs", conflicts_with_all = ["continue_rebase", "abort", "skip"])]
+    #[clap(long = "no-update-refs", overrides_with = "update_refs", conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"])]
     pub no_update_refs: bool,
 
     /// Use the upstream reflog to find the point where the rebased branch
     /// forked, falling back to the ordinary merge base when no reflog tip is an
     /// ancestor of HEAD.
-    #[clap(long = "fork-point", overrides_with = "no_fork_point", conflicts_with_all = ["continue_rebase", "abort", "skip"])]
+    #[clap(long = "fork-point", overrides_with = "no_fork_point", conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"])]
     pub fork_point: bool,
 
     /// Use the ordinary merge base even when `--fork-point` was specified
     /// earlier. Last one wins.
-    #[clap(long = "no-fork-point", overrides_with = "fork_point", conflicts_with_all = ["continue_rebase", "abort", "skip"])]
+    #[clap(long = "no-fork-point", overrides_with = "fork_point", conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"])]
     pub no_fork_point: bool,
 
     /// Auto-stage rerere-replayed resolutions for this rebase, overriding
@@ -453,7 +497,7 @@ pub struct RebaseArgs {
     /// Rewrite remaining commands of an in-progress interactive rebase.
     #[clap(
         long = "edit-todo",
-        conflicts_with_all = ["continue_rebase", "abort", "skip"]
+        conflicts_with_all = ["continue_rebase", "abort", "skip", "show_current_patch"]
     )]
     pub edit_todo: bool,
 }
@@ -914,21 +958,26 @@ pub async fn execute_safe(args: RebaseArgs, output: &OutputConfig) -> CliResult<
         .with_hint("drop --apply (the merge backend is the default), or use 'git rebase --apply'"));
     }
 
+    let is_control_action = args.continue_rebase
+        || args.abort
+        || args.skip
+        || args.edit_todo
+        || args.show_current_patch;
+
     // Refuse to start a NEW rebase while a cherry-pick sequence is in progress
-    // (rebase's own --continue/--abort/--skip operate on rebase state, not
-    // cherry-pick, so they are exempt from this guard).
-    if !(args.continue_rebase || args.abort || args.skip || args.edit_todo) {
+    // (rebase's own --continue/--abort/--skip/--edit-todo/--show-current-patch
+    // operate on rebase state, not cherry-pick, so they are exempt).
+    if !is_control_action {
         crate::internal::sequencer::ensure_none_in_progress(
             crate::internal::sequencer::SequenceKind::Rebase,
         )
         .await?;
     }
 
-    // For --continue, --abort, --skip: verify that a rebase is actually in
-    // progress before delegating to typed runners.  This ensures
-    // a non-zero exit code (128) is returned when there is nothing to do,
-    // matching the behaviour of `git rebase --abort` / `--continue` / `--skip`.
-    if args.continue_rebase || args.abort || args.skip || args.edit_todo {
+    // For control actions: verify that a rebase is actually in progress before
+    // delegating to typed runners. This ensures exit code 128 when idle,
+    // matching `git rebase --abort` / `--continue` / `--skip` / `--show-current-patch`.
+    if is_control_action {
         match RebaseState::is_in_progress().await {
             Ok(true) => { /* rebase in progress – proceed */ }
             Ok(false) => {
@@ -938,6 +987,8 @@ pub async fn execute_safe(args: RebaseArgs, output: &OutputConfig) -> CliResult<
                     "skip"
                 } else if args.edit_todo {
                     "edit-todo"
+                } else if args.show_current_patch {
+                    "show-current-patch"
                 } else {
                     "continue"
                 };
@@ -975,9 +1026,15 @@ pub async fn execute_safe(args: RebaseArgs, output: &OutputConfig) -> CliResult<
 
     let start_spec = rebase_start_spec(&args)?;
     preflight_rebase(&args, &start_spec).await?;
-    // Validate `--empty` before any dispatch (start or sequencer control) so a bad
-    // mode fails fast (exit 129) rather than slipping through.
+    // Validate `--empty`, `-s`/`--strategy`, `-X`/`--strategy-option`, and
+    // `-r`/`--rebase-merges` fail-fast (exit 129) before any dispatch.
     let empty_mode = resolve_rebase_empty_mode(&args)?;
+    let _strategy = resolve_rebase_strategy(&args)?;
+    let _strategy_option = resolve_rebase_strategy_option(&args)?;
+    let rebase_merges_mode = resolve_rebase_merges_mode(&args)?;
+    if args.show_current_patch {
+        return run_rebase_show_current_patch(output).await;
+    }
     if args.abort {
         let result = run_rebase_abort().await.map_err(CliError::from)?;
         return render_rebase_output(&result, output);
@@ -1003,7 +1060,10 @@ pub async fn execute_safe(args: RebaseArgs, output: &OutputConfig) -> CliResult<
         ));
     }
     if args.interactive {
-        return run_rebase_interactive_hidden(&start_spec, &args, output).await;
+        return run_rebase_interactive_hidden(&start_spec, &args, empty_mode, output).await;
+    }
+    if rebase_merges_mode.is_some() {
+        return run_rebase_merges_non_interactive(&start_spec, &args, empty_mode, output).await;
     }
     if start_spec.root || start_spec.upstream.is_some() {
         let hook_upstream = start_spec.upstream.as_deref().unwrap_or("--root");
@@ -1061,6 +1121,148 @@ pub async fn execute_safe(args: RebaseArgs, output: &OutputConfig) -> CliResult<
     Ok(())
 }
 
+/// Show the patch of the commit currently stopped during a rebase (`REBASE_HEAD`),
+/// delegating directly to `libra show <oid>` so output matches `git rebase --show-current-patch`.
+async fn run_rebase_show_current_patch(output: &OutputConfig) -> CliResult<()> {
+    let state = RebaseState::load()
+        .await
+        .map_err(|error| CliError::from(RebaseError::StateLoad(error)))?;
+    let aux = RebaseAuxState::load_optional().map_err(CliError::from)?;
+    let target_oid = state.stopped_sha.or_else(|| {
+        if aux.as_ref().and_then(|a| a.interactive_stop.as_deref()) == Some("edit") {
+            Some(state.done.last().copied().unwrap_or(state.current_head))
+        } else {
+            None
+        }
+    });
+    let Some(oid) = target_oid else {
+        return Err(CliError::fatal("no rebase patch available")
+            .with_stable_code(StableErrorCode::RepoStateInvalid)
+            .with_hint(
+                "there is no stopped commit patch to display for the current rebase state.",
+            ));
+    };
+    let show_args = crate::command::show::ShowArgs::try_parse_from(["show", &oid.to_string()])
+        .map_err(|error| {
+            CliError::fatal(format!("failed to prepare show arguments: {error}"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
+    crate::command::show::execute_safe(show_args, output).await
+}
+
+/// Non-interactive `-r`/`--rebase-merges` start: generates the merge-preserving
+/// instruction graph without opening a sequence editor and drives it through
+/// the unified sequencer.
+async fn run_rebase_merges_non_interactive(
+    spec: &RebaseStartSpec,
+    args: &RebaseArgs,
+    empty_mode: RebaseEmptyMode,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    let plan = collect_interactive_todo_plan(spec, args)
+        .await
+        .map_err(CliError::from)?;
+
+    // Fast-forward / already-up-to-date / empty-range cases delegate cleanly to
+    // the standard start path so branch ref fast-forward and up-to-date status
+    // match Git.
+    let should_shortcut = (!spec.root
+        && spec.onto.is_none()
+        && plan.base_id.is_some()
+        && plan.base_id == plan.upstream_id
+        && !args.force_rebase
+        && !args.autosquash)
+        || plan
+            .merge_lines
+            .as_ref()
+            .is_none_or(|lines| lines.is_empty());
+    if should_shortcut {
+        let hook_upstream = spec.upstream.as_deref().unwrap_or("--root");
+        run_pre_rebase_hook(hook_upstream, spec.branch.as_deref(), output)
+            .await
+            .map_err(CliError::from)?;
+        prepare_rebase_aux(args).await.map_err(CliError::from)?;
+        let start_result = async {
+            if let Some(branch) = spec.branch.as_deref() {
+                switch_to_rebase_branch(branch, output).await?;
+            }
+            run_rebase_start(
+                spec.upstream.as_deref(),
+                spec.onto.as_deref(),
+                args.autosquash,
+                args.no_keep_empty,
+                empty_mode,
+                args.fork_point,
+                spec.root,
+                args.force_rebase,
+                output,
+            )
+            .await
+            .map_err(CliError::from)
+        }
+        .await;
+        let in_progress = RebaseState::is_in_progress()
+            .await
+            .map_err(|detail| CliError::from(RebaseError::StateCheck(detail)))?;
+        if !in_progress {
+            resolve_rebase_autostash().await.map_err(CliError::from)?;
+            RebaseAuxState::cleanup().map_err(CliError::from)?;
+        }
+        let result = start_result?;
+        return render_rebase_output(&result, output);
+    }
+
+    let text = generate_interactive_todo_text(&plan, args)
+        .await
+        .map_err(CliError::from)?;
+    let parsed = rebase_todo::parse_todo(&text)
+        .map_err(|error| CliError::from(RebaseError::InteractiveTodoParse(error)))?;
+    if parsed.is_empty() {
+        return Err(CliError::from(RebaseError::InteractiveNothingToDo));
+    }
+
+    let hook_upstream = spec.upstream.as_deref().unwrap_or("--root");
+    run_pre_rebase_hook(hook_upstream, spec.branch.as_deref(), output)
+        .await
+        .map_err(CliError::from)?;
+    preflight_rebase_gitlinks(
+        spec.upstream.as_deref(),
+        spec.onto.as_deref(),
+        spec.branch.as_deref(),
+        args.fork_point,
+        args.no_keep_empty,
+        spec.root,
+    )
+    .await
+    .map_err(CliError::from)?;
+
+    prepare_interactive_start_aux(args)
+        .await
+        .map_err(CliError::from)?;
+    persist_interactive_aux(parsed, None, None, Some(interactive_known_from_plan(&plan)))
+        .map_err(CliError::from)?;
+
+    let start_result = async {
+        if let Some(branch) = spec.branch.as_deref() {
+            switch_to_rebase_branch(branch, output)
+                .await
+                .map_err(|err| RebaseError::BranchSwitch(Box::new(err)))?;
+        }
+        run_interactive_replay(&plan, spec, empty_mode, output).await
+    }
+    .await;
+
+    let in_progress = RebaseState::is_in_progress()
+        .await
+        .map_err(|detail| CliError::from(RebaseError::StateCheck(detail)))?;
+    if !in_progress {
+        resolve_rebase_autostash().await.map_err(CliError::from)?;
+        RebaseAuxState::cleanup().map_err(CliError::from)?;
+    }
+    let result = start_result.map_err(CliError::from)?;
+    render_rebase_output(&result, output)
+}
+
 /// HF-28 / PL-13: non-rendering interactive rebase core (todo generation,
 /// sequence editor invocation, validation, and replay). `rebase -i` renders
 /// the returned [`RebaseOutput`] itself; `pull --rebase=interactive` wraps the
@@ -1069,6 +1271,7 @@ pub async fn execute_safe(args: RebaseArgs, output: &OutputConfig) -> CliResult<
 async fn run_rebase_interactive_core(
     spec: &RebaseStartSpec,
     args: &RebaseArgs,
+    empty_mode: RebaseEmptyMode,
     output: &OutputConfig,
     suppress_editor_output: bool,
 ) -> Result<RebaseOutput, RebaseError> {
@@ -1076,7 +1279,7 @@ async fn run_rebase_interactive_core(
         return Err(RebaseError::NoSequenceEditor);
     };
 
-    let plan = collect_interactive_todo_plan(spec).await?;
+    let plan = collect_interactive_todo_plan(spec, args).await?;
     let text = generate_interactive_todo_text(&plan, args).await?;
 
     let path = interactive_todo_path();
@@ -1099,7 +1302,7 @@ async fn run_rebase_interactive_core(
     let parsed = match rebase_todo::parse_todo(&edited) {
         Ok(instructions) => instructions,
         Err(error) => {
-            persist_interactive_parse_failure(&plan, spec, &error, &edited).await?;
+            persist_interactive_parse_failure(&plan, spec, empty_mode, &error, &edited).await?;
             return Err(RebaseError::InteractiveTodoParse(error));
         }
     };
@@ -1132,7 +1335,7 @@ async fn run_rebase_interactive_core(
                 .await
                 .map_err(|err| RebaseError::BranchSwitch(Box::new(err)))?;
         }
-        run_interactive_replay(&plan, spec, output).await
+        run_interactive_replay(&plan, spec, empty_mode, output).await
     }
     .await;
 
@@ -1150,9 +1353,10 @@ async fn run_rebase_interactive_core(
 async fn run_rebase_interactive_hidden(
     spec: &RebaseStartSpec,
     args: &RebaseArgs,
+    empty_mode: RebaseEmptyMode,
     output: &OutputConfig,
 ) -> CliResult<()> {
-    let result = run_rebase_interactive_core(spec, args, output, false)
+    let result = run_rebase_interactive_core(spec, args, empty_mode, output, false)
         .await
         .map_err(CliError::from)?;
     render_rebase_output(&result, output)
@@ -1220,6 +1424,13 @@ async fn run_rebase_edit_todo(output: &OutputConfig) -> CliResult<()> {
         Ok(instructions) => {
             persist_interactive_aux(instructions, None, None, None).map_err(CliError::from)?;
             clear_interactive_stop().map_err(CliError::from)?;
+            if let Some(mut aux) = RebaseAuxState::load_optional().map_err(CliError::from)?
+                && (aux.pending_merge.is_some() || aux.pending_rewrite.is_some())
+            {
+                aux.pending_merge = None;
+                aux.pending_rewrite = None;
+                aux.save().map_err(CliError::from)?;
+            }
             if state.stopped_sha.is_some() {
                 restore_current_head_tree(&state).map_err(CliError::from)?;
             }
@@ -1303,10 +1514,13 @@ impl Drop for InteractiveTodoBufferGuard {
 struct InteractiveTodoPlan {
     onto_id: ObjectHash,
     head_id: ObjectHash,
+    upstream_id: Option<ObjectHash>,
+    base_id: Option<ObjectHash>,
     onto_abbrev: String,
     head_abbrev: String,
     picks: Vec<rebase_todo::TodoRenderCommit>,
     commits: Vec<ObjectHash>,
+    merge_lines: Option<Vec<String>>,
 }
 
 const INTERACTIVE_TODO_MARKER: &str = "interactive";
@@ -1386,7 +1600,14 @@ fn interactive_replay_items(
             }
             rebase_todo::TodoInstruction::Drop { .. }
             | rebase_todo::TodoInstruction::Exec { .. }
-            | rebase_todo::TodoInstruction::Break => {}
+            | rebase_todo::TodoInstruction::Break
+            | rebase_todo::TodoInstruction::Label { .. }
+            | rebase_todo::TodoInstruction::Reset { .. } => {}
+            rebase_todo::TodoInstruction::Merge { commit, .. } => {
+                if let Some(commit) = commit {
+                    let _ = resolve_todo_commit(commit, known)?;
+                }
+            }
             rebase_todo::TodoInstruction::Edit { commit } => {
                 out.push((resolve_todo_commit(commit, known)?, RebaseTodoAction::Edit));
             }
@@ -1466,63 +1687,6 @@ fn interactive_replay_error_to_cli(error: InteractiveReplayError) -> CliError {
     }
 }
 
-async fn edit_interactive_commit_message(commit_id: ObjectHash) -> Result<ObjectHash, RebaseError> {
-    let commit: Commit = load_object(&commit_id).map_err(|error| RebaseError::CommitLoad {
-        commit: commit_id.to_string(),
-        detail: error.to_string(),
-    })?;
-    let Some(editor_cmd) = editor::resolve_editor().await else {
-        return Ok(commit_id);
-    };
-    let path = util::request_worktree_gitdir_strict().join("COMMIT_EDITMSG");
-    let (clean, _) = parse_commit_msg(&commit.message);
-    let edited = match editor::edit_message_with_options(
-        &path,
-        clean,
-        &editor_cmd,
-        true,
-        &editor::EditorLaunchOptions {
-            suppress_output: crate::utils::output::structured_output_active(),
-            ..Default::default()
-        },
-    )
-    .await
-    {
-        Ok(body) => body,
-        Err(editor::EditorError::Aborted { .. }) => {
-            return Err(RebaseError::InteractiveTodoHalted(
-                "commit message editor exited without saving".to_string(),
-            ));
-        }
-        Err(error) => return Err(RebaseError::Finalize(error.to_string())),
-    };
-    let trimmed = edited.trim();
-    if trimmed.is_empty() {
-        return Err(RebaseError::InteractiveTodoHalted(
-            "empty commit message after reword".to_string(),
-        ));
-    }
-    if trimmed == clean.trim() {
-        return Ok(commit_id);
-    }
-    let (committer, _) = crate::command::commit::create_committer_signature()
-        .await
-        .map_err(|error| RebaseError::IdentityMissing(error.to_string()))?;
-    let new_commit = finalize_replayed_commit(UnsignedReplayContent {
-        author: commit.author.clone(),
-        committer,
-        tree_id: commit.tree_id,
-        parents: commit.parent_commit_ids.clone(),
-        message: trimmed.to_string(),
-        source_oid: None,
-    })
-    .await
-    .map_err(|error| RebaseError::Finalize(error.into_detail()))?;
-    save_object(&new_commit, &new_commit.id)
-        .map_err(|error| RebaseError::CommitSave(error.to_string()))?;
-    Ok(new_commit.id)
-}
-
 fn persist_interactive_aux(
     todo_instructions: Vec<rebase_todo::TodoInstruction>,
     parse_error: Option<String>,
@@ -1580,6 +1744,13 @@ async fn generate_interactive_todo_text(
     plan: &InteractiveTodoPlan,
     args: &RebaseArgs,
 ) -> Result<String, RebaseError> {
+    if let Some(merge_lines) = &plan.merge_lines {
+        return Ok(rebase_todo::render_todo_with_commands_for_merges(
+            merge_lines,
+            &plan.onto_abbrev,
+            &plan.head_abbrev,
+        ));
+    }
     let autosquash = interactive_autosquash_enabled(args).await?;
     if !autosquash && args.exec.is_empty() {
         return Ok(rebase_todo::render_todo(
@@ -1602,11 +1773,15 @@ async fn generate_interactive_todo_text(
     };
     let mut commands = Vec::new();
     for item in items {
+        let mut subject = commit_subject_lossy(&item.commit, false);
+        if commit_starts_empty(&item.commit).await {
+            subject.push_str(" # empty");
+        }
         commands.push(format!(
             "{} {} # {}",
             generated_todo_action_token(item.action),
             short_object_id(&item.commit),
-            commit_subject_lossy(&item.commit, false)
+            subject
         ));
         for command in &args.exec {
             commands.push(format!("exec {command}"));
@@ -1620,9 +1795,20 @@ async fn generate_interactive_todo_text(
 }
 
 async fn prepare_interactive_start_aux(args: &RebaseArgs) -> Result<(), RebaseError> {
+    validate_exec_commands(&args.exec)?;
     recover_stale_rebase_aux().await?;
+    let signoff = if args.signoff {
+        Some(signoff_trailer().await?)
+    } else {
+        None
+    };
     let mut aux = RebaseAuxState {
         rerere_autoupdate: rerere_autoupdate_override(args),
+        signoff,
+        force_rebase: args.force_rebase,
+        strategy: args.strategy.clone(),
+        strategy_option: last_strategy_option_str(&args.strategy_option),
+        rebase_merges: args.rebase_merges.clone(),
         ..Default::default()
     };
     if args.autostash {
@@ -1648,6 +1834,7 @@ async fn prepare_interactive_start_aux(args: &RebaseArgs) -> Result<(), RebaseEr
 async fn persist_interactive_parse_failure(
     plan: &InteractiveTodoPlan,
     spec: &RebaseStartSpec,
+    empty_mode: RebaseEmptyMode,
     error: &rebase_todo::TodoParseError,
     edited: &str,
 ) -> Result<(), RebaseError> {
@@ -1657,16 +1844,17 @@ async fn persist_interactive_parse_failure(
         Some(edited.to_string()),
         Some(interactive_known_from_plan(plan)),
     )?;
-    claim_interactive_onto(plan, spec, Vec::new()).await?;
+    claim_interactive_onto(plan, spec, Vec::new(), empty_mode).await?;
     Ok(())
 }
 
 async fn run_interactive_replay(
     plan: &InteractiveTodoPlan,
     spec: &RebaseStartSpec,
+    empty_mode: RebaseEmptyMode,
     output: &OutputConfig,
 ) -> Result<RebaseOutput, RebaseError> {
-    let mut state = claim_interactive_onto(plan, spec, Vec::new()).await?;
+    let mut state = claim_interactive_onto(plan, spec, Vec::new(), empty_mode).await?;
     let landing_display = spec
         .onto
         .as_deref()
@@ -1861,7 +2049,10 @@ fn instruction_to_replay_item(
         }
         rebase_todo::TodoInstruction::Drop { .. }
         | rebase_todo::TodoInstruction::Exec { .. }
-        | rebase_todo::TodoInstruction::Break => Ok(None),
+        | rebase_todo::TodoInstruction::Break
+        | rebase_todo::TodoInstruction::Label { .. }
+        | rebase_todo::TodoInstruction::Reset { .. }
+        | rebase_todo::TodoInstruction::Merge { .. } => Ok(None),
     }
 }
 
@@ -1876,7 +2067,11 @@ async fn load_next_replay_segment(state: &mut RebaseState) -> Result<bool, Rebas
     for instruction in &aux.todo_instructions {
         match instruction {
             rebase_todo::TodoInstruction::Drop { .. } => {}
-            rebase_todo::TodoInstruction::Break | rebase_todo::TodoInstruction::Exec { .. } => {
+            rebase_todo::TodoInstruction::Break
+            | rebase_todo::TodoInstruction::Exec { .. }
+            | rebase_todo::TodoInstruction::Label { .. }
+            | rebase_todo::TodoInstruction::Reset { .. }
+            | rebase_todo::TodoInstruction::Merge { .. } => {
                 break;
             }
             other => {
@@ -1975,6 +2170,337 @@ async fn run_interactive_exec(state: &mut RebaseState, command: &str) -> Result<
     Ok(())
 }
 
+async fn resolve_rebase_label_or_commit(
+    token: &str,
+    state: &RebaseState,
+    aux: &RebaseAuxState,
+) -> Result<ObjectHash, RebaseError> {
+    let trimmed = token.trim();
+    if let Some(oid_str) = aux.labels.get(trimmed) {
+        return crate::internal::object_format::parse_repo_oid(oid_str).map_err(|error| {
+            RebaseError::AuxStateLoad {
+                path: RebaseAuxState::path().display().to_string(),
+                detail: format!("invalid commit id '{oid_str}' for label '{trimmed}': {error}"),
+            }
+        });
+    }
+    if trimmed == "onto" {
+        return Ok(state.onto);
+    }
+    let known = interactive_known_hashes(aux);
+    if let Ok(oid) = resolve_todo_commit(trimmed, &known) {
+        return Ok(oid);
+    }
+    resolve_branch_or_commit(trimmed).await.map_err(|detail| {
+        RebaseError::InteractiveTodoHalted(format!(
+            "could not resolve '{trimmed}' in rebase todo: {detail}"
+        ))
+    })
+}
+
+async fn run_interactive_label(state: &RebaseState, name: &str) -> Result<(), RebaseError> {
+    let Some(mut aux) = RebaseAuxState::load_optional()? else {
+        return Ok(());
+    };
+    aux.labels
+        .insert(name.to_string(), state.current_head.to_string());
+    aux.save()
+}
+
+async fn run_interactive_reset(state: &mut RebaseState, label: &str) -> Result<(), RebaseError> {
+    let aux = RebaseAuxState::load_optional()?.unwrap_or_default();
+    let target = resolve_rebase_label_or_commit(label, state, &aux).await?;
+    state.current_head = target;
+    update_detached_head_auto(target).await?;
+    restore_current_head_tree(state)?;
+    state.save().await.map_err(RebaseError::StateSave)
+}
+
+async fn edit_rebase_message_text(initial: &str) -> Result<String, RebaseError> {
+    let Some(editor_cmd) = editor::resolve_editor().await else {
+        return Ok(initial.trim().to_string());
+    };
+    let path = util::request_worktree_gitdir_strict().join("COMMIT_EDITMSG");
+    let edited = match editor::edit_message_with_options(
+        &path,
+        initial,
+        &editor_cmd,
+        true,
+        &editor::EditorLaunchOptions {
+            suppress_output: crate::utils::output::structured_output_active(),
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(editor::EditorError::Aborted { .. }) => {
+            return Err(RebaseError::InteractiveTodoHalted(
+                "commit message editor exited without saving".to_string(),
+            ));
+        }
+        Err(error) => return Err(RebaseError::Finalize(error.to_string())),
+    };
+    let trimmed = edited.trim();
+    if trimmed.is_empty() {
+        return Err(RebaseError::InteractiveTodoHalted(
+            "empty commit message after reword".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn run_interactive_merge(
+    state: &mut RebaseState,
+    commit: Option<&str>,
+    reword: bool,
+    label: &str,
+    oneline: Option<&str>,
+) -> Result<RebaseAppliedCommitOutput, RebaseError> {
+    let aux = RebaseAuxState::load_optional()?.unwrap_or_default();
+    let mut parents = vec![state.current_head];
+    for tok in label.split_whitespace() {
+        let parent_oid = resolve_rebase_label_or_commit(tok, state, &aux).await?;
+        parents.push(parent_oid);
+    }
+    if parents.len() < 2 {
+        return Err(RebaseError::InteractiveTodoHalted(format!(
+            "merge instruction '{label}' did not specify a commit to merge"
+        )));
+    }
+
+    let orig_commit: Option<Commit> = match commit {
+        Some(abbrev) => {
+            let oid = resolve_rebase_label_or_commit(abbrev, state, &aux).await?;
+            let loaded: Commit = load_object(&oid).map_err(|error| RebaseError::CommitLoad {
+                commit: oid.to_string(),
+                detail: error.to_string(),
+            })?;
+            Some(loaded)
+        }
+        None => None,
+    };
+
+    let force_rebase = persisted_force_rebase()?;
+    let signoff = persisted_signoff()?;
+    let previous_tip = state.current_head;
+
+    if !force_rebase
+        && !reword
+        && signoff.is_none()
+        && let Some(orig) = &orig_commit
+        && orig.parent_commit_ids == parents
+    {
+        state.current_head = orig.id;
+        state.done.push(orig.id);
+        update_detached_head_auto(orig.id).await?;
+        restore_current_head_tree(state)?;
+        state.save().await.map_err(RebaseError::StateSave)?;
+        record_rebase_rewrite(orig.id, previous_tip, orig.id, false)?;
+        consume_front_interactive_instruction()?;
+        return Ok(RebaseAppliedCommitOutput {
+            original_commit: orig.id.to_string(),
+            commit: orig.id.to_string(),
+            subject: commit_subject_from_message(&orig.message),
+        });
+    }
+
+    let mut message = if let Some(orig) = &orig_commit {
+        parse_commit_msg(&orig.message).0.trim().to_string()
+    } else if let Some(oneline) = oneline {
+        oneline.trim().to_string()
+    } else {
+        format!("Merge '{label}'")
+    };
+    if let Some(line) = signoff.as_deref() {
+        message = crate::command::commit::append_trailers(&message, &[line.to_string()]);
+    }
+    let author_from_oid = orig_commit.as_ref().map(|c| c.id);
+    let stopped_ref = author_from_oid.unwrap_or(parents[1]);
+    let subject = commit_subject_from_message(&message);
+
+    // Three-way merge `ours = parents[0]` with `theirs = parents[1]` (and fold
+    // any additional octopus parents onto the intermediate tree).
+    let strategy_option = persisted_strategy_option()?;
+    let rerere_autoupdate = persisted_rerere_autoupdate()?;
+    let mut current_ours_commit: Commit =
+        load_object(&parents[0]).map_err(|error| RebaseError::CommitLoad {
+            commit: parents[0].to_string(),
+            detail: error.to_string(),
+        })?;
+    let mut merged_tree_id = current_ours_commit.tree_id;
+    for their_parent in &parents[1..] {
+        let their_commit: Commit =
+            load_object(their_parent).map_err(|error| RebaseError::CommitLoad {
+                commit: their_parent.to_string(),
+                detail: error.to_string(),
+            })?;
+        let base_ids =
+            crate::internal::merge_base::merge_bases(&current_ours_commit.id, &their_commit.id)
+                .map_err(|error| RebaseError::CommitLoad {
+                    commit: current_ours_commit.id.to_string(),
+                    detail: format!("computing merge base for merge instruction: {error}"),
+                })?;
+        let mut base_commits = Vec::with_capacity(base_ids.len());
+        for base_id in base_ids {
+            let base: Commit = load_object(&base_id).map_err(|error| RebaseError::CommitLoad {
+                commit: base_id.to_string(),
+                detail: error.to_string(),
+            })?;
+            base_commits.push(base);
+        }
+        match merge_trees_for_rebase(
+            &base_commits,
+            &current_ours_commit,
+            &their_commit,
+            strategy_option,
+        )
+        .await
+        {
+            Ok(merge::RebaseTreeMergeOutcome::Clean { tree_id }) => {
+                merged_tree_id = tree_id;
+                current_ours_commit.tree_id = tree_id;
+            }
+            Ok(merge::RebaseTreeMergeOutcome::Conflicted { paths }) => {
+                if let Err(error) = crate::command::rerere::auto_update(rerere_autoupdate).await {
+                    tracing::warn!(
+                        "rerere auto-update after rebase merge conflict failed: {error}"
+                    );
+                }
+                let mut aux_save = RebaseAuxState::load_optional()?.unwrap_or_default();
+                aux_save.pending_merge = Some(PendingRebaseMerge {
+                    original_commit: author_from_oid.map(|id| id.to_string()),
+                    parents: parents.iter().map(ToString::to_string).collect(),
+                    message,
+                    author_from_oid: author_from_oid.map(|id| id.to_string()),
+                    reword,
+                    message_edited: false,
+                    previous_tip: previous_tip.to_string(),
+                });
+                aux_save.save()?;
+                state.stopped_sha = Some(stopped_ref);
+                state.save().await.map_err(RebaseError::StateSave)?;
+                return Err(RebaseError::ReplayConflict {
+                    commit: stopped_ref.to_string(),
+                    subject,
+                    paths,
+                    message: None,
+                });
+            }
+            Err(error) => {
+                state.stopped_sha = Some(stopped_ref);
+                state.save().await.map_err(RebaseError::StateSave)?;
+                return Err(RebaseError::ReplayInternal {
+                    commit: stopped_ref.to_string(),
+                    subject,
+                    kind: ReplayErrorKind::MergeEngine,
+                    detail: error.to_string(),
+                });
+            }
+        }
+    }
+
+    let message_edited = if reword {
+        message = edit_rebase_message_text(&message).await?;
+        true
+    } else {
+        false
+    };
+
+    let (committer, _) = crate::command::commit::create_committer_signature()
+        .await
+        .map_err(|error| RebaseError::IdentityMissing(error.to_string()))?;
+    let author = match &orig_commit {
+        Some(orig) => orig.author.clone(),
+        None => committer.clone(),
+    };
+    let new_commit = match finalize_replayed_commit(UnsignedReplayContent {
+        author,
+        committer,
+        tree_id: merged_tree_id,
+        parents: parents.clone(),
+        message: message.clone(),
+        source_oid: author_from_oid,
+    })
+    .await
+    {
+        Ok(commit) => commit,
+        Err(ReplayCommitError::Identity(detail)) => {
+            return Err(RebaseError::IdentityMissing(detail));
+        }
+        Err(ReplayCommitError::ObjectLoad(detail)) => {
+            return Err(RebaseError::CommitLoad {
+                commit: stopped_ref.to_string(),
+                detail,
+            });
+        }
+        Err(ReplayCommitError::Signing(detail)) => {
+            let index_file = path::index();
+            let current_index = git_internal::internal::index::Index::load(&index_file)
+                .map_err(|error| RebaseError::IndexLoad(error.to_string()))?;
+            if let Err(ReplayResult::Internal { kind, detail: err }) =
+                restore_replay_index_and_workdir(&current_index, &index_file, &merged_tree_id)
+            {
+                return Err(RebaseError::ReplayInternal {
+                    commit: stopped_ref.to_string(),
+                    subject,
+                    kind,
+                    detail: err,
+                });
+            }
+            let mut aux_save = RebaseAuxState::load_optional()?.unwrap_or_default();
+            aux_save.pending_merge = Some(PendingRebaseMerge {
+                original_commit: author_from_oid.map(|id| id.to_string()),
+                parents: parents.iter().map(ToString::to_string).collect(),
+                message,
+                author_from_oid: author_from_oid.map(|id| id.to_string()),
+                reword,
+                message_edited,
+                previous_tip: previous_tip.to_string(),
+            });
+            aux_save.save()?;
+            state.stopped_sha = Some(stopped_ref);
+            state.save().await.map_err(RebaseError::StateSave)?;
+            return Err(RebaseError::ReplayInternal {
+                commit: stopped_ref.to_string(),
+                subject,
+                kind: ReplayErrorKind::Sign,
+                detail,
+            });
+        }
+    };
+
+    save_object(&new_commit, &new_commit.id)
+        .map_err(|error| RebaseError::CommitSave(error.to_string()))?;
+    let index_file = path::index();
+    let current_index = git_internal::internal::index::Index::load(&index_file)
+        .map_err(|error| RebaseError::IndexLoad(error.to_string()))?;
+    if let Err(ReplayResult::Internal { kind, detail }) =
+        restore_replay_index_and_workdir(&current_index, &index_file, &merged_tree_id)
+    {
+        return Err(RebaseError::ReplayInternal {
+            commit: stopped_ref.to_string(),
+            subject,
+            kind,
+            detail,
+        });
+    }
+    state.current_head = new_commit.id;
+    state.done.push(stopped_ref);
+    state.stopped_sha = None;
+    update_detached_head_auto(new_commit.id).await?;
+    state.save().await.map_err(RebaseError::StateSave)?;
+    if let Some(orig) = author_from_oid {
+        record_rebase_rewrite(orig, previous_tip, new_commit.id, false)?;
+    }
+    consume_front_interactive_instruction()?;
+    Ok(RebaseAppliedCommitOutput {
+        original_commit: stopped_ref.to_string(),
+        commit: new_commit.id.to_string(),
+        subject: commit_subject_from_message(&new_commit.message),
+    })
+}
+
 async fn drive_interactive(
     state: &mut RebaseState,
     branch_name: &str,
@@ -1982,6 +2508,7 @@ async fn drive_interactive(
     output: &OutputConfig,
 ) -> Result<InteractiveDriveOutcome, RebaseError> {
     let mut summary = RebaseReplaySummary::default();
+    let force_rebase = persisted_force_rebase()?;
     loop {
         consume_leading_interactive_drops()?;
         if !state.todo.is_empty() {
@@ -1990,8 +2517,15 @@ async fn drive_interactive(
                 .back()
                 .copied()
                 .is_some_and(|action| action == RebaseTodoAction::Edit);
-            let replay =
-                continue_replay(state, branch_name, onto_display, false, false, output).await?;
+            let replay = continue_replay(
+                state,
+                branch_name,
+                onto_display,
+                false,
+                force_rebase,
+                output,
+            )
+            .await?;
             summary.applied_commits.extend(replay.applied_commits);
             summary.dropped_commits.extend(replay.dropped_commits);
             if !RebaseState::is_in_progress()
@@ -2041,6 +2575,30 @@ async fn drive_interactive(
                         return Err(error);
                     }
                 }
+            }
+            Some(rebase_todo::TodoInstruction::Label { name }) => {
+                run_interactive_label(state, &name).await?;
+                consume_front_interactive_instruction()?;
+            }
+            Some(rebase_todo::TodoInstruction::Reset { label }) => {
+                run_interactive_reset(state, &label).await?;
+                consume_front_interactive_instruction()?;
+            }
+            Some(rebase_todo::TodoInstruction::Merge {
+                commit,
+                reword,
+                label,
+                oneline,
+            }) => {
+                let applied = run_interactive_merge(
+                    state,
+                    commit.as_deref(),
+                    reword,
+                    &label,
+                    oneline.as_deref(),
+                )
+                .await?;
+                summary.applied_commits.push(applied);
             }
             Some(_) => {
                 let _ = load_next_replay_segment(state).await?;
@@ -2205,24 +2763,64 @@ async fn amend_head_from_index_if_staged(state: &mut RebaseState) -> Result<(), 
     if new_tree_id == head_commit.tree_id {
         return Ok(());
     }
+    let orig_oid = state.done.last().copied().unwrap_or(state.current_head);
+    let subject = commit_subject_from_message(&head_commit.message);
     let (committer, _) = crate::command::commit::create_committer_signature()
         .await
         .map_err(|error| RebaseError::IdentityMissing(error.to_string()))?;
     let (clean, _) = parse_commit_msg(&head_commit.message);
-    let new_commit = finalize_replayed_commit(UnsignedReplayContent {
+    let clean_msg = clean.trim().to_string();
+    let new_commit = match finalize_replayed_commit(UnsignedReplayContent {
         author: head_commit.author.clone(),
         committer,
         tree_id: new_tree_id,
         parents: head_commit.parent_commit_ids.clone(),
-        message: clean.trim().to_string(),
-        source_oid: None,
+        message: clean_msg.clone(),
+        source_oid: Some(orig_oid),
     })
     .await
-    .map_err(|error| RebaseError::Finalize(error.into_detail()))?;
+    {
+        Ok(commit) => commit,
+        Err(ReplayCommitError::Identity(detail)) => {
+            return Err(RebaseError::IdentityMissing(detail));
+        }
+        Err(ReplayCommitError::ObjectLoad(detail)) => {
+            return Err(RebaseError::CommitLoad {
+                commit: state.current_head.to_string(),
+                detail,
+            });
+        }
+        Err(ReplayCommitError::Signing(detail)) => {
+            let mut aux = RebaseAuxState::load_optional()?.unwrap_or_default();
+            aux.pending_rewrite = Some(PendingRebaseRewrite {
+                original_oid: orig_oid.to_string(),
+                parents: head_commit
+                    .parent_commit_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                author_from_oid: state.current_head.to_string(),
+                message: clean_msg,
+                is_edit_amend: true,
+                folded: false,
+                previous_tip: state.current_head.to_string(),
+            });
+            aux.save()?;
+            state.stopped_sha = Some(orig_oid);
+            state.save().await.map_err(RebaseError::StateSave)?;
+            return Err(RebaseError::ReplayInternal {
+                commit: orig_oid.to_string(),
+                subject,
+                kind: ReplayErrorKind::Sign,
+                detail,
+            });
+        }
+    };
     save_object(&new_commit, &new_commit.id)
         .map_err(|error| RebaseError::CommitSave(error.to_string()))?;
     update_detached_head_auto(new_commit.id).await?;
     state.current_head = new_commit.id;
+    state.stopped_sha = None;
     state.save().await.map_err(RebaseError::StateSave)
 }
 
@@ -2273,7 +2871,9 @@ async fn finish_replay_or_drive(
             .map_err(|error| RebaseError::Finalize(error.to_string()))?;
     } else {
         state.save().await.map_err(RebaseError::StateSave)?;
-        let replay = continue_replay(state, branch, onto_display, false, false, output).await?;
+        let force_rebase = persisted_force_rebase()?;
+        let replay =
+            continue_replay(state, branch, onto_display, false, force_rebase, output).await?;
         applied_commits.extend(replay.applied_commits);
         dropped_commits.extend(replay.dropped_commits);
     }
@@ -2300,6 +2900,7 @@ async fn claim_interactive_onto(
     plan: &InteractiveTodoPlan,
     spec: &RebaseStartSpec,
     items: Vec<(ObjectHash, RebaseTodoAction)>,
+    empty_mode: RebaseEmptyMode,
 ) -> Result<RebaseState, RebaseError> {
     let current_branch_name = match Head::current().await {
         Head::Branch(name) if !name.is_empty() => name,
@@ -2350,7 +2951,7 @@ async fn claim_interactive_onto(
         stopped_sha: None,
         current_head: newbase_id,
         autosquash: false,
-        empty_mode: RebaseEmptyMode::Keep,
+        empty_mode,
     };
     state.claim_start().await.map_err(RebaseError::StateSave)?;
     update_detached_head_auto(newbase_id).await?;
@@ -2367,8 +2968,393 @@ async fn claim_interactive_onto(
     Ok(state)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RebaseMergeScriptHead {
+    Label(String),
+    External(ObjectHash),
+}
+
+struct RebaseMergeScriptBuilder {
+    in_range_set: HashSet<ObjectHash>,
+    commits_map: HashMap<ObjectHash, Commit>,
+    onto_id: ObjectHash,
+    rebase_cousins: bool,
+    autosquash: bool,
+    no_keep_empty: bool,
+    exec_commands: Vec<String>,
+    lines: Vec<String>,
+    commit_anchor_pos: HashMap<ObjectHash, usize>,
+    commit_label: HashMap<ObjectHash, String>,
+    used_labels: HashSet<String>,
+    current_head: Option<RebaseMergeScriptHead>,
+}
+
+impl RebaseMergeScriptBuilder {
+    fn alloc_label(&mut self, hint: &str) -> String {
+        let mut slug = String::new();
+        let mut prev_dash = false;
+        for ch in hint.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+                slug.push(ch);
+                prev_dash = false;
+            } else if !prev_dash && !slug.is_empty() {
+                slug.push('-');
+                prev_dash = true;
+            }
+        }
+        let base = slug.trim_matches('-').to_string();
+        let base = if base.is_empty() || base == "onto" {
+            "branch".to_string()
+        } else {
+            base
+        };
+        if self.used_labels.insert(base.clone()) {
+            return base;
+        }
+        let mut idx = 2usize;
+        loop {
+            let candidate = format!("{base}-{idx}");
+            if self.used_labels.insert(candidate.clone()) {
+                return candidate;
+            }
+            idx += 1;
+        }
+    }
+
+    fn ensure_label(&mut self, oid: ObjectHash, hint: Option<&str>) -> String {
+        if let Some(existing) = self.commit_label.get(&oid) {
+            return existing.clone();
+        }
+        let fallback = commit_subject_lossy(&oid, false);
+        let label = self.alloc_label(hint.unwrap_or(&fallback));
+        if let Some(&pos) = self.commit_anchor_pos.get(&oid) {
+            self.lines.insert(pos, format!("label {label}"));
+            for stored in self.commit_anchor_pos.values_mut() {
+                if *stored >= pos {
+                    *stored += 1;
+                }
+            }
+        } else {
+            self.lines.push(format!("label {label}"));
+        }
+        self.commit_label.insert(oid, label.clone());
+        label
+    }
+
+    fn emit_reset(&mut self, target: &RebaseMergeScriptHead) {
+        if self.current_head.as_ref() == Some(target) {
+            return;
+        }
+        match target {
+            RebaseMergeScriptHead::Label(lbl) => {
+                self.lines.push(format!("reset {lbl}"));
+            }
+            RebaseMergeScriptHead::External(oid) => {
+                self.lines.push(format!(
+                    "reset {} # {}",
+                    short_object_id(oid),
+                    commit_subject_lossy(oid, false)
+                ));
+            }
+        }
+        self.current_head = Some(target.clone());
+    }
+
+    fn merge_branch_hint(merge_commit: &Commit, side_tip: &ObjectHash) -> String {
+        let subject = commit_subject_from_message(&merge_commit.message);
+        if let Some(rest) = subject.strip_prefix("Merge branch '")
+            && let Some((name, _)) = rest.split_once('\'')
+            && !name.is_empty()
+        {
+            return name.to_string();
+        }
+        if let Some(rest) = subject.strip_prefix("merge ")
+            && !rest.trim().is_empty()
+        {
+            return rest.trim().to_string();
+        }
+        commit_subject_lossy(side_tip, false)
+    }
+
+    fn emit_tip(
+        &mut self,
+        tip: ObjectHash,
+        is_main_spine: bool,
+        desired_label: Option<&str>,
+    ) -> Result<(), RebaseError> {
+        if self.commit_label.contains_key(&tip) {
+            return Ok(());
+        }
+        if self.commit_anchor_pos.contains_key(&tip) {
+            if let Some(hint) = desired_label {
+                let _ = self.ensure_label(tip, Some(hint));
+            }
+            return Ok(());
+        }
+
+        let mut spine = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = tip;
+        while self.in_range_set.contains(&cur)
+            && !self.commit_anchor_pos.contains_key(&cur)
+            && seen.insert(cur)
+        {
+            spine.push(cur);
+            let Some(commit) = self.commits_map.get(&cur) else {
+                break;
+            };
+            let Some(&p0) = commit.parent_commit_ids.first() else {
+                break;
+            };
+            cur = p0;
+        }
+        spine.reverse();
+        if spine.is_empty() {
+            return Ok(());
+        }
+
+        let first_oid = spine[0];
+        let first_p0 = self
+            .commits_map
+            .get(&first_oid)
+            .and_then(|c| c.parent_commit_ids.first().copied());
+        let start_head = match first_p0 {
+            None => RebaseMergeScriptHead::Label("onto".to_string()),
+            Some(p0) if self.in_range_set.contains(&p0) => {
+                if !self.commit_anchor_pos.contains_key(&p0) {
+                    self.emit_tip(p0, false, None)?;
+                }
+                let lbl = self.ensure_label(p0, None);
+                RebaseMergeScriptHead::Label(lbl)
+            }
+            Some(p0) => {
+                if is_main_spine || self.rebase_cousins || p0 == self.onto_id {
+                    RebaseMergeScriptHead::Label("onto".to_string())
+                } else {
+                    RebaseMergeScriptHead::External(p0)
+                }
+            }
+        };
+
+        let mut planned_items: Vec<(ObjectHash, RebaseTodoAction)> = Vec::new();
+        if self.autosquash {
+            // Autosquash contiguous non-merge runs along the spine while keeping
+            // merge commits pinned at their exact topological positions.
+            let mut run = Vec::new();
+            for oid in spine {
+                let is_merge = self
+                    .commits_map
+                    .get(&oid)
+                    .is_some_and(|c| c.parent_commit_ids.len() >= 2);
+                if is_merge {
+                    if !run.is_empty() {
+                        for item in autosquash_commits(std::mem::take(&mut run))? {
+                            planned_items.push((item.commit, item.action));
+                        }
+                    }
+                    planned_items.push((oid, RebaseTodoAction::Pick));
+                } else {
+                    run.push(oid);
+                }
+            }
+            if !run.is_empty() {
+                for item in autosquash_commits(run)? {
+                    planned_items.push((item.commit, item.action));
+                }
+            }
+        } else {
+            for oid in spine {
+                planned_items.push((oid, RebaseTodoAction::Pick));
+            }
+        }
+
+        let mut emitted_any_on_spine = false;
+        let mut last_emitted_oid: Option<ObjectHash> = None;
+
+        for (oid, action) in planned_items {
+            let commit =
+                self.commits_map
+                    .get(&oid)
+                    .cloned()
+                    .ok_or_else(|| RebaseError::CommitLoad {
+                        commit: oid.to_string(),
+                        detail: "commit missing from rebase-merges graph".to_string(),
+                    })?;
+
+            if commit.parent_commit_ids.len() >= 2 {
+                let mut side_emitted = false;
+                let mut merge_tokens = Vec::with_capacity(commit.parent_commit_ids.len() - 1);
+                for &side_parent in &commit.parent_commit_ids[1..] {
+                    if self.in_range_set.contains(&side_parent) {
+                        if !self.commit_anchor_pos.contains_key(&side_parent) {
+                            let hint = Self::merge_branch_hint(&commit, &side_parent);
+                            self.lines.push(String::new());
+                            self.lines.push(format!("# Branch {hint}"));
+                            self.emit_tip(side_parent, false, Some(&hint))?;
+                            side_emitted = true;
+                        }
+                        let lbl = self.ensure_label(side_parent, None);
+                        merge_tokens.push(lbl);
+                    } else if side_parent == self.onto_id {
+                        merge_tokens.push("onto".to_string());
+                    } else {
+                        merge_tokens.push(short_object_id(&side_parent));
+                    }
+                }
+
+                let back_head = if let Some(prev_oid) = last_emitted_oid {
+                    if side_emitted {
+                        let lbl = self.ensure_label(prev_oid, None);
+                        Some(RebaseMergeScriptHead::Label(lbl))
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(start_head.clone())
+                };
+                if let Some(target) = back_head {
+                    if side_emitted {
+                        self.lines.push(String::new());
+                    }
+                    self.emit_reset(&target);
+                }
+
+                let subject = commit_subject_from_message(&commit.message);
+                self.lines.push(format!(
+                    "merge -C {} {} # {}",
+                    short_object_id(&oid),
+                    merge_tokens.join(" "),
+                    subject
+                ));
+                self.commit_anchor_pos.insert(oid, self.lines.len());
+                for cmd in &self.exec_commands {
+                    self.lines.push(format!("exec {cmd}"));
+                }
+                self.current_head = None;
+                emitted_any_on_spine = true;
+                last_emitted_oid = Some(oid);
+            } else {
+                let is_empty = commit_starts_empty_sync(&commit);
+                if self.no_keep_empty && is_empty {
+                    continue;
+                }
+                if !emitted_any_on_spine {
+                    self.emit_reset(&start_head);
+                }
+                let mut subject = commit_subject_from_message(&commit.message);
+                if is_empty {
+                    subject.push_str(" # empty");
+                }
+                self.lines.push(format!(
+                    "{} {} # {}",
+                    generated_todo_action_token(action),
+                    short_object_id(&oid),
+                    subject
+                ));
+                self.commit_anchor_pos.insert(oid, self.lines.len());
+                for cmd in &self.exec_commands {
+                    self.lines.push(format!("exec {cmd}"));
+                }
+                self.current_head = None;
+                emitted_any_on_spine = true;
+                last_emitted_oid = Some(oid);
+            }
+        }
+
+        if let Some(hint) = desired_label
+            && !self.commit_label.contains_key(&tip)
+        {
+            if !emitted_any_on_spine {
+                self.emit_reset(&start_head);
+            }
+            let lbl = self.alloc_label(hint);
+            self.lines.push(format!("label {lbl}"));
+            self.commit_label.insert(tip, lbl.clone());
+            self.current_head = Some(RebaseMergeScriptHead::Label(lbl));
+        }
+
+        Ok(())
+    }
+}
+
+fn commit_starts_empty_sync(commit: &Commit) -> bool {
+    match commit.parent_commit_ids.first() {
+        Some(parent_id) => match load_object::<Commit>(parent_id) {
+            Ok(parent) => commit.tree_id == parent.tree_id,
+            Err(_) => false,
+        },
+        None => load_object::<Tree>(&commit.tree_id)
+            .map(|tree| tree.tree_items.is_empty())
+            .unwrap_or(false),
+    }
+}
+
+fn build_rebase_merges_todo_lines(
+    base_history: &HashSet<ObjectHash>,
+    onto_id: ObjectHash,
+    head_id: ObjectHash,
+    rebase_cousins: bool,
+    autosquash: bool,
+    no_keep_empty: bool,
+    exec_commands: &[String],
+) -> Result<(Vec<String>, Vec<ObjectHash>), RebaseError> {
+    let mut commits_map: HashMap<ObjectHash, Commit> = HashMap::new();
+    let mut in_range_set: HashSet<ObjectHash> = HashSet::new();
+    let mut known_set: HashSet<ObjectHash> = HashSet::new();
+    let mut known_commits: Vec<ObjectHash> = Vec::new();
+    let mut push_known = |oid: ObjectHash| {
+        if known_set.insert(oid) {
+            known_commits.push(oid);
+        }
+    };
+    push_known(onto_id);
+
+    let mut stack = vec![head_id];
+    while let Some(oid) = stack.pop() {
+        if base_history.contains(&oid) || !in_range_set.insert(oid) {
+            continue;
+        }
+        let commit: Commit = load_object(&oid).map_err(|detail| RebaseError::CommitLoad {
+            commit: oid.to_string(),
+            detail: detail.to_string(),
+        })?;
+        push_known(oid);
+        for &parent_id in &commit.parent_commit_ids {
+            push_known(parent_id);
+            if !base_history.contains(&parent_id) && !in_range_set.contains(&parent_id) {
+                stack.push(parent_id);
+            }
+        }
+        commits_map.insert(oid, commit);
+    }
+
+    if in_range_set.is_empty() {
+        return Ok((Vec::new(), known_commits));
+    }
+
+    let mut used_labels = HashSet::new();
+    used_labels.insert("onto".to_string());
+    let mut builder = RebaseMergeScriptBuilder {
+        in_range_set,
+        commits_map,
+        onto_id,
+        rebase_cousins,
+        autosquash,
+        no_keep_empty,
+        exec_commands: exec_commands.to_vec(),
+        lines: vec!["label onto".to_string()],
+        commit_anchor_pos: HashMap::new(),
+        commit_label: HashMap::new(),
+        used_labels,
+        current_head: Some(RebaseMergeScriptHead::Label("onto".to_string())),
+    };
+    builder.emit_tip(head_id, true, None)?;
+    Ok((builder.lines, known_commits))
+}
+
 async fn collect_interactive_todo_plan(
     spec: &RebaseStartSpec,
+    args: &RebaseArgs,
 ) -> Result<InteractiveTodoPlan, RebaseError> {
     let (target_branch_name, head_id) = match spec.branch.as_deref() {
         Some(branch) => {
@@ -2395,7 +3381,104 @@ async fn collect_interactive_todo_plan(
         }
     };
 
-    let (onto_id, commits) = if spec.root {
+    let mut upstream_id_opt = None;
+    let mut base_id_opt = None;
+
+    if let Some(mode) = args.rebase_merges.as_deref() {
+        let rebase_cousins = mode == "rebase-cousins";
+        let autosquash = if args.interactive {
+            interactive_autosquash_enabled(args).await?
+        } else {
+            args.autosquash
+        };
+        let (onto_id, base_history) = if spec.root {
+            let commits = collect_commits_from_root(&head_id)
+                .await
+                .map_err(|detail| RebaseError::CommitLoad {
+                    commit: head_id.to_string(),
+                    detail,
+                })?;
+            let root_id = *commits
+                .first()
+                .ok_or_else(|| RebaseError::BranchHasNoCommits {
+                    branch: target_branch_name.clone(),
+                })?;
+            let onto_id = match spec.onto.as_deref() {
+                Some(onto) => resolve_rebase_onto_commit(onto, Some(head_id))
+                    .await
+                    .map_err(|detail| RebaseError::OntoResolve {
+                        onto: onto.to_string(),
+                        detail,
+                    })?,
+                None => root_id,
+            };
+            (onto_id, HashSet::new())
+        } else {
+            let upstream =
+                spec.upstream
+                    .as_deref()
+                    .ok_or_else(|| RebaseError::UpstreamResolve {
+                        upstream: String::new(),
+                        detail: "no upstream specified".to_string(),
+                    })?;
+            let upstream_id = resolve_branch_or_commit(upstream).await.map_err(|detail| {
+                RebaseError::UpstreamResolve {
+                    upstream: upstream.to_string(),
+                    detail,
+                }
+            })?;
+            upstream_id_opt = Some(upstream_id);
+            let onto_id = match spec.onto.as_deref() {
+                Some(onto) => resolve_rebase_onto_commit(onto, Some(head_id))
+                    .await
+                    .map_err(|detail| RebaseError::OntoResolve {
+                        onto: onto.to_string(),
+                        detail,
+                    })?,
+                None => upstream_id,
+            };
+            let base_id = crate::internal::merge_base::merge_base(&head_id, &upstream_id)
+                .map_err(|error| RebaseError::CommitLoad {
+                    commit: head_id.to_string(),
+                    detail: format!("computing merge base with {upstream_id}: {error}"),
+                })?
+                .ok_or(RebaseError::NoCommonAncestor)?;
+            base_id_opt = Some(base_id);
+            let base_history: HashSet<ObjectHash> =
+                crate::command::log::get_reachable_commits(upstream_id.to_string(), None)
+                    .await
+                    .map_err(|detail| RebaseError::CommitLoad {
+                        commit: upstream_id.to_string(),
+                        detail: detail.to_string(),
+                    })?
+                    .into_iter()
+                    .map(|c| c.id)
+                    .collect();
+            (onto_id, base_history)
+        };
+        let (merge_lines, known_commits) = build_rebase_merges_todo_lines(
+            &base_history,
+            onto_id,
+            head_id,
+            rebase_cousins,
+            autosquash,
+            args.no_keep_empty,
+            &args.exec,
+        )?;
+        return Ok(InteractiveTodoPlan {
+            onto_id,
+            head_id,
+            upstream_id: upstream_id_opt,
+            base_id: base_id_opt,
+            onto_abbrev: short_object_id(&onto_id),
+            head_abbrev: short_object_id(&head_id),
+            picks: Vec::new(),
+            commits: known_commits,
+            merge_lines: Some(merge_lines),
+        });
+    }
+
+    let (onto_id, mut commits) = if spec.root {
         let commits = collect_commits_from_root(&head_id)
             .await
             .map_err(|detail| RebaseError::CommitLoad {
@@ -2431,6 +3514,7 @@ async fn collect_interactive_todo_plan(
                 detail,
             }
         })?;
+        upstream_id_opt = Some(upstream_id);
         let onto_id = match spec.onto.as_deref() {
             Some(onto) => resolve_rebase_onto_commit(onto, Some(head_id))
                 .await
@@ -2446,6 +3530,7 @@ async fn collect_interactive_todo_plan(
                 detail: format!("computing merge base with {upstream_id}: {error}"),
             })?
             .ok_or(RebaseError::NoCommonAncestor)?;
+        base_id_opt = Some(base_id);
         let commits = collect_commits_to_replay(&base_id, &head_id)
             .await
             .map_err(|detail| RebaseError::CommitLoad {
@@ -2455,20 +3540,37 @@ async fn collect_interactive_todo_plan(
         (onto_id, commits)
     };
 
-    let picks = commits
-        .iter()
-        .map(|id| rebase_todo::TodoRenderCommit {
+    if args.no_keep_empty {
+        let mut kept = Vec::with_capacity(commits.len());
+        for commit_id in commits {
+            if !commit_starts_empty(&commit_id).await {
+                kept.push(commit_id);
+            }
+        }
+        commits = kept;
+    }
+
+    let mut picks = Vec::with_capacity(commits.len());
+    for id in &commits {
+        let mut subject = commit_subject_lossy(id, false);
+        if commit_starts_empty(id).await {
+            subject.push_str(" # empty");
+        }
+        picks.push(rebase_todo::TodoRenderCommit {
             abbrev: short_object_id(id),
-            subject: commit_subject_lossy(id, false),
-        })
-        .collect();
+            subject,
+        });
+    }
     Ok(InteractiveTodoPlan {
         onto_id,
         head_id,
+        upstream_id: upstream_id_opt,
+        base_id: base_id_opt,
         onto_abbrev: short_object_id(&onto_id),
         head_abbrev: short_object_id(&head_id),
         picks,
         commits,
+        merge_lines: None,
     })
 }
 
@@ -2522,7 +3624,8 @@ async fn switch_to_rebase_branch(branch: &str, output: &OutputConfig) -> CliResu
             force_create: None,
             orphan: None,
             detach: false,
-            track: false,
+            track: None,
+            no_track: false,
             force: false,
             // Rebase's internal branch switch never requests the bypass flag;
             // the same-branch guard applies unchanged.
@@ -2936,7 +4039,8 @@ fn autosquash_target_match_kind(
 }
 
 async fn preflight_rebase(args: &RebaseArgs, spec: &RebaseStartSpec) -> CliResult<()> {
-    if args.continue_rebase || args.abort || args.skip || args.edit_todo {
+    if args.continue_rebase || args.abort || args.skip || args.edit_todo || args.show_current_patch
+    {
         return Ok(());
     }
 
@@ -3047,11 +4151,16 @@ async fn prepare_rebase_aux(args: &RebaseArgs) -> Result<(), RebaseError> {
     } else {
         None
     };
+    let strategy_option = last_strategy_option_str(&args.strategy_option);
     let mut aux = RebaseAuxState {
         exec_commands: args.exec.clone(),
         update_refs: args.update_refs,
         rerere_autoupdate: rerere_autoupdate_override(args),
         signoff,
+        force_rebase: args.force_rebase,
+        strategy: args.strategy.clone(),
+        strategy_option,
+        rebase_merges: args.rebase_merges.clone(),
         ..Default::default()
     };
     if args.autostash {
@@ -3090,6 +4199,54 @@ const fn rerere_autoupdate_override(args: &RebaseArgs) -> Option<bool> {
     }
 }
 
+fn last_strategy_option_str(options: &[String]) -> Option<String> {
+    options.last().cloned()
+}
+
+fn resolve_rebase_strategy(args: &RebaseArgs) -> CliResult<Option<String>> {
+    match args.strategy.as_deref() {
+        None => Ok(None),
+        Some("ort") => Ok(Some("ort".to_string())),
+        Some("recursive") => Ok(Some("recursive".to_string())),
+        Some(other) => Err(
+            CliError::command_usage(format!("unknown merge strategy '{other}'"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint("supported rebase merge strategies are 'ort' and 'recursive'"),
+        ),
+    }
+}
+
+fn resolve_rebase_strategy_option(args: &RebaseArgs) -> CliResult<Option<merge::MergeFavor>> {
+    let mut selected = None;
+    for opt in &args.strategy_option {
+        match opt.as_str() {
+            "ours" => selected = Some(merge::MergeFavor::Ours),
+            "theirs" => selected = Some(merge::MergeFavor::Theirs),
+            other => {
+                return Err(
+                    CliError::command_usage(format!("unknown strategy option '{other}'"))
+                        .with_stable_code(StableErrorCode::CliInvalidArguments)
+                        .with_hint("supported rebase strategy options are 'ours' and 'theirs'"),
+                );
+            }
+        }
+    }
+    Ok(selected)
+}
+
+fn resolve_rebase_merges_mode(args: &RebaseArgs) -> CliResult<Option<String>> {
+    match args.rebase_merges.as_deref() {
+        None => Ok(None),
+        Some("no-rebase-cousins") => Ok(Some("no-rebase-cousins".to_string())),
+        Some("rebase-cousins") => Ok(Some("rebase-cousins".to_string())),
+        Some(other) => Err(CliError::command_usage(format!(
+            "unknown --rebase-merges mode '{other}'"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_hint("supported --rebase-merges modes are 'no-rebase-cousins' and 'rebase-cousins'")),
+    }
+}
+
 /// Build the `Signed-off-by:` trailer for `rebase --signoff`, using the same
 /// committer identity `libra commit -s` uses.
 async fn signoff_trailer() -> Result<String, RebaseError> {
@@ -3109,6 +4266,24 @@ fn persisted_signoff() -> Result<Option<String>, RebaseError> {
 
 fn persisted_rerere_autoupdate() -> Result<Option<bool>, RebaseError> {
     Ok(RebaseAuxState::load_optional()?.and_then(|aux| aux.rerere_autoupdate))
+}
+
+fn persisted_force_rebase() -> Result<bool, RebaseError> {
+    Ok(RebaseAuxState::load_optional()?.is_some_and(|aux| aux.force_rebase))
+}
+
+fn persisted_strategy_option() -> Result<Option<merge::MergeFavor>, RebaseError> {
+    let Some(opt) = RebaseAuxState::load_optional()?.and_then(|aux| aux.strategy_option) else {
+        return Ok(None);
+    };
+    match opt.as_str() {
+        "ours" => Ok(Some(merge::MergeFavor::Ours)),
+        "theirs" => Ok(Some(merge::MergeFavor::Theirs)),
+        other => Err(RebaseError::AuxStateLoad {
+            path: RebaseAuxState::path().display().to_string(),
+            detail: format!("invalid persisted strategy_option '{other}'"),
+        }),
+    }
 }
 
 async fn resolve_rebase_autostash() -> Result<(), RebaseError> {
@@ -4250,35 +5425,17 @@ pub(crate) async fn run_interactive_rebase_for_pull(
     };
     let args = RebaseArgs {
         upstream: Some(upstream.to_string()),
-        onto: None,
-        branch: None,
-        continue_rebase: false,
-        abort: false,
-        skip: false,
-        root: false,
-        force_rebase: false,
-        autosquash: false,
-        no_autosquash: false,
-        reapply_cherry_picks: false,
-        autostash: false,
-        no_autostash: false,
-        exec: Vec::new(),
-        merge_backend: false,
-        apply_backend: false,
-        signoff: false,
-        update_refs: false,
-        no_update_refs: false,
-        fork_point: false,
-        no_fork_point: false,
-        rerere_autoupdate: false,
-        no_rerere_autoupdate: false,
-        keep_empty: false,
-        no_keep_empty: false,
-        empty: None,
         interactive: true,
-        edit_todo: false,
+        ..Default::default()
     };
-    let result = run_rebase_interactive_core(&spec, &args, output, output.is_json()).await?;
+    let result = run_rebase_interactive_core(
+        &spec,
+        &args,
+        RebaseEmptyMode::Keep,
+        output,
+        output.is_json(),
+    )
+    .await?;
     let old_commit = result
         .previous_commit
         .clone()
@@ -4328,14 +5485,28 @@ async fn continue_replay(
             .front()
             .copied()
             .unwrap_or(RebaseTodoAction::Pick);
+        let next_folds = state
+            .todo_actions
+            .get(1)
+            .is_some_and(|next| next.folds_into_previous());
+        let step_needs_editor = interactive
+            && (matches!(
+                action,
+                RebaseTodoAction::Reword | RebaseTodoAction::FixupKeepEdit
+            ) || ((matches!(action, RebaseTodoAction::Squash) || squash_needs_editor)
+                && !next_folds));
+        let strategy_option = persisted_strategy_option()?;
+        let signoff = persisted_signoff()?;
         match replay_commit_with_unified_merge(
             &commit_id,
             &state.current_head,
             action,
             state.empty_mode,
             rerere_autoupdate,
-            persisted_signoff()?.as_deref(),
+            signoff.as_deref(),
             force_rebase,
+            strategy_option,
+            step_needs_editor,
         )
         .await
         {
@@ -4367,6 +5538,151 @@ async fn continue_replay(
                     }
                 }
             }
+            ReplayResult::ReadyForMessageEdit { new_tree_id } => {
+                let original_commit: Commit =
+                    load_object(&commit_id).map_err(|error| RebaseError::CommitLoad {
+                        commit: commit_id.to_string(),
+                        detail: error.to_string(),
+                    })?;
+                let subject = commit_subject_from_message(&original_commit.message);
+                let previous_tip = state.current_head;
+                let mut content = build_unsigned_replay_content(
+                    &original_commit,
+                    new_tree_id,
+                    previous_tip,
+                    action,
+                    signoff.as_deref(),
+                )
+                .await
+                .map_err(|error| match error {
+                    ReplayCommitError::Identity(detail) => RebaseError::IdentityMissing(detail),
+                    ReplayCommitError::ObjectLoad(detail) => RebaseError::CommitLoad {
+                        commit: previous_tip.to_string(),
+                        detail,
+                    },
+                    ReplayCommitError::Signing(detail) => RebaseError::ReplayInternal {
+                        commit: commit_id.to_string(),
+                        subject: subject.clone(),
+                        kind: ReplayErrorKind::Sign,
+                        detail,
+                    },
+                })?;
+                let author_from_oid = if action.folds_into_previous() {
+                    previous_tip
+                } else {
+                    commit_id
+                };
+                content.message = edit_rebase_message_text(&content.message).await?;
+                let edited_message = content.message.clone();
+                let parents = content.parents.clone();
+
+                let new_commit = match finalize_replayed_commit(content).await {
+                    Ok(commit) => commit,
+                    Err(ReplayCommitError::Identity(detail)) => {
+                        return Err(RebaseError::IdentityMissing(detail));
+                    }
+                    Err(ReplayCommitError::ObjectLoad(detail)) => {
+                        return Err(RebaseError::CommitLoad {
+                            commit: previous_tip.to_string(),
+                            detail,
+                        });
+                    }
+                    Err(ReplayCommitError::Signing(detail)) => {
+                        let index_file = path::index();
+                        let current_index = git_internal::internal::index::Index::load(&index_file)
+                            .map_err(|error| RebaseError::IndexLoad(error.to_string()))?;
+                        if let Err(ReplayResult::Internal { kind, detail: err }) =
+                            restore_replay_index_and_workdir(
+                                &current_index,
+                                &index_file,
+                                &new_tree_id,
+                            )
+                        {
+                            return Err(RebaseError::ReplayInternal {
+                                commit: commit_id.to_string(),
+                                subject,
+                                kind,
+                                detail: err,
+                            });
+                        }
+                        let mut aux = RebaseAuxState::load_optional()?.unwrap_or_default();
+                        aux.pending_rewrite = Some(PendingRebaseRewrite {
+                            original_oid: commit_id.to_string(),
+                            parents: parents.iter().map(ToString::to_string).collect(),
+                            author_from_oid: author_from_oid.to_string(),
+                            message: edited_message,
+                            is_edit_amend: false,
+                            folded: action.folds_into_previous(),
+                            previous_tip: previous_tip.to_string(),
+                        });
+                        aux.save()?;
+                        state.stopped_sha = Some(commit_id);
+                        state.save().await.map_err(RebaseError::StateSave)?;
+                        return Err(RebaseError::ReplayInternal {
+                            commit: commit_id.to_string(),
+                            subject,
+                            kind: ReplayErrorKind::Sign,
+                            detail,
+                        });
+                    }
+                };
+                save_object(&new_commit, &new_commit.id)
+                    .map_err(|error| RebaseError::CommitSave(error.to_string()))?;
+                record_current_repo_commit_revision_with_predecessors_for_active_operation(
+                    new_commit.id.to_string(),
+                    replay_genealogy_predecessors(&original_commit, previous_tip, action),
+                )
+                .await
+                .map_err(|error| RebaseError::CommitSave(error.to_string()))?;
+                let index_file = path::index();
+                let current_index = git_internal::internal::index::Index::load(&index_file)
+                    .map_err(|error| RebaseError::IndexLoad(error.to_string()))?;
+                if let Err(ReplayResult::Internal { kind, detail }) =
+                    restore_replay_index_and_workdir(&current_index, &index_file, &new_tree_id)
+                {
+                    return Err(RebaseError::ReplayInternal {
+                        commit: commit_id.to_string(),
+                        subject,
+                        kind,
+                        detail,
+                    });
+                }
+
+                squash_needs_editor = false;
+                state.current_head = new_commit.id;
+                state.todo.pop_front();
+                state.todo_actions.pop_front();
+                state.done.push(commit_id);
+                state.stopped_sha = None;
+                if interactive {
+                    consume_applied_interactive_instruction()?;
+                }
+                update_detached_head_auto(state.current_head).await?;
+
+                if emit_human {
+                    println!(
+                        "Applied: {} {}",
+                        short_object_id(&state.current_head),
+                        subject
+                    );
+                }
+                summary.applied_commits.push(RebaseAppliedCommitOutput {
+                    original_commit: commit_id.to_string(),
+                    commit: state.current_head.to_string(),
+                    subject,
+                });
+                state.save().await.map_err(RebaseError::StateSave)?;
+                record_rebase_rewrite(
+                    commit_id,
+                    previous_tip,
+                    state.current_head,
+                    action.folds_into_previous(),
+                )?;
+                schedule_rebase_exec(state).await?;
+                if let Some(applied) = summary.applied_commits.last_mut() {
+                    applied.commit = state.current_head.to_string();
+                }
+            }
             ReplayResult::Success(replayed_commit_id) => {
                 let subject = commit_subject_lossy(&commit_id, emit_human);
                 let previous_tip = state.current_head;
@@ -4378,27 +5694,8 @@ async fn continue_replay(
                 state.stopped_sha = None;
                 if interactive {
                     consume_applied_interactive_instruction()?;
-                }
-
-                if interactive {
-                    let next_folds = state
-                        .todo_actions
-                        .front()
-                        .is_some_and(|next| next.folds_into_previous());
-                    let mut edit_message = matches!(
-                        action,
-                        RebaseTodoAction::Reword | RebaseTodoAction::FixupKeepEdit
-                    );
                     if matches!(action, RebaseTodoAction::Squash) {
                         squash_needs_editor = true;
-                    }
-                    if squash_needs_editor && !next_folds {
-                        edit_message = true;
-                        squash_needs_editor = false;
-                    }
-                    if edit_message {
-                        state.current_head =
-                            edit_interactive_commit_message(state.current_head).await?;
                     }
                 }
 
@@ -4884,6 +6181,248 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
         .await;
     }
 
+    // Resume a `pending_rewrite` stop (signing failure during interactive
+    // `reword` / `fixup -c` / final `squash` or `edit --continue` staged amend).
+    if let Some(pending) = RebaseAuxState::load_optional()?.and_then(|aux| aux.pending_rewrite) {
+        let index_file = path::index();
+        let index = git_internal::internal::index::Index::load(&index_file)
+            .map_err(|e| RebaseError::IndexLoad(e.to_string()))?;
+        crate::internal::layer::reject_layer_owned_entries(&index, "to continue the rebase")
+            .await
+            .map_err(RebaseError::IndexLoad)?;
+        if has_unmerged_entries(&index) {
+            return Err(RebaseError::UnresolvedConflicts);
+        }
+        let new_tree_id =
+            create_tree_from_index(&index).map_err(|e| RebaseError::TreeCreate(e.to_string()))?;
+        let orig_oid = crate::internal::object_format::parse_repo_oid(&pending.original_oid)
+            .map_err(|error| RebaseError::AuxStateLoad {
+                path: RebaseAuxState::path().display().to_string(),
+                detail: format!("invalid pending_rewrite original_oid: {error}"),
+            })?;
+        let author_oid = crate::internal::object_format::parse_repo_oid(&pending.author_from_oid)
+            .map_err(|error| RebaseError::AuxStateLoad {
+            path: RebaseAuxState::path().display().to_string(),
+            detail: format!("invalid pending_rewrite author_from_oid: {error}"),
+        })?;
+        let author_commit: Commit =
+            load_object(&author_oid).map_err(|error| RebaseError::CommitLoad {
+                commit: author_oid.to_string(),
+                detail: error.to_string(),
+            })?;
+        let mut parents = Vec::with_capacity(pending.parents.len());
+        for p in &pending.parents {
+            parents.push(
+                crate::internal::object_format::parse_repo_oid(p).map_err(|error| {
+                    RebaseError::AuxStateLoad {
+                        path: RebaseAuxState::path().display().to_string(),
+                        detail: format!("invalid pending_rewrite parent '{p}': {error}"),
+                    }
+                })?,
+            );
+        }
+        let subject = commit_subject_from_message(&pending.message);
+        let (committer, _) = crate::command::commit::create_committer_signature()
+            .await
+            .map_err(|error| RebaseError::IdentityMissing(error.to_string()))?;
+        let new_commit = finalize_replayed_commit(UnsignedReplayContent {
+            author: author_commit.author.clone(),
+            committer,
+            tree_id: new_tree_id,
+            parents,
+            message: pending.message.clone(),
+            source_oid: Some(orig_oid),
+        })
+        .await
+        .map_err(|error| match error {
+            ReplayCommitError::Identity(detail) => RebaseError::IdentityMissing(detail),
+            ReplayCommitError::ObjectLoad(detail) => RebaseError::CommitLoad {
+                commit: state.current_head.to_string(),
+                detail,
+            },
+            ReplayCommitError::Signing(detail) => RebaseError::ReplayInternal {
+                commit: orig_oid.to_string(),
+                subject: subject.clone(),
+                kind: ReplayErrorKind::Sign,
+                detail,
+            },
+        })?;
+        save_object(&new_commit, &new_commit.id)
+            .map_err(|e| RebaseError::CommitSave(e.to_string()))?;
+        let prev_tip = state.current_head;
+        state.current_head = new_commit.id;
+        state.stopped_sha = None;
+        if !pending.is_edit_amend {
+            state.todo.pop_front();
+            state.todo_actions.pop_front();
+            state.done.push(orig_oid);
+        }
+        update_detached_head_auto(state.current_head).await?;
+        if let Some(mut aux) = RebaseAuxState::load_optional()? {
+            aux.pending_rewrite = None;
+            if pending.is_edit_amend {
+                aux.interactive_stop = None;
+            }
+            aux.save()?;
+        }
+        state.save().await.map_err(RebaseError::StateSave)?;
+        if !pending.is_edit_amend {
+            record_rebase_rewrite(orig_oid, prev_tip, state.current_head, pending.folded)?;
+            if rebase_aux_is_interactive() {
+                consume_applied_interactive_instruction()?;
+            }
+        }
+        applied_commits.push(RebaseAppliedCommitOutput {
+            original_commit: orig_oid.to_string(),
+            commit: state.current_head.to_string(),
+            subject,
+        });
+        return finish_replay_or_drive(
+            &mut state,
+            &branch,
+            &onto_display,
+            "continue",
+            Some(previous_commit),
+            applied_commits,
+            dropped_commits,
+            None,
+            None,
+            output,
+        )
+        .await;
+    }
+
+    // Resume a `pending_merge` stop (conflict or signing failure on `-r` `merge`).
+    if let Some(mut pending) = RebaseAuxState::load_optional()?.and_then(|aux| aux.pending_merge) {
+        let index_file = path::index();
+        let index = git_internal::internal::index::Index::load(&index_file)
+            .map_err(|e| RebaseError::IndexLoad(e.to_string()))?;
+        crate::internal::layer::reject_layer_owned_entries(&index, "to continue the rebase")
+            .await
+            .map_err(RebaseError::IndexLoad)?;
+        if has_unmerged_entries(&index) {
+            return Err(RebaseError::UnresolvedConflicts);
+        }
+        if let Err(error) =
+            crate::command::rerere::auto_update(persisted_rerere_autoupdate()?).await
+        {
+            tracing::warn!("rerere auto-update on rebase merge --continue failed: {error}");
+        }
+        let new_tree_id =
+            create_tree_from_index(&index).map_err(|e| RebaseError::TreeCreate(e.to_string()))?;
+        let mut parents = Vec::with_capacity(pending.parents.len());
+        for p in &pending.parents {
+            parents.push(
+                crate::internal::object_format::parse_repo_oid(p).map_err(|error| {
+                    RebaseError::AuxStateLoad {
+                        path: RebaseAuxState::path().display().to_string(),
+                        detail: format!("invalid pending_merge parent '{p}': {error}"),
+                    }
+                })?,
+            );
+        }
+        if pending.reword && !pending.message_edited {
+            pending.message = edit_rebase_message_text(&pending.message).await?;
+            pending.message_edited = true;
+            if let Some(mut aux) = RebaseAuxState::load_optional()? {
+                aux.pending_merge = Some(pending.clone());
+                aux.save()?;
+            }
+        }
+        let (committer, _) = crate::command::commit::create_committer_signature()
+            .await
+            .map_err(|error| RebaseError::IdentityMissing(error.to_string()))?;
+        let orig_oid = match &pending.original_commit {
+            Some(oid_str) => Some(
+                crate::internal::object_format::parse_repo_oid(oid_str).map_err(|error| {
+                    RebaseError::AuxStateLoad {
+                        path: RebaseAuxState::path().display().to_string(),
+                        detail: format!("invalid pending_merge original_commit: {error}"),
+                    }
+                })?,
+            ),
+            None => None,
+        };
+        let author = match &pending.author_from_oid {
+            Some(oid_str) => {
+                let oid =
+                    crate::internal::object_format::parse_repo_oid(oid_str).map_err(|error| {
+                        RebaseError::AuxStateLoad {
+                            path: RebaseAuxState::path().display().to_string(),
+                            detail: format!("invalid pending_merge author_from_oid: {error}"),
+                        }
+                    })?;
+                let commit: Commit =
+                    load_object(&oid).map_err(|error| RebaseError::CommitLoad {
+                        commit: oid.to_string(),
+                        detail: error.to_string(),
+                    })?;
+                commit.author
+            }
+            None => committer.clone(),
+        };
+        let stopped_ref = orig_oid
+            .or_else(|| parents.get(1).copied())
+            .unwrap_or(state.current_head);
+        let subject = commit_subject_from_message(&pending.message);
+        let new_commit = finalize_replayed_commit(UnsignedReplayContent {
+            author,
+            committer,
+            tree_id: new_tree_id,
+            parents,
+            message: pending.message.clone(),
+            source_oid: orig_oid,
+        })
+        .await
+        .map_err(|error| match error {
+            ReplayCommitError::Identity(detail) => RebaseError::IdentityMissing(detail),
+            ReplayCommitError::ObjectLoad(detail) => RebaseError::CommitLoad {
+                commit: state.current_head.to_string(),
+                detail,
+            },
+            ReplayCommitError::Signing(detail) => RebaseError::ReplayInternal {
+                commit: stopped_ref.to_string(),
+                subject: subject.clone(),
+                kind: ReplayErrorKind::Sign,
+                detail,
+            },
+        })?;
+        save_object(&new_commit, &new_commit.id)
+            .map_err(|e| RebaseError::CommitSave(e.to_string()))?;
+        let prev_tip = state.current_head;
+        state.current_head = new_commit.id;
+        state.done.push(stopped_ref);
+        state.stopped_sha = None;
+        update_detached_head_auto(state.current_head).await?;
+        if let Some(mut aux) = RebaseAuxState::load_optional()? {
+            aux.pending_merge = None;
+            aux.save()?;
+        }
+        state.save().await.map_err(RebaseError::StateSave)?;
+        if let Some(orig) = orig_oid {
+            record_rebase_rewrite(orig, prev_tip, state.current_head, false)?;
+        }
+        consume_applied_interactive_instruction()?;
+        applied_commits.push(RebaseAppliedCommitOutput {
+            original_commit: stopped_ref.to_string(),
+            commit: state.current_head.to_string(),
+            subject,
+        });
+        return finish_replay_or_drive(
+            &mut state,
+            &branch,
+            &onto_display,
+            "continue",
+            Some(previous_commit),
+            applied_commits,
+            dropped_commits,
+            None,
+            None,
+            output,
+        )
+        .await;
+    }
+
     if RebaseAuxState::load_optional()?
         .and_then(|aux| aux.interactive_stop)
         .as_deref()
@@ -4936,27 +6475,102 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
             .front()
             .copied()
             .unwrap_or(RebaseTodoAction::Pick);
-        let new_commit = create_replayed_commit(
-            &original_commit,
-            new_tree_id,
-            state.current_head,
-            action,
-            persisted_signoff()?.as_deref(),
-        )
-        .await
-        .map_err(|error| match error {
-            ReplayCommitError::Identity(detail) => RebaseError::IdentityMissing(detail),
-            ReplayCommitError::ObjectLoad(detail) => RebaseError::CommitLoad {
-                commit: state.current_head.to_string(),
-                detail,
-            },
-            ReplayCommitError::Signing(detail) => RebaseError::ReplayInternal {
-                commit: stopped_sha.to_string(),
-                subject: subject.clone(),
-                kind: ReplayErrorKind::Sign,
-                detail,
-            },
-        })?;
+        let interactive = rebase_aux_is_interactive();
+        let next_folds = state
+            .todo_actions
+            .get(1)
+            .is_some_and(|next| next.folds_into_previous());
+        let needs_editor = interactive
+            && (matches!(
+                action,
+                RebaseTodoAction::Reword | RebaseTodoAction::FixupKeepEdit
+            ) || (matches!(action, RebaseTodoAction::Squash) && !next_folds));
+
+        let signoff = persisted_signoff()?;
+        let new_commit = if needs_editor {
+            let mut content = build_unsigned_replay_content(
+                &original_commit,
+                new_tree_id,
+                state.current_head,
+                action,
+                signoff.as_deref(),
+            )
+            .await
+            .map_err(|error| match error {
+                ReplayCommitError::Identity(detail) => RebaseError::IdentityMissing(detail),
+                ReplayCommitError::ObjectLoad(detail) => RebaseError::CommitLoad {
+                    commit: state.current_head.to_string(),
+                    detail,
+                },
+                ReplayCommitError::Signing(detail) => RebaseError::ReplayInternal {
+                    commit: stopped_sha.to_string(),
+                    subject: subject.clone(),
+                    kind: ReplayErrorKind::Sign,
+                    detail,
+                },
+            })?;
+            let author_from_oid = if action.folds_into_previous() {
+                state.current_head
+            } else {
+                stopped_sha
+            };
+            content.message = edit_rebase_message_text(&content.message).await?;
+            let edited_message = content.message.clone();
+            let parents = content.parents.clone();
+            match finalize_replayed_commit(content).await {
+                Ok(commit) => commit,
+                Err(ReplayCommitError::Identity(detail)) => {
+                    return Err(RebaseError::IdentityMissing(detail));
+                }
+                Err(ReplayCommitError::ObjectLoad(detail)) => {
+                    return Err(RebaseError::CommitLoad {
+                        commit: state.current_head.to_string(),
+                        detail,
+                    });
+                }
+                Err(ReplayCommitError::Signing(detail)) => {
+                    let mut aux = RebaseAuxState::load_optional()?.unwrap_or_default();
+                    aux.pending_rewrite = Some(PendingRebaseRewrite {
+                        original_oid: stopped_sha.to_string(),
+                        parents: parents.iter().map(ToString::to_string).collect(),
+                        author_from_oid: author_from_oid.to_string(),
+                        message: edited_message,
+                        is_edit_amend: false,
+                        folded: action.folds_into_previous(),
+                        previous_tip: state.current_head.to_string(),
+                    });
+                    aux.save()?;
+                    return Err(RebaseError::ReplayInternal {
+                        commit: stopped_sha.to_string(),
+                        subject: subject.clone(),
+                        kind: ReplayErrorKind::Sign,
+                        detail,
+                    });
+                }
+            }
+        } else {
+            create_replayed_commit(
+                &original_commit,
+                new_tree_id,
+                state.current_head,
+                action,
+                signoff.as_deref(),
+            )
+            .await
+            .map_err(|error| match error {
+                ReplayCommitError::Identity(detail) => RebaseError::IdentityMissing(detail),
+                ReplayCommitError::ObjectLoad(detail) => RebaseError::CommitLoad {
+                    commit: state.current_head.to_string(),
+                    detail,
+                },
+                ReplayCommitError::Signing(detail) => RebaseError::ReplayInternal {
+                    commit: stopped_sha.to_string(),
+                    subject: subject.clone(),
+                    kind: ReplayErrorKind::Sign,
+                    detail,
+                },
+            })?
+        };
         save_object(&new_commit, &new_commit.id)
             .map_err(|e| RebaseError::CommitSave(e.to_string()))?;
         record_current_repo_commit_revision_with_predecessors_for_active_operation(
@@ -4991,8 +6605,29 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
         if let Some(applied) = applied_commits.last_mut() {
             applied.commit = state.current_head.to_string();
         }
-        if rebase_aux_is_interactive() {
+        if interactive {
             consume_applied_interactive_instruction()?;
+            if action == RebaseTodoAction::Edit {
+                let (abbrev, subject) = stopped_at_from_original(&state);
+                set_interactive_stop("edit")?;
+                let kind = InteractiveStopKind::Edit { abbrev, subject };
+                print_interactive_stop(&kind);
+                let mut result = interactive_drive_output(
+                    "continue",
+                    None,
+                    Some(state.onto.to_string()),
+                    None,
+                    Some(previous_commit),
+                    branch,
+                    &state,
+                    InteractiveDriveOutcome::Stopped {
+                        summary: RebaseReplaySummary::default(),
+                        kind,
+                    },
+                );
+                result.applied_commits = applied_commits;
+                return Ok(result);
+            }
         }
     }
 
@@ -5306,6 +6941,122 @@ async fn run_rebase_skip(output: &OutputConfig) -> Result<RebaseOutput, RebaseEr
         .await;
     }
 
+    if let Some(mut aux) = RebaseAuxState::load_optional()?
+        && let Some(pending) = aux.pending_merge.take()
+    {
+        aux.save()?;
+        let skipped_sha = state.stopped_sha.or_else(|| {
+            pending
+                .original_commit
+                .as_deref()
+                .and_then(|s| crate::internal::object_format::parse_repo_oid(s).ok())
+        });
+        let skipped_subject = Some(commit_subject_from_message(&pending.message));
+        if let Some(oid) = skipped_sha {
+            record_rebase_rewrite(oid, state.current_head, state.current_head, false)?;
+        }
+        state.stopped_sha = None;
+        state.save().await.map_err(RebaseError::StateSave)?;
+        consume_applied_interactive_instruction()?;
+        restore_current_head_tree(&state)?;
+        return finish_replay_or_drive(
+            &mut state,
+            &branch,
+            &onto_display,
+            "skip",
+            Some(previous_commit),
+            Vec::new(),
+            Vec::new(),
+            skipped_sha.map(|id| id.to_string()),
+            skipped_subject,
+            output,
+        )
+        .await;
+    }
+
+    if let Some(mut aux) = RebaseAuxState::load_optional()?
+        && let Some(pending) = aux.pending_rewrite.take()
+    {
+        if pending.is_edit_amend {
+            aux.interactive_stop = None;
+            aux.save()?;
+            state.stopped_sha = None;
+            state.save().await.map_err(RebaseError::StateSave)?;
+            restore_current_head_tree(&state)?;
+            return finish_replay_or_drive(
+                &mut state,
+                &branch,
+                &onto_display,
+                "skip",
+                Some(previous_commit),
+                Vec::new(),
+                Vec::new(),
+                Some(pending.original_oid),
+                Some(commit_subject_from_message(&pending.message)),
+                output,
+            )
+            .await;
+        }
+        aux.save()?;
+        let skipped_sha = state
+            .stopped_sha
+            .or_else(|| crate::internal::object_format::parse_repo_oid(&pending.original_oid).ok())
+            .or_else(|| state.todo.front().cloned())
+            .ok_or(RebaseError::NoCommitToSkip)?;
+        let skipped_subject = Some(commit_subject_from_message(&pending.message));
+        record_rebase_rewrite(skipped_sha, state.current_head, state.current_head, false)?;
+        state.todo.pop_front();
+        let skipped_action = state.todo_actions.pop_front();
+        state.stopped_sha = None;
+        if matches!(
+            skipped_action.unwrap_or(RebaseTodoAction::Pick),
+            RebaseTodoAction::Pick | RebaseTodoAction::Reword | RebaseTodoAction::Edit
+        ) {
+            downgrade_leading_autosquash_dependents(&mut state.todo_actions);
+        }
+        state.save().await.map_err(RebaseError::StateSave)?;
+        if rebase_aux_is_interactive() {
+            consume_applied_interactive_instruction()?;
+        }
+        restore_current_head_tree(&state)?;
+        return finish_replay_or_drive(
+            &mut state,
+            &branch,
+            &onto_display,
+            "skip",
+            Some(previous_commit),
+            Vec::new(),
+            Vec::new(),
+            Some(skipped_sha.to_string()),
+            skipped_subject,
+            output,
+        )
+        .await;
+    }
+
+    if RebaseAuxState::load_optional()?
+        .and_then(|aux| aux.interactive_stop)
+        .as_deref()
+        == Some("edit")
+        && state.stopped_sha.is_none()
+    {
+        clear_interactive_stop()?;
+        restore_current_head_tree(&state)?;
+        return finish_replay_or_drive(
+            &mut state,
+            &branch,
+            &onto_display,
+            "skip",
+            Some(previous_commit),
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            output,
+        )
+        .await;
+    }
+
     let skipped_sha = state
         .stopped_sha
         .or_else(|| state.todo.front().cloned())
@@ -5319,9 +7070,13 @@ async fn run_rebase_skip(output: &OutputConfig) -> Result<RebaseOutput, RebaseEr
     state.todo.pop_front();
     let skipped_action = state.todo_actions.pop_front();
     state.stopped_sha = None;
-    if skipped_action.unwrap_or(RebaseTodoAction::Pick) == RebaseTodoAction::Pick {
+    if matches!(
+        skipped_action.unwrap_or(RebaseTodoAction::Pick),
+        RebaseTodoAction::Pick | RebaseTodoAction::Reword | RebaseTodoAction::Edit
+    ) {
         downgrade_leading_autosquash_dependents(&mut state.todo_actions);
     }
+    state.save().await.map_err(RebaseError::StateSave)?;
     if rebase_aux_is_interactive() {
         consume_applied_interactive_instruction()?;
     }
@@ -6280,6 +8035,265 @@ async fn resolve_rebase_onto_commit(
     resolve_branch_or_commit(onto).await
 }
 
+fn flatten_tree_for_favor_merge(
+    tree_id: &ObjectHash,
+    prefix: &Path,
+    out: &mut HashMap<PathBuf, merge::MergeTreeEntry>,
+    gitlinks: &mut BTreeMap<PathBuf, ObjectHash>,
+) -> Result<(), String> {
+    let tree: Tree = load_object(tree_id).map_err(|error| {
+        format!("failed to load tree {tree_id} during rebase strategy-option merge: {error}")
+    })?;
+    for item in &tree.tree_items {
+        let path = if prefix.as_os_str().is_empty() {
+            PathBuf::from(&item.name)
+        } else {
+            prefix.join(&item.name)
+        };
+        match item.mode {
+            TreeItemMode::Tree => {
+                flatten_tree_for_favor_merge(&item.id, &path, out, gitlinks)?;
+            }
+            TreeItemMode::Commit => {
+                gitlinks.insert(path, item.id);
+            }
+            mode => {
+                out.insert(
+                    path,
+                    merge::MergeTreeEntry {
+                        hash: item.id,
+                        mode,
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_dir_file_conflict(items: &HashMap<PathBuf, merge::MergeTreeEntry>) -> bool {
+    let mut dir_prefixes: HashSet<PathBuf> = HashSet::new();
+    for path in items.keys() {
+        let mut cur = path.parent();
+        while let Some(parent) = cur {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            dir_prefixes.insert(parent.to_path_buf());
+            cur = parent.parent();
+        }
+    }
+    items.keys().any(|path| dir_prefixes.contains(path))
+}
+
+fn merge_items_with_favor(
+    base_items: &HashMap<PathBuf, merge::MergeTreeEntry>,
+    our_items: &HashMap<PathBuf, merge::MergeTreeEntry>,
+    their_items: &HashMap<PathBuf, merge::MergeTreeEntry>,
+    favor: merge::MergeFavor,
+) -> Result<Option<HashMap<PathBuf, merge::MergeTreeEntry>>, String> {
+    use std::collections::BTreeSet;
+
+    let mut all_paths: BTreeSet<&PathBuf> = BTreeSet::new();
+    all_paths.extend(base_items.keys());
+    all_paths.extend(our_items.keys());
+    all_paths.extend(their_items.keys());
+
+    let mut merged: HashMap<PathBuf, merge::MergeTreeEntry> = HashMap::new();
+    for path in all_paths {
+        let base = base_items.get(path);
+        let ours = our_items.get(path);
+        let theirs = their_items.get(path);
+
+        if ours == theirs {
+            if let Some(entry) = ours {
+                merged.insert(path.clone(), *entry);
+            }
+            continue;
+        }
+        if ours == base {
+            if let Some(entry) = theirs {
+                merged.insert(path.clone(), *entry);
+            }
+            continue;
+        }
+        if theirs == base {
+            if let Some(entry) = ours {
+                merged.insert(path.clone(), *entry);
+            }
+            continue;
+        }
+
+        match (base, ours, theirs) {
+            // Modify/delete conflicts are NOT auto-resolved by `-X ours`/`-X theirs`
+            // in Git: fall back to the full merge engine to emit conflict stages.
+            (Some(_), Some(_), None) | (Some(_), None, Some(_)) => return Ok(None),
+            (base_opt, Some(our_entry), Some(their_entry)) => {
+                let is_regular_blob = |m: TreeItemMode| {
+                    matches!(m, TreeItemMode::Blob | TreeItemMode::BlobExecutable)
+                };
+                let entry = if is_regular_blob(our_entry.mode)
+                    && is_regular_blob(their_entry.mode)
+                    && base_opt.is_none_or(|b| is_regular_blob(b.mode))
+                {
+                    let base_bytes = match base_opt {
+                        Some(b) => {
+                            load_object::<Blob>(&b.hash)
+                                .map_err(|error| error.to_string())?
+                                .data
+                        }
+                        None => Vec::new(),
+                    };
+                    let our_blob: Blob =
+                        load_object(&our_entry.hash).map_err(|error| error.to_string())?;
+                    let their_blob: Blob =
+                        load_object(&their_entry.hash).map_err(|error| error.to_string())?;
+                    let looks_binary = base_bytes.contains(&0)
+                        || our_blob.data.contains(&0)
+                        || their_blob.data.contains(&0);
+                    let hash = if looks_binary {
+                        match favor {
+                            merge::MergeFavor::Ours => our_entry.hash,
+                            merge::MergeFavor::Theirs => their_entry.hash,
+                        }
+                    } else {
+                        let merged_bytes = merge::merge_bytes_with_favor(
+                            &base_bytes,
+                            &our_blob.data,
+                            &their_blob.data,
+                            favor,
+                        )?;
+                        let blob = Blob::from_content_bytes(merged_bytes);
+                        save_object(&blob, &blob.id).map_err(|error| {
+                            format!(
+                                "failed to save favored rebase merge blob for '{}': {error}",
+                                path.display()
+                            )
+                        })?;
+                        blob.id
+                    };
+                    let mode = if our_entry.mode == their_entry.mode {
+                        our_entry.mode
+                    } else if base_opt.is_some_and(|b| our_entry.mode == b.mode) {
+                        their_entry.mode
+                    } else if base_opt.is_some_and(|b| their_entry.mode == b.mode) {
+                        our_entry.mode
+                    } else {
+                        match favor {
+                            merge::MergeFavor::Ours => our_entry.mode,
+                            merge::MergeFavor::Theirs => their_entry.mode,
+                        }
+                    };
+                    merge::MergeTreeEntry { hash, mode }
+                } else {
+                    match favor {
+                        merge::MergeFavor::Ours => *our_entry,
+                        merge::MergeFavor::Theirs => *their_entry,
+                    }
+                };
+                merged.insert(path.clone(), entry);
+            }
+            _ => return Ok(None),
+        }
+    }
+
+    if has_dir_file_conflict(&merged) {
+        return Ok(None);
+    }
+    Ok(Some(merged))
+}
+
+/// Three-way tree merge for rebase replay and `-r` `merge` instructions.
+/// When no `-X` strategy option is active, delegates straight to
+/// [`merge::merge_rebase_trees`]; when `-X ours` or `-X theirs` is active,
+/// resolves 3-way content conflicts using hunk-level favor and falls back to
+/// `merge::merge_rebase_trees` for non-content conflicts (modify/delete, D/F).
+async fn merge_trees_for_rebase(
+    base_commits: &[Commit],
+    our_commit: &Commit,
+    their_commit: &Commit,
+    strategy_option: Option<merge::MergeFavor>,
+) -> Result<merge::RebaseTreeMergeOutcome, String> {
+    let Some(favor) = strategy_option else {
+        return merge::merge_rebase_trees(base_commits, our_commit, their_commit)
+            .await
+            .map_err(|error| error.to_string());
+    };
+
+    let mut our_items = HashMap::new();
+    let mut our_gitlinks = BTreeMap::new();
+    flatten_tree_for_favor_merge(
+        &our_commit.tree_id,
+        Path::new(""),
+        &mut our_items,
+        &mut our_gitlinks,
+    )?;
+
+    let mut their_items = HashMap::new();
+    let mut their_gitlinks = BTreeMap::new();
+    flatten_tree_for_favor_merge(
+        &their_commit.tree_id,
+        Path::new(""),
+        &mut their_items,
+        &mut their_gitlinks,
+    )?;
+
+    let mut gitlink_inputs = Vec::with_capacity(base_commits.len() + 2);
+    let mut base_maps = Vec::with_capacity(base_commits.len());
+    for base in base_commits {
+        let mut items = HashMap::new();
+        let mut links = BTreeMap::new();
+        flatten_tree_for_favor_merge(&base.tree_id, Path::new(""), &mut items, &mut links)?;
+        gitlink_inputs.push(links);
+        base_maps.push(items);
+    }
+    let passthrough_gitlinks = our_gitlinks.clone();
+    gitlink_inputs.push(our_gitlinks);
+    gitlink_inputs.push(their_gitlinks);
+    merge::ensure_gitlinks_uniform_across_inputs("rebase", &gitlink_inputs)
+        .map_err(|error| error.to_string())?;
+
+    let base_items = match base_maps.as_slice() {
+        [] => HashMap::new(),
+        [only] => only.clone(),
+        [first, rest @ ..] => {
+            let mut acc = first.clone();
+            let empty = HashMap::new();
+            for next in rest {
+                match merge_items_with_favor(&empty, &acc, next, favor)? {
+                    Some(folded) => acc = folded,
+                    None => {
+                        return merge::merge_rebase_trees(base_commits, our_commit, their_commit)
+                            .await
+                            .map_err(|error| error.to_string());
+                    }
+                }
+            }
+            acc
+        }
+    };
+
+    let Some(mut merged_items) =
+        merge_items_with_favor(&base_items, &our_items, &their_items, favor)?
+    else {
+        return merge::merge_rebase_trees(base_commits, our_commit, their_commit)
+            .await
+            .map_err(|error| error.to_string());
+    };
+
+    for (path, gitlink) in passthrough_gitlinks {
+        merged_items.insert(
+            path,
+            merge::MergeTreeEntry {
+                hash: gitlink,
+                mode: TreeItemMode::Commit,
+            },
+        );
+    }
+    let tree_id = merge::create_tree_from_items_map(&merged_items)?;
+    Ok(merge::RebaseTreeMergeOutcome::Clean { tree_id })
+}
+
 /// Replay a single commit with conflict detection
 ///
 /// This function performs a three-way merge to apply the changes from one commit
@@ -6294,6 +8308,7 @@ async fn resolve_rebase_onto_commit(
 /// a merged tree. If both `ours` and `theirs` modify the same path in
 /// incompatible ways relative to `base`, the function reports a conflict
 /// and leaves resolution to the caller.
+#[allow(clippy::too_many_arguments)]
 async fn replay_commit_with_unified_merge(
     commit_to_replay_id: &ObjectHash,
     new_parent_id: &ObjectHash,
@@ -6302,6 +8317,8 @@ async fn replay_commit_with_unified_merge(
     rerere_autoupdate: Option<bool>,
     signoff: Option<&str>,
     force_rebase: bool,
+    strategy_option: Option<merge::MergeFavor>,
+    defer_commit_for_editor: bool,
 ) -> ReplayResult {
     let index_file = path::index();
     let current_index = match git_internal::internal::index::Index::load(&index_file) {
@@ -6324,6 +8341,8 @@ async fn replay_commit_with_unified_merge(
     // landing commit first, so a reuse-only replay would otherwise leave the
     // tree at the pre-rebase tip or the newbase.
     if !force_rebase
+        && !defer_commit_for_editor
+        && signoff.is_none()
         && action == RebaseTodoAction::Pick
         && (commit_to_replay.parent_commit_ids.first() == Some(new_parent_id)
             || commit_to_replay_id == new_parent_id)
@@ -6356,19 +8375,25 @@ async fn replay_commit_with_unified_merge(
         }
     };
 
-    let new_tree_id =
-        match merge::merge_rebase_trees(&base_commits, &our_commit, &commit_to_replay).await {
-            Ok(merge::RebaseTreeMergeOutcome::Clean { tree_id }) => tree_id,
-            Ok(merge::RebaseTreeMergeOutcome::Conflicted { paths }) => {
-                if let Err(error) = crate::command::rerere::auto_update(rerere_autoupdate).await {
-                    tracing::warn!("rerere auto-update after rebase conflict failed: {error}");
-                }
-                return ReplayResult::conflict(paths);
+    let new_tree_id = match merge_trees_for_rebase(
+        &base_commits,
+        &our_commit,
+        &commit_to_replay,
+        strategy_option,
+    )
+    .await
+    {
+        Ok(merge::RebaseTreeMergeOutcome::Clean { tree_id }) => tree_id,
+        Ok(merge::RebaseTreeMergeOutcome::Conflicted { paths }) => {
+            if let Err(error) = crate::command::rerere::auto_update(rerere_autoupdate).await {
+                tracing::warn!("rerere auto-update after rebase conflict failed: {error}");
             }
-            Err(error) => {
-                return ReplayResult::internal(ReplayErrorKind::MergeEngine, error.to_string());
-            }
-        };
+            return ReplayResult::conflict(paths);
+        }
+        Err(error) => {
+            return ReplayResult::internal(ReplayErrorKind::MergeEngine, error);
+        }
+    };
 
     // `--empty=drop`: a commit that BECOMES empty after replay (the merged tree
     // equals the new parent's tree — its changes are already on the new base) is
@@ -6393,6 +8418,10 @@ async fn replay_commit_with_unified_merge(
         }
         let subject = commit_subject_from_message(&commit_to_replay.message);
         return ReplayResult::BecameEmptyDropped { subject };
+    }
+
+    if defer_commit_for_editor {
+        return ReplayResult::ReadyForMessageEdit { new_tree_id };
     }
 
     let new_commit = match create_replayed_commit(
@@ -6589,13 +8618,13 @@ async fn finalize_replayed_commit(
 ///   which is why they read it off `target` rather than `original_commit`.
 /// * **committer** is the person running the rebase, resolved exactly as
 ///   `libra commit` resolves it, with a fresh timestamp.
-async fn create_replayed_commit(
+async fn build_unsigned_replay_content(
     original_commit: &Commit,
     tree_id: ObjectHash,
     new_parent_id: ObjectHash,
     action: RebaseTodoAction,
     signoff: Option<&str>,
-) -> Result<Commit, ReplayCommitError> {
+) -> Result<UnsignedReplayContent, ReplayCommitError> {
     let (committer, _) = crate::command::commit::create_committer_signature()
         .await
         .map_err(|error| ReplayCommitError::Identity(error.to_string()))?;
@@ -6674,6 +8703,19 @@ async fn create_replayed_commit(
         content.message =
             crate::command::commit::append_trailers(&content.message, &[line.to_string()]);
     }
+    Ok(content)
+}
+
+async fn create_replayed_commit(
+    original_commit: &Commit,
+    tree_id: ObjectHash,
+    new_parent_id: ObjectHash,
+    action: RebaseTodoAction,
+    signoff: Option<&str>,
+) -> Result<Commit, ReplayCommitError> {
+    let content =
+        build_unsigned_replay_content(original_commit, tree_id, new_parent_id, action, signoff)
+            .await?;
     finalize_replayed_commit(content).await
 }
 

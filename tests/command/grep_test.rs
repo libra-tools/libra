@@ -9982,3 +9982,127 @@ fn max_count_negative_unlimited() {
         b"file:foo mmap bar\nfile:foo_mmap bar\nfile:foo_mmap bar mmap\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PLM-05 (#540) + GAW-09 (#918): assume-unchanged (CE_VALID) + i-t-a grep tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plm05_tc1590_grep_cached_ce_valid_and_skip_worktree() {
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("both.txt"), "indexed_needle\n").expect("write both.txt");
+    assert_cli_success(&run_libra_command(&["add", "both.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--assume-unchanged", "both.txt"], &repo),
+        "mark assume-unchanged",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--skip-worktree", "both.txt"], &repo),
+        "mark skip-worktree",
+    );
+    // Modify worktree so only the index blob matches `indexed_needle`.
+    fs::write(repo.join("both.txt"), "worktree_only\n").expect("modify both.txt");
+
+    let cached = run_libra_command(&["grep", "--cached", "indexed_needle"], &repo);
+    assert_cli_success(&cached, "grep --cached on CE_VALID + SKIP_WORKTREE");
+    assert_eq!(cached.stdout, b"both.txt:indexed_needle\n");
+}
+
+#[test]
+fn plm05_tc1593_grep_assume_unchanged_skips_worktree() {
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("a.txt"), "committed_token\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--assume-unchanged", "a.txt"], &repo),
+        "mark assume-unchanged",
+    );
+    fs::write(repo.join("a.txt"), "worktree_only_edit\n").expect("modify a.txt");
+
+    // Worktree-only content must NOT be searched.
+    let miss = run_libra_command(&["grep", "worktree_only_edit"], &repo);
+    assert_eq!(
+        miss.status.code(),
+        Some(1),
+        "grep must not read worktree edits for assume-unchanged entries"
+    );
+    assert!(miss.stdout.is_empty());
+
+    // Index blob content IS found (even when worktree file is modified or removed).
+    let hit = run_libra_command(&["grep", "committed_token"], &repo);
+    assert_cli_success(&hit, "grep finds index blob for assume-unchanged");
+    assert_eq!(hit.stdout, b"a.txt:committed_token\n");
+
+    fs::remove_file(repo.join("a.txt")).expect("remove a.txt from worktree");
+    let hit_deleted = run_libra_command(&["grep", "committed_token"], &repo);
+    assert_cli_success(
+        &hit_deleted,
+        "grep finds index blob even when worktree deleted",
+    );
+    assert_eq!(hit_deleted.stdout, b"a.txt:committed_token\n");
+}
+
+#[test]
+fn gaw09_grep_l_excludes_intent_to_add_and_assume_unchanged() {
+    // Upstream t/t7810-grep.sh:
+    // "grep does not report i-t-a and assume unchanged with -L"
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("tracked.txt"), "hello\n").expect("write tracked.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], &repo),
+        "add tracked.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit",
+    );
+
+    fs::write(repo.join("ita.txt"), "new content\n").expect("write ita.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "-N", "ita.txt"], &repo),
+        "add -N ita.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--assume-unchanged", "ita.txt"], &repo),
+        "mark ita.txt assume-unchanged",
+    );
+
+    let wt_l = run_libra_command(&["grep", "-L", "nonexistent_string"], &repo);
+    assert_cli_success(&wt_l, "grep -L without --cached");
+    assert_eq!(
+        wt_l.stdout, b"tracked.txt\n",
+        "grep -L must exclude intent-to-add + assume-unchanged entries"
+    );
+
+    let cached_l = run_libra_command(&["grep", "-L", "--cached", "nonexistent_string"], &repo);
+    assert_cli_success(&cached_l, "grep -L --cached");
+    assert_eq!(
+        cached_l.stdout, b"tracked.txt\n",
+        "grep -L --cached must also exclude intent-to-add entries"
+    );
+}

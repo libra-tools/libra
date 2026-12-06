@@ -397,11 +397,12 @@ fn test_describe_glob_over_256_chars_rejected() {
     assert_eq!(report.error_code, "LBR-CLI-002");
 }
 
-/// A malformed glob pattern is rejected with a usage error rather than panicking.
+/// A malformed glob pattern (unterminated character class under Git wildmatch)
+/// is rejected with a usage error rather than panicking.
 #[test]
 fn test_describe_invalid_glob_rejected() {
     let repo = create_committed_repo_via_cli();
-    let output = run_libra_command(&["describe", "--match", "v{1"], repo.path());
+    let output = run_libra_command(&["describe", "--match", "v[1"], repo.path());
     assert_eq!(
         output.status.code(),
         Some(129),
@@ -1776,4 +1777,170 @@ fn test_describe_option_matrix_matches_git() {
         String::from_utf8_lossy(&dirty.stdout).trim(),
         format!("v1.0-1-g{}-dirty", &head[..7])
     );
+}
+
+/// LSD-02 (TC-1040 / t6120#54-#56): `--all --match` matches `refs/tags/`,
+/// `refs/heads/`, and `refs/remotes/` using Git `wildmatch` (`*` crosses `/`),
+/// and strictly excludes refs of other types (`refs/notes/*`, `refs/original/*`)
+/// whenever `--match` or `--exclude` is active.
+#[test]
+fn test_describe_all_match_excludes_other_ref_types_tc1040() {
+    let repo = tempdir().expect("repo");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    std::fs::write(p.join("a"), "1\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a"], p), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    std::fs::write(p.join("a"), "2\n").expect("write a2");
+    assert_cli_success(&run_libra_command(&["add", "a"], p), "add a2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "ann", "test-annotated", &c2], p),
+        "tag test-annotated",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch_C", &c1], p),
+        "branch_C",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "sub/local", &c1], p),
+        "sub/local",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/sub/topic", &c1], p),
+        "update-ref remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/original/original_branch_1", &c1], p),
+        "update-ref original",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/notes/original_branch_1", &c1], p),
+        "update-ref notes",
+    );
+
+    let stdout =
+        |out: &std::process::Output| String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+    // TC-1040 (t6120#56): `--match` does not work for other ref types.
+    let fail = run_libra_command(
+        &[
+            "describe",
+            "--all",
+            "--match=*original_branch_*",
+            "test-annotated~1",
+        ],
+        p,
+    );
+    assert!(
+        !fail.status.success(),
+        "TC-1040 must fail on other-type refs"
+    );
+    let (_stderr, report) = parse_cli_error_stderr(&fail.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-003");
+
+    // t6120#54 + wildmatch slash-crossing `*` on local branch `heads/sub/local`.
+    let local_slash = run_libra_command(&["describe", "--all", "--match=*local", &c1], p);
+    assert_cli_success(&local_slash, "slash-crossing branch match");
+    assert_eq!(stdout(&local_slash), "heads/sub/local");
+
+    // t6120#55 + wildmatch slash-crossing `*` on remote `remotes/origin/sub/topic`.
+    let remote_slash = run_libra_command(&["describe", "--all", "--match=origin/*topic", &c1], p);
+    assert_cli_success(&remote_slash, "slash-crossing remote match");
+    assert_eq!(stdout(&remote_slash), "remotes/origin/sub/topic");
+
+    // Remote ref matches on `<remote>/<branch>`, never bare `<branch>`.
+    let remote_no_prefix = run_libra_command(&["describe", "--all", "--match=sub/topic", &c1], p);
+    assert!(
+        !remote_no_prefix.status.success(),
+        "remote branch must not match without remote name"
+    );
+
+    // Without branches/remotes/tags on `c1`, `--all` without filters can use
+    // other ref types, whereas `--exclude=nomatch` excludes other ref types.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "branch_C"], p),
+        "del branch_C",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "sub/local"], p),
+        "del sub/local",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "-d", "refs/remotes/origin/sub/topic"], p),
+        "del remote",
+    );
+
+    let unfiltered_other = run_libra_command(&["describe", "--all", &c1], p);
+    assert_cli_success(&unfiltered_other, "unfiltered --all uses other refs");
+    assert_eq!(stdout(&unfiltered_other), "notes/original_branch_1");
+
+    let exclude_other = run_libra_command(&["describe", "--all", "--exclude=nomatch", &c1], p);
+    assert!(
+        !exclude_other.status.success(),
+        "--exclude must exclude other-type refs"
+    );
+    let (_stderr, report) = parse_cli_error_stderr(&exclude_other.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-003");
+}
+
+/// LSD-02 (TC-1035 / t6120#67): `describe --contains --all --match='B'` fails
+/// with `LBR-REPO-003` when no tag/head/remote matches, and succeeds when a
+/// matching tag or slash-spanning branch matches.
+#[test]
+fn test_describe_contains_all_match_no_match_tc1035() {
+    let repo = tempdir().expect("repo");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    std::fs::write(p.join("f"), "one\n").expect("write f");
+    assert_cli_success(&run_libra_command(&["add", "f"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "A", "A", &c1], p),
+        "tag A",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/other/B", &c1], p),
+        "other ref named B",
+    );
+
+    // TC-1035: neither `tags/A` nor `heads/main` matches `B`, and `refs/other/B`
+    // must be excluded by `--match`.
+    let out = run_libra_command(&["describe", "--contains", "--all", "--match=B", &c1], p);
+    assert!(
+        !out.status.success(),
+        "TC-1035 must fail when no ref matches"
+    );
+    let (_stderr, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-003");
+
+    // Adding a matching tag `dir/B` matches slash-crossing `*B`.
+    assert_cli_success(&run_libra_command(&["tag", "dir/B", &c1], p), "tag dir/B");
+    let hit = run_libra_command(&["describe", "--contains", "--all", "--match=*B", &c1], p);
+    assert_cli_success(&hit, "wildmatch *B matches tags/dir/B");
+    assert_eq!(String::from_utf8_lossy(&hit.stdout).trim(), "tags/dir/B");
 }

@@ -534,3 +534,8 @@ Note: jj does not have a built-in grep command. Users rely on external tools lik
 | Failed to launch `-O` pager | `LBR-IO-002` (IoWriteFailed) | 128 |
 | `--recurse-submodules` with `--untracked` (`--untracked not supported with --recurse-submodules`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
 | `--recurse-submodules` with a populated submodule in scope (`--recurse-submodules cannot search populated submodule '<path>'`) | `LBR-UNSUPPORTED-001` (Unsupported) | 2 |
+
+## Wave AD Notes (`GAW-09`, `PLM-05`)
+
+- `libra grep -L` / `--files-without-match` excludes `intent-to-add` (`add -N`) and `assume-unchanged` (`CE_VALID`) entries matching Git (`GAW-09` / `#918`).
+- Working-tree `grep` honors index `CE_VALID` (`update-index --assume-unchanged`) entries (`PLM-05` / `#540`).

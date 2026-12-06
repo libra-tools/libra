@@ -77,3 +77,5 @@ flowchart TD
   - 真实删除非 `HEAD` 符号引用（人类成功静默），保留 `-d HEAD` 128 永久拒绝（SR-01）；缺失/非符号普通与 `--short` 读取统一 128/`LBR-CLI-003`（`ref <name> is not a symbolic ref`），`-q` 人类静默 exit 1、`--json -q` exit 1 + 空 stdout + stderr 结构化 envelope（同步更新 `plumbing_exit_contract_test` 中 `symbolic-ref non-HEAD` 为 128）。
   - 远端 `HEAD` 通过 `Head::{set,delete}_symbolic_remote_head` 单事务读写删，禁止 direct/symbolic 互覆并经 `sy03_direct_remote_head_symbolic_ref_rejected` / `sy03_symbolic_remote_head_update_ref_rejected` 双向联合验证 #541 `update-ref` 边界。
   - `shorten_ref_name` 实现完整 Git `--short` 规则（覆盖 TC-3158 UTF-8、TC-3159 `refs/remotes/<r>/HEAD -> <r>`、TC-3160 `refs/headsXfoo -> headsXfoo`、TC-3161 `refs/heads/%foo -> %foo`），并为通用/远端 `HEAD` 开启 `--json` 成功输出（`{name, target, short, action}`）。测试：`command::symbolic_ref_test::{sy02_*,sy08_*,sy03_*,sy10_*,sy11_*}`、`command::symbolic_ref::tests::sy02_*`、`command::plumbing_exit_contract_test`。
+
+- 2026-12-06（Wave AD `RBT-04` / `#556`）：落地双后端 `list_symbolic_refs`（支撑 `for-each-ref --include-root-refs` 与 `branch` 符号引用列表）、原子直接引用覆写，以及非 `refs/heads/*` 的 `HEAD` 指向与 `checkout` 支持（`TC-0347`）。

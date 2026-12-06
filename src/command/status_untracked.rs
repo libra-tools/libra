@@ -402,7 +402,7 @@ fn collect_tracked_worktree_changes(
         // ADR-SW-04 item 1: a skip-worktree entry is a sparse-checkout path
         // whose worktree copy may legitimately be absent or stale; it is
         // never a status change.
-        if stage0_entry.is_some_and(|entry| entry.flags.skip_worktree) {
+        if stage0_entry.is_some_and(|entry| entry.flags.skip_worktree || entry.flags.assume_valid) {
             continue;
         }
         // Git's `has_symlink_leading_path`: a tracked path (including a nested

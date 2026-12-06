@@ -14007,3 +14007,204 @@ fn rbt02_commit_respects_update_ref_cherry_pick_head_and_merge_msg_tc0796_tc0969
     .to_string();
     assert_eq!(log2, "Current User <cur@example.com> | reset author msg");
 }
+
+/// SAA-05 AC2 (`t7512#42` / TC-2807, `DEFER-SA-21`): when `libra revert old new`
+/// stops on a conflict, `GIT_EDITOR=true libra commit -a` and `libra commit --no-edit`
+/// receive the default revert message (honoring `--signoff` and `--reference`),
+/// conclude/advance the stopped revert, and clean up `MERGE_MSG`.
+#[test]
+fn saa05_revert_conflict_commit_a_default_message_t7512_42() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("a.txt"), "L1\nbase\nL3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    fs::write(p.join("a.txt"), "L1\nold-change\nL3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add old");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "old commit", "--no-verify"], p),
+        "commit old",
+    );
+    let old_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(p.join("b.txt"), "new-file\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], p), "add new");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "new commit", "--no-verify"], p),
+        "commit new",
+    );
+    let new_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(p.join("a.txt"), "L1\nhead-diverge\nL3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add diverge");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "diverge", "--no-verify"], p),
+        "commit diverge",
+    );
+
+    // 1. Multi-commit `revert old new` stops on conflict in `a.txt` with `MERGE_MSG`.
+    let conflict = run_libra_command(&["revert", "--no-edit", &old_oid, &new_oid], p);
+    assert!(!conflict.status.success(), "revert old new must conflict");
+    assert!(p.join(".libra/MERGE_MSG").exists(), "MERGE_MSG written");
+
+    fs::write(p.join("a.txt"), "L1\nresolved\nL3\n").unwrap();
+    let commit_out = run_libra_command_with_env(
+        &["commit", "-a", "--no-verify"],
+        p,
+        &[("GIT_EDITOR", "true")],
+    );
+    assert_cli_success(
+        &commit_out,
+        "GIT_EDITOR=true commit -a after revert conflict",
+    );
+    let msg = String::from_utf8_lossy(
+        &run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], p).stdout,
+    )
+    .to_string();
+    assert_eq!(
+        msg,
+        format!("Revert \"old commit\"\n\nThis reverts commit {old_oid}.\n"),
+        "commit -a must receive default revert message with # Conflicts stripped"
+    );
+    assert!(
+        !p.join(".libra/MERGE_MSG").exists(),
+        "MERGE_MSG must be cleared after commit -a"
+    );
+    assert!(
+        p.join(".libra/revert-state.json").exists(),
+        "remaining `new` commit keeps revert-state.json with stop_concluded=true"
+    );
+
+    // Continuing now drains `new_oid` cleanly.
+    assert_cli_success(
+        &run_libra_command(&["revert", "--continue"], p),
+        "revert --continue drains remaining new commit",
+    );
+    assert!(!p.join("b.txt").exists(), "new commit reverted");
+    assert!(!p.join(".libra/revert-state.json").exists());
+
+    // 2. Single-commit `revert --reference --signoff` conflict -> `GIT_EDITOR=true commit -a`
+    //    preserves both `--reference` and `--signoff` and clears `revert-state.json` + `MERGE_MSG`.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD~2"], p),
+        "reset back to diverge",
+    );
+    let conflict2 = run_libra_command(
+        &["revert", "--reference", "--signoff", "--no-edit", &old_oid],
+        p,
+    );
+    assert!(!conflict2.status.success(), "revert --reference conflicts");
+    fs::write(p.join("a.txt"), "L1\nresolved-ref\nL3\n").unwrap();
+    let commit_ref = run_libra_command_with_env(
+        &["commit", "-a", "--no-verify"],
+        p,
+        &[("GIT_EDITOR", "true")],
+    );
+    assert_cli_success(&commit_ref, "commit -a after revert --reference --signoff");
+    let msg_ref = String::from_utf8_lossy(
+        &run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], p).stdout,
+    )
+    .to_string();
+    assert!(
+        msg_ref.contains(&format!(
+            "This reverts commit {} (old commit, ",
+            &old_oid[..7]
+        )),
+        "commit -a must preserve --reference format: {msg_ref:?}"
+    );
+    assert!(
+        msg_ref.contains("Signed-off-by: "),
+        "commit -a must preserve --signoff trailer: {msg_ref:?}"
+    );
+    assert!(!p.join(".libra/MERGE_MSG").exists());
+    assert!(!p.join(".libra/revert-state.json").exists());
+
+    // 3. `libra commit --no-edit` after revert conflict also succeeds without editor.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD^"], p),
+        "reset back to diverge #2",
+    );
+    let conflict3 = run_libra_command(&["revert", "--no-edit", &old_oid], p);
+    assert!(!conflict3.status.success(), "revert conflicts #3");
+    fs::write(p.join("a.txt"), "L1\nresolved-no-edit\nL3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add resolved");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-edit", "--no-verify"], p),
+        "commit --no-edit after revert conflict",
+    );
+    let msg_no_edit = String::from_utf8_lossy(
+        &run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], p).stdout,
+    )
+    .to_string();
+    assert!(
+        msg_no_edit.contains("Revert \"old commit\"")
+            && msg_no_edit.contains(&format!("This reverts commit {old_oid}.")),
+        "commit --no-edit must receive default revert message: {msg_no_edit:?}"
+    );
+    assert!(!p.join(".libra/MERGE_MSG").exists());
+    assert!(!p.join(".libra/revert-state.json").exists());
+}
+
+/// DFP-04 AC5 (`t7524-commit-summary.sh#2`): `libra commit` prints Git-compatible
+/// `1 file changed, X insertions(+), Y deletions(-)` ignoring `-B` rewrites.
+#[test]
+fn commit_summary_ignores_rewrites_t7524() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    let original: String = (1..=40).map(|i| format!("orig-line-{i:02}\n")).collect();
+    fs::write(root.join("file.txt"), &original).expect("write original");
+    assert_cli_success(&run_libra_command(&["add", "file.txt"], root), "add orig");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add file", "--no-verify"], root),
+        "commit orig",
+    );
+
+    // Completely rewrite the file (30 unrelated lines).
+    let rewritten: String = (1..=30)
+        .map(|i| format!("completely-different-line-{i:02}\n"))
+        .collect();
+    fs::write(root.join("file.txt"), &rewritten).expect("write rewritten");
+    assert_cli_success(
+        &run_libra_command(&["add", "file.txt"], root),
+        "add rewritten",
+    );
+
+    let stat_plain = run_libra_command(&["diff", "--cached", "--stat"], root);
+    assert_cli_success(&stat_plain, "diff --cached --stat");
+    let stat_plain_summary = String::from_utf8_lossy(&stat_plain.stdout)
+        .lines()
+        .find(|line| line.contains("file changed"))
+        .expect("diff --cached --stat must emit summary line")
+        .to_string();
+
+    let stat_break = run_libra_command(&["diff", "--cached", "--stat", "--summary", "-B"], root);
+    assert_cli_success(&stat_break, "diff --cached --stat --summary -B");
+    let stat_break_out = String::from_utf8_lossy(&stat_break.stdout);
+    assert!(
+        stat_break_out.contains("rewrite file.txt"),
+        "expected -B --summary rewrite line:\n{stat_break_out}"
+    );
+
+    let commit_out = run_libra_command(&["commit", "-m", "rewrite", "--no-verify"], root);
+    assert_cli_success(&commit_out, "commit rewrite");
+    let commit_stdout = String::from_utf8_lossy(&commit_out.stdout);
+    let commit_summary = commit_stdout
+        .lines()
+        .find(|line| line.contains("file changed"))
+        .expect("commit must emit Git-compatible summary line")
+        .to_string();
+    assert_eq!(
+        commit_summary, stat_plain_summary,
+        "commit summary must match plain diff --cached --stat (ignoring rewrites):\n{commit_stdout}"
+    );
+}

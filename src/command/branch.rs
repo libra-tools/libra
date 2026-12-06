@@ -215,6 +215,11 @@ pub struct BranchListEntry {
     /// Uncolored human label (used by the `--column` layout). Omitted from JSON.
     #[serde(skip_serializing)]
     pub plain_name: String,
+    /// For symbolic refs (`refs/heads/*` symrefs and `refs/remotes/*/HEAD`),
+    /// the resolved canonical target refname (drives `%(symref)` in `--format`
+    /// and ` -> <short>` rendering in non-verbose human output). Omitted from JSON.
+    #[serde(skip_serializing)]
+    pub symref_target: Option<String>,
 }
 
 // action options are mutually exclusive with query options
@@ -3067,6 +3072,16 @@ async fn resolve_existing_remote_tracking_spec(
             return Ok(Some((short.to_string(), branch, found.commit)));
         }
     }
+    // CSR2-13 (#724): evaluate custom `remote.<name>.fetch` refspecs for both
+    // `<remote>/<branch>` specs and custom destination tracking refs
+    // (e.g. `refs/remotes/other_b/baz`, `refs/remotes/extra_dir/repo_c/extra_dir/spam`,
+    // `refs/repo_d/eggs`).
+    if let Some(found) = super::switch::resolve_custom_fetch_remote_tracking_spec(spec)
+        .await
+        .map_err(|err| BranchError::DelegatedCli(CliError::from(err)))?
+    {
+        return Ok(Some(found));
+    }
     Ok(None)
 }
 
@@ -3267,6 +3282,46 @@ pub(crate) async fn plan_checkout_branch_tracking(
         .map_err(CliError::from)
 }
 
+/// Plan upstream tracking for an already-resolved DWIM remote-tracking target
+/// (`CSR2-13` / `#724`), including remotes with custom `remote.<name>.fetch`
+/// refspecs (e.g. `refs/remotes/other_b/*`, `refs/repo_d/*`).
+pub(crate) async fn plan_dwim_branch_tracking(
+    new_branch: &str,
+    remote: &str,
+    remote_branch: &str,
+    track: Option<BranchTrackMode>,
+    no_track: bool,
+) -> CliResult<Option<PlannedBranchUpstream>> {
+    if no_track {
+        return Ok(None);
+    }
+    let should_track = match track {
+        Some(BranchTrackMode::Direct) => true,
+        Some(BranchTrackMode::Inherit) => {
+            emit_warning(format!(
+                "asked to inherit tracking from '{remote}/{remote_branch}', but no remote is set"
+            ));
+            false
+        }
+        None => match read_auto_setup_merge().await.map_err(CliError::from)? {
+            AutoSetupMerge::False => false,
+            AutoSetupMerge::Simple => remote_branch == new_branch,
+            AutoSetupMerge::True | AutoSetupMerge::Always => true,
+            AutoSetupMerge::Inherit => true,
+        },
+    };
+    if !should_track {
+        return Ok(None);
+    }
+    let display = format_upstream_ref(remote, remote_branch);
+    Ok(Some(PlannedBranchUpstream {
+        remote: remote.to_string(),
+        merge: remote_branch.to_string(),
+        local: false,
+        display,
+    }))
+}
+
 /// Persist a previously planned upstream configuration onto `branch`.
 pub(crate) async fn apply_planned_branch_upstream(
     branch: &str,
@@ -3338,7 +3393,113 @@ fn map_branch_name_interpret_error(
     }
 }
 
+fn parse_prior_branch_selector_nth(raw: &str) -> Option<usize> {
+    let inner = raw.strip_prefix("@{")?.strip_suffix('}')?;
+    if inner.contains("@{") || inner.contains('}') {
+        return None;
+    }
+    let digits = inner.strip_prefix('-')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let nth = digits.parse::<usize>().ok()?;
+    (nth >= 1).then_some(nth)
+}
+
+fn parse_reflog_checkout_source(message: &str) -> Option<&str> {
+    let movement = message.strip_prefix("moving from ")?;
+    let (from, to) = movement.rsplit_once(" to ")?;
+    if from.is_empty() || to.is_empty() {
+        return None;
+    }
+    Some(from)
+}
+
+fn reflog_source_looks_detached(source: &str, old_oid: &str) -> bool {
+    source.len() >= 4
+        && source.len() <= old_oid.len()
+        && source.bytes().all(|b| b.is_ascii_hexdigit())
+        && old_oid.starts_with(source)
+}
+
+/// Resolve an exact `@{-N}` branch-name shorthand from the current worktree's
+/// `HEAD` reflog — even if that prior branch was subsequently deleted (so
+/// `checkout -b @{-1}` and `branch @{-1}` can recreate it, matching Git
+/// `t2018#11` / `RBT-08`).
+///
+/// Returns `Ok(None)` when `raw` is not a `@{-N}` selector, when the N-th prior
+/// checkout was detached, or when fewer than `N` navigation entries exist in
+/// `HEAD`'s reflog. Storage read failures are propagated cleanly.
+pub(crate) async fn resolve_prior_branch_name_even_if_deleted(
+    raw: &str,
+) -> Result<Option<String>, CliError> {
+    let Some(nth) = parse_prior_branch_selector_nth(raw) else {
+        return Ok(None);
+    };
+    let entries = match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        CliError::fatal(format!(
+            "failed to detect repository backend while resolving '{raw}': {error}"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to open reflog store while resolving '{raw}': {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            crate::internal::reflog::Reflog::find_all_with_store(&*store, "HEAD")
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to read HEAD reflog while resolving '{raw}': {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = get_db_conn_instance().await;
+            crate::internal::reflog::Reflog::find_all(&db, "HEAD")
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to read HEAD reflog while resolving '{raw}': {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+        }
+    };
+
+    let Some(entry) = entries
+        .into_iter()
+        .filter(|entry| {
+            (entry.action == "switch" || entry.action == "checkout")
+                && parse_reflog_checkout_source(&entry.message).is_some()
+        })
+        .nth(nth - 1)
+    else {
+        return Ok(None);
+    };
+
+    let Some(source) = parse_reflog_checkout_source(&entry.message) else {
+        return Ok(None);
+    };
+    if reflog_source_looks_detached(source, &entry.old_oid) {
+        return Ok(None);
+    }
+    Ok(Some(source.to_string()))
+}
+
 async fn interpret_local_branch_name(raw: &str) -> Result<String, BranchError> {
+    if let Some(local_name) = resolve_prior_branch_name_even_if_deleted(raw)
+        .await
+        .map_err(BranchError::DelegatedCli)?
+    {
+        return Ok(local_name);
+    }
     if let Some(full_ref) = crate::utils::util::resolve_push_spec(raw)
         .await
         .map_err(|error| map_branch_name_interpret_error(raw, error))?
@@ -4126,10 +4287,13 @@ async fn rename_branch_impl(
     let (old_name, new_name) = match args.len() {
         0 => return Err(BranchError::RenameMissingName),
         1 => match Head::current().await {
-            Head::Branch(name) => (name, args[0].clone()),
+            Head::Branch(name) => (name, interpret_local_branch_name(&args[0]).await?),
             Head::Detached(_) => return Err(detached_head_branch_error()),
         },
-        2 => (args[0].clone(), args[1].clone()),
+        2 => (
+            interpret_local_branch_name(&args[0]).await?,
+            interpret_local_branch_name(&args[1]).await?,
+        ),
         _ => return Err(BranchError::RenameTooManyArgs),
     };
 
@@ -5036,10 +5200,13 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
     let (old_name, new_name) = match args.len() {
         0 => return Err(BranchError::RenameMissingName),
         1 => match Head::current().await {
-            Head::Branch(name) => (name, args[0].clone()),
+            Head::Branch(name) => (name, interpret_local_branch_name(&args[0]).await?),
             Head::Detached(_) => return Err(detached_head_branch_error()),
         },
-        2 => (args[0].clone(), args[1].clone()),
+        2 => (
+            interpret_local_branch_name(&args[0]).await?,
+            interpret_local_branch_name(&args[1]).await?,
+        ),
         _ => return Err(BranchError::CopyTooManyArgs),
     };
 
@@ -6058,6 +6225,60 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
             .map_err(map_branch_store_error)?,
         BranchListMode::Remote => vec![],
     };
+    let mut local_symref_targets: HashMap<String, String> = HashMap::new();
+    if matches!(list_mode, BranchListMode::Local | BranchListMode::All) {
+        let existing_local: HashSet<String> =
+            local_branches.iter().map(|b| b.name.clone()).collect();
+        let sym_rows = crate::internal::symbolic_ref::list_symbolic_refs(&WorktreeScope::Main)
+            .await
+            .map_err(|err| BranchError::StorageQueryFailed(err.to_string()))?;
+        for (full_name, _immediate_target) in sym_rows {
+            let Some(short_name) = full_name.strip_prefix("refs/heads/") else {
+                continue;
+            };
+            if existing_local.contains(short_name) {
+                continue;
+            }
+            let resolved = match crate::internal::symbolic_ref::resolve_symbolic_ref(
+                &full_name,
+                &WorktreeScope::Main,
+                true,
+            )
+            .await
+            {
+                Ok(resolved) => resolved,
+                Err(
+                    crate::internal::symbolic_ref::SymbolicRefResolveError::Cycle { .. }
+                    | crate::internal::symbolic_ref::SymbolicRefResolveError::MaxDepthExceeded {
+                        ..
+                    }
+                    | crate::internal::symbolic_ref::SymbolicRefResolveError::NotSymbolic { .. }
+                    | crate::internal::symbolic_ref::SymbolicRefResolveError::DetachedHeadTarget {
+                        ..
+                    },
+                ) => continue,
+                Err(
+                    crate::internal::symbolic_ref::SymbolicRefResolveError::Database(detail)
+                    | crate::internal::symbolic_ref::SymbolicRefResolveError::Corrupt(detail),
+                ) => {
+                    return Err(BranchError::StorageQueryFailed(detail));
+                }
+            };
+            let Some(commit) = Branch::resolve_full_ref_oid_result(&resolved.final_target)
+                .await
+                .map_err(map_branch_store_error)?
+            else {
+                // Dangling symbolic ref: skip cleanly matching Git.
+                continue;
+            };
+            local_symref_targets.insert(short_name.to_string(), resolved.final_target);
+            local_branches.push(Branch {
+                name: short_name.to_string(),
+                commit,
+                remote: None,
+            });
+        }
+    }
     let mut remote_branches = if matches!(list_mode, BranchListMode::Remote | BranchListMode::All)
         && forked_matchers.is_empty()
     {
@@ -6147,6 +6368,7 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
     for branch in local_branches {
         let is_current = current_name == Some(branch.name.as_str());
         let checked_out_worktree = !is_current && other_worktree_branches.contains(&branch.name);
+        let symref_target = local_symref_targets.get(&branch.name).cloned();
         entries.push(BranchListEntry {
             current: is_current,
             checked_out_worktree,
@@ -6154,6 +6376,7 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
             display_name: branch.name.clone(),
             plain_name: branch.name.clone(),
             name: branch.name,
+            symref_target,
         });
     }
     for branch in &remote_branches {
@@ -6176,6 +6399,7 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
             },
             plain_name,
             name: canonical_name,
+            symref_target: None,
         });
     }
 
@@ -6238,6 +6462,7 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
                         display_name: plain_name.clone().red().to_string(),
                         plain_name,
                         name: format!("refs/remotes/{remote_name}/HEAD"),
+                        symref_target: Some(target_ref),
                     });
                 }
                 Head::Detached(oid) => {
@@ -6282,6 +6507,7 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
                         display_name: plain_name.clone().red().to_string(),
                         plain_name,
                         name: format!("refs/remotes/{remote_name}/HEAD"),
+                        symref_target: None,
                     });
                 }
             }
@@ -6452,7 +6678,7 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
                     Head::Branch(name) => name,
                     Head::Detached(_) => return Err(detached_head_branch_error()),
                 },
-                Some(branch) => branch.to_string(),
+                Some(raw) => interpret_upstream_target_branch_name(raw).await?,
             };
             let set = edit_description_impl(&branch).await?;
             Ok(BranchOutput::EditDescription { branch, set })
@@ -6812,11 +7038,11 @@ async fn render_branch_output(
             // When HEAD is detached (and not suppressed by `-r`/patterns),
             // prepend Git's detached HEAD pseudo-entry first (BR-21 / BR-23).
             if let Some(fmt) = format {
-                let mut refs: Vec<(String, String)> =
+                let mut refs: Vec<(String, String, Option<String>)> =
                     Vec::with_capacity(sorted.len() + usize::from(detached_label.is_some()));
                 if let (Some(oid), Some(label)) = (detached_head.as_ref(), detached_label.as_ref())
                 {
-                    refs.push((label.clone(), oid.clone()));
+                    refs.push((label.clone(), oid.clone(), None));
                 }
                 for b in &sorted {
                     let refname = if b.name.starts_with("refs/") {
@@ -6824,9 +7050,9 @@ async fn render_branch_output(
                     } else {
                         format!("refs/heads/{}", b.name)
                     };
-                    refs.push((refname, b.commit.clone()));
+                    refs.push((refname, b.commit.clone(), b.symref_target.clone()));
                 }
-                let lines = super::for_each_ref::render_ref_format_lines(
+                let lines = super::for_each_ref::render_ref_format_lines_with_symrefs(
                     &refs,
                     fmt,
                     color_enabled,
@@ -6890,10 +7116,22 @@ async fn render_branch_output(
                                 "{prefix}{}{head_part}{GIT_COLOR_RESET} -> {arrow_target}",
                                 colors.remote
                             )
+                        } else if let Some(sym_target) = &branch.symref_target {
+                            let arrow_target = super::symbolic_ref::shorten_ref_name(sym_target);
+                            let slot = slot_for_branch_entry(colors, branch);
+                            format!(
+                                "{prefix}{slot}{}{GIT_COLOR_RESET} -> {arrow_target}",
+                                branch.plain_name
+                            )
                         } else {
                             let slot = slot_for_branch_entry(colors, branch);
                             format!("{prefix}{slot}{}{GIT_COLOR_RESET}", branch.plain_name)
                         }
+                    } else if !is_remote_head_symlink(branch)
+                        && let Some(sym_target) = &branch.symref_target
+                    {
+                        let arrow_target = super::symbolic_ref::shorten_ref_name(sym_target);
+                        format!("{prefix}{} -> {arrow_target}", branch.plain_name)
                     } else {
                         format!("{prefix}{}", branch.plain_name)
                     }
@@ -6945,6 +7183,24 @@ async fn render_branch_output(
                             );
                         } else {
                             println!("{prefix}{name} -> {arrow_target}");
+                        }
+                        continue;
+                    }
+                    // Non-verbose local symbolic branch (`refs/heads/<sym> -> <target>`):
+                    // matches `git branch` (`  ref-to-branch -> branch-one`); under
+                    // `-v`/`-vv`, Git drops `-> ...` and prints commit OID + subject.
+                    if verbose == 0
+                        && let Some(sym_target) = &branch.symref_target
+                    {
+                        let arrow_target = super::symbolic_ref::shorten_ref_name(sym_target);
+                        if let Some(colors) = &branch_colors {
+                            let slot = slot_for_branch_entry(colors, &branch);
+                            println!(
+                                "{prefix}{slot}{}{GIT_COLOR_RESET} -> {arrow_target}",
+                                branch.plain_name
+                            );
+                        } else {
+                            println!("{prefix}{} -> {arrow_target}", branch.plain_name);
                         }
                         continue;
                     }
@@ -8797,6 +9053,7 @@ mod tests {
             commit: any_hash().to_string(),
             display_name: plain.to_string(),
             plain_name: plain.to_string(),
+            symref_target: None,
         }
     }
 

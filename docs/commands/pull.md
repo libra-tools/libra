@@ -611,3 +611,7 @@ Integration precedence: `--ff-only` wins over `--rebase`; `--rebase` wins over `
 With an explicit repository and refspec, `pull --rebase . <branch>` rebases onto that local branch without requiring `branch.<name>.remote`/`merge`; `--ff`/`--no-ff` do not disable the rebase, while `--ff-only` still rejects divergent history.
 
 A pull conflict exits **1**. A fast-forward dirty/untracked refusal exits **1**; the three-way equivalent exits **2**. The stable code remains `LBR-CONFLICT-002`.
+
+## Wave AD Notes (`MP2-12`)
+
+- `libra pull --verify-signatures` distinguishes `UntrustedMergeSignature` from `BadMergeSignature` consistently with `libra merge --verify-signatures` (`MP2-12` / `#1004`).

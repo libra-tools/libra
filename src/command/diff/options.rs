@@ -210,8 +210,12 @@ pub(crate) struct DiffColorPalette {
     pub(crate) whitespace: String,
     pub(crate) old_moved: String,
     pub(crate) old_moved_alt: String,
+    pub(crate) old_moved_dimmed: String,
+    pub(crate) old_moved_alt_dimmed: String,
     pub(crate) new_moved: String,
     pub(crate) new_moved_alt: String,
+    pub(crate) new_moved_dimmed: String,
+    pub(crate) new_moved_alt_dimmed: String,
 }
 
 impl Default for DiffColorPalette {
@@ -226,8 +230,12 @@ impl Default for DiffColorPalette {
             whitespace: "\x1b[41m".to_string(),
             old_moved: "\x1b[1;35m".to_string(),
             old_moved_alt: "\x1b[1;34m".to_string(),
+            old_moved_dimmed: "\x1b[2m".to_string(),
+            old_moved_alt_dimmed: "\x1b[2;3m".to_string(),
             new_moved: "\x1b[1;36m".to_string(),
             new_moved_alt: "\x1b[1;33m".to_string(),
+            new_moved_dimmed: "\x1b[2m".to_string(),
+            new_moved_alt_dimmed: "\x1b[2;3m".to_string(),
         }
     }
 }
@@ -281,6 +289,19 @@ pub(crate) async fn load_diff_color_palette() -> DiffColorPalette {
             &defaults.old_moved_alt,
         )
         .await,
+        old_moved_dimmed: read_color_slot(
+            &["color.diff.oldMovedDimmed", "diff.color.oldMovedDimmed"],
+            &defaults.old_moved_dimmed,
+        )
+        .await,
+        old_moved_alt_dimmed: read_color_slot(
+            &[
+                "color.diff.oldMovedAlternativeDimmed",
+                "diff.color.oldMovedAlternativeDimmed",
+            ],
+            &defaults.old_moved_alt_dimmed,
+        )
+        .await,
         new_moved: read_color_slot(
             &["color.diff.newMoved", "diff.color.newMoved"],
             &defaults.new_moved,
@@ -292,6 +313,19 @@ pub(crate) async fn load_diff_color_palette() -> DiffColorPalette {
                 "diff.color.newMovedAlternative",
             ],
             &defaults.new_moved_alt,
+        )
+        .await,
+        new_moved_dimmed: read_color_slot(
+            &["color.diff.newMovedDimmed", "diff.color.newMovedDimmed"],
+            &defaults.new_moved_dimmed,
+        )
+        .await,
+        new_moved_alt_dimmed: read_color_slot(
+            &[
+                "color.diff.newMovedAlternativeDimmed",
+                "diff.color.newMovedAlternativeDimmed",
+            ],
+            &defaults.new_moved_alt_dimmed,
         )
         .await,
     }
@@ -312,8 +346,79 @@ pub(crate) enum CopyDetectMode {
     AllSources,
 }
 
+/// Resolved `-B[<n>][/<m>]` / `--break-rewrites[=<n>[/<m>]]` thresholds on
+/// Git's `0..=60000` score scale (`DFP-04` / `#785`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BreakRewritesConfig {
+    /// Minimum edit delta ratio (`<n>`, default 50% = `30_000`) to break a
+    /// modification into a delete+create pair for rename detection.
+    pub(crate) break_score: u32,
+    /// Minimum dissimilarity ratio (`<m>`, default 60% = `36_000`) to report a
+    /// surviving broken pair as a complete rewrite (`dissimilarity index N%`).
+    pub(crate) merge_score: u32,
+}
+
+pub(crate) const DEFAULT_BREAK_SCORE: u32 = 30_000;
+pub(crate) const DEFAULT_MERGE_SCORE: u32 = 36_000;
+
+impl Default for BreakRewritesConfig {
+    fn default() -> Self {
+        Self {
+            break_score: DEFAULT_BREAK_SCORE,
+            merge_score: DEFAULT_MERGE_SCORE,
+        }
+    }
+}
+
+/// Parse Git's `-B[<n>][/<m>]` / `--break-rewrites[=<n>[/<m>]]` threshold form.
+pub(crate) fn parse_break_rewrites_option(raw: &str) -> Result<BreakRewritesConfig, DiffError> {
+    let invalid = || DiffError::InvalidBreakRewrites(raw.to_string());
+    if raw.is_empty() {
+        return Ok(BreakRewritesConfig::default());
+    }
+    let (break_part, merge_part) = match raw.split_once('/') {
+        Some((left, right)) => {
+            if right.contains('/') {
+                return Err(invalid());
+            }
+            (left, Some(right))
+        }
+        None => (raw, None),
+    };
+    let parse_component = |part: &str, default_score: u32| -> Result<u32, DiffError> {
+        if part.is_empty() {
+            return Ok(default_score);
+        }
+        let parsed = parse_rename_score(part).map_err(|_| invalid())?;
+        if parsed == 0 && !part.bytes().any(|b| b.is_ascii_digit()) {
+            Ok(default_score)
+        } else {
+            Ok(parsed)
+        }
+    };
+    let break_score = parse_component(break_part, DEFAULT_BREAK_SCORE)?;
+    let merge_score = match merge_part {
+        Some(right) => parse_component(right, DEFAULT_MERGE_SCORE)?,
+        None => DEFAULT_MERGE_SCORE,
+    };
+    Ok(BreakRewritesConfig {
+        break_score,
+        merge_score,
+    })
+}
+
+pub(super) fn resolve_cli_break_rewrites(
+    args: &DiffArgs,
+) -> Result<Option<BreakRewritesConfig>, DiffError> {
+    args.break_rewrites
+        .as_deref()
+        .map(parse_break_rewrites_option)
+        .transpose()
+}
+
 pub(crate) struct ResolvedDiffConfig {
     pub(super) context: usize,
+    pub(super) break_rewrites: Option<BreakRewritesConfig>,
     pub(super) rename_threshold: Option<u32>,
     pub(super) copy_mode: CopyDetectMode,
     /// `diff.renameLimit`: per-side inexact candidate cap; `0` disables the
@@ -327,6 +432,7 @@ pub(crate) struct ResolvedDiffConfig {
     /// fail during config resolution instead of deep in rendering.
     #[allow(dead_code)]
     pub(super) color_moved_ws: ColorMovedWs,
+    pub(super) color_moved: super::ColorMovedMode,
     pub(super) core_whitespace: WhitespaceRule,
     pub(super) ws_error_highlight: WsErrorHighlight,
     pub(super) quote_path: bool,
@@ -375,6 +481,7 @@ pub(super) async fn resolve_diff_config(args: &DiffArgs) -> Result<ResolvedDiffC
         Some(context) => context,
         None => configured_diff_context().await?.unwrap_or(DEFAULT_CONTEXT),
     };
+    let break_rewrites = resolve_cli_break_rewrites(args)?;
     let (rename_threshold, copy_mode) = match resolve_cli_rename_copy_options(args)? {
         Some(explicit) => explicit,
         None if args.no_renames => (None, CopyDetectMode::None),
@@ -393,15 +500,18 @@ pub(super) async fn resolve_diff_config(args: &DiffArgs) -> Result<ResolvedDiffC
     let rename_comparison_budget = configured_diff_rename_comparison_budget().await?;
     let core_whitespace = configured_core_whitespace().await?;
     let quote_path = configured_core_quote_path().await?;
+    let color_moved = resolve_effective_color_moved(args, true).await?;
     let color_moved_ws = parse_color_moved_ws(&args.color_moved_ws)?;
     let ws_error_highlight = parse_ws_error_highlight(&args.ws_error_highlight)?;
     Ok(ResolvedDiffConfig {
         context,
+        break_rewrites,
         rename_threshold,
         copy_mode,
         rename_limit,
         rename_comparison_budget,
         color_moved_ws,
+        color_moved,
         core_whitespace,
         ws_error_highlight,
         quote_path,
@@ -409,9 +519,83 @@ pub(super) async fn resolve_diff_config(args: &DiffArgs) -> Result<ResolvedDiffC
     })
 }
 
+/// `diff.colorMoved`: `no`/`plain`/`blocks`/`zebra`/`default`/`dimmed-zebra`/
+/// `dimmed_zebra` or Git boolean (`true` -> `Zebra`, `false` -> `No`).
+async fn configured_diff_color_moved() -> Result<Option<super::ColorMovedMode>, DiffError> {
+    let Some(value) = read_diff_config("diff.colorMoved").await? else {
+        return Ok(None);
+    };
+    let normalized = value.to_ascii_lowercase();
+    let parsed = match normalized.as_str() {
+        "no" => Some(super::ColorMovedMode::No),
+        "plain" => Some(super::ColorMovedMode::Plain),
+        "blocks" => Some(super::ColorMovedMode::Blocks),
+        "default" | "zebra" => Some(super::ColorMovedMode::Zebra),
+        "dimmed-zebra" | "dimmed_zebra" => Some(super::ColorMovedMode::DimmedZebra),
+        _ => crate::internal::config::parse_git_config_bool(&value).map(|flag| {
+            if flag {
+                super::ColorMovedMode::Zebra
+            } else {
+                super::ColorMovedMode::No
+            }
+        }),
+    };
+    parsed.map(Some).ok_or(DiffError::InvalidDiffConfig {
+        key: "diff.colorMoved",
+        value,
+    })
+}
+
+/// Resolve the effective `--color-moved` mode honoring CLI precedence over
+/// `diff.colorMoved` config (`DFP-15` / `#841`):
+/// - `--no-color-moved` -> `No`
+/// - explicit `--color-moved=<mode>` -> parsed CLI mode (`default` -> `Zebra`)
+/// - bare `--color-moved` -> configured `diff.colorMoved` if non-`No`, else `Zebra`
+/// - no CLI flag -> configured `diff.colorMoved` if present, else `No`
+pub(super) async fn resolve_effective_color_moved(
+    args: &DiffArgs,
+    read_config: bool,
+) -> Result<super::ColorMovedMode, DiffError> {
+    resolve_effective_color_moved_parts(
+        args.color_moved.as_deref(),
+        args.no_color_moved,
+        read_config,
+    )
+    .await
+}
+
+pub(crate) async fn resolve_effective_color_moved_parts(
+    color_moved: Option<&str>,
+    no_color_moved: bool,
+    read_config: bool,
+) -> Result<super::ColorMovedMode, DiffError> {
+    if no_color_moved {
+        return Ok(super::ColorMovedMode::No);
+    }
+    if let Some(cli_val) = color_moved {
+        if cli_val.is_empty() {
+            if read_config
+                && let Some(configured) = configured_diff_color_moved().await?
+                && configured != super::ColorMovedMode::No
+            {
+                return Ok(configured);
+            }
+            return Ok(super::ColorMovedMode::Zebra);
+        }
+        return super::parse_cli_color_moved_mode(cli_val);
+    }
+    if read_config {
+        Ok(configured_diff_color_moved()
+            .await?
+            .unwrap_or(super::ColorMovedMode::No))
+    } else {
+        Ok(super::ColorMovedMode::No)
+    }
+}
+
 /// `core.quotePath`: Git boolean (default `true`). When `true`, bytes `>= 0x80`
 /// are octal-escaped in addition to control chars, `"`, and `\`.
-pub(super) async fn configured_core_quote_path() -> Result<bool, DiffError> {
+pub(crate) async fn configured_core_quote_path() -> Result<bool, DiffError> {
     let Some(value) = read_diff_config("core.quotePath").await? else {
         return Ok(true);
     };
@@ -423,7 +607,7 @@ pub(super) async fn configured_core_quote_path() -> Result<bool, DiffError> {
 
 /// `core.whitespace`: comma-separated Git whitespace rules read through the
 /// `-c`-aware strict local→global→system cascade (`DIFF-33`, `#557`).
-pub(super) async fn configured_core_whitespace() -> Result<WhitespaceRule, DiffError> {
+pub(crate) async fn configured_core_whitespace() -> Result<WhitespaceRule, DiffError> {
     let Some(value) = read_diff_config("core.whitespace").await? else {
         return Ok(WhitespaceRule::default());
     };

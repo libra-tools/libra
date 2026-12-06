@@ -1082,6 +1082,80 @@ pub struct FilesChanged {
     pub new: usize,
     pub modified: usize,
     pub deleted: usize,
+    #[serde(skip)]
+    pub insertions: usize,
+    #[serde(skip)]
+    pub deletions: usize,
+}
+
+const COMMIT_SUMMARY_MAX_BLOB_BYTES: u64 = 32 * 1024 * 1024;
+const COMMIT_SUMMARY_MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Load a blob as UTF-8 text for commit summary line counting, skipping binary
+/// blobs (containing NUL or invalid UTF-8) and enforcing finite per-blob and
+/// aggregate byte limits.
+fn load_commit_summary_text(
+    storage: &crate::utils::client_storage::ClientStorage,
+    blob_id: &ObjectHash,
+    remaining_bytes: &mut u64,
+) -> Option<String> {
+    let cap = COMMIT_SUMMARY_MAX_BLOB_BYTES.min(*remaining_bytes);
+    if cap == 0 {
+        return None;
+    }
+    let (data, obj_type) = storage.get_typed_bounded_sync(blob_id, cap).ok()?;
+    if obj_type != ObjectType::Blob {
+        return None;
+    }
+    *remaining_bytes = remaining_bytes.saturating_sub(data.len() as u64);
+    if data.contains(&0) {
+        return None;
+    }
+    String::from_utf8(data).ok()
+}
+
+fn accumulate_commit_summary_line_delta(
+    storage: Option<&crate::utils::client_storage::ClientStorage>,
+    old_entry: Option<(ObjectHash, u32)>,
+    new_entry: Option<(ObjectHash, u32)>,
+    remaining_bytes: &mut u64,
+    files_changed: &mut FilesChanged,
+) {
+    let Some(storage) = storage else {
+        return;
+    };
+    let old_is_blob = old_entry.is_some_and(|(_, m)| m != 0o160000);
+    let new_is_blob = new_entry.is_some_and(|(_, m)| m != 0o160000);
+    let old_text = match old_entry {
+        Some((oid, _)) if old_is_blob => {
+            let Some(text) = load_commit_summary_text(storage, &oid, remaining_bytes) else {
+                return;
+            };
+            text
+        }
+        _ => String::new(),
+    };
+    let new_text = match new_entry {
+        Some((oid, _)) if new_is_blob => {
+            let Some(text) = load_commit_summary_text(storage, &oid, remaining_bytes) else {
+                return;
+            };
+            text
+        }
+        _ => String::new(),
+    };
+    if old_text == new_text {
+        return;
+    }
+    let hunks = crate::command::diff::compute_unified_hunks(
+        &old_text,
+        &new_text,
+        0,
+        &crate::command::diff::DiffAlgorithm::Myers,
+    );
+    let (ins, del) = crate::command::diff::count_body_changes(&hunks);
+    files_changed.insertions = files_changed.insertions.saturating_add(ins);
+    files_changed.deletions = files_changed.deletions.saturating_add(del);
 }
 
 type TreeFileMap = HashMap<PathBuf, (ObjectHash, u32)>;
@@ -1142,7 +1216,11 @@ fn files_changed_for_index(
         new: 0,
         modified: 0,
         deleted: 0,
+        insertions: 0,
+        deletions: 0,
     };
+    let obj_storage = util::try_objects_storage().ok();
+    let mut remaining_summary_bytes = COMMIT_SUMMARY_MAX_TOTAL_BYTES;
     for entry in index.tracked_entries(0) {
         if entry.flags.intent_to_add {
             continue;
@@ -1161,14 +1239,39 @@ fn files_changed_for_index(
             }
         };
         match old_files.remove(&path) {
-            None => files_changed.new += 1,
+            None => {
+                files_changed.new += 1;
+                accumulate_commit_summary_line_delta(
+                    obj_storage.as_ref(),
+                    None,
+                    Some((entry.hash, mode)),
+                    &mut remaining_summary_bytes,
+                    &mut files_changed,
+                );
+            }
             Some(old_entry) if old_entry != (entry.hash, mode) => {
                 files_changed.modified += 1;
+                accumulate_commit_summary_line_delta(
+                    obj_storage.as_ref(),
+                    Some(old_entry),
+                    Some((entry.hash, mode)),
+                    &mut remaining_summary_bytes,
+                    &mut files_changed,
+                );
             }
             Some(_) => {}
         }
     }
     files_changed.deleted = old_files.len();
+    for (_path, old_entry) in old_files {
+        accumulate_commit_summary_line_delta(
+            obj_storage.as_ref(),
+            Some(old_entry),
+            None,
+            &mut remaining_summary_bytes,
+            &mut files_changed,
+        );
+    }
     files_changed.total = files_changed.new + files_changed.modified + files_changed.deleted;
     Ok(files_changed)
 }
@@ -2950,6 +3053,32 @@ async fn run_commit_with_index(
             )
         } else {
             None
+        }
+    } else if !args.has_message()
+        && args.file.is_none()
+        && args.reuse_message.is_none()
+        && args.reedit_message.is_none()
+        && args.fixup.is_none()
+        && args.squash.is_none()
+        && let Some(default_revert_msg) = crate::command::revert::active_revert_default_message()
+            .await
+            .map_err(|detail| CommitError::ParentCommitLoad {
+                commit_id: "REVERT_HEAD".to_string(),
+                detail,
+            })?
+    {
+        let merge_msg_path = util::request_worktree_gitdir_strict().join("MERGE_MSG");
+        if merge_msg_path.exists() {
+            Some(
+                tokio::fs::read_to_string(&merge_msg_path)
+                    .await
+                    .map_err(|e| CommitError::MessageFileRead {
+                        path: merge_msg_path.display().to_string(),
+                        detail: e.to_string(),
+                    })?,
+            )
+        } else {
+            Some(default_revert_msg)
         }
     } else {
         None
@@ -5507,17 +5636,13 @@ fn render_commit_output(result: &CommitOutput, output: &OutputConfig) -> CliResu
             .map_err(|e| CliError::io(format!("failed to write commit preview: {e}")))?;
         let file_count = result.files_changed.total;
         if file_count > 0 {
-            let files_word = if file_count == 1 { "file" } else { "files" };
-            writeln!(
-                writer,
-                " {} {} changed (new: {}, modified: {}, deleted: {})",
+            let summary = crate::command::diff::render::format_stat_summary_line(
                 file_count,
-                files_word,
-                result.files_changed.new,
-                result.files_changed.modified,
-                result.files_changed.deleted
-            )
-            .map_err(|e| CliError::io(format!("failed to write commit preview: {e}")))?;
+                result.files_changed.insertions,
+                result.files_changed.deletions,
+            );
+            writeln!(writer, "{summary}")
+                .map_err(|e| CliError::io(format!("failed to write commit preview: {e}")))?;
         }
         return Ok(());
     }
@@ -5548,17 +5673,13 @@ fn render_commit_output(result: &CommitOutput, output: &OutputConfig) -> CliResu
 
     let file_count = result.files_changed.total;
     if file_count > 0 {
-        let files_word = if file_count == 1 { "file" } else { "files" };
-        writeln!(
-            writer,
-            " {} {} changed (new: {}, modified: {}, deleted: {})",
+        let summary = crate::command::diff::render::format_stat_summary_line(
             file_count,
-            files_word,
-            result.files_changed.new,
-            result.files_changed.modified,
-            result.files_changed.deleted
-        )
-        .map_err(|e| CliError::io(format!("failed to write commit summary: {e}")))?;
+            result.files_changed.insertions,
+            result.files_changed.deletions,
+        );
+        writeln!(writer, "{summary}")
+            .map_err(|e| CliError::io(format!("failed to write commit summary: {e}")))?;
     }
     Ok(())
 }

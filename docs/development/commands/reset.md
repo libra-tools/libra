@@ -109,3 +109,5 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
 - 2026-12-05（Wave AB：`GIC-18` #1014、`GAW-13` #1013）：
   - `GIC-18`（#1014）：修复 `reset.rs`（以及 `status.rs`、`add.rs`）中前导符号链接导致 `ELOOP` 的真实缺陷，确保 `reset --hard` 面对互指符号链接环安全完成（5 命令互指符号链接环矩阵、目录转符号链接合并 `t6415#23`/`TC-1931` 及 `GII-21` AC5–AC8 `ScanResult` 完备性全部通过）。
   - `GAW-13`（#1013）：通过 `reset --hard main` 端到端验证 `WC-10` AC5（`t6415#15` / `TC-1926`）与 `t7512` 级联恢复。
+
+- 2026-12-06（Wave AD `GAW-02` / `#536`）：废止 `ADR-RS-12`，未匹配 pathspec 对齐 Git 退出 `0`（`TC-2605`），错误退出码统一对齐 `128`；新增 `-N`/`--intent-to-add`、`-p` 配套 `-U`/`--unified` 与 `--inter-hunk-context`，以及 `--[no-]recurse-submodules` 并验证 `TC-0077`。

@@ -2,9 +2,9 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
     fs,
-    io::IsTerminal,
+    io::{self, IsTerminal},
     path::{Path, PathBuf},
 };
 
@@ -46,7 +46,7 @@ use crate::{
     },
     utils::{
         error::{CliError, CliResult, StableErrorCode},
-        object_ext::{BlobExt, TreeExt},
+        object_ext::BlobExt,
         output::{OutputConfig, emit_json_data},
         path,
         text::short_display_hash,
@@ -136,6 +136,12 @@ enum CherryPickError {
     #[error("failed to cherry-pick {commit}: {reason}")]
     Conflict { commit: String, reason: String },
 
+    /// `--continue` refused because unresolved conflict stages remain in the
+    /// index (exits 128 like Git's `Committing is not possible because you have
+    /// unmerged files.`, unlike a fresh pick conflict which exits 1).
+    #[error("failed to cherry-pick {commit}: {reason}")]
+    ContinueUnresolved { commit: String, reason: String },
+
     /// ADR-HF-04: a new pick refuses to start while the index still has
     /// unmerged entries, before any index, worktree, ref or sequence write.
     #[error("cherry-pick is not possible because the index has unmerged entries")]
@@ -174,6 +180,19 @@ enum CherryPickError {
     /// overwrite.
     #[error("your local changes would be overwritten by cherry-pick")]
     LocalChangesWouldBeOverwritten,
+
+    /// Unstaged edits or deletions to tracked files overlap paths modified or
+    /// removed by the cherry-pick; refused before mutating index or worktree.
+    #[error(
+        "Your local changes to the following files would be overwritten by merge:\n{}",
+        format_overlap_paths(.0)
+    )]
+    LocalChangesOverlap(Vec<String>),
+
+    /// A picked tree or index carries an unsafe worktree path (traversal,
+    /// absolute path, NUL byte, or `.libra`/`.git` metadata path).
+    #[error("refusing unsafe worktree path: {0}")]
+    UnsafePath(String),
 
     /// #477 HF-01: the row claims an externally concluded stop but has no
     /// remaining commits, which no writer produces.
@@ -231,15 +250,18 @@ impl CherryPickError {
             Self::EmptyCommit(_) => StableErrorCode::CliInvalidArguments,
             Self::RedundantCommit(_) => StableErrorCode::ConflictUnresolved,
             Self::EmptyMessage(_) => StableErrorCode::CliInvalidArguments,
-            Self::Conflict { .. } => StableErrorCode::ConflictUnresolved,
+            Self::Conflict { .. } | Self::ContinueUnresolved { .. } => {
+                StableErrorCode::ConflictUnresolved
+            }
             Self::UnmergedIndex(_)
             | Self::NoCommitConflict { .. }
             | Self::UntrackedOverwrite { .. }
             | Self::LocalChangesWouldBeOverwritten
+            | Self::LocalChangesOverlap(_)
             | Self::UnbornFfStaged => StableErrorCode::ConflictUnresolved,
             Self::InProgress => StableErrorCode::ConflictOperationBlocked,
             Self::NoCherryPickInProgress => StableErrorCode::RepoStateInvalid,
-            Self::CorruptState(_) => StableErrorCode::RepoCorrupt,
+            Self::CorruptState(_) | Self::UnsafePath(_) => StableErrorCode::RepoCorrupt,
             Self::ControlPending(_) => StableErrorCode::RepoStateInvalid,
             Self::WrongBranch { .. } => StableErrorCode::RepoStateInvalid,
             Self::LoadObject(_) => StableErrorCode::IoReadFailed,
@@ -302,6 +324,13 @@ impl From<CherryPickError> for CliError {
                 .with_hint("use --allow-empty-message to cherry-pick with an empty message"),
             CherryPickError::Conflict { .. } => CliError::failure(message)
                 .with_stable_code(stable_code)
+                .with_exit_code(1)
+                .with_hint(
+                    "resolve conflicts and 'libra add' them, then 'libra cherry-pick --continue' \
+                     (or --skip / --abort / --quit)",
+                ),
+            CherryPickError::ContinueUnresolved { .. } => CliError::failure(message)
+                .with_stable_code(stable_code)
                 .with_hint(
                     "resolve conflicts and 'libra add' them, then 'libra cherry-pick --continue' \
                      (or --skip / --abort / --quit)",
@@ -309,6 +338,7 @@ impl From<CherryPickError> for CliError {
             CherryPickError::UnmergedIndex(paths) => unmerged_index_cli_error(message, &paths),
             CherryPickError::NoCommitConflict { .. } => CliError::failure(message)
                 .with_stable_code(stable_code)
+                .with_exit_code(1)
                 .with_hint(
                     "resolve the conflicts and 'libra add' (or 'libra rm') the paths, then 'libra commit'",
                 )
@@ -350,6 +380,13 @@ impl From<CherryPickError> for CliError {
                 .with_stable_code(stable_code)
                 .with_hint("commit or stash the staged changes before continuing")
                 .with_hint("or skip the stopped commit with 'libra cherry-pick --skip'"),
+            CherryPickError::LocalChangesOverlap(_) => CliError::failure(message)
+                .with_stable_code(stable_code)
+                .with_exit_code(1)
+                .with_hint("please commit your changes or stash them before you merge"),
+            CherryPickError::UnsafePath(_) => CliError::fatal(message)
+                .with_stable_code(stable_code)
+                .with_hint("inspect the commit tree for invalid or repository-metadata paths"),
             CherryPickError::ControlPending(phase) => CliError::failure(message)
                 .with_stable_code(stable_code)
                 .with_hint(format!("run 'libra cherry-pick --{phase}' again to finish it"))
@@ -394,17 +431,23 @@ impl From<CherryPickError> for CliError {
     }
 }
 
+fn format_overlap_paths(paths: &[String]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("\t{p}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Most conflicted paths named in the unmerged-index refusal hint (ADR-HF-04).
 const UNMERGED_HINT_LIMIT: usize = 10;
 
 /// Paths that still carry unmerged (stage 1-3) index entries, sorted by path.
-/// A missing index file is a clean index.
+/// A missing index file is a clean index; symlinks, non-regular files, and
+/// oversized index files fail closed via `load_index_nofollow_bounded`.
 pub(crate) fn unmerged_index_paths() -> Result<Vec<String>, String> {
     let index_file = path::index();
-    if !index_file.exists() {
-        return Ok(Vec::new());
-    }
-    let index = Index::load(&index_file).map_err(|e| e.to_string())?;
+    let index = load_index_or_empty(&index_file)?;
     Ok(crate::command::unmerged::collect(&index)
         .into_iter()
         .map(|entry| entry.path.display().to_string())
@@ -460,6 +503,11 @@ enum CherryPickSingleError {
     /// SAA-06 (`DEFER-SA-22`): a born-branch `--ff` refused because staged
     /// entries or dirty touched working-tree files would be overwritten.
     LocalChangesWouldBeOverwritten,
+    /// Unstaged tracked modifications/deletions overlap paths written or
+    /// removed by the cherry-pick.
+    LocalChangesOverlap(Vec<String>),
+    /// Unsafe worktree path encountered in a tree or index.
+    UnsafePath(String),
     LoadObject(String),
     SaveFailed(String),
     /// Unsupported `merge.conflictStyle` value — raised BEFORE the conflicted
@@ -479,6 +527,33 @@ impl From<std::io::Error> for CherryPickSingleError {
     fn from(error: std::io::Error) -> Self {
         CherryPickSingleError::LoadObject(error.to_string())
     }
+}
+
+/// Sequencer action deferred behind a two-phase durable intent on Redb.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum PendingSequenceAction {
+    /// Advance the sequencer row to the next commit once `landed_commit_oid` is at HEAD.
+    Save {
+        head_name: String,
+        head_orig: String,
+        current_oid: String,
+        todo: Vec<String>,
+        payload: String,
+    },
+    /// Clear the sequencer row once `landed_commit_oid` is at HEAD.
+    Clear,
+}
+
+/// Durable two-phase intent recorded in `SequenceState.payload` on Redb before
+/// `update_ref_cas`, allowing crash recovery if the process stops between the
+/// ref update (`git.redb`) and the sequencer update (`git_state.redb`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+struct PendingSequenceAdvance {
+    /// Commit OID that `update_ref_cas` is about to land at the sequence target ref.
+    landed_commit_oid: String,
+    /// Transition to apply idempotently once the target ref equals `landed_commit_oid`.
+    next: PendingSequenceAction,
 }
 
 /// Serializable snapshot of the commit-modifier options for a cherry-pick
@@ -508,6 +583,10 @@ struct CherryPickOpts {
     /// position write clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ff_landing: Option<String>,
+    /// Durable Redb two-phase ref/sequencer reconciliation marker. Absent in
+    /// normal rows and in rows written by older binaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_advance: Option<PendingSequenceAdvance>,
     /// #477 HF-31: identifies the run that claimed a multi-commit sequence, so
     /// releasing that claim after an early refusal cannot erase a row another
     /// start claimed since. Absent in older rows and single-commit picks.
@@ -570,6 +649,7 @@ impl CherryPickOpts {
             control_phase: None,
             ff: args.ff,
             ff_landing: None,
+            pending_advance: None,
             claim_token: None,
             stop_concluded: false,
             append_source: args.append_source,
@@ -919,6 +999,13 @@ pub async fn execute_safe(args: CherryPickArgs, output: &OutputConfig) -> CliRes
     // while ANY other sequence (merge/revert/rebase) is unresolved. Control
     // verbs are exempt (they conclude the in-progress cherry-pick). Same-op
     // in-progress falls through to run_cherry_pick's typed InProgress check.
+    // Reconcile any interrupted Redb two-phase ref/sequencer advance before
+    // checking active operations or dispatching any cherry-pick verb.
+    if util::require_repo().is_ok() {
+        reconcile_pending_cherry_pick_sequence()
+            .await
+            .map_err(|e| CliError::from(CherryPickError::LoadObject(e)))?;
+    }
     if !(args.continue_pick || args.skip || args.abort || args.quit) {
         sequencer::ensure_none_in_progress(SequenceKind::CherryPick).await?;
     }
@@ -976,6 +1063,10 @@ fn map_single_error(err: CherryPickSingleError, commit_label: &str) -> CherryPic
         CherryPickSingleError::LocalChangesWouldBeOverwritten => {
             CherryPickError::LocalChangesWouldBeOverwritten
         }
+        CherryPickSingleError::LocalChangesOverlap(paths) => {
+            CherryPickError::LocalChangesOverlap(paths)
+        }
+        CherryPickSingleError::UnsafePath(detail) => CherryPickError::UnsafePath(detail),
         CherryPickSingleError::Conflicted(paths) => CherryPickError::Conflict {
             commit: commit_label.to_string(),
             reason: format!("conflicts in {} path(s)", paths.len()),
@@ -1099,6 +1190,11 @@ async fn reset_hard(target: &str, output: &OutputConfig) -> Result<(), CherryPic
             recover: false,
             list: false,
             confirm: None,
+            intent_to_add: false,
+            unified: None,
+            inter_hunk_context: None,
+            recurse_submodules: false,
+            no_recurse_submodules: false,
         },
         &child,
     )
@@ -1418,6 +1514,7 @@ fn opts_json_with_conflict_flag(opts_json: &str, stopped_on_conflict: bool) -> S
             // sequence is no longer sitting on an externally concluded stop.
             opts.control_phase = None;
             opts.ff_landing = None;
+            opts.pending_advance = None;
             opts.stop_concluded = false;
             serde_json::to_string(&opts).unwrap_or_else(|_| opts_json.to_string())
         }
@@ -1441,7 +1538,7 @@ fn opts_json_with_stop_concluded(opts_json: &str) -> Result<String, String> {
 /// for the `commit` entry point.
 pub(crate) async fn snapshot_stopped_cherry_pick()
 -> Result<Option<crate::internal::sequencer::SequenceState>, String> {
-    sequencer::snapshot_stopped_sequence(SequenceKind::CherryPick).await
+    reconcile_pending_cherry_pick_sequence().await
 }
 
 /// Conclude exactly the row `snapshot` describes (see
@@ -1466,6 +1563,18 @@ fn opts_json_with_control_phase(opts_json: &str, phase: ControlPhase) -> Option<
     let mut opts = serde_json::from_str::<CherryPickOpts>(opts_json).ok()?;
     opts.control_phase = Some(phase);
     serde_json::to_string(&opts).ok()
+}
+
+/// Attach a durable Redb two-phase `pending_advance` marker to `opts_json`.
+fn opts_json_with_pending_advance(
+    opts_json: &str,
+    pending: &PendingSequenceAdvance,
+) -> Result<String, String> {
+    let mut opts: CherryPickOpts = serde_json::from_str(opts_json)
+        .map_err(|e| format!("failed to parse cherry-pick options before ref advance: {e}"))?;
+    opts.pending_advance = Some(pending.clone());
+    serde_json::to_string(&opts)
+        .map_err(|e| format!("failed to encode pending cherry-pick advance: {e}"))
 }
 
 /// `opts_json` naming `landing` as the fast-forward about to move HEAD (HF-31
@@ -1846,12 +1955,15 @@ async fn run_cherry_pick_continue(
     // The conflicted index must be fully resolved (no stage 1/2/3 left).
     let index = load_index_or_empty(&path::index())
         .map_err(|e| CherryPickError::LoadObject(format!("failed to load index: {e}")))?;
+    // Validate every path across all index stages (0..=3) before running
+    // rerere, building a tree, or committing.
+    validate_index_paths(&index).map_err(|e| map_single_error(e, ""))?;
     // Same guard: `--continue` builds a commit from the current index.
     crate::internal::layer::reject_layer_owned_entries(&index, "to continue the cherry-pick")
         .await
         .map_err(CherryPickError::LoadObject)?;
     if !merge::unresolved_conflicted_paths(&index, &[]).is_empty() {
-        return Err(CherryPickError::Conflict {
+        return Err(CherryPickError::ContinueUnresolved {
             commit: short_display_hash(&state.current_oid.to_string()).to_string(),
             reason: "unresolved conflicts remain in the index".to_string(),
         });
@@ -1909,11 +2021,51 @@ async fn run_cherry_pick_continue(
         tracing::warn!("rerere auto-update on cherry-pick --continue failed: {error}");
     }
 
-    // Finalize the resolved pick: build a commit from the resolved index tree.
+    // Finalize the resolved pick: reload the resolved index and baseline SHA-256
+    // after rerere, capture HEAD + reflog fence, run any interactive editor
+    // BEFORE acquiring `branch-attach.lock`, then serialize `[verify -> commit ->
+    // advance ref]` under `branch-attach.lock`.
+    let index_file = path::index();
+    let (index, loaded_index_sha256) = load_index_with_baseline_sha256(&index_file)
+        .map_err(|e| CherryPickError::LoadObject(format!("failed to load index: {e}")))?;
+    validate_index_paths(&index).map_err(|e| map_single_error(e, ""))?;
+    crate::internal::layer::reject_layer_owned_entries(&index, "to continue the cherry-pick")
+        .await
+        .map_err(CherryPickError::LoadObject)?;
+    if !merge::unresolved_conflicted_paths(&index, &[]).is_empty() {
+        return Err(CherryPickError::ContinueUnresolved {
+            commit: short_display_hash(&state.current_oid.to_string()).to_string(),
+            reason: "unresolved conflicts remain in the index".to_string(),
+        });
+    }
     let original: Commit = load_object(&state.current_oid).map_err(|e| {
         CherryPickError::LoadObject(format!("failed to load conflicted commit: {e}"))
     })?;
-    let parent = Head::current_commit().await;
+    let (expected_head, parent) = resolve_current_head_and_commit()
+        .await
+        .map_err(CherryPickError::LoadObject)?;
+    let expected_head_reflog_fence = capture_head_reflog_fence()
+        .await
+        .map_err(|e| map_single_error(e, &state.current_oid.to_string()))?;
+    let prepared_message = prepare_cherry_pick_commit_message(&original, &opts_args, output)
+        .await
+        .map_err(|e| map_single_error(e, &state.current_oid.to_string()))?;
+
+    let _branch_attach_lock = crate::utils::util::acquire_branch_attach_lock().map_err(|e| {
+        CherryPickError::SaveFailed(format!("failed to acquire branch-attach lock: {e}"))
+    })?;
+    verify_head_and_reflog_fence_unchanged(
+        &expected_head,
+        parent.as_ref(),
+        &expected_head_reflog_fence,
+    )
+    .await
+    .map_err(|e| map_single_error(e, &state.current_oid.to_string()))?;
+    drop(
+        lock_and_verify_published_index_for_ref_update(Some((&index_file, loaded_index_sha256)))
+            .map_err(|e| map_single_error(e, &state.current_oid.to_string()))?,
+    );
+
     let tree_id = create_tree_from_index(&index).map_err(|e| map_single_error(e, ""))?;
     // The resolved commit lands and the row moves past it in one transaction.
     let advance = SequenceAdvance::after(
@@ -1923,17 +2075,22 @@ async fn run_cherry_pick_continue(
         &state.todo,
         &state.opts_json,
     );
-    let new_commit = create_cherry_pick_commit(
+    let new_commit = create_cherry_pick_commit_prepared(
         &original,
+        prepared_message,
+        &expected_head,
         parent.as_ref(),
         tree_id,
         &opts_args,
         signing_resolved,
-        output,
         &advance,
+        &expected_head_reflog_fence,
+        Some((&index_file, loaded_index_sha256)),
+        None,
     )
     .await
     .map_err(|e| map_single_error(e, &state.current_oid.to_string()))?;
+    drop(_branch_attach_lock);
 
     let mut acc = PickAccumulator {
         picked: vec![make_entry(&state.current_oid, Some(new_commit))],
@@ -2155,7 +2312,10 @@ async fn cherry_pick_single_commit(
     // `--ff`: when the picked commit is a single-parent direct child of HEAD and
     // no commit-rewriting modifier is set, advance HEAD without replaying or
     // rewriting the commit (no hash drift).
-    let head_commit = Head::current_commit().await;
+    let (expected_head, head_commit) = resolve_current_head_and_commit()
+        .await
+        .map_err(CherryPickSingleError::LoadObject)?;
+    let expected_head_reflog_fence = capture_head_reflog_fence().await?;
     let unborn_ff = parent_count == 0 && head_commit.is_none();
     let child_ff = parent_count == 1
         && head_commit
@@ -2175,12 +2335,16 @@ async fn cherry_pick_single_commit(
         let target_tree: Tree = load_object(&commit_to_pick.tree_id).map_err(|e| {
             CherryPickSingleError::LoadObject(format!("failed to load fast-forward tree: {e}"))
         })?;
+        // Validate every path in target_tree before rebuilding index or touching worktree.
+        let _ = flatten_validated_tree(&target_tree)?;
         let mut target_index = Index::new();
         crate::command::reset::rebuild_index_from_tree(&target_tree, &mut target_index, "")
             .map_err(CherryPickSingleError::LoadObject)?;
+        validate_index_paths(&target_index)?;
         let index_file = path::index();
-        let current_index = load_index_or_empty(&index_file)
+        let (current_index, loaded_index_sha256) = load_index_with_baseline_sha256(&index_file)
             .map_err(|e| CherryPickSingleError::LoadObject(format!("failed to load index: {e}")))?;
+        validate_index_paths(&current_index)?;
         let head_index = match head_commit {
             Some(head_oid) => {
                 let head_obj: Commit = load_object(&head_oid).map_err(|e| {
@@ -2193,9 +2357,11 @@ async fn cherry_pick_single_commit(
                         "failed to load current HEAD tree: {e}"
                     ))
                 })?;
+                let _ = flatten_validated_tree(&head_tree)?;
                 let mut idx = Index::new();
                 crate::command::reset::rebuild_index_from_tree(&head_tree, &mut idx, "")
                     .map_err(CherryPickSingleError::LoadObject)?;
+                validate_index_paths(&idx)?;
                 idx
             }
             None => Index::new(),
@@ -2207,21 +2373,93 @@ async fn cherry_pick_single_commit(
         } else if index_differs_from_tree(&current_index, &head_index) {
             return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
         }
-        ensure_no_untracked_overwrite(&current_index, &target_index)?;
-        ensure_no_dirty_ff_overwrite(&head_index, &current_index, &target_index)?;
+        let workdir = util::working_dir();
+        let root = PinnedWorktreeRoot::open_for_repo(&workdir, &util::storage_path())?;
+        let delta = CherryPickWorktreeDelta::compute(&current_index, &target_index, &[])?;
+        ensure_no_untracked_overwrite(&root, &current_index, &target_index, &delta)?;
+        ensure_no_dirty_ff_overwrite(&root, &head_index, &current_index, &target_index)?;
+        // Serialize `[verify HEAD/reflog fence -> sequence row -> apply index+worktree ->
+        // advance ref]` under the repository-wide `branch-attach.lock` shared with
+        // `checkout`/`switch`/`worktree` (strictly outermost in lock order).
+        let _branch_attach_lock =
+            crate::utils::util::acquire_branch_attach_lock().map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!(
+                    "failed to acquire branch-attach lock: {e}"
+                ))
+            })?;
+        verify_head_and_reflog_fence_unchanged(
+            &expected_head,
+            head_commit.as_ref(),
+            &expected_head_reflog_fence,
+        )
+        .await?;
         // HF-31 X2: fast-forward moves HEAD outside the sequence row's
-        // transaction, so first write a row naming this commit with the
-        // `ff_landing` marker; an interruption before the advance below leaves
-        // HEAD at the marked commit, which `--continue` resumes after.
-        if let Some(row) = advance.landing_row(commit_id) {
+        // transaction, so first persist the row naming this commit with the
+        // `ff_landing` marker (and Redb `pending_advance`) BEFORE mutating
+        // index/worktree. If `sequencer::save` fails, neither index nor
+        // worktree was touched. Across `fast_forward_head`, hold a
+        // `WorktreeIndexRollbackGuard` so any CAS conflict or storage error
+        // restores BOTH worktree and index AND strips the landing/pending
+        // sequence markers.
+        let clean_pre_row = if let Some(mut row) = advance.landing_row(commit_id) {
+            let prev_row = match sequencer::load()
+                .await
+                .map_err(CherryPickSingleError::SaveFailed)?
+            {
+                Some(state) if state.kind == SequenceKind::CherryPick => Some(state),
+                _ => None,
+            };
+            if matches!(
+                crate::storage::runtime::detect_current_repo_backend(),
+                Ok(crate::storage::StorageBackendKind::Redb)
+            ) && let Some(pending) = advance.to_pending_advance(commit_id)
+            {
+                row.payload = opts_json_with_pending_advance(&row.payload, &pending)
+                    .map_err(CherryPickSingleError::SaveFailed)?;
+            }
             sequencer::save(&row)
                 .await
                 .map_err(CherryPickSingleError::SaveFailed)?;
+            Some(prev_row)
+        } else {
+            None
+        };
+        let mut rollback_guard = match apply_index_and_worktree_with_rollback_guard_verified(
+            &root,
+            &current_index,
+            loaded_index_sha256,
+            &target_index,
+            &index_file,
+            &delta,
+            &[],
+            || ensure_no_dirty_ff_overwrite(&root, &head_index, &current_index, &target_index),
+        ) {
+            Ok(guard) => guard,
+            Err(err) => {
+                restore_pre_ff_sequence_row(clean_pre_row).await;
+                return Err(err);
+            }
+        };
+        let published_index_sha256 = rollback_guard.published_index_sha256;
+        if let Err(err) = fast_forward_head(
+            &expected_head,
+            head_commit.as_ref(),
+            commit_id,
+            &commit_to_pick.message,
+            &expected_head_reflog_fence,
+            Some((&index_file, Some(published_index_sha256))),
+        )
+        .await
+        {
+            restore_pre_ff_sequence_row(clean_pre_row).await;
+            return Err(rollback_guard.rollback(err));
         }
-        checkout_fast_forward_worktree(&current_index, &target_index)?;
-        crate::utils::index_tx::publish(&target_index, &index_file)
-            .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to save index: {e}")))?;
-        fast_forward_head(head_commit.as_ref(), commit_id, &commit_to_pick.message).await?;
+        // HEAD has now landed at `commit_id`; commit the index/worktree changes
+        // and release `branch-attach.lock` before running post-ref failpoints
+        // or advancing the sequence row.
+        rollback_guard.disarm();
+        drop(_branch_attach_lock);
+        redb_after_ref_before_sequencer_failpoint()?;
         after_head_move_failpoint()?;
         advance
             .apply_without_head_move()
@@ -2291,12 +2529,14 @@ async fn cherry_pick_single_commit(
     }
 
     let index_file = path::index();
-    let current_index = load_index_or_empty(&index_file).map_err(|e| {
-        CherryPickSingleError::LoadObject(format!("failed to load current index: {e}"))
-    })?;
-    let mut index = load_index_or_empty(&index_file).map_err(|e| {
-        CherryPickSingleError::LoadObject(format!("failed to load current index: {e}"))
-    })?;
+    let (current_index, mut index, loaded_index_sha256) =
+        load_index_pair_with_baseline_sha256(&index_file).map_err(|e| {
+            CherryPickSingleError::LoadObject(format!("failed to load current index: {e}"))
+        })?;
+    // Validate every path across base, ours, and theirs BEFORE any mutation.
+    validate_index_paths(&current_index)?;
+    let base_entries = flatten_validated_tree(&parent_tree)?;
+    let their_entries = flatten_validated_tree(&their_tree)?;
     // ── Three-way apply: base = parent tree, ours = current index stage 0,
     // theirs = picked commit tree. A path whose ours-side still matches base
     // fast-forwards to theirs; a path where both sides agree is a no-op; a path
@@ -2325,9 +2565,9 @@ async fn cherry_pick_single_commit(
     )
     .map_err(|refusal| CherryPickSingleError::GitlinkUnsupported(refusal.to_string()))?;
 
-    let their_index_modes = tree_index_modes(&their_tree)?;
-    let base_index_modes = tree_index_modes(&parent_tree)?;
-    let changes = diff_trees(&their_tree, &parent_tree)?;
+    let (their_items, their_index_modes) = mergeable_entries_and_modes(&their_entries);
+    let (base_items, base_index_modes) = mergeable_entries_and_modes(&base_entries);
+    let changes = diff_tree_maps(&their_items, &base_items);
     let needs_content_driver = changes.iter().any(|(path, their_hash, base_hash)| {
         let ours_hash = ours_items.get(path).copied();
         ours_hash != *base_hash
@@ -2547,16 +2787,28 @@ async fn cherry_pick_single_commit(
                         }
                     })?,
             };
-        ensure_no_untracked_overwrite(&current_index, &index)?;
-        crate::utils::index_tx::publish(&index, &index_file)
-            .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to save index: {e}")))?;
-        // Sync the cleanly-applied stage-0 paths, then overlay conflict markers
-        // onto each divergent path so the user can resolve them in the worktree.
-        reset_workdir_tracked_only(&current_index, &index)?;
+        validate_index_paths(&index)?;
+        let conflict_paths: Vec<PathBuf> = conflicts
+            .iter()
+            .map(|(path, _, _, _, _)| {
+                validate_safe_worktree_path(path)?;
+                Ok(path.clone())
+            })
+            .collect::<Result<Vec<_>, CherryPickSingleError>>()?;
+        let workdir = util::working_dir();
+        let root = PinnedWorktreeRoot::open_for_repo(&workdir, &util::storage_path())?;
+        let delta = CherryPickWorktreeDelta::compute(&current_index, &index, &conflict_paths)?;
+        ensure_no_untracked_overwrite(&root, &current_index, &index, &delta)?;
+        ensure_no_dirty_tracked_overwrite(&current_index, &delta)?;
         let labels =
             super::merge::GitConflictLabels::for_cherry_pick(commit_id, &commit_to_pick.message);
+        // Pre-render every conflict-marker payload in memory before mutating
+        // the on-disk index or worktree, so blob/merge-driver failures bail out
+        // cleanly with zero on-disk mutation.
+        let mut rendered_conflicts = Vec::with_capacity(conflicts.len());
         for (path, ours_hash, their_hash, base_hash, driver) in &conflicts {
-            write_conflict_markers_file(
+            rendered_conflicts.push(render_conflict_markers_file(
+                &index,
                 path,
                 ours_hash,
                 their_hash,
@@ -2564,6 +2816,33 @@ async fn cherry_pick_single_commit(
                 &labels,
                 conflict_style,
                 *driver,
+            )?);
+        }
+        // Publish the conflicted index, sync cleanly-applied stage-0 paths, and
+        // overlay conflict markers under `branch-attach.lock`; on any I/O failure
+        // roll back both worktree and index so no unrecorded unmerged stages remain.
+        {
+            let _branch_attach_lock =
+                crate::utils::util::acquire_branch_attach_lock().map_err(|e| {
+                    CherryPickSingleError::SaveFailed(format!(
+                        "failed to acquire branch-attach lock: {e}"
+                    ))
+                })?;
+            verify_head_and_reflog_fence_unchanged(
+                &expected_head,
+                head_commit.as_ref(),
+                &expected_head_reflog_fence,
+            )
+            .await?;
+            publish_index_and_apply_worktree_verified(
+                &root,
+                &current_index,
+                loaded_index_sha256,
+                &index,
+                &index_file,
+                &delta,
+                &rendered_conflicts,
+                || ensure_no_dirty_tracked_overwrite(&current_index, &delta),
             )?;
         }
         // rerere: record the preimage of each just-written conflict and replay a
@@ -2582,20 +2861,46 @@ async fn cherry_pick_single_commit(
         return Err(CherryPickSingleError::Conflicted(paths));
     }
 
+    // Validate every path in the candidate index before building tree or touching worktree.
+    validate_index_paths(&index)?;
+
     // Build the candidate tree first (saves tree objects, but does NOT touch the
     // on-disk index or worktree yet) so the "redundant after replay" check can
     // bail out before mutating any state.
     let tree_id = create_tree_from_index(&index)?;
 
     if args.no_commit {
-        ensure_no_untracked_overwrite(&current_index, &index)?;
-        crate::utils::index_tx::publish(&index, &index_file)
-            .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to save index: {e}")))?;
-        reset_workdir_tracked_only(&current_index, &index)?;
+        let workdir = util::working_dir();
+        let root = PinnedWorktreeRoot::open_for_repo(&workdir, &util::storage_path())?;
+        let delta = CherryPickWorktreeDelta::compute(&current_index, &index, &[])?;
+        ensure_no_untracked_overwrite(&root, &current_index, &index, &delta)?;
+        ensure_no_dirty_tracked_overwrite(&current_index, &delta)?;
+        let _branch_attach_lock =
+            crate::utils::util::acquire_branch_attach_lock().map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!(
+                    "failed to acquire branch-attach lock: {e}"
+                ))
+            })?;
+        verify_head_and_reflog_fence_unchanged(
+            &expected_head,
+            head_commit.as_ref(),
+            &expected_head_reflog_fence,
+        )
+        .await?;
+        publish_index_and_apply_worktree_verified(
+            &root,
+            &current_index,
+            loaded_index_sha256,
+            &index,
+            &index_file,
+            &delta,
+            &[],
+            || ensure_no_dirty_tracked_overwrite(&current_index, &delta),
+        )?;
         return Ok(PickOutcome::Staged);
     }
 
-    let current_head = Head::current_commit().await;
+    let current_head = head_commit;
 
     // (B) "Empty" class 2: the replayed change is redundant against the current
     // HEAD (resulting tree is identical, or matches the canonical empty tree
@@ -2634,21 +2939,61 @@ async fn cherry_pick_single_commit(
         }
     }
 
-    ensure_no_untracked_overwrite(&current_index, &index)?;
-    crate::utils::index_tx::publish(&index, &index_file)
-        .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to save index: {e}")))?;
-    reset_workdir_tracked_only(&current_index, &index)?;
+    let workdir = util::working_dir();
+    let root = PinnedWorktreeRoot::open_for_repo(&workdir, &util::storage_path())?;
+    let delta = CherryPickWorktreeDelta::compute(&current_index, &index, &[])?;
+    ensure_no_untracked_overwrite(&root, &current_index, &index, &delta)?;
+    ensure_no_dirty_tracked_overwrite(&current_index, &delta)?;
+    // Prepare the commit message (including any interactive `$EDITOR` session)
+    // BEFORE acquiring `branch-attach.lock` or mutating the index/worktree so
+    // locks are never held across `$EDITOR`.
+    let prepared_message =
+        prepare_cherry_pick_commit_message(&commit_to_pick, args, output).await?;
 
-    let cherry_pick_commit_id = create_cherry_pick_commit(
+    let _branch_attach_lock = crate::utils::util::acquire_branch_attach_lock().map_err(|e| {
+        CherryPickSingleError::SaveFailed(format!("failed to acquire branch-attach lock: {e}"))
+    })?;
+    verify_head_and_reflog_fence_unchanged(
+        &expected_head,
+        current_head.as_ref(),
+        &expected_head_reflog_fence,
+    )
+    .await?;
+
+    let mut rollback_guard = apply_index_and_worktree_with_rollback_guard_verified(
+        &root,
+        &current_index,
+        loaded_index_sha256,
+        &index,
+        &index_file,
+        &delta,
+        &[],
+        || ensure_no_dirty_tracked_overwrite(&current_index, &delta),
+    )?;
+    let published_index_sha256 = rollback_guard.published_index_sha256;
+
+    let commit_result = create_cherry_pick_commit_prepared(
         &commit_to_pick,
+        prepared_message,
+        &expected_head,
         current_head.as_ref(),
         tree_id,
         args,
         signing_resolved,
-        output,
         advance,
+        &expected_head_reflog_fence,
+        Some((&index_file, Some(published_index_sha256))),
+        Some(&mut rollback_guard),
     )
-    .await?;
+    .await;
+    let cherry_pick_commit_id = match commit_result {
+        Ok(id) => {
+            rollback_guard.disarm();
+            drop(_branch_attach_lock);
+            id
+        }
+        Err(err) => return Err(rollback_guard.rollback(err)),
+    };
     Ok(PickOutcome::Committed(cherry_pick_commit_id))
 }
 
@@ -2786,15 +3131,11 @@ async fn edit_cherry_pick_message(
         .map_err(|e| CherryPickSingleError::SaveFailed(e.to_string()))
 }
 
-async fn create_cherry_pick_commit(
+async fn prepare_cherry_pick_commit_message(
     original_commit: &Commit,
-    parent_id: Option<&ObjectHash>,
-    tree_id: ObjectHash,
     args: &CherryPickArgs,
-    signing_resolved: Option<bool>,
     output: &OutputConfig,
-    advance: &SequenceAdvance,
-) -> Result<ObjectHash, CherryPickSingleError> {
+) -> Result<String, CherryPickSingleError> {
     let mut message = build_cherry_pick_message(original_commit, args, output).await?;
     // Git stores a commit message with its trailing newline; the shared message
     // builder trims it, so restore it here to keep cherry-pick objects
@@ -2809,6 +3150,23 @@ async fn create_cherry_pick_commit(
         ));
     }
 
+    Ok(message)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_cherry_pick_commit_prepared(
+    original_commit: &Commit,
+    message: String,
+    expected_head: &Head,
+    parent_id: Option<&ObjectHash>,
+    tree_id: ObjectHash,
+    args: &CherryPickArgs,
+    signing_resolved: Option<bool>,
+    advance: &SequenceAdvance,
+    expected_head_reflog_fence: &HeadReflogFence,
+    expected_index_sha256: Option<(&Path, Option<[u8; 32]>)>,
+    rollback_guard: Option<&mut WorktreeIndexRollbackGuard<'_>>,
+) -> Result<ObjectHash, CherryPickSingleError> {
     let parents: Vec<ObjectHash> = parent_id.copied().into_iter().collect();
     let author = original_commit.author.clone();
     let (committer, _identity) = create_committer_signature()
@@ -2891,12 +3249,14 @@ async fn create_cherry_pick_commit(
         action,
     };
 
+    race_before_ref_update_failpoint().await;
+
     let advance = advance.clone();
     match crate::storage::runtime::detect_current_repo_backend()
         .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to detect backend: {e}")))?
     {
         crate::storage::StorageBackendKind::Redb => {
-            use crate::storage::git_store::{RefCasOutcome, RefKey, RefTarget};
+            use crate::storage::git_store::RefBatchCasOutcome;
 
             let git_store = crate::storage::runtime::open_current_git_store_read_write()
                 .await
@@ -2908,60 +3268,90 @@ async fn create_cherry_pick_commit(
                 .map_err(|e| {
                     CherryPickSingleError::SaveFailed(format!("failed to open config store: {e}"))
                 })?;
-            let current_head = Head::current_result_with_store(&*git_store)
-                .await
-                .map_err(|e| {
-                    CherryPickSingleError::SaveFailed(format!("failed to resolve HEAD: {e}"))
-                })?;
-            let wt_id = crate::utils::util::current_worktree_id();
-            let head_log = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+            let commit_oid_str = commit.id.to_string();
+            let cas_ops = build_redb_head_advance_cas_ops(
                 &*cfg_store,
+                expected_head,
+                parent_id,
+                &commit_oid_str,
                 &context,
-                "HEAD",
             )
-            .await
-            .map_err(|e| {
-                CherryPickSingleError::SaveFailed(format!("failed to build reflog: {e}"))
-            })?;
-            let (key, reflogs) = match &current_head {
-                Head::Branch(name) => {
-                    let branch_log =
-                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
-                            &*cfg_store,
-                            &context,
-                            &format!("refs/heads/{name}"),
-                        )
-                        .await
-                        .map_err(|e| {
-                            CherryPickSingleError::SaveFailed(format!(
-                                "failed to build reflog: {e}"
-                            ))
-                        })?;
-                    (
-                        RefKey::LocalBranch { name: name.clone() },
-                        vec![head_log, branch_log],
-                    )
-                }
-                Head::Detached(_) => (RefKey::LocalHead { worktree_id: wt_id }, vec![head_log]),
+            .await?;
+            // Durable two-phase intent: persist `pending_advance` into the
+            // active sequencer row BEFORE advancing the ref in `git.redb`, so
+            // any crash or write failure between `update_refs_cas_batch_atomic`
+            // and the subsequent `sequencer::save`/`clear` reconciles
+            // deterministically on the next load.
+            let clean_pre_state = if let Some(pending) = advance.to_pending_advance(&commit.id) {
+                let mut pre_state = match sequencer::load()
+                    .await
+                    .map_err(CherryPickSingleError::SaveFailed)?
+                {
+                    Some(state) if state.kind == SequenceKind::CherryPick => state,
+                    _ => advance
+                        .pre_advance_row(&original_commit.id)
+                        .ok_or_else(|| {
+                            CherryPickSingleError::SaveFailed(
+                                "missing cherry-pick sequence state before Redb ref advance"
+                                    .to_string(),
+                            )
+                        })?,
+                };
+                let clean = pre_state.clone();
+                pre_state.payload = opts_json_with_pending_advance(&pre_state.payload, &pending)
+                    .map_err(CherryPickSingleError::SaveFailed)?;
+                sequencer::save(&pre_state)
+                    .await
+                    .map_err(CherryPickSingleError::SaveFailed)?;
+                Some(clean)
+            } else {
+                None
             };
-            let expected = parent_id.map(|oid| RefTarget::Direct(oid.to_string()));
-            let new_target = RefTarget::Direct(commit.id.to_string());
-            match git_store
-                .update_ref_cas(&key, expected.as_ref(), Some(&new_target), &reflogs)
-                .await
-                .map_err(|e| {
-                    CherryPickSingleError::SaveFailed(format!(
-                        "failed to update branch and reflog: {e}"
-                    ))
-                })? {
-                RefCasOutcome::Applied { .. } => {}
-                RefCasOutcome::CasConflict { .. } => {
-                    return Err(CherryPickSingleError::SaveFailed(
+            let cas_result: Result<RefBatchCasOutcome, CherryPickSingleError> = async {
+                before_ref_update_failpoint()?;
+                verify_redb_head_reflog_fence(&*git_store, expected_head_reflog_fence).await?;
+                let held_index_locks =
+                    lock_and_verify_published_index_for_ref_update(expected_index_sha256)?;
+                let res = git_store
+                    .update_refs_cas_batch_atomic(&cas_ops)
+                    .await
+                    .map_err(|e| {
+                        CherryPickSingleError::SaveFailed(format!(
+                            "failed to update branch and reflog: {e}"
+                        ))
+                    });
+                drop(held_index_locks);
+                res
+            }
+            .await;
+            match cas_result {
+                Ok(RefBatchCasOutcome::Applied) => {
+                    if let Some(guard) = rollback_guard {
+                        guard.disarm();
+                    }
+                }
+                Ok(RefBatchCasOutcome::CasConflict { index, actual }) => {
+                    if let Some(clean) = &clean_pre_state {
+                        let _ = sequencer::save(clean).await;
+                    }
+                    let msg = if index == 0 && matches!(expected_head, Head::Branch(_)) {
+                        format!(
+                            "concurrent modification while updating HEAD during cherry-pick (expected {expected_head:?}, found {actual:?})"
+                        )
+                    } else {
                         "concurrent modification while updating branch during cherry-pick"
-                            .to_string(),
-                    ));
+                            .to_string()
+                    };
+                    return Err(CherryPickSingleError::SaveFailed(msg));
+                }
+                Err(err) => {
+                    if let Some(clean) = &clean_pre_state {
+                        let _ = sequencer::save(clean).await;
+                    }
+                    return Err(err);
                 }
             }
+            redb_after_ref_before_sequencer_failpoint()?;
             match &advance {
                 SequenceAdvance::NoRow => {}
                 SequenceAdvance::Save(next) => {
@@ -2977,11 +3367,24 @@ async fn create_cherry_pick_commit(
             }
         }
         crate::storage::StorageBackendKind::Sqlite => {
-            with_reflog(
+            before_ref_update_failpoint()?;
+            let held_index_locks =
+                lock_and_verify_published_index_for_ref_update(expected_index_sha256)?;
+            let expected_head_for_txn = expected_head.clone();
+            let expected_old_for_txn = parent_id.copied();
+            let expected_fence_for_txn = expected_head_reflog_fence.clone();
+            let ref_update_res = with_reflog(
                 context,
                 move |txn| {
                     Box::pin(async move {
-                        update_head(txn, &commit.id.to_string()).await?;
+                        update_head(
+                            txn,
+                            &expected_head_for_txn,
+                            expected_old_for_txn.as_ref(),
+                            &expected_fence_for_txn,
+                            &commit.id.to_string(),
+                        )
+                        .await?;
                         match &advance {
                             SequenceAdvance::NoRow => {}
                             SequenceAdvance::Save(next) => {
@@ -3001,11 +3404,211 @@ async fn create_cherry_pick_commit(
                 CherryPickSingleError::SaveFailed(format!(
                     "failed to update branch and reflog: {e}"
                 ))
-            })?;
+            });
+            drop(held_index_locks);
+            ref_update_res?;
+            if let Some(guard) = rollback_guard {
+                guard.disarm();
+            }
         }
     }
     after_head_move_failpoint()?;
     Ok(commit.id)
+}
+
+/// Validate that `path` is a strictly relative, safe worktree path that cannot
+/// escape the worktree root or target repository metadata (`.libra` / `.git`).
+fn validate_safe_worktree_path(path: &Path) -> Result<(), CherryPickSingleError> {
+    #[cfg(unix)]
+    let raw_bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let raw_bytes = path.as_os_str().as_encoded_bytes();
+
+    if raw_bytes.is_empty() {
+        return Err(CherryPickSingleError::UnsafePath(
+            "empty worktree path".to_string(),
+        ));
+    }
+    if raw_bytes.contains(&0) {
+        return Err(CherryPickSingleError::UnsafePath(format!(
+            "'{}' contains a NUL byte",
+            path.display()
+        )));
+    }
+    if raw_bytes.starts_with(b"/") || raw_bytes.ends_with(b"/") {
+        return Err(CherryPickSingleError::UnsafePath(format!(
+            "'{}' has leading or trailing slash",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    if raw_bytes.contains(&b'\\') {
+        return Err(CherryPickSingleError::UnsafePath(format!(
+            "'{}' contains a Windows backslash separator",
+            path.display()
+        )));
+    }
+    if path.is_absolute() {
+        return Err(CherryPickSingleError::UnsafePath(format!(
+            "'{}' is an absolute path",
+            path.display()
+        )));
+    }
+
+    // Inspect raw `/`-separated segments so interior `.` or empty segments
+    // (`a/./b`, `a//b`) that `Path::components()` normalizes away are still rejected.
+    let mut raw_segments = 0usize;
+    for seg in raw_bytes.split(|&b| b == b'/') {
+        raw_segments += 1;
+        if seg.is_empty() || seg == b"." || seg == b".." {
+            return Err(CherryPickSingleError::UnsafePath(format!(
+                "'{}' contains an unsafe path component",
+                path.display()
+            )));
+        }
+        if seg.eq_ignore_ascii_case(b".libra") || seg.eq_ignore_ascii_case(b".git") {
+            return Err(CherryPickSingleError::UnsafePath(format!(
+                "'{}' targets repository metadata",
+                path.display()
+            )));
+        }
+    }
+    if raw_segments == 0 {
+        return Err(CherryPickSingleError::UnsafePath(
+            "empty worktree path".to_string(),
+        ));
+    }
+
+    // Also inspect `Path::components()` to reject platform prefixes
+    // (`Component::Prefix` on Windows), `RootDir`, `CurDir`, and `ParentDir`.
+    let mut component_count = 0usize;
+    for component in path.components() {
+        component_count += 1;
+        match component {
+            std::path::Component::Normal(name) => {
+                #[cfg(unix)]
+                let bytes = {
+                    use std::os::unix::ffi::OsStrExt;
+                    name.as_bytes()
+                };
+                #[cfg(not(unix))]
+                let bytes = name.as_encoded_bytes();
+                if bytes.is_empty()
+                    || bytes == b"."
+                    || bytes == b".."
+                    || bytes.contains(&0)
+                    || bytes.eq_ignore_ascii_case(b".libra")
+                    || bytes.eq_ignore_ascii_case(b".git")
+                {
+                    return Err(CherryPickSingleError::UnsafePath(format!(
+                        "'{}' contains a forbidden component",
+                        path.display()
+                    )));
+                }
+            }
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir
+            | std::path::Component::ParentDir => {
+                return Err(CherryPickSingleError::UnsafePath(format!(
+                    "'{}' contains an unsafe path component",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if component_count == 0 {
+        return Err(CherryPickSingleError::UnsafePath(
+            "empty worktree path".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a single tree entry name as one safe path component (no slashes).
+fn validate_tree_entry_name(name: &str) -> Result<(), CherryPickSingleError> {
+    if name.contains('/') {
+        return Err(CherryPickSingleError::UnsafePath(format!(
+            "tree entry '{name}' contains path separator '/'"
+        )));
+    }
+    #[cfg(windows)]
+    if name.contains('\\') {
+        return Err(CherryPickSingleError::UnsafePath(format!(
+            "tree entry '{name}' contains path separator '\\'"
+        )));
+    }
+    validate_safe_worktree_path(Path::new(name))
+}
+
+/// Iteratively flatten `tree` to its leaf entries, validating EVERY tree entry
+/// name and assembled relative path before returning.
+fn flatten_validated_tree(
+    tree: &Tree,
+) -> Result<Vec<(PathBuf, ObjectHash, TreeItemMode)>, CherryPickSingleError> {
+    const MAX_TREE_DEPTH: usize = 4096;
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, Tree, usize)> = vec![(PathBuf::new(), tree.clone(), 0)];
+    while let Some((prefix, current, depth)) = stack.pop() {
+        if depth > MAX_TREE_DEPTH {
+            return Err(CherryPickSingleError::UnsafePath(
+                "tree nesting depth exceeds safety limit".to_string(),
+            ));
+        }
+        for item in current.tree_items.iter().rev() {
+            validate_tree_entry_name(&item.name)?;
+            let rel_path = if prefix.as_os_str().is_empty() {
+                PathBuf::from(&item.name)
+            } else {
+                prefix.join(&item.name)
+            };
+            validate_safe_worktree_path(&rel_path)?;
+            if item.mode == TreeItemMode::Tree {
+                let sub_tree: Tree = load_object(&item.id).map_err(|e| {
+                    CherryPickSingleError::LoadObject(format!(
+                        "failed to load subtree '{}' ({}): {e}",
+                        rel_path.display(),
+                        item.id
+                    ))
+                })?;
+                stack.push((rel_path, sub_tree, depth + 1));
+            } else {
+                out.push((rel_path, item.id, item.mode));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Validate every path present at any stage (0-3) in `index`.
+fn validate_index_paths(index: &Index) -> Result<(), CherryPickSingleError> {
+    for stage in 0..=3u8 {
+        for entry in index.tracked_entries(stage) {
+            validate_safe_worktree_path(Path::new(&entry.name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Split validated flat tree entries into non-gitlink hash and index-mode maps.
+/// Gitlinks are excluded on purpose: the ADR-MG-01 guard has already decided
+/// whether they are acceptable.
+fn mergeable_entries_and_modes(
+    entries: &[(PathBuf, ObjectHash, TreeItemMode)],
+) -> (HashMap<PathBuf, ObjectHash>, HashMap<PathBuf, u32>) {
+    let mut items = HashMap::with_capacity(entries.len());
+    let mut modes = HashMap::with_capacity(entries.len());
+    for (path, hash, mode) in entries {
+        if *mode == TreeItemMode::Commit {
+            continue;
+        }
+        items.insert(path.clone(), *hash);
+        modes.insert(path.clone(), tree_mode_to_index_mode(*mode));
+    }
+    (items, modes)
 }
 
 /// Paths whose blob content differs between the picked commit and its parent.
@@ -3017,45 +3620,21 @@ async fn create_cherry_pick_commit(
 /// Each path that differs between two trees, with its object on each side.
 type TreeDiffs = Vec<(PathBuf, Option<ObjectHash>, Option<ObjectHash>)>;
 
-fn diff_trees(theirs: &Tree, base: &Tree) -> Result<TreeDiffs, CherryPickSingleError> {
+fn diff_tree_maps(
+    their_items: &HashMap<PathBuf, ObjectHash>,
+    base_items: &HashMap<PathBuf, ObjectHash>,
+) -> TreeDiffs {
     let mut diffs = Vec::new();
-    let their_items = mergeable_tree_items(theirs)?;
-    let base_items = mergeable_tree_items(base)?;
-
     let all_paths: HashSet<_> = their_items.keys().chain(base_items.keys()).collect();
 
     for path in all_paths {
-        let their_hash = their_items.get(path).cloned();
-        let base_hash = base_items.get(path).cloned();
+        let their_hash = their_items.get(path).copied();
+        let base_hash = base_items.get(path).copied();
         if their_hash != base_hash {
             diffs.push((path.clone(), their_hash, base_hash));
         }
     }
-    Ok(diffs)
-}
-
-/// Flatten a tree to its non-gitlink entries. Unlike `TreeExt::get_plain_items`
-/// this drops submodule pointers silently rather than warning on stderr: the
-/// ADR-MG-01 guard has already decided whether they are acceptable.
-fn mergeable_tree_items(
-    tree: &Tree,
-) -> Result<HashMap<PathBuf, ObjectHash>, CherryPickSingleError> {
-    Ok(tree
-        .get_plain_items_with_mode()?
-        .into_iter()
-        .filter(|(_, _, mode)| *mode != TreeItemMode::Commit)
-        .map(|(path, hash, _)| (path, hash))
-        .collect())
-}
-
-/// Index-mode map for a tree's non-gitlink entries.
-fn tree_index_modes(tree: &Tree) -> Result<HashMap<PathBuf, u32>, CherryPickSingleError> {
-    Ok(tree
-        .get_plain_items_with_mode()?
-        .into_iter()
-        .filter(|(_, _, mode)| *mode != TreeItemMode::Commit)
-        .map(|(path, _, mode)| (path, tree_mode_to_index_mode(mode)))
-        .collect())
+    diffs
 }
 
 fn tree_mode_to_index_mode(mode: TreeItemMode) -> u32 {
@@ -3172,15 +3751,4129 @@ fn add_stage_entry(
     Ok(())
 }
 
-/// Write Git-style conflict markers for a divergent path into the working tree.
+struct RenderedConflictFile {
+    path: PathBuf,
+    content: Vec<u8>,
+    executable: bool,
+}
+
+/// Exact set of worktree paths touched by a cherry-pick transition between
+/// `current_index` and `new_index` (plus any conflicted paths). Unchanged
+/// stage-0 entries are deliberately excluded so they are never snapshotted,
+/// checked for unrelated local edits, or rewritten.
+#[derive(Debug, Default)]
+struct CherryPickWorktreeDelta {
+    /// Tracked stage-0 paths removed by this pick (excluding gitlinks and conflicts).
+    removed_paths: BTreeSet<PathBuf>,
+    /// Stage-0 paths added or whose blob hash / mode changed (excluding gitlinks and conflicts).
+    written_stage0_paths: BTreeSet<PathBuf>,
+    /// Conflicted paths that will receive rendered conflict markers.
+    conflict_paths: BTreeSet<PathBuf>,
+    /// Union of `removed_paths ∪ written_stage0_paths ∪ conflict_paths`.
+    affected_paths: BTreeSet<PathBuf>,
+}
+
+impl CherryPickWorktreeDelta {
+    fn compute(
+        current_index: &Index,
+        new_index: &Index,
+        conflict_paths: &[PathBuf],
+    ) -> Result<Self, CherryPickSingleError> {
+        let mut delta = Self::default();
+        for path in conflict_paths {
+            validate_safe_worktree_path(path)?;
+            delta.conflict_paths.insert(path.clone());
+            delta.affected_paths.insert(path.clone());
+        }
+
+        for entry in current_index.tracked_entries(0) {
+            if is_submodule_index_mode(entry.mode) {
+                continue;
+            }
+            let rel = PathBuf::from(&entry.name);
+            validate_safe_worktree_path(&rel)?;
+            if delta.conflict_paths.contains(&rel) {
+                continue;
+            }
+            if new_index.get(&entry.name, 0).is_none() {
+                delta.removed_paths.insert(rel.clone());
+                delta.affected_paths.insert(rel);
+            }
+        }
+
+        for entry in new_index.tracked_entries(0) {
+            if is_submodule_index_mode(entry.mode) {
+                continue;
+            }
+            let rel = PathBuf::from(&entry.name);
+            validate_safe_worktree_path(&rel)?;
+            if delta.conflict_paths.contains(&rel) {
+                continue;
+            }
+            let unchanged = current_index
+                .get(&entry.name, 0)
+                .is_some_and(|cur| cur.hash == entry.hash && cur.mode == entry.mode);
+            if !unchanged {
+                delta.written_stage0_paths.insert(rel.clone());
+                delta.affected_paths.insert(rel);
+            }
+        }
+
+        Ok(delta)
+    }
+}
+
+/// Strict relative ancestor directories of `rel_path`, shallowest-first.
+fn strict_ancestors(rel_path: &Path) -> Vec<PathBuf> {
+    let mut ancestors = Vec::new();
+    let mut cur = PathBuf::new();
+    let comps: Vec<_> = rel_path.components().collect();
+    if comps.len() <= 1 {
+        return ancestors;
+    }
+    for comp in &comps[..comps.len() - 1] {
+        cur.push(comp.as_os_str());
+        ancestors.push(cur.clone());
+    }
+    ancestors
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(not(unix), allow(dead_code))]
+enum PinnedEntryKind {
+    Missing,
+    Directory,
+    Symlink,
+    RegularFile {
+        #[cfg(unix)]
+        mode: libc::mode_t,
+        #[cfg(not(unix))]
+        permissions: fs::Permissions,
+        len: u64,
+    },
+    Other,
+}
+
+#[cfg(unix)]
+enum DirWalkOutcome {
+    Found(std::os::fd::OwnedFd),
+    Missing,
+    NotDirectory,
+    SymlinkAncestor(PathBuf),
+}
+
+#[cfg(unix)]
+static PINNED_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(unix)]
+struct PinnedTempCleanup<'a> {
+    parent_fd: std::os::fd::RawFd,
+    name: &'a std::ffi::CStr,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl Drop for PinnedTempCleanup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            // SAFETY: `parent_fd` outlives this guard and `name` is a valid CString.
+            unsafe {
+                libc::unlinkat(self.parent_fd, self.name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ReadLeaseGuard {
+    fd: std::os::fd::RawFd,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ReadLeaseGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` outlives `ReadLeaseGuard` (stored before the
+        // owning `fs::File` in every holder) so releasing `F_UNLCK` before
+        // closing the FD always unblocks any waiting opener promptly.
+        unsafe {
+            let _ = libc::fcntl(self.fd, libc::F_SETLEASE, libc::F_UNLCK as libc::c_int);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum QuarantinedVerifyOutcome {
+    /// The quarantined entry matched `expectation` under an intact kernel
+    /// `F_RDLCK` lease: regular files were atomically retired (`RENAME_NOREPLACE`,
+    /// preserving `st_nlink == 1`) into the repo quarantine directory (never
+    /// unlinked into `nlink == 0`, so even a kernel-preempted late writer's
+    /// bytes stay linked and recoverable), and symlinks were verified and
+    /// unlinked from `dir_fd`.
+    VerifiedAndRetired,
+    /// The quarantined entry did not match `expectation`, had an open writable
+    /// FD, or observed a lease break; the entry remains linked at the
+    /// quarantine name in `dir_fd` and must be restored to the target path
+    /// BEFORE `_held_lease` is dropped.
+    MismatchPreserve {
+        _held_lease: Option<(ReadLeaseGuard, fs::File)>,
+    },
+}
+
+/// Pinned worktree root handle.
+///
+/// On Unix, holds an `O_RDONLY | O_DIRECTORY | O_CLOEXEC` file descriptor for
+/// the worktree root so every directory walk (`openat` with `O_NOFOLLOW`),
+/// directory creation (`mkdirat`), atomic file write (`openat` + `renameat`),
+/// symlink write (`symlinkat` + `renameat`), and unlink (`unlinkat`) stays
+/// anchored to the worktree root and cannot follow symlinked ancestors.
+///
+/// On Linux, also holds a pinned `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` file
+/// descriptor for the same-filesystem quarantine directory
+/// (`.libra/cherry-pick-quarantine/`) so retired regular files retain
+/// `st_nlink == 1` instead of being unlinked into `nlink == 0`.
+///
+/// On non-Unix platforms (where handle-relative no-follow `openat`/`renameat`
+/// semantics are unavailable), every opening and mutating operation fails
+/// closed with `io::ErrorKind::Unsupported` instead of falling back to
+/// check-then-use path operations.
+struct PinnedWorktreeRoot {
+    #[cfg(unix)]
+    root_fd: std::os::fd::OwnedFd,
+    #[cfg(target_os = "linux")]
+    quarantine_dir_fd: Option<std::os::fd::OwnedFd>,
+    #[cfg(all(test, target_os = "linux"))]
+    _test_quarantine_dir: Option<tempfile::TempDir>,
+}
+
+impl PinnedWorktreeRoot {
+    #[cfg(not(unix))]
+    fn non_unix_unsupported() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "handle-relative no-follow worktree mutations require Unix openat/renameat support",
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_quarantine_dir_for_root(
+        root_fd: std::os::fd::RawFd,
+        storage_dir: &Path,
+    ) -> Result<Option<std::os::fd::OwnedFd>, CherryPickSingleError> {
+        use std::os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::fs::OpenOptionsExt,
+        };
+
+        let root_st = Self::fstat_fd(root_fd).map_err(|e| {
+            CherryPickSingleError::SaveFailed(format!("failed to stat worktree root: {e}"))
+        })?;
+        let storage_file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(storage_dir)
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!(
+                    "failed to open storage directory '{}': {e}",
+                    storage_dir.display()
+                ))
+            })?;
+        let sfd = storage_file.as_raw_fd();
+        let qname = c"cherry-pick-quarantine";
+        // SAFETY: `sfd` is a valid pinned directory fd and `qname` is a single
+        // static NUL-terminated component.
+        let mk_rc = unsafe { libc::mkdirat(sfd, qname.as_ptr(), 0o700) };
+        if mk_rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(CherryPickSingleError::SaveFailed(format!(
+                    "failed to create quarantine directory under '{}': {err}",
+                    storage_dir.display()
+                )));
+            }
+        }
+        // SAFETY: `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` guarantees the leaf is
+        // a real directory, never a symlink.
+        let qfd = unsafe {
+            libc::openat(
+                sfd,
+                qname.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if qfd < 0 {
+            let err = io::Error::last_os_error();
+            return Err(CherryPickSingleError::SaveFailed(format!(
+                "failed to open quarantine directory under '{}': {err}",
+                storage_dir.display()
+            )));
+        }
+        // SAFETY: `qfd` is a freshly opened directory descriptor owned by us.
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(qfd) };
+        let q_st = Self::fstat_fd(owned.as_raw_fd()).map_err(|e| {
+            CherryPickSingleError::SaveFailed(format!("failed to stat quarantine directory: {e}"))
+        })?;
+        if q_st.st_dev != root_st.st_dev {
+            // Cross-mount `GIT_DIR` / `GIT_WORK_TREE`: allow read-only and
+            // additive cherry-picks, and fail closed if a destructive regular-file
+            // replacement/removal actually requires same-mount quarantine.
+            return Ok(None);
+        }
+        Ok(Some(owned))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn format_quarantine_entry_name(
+        epoch_secs: u64,
+        expected_len: u64,
+        sha256: &[u8; 32],
+    ) -> Result<std::ffi::CString, io::Error> {
+        use std::{
+            fmt::Write as _,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        static QUARANTINE_NAME_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = QUARANTINE_NAME_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let mut hex = String::with_capacity(64);
+        for b in sha256 {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let name = format!("{epoch_secs}-{pid}-{seq}-{expected_len}-{hex}.q");
+        std::ffi::CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid quarantine name"))
+    }
+
+    fn open_for_repo(workdir: &Path, storage_dir: &Path) -> Result<Self, CherryPickSingleError> {
+        #[cfg(unix)]
+        {
+            use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(workdir)
+                .map_err(|e| {
+                    CherryPickSingleError::SaveFailed(format!(
+                        "failed to open worktree root '{}': {e}",
+                        workdir.display()
+                    ))
+                })?;
+            let root_fd: std::os::fd::OwnedFd = file.into();
+            #[cfg(target_os = "linux")]
+            let quarantine_dir_fd =
+                Self::open_quarantine_dir_for_root(root_fd.as_raw_fd(), storage_dir)?;
+            #[cfg(not(target_os = "linux"))]
+            let _ = storage_dir;
+            Ok(Self {
+                root_fd,
+                #[cfg(target_os = "linux")]
+                quarantine_dir_fd,
+                #[cfg(all(test, target_os = "linux"))]
+                _test_quarantine_dir: None,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (workdir, storage_dir);
+            Err(CherryPickSingleError::SaveFailed(
+                Self::non_unix_unsupported().to_string(),
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    fn open(workdir: &Path) -> Result<Self, CherryPickSingleError> {
+        #[cfg(unix)]
+        {
+            use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(workdir)
+                .map_err(|e| {
+                    CherryPickSingleError::SaveFailed(format!(
+                        "failed to open worktree root '{}': {e}",
+                        workdir.display()
+                    ))
+                })?;
+            let root_fd: std::os::fd::OwnedFd = file.into();
+            #[cfg(target_os = "linux")]
+            let (quarantine_dir_fd, _test_quarantine_dir) = {
+                let parent = workdir.parent().unwrap_or(workdir);
+                let tmp = tempfile::Builder::new()
+                    .prefix(".libra-cp-test-q-")
+                    .tempdir_in(parent)
+                    .map_err(|e| {
+                        CherryPickSingleError::SaveFailed(format!(
+                            "failed to create test quarantine dir: {e}"
+                        ))
+                    })?;
+                let qfd = Self::open_quarantine_dir_for_root(root_fd.as_raw_fd(), tmp.path())?;
+                (qfd, Some(tmp))
+            };
+            Ok(Self {
+                root_fd,
+                #[cfg(target_os = "linux")]
+                quarantine_dir_fd,
+                #[cfg(all(test, target_os = "linux"))]
+                _test_quarantine_dir,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = workdir;
+            Err(CherryPickSingleError::SaveFailed(
+                Self::non_unix_unsupported().to_string(),
+            ))
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn test_quarantine_subdir(&self) -> Option<PathBuf> {
+        self._test_quarantine_dir
+            .as_ref()
+            .map(|d| d.path().join("cherry-pick-quarantine"))
+    }
+
+    #[cfg(unix)]
+    fn dup_fd_cloexec(fd: std::os::fd::RawFd) -> io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+
+        // SAFETY: `fd` is a valid open file descriptor.
+        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `dup` is a freshly allocated descriptor owned by us.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) })
+    }
+
+    #[cfg(unix)]
+    fn fstatat_nofollow(
+        dir_fd: std::os::fd::RawFd,
+        name: &std::ffi::CStr,
+    ) -> io::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dir_fd` is open and `name` is a valid NUL-terminated path component.
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd,
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstatat` succeeded and initialized `st`.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    #[cfg(unix)]
+    fn fstat_fd(fd: std::os::fd::RawFd) -> io::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fd` is an open file descriptor.
+        let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` succeeded and initialized `st`.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    #[cfg(unix)]
+    fn is_symlink_component(
+        dir_fd: std::os::fd::RawFd,
+        comp: &std::ffi::CStr,
+        open_err: &io::Error,
+    ) -> bool {
+        if open_err.raw_os_error() == Some(libc::ELOOP) {
+            return true;
+        }
+        if open_err.raw_os_error() == Some(libc::ENOTDIR) {
+            return Self::fstatat_nofollow(dir_fd, comp)
+                .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFLNK);
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    fn split_unix_components(
+        rel_path: &Path,
+    ) -> io::Result<(Vec<std::ffi::CString>, std::ffi::CString)> {
+        use std::os::unix::ffi::OsStrExt;
+
+        validate_safe_worktree_path(rel_path)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
+        let mut comps = Vec::new();
+        for comp in rel_path.components() {
+            match comp {
+                std::path::Component::Normal(os) => {
+                    let c = std::ffi::CString::new(os.as_bytes()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path component")
+                    })?;
+                    comps.push(c);
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "unsafe non-normal path component",
+                    ));
+                }
+            }
+        }
+        let Some(leaf) = comps.pop() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty relative path",
+            ));
+        };
+        Ok((comps, leaf))
+    }
+
+    #[cfg(unix)]
+    fn walk_existing_dir(&self, parents: &[std::ffi::CString]) -> io::Result<DirWalkOutcome> {
+        use std::{
+            ffi::OsStr,
+            os::{
+                fd::{AsRawFd, FromRawFd, OwnedFd},
+                unix::ffi::OsStrExt,
+            },
+        };
+
+        let mut cur_fd = Self::dup_fd_cloexec(self.root_fd.as_raw_fd())?;
+        let mut cur_rel = PathBuf::new();
+        for comp in parents {
+            cur_rel.push(OsStr::from_bytes(comp.as_bytes()));
+            // SAFETY: `cur_fd` is a pinned directory fd and `comp` is one safe component.
+            let next_raw = unsafe {
+                libc::openat(
+                    cur_fd.as_raw_fd(),
+                    comp.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Ok(DirWalkOutcome::Missing);
+                }
+                if Self::is_symlink_component(cur_fd.as_raw_fd(), comp, &err) {
+                    return Ok(DirWalkOutcome::SymlinkAncestor(cur_rel));
+                }
+                if err.raw_os_error() == Some(libc::ENOTDIR) {
+                    return Ok(DirWalkOutcome::NotDirectory);
+                }
+                return Err(err);
+            }
+            // SAFETY: `next_raw` is a newly opened directory descriptor.
+            cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        }
+        Ok(DirWalkOutcome::Found(cur_fd))
+    }
+
+    #[cfg(unix)]
+    fn ensure_parent_dir(
+        &self,
+        parents: &[std::ffi::CString],
+        preexisting_dirs: &HashSet<PathBuf>,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> io::Result<std::os::fd::OwnedFd> {
+        use std::{
+            ffi::OsStr,
+            os::{
+                fd::{AsRawFd, FromRawFd, OwnedFd},
+                unix::ffi::OsStrExt,
+            },
+        };
+
+        let mut cur_fd = Self::dup_fd_cloexec(self.root_fd.as_raw_fd())?;
+        let mut cur_rel = PathBuf::new();
+        for comp in parents {
+            cur_rel.push(OsStr::from_bytes(comp.as_bytes()));
+            // SAFETY: `cur_fd` is a pinned directory fd and `comp` is one safe component.
+            let next_raw = unsafe {
+                libc::openat(
+                    cur_fd.as_raw_fd(),
+                    comp.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw >= 0 {
+                // SAFETY: `next_raw` is a newly opened directory descriptor.
+                cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+                continue;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                // SAFETY: `cur_fd` is pinned and `comp` is a valid single component.
+                let mk_rc = unsafe { libc::mkdirat(cur_fd.as_raw_fd(), comp.as_ptr(), 0o777) };
+                if mk_rc == 0 {
+                    if !preexisting_dirs.contains(&cur_rel) && !created_dirs.contains(&cur_rel) {
+                        created_dirs.push(cur_rel.clone());
+                    }
+                } else {
+                    let mk_err = io::Error::last_os_error();
+                    if mk_err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(mk_err);
+                    }
+                }
+                // Re-open with O_DIRECTORY | O_NOFOLLOW to close any race between mkdirat and openat.
+                let reopened = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        comp.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if reopened < 0 {
+                    let reopen_err = io::Error::last_os_error();
+                    if Self::is_symlink_component(cur_fd.as_raw_fd(), comp, &reopen_err) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to traverse symbolic link ancestor '{}'",
+                                cur_rel.display()
+                            ),
+                        ));
+                    }
+                    return Err(reopen_err);
+                }
+                // SAFETY: `reopened` is a newly opened directory descriptor.
+                cur_fd = unsafe { OwnedFd::from_raw_fd(reopened) };
+            } else if Self::is_symlink_component(cur_fd.as_raw_fd(), comp, &err) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to traverse symbolic link ancestor '{}'",
+                        cur_rel.display()
+                    ),
+                ));
+            } else {
+                return Err(err);
+            }
+        }
+        Ok(cur_fd)
+    }
+
+    fn inspect_nofollow(&self, rel_path: &Path) -> io::Result<PinnedEntryKind> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = match self.walk_existing_dir(&parents)? {
+                DirWalkOutcome::Found(fd) => fd,
+                DirWalkOutcome::Missing | DirWalkOutcome::NotDirectory => {
+                    return Ok(PinnedEntryKind::Missing);
+                }
+                DirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to traverse symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            match Self::fstatat_nofollow(parent_fd.as_raw_fd(), &leaf) {
+                Ok(st) => {
+                    let kind = st.st_mode & libc::S_IFMT;
+                    if kind == libc::S_IFLNK {
+                        Ok(PinnedEntryKind::Symlink)
+                    } else if kind == libc::S_IFDIR {
+                        Ok(PinnedEntryKind::Directory)
+                    } else if kind == libc::S_IFREG {
+                        Ok(PinnedEntryKind::RegularFile {
+                            mode: st.st_mode,
+                            len: u64::try_from(st.st_size).unwrap_or(u64::MAX),
+                        })
+                    } else {
+                        Ok(PinnedEntryKind::Other)
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Ok(PinnedEntryKind::Missing)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rel_path;
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    #[cfg(unix)]
+    fn readlink_in_dir(dir_fd: std::os::fd::RawFd, name: &std::ffi::CStr) -> io::Result<PathBuf> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let mut size = 256usize;
+        loop {
+            let mut buf = vec![0u8; size];
+            // SAFETY: `dir_fd` is pinned, `name` is a CString, and `buf` is writable for `size` bytes.
+            let n = unsafe {
+                libc::readlinkat(
+                    dir_fd,
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let len = n as usize;
+            if len < buf.len() {
+                buf.truncate(len);
+                return Ok(PathBuf::from(OsStr::from_bytes(&buf)));
+            }
+            if size >= 64 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "symlink target exceeds maximum length",
+                ));
+            }
+            size = size.saturating_mul(2);
+        }
+    }
+
+    fn readlink_nofollow(&self, rel_path: &Path) -> io::Result<PathBuf> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = match self.walk_existing_dir(&parents)? {
+                DirWalkOutcome::Found(fd) => fd,
+                DirWalkOutcome::Missing | DirWalkOutcome::NotDirectory => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "symlink path not found",
+                    ));
+                }
+                DirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to traverse symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            Self::readlink_in_dir(parent_fd.as_raw_fd(), &leaf)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rel_path;
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    fn readlink_with_identity_nofollow(
+        &self,
+        rel_path: &Path,
+    ) -> io::Result<(PathBuf, Option<(u64, u64)>)> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = match self.walk_existing_dir(&parents)? {
+                DirWalkOutcome::Found(fd) => fd,
+                DirWalkOutcome::Missing | DirWalkOutcome::NotDirectory => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "symlink path not found",
+                    ));
+                }
+                DirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to traverse symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            let dfd = parent_fd.as_raw_fd();
+            let st_before = Self::fstatat_nofollow(dfd, &leaf)?;
+            if (st_before.st_mode & libc::S_IFMT) != libc::S_IFLNK {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("'{}' is not a symbolic link", rel_path.display()),
+                ));
+            }
+            let target = Self::readlink_in_dir(dfd, &leaf)?;
+            let st_after = Self::fstatat_nofollow(dfd, &leaf)?;
+            if (st_after.st_mode & libc::S_IFMT) != libc::S_IFLNK
+                || stat_identity(&st_before) != stat_identity(&st_after)
+            {
+                return Err(io::Error::other(format!(
+                    "symlink '{}' changed concurrently during snapshot",
+                    rel_path.display()
+                )));
+            }
+            Ok((target, stat_identity(&st_after)))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rel_path;
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    #[cfg(unix)]
+    fn open_regular_readonly_in_dir(
+        dir_fd: std::os::fd::RawFd,
+        name: &std::ffi::CStr,
+        display_label: &str,
+    ) -> io::Result<(fs::File, libc::stat)> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        // SAFETY: `dir_fd` is pinned; `O_NOFOLLOW | O_NONBLOCK` neither follows
+        // symlinks nor blocks on FIFOs/devices.
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_fd` is a newly opened descriptor owned by `file`.
+        let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+        let st = Self::fstat_fd(file.as_raw_fd())?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("'{display_label}' is not a regular file"),
+            ));
+        }
+        // Clear O_NONBLOCK so normal reads behave synchronously on the verified regular file.
+        // SAFETY: `file` is a valid open descriptor owned by us.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::O_NONBLOCK != 0 {
+            // SAFETY: `file` is a valid open descriptor owned by us.
+            let rc =
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok((file, st))
+    }
+
+    #[cfg(unix)]
+    fn open_regular_readonly(&self, rel_path: &Path) -> io::Result<(fs::File, libc::stat)> {
+        use std::os::fd::AsRawFd;
+
+        let (parents, leaf) = Self::split_unix_components(rel_path)?;
+        let parent_fd = match self.walk_existing_dir(&parents)? {
+            DirWalkOutcome::Found(fd) => fd,
+            DirWalkOutcome::Missing | DirWalkOutcome::NotDirectory => {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
+            }
+            DirWalkOutcome::SymlinkAncestor(anc) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to traverse symbolic link ancestor '{}'",
+                        anc.display()
+                    ),
+                ));
+            }
+        };
+        Self::open_regular_readonly_in_dir(
+            parent_fd.as_raw_fd(),
+            &leaf,
+            &rel_path.display().to_string(),
+        )
+    }
+
+    #[cfg(not(unix))]
+    fn open_regular_readonly(&self, rel_path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+        let _ = rel_path;
+        Err(Self::non_unix_unsupported())
+    }
+
+    #[cfg(unix)]
+    fn hash_regular_file_fd_bounded(
+        file: &mut fs::File,
+        st_len: u64,
+        expected_len: u64,
+    ) -> io::Result<Option<[u8; 32]>> {
+        use io::Read as _;
+        use sha2::Digest as _;
+
+        if st_len != expected_len {
+            return Ok(None);
+        }
+        let mut hasher = sha2::Sha256::new();
+        let mut total = 0u64;
+        let mut limited = file.take(expected_len.saturating_add(1));
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = read_full_chunk(&mut limited, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > expected_len {
+                return Ok(None);
+            }
+            hasher.update(&buf[..n]);
+        }
+        if total != expected_len {
+            return Ok(None);
+        }
+        Ok(Some(hasher.finalize().into()))
+    }
+
+    #[cfg(unix)]
+    fn verify_dir_entry_matches_expectation(
+        dir_fd: std::os::fd::RawFd,
+        name: &std::ffi::CStr,
+        expectation: &AppliedPathExpectation,
+    ) -> io::Result<bool> {
+        let st = match Self::fstatat_nofollow(dir_fd, name) {
+            Ok(st) => st,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(matches!(expectation, AppliedPathExpectation::Removed));
+            }
+            Err(err) => return Err(err),
+        };
+        let kind = st.st_mode & libc::S_IFMT;
+        match expectation {
+            AppliedPathExpectation::Removed => Ok(false),
+            AppliedPathExpectation::RegularFile {
+                sha256,
+                len,
+                applied_identity,
+            } => {
+                if kind != libc::S_IFREG {
+                    return Ok(false);
+                }
+                if let Some(expected_id) = applied_identity
+                    && stat_identity(&st) != Some(*expected_id)
+                {
+                    return Ok(false);
+                }
+                if u64::try_from(st.st_size).unwrap_or(u64::MAX) != *len {
+                    return Ok(false);
+                }
+                let (mut file, open_st) =
+                    match Self::open_regular_readonly_in_dir(dir_fd, name, &name.to_string_lossy())
+                    {
+                        Ok(pair) => pair,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                            ) =>
+                        {
+                            return Ok(false);
+                        }
+                        Err(e) => return Err(e),
+                    };
+                if let Some(expected_id) = applied_identity
+                    && stat_identity(&open_st) != Some(*expected_id)
+                {
+                    return Ok(false);
+                }
+                let open_len = u64::try_from(open_st.st_size).unwrap_or(u64::MAX);
+                match Self::hash_regular_file_fd_bounded(&mut file, open_len, *len)? {
+                    Some(cur_sha) => Ok(cur_sha == *sha256),
+                    None => Ok(false),
+                }
+            }
+            AppliedPathExpectation::Symlink {
+                target,
+                applied_identity,
+            } => {
+                if kind != libc::S_IFLNK {
+                    return Ok(false);
+                }
+                if let Some(expected_id) = applied_identity
+                    && stat_identity(&st) != Some(*expected_id)
+                {
+                    return Ok(false);
+                }
+                match Self::readlink_in_dir(dir_fd, name) {
+                    Ok(cur) => Ok(cur == *target),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                        ) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn stage_temp_file_in_dir(
+        parent_fd: std::os::fd::RawFd,
+        reader: &mut impl io::Read,
+        executable: bool,
+        exact_mode: Option<libc::mode_t>,
+    ) -> io::Result<(std::ffi::CString, Option<(u64, u64)>)> {
+        use std::{
+            io::Write as _,
+            os::fd::{AsRawFd, FromRawFd},
+            sync::atomic::Ordering,
+        };
+
+        let create_mode: libc::c_uint = if executable { 0o777 } else { 0o666 };
+        let pid = std::process::id();
+
+        let mut tmp_name = None;
+        let mut tmp_file = None;
+        for _ in 0..64 {
+            let seq = PINNED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!(".libra-cp-{pid}-{seq}");
+            let c_tmp = std::ffi::CString::new(candidate.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid temp filename")
+            })?;
+            // SAFETY: `parent_fd` is a pinned directory fd; `O_EXCL | O_NOFOLLOW`
+            // guarantees a fresh file created exclusively inside `parent_fd`.
+            let fd = unsafe {
+                libc::openat(
+                    parent_fd,
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    create_mode,
+                )
+            };
+            if fd >= 0 {
+                tmp_name = Some(c_tmp);
+                // SAFETY: `fd` is a newly created descriptor owned by `File`.
+                tmp_file = Some(unsafe { fs::File::from_raw_fd(fd) });
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                continue;
+            }
+            return Err(err);
+        }
+        let (Some(c_tmp), Some(mut file)) = (tmp_name, tmp_file) else {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exhausted temporary filename attempts in worktree directory",
+            ));
+        };
+        let mut cleanup = PinnedTempCleanup {
+            parent_fd,
+            name: &c_tmp,
+            armed: true,
+        };
+
+        io::copy(reader, &mut file)?;
+        file.flush()?;
+        if let Some(mode) = exact_mode {
+            // SAFETY: `file` is open and owned by us; fchmod operates on the fd directly.
+            let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode & 0o7777) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let st = Self::fstat_fd(file.as_raw_fd())?;
+        let identity = stat_identity(&st);
+        drop(file);
+        cleanup.armed = false;
+        drop(cleanup);
+        Ok((c_tmp, identity))
+    }
+
+    #[cfg(unix)]
+    fn stage_temp_symlink_in_dir(
+        parent_fd: std::os::fd::RawFd,
+        target: &[u8],
+    ) -> io::Result<(std::ffi::CString, Option<(u64, u64)>)> {
+        use std::sync::atomic::Ordering;
+
+        let c_target = std::ffi::CString::new(target).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "symlink target contains NUL")
+        })?;
+        let pid = std::process::id();
+
+        let mut tmp_name = None;
+        for _ in 0..64 {
+            let seq = PINNED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!(".libra-cplnk-{pid}-{seq}");
+            let c_tmp = std::ffi::CString::new(candidate.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid temp symlink name")
+            })?;
+            // SAFETY: `parent_fd` is pinned and `c_target`/`c_tmp` are valid CStrings.
+            let rc = unsafe { libc::symlinkat(c_target.as_ptr(), parent_fd, c_tmp.as_ptr()) };
+            if rc == 0 {
+                tmp_name = Some(c_tmp);
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                continue;
+            }
+            return Err(err);
+        }
+        let Some(c_tmp) = tmp_name else {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exhausted temporary symlink filename attempts",
+            ));
+        };
+        let mut cleanup = PinnedTempCleanup {
+            parent_fd,
+            name: &c_tmp,
+            armed: true,
+        };
+        let st = Self::fstatat_nofollow(parent_fd, &c_tmp)?;
+        let identity = stat_identity(&st);
+        cleanup.armed = false;
+        drop(cleanup);
+        Ok((c_tmp, identity))
+    }
+
+    #[cfg(test)]
+    fn write_file_atomic(
+        &self,
+        rel_path: &Path,
+        content: &[u8],
+        executable: bool,
+        preexisting_dirs: &HashSet<PathBuf>,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> io::Result<Option<(u64, u64)>> {
+        #[cfg(unix)]
+        {
+            let mut cursor = io::Cursor::new(content);
+            self.write_file_from_reader_atomic(
+                rel_path,
+                &mut cursor,
+                executable,
+                None,
+                preexisting_dirs,
+                created_dirs,
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (
+                rel_path,
+                content,
+                executable,
+                preexisting_dirs,
+                created_dirs,
+            );
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    #[cfg(test)]
+    fn write_file_from_reader_atomic(
+        &self,
+        rel_path: &Path,
+        reader: &mut impl io::Read,
+        executable: bool,
+        #[cfg(unix)] exact_mode: Option<libc::mode_t>,
+        #[cfg(not(unix))] exact_permissions: Option<&fs::Permissions>,
+        preexisting_dirs: &HashSet<PathBuf>,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> io::Result<Option<(u64, u64)>> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = self.ensure_parent_dir(&parents, preexisting_dirs, created_dirs)?;
+            let (c_tmp, identity) = Self::stage_temp_file_in_dir(
+                parent_fd.as_raw_fd(),
+                reader,
+                executable,
+                exact_mode,
+            )?;
+            let mut cleanup = PinnedTempCleanup {
+                parent_fd: parent_fd.as_raw_fd(),
+                name: &c_tmp,
+                armed: true,
+            };
+
+            // SAFETY: both names live in `parent_fd`; POSIX `renameat` atomically
+            // replaces regular files/symlinks without following symlinks and fails
+            // with `EISDIR` if `leaf` is an existing directory.
+            let rc = unsafe {
+                libc::renameat(
+                    parent_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    parent_fd.as_raw_fd(),
+                    leaf.as_ptr(),
+                )
+            };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            cleanup.armed = false;
+            Ok(identity)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (
+                rel_path,
+                reader,
+                executable,
+                exact_permissions,
+                preexisting_dirs,
+                created_dirs,
+            );
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    #[cfg(test)]
+    fn write_symlink_atomic(
+        &self,
+        rel_path: &Path,
+        target: &[u8],
+        preexisting_dirs: &HashSet<PathBuf>,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> io::Result<Option<(u64, u64)>> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = self.ensure_parent_dir(&parents, preexisting_dirs, created_dirs)?;
+            let (c_tmp, identity) = Self::stage_temp_symlink_in_dir(parent_fd.as_raw_fd(), target)?;
+            let mut cleanup = PinnedTempCleanup {
+                parent_fd: parent_fd.as_raw_fd(),
+                name: &c_tmp,
+                armed: true,
+            };
+            // SAFETY: both entries live in pinned `parent_fd`.
+            let rc = unsafe {
+                libc::renameat(
+                    parent_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    parent_fd.as_raw_fd(),
+                    leaf.as_ptr(),
+                )
+            };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            cleanup.armed = false;
+            Ok(identity)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel_path, target, preexisting_dirs, created_dirs);
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    /// Kernel-atomic no-replace file creation for paths captured as `Missing`
+    /// (or `Directory` pruned during Pass 1). Fails atomically with
+    /// [`ConditionalApplyWriteResult::ConcurrentConflict`] (`EEXIST`) if ANY
+    /// entry exists at `rel_path`, leaving the concurrent entry untouched.
+    fn write_file_atomic_noreplace(
+        &self,
+        rel_path: &Path,
+        content: &[u8],
+        executable: bool,
+        preexisting_dirs: &HashSet<PathBuf>,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> io::Result<ConditionalApplyWriteResult> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = self.ensure_parent_dir(&parents, preexisting_dirs, created_dirs)?;
+            let dfd = parent_fd.as_raw_fd();
+            let mut cursor = io::Cursor::new(content);
+            let (c_tmp, identity) =
+                Self::stage_temp_file_in_dir(dfd, &mut cursor, executable, None)?;
+            let mut cleanup = PinnedTempCleanup {
+                parent_fd: dfd,
+                name: &c_tmp,
+                armed: true,
+            };
+
+            // SAFETY: both names live in pinned `dfd`; `linkat` atomically
+            // fails with `EEXIST` if any entry exists at `leaf`.
+            let rc = unsafe { libc::linkat(dfd, c_tmp.as_ptr(), dfd, leaf.as_ptr(), 0) };
+            if rc == 0 {
+                // `cleanup` unlinks `c_tmp` on drop, leaving `leaf` with nlink = 1.
+                return Ok(ConditionalApplyWriteResult::Applied(identity));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Ok(ConditionalApplyWriteResult::ConcurrentConflict);
+            }
+            #[cfg(target_os = "linux")]
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV | libc::EMLINK)
+            ) {
+                // SAFETY: `SYS_renameat2` with `RENAME_NOREPLACE` atomically fails
+                // with `EEXIST` if `leaf` exists.
+                let rn_rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        dfd,
+                        c_tmp.as_ptr(),
+                        dfd,
+                        leaf.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if rn_rc == 0 {
+                    cleanup.armed = false;
+                    return Ok(ConditionalApplyWriteResult::Applied(identity));
+                }
+                let rn_err = io::Error::last_os_error();
+                if rn_err.kind() == io::ErrorKind::AlreadyExists {
+                    return Ok(ConditionalApplyWriteResult::ConcurrentConflict);
+                }
+                return Err(rn_err);
+            }
+            let _ = &mut cleanup;
+            Err(err)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (
+                rel_path,
+                content,
+                executable,
+                preexisting_dirs,
+                created_dirs,
+            );
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    /// Kernel-atomic no-replace symlink creation (`symlinkat`) for paths
+    /// captured as `Missing` (or pruned `Directory`). Fails atomically with
+    /// [`ConditionalApplyWriteResult::ConcurrentConflict`] (`EEXIST`) if ANY
+    /// entry exists at `rel_path`.
+    fn write_symlink_atomic_noreplace(
+        &self,
+        rel_path: &Path,
+        target: &[u8],
+        preexisting_dirs: &HashSet<PathBuf>,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> io::Result<ConditionalApplyWriteResult> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let c_target = std::ffi::CString::new(target).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "symlink target contains NUL")
+            })?;
+            let parent_fd = self.ensure_parent_dir(&parents, preexisting_dirs, created_dirs)?;
+            let dfd = parent_fd.as_raw_fd();
+            // SAFETY: `dfd` is pinned and `c_target`/`leaf` are valid CStrings;
+            // `symlinkat` atomically fails with `EEXIST` if any entry exists at `leaf`.
+            let rc = unsafe { libc::symlinkat(c_target.as_ptr(), dfd, leaf.as_ptr()) };
+            if rc == 0 {
+                let identity = Self::fstatat_nofollow(dfd, &leaf)
+                    .ok()
+                    .filter(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFLNK)
+                    .and_then(|st| stat_identity(&st));
+                return Ok(ConditionalApplyWriteResult::Applied(identity));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Ok(ConditionalApplyWriteResult::ConcurrentConflict);
+            }
+            Err(err)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel_path, target, preexisting_dirs, created_dirs);
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    /// Conditionally replace an existing regular file or symlink captured in
+    /// `pre_expectation` by staging the new regular file inside `parent_fd` and
+    /// executing kernel-atomic `RENAME_EXCHANGE` + post-swap verification. If a
+    /// concurrent user modified or replaced `leaf` since snapshot, swaps their
+    /// exact entry back with zero data loss and returns `ConcurrentConflict`.
+    fn exchange_write_file_conditional(
+        &self,
+        rel_path: &Path,
+        content: &[u8],
+        executable: bool,
+        pre_expectation: &AppliedPathExpectation,
+    ) -> io::Result<ConditionalApplyWriteResult> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = match self.walk_existing_dir(&parents)? {
+                DirWalkOutcome::Found(fd) => fd,
+                DirWalkOutcome::Missing | DirWalkOutcome::NotDirectory => {
+                    return Ok(ConditionalApplyWriteResult::ConcurrentConflict);
+                }
+                DirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to traverse symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            let dfd = parent_fd.as_raw_fd();
+            let mut cursor = io::Cursor::new(content);
+            let (c_tmp, new_identity) =
+                Self::stage_temp_file_in_dir(dfd, &mut cursor, executable, None)?;
+            let mut cleanup = PinnedTempCleanup {
+                parent_fd: dfd,
+                name: &c_tmp,
+                armed: true,
+            };
+            match self.exchange_staged_with_leaf_conditional(
+                dfd,
+                &c_tmp,
+                &mut cleanup,
+                &leaf,
+                pre_expectation,
+            )? {
+                AtomicRollbackResult::Reverted => {
+                    Ok(ConditionalApplyWriteResult::Applied(new_identity))
+                }
+                AtomicRollbackResult::PreservedConcurrent => {
+                    Ok(ConditionalApplyWriteResult::ConcurrentConflict)
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel_path, content, executable, pre_expectation);
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    /// Conditionally replace an existing regular file or symlink captured in
+    /// `pre_expectation` with a new symlink via staged `RENAME_EXCHANGE` +
+    /// post-swap verification. Swaps any concurrent modification back intact.
+    fn exchange_write_symlink_conditional(
+        &self,
+        rel_path: &Path,
+        target: &[u8],
+        pre_expectation: &AppliedPathExpectation,
+    ) -> io::Result<ConditionalApplyWriteResult> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = match self.walk_existing_dir(&parents)? {
+                DirWalkOutcome::Found(fd) => fd,
+                DirWalkOutcome::Missing | DirWalkOutcome::NotDirectory => {
+                    return Ok(ConditionalApplyWriteResult::ConcurrentConflict);
+                }
+                DirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to traverse symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            let dfd = parent_fd.as_raw_fd();
+            let (c_tmp, new_identity) = Self::stage_temp_symlink_in_dir(dfd, target)?;
+            let mut cleanup = PinnedTempCleanup {
+                parent_fd: dfd,
+                name: &c_tmp,
+                armed: true,
+            };
+            match self.exchange_staged_with_leaf_conditional(
+                dfd,
+                &c_tmp,
+                &mut cleanup,
+                &leaf,
+                pre_expectation,
+            )? {
+                AtomicRollbackResult::Reverted => {
+                    Ok(ConditionalApplyWriteResult::Applied(new_identity))
+                }
+                AtomicRollbackResult::PreservedConcurrent => {
+                    Ok(ConditionalApplyWriteResult::ConcurrentConflict)
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel_path, target, pre_expectation);
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    #[cfg(unix)]
+    fn ensure_parent_dir_for_restore(
+        &self,
+        parents: &[std::ffi::CString],
+        preexisting_dirs: &HashSet<PathBuf>,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> io::Result<Option<std::os::fd::OwnedFd>> {
+        use std::{
+            ffi::OsStr,
+            os::{
+                fd::{AsRawFd, FromRawFd, OwnedFd},
+                unix::ffi::OsStrExt,
+            },
+        };
+
+        let mut cur_fd = Self::dup_fd_cloexec(self.root_fd.as_raw_fd())?;
+        let mut cur_rel = PathBuf::new();
+        for comp in parents {
+            cur_rel.push(OsStr::from_bytes(comp.as_bytes()));
+            // SAFETY: `cur_fd` is a pinned directory fd and `comp` is one safe component.
+            let next_raw = unsafe {
+                libc::openat(
+                    cur_fd.as_raw_fd(),
+                    comp.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw >= 0 {
+                // SAFETY: `next_raw` is a newly opened directory descriptor.
+                cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+                continue;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                // SAFETY: `cur_fd` is pinned and `comp` is a valid single component.
+                let mk_rc = unsafe { libc::mkdirat(cur_fd.as_raw_fd(), comp.as_ptr(), 0o777) };
+                if mk_rc == 0 {
+                    if !preexisting_dirs.contains(&cur_rel) && !created_dirs.contains(&cur_rel) {
+                        created_dirs.push(cur_rel.clone());
+                    }
+                } else {
+                    let mk_err = io::Error::last_os_error();
+                    if mk_err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(mk_err);
+                    }
+                }
+                // SAFETY: `cur_fd` is pinned; reopen with O_DIRECTORY | O_NOFOLLOW.
+                let reopened = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        comp.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if reopened < 0 {
+                    let reopen_err = io::Error::last_os_error();
+                    if Self::is_symlink_component(cur_fd.as_raw_fd(), comp, &reopen_err)
+                        || reopen_err.raw_os_error() == Some(libc::ENOTDIR)
+                    {
+                        return Ok(None);
+                    }
+                    return Err(reopen_err);
+                }
+                // SAFETY: `reopened` is a newly opened directory descriptor.
+                cur_fd = unsafe { OwnedFd::from_raw_fd(reopened) };
+            } else if Self::is_symlink_component(cur_fd.as_raw_fd(), comp, &err)
+                || err.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                return Ok(None);
+            } else {
+                return Err(err);
+            }
+        }
+        Ok(Some(cur_fd))
+    }
+
+    /// Restore a regular file that cherry-pick removed (`AppliedPathExpectation::Removed`)
+    /// using kernel-atomic non-overwriting creation (`linkat` + `unlinkat`, falling back
+    /// to `renameat2(RENAME_NOREPLACE)` on Linux filesystems without hard-link support).
+    /// Fails atomically with `PreservedConcurrent` if ANY entry already exists at `rel_path`.
+    fn restore_removed_file_atomic_noreplace(
+        &self,
+        rel_path: &Path,
+        reader: &mut impl io::Read,
+        executable: bool,
+        #[cfg(unix)] exact_mode: Option<libc::mode_t>,
+        #[cfg(not(unix))] exact_permissions: Option<&fs::Permissions>,
+        preexisting_dirs: &HashSet<PathBuf>,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> io::Result<AtomicRollbackResult> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let Some(parent_fd) =
+                self.ensure_parent_dir_for_restore(&parents, preexisting_dirs, created_dirs)?
+            else {
+                return Ok(AtomicRollbackResult::PreservedConcurrent);
+            };
+            let dfd = parent_fd.as_raw_fd();
+            // Stage the complete backup (inline or spilled) into a private temp
+            // name inside `parent_fd` BEFORE touching `leaf`.
+            let (c_tmp, _) = Self::stage_temp_file_in_dir(dfd, reader, executable, exact_mode)?;
+            let mut cleanup = PinnedTempCleanup {
+                parent_fd: dfd,
+                name: &c_tmp,
+                armed: true,
+            };
+
+            // SAFETY: both names live in pinned `parent_fd`; `linkat` atomically
+            // fails with `EEXIST` if any entry exists at `leaf`.
+            let rc = unsafe { libc::linkat(dfd, c_tmp.as_ptr(), dfd, leaf.as_ptr(), 0) };
+            if rc == 0 {
+                // `cleanup` unlinks `c_tmp` on drop, leaving `leaf` with nlink = 1.
+                return Ok(AtomicRollbackResult::Reverted);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Ok(AtomicRollbackResult::PreservedConcurrent);
+            }
+            #[cfg(target_os = "linux")]
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV | libc::EMLINK)
+            ) {
+                // SAFETY: `SYS_renameat2` with `RENAME_NOREPLACE` atomically fails
+                // with `EEXIST` if `leaf` exists.
+                let rn_rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        dfd,
+                        c_tmp.as_ptr(),
+                        dfd,
+                        leaf.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if rn_rc == 0 {
+                    cleanup.armed = false;
+                    return Ok(AtomicRollbackResult::Reverted);
+                }
+                let rn_err = io::Error::last_os_error();
+                if rn_err.kind() == io::ErrorKind::AlreadyExists {
+                    return Ok(AtomicRollbackResult::PreservedConcurrent);
+                }
+                return Err(rn_err);
+            }
+            let _ = &mut cleanup;
+            Err(err)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (
+                rel_path,
+                reader,
+                executable,
+                exact_permissions,
+                preexisting_dirs,
+                created_dirs,
+            );
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    /// Restore a symlink that cherry-pick removed (`AppliedPathExpectation::Removed`)
+    /// using kernel-atomic `symlinkat` (fails atomically with `EEXIST` if anything exists).
+    fn restore_removed_symlink_atomic_noreplace(
+        &self,
+        rel_path: &Path,
+        target: &[u8],
+        preexisting_dirs: &HashSet<PathBuf>,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> io::Result<AtomicRollbackResult> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let c_target = std::ffi::CString::new(target).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "symlink target contains NUL")
+            })?;
+            let Some(parent_fd) =
+                self.ensure_parent_dir_for_restore(&parents, preexisting_dirs, created_dirs)?
+            else {
+                return Ok(AtomicRollbackResult::PreservedConcurrent);
+            };
+            // SAFETY: `parent_fd` is pinned and `c_target`/`leaf` are valid CStrings;
+            // `symlinkat` atomically fails with `EEXIST` if any entry exists at `leaf`.
+            let rc =
+                unsafe { libc::symlinkat(c_target.as_ptr(), parent_fd.as_raw_fd(), leaf.as_ptr()) };
+            if rc == 0 {
+                return Ok(AtomicRollbackResult::Reverted);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Ok(AtomicRollbackResult::PreservedConcurrent);
+            }
+            Err(err)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel_path, target, preexisting_dirs, created_dirs);
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_sigio_ignored_for_lease_breaks() -> io::Result<()> {
+        static SIGIO_INIT: std::sync::OnceLock<Result<(), i32>> = std::sync::OnceLock::new();
+        let res = *SIGIO_INIT.get_or_init(|| {
+            // SAFETY: `libc::sigaction` is initialized with `SIG_IGN` and an
+            // empty signal mask. Ignoring `SIGIO` prevents Linux lease-break
+            // notifications from terminating the process (its default action)
+            // while still causing `fcntl(fd, F_GETLEASE)` to transition away
+            // from `F_RDLCK` when another process attempts a conflicting open.
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = libc::SIG_IGN;
+                if libc::sigemptyset(&mut sa.sa_mask) != 0 {
+                    return Err(io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EINVAL));
+                }
+                sa.sa_flags = 0;
+                if libc::sigaction(libc::SIGIO, &sa, std::ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EINVAL));
+                }
+            }
+            Ok(())
+        });
+        res.map_err(io::Error::from_raw_os_error)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_and_retire_quarantined_entry_linux(
+        &self,
+        dir_fd: std::os::fd::RawFd,
+        quarantine_name: &std::ffi::CStr,
+        expectation: &AppliedPathExpectation,
+    ) -> io::Result<QuarantinedVerifyOutcome> {
+        use std::os::fd::AsRawFd;
+
+        match expectation {
+            AppliedPathExpectation::Removed => {
+                Ok(QuarantinedVerifyOutcome::MismatchPreserve { _held_lease: None })
+            }
+            AppliedPathExpectation::RegularFile {
+                sha256,
+                len,
+                applied_identity,
+            } => {
+                // Open `quarantine_name` directly via `openat(O_RDONLY | O_NOFOLLOW |
+                // O_NONBLOCK | O_CLOEXEC)` and verify `fstat(qfile)` matches a regular
+                // file with the expected `(st_dev, st_ino)` and byte length.
+                let (mut qfile, open_st) = match Self::open_regular_readonly_in_dir(
+                    dir_fd,
+                    quarantine_name,
+                    &quarantine_name.to_string_lossy(),
+                ) {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        return Ok(QuarantinedVerifyOutcome::MismatchPreserve {
+                            _held_lease: None,
+                        });
+                    }
+                };
+                if (open_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    return Ok(QuarantinedVerifyOutcome::MismatchPreserve { _held_lease: None });
+                }
+                if let Some(expected_id) = applied_identity
+                    && stat_identity(&open_st) != Some(*expected_id)
+                {
+                    return Ok(QuarantinedVerifyOutcome::MismatchPreserve { _held_lease: None });
+                }
+                let open_len = u64::try_from(open_st.st_size).unwrap_or(u64::MAX);
+                if open_len != *len {
+                    return Ok(QuarantinedVerifyOutcome::MismatchPreserve { _held_lease: None });
+                }
+
+                // Codex R10 P1 #1: require a same-filesystem pinned quarantine
+                // directory so retired regular files retain `st_nlink == 1`
+                // instead of being unlinked into `nlink == 0`.
+                let Some(qdir_fd) = self.quarantine_dir_fd.as_ref().map(AsRawFd::as_raw_fd) else {
+                    return Ok(QuarantinedVerifyOutcome::MismatchPreserve { _held_lease: None });
+                };
+
+                // Codex R9 P1: ensure `SIGIO` is safely ignored BEFORE taking an
+                // `F_RDLCK` lease so a competing writable open triggers lease break
+                // (detectable via `F_GETLEASE`) instead of killing the process.
+                if Self::ensure_sigio_ignored_for_lease_breaks().is_err() {
+                    return Ok(QuarantinedVerifyOutcome::MismatchPreserve { _held_lease: None });
+                }
+
+                // Acquire a kernel read lease (`F_SETLEASE(F_RDLCK)`) BEFORE hashing.
+                // `F_RDLCK` allows concurrent `O_RDONLY` readers, and immediately fails
+                // with `EAGAIN` if ANY process holds an open writable FD (`O_WRONLY` or
+                // `O_RDWR`) to this inode. Fail closed on ANY lease error (`EAGAIN`,
+                // `EACCES`, `EINVAL`, `EOPNOTSUPP`, etc.).
+                // SAFETY: `qfile` is a valid open `O_RDONLY` regular-file fd owned by us.
+                let lease_rc = unsafe {
+                    libc::fcntl(
+                        qfile.as_raw_fd(),
+                        libc::F_SETLEASE,
+                        libc::F_RDLCK as libc::c_int,
+                    )
+                };
+                if lease_rc < 0 {
+                    return Ok(QuarantinedVerifyOutcome::MismatchPreserve { _held_lease: None });
+                }
+                let lease_guard = ReadLeaseGuard {
+                    fd: qfile.as_raw_fd(),
+                };
+
+                // While still holding the `F_RDLCK` lease on `qfile`, hash and verify
+                // `(len, sha256)` matches the pre-apply snapshot expectation.
+                let hash_matched =
+                    match Self::hash_regular_file_fd_bounded(&mut qfile, open_len, *len) {
+                        Ok(Some(cur_sha)) => cur_sha == *sha256,
+                        Ok(None) | Err(_) => false,
+                    };
+                if !hash_matched {
+                    return Ok(QuarantinedVerifyOutcome::MismatchPreserve {
+                        _held_lease: Some((lease_guard, qfile)),
+                    });
+                }
+
+                // Verify the kernel read lease remained intact BEFORE retiring.
+                // SAFETY: `qfile` is our valid open descriptor holding the read lease.
+                let cur_lease = unsafe { libc::fcntl(qfile.as_raw_fd(), libc::F_GETLEASE) };
+                if cur_lease != libc::F_RDLCK as libc::c_int {
+                    return Ok(QuarantinedVerifyOutcome::MismatchPreserve {
+                        _held_lease: Some((lease_guard, qfile)),
+                    });
+                }
+
+                // Codex R10 P1 #1: NEVER `unlinkat` the old regular file into
+                // `nlink == 0`. Atomically move `quarantine_name` out of the
+                // worktree directory into `.libra/cherry-pick-quarantine/` via
+                // `RENAME_NOREPLACE`, preserving `st_nlink == 1`. Then re-check
+                // `F_GETLEASE` WHILE STILL HOLDING `ReadLeaseGuard`:
+                // - If a racing writer hit `break_lease()` right across the
+                //   rename, `st_nlink` is still 1 so we move it right back to
+                //   `quarantine_name` and return `MismatchPreserve` WITH
+                //   `_held_lease` so the caller swaps it back to `leaf` BEFORE
+                //   releasing the lease!
+                // - If the lease stayed intact, releasing `ReadLeaseGuard` still
+                //   keeps the inode linked at `.libra/cherry-pick-quarantine/<q>`,
+                //   so even a kernel-preempted late writer's bytes land in a
+                //   recoverable linked file (cherry-pick never unlinks retired
+                //   regular-file inodes online; cleanup is left to explicit
+                //   offline maintenance).
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let q_archive = Self::format_quarantine_entry_name(now_secs, *len, sha256)?;
+                // SAFETY: `dir_fd` and `qdir_fd` are pinned directory fds on the
+                // same filesystem and both names are single safe CStrings.
+                let mv_rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        dir_fd,
+                        quarantine_name.as_ptr(),
+                        qdir_fd,
+                        q_archive.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if mv_rc < 0 {
+                    return Ok(QuarantinedVerifyOutcome::MismatchPreserve {
+                        _held_lease: Some((lease_guard, qfile)),
+                    });
+                }
+
+                // Re-check `F_GETLEASE` AFTER moving into `qdir_fd` while STILL
+                // holding `ReadLeaseGuard`.
+                // SAFETY: `qfile` still holds our `F_RDLCK` lease.
+                let post_mv_lease = unsafe { libc::fcntl(qfile.as_raw_fd(), libc::F_GETLEASE) };
+                if post_mv_lease != libc::F_RDLCK as libc::c_int {
+                    // Move back to `quarantine_name` while the writer is still
+                    // blocked in `break_lease()`; caller will swap back to `leaf`
+                    // BEFORE dropping `_held_lease`.
+                    // SAFETY: both directory fds are pinned and same-mount.
+                    let back_rc = unsafe {
+                        libc::syscall(
+                            libc::SYS_renameat2,
+                            qdir_fd,
+                            q_archive.as_ptr(),
+                            dir_fd,
+                            quarantine_name.as_ptr(),
+                            libc::RENAME_NOREPLACE,
+                        )
+                    };
+                    if back_rc == 0 {
+                        return Ok(QuarantinedVerifyOutcome::MismatchPreserve {
+                            _held_lease: Some((lease_guard, qfile)),
+                        });
+                    }
+                    let back_err = io::Error::last_os_error();
+                    drop(lease_guard);
+                    drop(qfile);
+                    return Err(io::Error::other(format!(
+                        "failed to restore lease-broken quarantine entry '{}': {back_err}",
+                        q_archive.to_string_lossy()
+                    )));
+                }
+
+                drop(lease_guard);
+                drop(qfile);
+                Ok(QuarantinedVerifyOutcome::VerifiedAndRetired)
+            }
+            AppliedPathExpectation::Symlink {
+                target,
+                applied_identity,
+            } => {
+                let st = match Self::fstatat_nofollow(dir_fd, quarantine_name) {
+                    Ok(st) => st,
+                    Err(_) => {
+                        return Ok(QuarantinedVerifyOutcome::MismatchPreserve {
+                            _held_lease: None,
+                        });
+                    }
+                };
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFLNK {
+                    return Ok(QuarantinedVerifyOutcome::MismatchPreserve { _held_lease: None });
+                }
+                if let Some(expected_id) = applied_identity
+                    && stat_identity(&st) != Some(*expected_id)
+                {
+                    return Ok(QuarantinedVerifyOutcome::MismatchPreserve { _held_lease: None });
+                }
+                let cur_target = match Self::readlink_in_dir(dir_fd, quarantine_name) {
+                    Ok(cur) => cur,
+                    Err(_) => {
+                        return Ok(QuarantinedVerifyOutcome::MismatchPreserve {
+                            _held_lease: None,
+                        });
+                    }
+                };
+                if cur_target != *target {
+                    return Ok(QuarantinedVerifyOutcome::MismatchPreserve { _held_lease: None });
+                }
+                // SAFETY: `dir_fd` is pinned and `quarantine_name` is our verified
+                // symlink (symlinks cannot be opened for writing via an open FD).
+                let ul_rc = unsafe { libc::unlinkat(dir_fd, quarantine_name.as_ptr(), 0) };
+                if ul_rc == 0 {
+                    Ok(QuarantinedVerifyOutcome::VerifiedAndRetired)
+                } else {
+                    let ul_err = io::Error::last_os_error();
+                    if ul_err.kind() == io::ErrorKind::NotFound {
+                        Ok(QuarantinedVerifyOutcome::VerifiedAndRetired)
+                    } else {
+                        Err(ul_err)
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn exchange_staged_with_leaf_conditional(
+        &self,
+        dfd: std::os::fd::RawFd,
+        c_tmp: &std::ffi::CStr,
+        cleanup: &mut PinnedTempCleanup<'_>,
+        leaf: &std::ffi::CStr,
+        expectation: &AppliedPathExpectation,
+    ) -> io::Result<AtomicRollbackResult> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: both names live in pinned `dfd`. `RENAME_EXCHANGE` atomically
+            // installs our fully-staged backup at `leaf` AND preserves whatever was
+            // at `leaf` at the exact instant of the swap at `c_tmp` without unlinking.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    dfd,
+                    c_tmp.as_ptr(),
+                    dfd,
+                    leaf.as_ptr(),
+                    libc::RENAME_EXCHANGE,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Ok(AtomicRollbackResult::PreservedConcurrent);
+                }
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+                ) {
+                    // Fail closed when the filesystem does not support atomic
+                    // `RENAME_EXCHANGE`: refuse destructive overwrite and preserve
+                    // the existing entry with a warning.
+                    return Ok(AtomicRollbackResult::PreservedConcurrent);
+                }
+                return Err(err);
+            }
+            // Disarm temp cleanup immediately while `c_tmp` holds the swapped-out
+            // live entry so we never unlink a concurrent user modification or an
+            // open-FD writer's inode on error.
+            cleanup.armed = false;
+
+            let _held_lease =
+                match self.verify_and_retire_quarantined_entry_linux(dfd, c_tmp, expectation)? {
+                    QuarantinedVerifyOutcome::VerifiedAndRetired => {
+                        // Proven zero concurrent edit and zero open writable FDs
+                        // under an intact `F_RDLCK` lease; `c_tmp` was retired
+                        // into `.libra/cherry-pick-quarantine/` (or unlinked for
+                        // symlinks), so keep `cleanup.armed = false`.
+                        return Ok(AtomicRollbackResult::Reverted);
+                    }
+                    QuarantinedVerifyOutcome::MismatchPreserve { _held_lease } => _held_lease,
+                };
+
+            // Concurrent modification, active open writable FD, or lease break
+            // detected! The user's exact live inode is intact at `c_tmp`;
+            // atomically swap it right back to `leaf` BEFORE `_held_lease` drops.
+            // SAFETY: both names live in pinned `dfd`.
+            let back_rc = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    dfd,
+                    c_tmp.as_ptr(),
+                    dfd,
+                    leaf.as_ptr(),
+                    libc::RENAME_EXCHANGE,
+                )
+            };
+            if back_rc == 0 {
+                // `c_tmp` holds our unused backup again; re-arm cleanup to unlink it.
+                cleanup.armed = true;
+                drop(_held_lease);
+                return Ok(AtomicRollbackResult::PreservedConcurrent);
+            }
+            let back_err = io::Error::last_os_error();
+            if back_err.kind() == io::ErrorKind::NotFound {
+                // `leaf` was removed right after the exchange; restore the user's
+                // entry via non-overwriting rename.
+                // SAFETY: both names live in pinned `dfd`.
+                let nr_rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        dfd,
+                        c_tmp.as_ptr(),
+                        dfd,
+                        leaf.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if nr_rc == 0 {
+                    drop(_held_lease);
+                    return Ok(AtomicRollbackResult::PreservedConcurrent);
+                }
+            }
+            drop(_held_lease);
+            // Leave `cleanup.armed = false` so the user's entry at `c_tmp` is NEVER lost.
+            Err(io::Error::other(format!(
+                "failed to swap back concurrent modification from '{}': {back_err}",
+                c_tmp.to_string_lossy()
+            )))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Codex R10 P1 #2: non-Linux Unix platforms lack atomic
+            // `RENAME_EXCHANGE` and `F_SETLEASE`, so both regular-file AND
+            // symlink check-then-rename would be non-atomic. Fail closed BEFORE
+            // renaming any existing entry.
+            let _ = (dfd, c_tmp, cleanup, leaf);
+            match expectation {
+                AppliedPathExpectation::RegularFile { .. }
+                | AppliedPathExpectation::Symlink { .. } => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "safe atomic conditional worktree replacement requires Linux RENAME_EXCHANGE and F_SETLEASE",
+                )),
+                AppliedPathExpectation::Removed => Ok(AtomicRollbackResult::PreservedConcurrent),
+            }
+        }
+    }
+
+    /// Stage the entire pre-op regular file backup inside `parent_fd` first,
+    /// then conditionally swap it onto `leaf` via `RENAME_EXCHANGE` (Linux)
+    /// while verifying that the exact swapped-out entry matches `expectation`.
+    fn exchange_restore_file_conditional(
+        &self,
+        rel_path: &Path,
+        reader: &mut impl io::Read,
+        executable: bool,
+        #[cfg(unix)] exact_mode: Option<libc::mode_t>,
+        #[cfg(not(unix))] exact_permissions: Option<&fs::Permissions>,
+        expectation: &AppliedPathExpectation,
+    ) -> io::Result<AtomicRollbackResult> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = match self.walk_existing_dir(&parents)? {
+                DirWalkOutcome::Found(fd) => fd,
+                DirWalkOutcome::Missing
+                | DirWalkOutcome::NotDirectory
+                | DirWalkOutcome::SymlinkAncestor(_) => {
+                    return Ok(AtomicRollbackResult::PreservedConcurrent);
+                }
+            };
+            let dfd = parent_fd.as_raw_fd();
+            let (c_tmp, _) = Self::stage_temp_file_in_dir(dfd, reader, executable, exact_mode)?;
+            let mut cleanup = PinnedTempCleanup {
+                parent_fd: dfd,
+                name: &c_tmp,
+                armed: true,
+            };
+            self.exchange_staged_with_leaf_conditional(
+                dfd,
+                &c_tmp,
+                &mut cleanup,
+                &leaf,
+                expectation,
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel_path, reader, executable, exact_permissions, expectation);
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    /// Stage the pre-op symlink inside `parent_fd` first, then conditionally
+    /// swap it onto `leaf` via `RENAME_EXCHANGE` (Linux) while verifying that
+    /// the exact swapped-out entry matches `expectation`.
+    fn exchange_restore_symlink_conditional(
+        &self,
+        rel_path: &Path,
+        target: &[u8],
+        expectation: &AppliedPathExpectation,
+    ) -> io::Result<AtomicRollbackResult> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = match self.walk_existing_dir(&parents)? {
+                DirWalkOutcome::Found(fd) => fd,
+                DirWalkOutcome::Missing
+                | DirWalkOutcome::NotDirectory
+                | DirWalkOutcome::SymlinkAncestor(_) => {
+                    return Ok(AtomicRollbackResult::PreservedConcurrent);
+                }
+            };
+            let dfd = parent_fd.as_raw_fd();
+            let (c_tmp, _) = Self::stage_temp_symlink_in_dir(dfd, target)?;
+            let mut cleanup = PinnedTempCleanup {
+                parent_fd: dfd,
+                name: &c_tmp,
+                armed: true,
+            };
+            self.exchange_staged_with_leaf_conditional(
+                dfd,
+                &c_tmp,
+                &mut cleanup,
+                &leaf,
+                expectation,
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel_path, target, expectation);
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    /// Conditionally remove a file or symlink that cherry-pick created at an
+    /// originally-missing path by atomically moving `leaf` to a private
+    /// quarantine name (`RENAME_NOREPLACE` on Linux), verifying `(dev, ino)` +
+    /// content against `expectation`, and either unlinking the verified
+    /// quarantine entry or restoring it back to `leaf` with zero data loss.
+    fn quarantine_unlink_conditional(
+        &self,
+        rel_path: &Path,
+        expectation: &AppliedPathExpectation,
+    ) -> io::Result<AtomicRollbackResult> {
+        self.quarantine_unlink_conditional_inner(rel_path, expectation, true)
+    }
+
+    /// Conditionally remove a tracked file or symlink during APPLY, verifying
+    /// that the quarantined entry STILL matches its snapshot `pre_expectation`.
+    /// Unlike rollback, an unexpected absence (`NotFound`) is treated as a
+    /// concurrent modification (`PreservedConcurrent`) rather than success.
+    fn quarantine_remove_conditional(
+        &self,
+        rel_path: &Path,
+        pre_expectation: &AppliedPathExpectation,
+    ) -> io::Result<AtomicRollbackResult> {
+        self.quarantine_unlink_conditional_inner(rel_path, pre_expectation, false)
+    }
+
+    fn quarantine_unlink_conditional_inner(
+        &self,
+        rel_path: &Path,
+        expectation: &AppliedPathExpectation,
+        allow_already_missing: bool,
+    ) -> io::Result<AtomicRollbackResult> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = match self.walk_existing_dir(&parents)? {
+                DirWalkOutcome::Found(fd) => fd,
+                DirWalkOutcome::Missing => {
+                    return Ok(if allow_already_missing {
+                        AtomicRollbackResult::Reverted
+                    } else {
+                        AtomicRollbackResult::PreservedConcurrent
+                    });
+                }
+                DirWalkOutcome::NotDirectory | DirWalkOutcome::SymlinkAncestor(_) => {
+                    return Ok(AtomicRollbackResult::PreservedConcurrent);
+                }
+            };
+            let dfd = parent_fd.as_raw_fd();
+
+            #[cfg(target_os = "linux")]
+            {
+                use std::sync::atomic::Ordering;
+
+                let pid = std::process::id();
+                let mut quarantine_name = None;
+                for _ in 0..64 {
+                    let seq = PINNED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                    let candidate = format!(".libra-cp-q-{pid}-{seq}");
+                    let c_quar = std::ffi::CString::new(candidate.as_bytes()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "invalid quarantine name")
+                    })?;
+                    // SAFETY: both names live in pinned `dfd`. `RENAME_NOREPLACE`
+                    // moves `leaf` into a private quarantine name without unlinking
+                    // it or clobbering any existing entry.
+                    let rc = unsafe {
+                        libc::syscall(
+                            libc::SYS_renameat2,
+                            dfd,
+                            leaf.as_ptr(),
+                            dfd,
+                            c_quar.as_ptr(),
+                            libc::RENAME_NOREPLACE,
+                        )
+                    };
+                    if rc == 0 {
+                        quarantine_name = Some(c_quar);
+                        break;
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::AlreadyExists {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::NotFound {
+                        return Ok(if allow_already_missing {
+                            AtomicRollbackResult::Reverted
+                        } else {
+                            AtomicRollbackResult::PreservedConcurrent
+                        });
+                    }
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+                    ) {
+                        return Ok(AtomicRollbackResult::PreservedConcurrent);
+                    }
+                    return Err(err);
+                }
+                let Some(c_quar) = quarantine_name else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "exhausted quarantine filename attempts during conditional removal",
+                    ));
+                };
+
+                let _held_lease = match self.verify_and_retire_quarantined_entry_linux(
+                    dfd,
+                    &c_quar,
+                    expectation,
+                )? {
+                    QuarantinedVerifyOutcome::VerifiedAndRetired => {
+                        return Ok(AtomicRollbackResult::Reverted);
+                    }
+                    QuarantinedVerifyOutcome::MismatchPreserve { _held_lease } => _held_lease,
+                };
+
+                // Concurrent user modified/replaced `leaf`, holds an open
+                // writable FD, or broke our lease! Move the exact live inode
+                // right back to `leaf` BEFORE `_held_lease` drops.
+                // SAFETY: both names live in pinned `dfd`.
+                let back_rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        dfd,
+                        c_quar.as_ptr(),
+                        dfd,
+                        leaf.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if back_rc == 0 {
+                    drop(_held_lease);
+                    return Ok(AtomicRollbackResult::PreservedConcurrent);
+                }
+                let back_err = io::Error::last_os_error();
+                drop(_held_lease);
+                Err(io::Error::other(format!(
+                    "failed to restore concurrent modification from quarantine '{}': {back_err}",
+                    c_quar.to_string_lossy()
+                )))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                // Codex R10 P1 #2: non-Linux Unix platforms lack atomic
+                // `RENAME_NOREPLACE` quarantine and `F_SETLEASE`, so both
+                // regular-file AND symlink check-then-unlink would be
+                // non-atomic. Fail closed BEFORE unlinking any existing entry.
+                let _ = (dfd, &leaf, allow_already_missing);
+                match expectation {
+                    AppliedPathExpectation::RegularFile { .. }
+                    | AppliedPathExpectation::Symlink { .. } => Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "safe atomic conditional worktree removal requires Linux RENAME_NOREPLACE and F_SETLEASE",
+                    )),
+                    AppliedPathExpectation::Removed => {
+                        Ok(AtomicRollbackResult::PreservedConcurrent)
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel_path, expectation, allow_already_missing);
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    fn path_matches_applied_expectation(
+        &self,
+        rel_path: &Path,
+        expectation: &AppliedPathExpectation,
+    ) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            if matches!(expectation, AppliedPathExpectation::Removed) {
+                if !matches!(self.inspect_nofollow(rel_path)?, PinnedEntryKind::Missing) {
+                    return Ok(false);
+                }
+                for anc in strict_ancestors(rel_path) {
+                    match self.inspect_nofollow(&anc)? {
+                        PinnedEntryKind::Directory | PinnedEntryKind::Missing => {}
+                        PinnedEntryKind::RegularFile { .. }
+                        | PinnedEntryKind::Symlink
+                        | PinnedEntryKind::Other => return Ok(false),
+                    }
+                }
+                return Ok(true);
+            }
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = match self.walk_existing_dir(&parents)? {
+                DirWalkOutcome::Found(fd) => fd,
+                DirWalkOutcome::Missing
+                | DirWalkOutcome::NotDirectory
+                | DirWalkOutcome::SymlinkAncestor(_) => return Ok(false),
+            };
+            Self::verify_dir_entry_matches_expectation(parent_fd.as_raw_fd(), &leaf, expectation)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel_path, expectation);
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    fn unlink_file(&self, rel_path: &Path) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_path)?;
+            let parent_fd = match self.walk_existing_dir(&parents)? {
+                DirWalkOutcome::Found(fd) => fd,
+                DirWalkOutcome::Missing | DirWalkOutcome::NotDirectory => return Ok(false),
+                DirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to unlink through symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            // SAFETY: `parent_fd` is pinned and `leaf` is a single safe component.
+            let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), 0) };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            Err(err)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rel_path;
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    fn remove_dir_if_empty(&self, rel_dir: &Path) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (parents, leaf) = Self::split_unix_components(rel_dir)?;
+            let parent_fd = match self.walk_existing_dir(&parents)? {
+                DirWalkOutcome::Found(fd) => fd,
+                DirWalkOutcome::Missing | DirWalkOutcome::NotDirectory => return Ok(false),
+                DirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to remove directory through symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            // SAFETY: `parent_fd` is pinned; `AT_REMOVEDIR` only removes empty directories.
+            let rc =
+                unsafe { libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound
+                || err.raw_os_error() == Some(libc::ENOTEMPTY)
+                || err.raw_os_error() == Some(libc::EEXIST)
+            {
+                return Ok(false);
+            }
+            Err(err)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rel_dir;
+            Err(Self::non_unix_unsupported())
+        }
+    }
+
+    fn prune_empty_ancestors(&self, rel_path: &Path) {
+        let mut ancestors = strict_ancestors(rel_path);
+        ancestors.reverse();
+        for anc in ancestors {
+            match self.remove_dir_if_empty(&anc) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Per-file inline threshold for worktree rollback snapshots (64 KiB).
+const SNAPSHOT_INLINE_FILE_LIMIT: u64 = 64 * 1024;
+/// Total inline RAM cap across all entries in one worktree rollback snapshot (4 MiB).
+const SNAPSHOT_INLINE_TOTAL_LIMIT: u64 = 4 * 1024 * 1024;
+
+enum SnapshotFileBackup {
+    Inline(Vec<u8>),
+    Spilled { path: PathBuf, len: u64 },
+}
+
+impl SnapshotFileBackup {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Inline(bytes) => bytes.len() as u64,
+            Self::Spilled { len, .. } => *len,
+        }
+    }
+}
+
+enum WorktreeSnapshotKind {
+    Missing,
+    Directory,
+    File {
+        backup: SnapshotFileBackup,
+        pre_sha256: [u8; 32],
+        pre_len: u64,
+        pre_identity: Option<(u64, u64)>,
+        #[cfg(unix)]
+        mode: libc::mode_t,
+        #[cfg(not(unix))]
+        permissions: fs::Permissions,
+    },
+    Symlink {
+        target: PathBuf,
+        pre_identity: Option<(u64, u64)>,
+    },
+}
+
+impl WorktreeSnapshotKind {
+    fn pre_apply_expectation(&self) -> Option<AppliedPathExpectation> {
+        match self {
+            Self::Missing | Self::Directory => None,
+            Self::File {
+                pre_sha256,
+                pre_len,
+                pre_identity,
+                ..
+            } => Some(AppliedPathExpectation::RegularFile {
+                sha256: *pre_sha256,
+                len: *pre_len,
+                applied_identity: *pre_identity,
+            }),
+            Self::Symlink {
+                target,
+                pre_identity,
+            } => Some(AppliedPathExpectation::Symlink {
+                target: target.clone(),
+                applied_identity: *pre_identity,
+            }),
+        }
+    }
+}
+
+struct WorktreeSnapshotEntry {
+    rel_path: PathBuf,
+    kind: WorktreeSnapshotKind,
+}
+
+struct CherryPickWorktreeSnapshot {
+    entries: Vec<WorktreeSnapshotEntry>,
+    /// Ancestor directories of affected paths that already existed before mutation.
+    preexisting_dirs: HashSet<PathBuf>,
+    /// Private directory under `.libra/` for spilled large-file backups; cleaned up on Drop.
+    _spill_dir: Option<tempfile::TempDir>,
+}
+
+impl CherryPickWorktreeSnapshot {
+    fn entry_for(&self, rel_path: &Path) -> Option<&WorktreeSnapshotEntry> {
+        self.entries.iter().find(|entry| entry.rel_path == rel_path)
+    }
+}
+
+fn read_full_chunk(reader: &mut impl io::Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+fn streams_equal(a: &mut impl io::Read, b: &mut impl io::Read) -> io::Result<bool> {
+    let mut buf_a = [0u8; 16 * 1024];
+    let mut buf_b = [0u8; 16 * 1024];
+    loop {
+        let na = read_full_chunk(a, &mut buf_a)?;
+        let nb = read_full_chunk(b, &mut buf_b)?;
+        if na != nb || buf_a[..na] != buf_b[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn spill_file_backup(
+    spill_dir: &mut Option<tempfile::TempDir>,
+    spill_parent: &Path,
+    next_spill_id: &mut usize,
+    prefix: &[u8],
+    rest: &mut impl io::Read,
+    rel_path: &Path,
+) -> Result<(SnapshotFileBackup, [u8; 32], u64), CherryPickSingleError> {
+    use std::io::Write as _;
+
+    use sha2::Digest as _;
+
+    let dir = match spill_dir {
+        Some(dir) => dir,
+        None => {
+            let created = tempfile::Builder::new()
+                .prefix("cherry-pick-snapshot-")
+                .tempdir_in(spill_parent)
+                .map_err(|e| {
+                    CherryPickSingleError::SaveFailed(format!(
+                        "failed to create snapshot spill directory in '{}': {e}",
+                        spill_parent.display()
+                    ))
+                })?;
+            spill_dir.insert(created)
+        }
+    };
+    let id = *next_spill_id;
+    *next_spill_id = next_spill_id.saturating_add(1);
+    let spill_path = dir.path().join(format!("{id:08}.bin"));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut out = opts.open(&spill_path).map_err(|e| {
+        CherryPickSingleError::SaveFailed(format!(
+            "failed to create snapshot spill file for '{}': {e}",
+            rel_path.display()
+        ))
+    })?;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(prefix);
+    out.write_all(prefix).map_err(|e| {
+        CherryPickSingleError::SaveFailed(format!(
+            "failed to write snapshot spill file for '{}': {e}",
+            rel_path.display()
+        ))
+    })?;
+    let mut total_len = prefix.len() as u64;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = read_full_chunk(rest, &mut buf).map_err(|e| {
+            CherryPickSingleError::SaveFailed(format!(
+                "failed to stream snapshot spill file for '{}': {e}",
+                rel_path.display()
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n]).map_err(|e| {
+            CherryPickSingleError::SaveFailed(format!(
+                "failed to stream snapshot spill file for '{}': {e}",
+                rel_path.display()
+            ))
+        })?;
+        total_len = total_len.saturating_add(n as u64);
+    }
+    out.flush().map_err(|e| {
+        CherryPickSingleError::SaveFailed(format!(
+            "failed to flush snapshot spill file for '{}': {e}",
+            rel_path.display()
+        ))
+    })?;
+    let pre_sha256: [u8; 32] = hasher.finalize().into();
+    Ok((
+        SnapshotFileBackup::Spilled {
+            path: spill_path,
+            len: total_len,
+        },
+        pre_sha256,
+        total_len,
+    ))
+}
+
+/// Extract `(st_dev, st_ino)` identity from a Unix `stat` buffer.
+#[cfg(unix)]
+#[allow(clippy::useless_conversion)]
+fn stat_identity(st: &libc::stat) -> Option<(u64, u64)> {
+    let dev = u64::try_from(st.st_dev).ok()?;
+    let ino = u64::try_from(st.st_ino).ok()?;
+    Some((dev, ino))
+}
+
+/// Outcome of a kernel-atomic conditional rollback operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicRollbackResult {
+    /// Entry matched cherry-pick's applied expectation (or was absent as expected)
+    /// and was cleanly reverted.
+    Reverted,
+    /// A concurrent edit, replacement, or creation was detected; the concurrent
+    /// user state was preserved intact.
+    PreservedConcurrent,
+}
+
+/// Outcome of a kernel-atomic conditional apply write operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConditionalApplyWriteResult {
+    /// Entry was atomically created (`noreplace`) or swapped (`RENAME_EXCHANGE`)
+    /// after verifying the pre-apply snapshot expectation; carries the newly
+    /// installed `(st_dev, st_ino)` identity.
+    Applied(Option<(u64, u64)>),
+    /// Concurrent creation (`EEXIST`) or concurrent modification/replacement
+    /// detected; concurrent user state was preserved intact with zero data loss.
+    ConcurrentConflict,
+}
+
+/// RAII exclusive per-worktree lock guard on `<gitdir>/worktree-tx.lock`.
+///
+/// Serializes cherry-pick worktree apply and worktree rollback operations
+/// (always acquired BEFORE `IndexTxLock` so lock ordering is strictly total).
+struct WorktreeTxLock {
+    file: fs::File,
+}
+
+impl Drop for WorktreeTxLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn worktree_tx_lock_path(index_file: &Path) -> PathBuf {
+    let parent = index_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join("worktree-tx.lock")
+}
+
+fn acquire_worktree_tx_lock(index_file: &Path) -> io::Result<WorktreeTxLock> {
+    let lp = worktree_tx_lock_path(index_file);
+    if let Some(parent) = lp.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = opts.open(&lp)?;
+    file.lock()?;
+    Ok(WorktreeTxLock { file })
+}
+
+/// Verify the post-publish index hash on disk against `candidate_index_sha256`.
+///
+/// Rejects both a vanished index (`Ok(None)`) and an unexpected hash mismatch
+/// (`Ok(Some(other))`), instructing the caller to fail closed while preserving
+/// current on-disk index state.
+fn verify_published_index_hash(
+    post_publish_hash: Result<Option<[u8; 32]>, String>,
+    candidate_index_sha256: [u8; 32],
+) -> Result<[u8; 32], String> {
+    match post_publish_hash {
+        Ok(Some(hash)) if hash == candidate_index_sha256 => Ok(hash),
+        Ok(Some(_other_hash)) => Err(
+            "published index changed unexpectedly during post-publish verification; preserving on-disk index"
+                .to_string(),
+        ),
+        Ok(None) => Err("published index disappeared during post-publish verification".to_string()),
+        Err(e) => Err(format!("failed to verify published index: {e}")),
+    }
+}
+
+/// Exact post-apply state recorded for every worktree path actually mutated
+/// during cherry-pick application, so rollback only reverts writes that still
+/// match what cherry-pick itself produced (both kernel `(st_dev, st_ino)` and
+/// content/target) and preserves concurrent user edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AppliedPathExpectation {
+    Removed,
+    RegularFile {
+        sha256: [u8; 32],
+        len: u64,
+        applied_identity: Option<(u64, u64)>,
+    },
+    Symlink {
+        target: PathBuf,
+        applied_identity: Option<(u64, u64)>,
+    },
+}
+
+#[derive(Debug, Default)]
+struct WorktreeRestoreOutcome {
+    errors: Vec<String>,
+    warnings: Vec<String>,
+}
+
+fn hash_bytes_sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes).into()
+}
+
+fn symlink_target_pathbuf(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// Safely compute the SHA-256 of an on-disk regular file without following
+/// symlinks or blocking on FIFOs/devices (`O_NOFOLLOW | O_NONBLOCK`), bounded
+/// by `max_bytes`. Returns `Ok(None)` when `path` does not exist.
+fn hash_file_nofollow_bounded(path: &Path, max_bytes: u64) -> Result<Option<[u8; 32]>, String> {
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(format!(
+                    "refusing to hash symbolic-link file '{}'",
+                    path.display()
+                ));
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        let meta = file.metadata().map_err(|err| err.to_string())?;
+        if !meta.is_file() {
+            return Err(format!("'{}' is not a regular file", path.display()));
+        }
+        if meta.len() > max_bytes {
+            return Err(format!(
+                "'{}' exceeds maximum size limit ({max_bytes} bytes)",
+                path.display()
+            ));
+        }
+        // SAFETY: `file` is a valid open regular-file descriptor owned by us;
+        // clearing `O_NONBLOCK` restores synchronous read semantics.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        if flags & libc::O_NONBLOCK != 0 {
+            // SAFETY: `file` is a valid open descriptor owned by us.
+            let rc =
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error().to_string());
+            }
+        }
+        file
+    };
+
+    #[cfg(windows)]
+    let mut file = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.to_string()),
+        };
+        let meta = file.metadata().map_err(|err| err.to_string())?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "refusing to hash symbolic-link file '{}'",
+                path.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!("'{}' is not a regular file", path.display()));
+        }
+        if meta.len() > max_bytes {
+            return Err(format!(
+                "'{}' exceeds maximum size limit ({max_bytes} bytes)",
+                path.display()
+            ));
+        }
+        file
+    };
+
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = (path, max_bytes);
+        return Err("safe no-follow file hashing is unsupported on this platform".to_string());
+    }
+
+    #[cfg(any(unix, windows))]
+    {
+        use io::Read as _;
+        use sha2::Digest as _;
+
+        let mut hasher = sha2::Sha256::new();
+        let mut total = 0u64;
+        let mut limited = (&mut file).take(max_bytes.saturating_add(1));
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = read_full_chunk(&mut limited, &mut buf).map_err(|err| err.to_string())?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > max_bytes {
+                return Err(format!(
+                    "'{}' exceeds maximum size limit ({max_bytes} bytes)",
+                    path.display()
+                ));
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(Some(hasher.finalize().into()))
+    }
+}
+
+fn compute_serialized_index_sha256(index: &Index, index_file: &Path) -> Result<[u8; 32], String> {
+    let parent = index_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".libra-cp-idxhash-")
+        .tempfile_in(parent)
+        .map_err(|err| err.to_string())?;
+    index
+        .save(tmp.path())
+        .map_err(|err| format!("failed to serialize index: {err}"))?;
+    hash_file_nofollow_bounded(tmp.path(), crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)?
+        .ok_or_else(|| "temporary serialized index disappeared".to_string())
+}
+
+fn write_index_atomic_direct(index: &Index, index_file: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let parent = index_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".libra-cp-idxrb-")
+        .tempfile_in(parent)
+        .map_err(|err| err.to_string())?;
+    index
+        .save(tmp.path())
+        .map_err(|err| format!("failed to serialize rollback index: {err}"))?;
+    let mut src = fs::File::open(tmp.path()).map_err(|err| err.to_string())?;
+    let mut staged = crate::utils::atomic_stream::StreamingAtomicFile::new_in(parent, false)
+        .map_err(|err| err.to_string())?;
+    io::copy(&mut src, &mut staged).map_err(|err| err.to_string())?;
+    staged.flush().map_err(|err| err.to_string())?;
+    crate::utils::shared_perm::adjust_shared_perm_for_index_file(staged.as_file(), index_file)
+        .map_err(|err| err.to_string())?;
+    staged.persist(index_file).map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+/// Restore `index_file` to its pre-operation state while holding both `lock`
+/// (`IndexTxLock`) and `git_lock` (`GitIndexLockGuard`).
+///
+/// - When `pre_index_sha256` is `None` (the index did not exist before the
+///   cherry-pick started), removes `index_file` via
+///   [`crate::utils::index_tx::remove_index_with_git_lock_locked`] (falling
+///   back to direct `fs::remove_file` if companion sidecars are obstructed)
+///   instead of writing an empty index file.
+/// - When `pre_index_sha256` is `Some(_)`, tries full transactional publish of
+///   `current_index` via
+///   [`crate::utils::index_tx::publish_with_git_lock_locked_detailed`] first,
+///   falling back to an atomic temp+rename directly onto `index_file` if
+///   companion sidecars are unwritable or obstructed.
+fn rollback_index_locked(
+    lock: &crate::utils::index_tx::IndexTxLock,
+    git_lock: &crate::utils::index_tx::GitIndexLockGuard,
+    current_index: &Index,
+    index_file: &Path,
+    pre_index_sha256: Option<[u8; 32]>,
+) -> Result<(), String> {
+    if pre_index_sha256.is_none() {
+        return match crate::utils::index_tx::remove_index_with_git_lock_locked(
+            lock, git_lock, index_file,
+        ) {
+            Ok(_) => Ok(()),
+            Err(remove_err) => match fs::remove_file(index_file) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(format!(
+                    "failed to remove previously-absent index during rollback ({remove_err}); direct unlink failed: {err}"
+                )),
+            },
+        };
+    }
+
+    let expected_restored_sha256 = compute_serialized_index_sha256(current_index, index_file).ok();
+    match crate::utils::index_tx::publish_with_git_lock_locked_detailed(
+        lock,
+        git_lock,
+        current_index,
+        index_file,
+        &[],
+    ) {
+        Ok(_) => Ok(()),
+        Err(crate::utils::index_tx::LockedPublishError::AfterReplace(_)) => {
+            // `index_file` was already atomically replaced with `current_index`,
+            // and only a post-replace sidecar (e.g. `.index-tx-epoch`) failed.
+            // Verify the bytes on disk match `current_index` / `pre_index_sha256`;
+            // if not, fall back to a direct atomic temp+rename write.
+            let verified = hash_file_nofollow_bounded(
+                index_file,
+                crate::utils::index_tx::MAX_INDEX_LOAD_BYTES,
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|disk| {
+                Some(disk) == expected_restored_sha256 || Some(disk) == pre_index_sha256
+            });
+            if verified {
+                Ok(())
+            } else {
+                write_index_atomic_direct(current_index, index_file)
+            }
+        }
+        Err(crate::utils::index_tx::LockedPublishError::BeforeReplace(_)) => {
+            write_index_atomic_direct(current_index, index_file)
+        }
+    }
+}
+
+fn entry_matches_pre_state(
+    root: &PinnedWorktreeRoot,
+    entry: &WorktreeSnapshotEntry,
+) -> io::Result<bool> {
+    match &entry.kind {
+        WorktreeSnapshotKind::Missing => Ok(matches!(
+            root.inspect_nofollow(&entry.rel_path)?,
+            PinnedEntryKind::Missing
+        )),
+        WorktreeSnapshotKind::Directory => Ok(matches!(
+            root.inspect_nofollow(&entry.rel_path)?,
+            PinnedEntryKind::Directory
+        )),
+        WorktreeSnapshotKind::File {
+            backup,
+            #[cfg(unix)]
+            mode,
+            #[cfg(not(unix))]
+            permissions,
+            ..
+        } => {
+            match root.inspect_nofollow(&entry.rel_path)? {
+                #[cfg(unix)]
+                PinnedEntryKind::RegularFile {
+                    mode: cur_mode,
+                    len: cur_len,
+                } if (cur_mode & 0o7777) == (*mode & 0o7777) && cur_len == backup.len() => {}
+                #[cfg(not(unix))]
+                PinnedEntryKind::RegularFile {
+                    permissions: cur_perms,
+                    len: cur_len,
+                } if cur_perms == *permissions && cur_len == backup.len() => {}
+                _ => return Ok(false),
+            }
+            let (mut disk_file, _) = match root.open_regular_readonly(&entry.rel_path) {
+                Ok(pair) => pair,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            };
+            match backup {
+                SnapshotFileBackup::Inline(bytes) => {
+                    let mut cursor = io::Cursor::new(bytes.as_slice());
+                    streams_equal(&mut disk_file, &mut cursor)
+                }
+                SnapshotFileBackup::Spilled { path, .. } => {
+                    let mut spilled = fs::File::open(path)?;
+                    streams_equal(&mut disk_file, &mut spilled)
+                }
+            }
+        }
+        WorktreeSnapshotKind::Symlink { target, .. } => {
+            if !matches!(
+                root.inspect_nofollow(&entry.rel_path)?,
+                PinnedEntryKind::Symlink
+            ) {
+                return Ok(false);
+            }
+            match root.readlink_nofollow(&entry.rel_path) {
+                Ok(cur) => Ok(cur == *target),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    Ok(false)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+fn path_matches_applied_expectation(
+    root: &PinnedWorktreeRoot,
+    rel_path: &Path,
+    expectation: &AppliedPathExpectation,
+) -> io::Result<bool> {
+    root.path_matches_applied_expectation(rel_path, expectation)
+}
+
+impl CherryPickWorktreeSnapshot {
+    /// Capture ONLY the exact `affected_paths` of `delta`, never reading
+    /// unchanged tracked files. Large files stream into a private `TempDir`
+    /// inside `spill_parent` (typically `.libra/`) so snapshot RAM stays bounded.
+    fn capture_with_spill_parent(
+        root: &PinnedWorktreeRoot,
+        affected_paths: &BTreeSet<PathBuf>,
+        spill_parent: &Path,
+    ) -> Result<Self, CherryPickSingleError> {
+        use std::io::Read as _;
+
+        let mut preexisting_dirs: HashSet<PathBuf> = HashSet::new();
+        for rel_path in affected_paths {
+            for anc in strict_ancestors(rel_path) {
+                if preexisting_dirs.contains(&anc) {
+                    continue;
+                }
+                if matches!(root.inspect_nofollow(&anc), Ok(PinnedEntryKind::Directory)) {
+                    preexisting_dirs.insert(anc);
+                }
+            }
+        }
+
+        let mut spill_dir: Option<tempfile::TempDir> = None;
+        let mut next_spill_id: usize = 0;
+        let mut inline_bytes_used: u64 = 0;
+        let mut entries = Vec::with_capacity(affected_paths.len());
+
+        for rel_path in affected_paths {
+            let kind = match root.inspect_nofollow(rel_path) {
+                Err(e) => {
+                    return Err(CherryPickSingleError::SaveFailed(format!(
+                        "failed to snapshot '{}': {e}",
+                        rel_path.display()
+                    )));
+                }
+                Ok(PinnedEntryKind::Missing) => WorktreeSnapshotKind::Missing,
+                Ok(PinnedEntryKind::Directory) => WorktreeSnapshotKind::Directory,
+                Ok(PinnedEntryKind::Symlink) => {
+                    let (target, pre_identity) = root
+                        .readlink_with_identity_nofollow(rel_path)
+                        .map_err(|e| {
+                            CherryPickSingleError::SaveFailed(format!(
+                                "failed to snapshot symlink '{}': {e}",
+                                rel_path.display()
+                            ))
+                        })?;
+                    WorktreeSnapshotKind::Symlink {
+                        target,
+                        pre_identity,
+                    }
+                }
+                Ok(PinnedEntryKind::RegularFile { .. }) => {
+                    #[cfg(unix)]
+                    let (mut file, declared_len, mode, pre_identity) = {
+                        let (f, st) = root.open_regular_readonly(rel_path).map_err(|e| {
+                            CherryPickSingleError::SaveFailed(format!(
+                                "failed to open file '{}' for snapshot: {e}",
+                                rel_path.display()
+                            ))
+                        })?;
+                        (
+                            f,
+                            u64::try_from(st.st_size).unwrap_or(u64::MAX),
+                            st.st_mode,
+                            stat_identity(&st),
+                        )
+                    };
+                    #[cfg(not(unix))]
+                    let (mut file, declared_len, permissions, pre_identity) = {
+                        let (f, meta) = root.open_regular_readonly(rel_path).map_err(|e| {
+                            CherryPickSingleError::SaveFailed(format!(
+                                "failed to open file '{}' for snapshot: {e}",
+                                rel_path.display()
+                            ))
+                        })?;
+                        (f, meta.len(), meta.permissions(), None)
+                    };
+
+                    let can_try_inline = declared_len <= SNAPSHOT_INLINE_FILE_LIMIT
+                        && inline_bytes_used.saturating_add(declared_len)
+                            <= SNAPSHOT_INLINE_TOTAL_LIMIT;
+                    let (backup, pre_sha256, pre_len) = if can_try_inline {
+                        let remaining =
+                            SNAPSHOT_INLINE_TOTAL_LIMIT.saturating_sub(inline_bytes_used);
+                        let cap = SNAPSHOT_INLINE_FILE_LIMIT.min(remaining);
+                        let init_cap = usize::try_from(declared_len.min(cap)).unwrap_or(0);
+                        let mut buf = Vec::with_capacity(init_cap);
+                        (&mut file)
+                            .take(cap.saturating_add(1))
+                            .read_to_end(&mut buf)
+                            .map_err(|e| {
+                                CherryPickSingleError::SaveFailed(format!(
+                                    "failed to snapshot file '{}': {e}",
+                                    rel_path.display()
+                                ))
+                            })?;
+                        if (buf.len() as u64) <= cap {
+                            let pre_len = buf.len() as u64;
+                            let pre_sha256 = hash_bytes_sha256(&buf);
+                            inline_bytes_used = inline_bytes_used.saturating_add(pre_len);
+                            (SnapshotFileBackup::Inline(buf), pre_sha256, pre_len)
+                        } else {
+                            spill_file_backup(
+                                &mut spill_dir,
+                                spill_parent,
+                                &mut next_spill_id,
+                                &buf,
+                                &mut file,
+                                rel_path,
+                            )?
+                        }
+                    } else {
+                        spill_file_backup(
+                            &mut spill_dir,
+                            spill_parent,
+                            &mut next_spill_id,
+                            &[],
+                            &mut file,
+                            rel_path,
+                        )?
+                    };
+
+                    WorktreeSnapshotKind::File {
+                        backup,
+                        pre_sha256,
+                        pre_len,
+                        pre_identity,
+                        #[cfg(unix)]
+                        mode,
+                        #[cfg(not(unix))]
+                        permissions,
+                    }
+                }
+                Ok(PinnedEntryKind::Other) => {
+                    return Err(CherryPickSingleError::SaveFailed(format!(
+                        "refusing to overwrite non-regular file '{}'",
+                        rel_path.display()
+                    )));
+                }
+            };
+            entries.push(WorktreeSnapshotEntry {
+                rel_path: rel_path.clone(),
+                kind,
+            });
+        }
+
+        Ok(Self {
+            entries,
+            preexisting_dirs,
+            _spill_dir: spill_dir,
+        })
+    }
+
+    fn capture(
+        root: &PinnedWorktreeRoot,
+        delta: &CherryPickWorktreeDelta,
+    ) -> Result<Self, CherryPickSingleError> {
+        let spill_parent = util::request_worktree_gitdir()
+            .or_else(|_| util::try_get_storage_path(None))
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!(
+                    "failed to locate repository metadata directory for snapshot: {e}"
+                ))
+            })?;
+        Self::capture_with_spill_parent(root, &delta.affected_paths, &spill_parent)
+    }
+
+    fn restore(
+        &self,
+        root: &PinnedWorktreeRoot,
+        created_dirs: &[PathBuf],
+        applied_expectations: &HashMap<PathBuf, AppliedPathExpectation>,
+    ) -> WorktreeRestoreOutcome {
+        let mut outcome = WorktreeRestoreOutcome::default();
+        let mut preserved_paths: HashSet<PathBuf> = HashSet::new();
+        let mut preserved_ancestors: HashSet<PathBuf> = HashSet::new();
+
+        // Pass 1: remove files/symlinks created by cherry-pick at previously-missing
+        // paths (or over a previously-existing directory), deepest-first, ONLY when
+        // the path was recorded in `applied_expectations` and still matches what
+        // cherry-pick wrote. Any concurrent edit is preserved intact.
+        let mut cleanup_entries: Vec<&WorktreeSnapshotEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.kind,
+                    WorktreeSnapshotKind::Missing | WorktreeSnapshotKind::Directory
+                ) && applied_expectations.contains_key(&entry.rel_path)
+            })
+            .collect();
+        cleanup_entries.sort_by_key(|entry| Reverse(entry.rel_path.components().count()));
+        for entry in cleanup_entries {
+            let Some(expectation) = applied_expectations.get(&entry.rel_path) else {
+                continue;
+            };
+            match entry_matches_pre_state(root, entry) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    outcome
+                        .errors
+                        .push(format!("inspect '{}': {e}", entry.rel_path.display()));
+                    continue;
+                }
+            }
+            match path_matches_applied_expectation(root, &entry.rel_path, expectation) {
+                Ok(true) => {
+                    match root.quarantine_unlink_conditional(&entry.rel_path, expectation) {
+                        Ok(AtomicRollbackResult::Reverted) => {}
+                        Ok(AtomicRollbackResult::PreservedConcurrent) => {
+                            preserved_paths.insert(entry.rel_path.clone());
+                            for anc in strict_ancestors(&entry.rel_path) {
+                                preserved_ancestors.insert(anc);
+                            }
+                            outcome.warnings.push(format!(
+                            "preserved concurrent modification at '{}' during worktree rollback",
+                            entry.rel_path.display()
+                        ));
+                        }
+                        Err(e) => {
+                            outcome
+                                .errors
+                                .push(format!("remove '{}': {e}", entry.rel_path.display()));
+                        }
+                    }
+                }
+                Ok(false) => {
+                    preserved_paths.insert(entry.rel_path.clone());
+                    for anc in strict_ancestors(&entry.rel_path) {
+                        preserved_ancestors.insert(anc);
+                    }
+                    outcome.warnings.push(format!(
+                        "preserved concurrent modification at '{}' during worktree rollback",
+                        entry.rel_path.display()
+                    ));
+                }
+                Err(e) => {
+                    outcome
+                        .errors
+                        .push(format!("inspect '{}': {e}", entry.rel_path.display()));
+                }
+            }
+        }
+
+        // Pass 2: remove ONLY directories newly created during apply (never any
+        // directory in `preexisting_dirs` or any parent of a preserved concurrent
+        // edit), deepest-first via pinned AT_REMOVEDIR.
+        let mut dirs_to_remove: Vec<PathBuf> = created_dirs
+            .iter()
+            .filter(|dir| {
+                !self.preexisting_dirs.contains(*dir)
+                    && !preserved_paths.contains(*dir)
+                    && !preserved_ancestors.contains(*dir)
+            })
+            .cloned()
+            .collect();
+        dirs_to_remove.sort_by(|a, b| {
+            b.components()
+                .count()
+                .cmp(&a.components().count())
+                .then_with(|| b.cmp(a))
+        });
+        dirs_to_remove.dedup();
+        for dir in &dirs_to_remove {
+            if let Err(e) = root.remove_dir_if_empty(dir) {
+                outcome
+                    .errors
+                    .push(format!("remove dir '{}': {e}", dir.display()));
+            }
+        }
+
+        // Pass 3: restore pre-existing files and symlinks ONLY for paths that
+        // cherry-pick actually mutated (`applied_expectations`) using kernel-atomic
+        // conditional operations (`linkat`/`symlinkat` for `Removed`, staged
+        // `RENAME_EXCHANGE` + post-swap verification for `Written`) so any
+        // concurrent user edit or recreation is preserved with zero data loss.
+        let mut restore_created_dirs = Vec::new();
+        for entry in &self.entries {
+            if matches!(
+                entry.kind,
+                WorktreeSnapshotKind::Missing | WorktreeSnapshotKind::Directory
+            ) {
+                continue;
+            }
+            let Some(expectation) = applied_expectations.get(&entry.rel_path) else {
+                continue;
+            };
+            if strict_ancestors(&entry.rel_path)
+                .iter()
+                .any(|anc| preserved_paths.contains(anc))
+            {
+                outcome.warnings.push(format!(
+                    "skipped restoring '{}' to preserve concurrent modification at ancestor",
+                    entry.rel_path.display()
+                ));
+                continue;
+            }
+            match entry_matches_pre_state(root, entry) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    outcome
+                        .errors
+                        .push(format!("inspect '{}': {e}", entry.rel_path.display()));
+                    continue;
+                }
+            }
+            match path_matches_applied_expectation(root, &entry.rel_path, expectation) {
+                Ok(true) => {}
+                Ok(false) => {
+                    preserved_paths.insert(entry.rel_path.clone());
+                    for anc in strict_ancestors(&entry.rel_path) {
+                        preserved_ancestors.insert(anc);
+                    }
+                    outcome.warnings.push(format!(
+                        "preserved concurrent modification at '{}' during worktree rollback",
+                        entry.rel_path.display()
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    outcome
+                        .errors
+                        .push(format!("inspect '{}': {e}", entry.rel_path.display()));
+                    continue;
+                }
+            }
+            let restore_res: io::Result<AtomicRollbackResult> = match (&entry.kind, expectation) {
+                (WorktreeSnapshotKind::Missing | WorktreeSnapshotKind::Directory, _) => {
+                    Ok(AtomicRollbackResult::Reverted)
+                }
+                (
+                    WorktreeSnapshotKind::File {
+                        backup,
+                        #[cfg(unix)]
+                        mode,
+                        #[cfg(not(unix))]
+                        permissions,
+                        ..
+                    },
+                    AppliedPathExpectation::Removed,
+                ) => {
+                    #[cfg(unix)]
+                    let executable = *mode & 0o111 != 0;
+                    #[cfg(not(unix))]
+                    let executable = false;
+                    match backup {
+                        SnapshotFileBackup::Inline(bytes) => {
+                            let mut cursor = io::Cursor::new(bytes.as_slice());
+                            #[cfg(unix)]
+                            {
+                                root.restore_removed_file_atomic_noreplace(
+                                    &entry.rel_path,
+                                    &mut cursor,
+                                    executable,
+                                    Some(*mode),
+                                    &self.preexisting_dirs,
+                                    &mut restore_created_dirs,
+                                )
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                root.restore_removed_file_atomic_noreplace(
+                                    &entry.rel_path,
+                                    &mut cursor,
+                                    executable,
+                                    Some(permissions),
+                                    &self.preexisting_dirs,
+                                    &mut restore_created_dirs,
+                                )
+                            }
+                        }
+                        SnapshotFileBackup::Spilled { path, .. } => match fs::File::open(path) {
+                            Ok(mut spilled) => {
+                                #[cfg(unix)]
+                                {
+                                    root.restore_removed_file_atomic_noreplace(
+                                        &entry.rel_path,
+                                        &mut spilled,
+                                        executable,
+                                        Some(*mode),
+                                        &self.preexisting_dirs,
+                                        &mut restore_created_dirs,
+                                    )
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    root.restore_removed_file_atomic_noreplace(
+                                        &entry.rel_path,
+                                        &mut spilled,
+                                        executable,
+                                        Some(permissions),
+                                        &self.preexisting_dirs,
+                                        &mut restore_created_dirs,
+                                    )
+                                }
+                            }
+                            Err(e) => Err(e),
+                        },
+                    }
+                }
+                (
+                    WorktreeSnapshotKind::File {
+                        backup,
+                        #[cfg(unix)]
+                        mode,
+                        #[cfg(not(unix))]
+                        permissions,
+                        ..
+                    },
+                    AppliedPathExpectation::RegularFile { .. }
+                    | AppliedPathExpectation::Symlink { .. },
+                ) => {
+                    #[cfg(unix)]
+                    let executable = *mode & 0o111 != 0;
+                    #[cfg(not(unix))]
+                    let executable = false;
+                    match backup {
+                        SnapshotFileBackup::Inline(bytes) => {
+                            let mut cursor = io::Cursor::new(bytes.as_slice());
+                            #[cfg(unix)]
+                            {
+                                root.exchange_restore_file_conditional(
+                                    &entry.rel_path,
+                                    &mut cursor,
+                                    executable,
+                                    Some(*mode),
+                                    expectation,
+                                )
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                root.exchange_restore_file_conditional(
+                                    &entry.rel_path,
+                                    &mut cursor,
+                                    executable,
+                                    Some(permissions),
+                                    expectation,
+                                )
+                            }
+                        }
+                        SnapshotFileBackup::Spilled { path, .. } => match fs::File::open(path) {
+                            Ok(mut spilled) => {
+                                #[cfg(unix)]
+                                {
+                                    root.exchange_restore_file_conditional(
+                                        &entry.rel_path,
+                                        &mut spilled,
+                                        executable,
+                                        Some(*mode),
+                                        expectation,
+                                    )
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    root.exchange_restore_file_conditional(
+                                        &entry.rel_path,
+                                        &mut spilled,
+                                        executable,
+                                        Some(permissions),
+                                        expectation,
+                                    )
+                                }
+                            }
+                            Err(e) => Err(e),
+                        },
+                    }
+                }
+                (WorktreeSnapshotKind::Symlink { target, .. }, AppliedPathExpectation::Removed) => {
+                    #[cfg(unix)]
+                    let target_bytes = {
+                        use std::os::unix::ffi::OsStrExt;
+                        target.as_os_str().as_bytes()
+                    };
+                    #[cfg(not(unix))]
+                    let target_bytes = target.as_os_str().as_encoded_bytes();
+                    root.restore_removed_symlink_atomic_noreplace(
+                        &entry.rel_path,
+                        target_bytes,
+                        &self.preexisting_dirs,
+                        &mut restore_created_dirs,
+                    )
+                }
+                (
+                    WorktreeSnapshotKind::Symlink { target, .. },
+                    AppliedPathExpectation::RegularFile { .. }
+                    | AppliedPathExpectation::Symlink { .. },
+                ) => {
+                    #[cfg(unix)]
+                    let target_bytes = {
+                        use std::os::unix::ffi::OsStrExt;
+                        target.as_os_str().as_bytes()
+                    };
+                    #[cfg(not(unix))]
+                    let target_bytes = target.as_os_str().as_encoded_bytes();
+                    root.exchange_restore_symlink_conditional(
+                        &entry.rel_path,
+                        target_bytes,
+                        expectation,
+                    )
+                }
+            };
+            match restore_res {
+                Ok(AtomicRollbackResult::Reverted) => {}
+                Ok(AtomicRollbackResult::PreservedConcurrent) => {
+                    preserved_paths.insert(entry.rel_path.clone());
+                    for anc in strict_ancestors(&entry.rel_path) {
+                        preserved_ancestors.insert(anc);
+                    }
+                    outcome.warnings.push(format!(
+                        "preserved concurrent modification at '{}' during worktree rollback",
+                        entry.rel_path.display()
+                    ));
+                }
+                Err(e) => {
+                    let label = match &entry.kind {
+                        WorktreeSnapshotKind::Symlink { .. } => "restore symlink",
+                        _ => "restore file",
+                    };
+                    outcome
+                        .errors
+                        .push(format!("{label} '{}': {e}", entry.rel_path.display()));
+                }
+            }
+        }
+
+        outcome
+    }
+}
+
+#[derive(Debug, Default)]
+struct RollbackReport {
+    errors: Vec<String>,
+    warnings: Vec<String>,
+}
+
+/// RAII rollback guard for an applied index + worktree delta.
+///
+/// While armed, calling [`Self::rollback`] (or dropping the guard without
+/// calling [`Self::disarm`]) acquires `<gitdir>/worktree-tx.lock`, restores
+/// every mutated worktree path that still matches what cherry-pick wrote via
+/// kernel-atomic conditional operations, cleans up newly created parent
+/// directories without removing pre-existing empty directories or parents of
+/// preserved concurrent edits, and restores `.libra/index` (or removes it if it
+/// did not exist before cherry-pick started) only when `.libra/index` still
+/// matches `published_index_sha256` (preserving concurrent index writes).
+/// Call [`Self::disarm`] once the accompanying ref update (or non-committing
+/// staging/conflict write) has durably landed.
+struct WorktreeIndexRollbackGuard<'a> {
+    root: &'a PinnedWorktreeRoot,
+    current_index: &'a Index,
+    index_file: &'a Path,
+    pre_index_sha256: Option<[u8; 32]>,
+    published_index_sha256: [u8; 32],
+    snapshot: CherryPickWorktreeSnapshot,
+    created_dirs: Vec<PathBuf>,
+    applied_expectations: HashMap<PathBuf, AppliedPathExpectation>,
+    armed: bool,
+}
+
+impl WorktreeIndexRollbackGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn perform_rollback_with_wt_lock(
+        &mut self,
+        held_wt_lock: Option<&WorktreeTxLock>,
+    ) -> RollbackReport {
+        if !self.armed {
+            return RollbackReport::default();
+        }
+        self.armed = false;
+        let mut report = RollbackReport::default();
+
+        // Hold `<gitdir>/worktree-tx.lock` around worktree rollback (reusing
+        // the caller's lock when rolling back immediately inside apply).
+        let owned_wt_lock = match held_wt_lock {
+            Some(_) => Ok(None),
+            None => acquire_worktree_tx_lock(self.index_file).map(Some),
+        };
+        match owned_wt_lock {
+            Ok(wt_guard) => {
+                let wt_outcome = self.snapshot.restore(
+                    self.root,
+                    &self.created_dirs,
+                    &self.applied_expectations,
+                );
+                if !wt_outcome.errors.is_empty() {
+                    report.errors.push(format!(
+                        "worktree rollback failed: {}",
+                        wt_outcome.errors.join("; ")
+                    ));
+                }
+                report.warnings.extend(wt_outcome.warnings);
+                drop(wt_guard);
+            }
+            Err(lock_err) => {
+                report.errors.push(format!(
+                    "worktree rollback failed to lock worktree: {lock_err}"
+                ));
+            }
+        }
+
+        match crate::utils::index_tx::acquire_lock(self.index_file) {
+            Ok(lock) => match crate::utils::index_tx::acquire_git_index_lock(self.index_file) {
+                Ok(git_index_lock) => {
+                    match hash_file_nofollow_bounded(
+                        self.index_file,
+                        crate::utils::index_tx::MAX_INDEX_LOAD_BYTES,
+                    ) {
+                        Ok(current_on_disk) => {
+                            if current_on_disk == self.pre_index_sha256 {
+                                // Already back at pre-operation index (including absent); nothing to restore.
+                            } else if current_on_disk == Some(self.published_index_sha256) {
+                                if let Err(idx_err) = rollback_index_locked(
+                                    &lock,
+                                    &git_index_lock,
+                                    self.current_index,
+                                    self.index_file,
+                                    self.pre_index_sha256,
+                                ) {
+                                    report
+                                        .errors
+                                        .push(format!("index rollback failed: {idx_err}"));
+                                }
+                            } else {
+                                report.warnings.push(format!(
+                                    "preserved concurrent index modification at '{}' during rollback",
+                                    self.index_file.display()
+                                ));
+                            }
+                        }
+                        Err(hash_err) => {
+                            report.errors.push(format!(
+                                "index rollback skipped: failed to inspect '{}': {hash_err}",
+                                self.index_file.display()
+                            ));
+                        }
+                    }
+                    drop(git_index_lock);
+                }
+                Err(git_lock_err) => {
+                    report.errors.push(format!(
+                        "index rollback failed to lock git index: {git_lock_err}"
+                    ));
+                }
+            },
+            Err(lock_err) => {
+                report
+                    .errors
+                    .push(format!("index rollback failed to lock index: {lock_err}"));
+            }
+        }
+        report
+    }
+
+    fn perform_rollback(&mut self) -> RollbackReport {
+        self.perform_rollback_with_wt_lock(None)
+    }
+
+    fn format_rollback_error(
+        report: RollbackReport,
+        primary_err: CherryPickSingleError,
+    ) -> CherryPickSingleError {
+        if report.errors.is_empty() && report.warnings.is_empty() {
+            return primary_err;
+        }
+        let mut details = Vec::new();
+        details.extend(report.errors.iter().cloned());
+        details.extend(report.warnings.iter().cloned());
+        let detail = details.join("; ");
+        let primary_detail = match &primary_err {
+            CherryPickSingleError::SaveFailed(msg) | CherryPickSingleError::LoadObject(msg) => {
+                msg.clone()
+            }
+            other => format!("{other:?}"),
+        };
+        if !report.errors.is_empty() {
+            tracing::error!("cherry-pick rollback failed after '{primary_detail}': {detail}");
+        } else {
+            tracing::warn!(
+                "cherry-pick rollback preserved concurrent changes after '{primary_detail}': {detail}"
+            );
+        }
+        CherryPickSingleError::SaveFailed(format!("{primary_detail}; {detail}"))
+    }
+
+    fn rollback_with_wt_lock(
+        mut self,
+        primary_err: CherryPickSingleError,
+        wt_lock: &WorktreeTxLock,
+    ) -> CherryPickSingleError {
+        let report = self.perform_rollback_with_wt_lock(Some(wt_lock));
+        Self::format_rollback_error(report, primary_err)
+    }
+
+    fn rollback(mut self, primary_err: CherryPickSingleError) -> CherryPickSingleError {
+        let report = self.perform_rollback();
+        Self::format_rollback_error(report, primary_err)
+    }
+}
+
+impl Drop for WorktreeIndexRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let report = self.perform_rollback();
+            if !report.errors.is_empty() {
+                tracing::error!(
+                    "cherry-pick guard drop rollback failed: {}",
+                    report.errors.join("; ")
+                );
+            }
+            if !report.warnings.is_empty() {
+                tracing::warn!(
+                    "cherry-pick guard drop rollback preserved concurrent changes: {}",
+                    report.warnings.join("; ")
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_index_and_worktree_with_snapshot_locked<'a>(
+    root: &'a PinnedWorktreeRoot,
+    current_index: &'a Index,
+    loaded_index_sha256: Option<[u8; 32]>,
+    new_index: &Index,
+    index_file: &'a Path,
+    delta: &CherryPickWorktreeDelta,
+    rendered_conflicts: &[RenderedConflictFile],
+    snapshot: CherryPickWorktreeSnapshot,
+    wt_lock: &WorktreeTxLock,
+) -> Result<WorktreeIndexRollbackGuard<'a>, CherryPickSingleError> {
+    let lock = crate::utils::index_tx::acquire_lock(index_file)
+        .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to lock index: {e}")))?;
+    let git_index_lock = crate::utils::index_tx::acquire_git_index_lock(index_file)
+        .map_err(|e| CherryPickSingleError::SaveFailed(e.to_string()))?;
+    let pre_index_sha256 =
+        hash_file_nofollow_bounded(index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!("failed to hash existing index: {e}"))
+            })?;
+    if pre_index_sha256 != loaded_index_sha256 {
+        return Err(CherryPickSingleError::SaveFailed(
+            "index changed concurrently before cherry-pick could publish; refusing to overwrite newer staged state"
+                .to_string(),
+        ));
+    }
+    let candidate_index_sha256 =
+        compute_serialized_index_sha256(new_index, index_file).map_err(|e| {
+            CherryPickSingleError::SaveFailed(format!("failed to prepare candidate index: {e}"))
+        })?;
+
+    let published_index_sha256 = match crate::utils::index_tx::publish_with_git_lock_locked_detailed(
+        &lock,
+        &git_index_lock,
+        new_index,
+        index_file,
+        &[],
+    ) {
+        Ok(_) => verify_published_index_hash(
+            hash_file_nofollow_bounded(index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES),
+            candidate_index_sha256,
+        )
+        .map_err(CherryPickSingleError::SaveFailed)?,
+        Err(pub_err) => {
+            let was_after_replace = matches!(
+                pub_err,
+                crate::utils::index_tx::LockedPublishError::AfterReplace(_)
+            );
+            let disk_sha256 = hash_file_nofollow_bounded(
+                index_file,
+                crate::utils::index_tx::MAX_INDEX_LOAD_BYTES,
+            );
+            let replaced_on_disk = match &disk_sha256 {
+                Ok(Some(hash)) => {
+                    (*hash == candidate_index_sha256 && Some(*hash) != pre_index_sha256)
+                        || (was_after_replace && Some(*hash) != pre_index_sha256)
+                }
+                Ok(None) => false,
+                Err(_) => was_after_replace,
+            };
+            let primary_err = pub_err.into_inner();
+            if replaced_on_disk
+                && let Err(rb_err) = rollback_index_locked(
+                    &lock,
+                    &git_index_lock,
+                    current_index,
+                    index_file,
+                    pre_index_sha256,
+                )
+            {
+                return Err(CherryPickSingleError::SaveFailed(format!(
+                    "failed to save index: {primary_err}; index rollback failed: {rb_err}"
+                )));
+            }
+            return Err(CherryPickSingleError::SaveFailed(format!(
+                "failed to save index: {primary_err}"
+            )));
+        }
+    };
+    drop(git_index_lock);
+    drop(lock);
+
+    let mut guard = WorktreeIndexRollbackGuard {
+        root,
+        current_index,
+        index_file,
+        pre_index_sha256,
+        published_index_sha256,
+        snapshot,
+        created_dirs: Vec::new(),
+        applied_expectations: HashMap::new(),
+        armed: true,
+    };
+
+    race_worktree_before_apply_failpoint();
+
+    let apply_result: Result<(), CherryPickSingleError> = (|| {
+        reset_workdir_tracked_only(
+            guard.root,
+            new_index,
+            delta,
+            &guard.snapshot,
+            &mut guard.created_dirs,
+            &mut guard.applied_expectations,
+        )?;
+        for rendered in rendered_conflicts {
+            apply_conditional_write_file(
+                guard.root,
+                &rendered.path,
+                &rendered.content,
+                rendered.executable,
+                &guard.snapshot,
+                &mut guard.created_dirs,
+                &mut guard.applied_expectations,
+                "conflict markers",
+            )?;
+        }
+        Ok(())
+    })();
+
+    if let Err(primary_err) = apply_result {
+        return Err(guard.rollback_with_wt_lock(primary_err, wt_lock));
+    }
+
+    Ok(guard)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn apply_index_and_worktree_with_snapshot<'a>(
+    root: &'a PinnedWorktreeRoot,
+    current_index: &'a Index,
+    loaded_index_sha256: Option<[u8; 32]>,
+    new_index: &Index,
+    index_file: &'a Path,
+    delta: &CherryPickWorktreeDelta,
+    rendered_conflicts: &[RenderedConflictFile],
+    snapshot: CherryPickWorktreeSnapshot,
+) -> Result<WorktreeIndexRollbackGuard<'a>, CherryPickSingleError> {
+    race_before_index_publish_failpoint(index_file);
+    let wt_lock = acquire_worktree_tx_lock(index_file)
+        .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to lock worktree: {e}")))?;
+    apply_index_and_worktree_with_snapshot_locked(
+        root,
+        current_index,
+        loaded_index_sha256,
+        new_index,
+        index_file,
+        delta,
+        rendered_conflicts,
+        snapshot,
+        &wt_lock,
+    )
+}
+
+/// Re-verify under `WorktreeTxLock` immediately after capturing `snapshot` that
+/// no untracked file/symlink appeared between preflight and snapshot capture,
+/// and invoke the caller's dirty-tracked verifier so any edit arriving before
+/// snapshot capture is rejected before index publication.
+fn verify_snapshot_clean_after_capture(
+    snapshot: &CherryPickWorktreeSnapshot,
+    current_index: &Index,
+    delta: &CherryPickWorktreeDelta,
+) -> Result<(), CherryPickSingleError> {
+    for entry in &snapshot.entries {
+        let path_str = path_to_utf8(&entry.rel_path)?;
+        let is_tracked_stage0 = current_index.get(path_str, 0).is_some();
+        if !is_tracked_stage0 {
+            match &entry.kind {
+                WorktreeSnapshotKind::Missing => {}
+                WorktreeSnapshotKind::Directory => {
+                    let has_removed_child = delta.removed_paths.iter().any(|removed| {
+                        removed.starts_with(&entry.rel_path) && removed != &entry.rel_path
+                    });
+                    if !has_removed_child {
+                        return Err(CherryPickSingleError::UntrackedOverwrite(
+                            entry.rel_path.display().to_string(),
+                        ));
+                    }
+                }
+                WorktreeSnapshotKind::File { .. } | WorktreeSnapshotKind::Symlink { .. } => {
+                    return Err(CherryPickSingleError::UntrackedOverwrite(
+                        entry.rel_path.display().to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Atomically publish `new_index` (only when `.libra/index` still matches
+/// `loaded_index_sha256`), synchronize ONLY the affected tracked worktree
+/// paths (`delta`) under `<gitdir>/worktree-tx.lock` using kernel-atomic
+/// conditional primitives against the captured snapshot, and write any
+/// pre-rendered conflict-marker files through `root` (pinned no-follow on
+/// Unix), returning an armed [`WorktreeIndexRollbackGuard`] so callers can
+/// also roll back both worktree and index if a subsequent ref or sequence
+/// update fails before HEAD moves.
+#[allow(clippy::too_many_arguments)]
+fn apply_index_and_worktree_with_rollback_guard_verified<'a, F>(
+    root: &'a PinnedWorktreeRoot,
+    current_index: &'a Index,
+    loaded_index_sha256: Option<[u8; 32]>,
+    new_index: &Index,
+    index_file: &'a Path,
+    delta: &CherryPickWorktreeDelta,
+    rendered_conflicts: &[RenderedConflictFile],
+    recheck_dirty: F,
+) -> Result<WorktreeIndexRollbackGuard<'a>, CherryPickSingleError>
+where
+    F: FnOnce() -> Result<(), CherryPickSingleError>,
+{
+    race_before_index_publish_failpoint(index_file);
+    let wt_lock = acquire_worktree_tx_lock(index_file)
+        .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to lock worktree: {e}")))?;
+    let snapshot = CherryPickWorktreeSnapshot::capture(root, delta)?;
+    verify_snapshot_clean_after_capture(&snapshot, current_index, delta)?;
+    recheck_dirty()?;
+    apply_index_and_worktree_with_snapshot_locked(
+        root,
+        current_index,
+        loaded_index_sha256,
+        new_index,
+        index_file,
+        delta,
+        rendered_conflicts,
+        snapshot,
+        &wt_lock,
+    )
+}
+
+/// Atomically publish `new_index` (only when `.libra/index` still matches
+/// `loaded_index_sha256`), synchronize ONLY the affected tracked worktree
+/// paths (`delta`), and write any pre-rendered conflict-marker files through
+/// `root` (pinned no-follow on Unix), committing immediately when no
+/// subsequent ref update needs rollback protection.
+#[allow(clippy::too_many_arguments)]
+fn publish_index_and_apply_worktree_verified<F>(
+    root: &PinnedWorktreeRoot,
+    current_index: &Index,
+    loaded_index_sha256: Option<[u8; 32]>,
+    new_index: &Index,
+    index_file: &Path,
+    delta: &CherryPickWorktreeDelta,
+    rendered_conflicts: &[RenderedConflictFile],
+    recheck_dirty: F,
+) -> Result<(), CherryPickSingleError>
+where
+    F: FnOnce() -> Result<(), CherryPickSingleError>,
+{
+    let mut guard = apply_index_and_worktree_with_rollback_guard_verified(
+        root,
+        current_index,
+        loaded_index_sha256,
+        new_index,
+        index_file,
+        delta,
+        rendered_conflicts,
+        recheck_dirty,
+    )?;
+    guard.disarm();
+    Ok(())
+}
+
+/// Pre-render Git-style conflict markers for a divergent path in memory.
 ///
 /// When both sides and the base are UTF-8 text, this delegates to the shared
-/// line-level renderer ([`merge::render_line_level_conflict`]) so the conflict
-/// markers enclose only the diverging hunks, matching Git. A delete/modify
-/// conflict (one side absent) or binary content falls back to a whole-file
-/// presentation — ours between `<<<<<<< HEAD` and `=======`, theirs up to
-/// `>>>>>>> <short-source>`.
-fn write_conflict_markers_file(
+/// line-level renderer ([`merge::render_line_level_conflict_labeled`]) so the
+/// conflict markers enclose only the diverging hunks, matching Git. A
+/// delete/modify conflict (one side absent) or binary content falls back to a
+/// whole-file presentation — ours between `<<<<<<< HEAD` and `=======`, theirs
+/// up to `>>>>>>> <short-source>`.
+#[allow(clippy::too_many_arguments)]
+fn render_conflict_markers_file(
+    candidate_index: &Index,
     path: &Path,
     ours_hash: &Option<ObjectHash>,
     their_hash: &Option<ObjectHash>,
@@ -3188,7 +7881,7 @@ fn write_conflict_markers_file(
     labels: &merge::GitConflictLabels,
     conflict_style: merge::ConflictStyle,
     driver: merge::BuiltinMergeDriver,
-) -> Result<(), CherryPickSingleError> {
+) -> Result<RenderedConflictFile, CherryPickSingleError> {
     fn side_bytes(hash: &Option<ObjectHash>) -> Result<Option<Vec<u8>>, CherryPickSingleError> {
         Ok(match hash {
             Some(h) => Some(git_internal::internal::object::blob::Blob::load(h)?.data),
@@ -3240,34 +7933,23 @@ fn write_conflict_markers_file(
         }
     };
 
-    let target = util::working_dir().join(path);
-    let executable = index_entry_executable(path);
-    crate::utils::worktree_blob::write_worktree_blob(&target, &content, executable).map_err(
-        |e| {
-            CherryPickSingleError::SaveFailed(format!(
-                "failed to write conflict markers to '{}': {e}",
-                target.display()
-            ))
-        },
-    )?;
-    Ok(())
+    Ok(RenderedConflictFile {
+        path: path.to_path_buf(),
+        content,
+        executable: index_entry_executable_in(candidate_index, path),
+    })
 }
 
 /// Executable bit of the index entry for `path` (stage 2, else 3/0), used by
 /// conflict-marker materialization (ADR-FM-02/03).
-fn index_entry_executable(path: &Path) -> bool {
+fn index_entry_executable_in(index: &Index, path: &Path) -> bool {
     let Some(name) = path.to_str() else {
         return false;
     };
-    Index::load(crate::utils::path::index())
-        .ok()
-        .and_then(|index| {
-            [2u8, 3, 0]
-                .iter()
-                .find_map(|stage| index.get(name, *stage))
-                .map(|entry| entry.mode & 0o111 != 0)
-        })
-        .unwrap_or(false)
+    [2u8, 3, 0]
+        .iter()
+        .find_map(|stage| index.get(name, *stage))
+        .is_some_and(|entry| entry.mode & 0o111 != 0)
 }
 
 /// Whole-file conflict presentation, used when a line-level merge does not apply
@@ -3287,91 +7969,391 @@ fn whole_file_conflict(ours: &[u8], theirs: &[u8], short_src: &str) -> Vec<u8> {
 /// shared builder handles intermediate directories the old per-command builder
 /// dropped).
 fn create_tree_from_index(index: &Index) -> Result<ObjectHash, CherryPickSingleError> {
+    validate_index_paths(index)?;
     tree_plumbing::write_tree_from_index(index)
         .map_err(|e| CherryPickSingleError::SaveFailed(e.to_string()))
 }
 
-/// Refuse a pick that would overwrite an untracked working tree file. Callers
-/// run this before saving the new index, so the refusal writes nothing
-/// (ADR-HF-04 U8-U10; Git: "The following untracked working tree files would be
-/// overwritten by merge").
+/// Refuse a pick that would overwrite an untracked working tree file or
+/// traverse/clobber an untracked/ignored symlink standing in the way of any
+/// affected path (written, conflicted, or removed). Callers run this before
+/// saving the new index, so the refusal writes nothing (ADR-HF-04 U8-U10).
 fn ensure_no_untracked_overwrite(
+    root: &PinnedWorktreeRoot,
     current_index: &Index,
     new_index: &Index,
+    delta: &CherryPickWorktreeDelta,
 ) -> Result<(), CherryPickSingleError> {
-    let untracked_paths = worktree::untracked_workdir_paths(current_index).map_err(|e| {
-        CherryPickSingleError::LoadObject(format!("failed to inspect untracked files: {e}"))
-    })?;
-    match worktree::untracked_overwrite_path(&untracked_paths, new_index) {
-        Some(path) => Err(CherryPickSingleError::UntrackedOverwrite(
-            path.display().to_string(),
-        )),
-        None => Ok(()),
-    }
-}
-
-/// Sync the worktree to `new_index`. Callers have already run
-/// [`ensure_no_untracked_overwrite`] before saving `new_index`.
-fn reset_workdir_tracked_only(
-    current_index: &Index,
-    new_index: &Index,
-) -> Result<(), CherryPickSingleError> {
-    let workdir = util::working_dir();
-    let new_tracked_paths: HashSet<_> = new_index.tracked_files().into_iter().collect();
-
-    for path_buf in current_index.tracked_files() {
-        if !new_tracked_paths.contains(&path_buf) {
-            // A submodule directory is not Libra's to unlink, and a gitlink can
-            // only leave the index through a decision the ADR-MG-01 guard has
-            // already refused.
-            if is_gitlink_entry(current_index, path_to_utf8(&path_buf)?) {
-                continue;
+    // Pass 1: inspect every ancestor and target of every affected path without
+    // following symlinks. This catches ignored or untracked symlinked parent
+    // directories (`dir -> /outside`) and symlink leaves before untracked
+    // scanning or any write/unlink can touch them.
+    for rel_path in &delta.affected_paths {
+        let is_written = delta.written_stage0_paths.contains(rel_path)
+            || delta.conflict_paths.contains(rel_path);
+        let mut all_ancestors_dirs = true;
+        for anc in strict_ancestors(rel_path) {
+            match root.inspect_nofollow(&anc) {
+                Ok(PinnedEntryKind::Directory) => {}
+                Ok(PinnedEntryKind::Missing) => {
+                    all_ancestors_dirs = false;
+                    break;
+                }
+                Ok(PinnedEntryKind::Symlink) => {
+                    // Only permit a tracked symlink in `current_index` that
+                    // this cherry-pick itself is removing to make room for a
+                    // written path beneath it.
+                    let tracked_symlink_being_replaced = is_written
+                        && delta.removed_paths.contains(&anc)
+                        && anc
+                            .to_str()
+                            .and_then(|s| current_index.get(s, 0))
+                            .is_some_and(|e| e.mode & 0o170000 == 0o120000);
+                    if tracked_symlink_being_replaced {
+                        all_ancestors_dirs = false;
+                        break;
+                    }
+                    return Err(CherryPickSingleError::UntrackedOverwrite(
+                        anc.display().to_string(),
+                    ));
+                }
+                Ok(PinnedEntryKind::RegularFile { .. } | PinnedEntryKind::Other) => {
+                    all_ancestors_dirs = false;
+                    break;
+                }
+                Err(err) => {
+                    return Err(CherryPickSingleError::LoadObject(format!(
+                        "failed to inspect '{}': {err}",
+                        anc.display()
+                    )));
+                }
             }
-            let full_path = workdir.join(path_buf);
-            if full_path.exists() {
-                fs::remove_file(&full_path).map_err(|e| {
-                    CherryPickSingleError::SaveFailed(format!(
-                        "failed to remove file '{}': {e}",
-                        full_path.display()
-                    ))
-                })?;
+        }
+        if all_ancestors_dirs {
+            match root.inspect_nofollow(rel_path) {
+                Ok(PinnedEntryKind::Symlink) => {
+                    let path_str = path_to_utf8(rel_path)?;
+                    if !worktree::index_has_any_stage(current_index, path_str) {
+                        return Err(CherryPickSingleError::UntrackedOverwrite(
+                            rel_path.display().to_string(),
+                        ));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return Err(CherryPickSingleError::LoadObject(format!(
+                        "failed to inspect '{}': {err}",
+                        rel_path.display()
+                    )));
+                }
             }
         }
     }
 
-    for path_buf in new_index.tracked_files() {
-        let path_str = path_to_utf8(&path_buf)?;
-        if let Some(entry) = new_index.get(path_str, 0) {
-            // A gitlink names a SUBMODULE's commit, which is not an object of
-            // this repository — loading it as a blob would panic — and Libra
-            // materializes no submodule working tree. The pointer stays an
-            // index/tree fact only (ADR-MG-01).
-            if is_submodule_index_mode(entry.mode) {
-                continue;
+    // Pass 2: standard untracked-file overwrite check across stage-0 entries
+    // and conflicted paths.
+    let untracked_paths = worktree::untracked_workdir_paths(current_index).map_err(|e| {
+        CherryPickSingleError::LoadObject(format!("failed to inspect untracked files: {e}"))
+    })?;
+    if let Some(path) = worktree::untracked_overwrite_path(&untracked_paths, new_index) {
+        return Err(CherryPickSingleError::UntrackedOverwrite(
+            path.display().to_string(),
+        ));
+    }
+    for untracked_path in &untracked_paths {
+        for conflict_path in &delta.conflict_paths {
+            if worktree::paths_conflict(untracked_path, conflict_path) {
+                return Err(CherryPickSingleError::UntrackedOverwrite(
+                    untracked_path.display().to_string(),
+                ));
             }
-            let blob = git_internal::internal::object::blob::Blob::load(&entry.hash)?;
-            let target_path = workdir.join(path_str);
-            if entry.mode & 0o170000 == 0o120000 {
-                crate::utils::worktree_blob::write_worktree_symlink(&target_path, &blob.data)
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a cherry-pick BEFORE mutating the index or worktree when any dirty
+/// tracked working-tree path (unstaged modification or deletion) overlaps the
+/// exact set of paths modified, added, removed, or conflicted by the pick.
+/// Unstaged edits to unrelated tracked files are allowed and left untouched.
+fn ensure_no_dirty_tracked_overwrite(
+    current_index: &Index,
+    delta: &CherryPickWorktreeDelta,
+) -> Result<(), CherryPickSingleError> {
+    if delta.affected_paths.is_empty() || current_index.tracked_files().is_empty() {
+        return Ok(());
+    }
+    let unstaged = crate::command::status::changes_to_be_staged().map_err(|e| {
+        CherryPickSingleError::LoadObject(format!(
+            "failed to inspect local working-tree changes: {e}"
+        ))
+    })?;
+    let mut overlapping: BTreeSet<String> = BTreeSet::new();
+    for dirty_path in unstaged.modified.iter().chain(unstaged.deleted.iter()) {
+        if delta
+            .affected_paths
+            .iter()
+            .any(|affected| worktree::paths_conflict(dirty_path, affected))
+        {
+            overlapping.insert(dirty_path.display().to_string());
+        }
+    }
+    if !overlapping.is_empty() {
+        return Err(CherryPickSingleError::LocalChangesOverlap(
+            overlapping.into_iter().collect(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_conditional_write_file(
+    root: &PinnedWorktreeRoot,
+    rel_path: &Path,
+    content: &[u8],
+    executable: bool,
+    snapshot: &CherryPickWorktreeSnapshot,
+    created_dirs: &mut Vec<PathBuf>,
+    applied_expectations: &mut HashMap<PathBuf, AppliedPathExpectation>,
+    label: &str,
+) -> Result<(), CherryPickSingleError> {
+    let snapshot_entry = snapshot.entry_for(rel_path).ok_or_else(|| {
+        CherryPickSingleError::SaveFailed(format!(
+            "missing worktree snapshot entry for '{}'; refusing unconditional write",
+            rel_path.display()
+        ))
+    })?;
+    let outcome = match snapshot_entry.kind.pre_apply_expectation() {
+        None => root
+            .write_file_atomic_noreplace(
+                rel_path,
+                content,
+                executable,
+                &snapshot.preexisting_dirs,
+                created_dirs,
+            )
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!(
+                    "failed to write {label} '{}': {e}",
+                    rel_path.display()
+                ))
+            })?,
+        Some(pre_exp) => root
+            .exchange_write_file_conditional(rel_path, content, executable, &pre_exp)
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!(
+                    "failed to write {label} '{}': {e}",
+                    rel_path.display()
+                ))
+            })?,
+    };
+    match outcome {
+        ConditionalApplyWriteResult::Applied(applied_identity) => {
+            applied_expectations.insert(
+                rel_path.to_path_buf(),
+                AppliedPathExpectation::RegularFile {
+                    sha256: hash_bytes_sha256(content),
+                    len: content.len() as u64,
+                    applied_identity,
+                },
+            );
+            Ok(())
+        }
+        ConditionalApplyWriteResult::ConcurrentConflict => {
+            let reason = match snapshot_entry.kind {
+                WorktreeSnapshotKind::Missing | WorktreeSnapshotKind::Directory => {
+                    format!(
+                        "refusing to overwrite concurrently created path '{}'",
+                        rel_path.display()
+                    )
+                }
+                WorktreeSnapshotKind::File { .. } | WorktreeSnapshotKind::Symlink { .. } => {
+                    format!(
+                        "refusing to overwrite concurrently modified path '{}'",
+                        rel_path.display()
+                    )
+                }
+            };
+            Err(CherryPickSingleError::SaveFailed(reason))
+        }
+    }
+}
+
+fn apply_conditional_write_symlink(
+    root: &PinnedWorktreeRoot,
+    rel_path: &Path,
+    target: &[u8],
+    snapshot: &CherryPickWorktreeSnapshot,
+    created_dirs: &mut Vec<PathBuf>,
+    applied_expectations: &mut HashMap<PathBuf, AppliedPathExpectation>,
+) -> Result<(), CherryPickSingleError> {
+    let snapshot_entry = snapshot.entry_for(rel_path).ok_or_else(|| {
+        CherryPickSingleError::SaveFailed(format!(
+            "missing worktree snapshot entry for '{}'; refusing unconditional symlink write",
+            rel_path.display()
+        ))
+    })?;
+    let outcome = match snapshot_entry.kind.pre_apply_expectation() {
+        None => root
+            .write_symlink_atomic_noreplace(
+                rel_path,
+                target,
+                &snapshot.preexisting_dirs,
+                created_dirs,
+            )
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!(
+                    "failed to write symlink '{}': {e}",
+                    rel_path.display()
+                ))
+            })?,
+        Some(pre_exp) => root
+            .exchange_write_symlink_conditional(rel_path, target, &pre_exp)
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!(
+                    "failed to write symlink '{}': {e}",
+                    rel_path.display()
+                ))
+            })?,
+    };
+    match outcome {
+        ConditionalApplyWriteResult::Applied(applied_identity) => {
+            applied_expectations.insert(
+                rel_path.to_path_buf(),
+                AppliedPathExpectation::Symlink {
+                    target: symlink_target_pathbuf(target),
+                    applied_identity,
+                },
+            );
+            Ok(())
+        }
+        ConditionalApplyWriteResult::ConcurrentConflict => {
+            let reason = match snapshot_entry.kind {
+                WorktreeSnapshotKind::Missing | WorktreeSnapshotKind::Directory => {
+                    format!(
+                        "refusing to overwrite concurrently created path '{}'",
+                        rel_path.display()
+                    )
+                }
+                WorktreeSnapshotKind::File { .. } | WorktreeSnapshotKind::Symlink { .. } => {
+                    format!(
+                        "refusing to overwrite concurrently modified path '{}'",
+                        rel_path.display()
+                    )
+                }
+            };
+            Err(CherryPickSingleError::SaveFailed(reason))
+        }
+    }
+}
+
+/// Sync ONLY the affected worktree paths in `delta` through the pinned
+/// worktree root using kernel-atomic conditional primitives verified against
+/// `snapshot`, recording an [`AppliedPathExpectation`] for every mutated path
+/// so rollback only reverts untouched cherry-pick writes. Unchanged tracked
+/// files are never touched, and concurrent creations or edits are preserved
+/// intact with zero data loss.
+fn reset_workdir_tracked_only(
+    root: &PinnedWorktreeRoot,
+    new_index: &Index,
+    delta: &CherryPickWorktreeDelta,
+    snapshot: &CherryPickWorktreeSnapshot,
+    created_dirs: &mut Vec<PathBuf>,
+    applied_expectations: &mut HashMap<PathBuf, AppliedPathExpectation>,
+) -> Result<(), CherryPickSingleError> {
+    // Pass 1: conditionally remove tracked paths deepest-first (and prune empty
+    // parent dirs freed by those removals so directory->file replacements succeed).
+    let mut removed: Vec<&PathBuf> = delta.removed_paths.iter().collect();
+    removed.sort_by_key(|p| Reverse(p.components().count()));
+    for rel_path in removed {
+        let snapshot_entry = snapshot.entry_for(rel_path).ok_or_else(|| {
+            CherryPickSingleError::SaveFailed(format!(
+                "missing worktree snapshot entry for '{}'; refusing unconditional removal",
+                rel_path.display()
+            ))
+        })?;
+        match snapshot_entry.kind.pre_apply_expectation() {
+            None => match &snapshot_entry.kind {
+                WorktreeSnapshotKind::Missing => match root.inspect_nofollow(rel_path) {
+                    Ok(PinnedEntryKind::Missing) => {}
+                    Ok(_) => {
+                        return Err(CherryPickSingleError::SaveFailed(format!(
+                            "refusing to remove concurrently created path '{}'",
+                            rel_path.display()
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(CherryPickSingleError::SaveFailed(format!(
+                            "failed to inspect '{}': {e}",
+                            rel_path.display()
+                        )));
+                    }
+                },
+                WorktreeSnapshotKind::Directory => {
+                    return Err(CherryPickSingleError::SaveFailed(format!(
+                        "refusing to remove directory at tracked path '{}'",
+                        rel_path.display()
+                    )));
+                }
+                WorktreeSnapshotKind::File { .. } | WorktreeSnapshotKind::Symlink { .. } => {}
+            },
+            Some(pre_exp) => {
+                match root
+                    .quarantine_remove_conditional(rel_path, &pre_exp)
                     .map_err(|e| {
                         CherryPickSingleError::SaveFailed(format!(
-                            "failed to write symlink '{}': {e}",
-                            target_path.display()
+                            "failed to remove file '{}': {e}",
+                            rel_path.display()
                         ))
-                    })?;
-            } else {
-                crate::utils::worktree_blob::write_worktree_blob(
-                    &target_path,
-                    &blob.data,
-                    entry.mode & 0o111 != 0,
-                )
-                .map_err(|e| {
-                    CherryPickSingleError::SaveFailed(format!(
-                        "failed to write file '{}': {e}",
-                        target_path.display()
-                    ))
-                })?;
+                    })? {
+                    AtomicRollbackResult::Reverted => {
+                        applied_expectations
+                            .insert(rel_path.clone(), AppliedPathExpectation::Removed);
+                        root.prune_empty_ancestors(rel_path);
+                    }
+                    AtomicRollbackResult::PreservedConcurrent => {
+                        return Err(CherryPickSingleError::SaveFailed(format!(
+                            "refusing to remove concurrently modified path '{}'",
+                            rel_path.display()
+                        )));
+                    }
+                }
             }
+        }
+    }
+
+    // Pass 2: materialize ONLY stage-0 entries that were added or changed using
+    // kernel-atomic `noreplace` (for `Missing`/`Directory`) or `RENAME_EXCHANGE`
+    // against `snapshot` (for existing files/symlinks).
+    for rel_path in &delta.written_stage0_paths {
+        let path_str = path_to_utf8(rel_path)?;
+        let Some(entry) = new_index.get(path_str, 0) else {
+            continue;
+        };
+        if is_submodule_index_mode(entry.mode) {
+            continue;
+        }
+        let blob = git_internal::internal::object::blob::Blob::load(&entry.hash)?;
+        if entry.mode & 0o170000 == 0o120000 {
+            apply_conditional_write_symlink(
+                root,
+                rel_path,
+                &blob.data,
+                snapshot,
+                created_dirs,
+                applied_expectations,
+            )?;
+        } else {
+            apply_conditional_write_file(
+                root,
+                rel_path,
+                &blob.data,
+                entry.mode & 0o111 != 0,
+                snapshot,
+                created_dirs,
+                applied_expectations,
+                "file",
+            )?;
         }
     }
     Ok(())
@@ -3382,38 +8364,177 @@ fn is_submodule_index_mode(mode: u32) -> bool {
     mode & 0o170000 == 0o160000
 }
 
-/// Whether `path` is recorded at stage 0 of `index` as a gitlink.
-fn is_gitlink_entry(index: &Index, path: &str) -> bool {
-    index
-        .get(path, 0)
-        .is_some_and(|entry| is_submodule_index_mode(entry.mode))
-}
-
 fn path_to_utf8(path: &Path) -> Result<&str, CherryPickSingleError> {
     path.to_str().ok_or_else(|| {
         CherryPickSingleError::LoadObject(format!("invalid path encoding: {}", path.display()))
     })
 }
 
-fn load_index_or_empty(index_file: &Path) -> Result<Index, String> {
-    if index_file.exists() {
-        Index::load(index_file).map_err(|e| e.to_string())
-    } else {
-        Ok(Index::new())
+fn open_index_nofollow_for_read(index_file: &Path) -> Result<Option<fs::File>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(index_file)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(format!(
+                    "refusing to read symbolic-link index '{}': symbolic-link index file is not supported",
+                    index_file.display()
+                ));
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        let meta = file.metadata().map_err(|err| err.to_string())?;
+        if !meta.is_file() {
+            return Err(format!(
+                "refusing to read non-regular index '{}': index path is not a regular file",
+                index_file.display()
+            ));
+        }
+        if meta.len() > crate::utils::index_tx::MAX_INDEX_LOAD_BYTES {
+            return Err(format!(
+                "refusing to read oversized index '{}': index file exceeds maximum size limit ({} bytes)",
+                index_file.display(),
+                crate::utils::index_tx::MAX_INDEX_LOAD_BYTES
+            ));
+        }
+        // SAFETY: `file` is a valid open regular-file descriptor owned by us;
+        // clearing `O_NONBLOCK` restores synchronous read semantics.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        if flags & libc::O_NONBLOCK != 0 {
+            // SAFETY: `file` is a valid open descriptor owned by us.
+            let rc =
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error().to_string());
+            }
+        }
+        Ok(Some(file))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(index_file)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.to_string()),
+        };
+        let meta = file.metadata().map_err(|err| err.to_string())?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "refusing to read symbolic-link index '{}': symbolic-link index file is not supported",
+                index_file.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!(
+                "refusing to read non-regular index '{}': index path is not a regular file",
+                index_file.display()
+            ));
+        }
+        if meta.len() > crate::utils::index_tx::MAX_INDEX_LOAD_BYTES {
+            return Err(format!(
+                "refusing to read oversized index '{}': index file exceeds maximum size limit ({} bytes)",
+                index_file.display(),
+                crate::utils::index_tx::MAX_INDEX_LOAD_BYTES
+            ));
+        }
+        Ok(Some(file))
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = index_file;
+        Err("safe no-follow index loading is unsupported on this platform".to_string())
     }
 }
 
-fn prune_empty_parents(path: &Path, workdir: &Path) {
-    let mut current = path.parent();
-    while let Some(dir) = current {
-        if dir == workdir || !dir.starts_with(workdir) {
+/// Stream an already-opened regular index file into a private temporary file
+/// while computing its exact raw-file SHA-256 under [`MAX_INDEX_LOAD_BYTES`].
+fn copy_and_hash_index_to_tempfile(
+    file: &mut fs::File,
+    index_file: &Path,
+) -> Result<(tempfile::NamedTempFile, [u8; 32]), String> {
+    use std::io::{Read as _, Write as _};
+
+    use sha2::Digest as _;
+
+    let max_bytes = crate::utils::index_tx::MAX_INDEX_LOAD_BYTES;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".libra-cp-idxload-")
+        .tempfile()
+        .map_err(|err| err.to_string())?;
+    let mut hasher = sha2::Sha256::new();
+    let mut total = 0u64;
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = read_full_chunk(&mut limited, &mut buf).map_err(|err| err.to_string())?;
+        if n == 0 {
             break;
         }
-        if fs::remove_dir(dir).is_err() {
-            break;
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(format!(
+                "refusing to read oversized index '{}': index file exceeds maximum size limit ({max_bytes} bytes)",
+                index_file.display()
+            ));
         }
-        current = dir.parent();
+        hasher.update(&buf[..n]);
+        tmp.write_all(&buf[..n]).map_err(|err| err.to_string())?;
     }
+    tmp.flush().map_err(|err| err.to_string())?;
+    Ok((tmp, hasher.finalize().into()))
+}
+
+/// Open `index_file` ONCE (`O_NOFOLLOW | O_NONBLOCK`), hash its exact raw
+/// bytes while copying bounded bytes into a private temp file, and parse
+/// [`Index`] from those exact bytes. Returns `(Index::new(), None)` when
+/// `index_file` does not exist.
+fn load_index_with_baseline_sha256(index_file: &Path) -> Result<(Index, Option<[u8; 32]>), String> {
+    let Some(mut file) = open_index_nofollow_for_read(index_file)? else {
+        return Ok((Index::new(), None));
+    };
+    let (tmp, sha256) = copy_and_hash_index_to_tempfile(&mut file, index_file)?;
+    let index = Index::load(tmp.path()).map_err(|err| err.to_string())?;
+    Ok((index, Some(sha256)))
+}
+
+/// Like [`load_index_with_baseline_sha256`], returning two independent [`Index`]
+/// instances parsed from the exact same single-open raw bytes so the baseline
+/// and working candidate cannot diverge on concurrent writes.
+fn load_index_pair_with_baseline_sha256(
+    index_file: &Path,
+) -> Result<(Index, Index, Option<[u8; 32]>), String> {
+    let Some(mut file) = open_index_nofollow_for_read(index_file)? else {
+        return Ok((Index::new(), Index::new(), None));
+    };
+    let (tmp, sha256) = copy_and_hash_index_to_tempfile(&mut file, index_file)?;
+    let baseline = Index::load(tmp.path()).map_err(|err| err.to_string())?;
+    let working = Index::load(tmp.path()).map_err(|err| err.to_string())?;
+    Ok((baseline, working, Some(sha256)))
+}
+
+fn load_index_or_empty(index_file: &Path) -> Result<Index, String> {
+    load_index_with_baseline_sha256(index_file).map(|(index, _)| index)
 }
 
 /// Restore the index and tracked/conflicted worktree entries to the canonical
@@ -3422,33 +8543,37 @@ fn reset_unborn_index_and_worktree() -> Result<(), CherryPickError> {
     let index_file = path::index();
     let index = load_index_or_empty(&index_file)
         .map_err(|e| CherryPickError::LoadObject(format!("failed to load index: {e}")))?;
+    validate_index_paths(&index).map_err(|e| map_single_error(e, ""))?;
     let workdir = util::working_dir();
-    let mut tracked_paths: HashSet<String> = HashSet::new();
+    let root = PinnedWorktreeRoot::open_for_repo(&workdir, &util::storage_path())
+        .map_err(|e| map_single_error(e, ""))?;
+    let mut tracked_paths: BTreeSet<PathBuf> = BTreeSet::new();
     for stage in 0..=3u8 {
         for entry in index.tracked_entries(stage) {
             if !is_submodule_index_mode(entry.mode) {
-                tracked_paths.insert(entry.name.clone());
+                tracked_paths.insert(PathBuf::from(&entry.name));
             }
         }
     }
-    for rel in tracked_paths {
-        let full = workdir.join(&rel);
-        match fs::symlink_metadata(&full) {
-            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
-                fs::remove_file(&full).map_err(|e| {
+    let mut sorted_paths: Vec<PathBuf> = tracked_paths.into_iter().collect();
+    sorted_paths.sort_by_key(|p| Reverse(p.components().count()));
+    for rel in &sorted_paths {
+        match root.inspect_nofollow(rel) {
+            Ok(PinnedEntryKind::RegularFile { .. } | PinnedEntryKind::Symlink) => {
+                if root.unlink_file(rel).map_err(|e| {
                     CherryPickError::SaveFailed(format!(
                         "failed to remove '{}' while resetting unborn cherry-pick: {e}",
-                        full.display()
+                        rel.display()
                     ))
-                })?;
-                prune_empty_parents(&full, &workdir);
+                })? {
+                    root.prune_empty_ancestors(rel);
+                }
             }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(PinnedEntryKind::Missing | PinnedEntryKind::Directory | PinnedEntryKind::Other) => {}
             Err(err) => {
                 return Err(CherryPickError::SaveFailed(format!(
                     "failed to inspect '{}' while resetting unborn cherry-pick: {err}",
-                    full.display()
+                    rel.display()
                 )));
             }
         }
@@ -3486,11 +8611,11 @@ fn index_differs_from_tree(current_index: &Index, head_index: &Index) -> bool {
 /// target_index` has local unstaged working-tree edits (matching Git's
 /// `checkout_fast_forward`, while permitting unstaged edits on untouched files).
 fn ensure_no_dirty_ff_overwrite(
+    root: &PinnedWorktreeRoot,
     head_index: &Index,
     current_index: &Index,
     target_index: &Index,
 ) -> Result<(), CherryPickSingleError> {
-    let workdir = util::working_dir();
     for path_buf in head_index.tracked_files() {
         let path_str = path_to_utf8(&path_buf)?;
         let Some(head_entry) = head_index.get(path_str, 0) else {
@@ -3510,9 +8635,8 @@ fn ensure_no_dirty_ff_overwrite(
         let Some(cur_entry) = current_index.get(path_str, 0) else {
             return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
         };
-        let full_path = workdir.join(path_str);
-        match fs::symlink_metadata(&full_path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        match root.inspect_nofollow(&path_buf) {
+            Ok(PinnedEntryKind::Missing) => {
                 // Locally deleted file on a path the fast-forward modifies.
                 if target_entry.is_some() {
                     return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
@@ -3521,19 +8645,19 @@ fn ensure_no_dirty_ff_overwrite(
             Err(err) => {
                 return Err(CherryPickSingleError::LoadObject(format!(
                     "failed to inspect '{}': {err}",
-                    full_path.display()
+                    path_buf.display()
                 )));
             }
-            Ok(meta) => {
+            Ok(kind) => {
                 let blob = Blob::load(&cur_entry.hash)?;
                 if cur_entry.mode & 0o170000 == 0o120000 {
-                    if !meta.file_type().is_symlink() {
+                    if !matches!(kind, PinnedEntryKind::Symlink) {
                         return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
                     }
-                    let link_target = fs::read_link(&full_path).map_err(|e| {
+                    let link_target = root.readlink_nofollow(&path_buf).map_err(|e| {
                         CherryPickSingleError::LoadObject(format!(
                             "failed to read symlink '{}': {e}",
-                            full_path.display()
+                            path_buf.display()
                         ))
                     })?;
                     #[cfg(unix)]
@@ -3547,16 +8671,23 @@ fn ensure_no_dirty_ff_overwrite(
                         return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
                     }
                 } else {
-                    if !meta.is_file() {
+                    if !matches!(kind, PinnedEntryKind::RegularFile { .. }) {
                         return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
                     }
-                    let disk_bytes = fs::read(&full_path).map_err(|e| {
+                    let (mut file, _) = root.open_regular_readonly(&path_buf).map_err(|e| {
                         CherryPickSingleError::LoadObject(format!(
-                            "failed to read '{}': {e}",
-                            full_path.display()
+                            "failed to open '{}': {e}",
+                            path_buf.display()
                         ))
                     })?;
-                    if disk_bytes != blob.data {
+                    let mut expected = io::Cursor::new(blob.data.as_slice());
+                    let equal = streams_equal(&mut file, &mut expected).map_err(|e| {
+                        CherryPickSingleError::LoadObject(format!(
+                            "failed to read '{}': {e}",
+                            path_buf.display()
+                        ))
+                    })?;
+                    if !equal {
                         return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
                     }
                 }
@@ -3566,86 +8697,91 @@ fn ensure_no_dirty_ff_overwrite(
     Ok(())
 }
 
-/// Update ONLY working-tree files that changed or were removed between
-/// `current_index` and `target_index`, preserving unstaged edits on untouched
-/// files (Git `checkout_fast_forward` semantics).
-fn checkout_fast_forward_worktree(
-    current_index: &Index,
-    target_index: &Index,
-) -> Result<(), CherryPickSingleError> {
-    let workdir = util::working_dir();
-    let target_paths: HashSet<_> = target_index.tracked_files().into_iter().collect();
+/// Build the atomic Redb CAS batch that advances the target ref while fencing
+/// `LocalHead` inside the exact same write transaction.
+///
+/// - Attached branch (`Head::Branch(name)`): two CAS ops in one write txn —
+///   1. Fence `LocalHead { worktree_id }` == `Symbolic(name)` (no-op value),
+///      so a concurrent branch switch aborts the entire transaction even when
+///      the old branch tip is unchanged.
+///   2. Advance `LocalBranch { name }` from `parent_id` (`None` when unborn) to
+///      `Direct(new_oid)` together with `HEAD` and `refs/heads/<name>` reflogs.
+/// - Detached `HEAD` (`Head::Detached(expected_oid)`): single CAS op on
+///   `LocalHead { worktree_id }` from `Direct(expected_oid)` to `Direct(new_oid)`.
+async fn build_redb_head_advance_cas_ops(
+    cfg_store: &dyn crate::storage::ConfigStore,
+    expected_head: &Head,
+    parent_id: Option<&ObjectHash>,
+    new_oid: &str,
+    context: &ReflogContext,
+) -> Result<Vec<crate::storage::git_store::RefCasBatchOp>, CherryPickSingleError> {
+    use crate::storage::git_store::{RefCasBatchOp, RefKey, RefTarget};
 
-    for path_buf in current_index.tracked_files() {
-        if !target_paths.contains(&path_buf) {
-            let path_str = path_to_utf8(&path_buf)?;
-            if is_gitlink_entry(current_index, path_str) {
-                continue;
-            }
-            let full_path = workdir.join(&path_buf);
-            if fs::symlink_metadata(&full_path).is_ok() {
-                fs::remove_file(&full_path).map_err(|e| {
-                    CherryPickSingleError::SaveFailed(format!(
-                        "failed to remove file '{}': {e}",
-                        full_path.display()
-                    ))
-                })?;
-                prune_empty_parents(&full_path, &workdir);
-            }
-        }
-    }
-
-    for path_buf in target_index.tracked_files() {
-        let path_str = path_to_utf8(&path_buf)?;
-        let Some(target_entry) = target_index.get(path_str, 0) else {
-            continue;
-        };
-        if is_submodule_index_mode(target_entry.mode) {
-            continue;
-        }
-        let target_path = workdir.join(path_str);
-        let unchanged = current_index.get(path_str, 0).is_some_and(|cur| {
-            cur.hash == target_entry.hash
-                && cur.mode == target_entry.mode
-                && fs::symlink_metadata(&target_path).is_ok()
-        });
-        if unchanged {
-            continue;
-        }
-        let blob = Blob::load(&target_entry.hash)?;
-        if target_entry.mode & 0o170000 == 0o120000 {
-            crate::utils::worktree_blob::write_worktree_symlink(&target_path, &blob.data).map_err(
-                |e| {
-                    CherryPickSingleError::SaveFailed(format!(
-                        "failed to write symlink '{}': {e}",
-                        target_path.display()
-                    ))
-                },
-            )?;
-        } else {
-            crate::utils::worktree_blob::write_worktree_blob(
-                &target_path,
-                &blob.data,
-                target_entry.mode & 0o111 != 0,
-            )
+    let wt_id = crate::utils::util::current_worktree_id();
+    let head_log =
+        crate::internal::reflog::Reflog::build_reflog_write_with_store(cfg_store, context, "HEAD")
+            .await
             .map_err(|e| {
-                CherryPickSingleError::SaveFailed(format!(
-                    "failed to write file '{}': {e}",
-                    target_path.display()
-                ))
+                CherryPickSingleError::SaveFailed(format!("failed to build reflog: {e}"))
             })?;
+
+    match expected_head {
+        Head::Branch(name) => {
+            let branch_log = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                cfg_store,
+                context,
+                &format!("refs/heads/{name}"),
+            )
+            .await
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!("failed to build reflog: {e}"))
+            })?;
+            let head_target = RefTarget::Symbolic(name.clone());
+            Ok(vec![
+                RefCasBatchOp {
+                    key: RefKey::LocalHead { worktree_id: wt_id },
+                    expected: Some(head_target.clone()),
+                    new_target: Some(head_target),
+                    reflogs: Vec::new(),
+                },
+                RefCasBatchOp {
+                    key: RefKey::LocalBranch { name: name.clone() },
+                    expected: parent_id.map(|oid| RefTarget::Direct(oid.to_string())),
+                    new_target: Some(RefTarget::Direct(new_oid.to_string())),
+                    reflogs: vec![head_log, branch_log],
+                },
+            ])
+        }
+        Head::Detached(expected_oid) => {
+            if let Some(parent) = parent_id
+                && parent != expected_oid
+            {
+                return Err(CherryPickSingleError::SaveFailed(format!(
+                    "concurrent modification while updating HEAD during cherry-pick (detached HEAD {expected_oid} does not match expected parent {parent})"
+                )));
+            }
+            Ok(vec![RefCasBatchOp {
+                key: RefKey::LocalHead { worktree_id: wt_id },
+                expected: Some(RefTarget::Direct(expected_oid.to_string())),
+                new_target: Some(RefTarget::Direct(new_oid.to_string())),
+                reflogs: vec![head_log],
+            }])
         }
     }
-    Ok(())
 }
 
 /// Fast-forward HEAD (attached branch — including unborn branch creation — or
 /// detached HEAD) to `target_id` with a reflog entry on both SQLite and Redb.
 async fn fast_forward_head(
+    expected_head: &Head,
     parent_id: Option<&ObjectHash>,
     target_id: &ObjectHash,
     source_message: &str,
+    expected_head_reflog_fence: &HeadReflogFence,
+    expected_index_sha256: Option<(&Path, Option<[u8; 32]>)>,
 ) -> Result<(), CherryPickSingleError> {
+    race_before_ref_update_failpoint().await;
+
     let context = ReflogContext {
         old_oid: parent_id.map_or_else(
             || ObjectHash::zero_str(git_internal::hash::get_hash_kind()),
@@ -3661,7 +8797,7 @@ async fn fast_forward_head(
         .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to detect backend: {e}")))?
     {
         crate::storage::StorageBackendKind::Redb => {
-            use crate::storage::git_store::{RefCasOutcome, RefKey, RefTarget};
+            use crate::storage::git_store::RefBatchCasOutcome;
 
             let git_store = crate::storage::runtime::open_current_git_store_read_write()
                 .await
@@ -3673,75 +8809,75 @@ async fn fast_forward_head(
                 .map_err(|e| {
                     CherryPickSingleError::SaveFailed(format!("failed to open config store: {e}"))
                 })?;
-            let current_head = Head::current_result_with_store(&*git_store)
-                .await
-                .map_err(|e| {
-                    CherryPickSingleError::SaveFailed(format!("failed to resolve HEAD: {e}"))
-                })?;
-            let wt_id = crate::utils::util::current_worktree_id();
-            let head_log = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+            let cas_ops = build_redb_head_advance_cas_ops(
                 &*cfg_store,
+                expected_head,
+                parent_id,
+                &target_oid,
                 &context,
-                "HEAD",
             )
-            .await
-            .map_err(|e| {
-                CherryPickSingleError::SaveFailed(format!("failed to build reflog: {e}"))
-            })?;
-            let (key, reflogs) = match &current_head {
-                Head::Branch(name) => {
-                    let branch_log =
-                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
-                            &*cfg_store,
-                            &context,
-                            &format!("refs/heads/{name}"),
-                        )
-                        .await
-                        .map_err(|e| {
-                            CherryPickSingleError::SaveFailed(format!(
-                                "failed to build reflog: {e}"
-                            ))
-                        })?;
-                    (
-                        RefKey::LocalBranch { name: name.clone() },
-                        vec![head_log, branch_log],
-                    )
-                }
-                Head::Detached(_) => (RefKey::LocalHead { worktree_id: wt_id }, vec![head_log]),
-            };
-            let expected = parent_id.map(|oid| RefTarget::Direct(oid.to_string()));
-            let new_target = RefTarget::Direct(target_oid);
-            match git_store
-                .update_ref_cas(&key, expected.as_ref(), Some(&new_target), &reflogs)
+            .await?;
+            before_ref_update_failpoint()?;
+            verify_redb_head_reflog_fence(&*git_store, expected_head_reflog_fence).await?;
+            let held_index_locks =
+                lock_and_verify_published_index_for_ref_update(expected_index_sha256)?;
+            let cas_outcome = git_store
+                .update_refs_cas_batch_atomic(&cas_ops)
                 .await
                 .map_err(|e| {
                     CherryPickSingleError::SaveFailed(format!(
                         "failed to fast-forward branch and reflog: {e}"
                     ))
-                })? {
-                RefCasOutcome::Applied { .. } => Ok(()),
-                RefCasOutcome::CasConflict { .. } => Err(CherryPickSingleError::SaveFailed(
-                    "concurrent modification while fast-forwarding branch during cherry-pick"
-                        .to_string(),
-                )),
+                });
+            drop(held_index_locks);
+            match cas_outcome? {
+                RefBatchCasOutcome::Applied => Ok(()),
+                RefBatchCasOutcome::CasConflict { index, actual } => {
+                    let msg = if index == 0 && matches!(expected_head, Head::Branch(_)) {
+                        format!(
+                            "concurrent modification while fast-forwarding HEAD during cherry-pick (expected {expected_head:?}, found {actual:?})"
+                        )
+                    } else {
+                        "concurrent modification while fast-forwarding branch during cherry-pick"
+                            .to_string()
+                    };
+                    Err(CherryPickSingleError::SaveFailed(msg))
+                }
             }
         }
-        crate::storage::StorageBackendKind::Sqlite => with_reflog(
-            context,
-            move |txn| {
-                Box::pin(async move {
-                    update_head(txn, &target_oid).await?;
-                    Ok(())
-                })
-            },
-            true,
-        )
-        .await
-        .map_err(|e| {
-            CherryPickSingleError::SaveFailed(format!(
-                "failed to fast-forward branch and reflog: {e}"
-            ))
-        }),
+        crate::storage::StorageBackendKind::Sqlite => {
+            before_ref_update_failpoint()?;
+            let held_index_locks =
+                lock_and_verify_published_index_for_ref_update(expected_index_sha256)?;
+            let expected_head_for_txn = expected_head.clone();
+            let expected_old_for_txn = parent_id.copied();
+            let expected_fence_for_txn = expected_head_reflog_fence.clone();
+            let ref_update_res = with_reflog(
+                context,
+                move |txn| {
+                    Box::pin(async move {
+                        update_head(
+                            txn,
+                            &expected_head_for_txn,
+                            expected_old_for_txn.as_ref(),
+                            &expected_fence_for_txn,
+                            &target_oid,
+                        )
+                        .await?;
+                        Ok(())
+                    })
+                },
+                true,
+            )
+            .await
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!(
+                    "failed to fast-forward branch and reflog: {e}"
+                ))
+            });
+            drop(held_index_locks);
+            ref_update_res
+        }
     }
 }
 
@@ -3912,10 +9048,321 @@ async fn resolve_commit(reference: &str) -> Result<ObjectHash, String> {
     util::get_commit_base(reference).await
 }
 
-async fn update_head<C: ConnectionTrait>(db: &C, commit_id: &str) -> Result<(), sea_orm::DbErr> {
-    match Head::current_with_conn(db).await {
-        Head::Branch(name) => Branch::update_branch_with_conn(db, &name, commit_id, None).await?,
-        Head::Detached(_) => {
+fn heads_match(a: &Head, b: &Head) -> bool {
+    match (a, b) {
+        (Head::Branch(x), Head::Branch(y)) => x == y,
+        (Head::Detached(x), Head::Detached(y)) => x == y,
+        _ => false,
+    }
+}
+
+async fn resolve_current_head_and_commit() -> Result<(Head, Option<ObjectHash>), String> {
+    let head = Head::current_result()
+        .await
+        .map_err(|e| format!("failed to resolve HEAD: {e}"))?;
+    let commit = match &head {
+        Head::Branch(name) => Branch::find_branch_result(name, None)
+            .await
+            .map_err(|e| format!("failed to resolve branch '{name}': {e}"))?
+            .map(|branch| branch.commit),
+        Head::Detached(oid) => Some(*oid),
+    };
+    Ok((head, commit))
+}
+
+/// Fingerprint of the newest scoped `HEAD` reflog row on Redb.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeadReflogFingerprint {
+    id: i64,
+    old_oid: String,
+    new_oid: String,
+    timestamp: i64,
+    action: String,
+    message: String,
+}
+
+/// Generation fence over the current worktree's `HEAD` reflog so a
+/// checkout-away-and-back ABA transition (`checkout other && checkout main`,
+/// leaving `HEAD -> main` at the exact same parent OID) is detected and
+/// rejected on both SQLite and Redb.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeadReflogFence {
+    Sqlite {
+        worktree_id: Option<String>,
+        count: i64,
+        max_id: i64,
+    },
+    Redb {
+        worktree_id: Option<String>,
+        count: usize,
+        latest_fingerprint: Option<HeadReflogFingerprint>,
+    },
+}
+
+async fn capture_sqlite_head_reflog_fence_with_conn<C: ConnectionTrait>(
+    db: &C,
+    worktree_id: Option<String>,
+) -> Result<HeadReflogFence, sea_orm::DbErr> {
+    use sea_orm::{DbBackend, Statement};
+
+    let table_stmt = Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='reflog'",
+        [],
+    );
+    let has_table = db
+        .query_one_raw(table_stmt)
+        .await?
+        .and_then(|row| row.try_get_by_index::<i64>(0).ok())
+        .unwrap_or(0)
+        > 0;
+    if !has_table {
+        return Ok(HeadReflogFence::Sqlite {
+            worktree_id,
+            count: 0,
+            max_id: 0,
+        });
+    }
+    let stmt = match &worktree_id {
+        Some(wt) => Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM reflog WHERE ref_name = 'HEAD' AND worktree_id = ?",
+            [wt.clone().into()],
+        ),
+        None => Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM reflog WHERE ref_name = 'HEAD' AND worktree_id IS NULL",
+            [],
+        ),
+    };
+    let row = db.query_one_raw(stmt).await?.ok_or_else(|| {
+        sea_orm::DbErr::Custom("failed to query HEAD reflog fence from SQLite".to_string())
+    })?;
+    let count: i64 = row.try_get_by_index(0)?;
+    let max_id: i64 = row.try_get_by_index(1)?;
+    Ok(HeadReflogFence::Sqlite {
+        worktree_id,
+        count,
+        max_id,
+    })
+}
+
+async fn capture_redb_head_reflog_fence_with_store(
+    git_store: &dyn crate::storage::GitStore,
+    worktree_id: Option<String>,
+) -> Result<HeadReflogFence, CherryPickSingleError> {
+    let (count, latest) = git_store
+        .reflog_fence_summary("HEAD", worktree_id.as_deref())
+        .await
+        .map_err(|e| {
+            CherryPickSingleError::SaveFailed(format!(
+                "failed to read HEAD reflog fence from Redb: {e}"
+            ))
+        })?;
+    let latest_fingerprint = latest.map(|entry| HeadReflogFingerprint {
+        id: entry.id,
+        old_oid: entry.old_oid,
+        new_oid: entry.new_oid,
+        timestamp: entry.timestamp,
+        action: entry.action,
+        message: entry.message,
+    });
+    Ok(HeadReflogFence::Redb {
+        worktree_id,
+        count,
+        latest_fingerprint,
+    })
+}
+
+async fn capture_head_reflog_fence() -> Result<HeadReflogFence, CherryPickSingleError> {
+    let worktree_id = crate::internal::worktree_scope::WorktreeScope::current()
+        .worktree_id()
+        .map(str::to_string);
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to detect backend: {e}")))?
+    {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::worktree_scope::request_db()
+                .await
+                .map_err(|e| {
+                    CherryPickSingleError::SaveFailed(format!(
+                        "failed to open repository database for HEAD reflog fence: {e}"
+                    ))
+                })?;
+            capture_sqlite_head_reflog_fence_with_conn(&db, worktree_id)
+                .await
+                .map_err(|e| {
+                    CherryPickSingleError::SaveFailed(format!(
+                        "failed to read HEAD reflog fence from SQLite: {e}"
+                    ))
+                })
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let git_store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|e| {
+                    CherryPickSingleError::SaveFailed(format!(
+                        "failed to open git store for HEAD reflog fence: {e}"
+                    ))
+                })?;
+            capture_redb_head_reflog_fence_with_store(&*git_store, worktree_id).await
+        }
+    }
+}
+
+async fn verify_head_and_reflog_fence_unchanged(
+    expected_head: &Head,
+    expected_commit: Option<&ObjectHash>,
+    expected_fence: &HeadReflogFence,
+) -> Result<(), CherryPickSingleError> {
+    let (current_head, current_commit) = resolve_current_head_and_commit()
+        .await
+        .map_err(CherryPickSingleError::SaveFailed)?;
+    if !heads_match(&current_head, expected_head) {
+        return Err(CherryPickSingleError::SaveFailed(format!(
+            "concurrent modification while updating HEAD during cherry-pick (expected {expected_head:?}, found {current_head:?})"
+        )));
+    }
+    if current_commit.as_ref() != expected_commit {
+        return Err(CherryPickSingleError::SaveFailed(format!(
+            "concurrent modification while updating branch during cherry-pick (expected {}, found {})",
+            expected_commit.map_or_else(|| "<unborn>".to_string(), ObjectHash::to_string),
+            current_commit
+                .as_ref()
+                .map_or_else(|| "<unborn>".to_string(), ObjectHash::to_string),
+        )));
+    }
+    let current_fence = capture_head_reflog_fence().await?;
+    if &current_fence != expected_fence {
+        return Err(CherryPickSingleError::SaveFailed(format!(
+            "concurrent modification: HEAD transition (ABA) detected during cherry-pick (expected {expected_fence:?}, found {current_fence:?})"
+        )));
+    }
+    Ok(())
+}
+
+async fn verify_redb_head_reflog_fence(
+    git_store: &dyn crate::storage::GitStore,
+    expected_fence: &HeadReflogFence,
+) -> Result<(), CherryPickSingleError> {
+    let worktree_id = match expected_fence {
+        HeadReflogFence::Redb { worktree_id, .. } => worktree_id.clone(),
+        HeadReflogFence::Sqlite { .. } => {
+            return Err(CherryPickSingleError::SaveFailed(
+                "concurrent modification: HEAD reflog fence backend mismatch during Redb ref update"
+                    .to_string(),
+            ));
+        }
+    };
+    let current_fence = capture_redb_head_reflog_fence_with_store(git_store, worktree_id).await?;
+    if &current_fence != expected_fence {
+        return Err(CherryPickSingleError::SaveFailed(format!(
+            "concurrent modification: HEAD transition (ABA) detected during cherry-pick (expected {expected_fence:?}, found {current_fence:?})"
+        )));
+    }
+    Ok(())
+}
+
+/// Holds both [`crate::utils::index_tx::IndexTxLock`] and
+/// [`crate::utils::index_tx::GitIndexLockGuard`] across the ref-update DB
+/// transaction so no concurrent Libra or `git` writer can mutate `.libra/index`
+/// between verification and HEAD advancement.
+///
+/// Field declaration order is critical: Rust drops struct fields in declaration
+/// order, so `_git_lock` (`.libra/index.lock`) is ALWAYS unlinked BEFORE
+/// `_tx_lock` (`.libra/index.index-tx.lock`) is released.
+struct HeldPublishedIndexLocks {
+    _git_lock: crate::utils::index_tx::GitIndexLockGuard,
+    _tx_lock: crate::utils::index_tx::IndexTxLock,
+}
+
+fn lock_and_verify_published_index_for_ref_update(
+    expected_index_sha256: Option<(&Path, Option<[u8; 32]>)>,
+) -> Result<Option<HeldPublishedIndexLocks>, CherryPickSingleError> {
+    let Some((index_file, expected_sha)) = expected_index_sha256 else {
+        return Ok(None);
+    };
+    let tx_lock = crate::utils::index_tx::acquire_lock(index_file).map_err(|e| {
+        CherryPickSingleError::SaveFailed(format!("failed to lock index before ref update: {e}"))
+    })?;
+    let git_lock = crate::utils::index_tx::acquire_git_index_lock(index_file).map_err(|e| {
+        CherryPickSingleError::SaveFailed(format!(
+            "failed to lock git index before ref update: {e}"
+        ))
+    })?;
+    let disk_sha =
+        hash_file_nofollow_bounded(index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!(
+                    "failed to verify index before ref update: {e}"
+                ))
+            })?;
+    if disk_sha != expected_sha {
+        return Err(CherryPickSingleError::SaveFailed(
+            "concurrent modification: index changed before ref update during cherry-pick"
+                .to_string(),
+        ));
+    }
+    Ok(Some(HeldPublishedIndexLocks {
+        _git_lock: git_lock,
+        _tx_lock: tx_lock,
+    }))
+}
+
+async fn update_head<C: ConnectionTrait>(
+    db: &C,
+    expected_head: &Head,
+    expected_old: Option<&ObjectHash>,
+    expected_head_reflog_fence: &HeadReflogFence,
+    commit_id: &str,
+) -> Result<(), sea_orm::DbErr> {
+    let current_head = Head::current_result_with_conn(db)
+        .await
+        .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+    if !heads_match(&current_head, expected_head) {
+        return Err(sea_orm::DbErr::Custom(format!(
+            "concurrent modification while updating HEAD during cherry-pick (expected {expected_head:?}, found {current_head:?})"
+        )));
+    }
+    let worktree_id = match expected_head_reflog_fence {
+        HeadReflogFence::Sqlite { worktree_id, .. } => worktree_id.clone(),
+        HeadReflogFence::Redb { .. } => {
+            return Err(sea_orm::DbErr::Custom(
+                "concurrent modification: HEAD reflog fence backend mismatch during SQLite ref update"
+                    .to_string(),
+            ));
+        }
+    };
+    let current_fence = capture_sqlite_head_reflog_fence_with_conn(db, worktree_id).await?;
+    if &current_fence != expected_head_reflog_fence {
+        return Err(sea_orm::DbErr::Custom(format!(
+            "concurrent modification: HEAD transition (ABA) detected during cherry-pick (expected {expected_head_reflog_fence:?}, found {current_fence:?})"
+        )));
+    }
+    match current_head {
+        Head::Branch(name) => {
+            let current_tip = Branch::find_branch_result_with_conn(db, &name, None)
+                .await
+                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?
+                .map(|branch| branch.commit);
+            if current_tip.as_ref() != expected_old {
+                return Err(sea_orm::DbErr::Custom(format!(
+                    "concurrent modification while updating branch '{name}' during cherry-pick (expected {}, found {})",
+                    expected_old.map_or_else(|| "<unborn>".to_string(), ObjectHash::to_string),
+                    current_tip
+                        .as_ref()
+                        .map_or_else(|| "<unborn>".to_string(), ObjectHash::to_string),
+                )));
+            }
+            Branch::update_branch_with_conn(db, &name, commit_id, None).await?;
+        }
+        Head::Detached(current_oid) => {
+            if Some(&current_oid) != expected_old {
+                return Err(sea_orm::DbErr::Custom(format!(
+                    "concurrent modification while updating detached HEAD during cherry-pick (expected {}, found {current_oid})",
+                    expected_old.map_or_else(|| "<unborn>".to_string(), ObjectHash::to_string),
+                )));
+            }
             // A detached pick advances the detached HEAD itself (no branch ref).
             let target = crate::internal::object_format::parse_repo_oid(commit_id)
                 .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
@@ -3934,6 +9381,275 @@ async fn update_head<C: ConnectionTrait>(db: &C, commit_id: &str) -> Result<(), 
 
 // ── Cherry-pick sequencer state (unified `sequence_state`, lore.md 2.6) ──
 
+/// Best-effort restore of the pre-fast-forward sequencer row when index/worktree
+/// application or `fast_forward_head` fails before HEAD moves, stripping any
+/// `ff_landing` / `pending_advance` marker written beforehand.
+async fn restore_pre_ff_sequence_row(clean_pre_row: Option<Option<SequenceState>>) {
+    if let Some(prev_row) = clean_pre_row {
+        match prev_row {
+            Some(clean) => {
+                let _ = sequencer::save(&clean).await;
+            }
+            None => {
+                let _ = sequencer::clear(SequenceKind::CherryPick).await;
+            }
+        }
+    }
+}
+
+/// Test-only concurrent-index simulator invoked after cherry-pick loads the
+/// baseline index and immediately before it acquires `IndexTxLock` to publish
+/// (gated on `LIBRA_TEST`).
+fn race_before_index_publish_failpoint(index_file: &Path) {
+    if std::env::var_os("LIBRA_TEST").is_none() {
+        return;
+    }
+    if let Ok(spec) = std::env::var("LIBRA_TEST_CHERRY_PICK_RACE_INDEX_BEFORE_PUBLISH")
+        && let Some((rel, content)) = spec.split_once('=')
+        && validate_safe_worktree_path(Path::new(rel)).is_ok()
+    {
+        let blob = Blob::from_content_bytes(content.as_bytes().to_vec());
+        if save_object(&blob, &blob.id).is_ok()
+            && let Ok(mut idx) = load_index_or_empty(index_file)
+        {
+            let mut entry =
+                IndexEntry::new_from_blob(rel.to_string(), blob.id, blob.data.len() as u32);
+            entry.mode = 0o100644;
+            idx.add(entry);
+            let _ = crate::utils::index_tx::publish(&idx, index_file);
+        }
+    }
+}
+
+/// Test-only concurrent-worktree simulator invoked strictly AFTER snapshot
+/// capture and index publication and immediately BEFORE conditional worktree
+/// apply (gated on `LIBRA_TEST`).
+fn race_worktree_before_apply_failpoint() {
+    if std::env::var_os("LIBRA_TEST").is_none() {
+        return;
+    }
+    if let Ok(spec) = std::env::var("LIBRA_TEST_CHERRY_PICK_RACE_WORKTREE_BEFORE_APPLY") {
+        let workdir = util::working_dir();
+        for item in spec.split(';') {
+            if let Some((rel, content)) = item.split_once('=') {
+                let rel_path = Path::new(rel);
+                if validate_safe_worktree_path(rel_path).is_ok() {
+                    let full = workdir.join(rel_path);
+                    if let Some(parent) = full.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(full, content.as_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// Test-only concurrent-mutation simulator invoked after index & worktree
+/// application and immediately before ref update (gated on `LIBRA_TEST`).
+async fn race_before_ref_update_failpoint() {
+    if std::env::var_os("LIBRA_TEST").is_none() {
+        return;
+    }
+    if let Ok(dir) = std::env::var("LIBRA_TEST_CHERRY_PICK_RENDEZVOUS_DIR")
+        && !dir.is_empty()
+    {
+        let dir_path = Path::new(&dir);
+        let _ = fs::write(dir_path.join("ready"), b"ready\n");
+        let go_path = dir_path.join("go");
+        for _ in 0..500 {
+            if go_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    if let Ok(spec) = std::env::var("LIBRA_TEST_CHERRY_PICK_RACE_WORKTREE_EDIT") {
+        let workdir = util::working_dir();
+        for item in spec.split(';') {
+            if let Some((rel, content)) = item.split_once('=') {
+                let rel_path = Path::new(rel);
+                if validate_safe_worktree_path(rel_path).is_ok() {
+                    let full = workdir.join(rel_path);
+                    if let Some(parent) = full.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(full, content.as_bytes());
+                }
+            }
+        }
+    }
+    if let Ok(spec) = std::env::var("LIBRA_TEST_CHERRY_PICK_RACE_INDEX_STAGE")
+        && let Some((rel, content)) = spec.split_once('=')
+        && validate_safe_worktree_path(Path::new(rel)).is_ok()
+    {
+        let blob = Blob::from_content_bytes(content.as_bytes().to_vec());
+        if save_object(&blob, &blob.id).is_ok() {
+            let index_file = path::index();
+            if let Ok(mut idx) = load_index_or_empty(&index_file) {
+                let mut entry =
+                    IndexEntry::new_from_blob(rel.to_string(), blob.id, blob.data.len() as u32);
+                entry.mode = 0o100644;
+                idx.add(entry);
+                let _ = crate::utils::index_tx::publish(&idx, &index_file);
+            }
+        }
+    }
+    if let Ok(other_branch) = std::env::var("LIBRA_TEST_CHERRY_PICK_RACE_HEAD_ABA")
+        && !other_branch.is_empty()
+        && let Ok((Head::Branch(orig_branch), orig_commit)) =
+            resolve_current_head_and_commit().await
+        && orig_branch != other_branch
+    {
+        let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind());
+        let orig_oid = orig_commit.map_or_else(|| zero.clone(), |h| h.to_string());
+        let other_oid = Branch::find_branch_result(&other_branch, None)
+            .await
+            .ok()
+            .flatten()
+            .map_or_else(|| orig_oid.clone(), |b| b.commit.to_string());
+        let ctx_away = ReflogContext {
+            old_oid: orig_oid.clone(),
+            new_oid: other_oid.clone(),
+            action: ReflogAction::Checkout {
+                from: orig_branch.clone(),
+                to: other_branch.clone(),
+            },
+        };
+        let ctx_back = ReflogContext {
+            old_oid: other_oid,
+            new_oid: orig_oid,
+            action: ReflogAction::Checkout {
+                from: other_branch.clone(),
+                to: orig_branch.clone(),
+            },
+        };
+        match crate::storage::runtime::detect_current_repo_backend() {
+            Ok(crate::storage::StorageBackendKind::Sqlite) => {
+                let other_for_txn = other_branch.clone();
+                let orig_for_txn = orig_branch.clone();
+                let scope1 = crate::internal::worktree_scope::WorktreeScope::current();
+                let scope2 = crate::internal::worktree_scope::WorktreeScope::current();
+                let _ = with_reflog(
+                    ctx_away,
+                    move |txn| {
+                        Box::pin(async move {
+                            Head::update_for_scope_result_with_conn(
+                                txn,
+                                Head::Branch(other_for_txn),
+                                None,
+                                &scope1,
+                            )
+                            .await
+                            .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))
+                        })
+                    },
+                    false,
+                )
+                .await;
+                let _ = with_reflog(
+                    ctx_back,
+                    move |txn| {
+                        Box::pin(async move {
+                            Head::update_for_scope_result_with_conn(
+                                txn,
+                                Head::Branch(orig_for_txn),
+                                None,
+                                &scope2,
+                            )
+                            .await
+                            .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))
+                        })
+                    },
+                    false,
+                )
+                .await;
+            }
+            Ok(crate::storage::StorageBackendKind::Redb) => {
+                use crate::storage::git_store::{RefKey, RefTarget};
+
+                if let (Ok(git_store), Ok(cfg_store)) = (
+                    crate::storage::runtime::open_current_git_store_read_write().await,
+                    crate::storage::runtime::open_current_repo_config_store_read_write().await,
+                ) {
+                    let wt_id = crate::utils::util::current_worktree_id();
+                    if let Ok(log_away) =
+                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                            &*cfg_store,
+                            &ctx_away,
+                            "HEAD",
+                        )
+                        .await
+                    {
+                        let _ = git_store
+                            .update_ref_cas(
+                                &RefKey::LocalHead {
+                                    worktree_id: wt_id.clone(),
+                                },
+                                Some(&RefTarget::Symbolic(orig_branch.clone())),
+                                Some(&RefTarget::Symbolic(other_branch.clone())),
+                                &[log_away],
+                            )
+                            .await;
+                    }
+                    if let Ok(log_back) =
+                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                            &*cfg_store,
+                            &ctx_back,
+                            "HEAD",
+                        )
+                        .await
+                    {
+                        let _ = git_store
+                            .update_ref_cas(
+                                &RefKey::LocalHead { worktree_id: wt_id },
+                                Some(&RefTarget::Symbolic(other_branch)),
+                                Some(&RefTarget::Symbolic(orig_branch)),
+                                &[log_back],
+                            )
+                            .await;
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if let Ok(branch_name) = std::env::var("LIBRA_TEST_CHERRY_PICK_RACE_SWITCH_HEAD")
+        && !branch_name.is_empty()
+    {
+        let _ = Head::update_result(Head::Branch(branch_name), None).await;
+    }
+    if let Ok(oid_str) = std::env::var("LIBRA_TEST_CHERRY_PICK_RACE_ADVANCE_REF")
+        && !oid_str.is_empty()
+    {
+        match Head::current_result().await {
+            Ok(Head::Branch(name)) => {
+                let _ = Branch::update_branch(&name, &oid_str, None).await;
+            }
+            Ok(Head::Detached(_)) => {
+                if let Ok(target) = crate::internal::object_format::parse_repo_oid(&oid_str) {
+                    let _ = Head::update_result(Head::Detached(target), None).await;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Test-only interruption immediately before advancing the branch/HEAD ref
+/// (simulating a CAS conflict or ref-update storage error after index and
+/// worktree mutations have been applied; gated on `LIBRA_TEST`).
+fn before_ref_update_failpoint() -> Result<(), CherryPickSingleError> {
+    if std::env::var_os("LIBRA_TEST").is_some()
+        && std::env::var_os("LIBRA_TEST_CHERRY_PICK_FAIL_BEFORE_REF_UPDATE").is_some()
+    {
+        return Err(CherryPickSingleError::SaveFailed(
+            "test-injected cherry-pick failure before ref update".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Test-only interruption right after a pick moved HEAD, before any later
 /// sequencer write (gated on the `LIBRA_TEST` sentinel like every failpoint).
 fn after_head_move_failpoint() -> Result<(), CherryPickSingleError> {
@@ -3945,6 +9661,96 @@ fn after_head_move_failpoint() -> Result<(), CherryPickSingleError> {
         ));
     }
     Ok(())
+}
+
+/// Test-only interruption on Redb strictly between `update_ref_cas` and the
+/// subsequent `sequencer::save`/`sequencer::clear`, leaving `pending_advance`
+/// on disk for reconciliation testing (gated on `LIBRA_TEST`).
+fn redb_after_ref_before_sequencer_failpoint() -> Result<(), CherryPickSingleError> {
+    if std::env::var_os("LIBRA_TEST").is_some()
+        && std::env::var_os("LIBRA_TEST_CHERRY_PICK_FAIL_REDB_POST_REF_ADVANCE").is_some()
+    {
+        return Err(CherryPickSingleError::SaveFailed(
+            "test-injected Redb interruption after update_ref_cas before sequencer advance"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reconcile any durable Redb two-phase `pending_advance` marker left in the
+/// active cherry-pick sequencer row by a crash or error between `update_ref_cas`
+/// (`git.redb`) and `sequencer::save`/`clear` (`git_state.redb`).
+///
+/// - If the sequence's target ref (current `HEAD` when on `head_name` or
+///   detached, or `refs/heads/<head_name>` otherwise) already equals
+///   `pending.landed_commit_oid`, complete `Save(next)` or `Clear` idempotently
+///   and return the reconciled state (or `None` if cleared).
+/// - Otherwise, the ref did not land: strip `pending_advance`, persist the
+///   cleaned row, and return it so normal resume proceeds.
+async fn reconcile_pending_cherry_pick_sequence() -> Result<Option<SequenceState>, String> {
+    let Some(mut state) = sequencer::load().await? else {
+        return Ok(None);
+    };
+    if state.kind != SequenceKind::CherryPick {
+        return Ok(None);
+    }
+    let Ok(mut opts) = serde_json::from_str::<CherryPickOpts>(&state.payload) else {
+        return Ok(Some(state));
+    };
+    let Some(pending) = opts.pending_advance.take() else {
+        return Ok(Some(state));
+    };
+
+    let observed_head = if state.head_name == DETACHED_HEAD_SENTINEL {
+        Head::current_commit_result().await
+    } else {
+        match Head::current_result().await {
+            Ok(Head::Branch(name)) if name == state.head_name => {
+                Head::current_commit_result().await
+            }
+            Ok(_) => Branch::find_branch_result(&state.head_name, None)
+                .await
+                .map(|branch| branch.map(|b| b.commit)),
+            Err(err) => Err(err),
+        }
+    }
+    .map_err(|e| format!("failed to resolve HEAD while reconciling cherry-pick sequence: {e}"))?;
+
+    let landed = observed_head
+        .as_ref()
+        .is_some_and(|oid| oid.to_string() == pending.landed_commit_oid);
+    if landed {
+        match pending.next {
+            PendingSequenceAction::Save {
+                head_name,
+                head_orig,
+                current_oid,
+                todo,
+                payload,
+            } => {
+                let next = SequenceState {
+                    kind: SequenceKind::CherryPick,
+                    head_name,
+                    head_orig,
+                    current_oid,
+                    todo,
+                    payload,
+                };
+                sequencer::save(&next).await?;
+                Ok(Some(next))
+            }
+            PendingSequenceAction::Clear => {
+                sequencer::clear(SequenceKind::CherryPick).await?;
+                Ok(None)
+            }
+        }
+    } else {
+        state.payload = serde_json::to_string(&opts)
+            .map_err(|e| format!("failed to serialize cleaned cherry-pick options: {e}"))?;
+        sequencer::save(&state).await?;
+        Ok(Some(state))
+    }
 }
 
 /// Sequencer row write committed in the same transaction as a pick's HEAD
@@ -3987,6 +9793,41 @@ impl SequenceAdvance {
         match rest.pop_front() {
             Some(next) => SequenceAdvance::Save(row(next, rest)),
             None => SequenceAdvance::Clear(row(*landing, VecDeque::new())),
+        }
+    }
+
+    /// Encode this sequencer transition as a durable two-phase `PendingSequenceAdvance`
+    /// keyed on `landed_commit_oid` (used on Redb before `update_ref_cas`).
+    fn to_pending_advance(&self, landed_commit_oid: &ObjectHash) -> Option<PendingSequenceAdvance> {
+        let next = match self {
+            SequenceAdvance::NoRow => return None,
+            SequenceAdvance::Save(next) => PendingSequenceAction::Save {
+                head_name: next.head_name.clone(),
+                head_orig: next.head_orig.clone(),
+                current_oid: next.current_oid.clone(),
+                todo: next.todo.clone(),
+                payload: next.payload.clone(),
+            },
+            SequenceAdvance::Clear(_) => PendingSequenceAction::Clear,
+        };
+        Some(PendingSequenceAdvance {
+            landed_commit_oid: landed_commit_oid.to_string(),
+            next,
+        })
+    }
+
+    /// Reconstruct the pre-advance row naming `source_commit_oid` as fallback
+    /// when attaching `pending_advance`.
+    fn pre_advance_row(&self, source_commit_oid: &ObjectHash) -> Option<SequenceState> {
+        match self {
+            SequenceAdvance::NoRow => None,
+            SequenceAdvance::Save(next) => {
+                let mut row = next.clone();
+                row.todo.insert(0, row.current_oid.clone());
+                row.current_oid = source_commit_oid.to_string();
+                Some(row)
+            }
+            SequenceAdvance::Clear(landed) => Some(landed.clone()),
         }
     }
 
@@ -4108,9 +9949,10 @@ impl CherryPickState {
     }
 
     /// Load the active cherry-pick sequence, if the active sequence is a
-    /// cherry-pick (the unified table holds at most one active op).
+    /// cherry-pick (the unified table holds at most one active op), first
+    /// reconciling any durable Redb `pending_advance` intent.
     pub async fn load() -> Result<Option<Self>, String> {
-        match sequencer::load().await? {
+        match reconcile_pending_cherry_pick_sequence().await? {
             Some(state) if state.kind == SequenceKind::CherryPick => {
                 Ok(Some(Self::from_sequence(state)?))
             }
@@ -4123,10 +9965,11 @@ impl CherryPickState {
         sequencer::clear(SequenceKind::CherryPick).await
     }
 
-    /// Whether a cherry-pick specifically is in progress.
+    /// Whether a cherry-pick specifically is in progress (after reconciling
+    /// any durable Redb `pending_advance` intent).
     pub async fn is_in_progress() -> Result<bool, String> {
         Ok(matches!(
-            sequencer::load().await?,
+            reconcile_pending_cherry_pick_sequence().await?,
             Some(state) if state.kind == SequenceKind::CherryPick
         ))
     }
@@ -4249,6 +10092,18 @@ mod tests {
             "your local changes would be overwritten by cherry-pick",
         );
         assert_eq!(
+            CherryPickError::LocalChangesOverlap(vec!["a.txt".to_string(), "b.txt".to_string()])
+                .to_string(),
+            "Your local changes to the following files would be overwritten by merge:\n\ta.txt\n\tb.txt",
+        );
+        assert_eq!(
+            CherryPickError::UnsafePath(
+                "'../escape.txt' contains an unsafe path component".to_string()
+            )
+            .to_string(),
+            "refusing unsafe worktree path: '../escape.txt' contains an unsafe path component",
+        );
+        assert_eq!(
             CherryPickError::ControlPending(ControlPhase::Skip).to_string(),
             "an interrupted 'libra cherry-pick --skip' has not finished",
         );
@@ -4369,6 +10224,14 @@ mod tests {
         assert_eq!(
             CherryPickError::LocalChangesWouldBeOverwritten.stable_code(),
             StableErrorCode::ConflictUnresolved,
+        );
+        assert_eq!(
+            CherryPickError::LocalChangesOverlap(vec!["a.txt".to_string()]).stable_code(),
+            StableErrorCode::ConflictUnresolved,
+        );
+        assert_eq!(
+            CherryPickError::UnsafePath("bad".to_string()).stable_code(),
+            StableErrorCode::RepoCorrupt,
         );
         assert_eq!(
             CherryPickError::ControlPending(ControlPhase::Skip).stable_code(),
@@ -4674,5 +10537,2520 @@ mod tests {
         let rebuilt = CherryPickOpts::from_args(&args).into_args();
         assert!(!rebuilt.rerere_autoupdate);
         assert!(rebuilt.no_rerere_autoupdate);
+    }
+
+    #[test]
+    fn validate_safe_worktree_path_rejects_unsafe_and_metadata_paths() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "./file.txt",
+            "../escape.txt",
+            "a/../b",
+            "a/./b",
+            "/abs/path",
+            "trailing/",
+            "a//b",
+            "bad\0name",
+            ".libra",
+            ".libra/pwned",
+            "sub/.LIBRA/config",
+            ".git",
+            ".git/HEAD",
+            "nested/.GiT/hooks",
+        ] {
+            assert!(
+                validate_safe_worktree_path(Path::new(bad)).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+        for good in [
+            "file.txt",
+            "a/b/c.txt",
+            ".gitignore",
+            ".libraignore",
+            "dir/.hidden/file",
+            "a..b/c.txt",
+        ] {
+            assert!(
+                validate_safe_worktree_path(Path::new(good)).is_ok(),
+                "expected '{good}' to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_advance_payload_is_backwards_compatible_and_cleared_on_position_write() {
+        let legacy: CherryPickOpts =
+            serde_json::from_str(r#"{"signoff":true,"stopped_on_conflict":false}"#)
+                .expect("legacy payload without pending_advance must deserialize");
+        assert!(legacy.pending_advance.is_none());
+
+        let base = serde_json::to_string(&legacy).expect("serialize base");
+        assert!(!base.contains("pending_advance"), "{base}");
+
+        let pending = PendingSequenceAdvance {
+            landed_commit_oid: "a".repeat(40),
+            next: PendingSequenceAction::Clear,
+        };
+        let with_pending =
+            opts_json_with_pending_advance(&base, &pending).expect("attach pending_advance");
+        let parsed: CherryPickOpts =
+            serde_json::from_str(&with_pending).expect("parse with pending_advance");
+        assert_eq!(parsed.pending_advance, Some(pending));
+        assert!(parsed.signoff);
+
+        let cleared = opts_json_with_conflict_flag(&with_pending, false);
+        let parsed_cleared: CherryPickOpts = serde_json::from_str(&cleared).expect("parse cleared");
+        assert!(parsed_cleared.pending_advance.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_spills_large_files_and_preserves_preexisting_empty_dirs_on_rollback() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        let spill_parent = tempfile::tempdir().expect("spill parent");
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+
+        // Pre-existing empty dir must survive rollback.
+        let pre_empty = workdir.path().join("pre_empty");
+        fs::create_dir(&pre_empty).expect("mkdir pre_empty");
+        // Unchanged tracked file must never be snapshotted or rewritten.
+        let untouched = workdir.path().join("untouched.txt");
+        fs::write(&untouched, b"keep-me").expect("write untouched");
+        // Large file (> 64 KiB) must spill to disk instead of inlining in RAM.
+        let large_bytes = vec![b'X'; (SNAPSHOT_INLINE_FILE_LIMIT as usize) + 8192];
+        fs::write(workdir.path().join("large.bin"), &large_bytes).expect("write large");
+
+        let mut affected = BTreeSet::new();
+        affected.insert(PathBuf::from("pre_empty/new_file.txt"));
+        affected.insert(PathBuf::from("brand_new/nested/leaf.txt"));
+        affected.insert(PathBuf::from("large.bin"));
+
+        let snapshot = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+            &root,
+            &affected,
+            spill_parent.path(),
+        )
+        .expect("capture snapshot");
+
+        // Confirm untouched.txt was NOT snapshotted and large.bin spilled to disk.
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .all(|e| e.rel_path != Path::new("untouched.txt")),
+            "unchanged tracked path must not be snapshotted"
+        );
+        let large_entry = snapshot
+            .entries
+            .iter()
+            .find(|e| e.rel_path == Path::new("large.bin"))
+            .expect("large.bin entry");
+        assert!(
+            matches!(
+                large_entry.kind,
+                WorktreeSnapshotKind::File {
+                    backup: SnapshotFileBackup::Spilled { .. },
+                    ..
+                }
+            ),
+            "large file (> 64 KiB) must spill to private disk temp dir"
+        );
+
+        let mut created_dirs = Vec::new();
+        let mut applied_expectations = HashMap::new();
+        // Write a file inside pre_empty, overwrite large.bin, and create brand_new/nested
+        // without creating leaf.txt (simulating leaf creation failure after mkdir).
+        let pre_empty_id = root
+            .write_file_atomic(
+                Path::new("pre_empty/new_file.txt"),
+                b"temp",
+                false,
+                &snapshot.preexisting_dirs,
+                &mut created_dirs,
+            )
+            .expect("write inside pre_empty");
+        applied_expectations.insert(
+            PathBuf::from("pre_empty/new_file.txt"),
+            AppliedPathExpectation::RegularFile {
+                sha256: hash_bytes_sha256(b"temp"),
+                len: 4,
+                applied_identity: pre_empty_id,
+            },
+        );
+        let large_id = root
+            .write_file_atomic(
+                Path::new("large.bin"),
+                b"corrupted",
+                false,
+                &snapshot.preexisting_dirs,
+                &mut created_dirs,
+            )
+            .expect("overwrite large.bin");
+        applied_expectations.insert(
+            PathBuf::from("large.bin"),
+            AppliedPathExpectation::RegularFile {
+                sha256: hash_bytes_sha256(b"corrupted"),
+                len: 9,
+                applied_identity: large_id,
+            },
+        );
+        let (parents, _) =
+            PinnedWorktreeRoot::split_unix_components(Path::new("brand_new/nested/leaf.txt"))
+                .expect("split components");
+        let _ = root
+            .ensure_parent_dir(&parents, &snapshot.preexisting_dirs, &mut created_dirs)
+            .expect("create brand_new/nested");
+        assert!(workdir.path().join("brand_new/nested").is_dir());
+
+        let outcome = snapshot.restore(&root, &created_dirs, &applied_expectations);
+        assert!(
+            outcome.errors.is_empty() && outcome.warnings.is_empty(),
+            "restore snapshot must succeed cleanly: {outcome:?}"
+        );
+
+        assert!(
+            pre_empty.is_dir(),
+            "pre-existing empty directory must be preserved on rollback"
+        );
+        assert!(
+            !workdir.path().join("pre_empty/new_file.txt").exists(),
+            "newly created file inside pre_empty must be removed"
+        );
+        assert!(
+            !workdir.path().join("brand_new").exists(),
+            "newly created parent dirs must be cleaned up even when leaf was never created"
+        );
+        assert_eq!(
+            fs::read(workdir.path().join("large.bin")).expect("read restored large.bin"),
+            large_bytes,
+            "spilled large file must restore byte-for-byte"
+        );
+        assert_eq!(
+            fs::read(&untouched).expect("read untouched"),
+            b"keep-me",
+            "untouched file must remain intact"
+        );
+
+        let spill_dir_path = snapshot
+            ._spill_dir
+            .as_ref()
+            .map(|d| d.path().to_path_buf())
+            .expect("spill dir created");
+        assert!(spill_dir_path.exists());
+        drop(snapshot);
+        assert!(
+            !spill_dir_path.exists(),
+            "spill tempdir must be cleaned up on Drop"
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn pinned_worktree_root_fails_closed_on_non_unix() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        let err = PinnedWorktreeRoot::open(workdir.path())
+            .err()
+            .expect("non-Unix PinnedWorktreeRoot::open must fail closed");
+        assert!(
+            matches!(
+                err,
+                CherryPickSingleError::SaveFailed(ref msg)
+                    if msg.contains("Unix openat/renameat")
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn create_tree_from_index_rejects_unsafe_index_paths() {
+        for bad in ["../evil.txt", ".libra/evil", ".git/HEAD", "/abs/file"] {
+            let mut idx = Index::new();
+            let entry = IndexEntry::new_from_blob(
+                bad.to_string(),
+                ObjectHash::zero_str(git_internal::hash::HashKind::Sha1)
+                    .parse()
+                    .expect("zero hash"),
+                0,
+            );
+            idx.add(entry);
+            let err = create_tree_from_index(&idx)
+                .expect_err("create_tree_from_index must reject unsafe index paths");
+            assert!(
+                matches!(err, CherryPickSingleError::UnsafePath(_)),
+                "expected UnsafePath for '{bad}', got {err:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_index_or_empty_rejects_symlink_index() {
+        let dir = tempfile::tempdir().expect("dir");
+        let outside = tempfile::tempdir().expect("outside");
+        let real_index = outside.path().join("real.index");
+        let empty = Index::new();
+        empty.save(&real_index).expect("save valid external index");
+
+        let link_index = dir.path().join("index");
+        std::os::unix::fs::symlink(&real_index, &link_index).expect("symlink index");
+
+        let err = load_index_or_empty(&link_index)
+            .err()
+            .expect("symlink index must fail closed");
+        assert!(
+            err.contains("symbolic-link"),
+            "expected symbolic-link diagnostic, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_worktree_root_refuses_symlink_ancestor_writes_and_unlinks() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, b"outside-original").expect("write outside");
+        std::os::unix::fs::symlink(outside.path(), workdir.path().join("escape"))
+            .expect("symlink escape");
+
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+        let pre = HashSet::new();
+        let mut created = Vec::new();
+
+        assert!(
+            root.write_file_atomic(
+                Path::new("escape/secret.txt"),
+                b"pwned",
+                false,
+                &pre,
+                &mut created
+            )
+            .is_err(),
+            "write through symlink ancestor must fail"
+        );
+        assert!(
+            root.unlink_file(Path::new("escape/secret.txt")).is_err(),
+            "unlink through symlink ancestor must fail"
+        );
+        assert!(
+            root.write_symlink_atomic(Path::new("escape/newlink"), b"target", &pre, &mut created)
+                .is_err(),
+            "symlink creation through symlink ancestor must fail"
+        );
+        assert_eq!(
+            fs::read(&outside_file).expect("outside intact"),
+            b"outside-original"
+        );
+        assert!(!outside.path().join("newlink").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_rollback_preserves_concurrent_user_edits_and_reverts_untouched_writes() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        let spill_parent = tempfile::tempdir().expect("spill parent");
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+
+        // Pre-operation files:
+        // - existing_edited.txt: overwritten by cherry-pick, then edited concurrently by user
+        // - existing_untouched.txt: overwritten by cherry-pick, untouched by user -> must revert
+        // - removed_recreated.txt: removed by cherry-pick, then concurrently recreated by user
+        // - removed_untouched.txt: removed by cherry-pick, stays missing -> must restore
+        // - new_dir/added_edited.txt: created by cherry-pick, then edited by user -> must stay (+ dir!)
+        // - new_dir/added_untouched.txt: created by cherry-pick, untouched -> must unlink
+        // - untouched_dir/added_clean.txt: created in new dir, untouched -> both file & dir removed
+        fs::write(workdir.path().join("existing_edited.txt"), b"orig-edited")
+            .expect("write existing_edited");
+        fs::write(
+            workdir.path().join("existing_untouched.txt"),
+            b"orig-untouched",
+        )
+        .expect("write existing_untouched");
+        fs::write(
+            workdir.path().join("removed_recreated.txt"),
+            b"orig-removed-recreated",
+        )
+        .expect("write removed_recreated");
+        fs::write(
+            workdir.path().join("removed_untouched.txt"),
+            b"orig-removed-untouched",
+        )
+        .expect("write removed_untouched");
+
+        let affected: BTreeSet<PathBuf> = [
+            "existing_edited.txt",
+            "existing_untouched.txt",
+            "removed_recreated.txt",
+            "removed_untouched.txt",
+            "new_dir/added_edited.txt",
+            "new_dir/added_untouched.txt",
+            "untouched_dir/added_clean.txt",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+
+        let snapshot = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+            &root,
+            &affected,
+            spill_parent.path(),
+        )
+        .expect("capture snapshot");
+
+        let mut created_dirs = Vec::new();
+        let mut applied = HashMap::new();
+
+        // Simulate cherry-pick mutations.
+        for (rel, bytes) in [
+            ("existing_edited.txt", b"cp-existing-edited".as_slice()),
+            (
+                "existing_untouched.txt",
+                b"cp-existing-untouched".as_slice(),
+            ),
+            ("new_dir/added_edited.txt", b"cp-added-edited".as_slice()),
+            (
+                "new_dir/added_untouched.txt",
+                b"cp-added-untouched".as_slice(),
+            ),
+            ("untouched_dir/added_clean.txt", b"cp-clean".as_slice()),
+        ] {
+            let applied_identity = root
+                .write_file_atomic(
+                    Path::new(rel),
+                    bytes,
+                    false,
+                    &snapshot.preexisting_dirs,
+                    &mut created_dirs,
+                )
+                .expect("apply write");
+            applied.insert(
+                PathBuf::from(rel),
+                AppliedPathExpectation::RegularFile {
+                    sha256: hash_bytes_sha256(bytes),
+                    len: bytes.len() as u64,
+                    applied_identity,
+                },
+            );
+        }
+        for rel in ["removed_recreated.txt", "removed_untouched.txt"] {
+            assert!(root.unlink_file(Path::new(rel)).expect("unlink"));
+            applied.insert(PathBuf::from(rel), AppliedPathExpectation::Removed);
+        }
+
+        // Simulate concurrent user edits between worktree apply and ref failure.
+        fs::write(
+            workdir.path().join("existing_edited.txt"),
+            b"user-kept-existing",
+        )
+        .expect("concurrent edit existing");
+        fs::write(
+            workdir.path().join("new_dir/added_edited.txt"),
+            b"user-kept-added",
+        )
+        .expect("concurrent edit added");
+        fs::write(
+            workdir.path().join("removed_recreated.txt"),
+            b"user-recreated-file",
+        )
+        .expect("concurrent recreate removed");
+
+        let outcome = snapshot.restore(&root, &created_dirs, &applied);
+        assert!(
+            outcome.errors.is_empty(),
+            "no hard rollback errors expected: {:?}",
+            outcome.errors
+        );
+        assert_eq!(
+            outcome.warnings.len(),
+            3,
+            "expected warnings for all 3 preserved concurrent edits: {:?}",
+            outcome.warnings
+        );
+
+        // Concurrent edits MUST be preserved intact.
+        assert_eq!(
+            fs::read(workdir.path().join("existing_edited.txt")).expect("read existing_edited"),
+            b"user-kept-existing"
+        );
+        assert_eq!(
+            fs::read(workdir.path().join("new_dir/added_edited.txt")).expect("read added_edited"),
+            b"user-kept-added"
+        );
+        assert!(
+            workdir.path().join("new_dir").is_dir(),
+            "parent dir of preserved concurrent edit must NOT be removed"
+        );
+        assert_eq!(
+            fs::read(workdir.path().join("removed_recreated.txt")).expect("read removed_recreated"),
+            b"user-recreated-file"
+        );
+
+        // Untouched cherry-pick writes MUST be cleanly rolled back.
+        assert_eq!(
+            fs::read(workdir.path().join("existing_untouched.txt"))
+                .expect("read existing_untouched"),
+            b"orig-untouched"
+        );
+        assert_eq!(
+            fs::read(workdir.path().join("removed_untouched.txt")).expect("read removed_untouched"),
+            b"orig-removed-untouched"
+        );
+        assert!(
+            !workdir.path().join("new_dir/added_untouched.txt").exists(),
+            "untouched added file inside shared dir must still be unlinked"
+        );
+        assert!(
+            !workdir.path().join("untouched_dir").exists(),
+            "untouched newly-created dir and file must still be cleaned up"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_index_and_worktree_rolls_back_index_on_post_replace_epoch_obstacle() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        let meta_dir = tempfile::tempdir().expect("meta_dir");
+        let index_file = meta_dir.path().join("index");
+
+        let hash_a: ObjectHash = "1".repeat(40).parse().expect("hash_a");
+        let hash_b: ObjectHash = "2".repeat(40).parse().expect("hash_b");
+
+        let mut current_index = Index::new();
+        current_index.add(IndexEntry::new_from_blob("base.txt".to_string(), hash_a, 4));
+        crate::utils::index_tx::publish(&current_index, &index_file)
+            .expect("publish initial index");
+        let pre_hash =
+            hash_file_nofollow_bounded(&index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)
+                .expect("hash initial index")
+                .expect("initial index exists");
+
+        let mut new_index = Index::new();
+        new_index.add(IndexEntry::new_from_blob("base.txt".to_string(), hash_a, 4));
+        new_index.add(IndexEntry::new_from_blob(
+            "picked.txt".to_string(),
+            hash_b,
+            6,
+        ));
+
+        // Turn `<index>.index-tx-epoch` into a directory obstacle so `index_tx`
+        // atomically replaces `.libra/index` with `new_index` and THEN fails
+        // writing the epoch file (post-replace error!).
+        let epoch_obstacle = crate::utils::index_tx::epoch_path(&index_file);
+        if epoch_obstacle.exists() {
+            fs::remove_file(&epoch_obstacle).expect("remove old epoch file");
+        }
+        fs::create_dir(&epoch_obstacle).expect("create epoch obstacle directory");
+
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+        let delta = CherryPickWorktreeDelta::default();
+        let snapshot = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+            &root,
+            &delta.affected_paths,
+            meta_dir.path(),
+        )
+        .expect("capture snapshot");
+
+        let err = apply_index_and_worktree_with_snapshot(
+            &root,
+            &current_index,
+            Some(pre_hash),
+            &new_index,
+            &index_file,
+            &delta,
+            &[],
+            snapshot,
+        )
+        .err()
+        .expect("post-replace epoch obstacle must fail publish");
+        assert!(
+            matches!(err, CherryPickSingleError::SaveFailed(ref msg) if msg.contains("failed to save index")),
+            "unexpected error: {err:?}"
+        );
+
+        let after_hash =
+            hash_file_nofollow_bounded(&index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)
+                .expect("hash rolled-back index")
+                .expect("index still exists");
+        assert_eq!(
+            after_hash, pre_hash,
+            "post-replace publish failure must roll back .libra/index to current_index"
+        );
+        let loaded = load_index_or_empty(&index_file).expect("load restored index");
+        assert!(loaded.get("base.txt", 0).is_some());
+        assert!(
+            loaded.get("picked.txt", 0).is_none(),
+            "candidate entry must not remain in index after post-replace rollback"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_guard_preserves_concurrent_index_update_instead_of_clobbering() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        let meta_dir = tempfile::tempdir().expect("meta_dir");
+        let index_file = meta_dir.path().join("index");
+
+        let hash_a: ObjectHash = "1".repeat(40).parse().expect("hash_a");
+        let hash_b: ObjectHash = "2".repeat(40).parse().expect("hash_b");
+        let hash_c: ObjectHash = "3".repeat(40).parse().expect("hash_c");
+
+        let mut initial_index = Index::new();
+        initial_index.add(IndexEntry::new_from_blob("base.txt".to_string(), hash_a, 4));
+        crate::utils::index_tx::publish(&initial_index, &index_file)
+            .expect("publish initial index");
+        let (current_index, loaded_sha256) =
+            load_index_with_baseline_sha256(&index_file).expect("load initial index with sha256");
+
+        let mut new_index = Index::new();
+        new_index.add(IndexEntry::new_from_blob("base.txt".to_string(), hash_a, 4));
+        new_index.add(IndexEntry::new_from_blob(
+            "picked.txt".to_string(),
+            hash_b,
+            6,
+        ));
+
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+        let mut delta = CherryPickWorktreeDelta::default();
+        delta.affected_paths.insert(PathBuf::from("conflict.txt"));
+        let snapshot = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+            &root,
+            &delta.affected_paths,
+            meta_dir.path(),
+        )
+        .expect("capture snapshot");
+
+        let rendered = vec![RenderedConflictFile {
+            path: PathBuf::from("conflict.txt"),
+            content: b"conflict-bytes".to_vec(),
+            executable: false,
+        }];
+        let guard = apply_index_and_worktree_with_snapshot(
+            &root,
+            &current_index,
+            loaded_sha256,
+            &new_index,
+            &index_file,
+            &delta,
+            &rendered,
+            snapshot,
+        )
+        .expect("apply index and worktree");
+        assert!(workdir.path().join("conflict.txt").is_file());
+
+        // Simulate a concurrent `libra add` publishing another index before ref failure.
+        let mut concurrent_index = Index::new();
+        concurrent_index.add(IndexEntry::new_from_blob("base.txt".to_string(), hash_a, 4));
+        concurrent_index.add(IndexEntry::new_from_blob(
+            "picked.txt".to_string(),
+            hash_b,
+            6,
+        ));
+        concurrent_index.add(IndexEntry::new_from_blob(
+            "concurrent_staged.txt".to_string(),
+            hash_c,
+            10,
+        ));
+        crate::utils::index_tx::publish(&concurrent_index, &index_file)
+            .expect("concurrent index publish");
+        let concurrent_hash =
+            hash_file_nofollow_bounded(&index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)
+                .expect("hash concurrent index")
+                .expect("concurrent index exists");
+
+        let err = guard.rollback(CherryPickSingleError::SaveFailed(
+            "simulated ref update failure".to_string(),
+        ));
+        assert!(
+            matches!(
+                err,
+                CherryPickSingleError::SaveFailed(ref msg)
+                    if msg.contains("preserved concurrent index modification")
+            ),
+            "rollback error must report preserved concurrent index update: {err:?}"
+        );
+
+        // Concurrent index MUST remain intact, while untouched worktree write MUST still roll back.
+        let after_hash =
+            hash_file_nofollow_bounded(&index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)
+                .expect("hash index after rollback")
+                .expect("index exists");
+        assert_eq!(
+            after_hash, concurrent_hash,
+            "concurrent index update must be preserved instead of overwritten"
+        );
+        let loaded = load_index_or_empty(&index_file).expect("load index");
+        assert!(
+            loaded.get("concurrent_staged.txt", 0).is_some(),
+            "concurrently staged entry must survive rollback"
+        );
+        assert!(
+            !workdir.path().join("conflict.txt").exists(),
+            "untouched cherry-pick worktree write must still be rolled back"
+        );
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn redb_head_advance_cas_batch_aborts_when_head_switches_without_mutating_old_branch() {
+        use crate::{
+            internal::db::schema::DatabaseRole,
+            storage::{
+                GitStore, RedbConfigStore, RedbGitStore, RefBatchCasOutcome, RefKey, RefTarget,
+            },
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_store = RedbGitStore::create(dir.path().join("git.redb")).expect("create git.redb");
+        let cfg_store =
+            RedbConfigStore::create(dir.path().join("config.redb"), DatabaseRole::Repository)
+                .expect("create config.redb");
+
+        let old_oid: ObjectHash = "1".repeat(40).parse().expect("old_oid");
+        let new_oid: ObjectHash = "2".repeat(40).parse().expect("new_oid");
+
+        // Seed `main` and `other` at `old_oid`, with main worktree `LocalHead` on `main`.
+        git_store
+            .update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "main".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(old_oid.to_string())),
+                &[],
+            )
+            .await
+            .expect("seed main");
+        git_store
+            .update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "other".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(old_oid.to_string())),
+                &[],
+            )
+            .await
+            .expect("seed other");
+        git_store
+            .update_ref_cas(
+                &RefKey::LocalHead { worktree_id: None },
+                None,
+                Some(&RefTarget::Symbolic("main".to_string())),
+                &[],
+            )
+            .await
+            .expect("seed HEAD -> main");
+
+        let context = ReflogContext {
+            old_oid: old_oid.to_string(),
+            new_oid: new_oid.to_string(),
+            action: ReflogAction::CherryPick {
+                source_message: "picked commit".to_string(),
+            },
+        };
+        let cas_ops = build_redb_head_advance_cas_ops(
+            &cfg_store,
+            &Head::Branch("main".to_string()),
+            Some(&old_oid),
+            &new_oid.to_string(),
+            &context,
+        )
+        .await
+        .expect("build atomic Redb CAS ops");
+        assert_eq!(
+            cas_ops.len(),
+            2,
+            "attached branch advance must fence LocalHead + LocalBranch"
+        );
+
+        // Concurrently switch LocalHead to `other` while keeping `main`'s tip at `old_oid`!
+        git_store
+            .update_ref_cas(
+                &RefKey::LocalHead { worktree_id: None },
+                Some(&RefTarget::Symbolic("main".to_string())),
+                Some(&RefTarget::Symbolic("other".to_string())),
+                &[],
+            )
+            .await
+            .expect("concurrent HEAD switch to other");
+
+        let outcome = git_store
+            .update_refs_cas_batch_atomic(&cas_ops)
+            .await
+            .expect("execute atomic CAS batch");
+        assert_eq!(
+            outcome,
+            RefBatchCasOutcome::CasConflict {
+                index: 0,
+                actual: Some(RefTarget::Symbolic("other".to_string())),
+            },
+            "atomic batch CAS must abort at op 0 (LocalHead fence) after concurrent HEAD switch"
+        );
+        assert_eq!(
+            git_store
+                .get_ref(&RefKey::LocalBranch {
+                    name: "main".to_string(),
+                })
+                .await
+                .expect("read main"),
+            Some(RefTarget::Direct(old_oid.to_string())),
+            "old branch `main` must NOT be mutated after HEAD switched to `other`"
+        );
+        assert_eq!(
+            git_store
+                .get_ref(&RefKey::LocalBranch {
+                    name: "other".to_string(),
+                })
+                .await
+                .expect("read other"),
+            Some(RefTarget::Direct(old_oid.to_string())),
+            "new branch `other` must remain untouched"
+        );
+        assert!(
+            git_store
+                .list_reflog("refs/heads/main", None, None)
+                .await
+                .expect("list main reflog")
+                .is_empty(),
+            "aborted atomic batch must append zero branch reflog entries"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_index_and_worktree_refuses_concurrent_index_modification_before_lock() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        let meta_dir = tempfile::tempdir().expect("meta_dir");
+        let index_file = meta_dir.path().join("index");
+
+        let hash_a: ObjectHash = "1".repeat(40).parse().expect("hash_a");
+        let hash_b: ObjectHash = "2".repeat(40).parse().expect("hash_b");
+        let hash_c: ObjectHash = "3".repeat(40).parse().expect("hash_c");
+
+        // Sub-case A: index existed when loaded, then a concurrent writer staged
+        // another file before `apply_index_and_worktree_with_snapshot` acquired `IndexTxLock`.
+        let mut initial = Index::new();
+        initial.add(IndexEntry::new_from_blob("base.txt".to_string(), hash_a, 4));
+        crate::utils::index_tx::publish(&initial, &index_file).expect("publish initial index");
+
+        let (current_index, loaded_sha256) =
+            load_index_with_baseline_sha256(&index_file).expect("load baseline index");
+        assert!(loaded_sha256.is_some());
+
+        // Concurrent writer updates `.libra/index` after cherry-pick loaded it!
+        let mut concurrent = Index::new();
+        concurrent.add(IndexEntry::new_from_blob("base.txt".to_string(), hash_a, 4));
+        concurrent.add(IndexEntry::new_from_blob(
+            "newer_staged.txt".to_string(),
+            hash_c,
+            8,
+        ));
+        crate::utils::index_tx::publish(&concurrent, &index_file)
+            .expect("publish concurrent newer index");
+        let concurrent_sha256 =
+            hash_file_nofollow_bounded(&index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)
+                .expect("hash concurrent index")
+                .expect("concurrent index exists");
+
+        let mut new_index = Index::new();
+        new_index.add(IndexEntry::new_from_blob("base.txt".to_string(), hash_a, 4));
+        new_index.add(IndexEntry::new_from_blob(
+            "picked.txt".to_string(),
+            hash_b,
+            6,
+        ));
+
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+        let mut delta = CherryPickWorktreeDelta::default();
+        delta.affected_paths.insert(PathBuf::from("conflict.txt"));
+        let snapshot = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+            &root,
+            &delta.affected_paths,
+            meta_dir.path(),
+        )
+        .expect("capture snapshot");
+        let rendered = vec![RenderedConflictFile {
+            path: PathBuf::from("conflict.txt"),
+            content: b"should-never-be-written".to_vec(),
+            executable: false,
+        }];
+
+        let err = apply_index_and_worktree_with_snapshot(
+            &root,
+            &current_index,
+            loaded_sha256,
+            &new_index,
+            &index_file,
+            &delta,
+            &rendered,
+            snapshot,
+        )
+        .err()
+        .expect("stale index publish must fail closed");
+        assert!(
+            matches!(
+                err,
+                CherryPickSingleError::SaveFailed(ref msg)
+                    if msg.contains("index changed concurrently before cherry-pick could publish")
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            hash_file_nofollow_bounded(&index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)
+                .expect("hash index after refusal"),
+            Some(concurrent_sha256),
+            "newer concurrent index must NOT be overwritten"
+        );
+        assert!(
+            !workdir.path().join("conflict.txt").exists(),
+            "worktree must NOT be mutated when index baseline check fails"
+        );
+
+        // Sub-case B: index was ABSENT when loaded (`None`), then concurrently created before lock.
+        let meta_dir_absent = tempfile::tempdir().expect("meta_dir_absent");
+        let absent_index_file = meta_dir_absent.path().join("index");
+        let (empty_index, absent_sha256) =
+            load_index_with_baseline_sha256(&absent_index_file).expect("load absent index");
+        assert_eq!(absent_sha256, None);
+
+        crate::utils::index_tx::publish(&concurrent, &absent_index_file)
+            .expect("concurrent writer creates index");
+        let created_sha256 = hash_file_nofollow_bounded(
+            &absent_index_file,
+            crate::utils::index_tx::MAX_INDEX_LOAD_BYTES,
+        )
+        .expect("hash created index")
+        .expect("created index exists");
+
+        let snapshot_b = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+            &root,
+            &delta.affected_paths,
+            meta_dir_absent.path(),
+        )
+        .expect("capture snapshot_b");
+        let err_b = apply_index_and_worktree_with_snapshot(
+            &root,
+            &empty_index,
+            absent_sha256,
+            &new_index,
+            &absent_index_file,
+            &delta,
+            &rendered,
+            snapshot_b,
+        )
+        .err()
+        .expect("concurrent index creation after absent load must fail closed");
+        assert!(
+            matches!(
+                err_b,
+                CherryPickSingleError::SaveFailed(ref msg)
+                    if msg.contains("index changed concurrently before cherry-pick could publish")
+            ),
+            "unexpected error: {err_b:?}"
+        );
+        assert_eq!(
+            hash_file_nofollow_bounded(
+                &absent_index_file,
+                crate::utils::index_tx::MAX_INDEX_LOAD_BYTES,
+            )
+            .expect("hash created index after refusal"),
+            Some(created_sha256),
+            "concurrently created index must NOT be overwritten"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kernel_atomic_rollback_preserves_concurrent_creations_edits_and_inode_replacements() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+        let preexisting = HashSet::new();
+        let mut created_dirs = Vec::new();
+
+        // 1. Restoring a `Removed` regular file / symlink fails atomically with
+        //    `PreservedConcurrent` (`EEXIST`) when a concurrent entry exists, and
+        //    restores cleanly when absent.
+        fs::write(workdir.path().join("removed_race.txt"), b"concurrent-new")
+            .expect("write concurrent removed_race");
+        let mut orig_cursor = io::Cursor::new(b"original-backup".as_slice());
+        let res_exists = root
+            .restore_removed_file_atomic_noreplace(
+                Path::new("removed_race.txt"),
+                &mut orig_cursor,
+                false,
+                Some(0o644),
+                &preexisting,
+                &mut created_dirs,
+            )
+            .expect("atomic noreplace restore");
+        assert_eq!(res_exists, AtomicRollbackResult::PreservedConcurrent);
+        assert_eq!(
+            fs::read(workdir.path().join("removed_race.txt")).expect("read removed_race"),
+            b"concurrent-new",
+            "EEXIST must preserve concurrent file untouched"
+        );
+
+        let mut orig_clean = io::Cursor::new(b"restored-clean".as_slice());
+        let res_clean = root
+            .restore_removed_file_atomic_noreplace(
+                Path::new("removed_clean.txt"),
+                &mut orig_clean,
+                false,
+                Some(0o644),
+                &preexisting,
+                &mut created_dirs,
+            )
+            .expect("atomic noreplace restore clean");
+        assert_eq!(res_clean, AtomicRollbackResult::Reverted);
+        assert_eq!(
+            fs::read(workdir.path().join("removed_clean.txt")).expect("read removed_clean"),
+            b"restored-clean"
+        );
+
+        fs::write(workdir.path().join("removed_link_race"), b"concurrent-file")
+            .expect("write concurrent at symlink path");
+        let sym_exists = root
+            .restore_removed_symlink_atomic_noreplace(
+                Path::new("removed_link_race"),
+                b"orig-target",
+                &preexisting,
+                &mut created_dirs,
+            )
+            .expect("atomic symlinkat restore");
+        assert_eq!(sym_exists, AtomicRollbackResult::PreservedConcurrent);
+        assert_eq!(
+            fs::read(workdir.path().join("removed_link_race")).expect("read concurrent file"),
+            b"concurrent-file"
+        );
+
+        // 2. Conditional `RENAME_EXCHANGE` rollback on a written regular file:
+        //    (a) untouched write -> reverted to backup
+        let untouched_id = root
+            .write_file_atomic(
+                Path::new("exchange_ok.txt"),
+                b"cp-written",
+                false,
+                &preexisting,
+                &mut created_dirs,
+            )
+            .expect("write exchange_ok");
+        let untouched_exp = AppliedPathExpectation::RegularFile {
+            sha256: hash_bytes_sha256(b"cp-written"),
+            len: 10,
+            applied_identity: untouched_id,
+        };
+        let mut backup_ok = io::Cursor::new(b"orig-ok".as_slice());
+        assert_eq!(
+            root.exchange_restore_file_conditional(
+                Path::new("exchange_ok.txt"),
+                &mut backup_ok,
+                false,
+                Some(0o644),
+                &untouched_exp,
+            )
+            .expect("exchange restore untouched"),
+            AtomicRollbackResult::Reverted
+        );
+        assert_eq!(
+            fs::read(workdir.path().join("exchange_ok.txt")).expect("read exchange_ok"),
+            b"orig-ok"
+        );
+
+        //    (b) concurrent content edit -> swapped back intact!
+        let edited_id = root
+            .write_file_atomic(
+                Path::new("exchange_edited.txt"),
+                b"cp-written",
+                false,
+                &preexisting,
+                &mut created_dirs,
+            )
+            .expect("write exchange_edited");
+        let edited_exp = AppliedPathExpectation::RegularFile {
+            sha256: hash_bytes_sha256(b"cp-written"),
+            len: 10,
+            applied_identity: edited_id,
+        };
+        fs::write(
+            workdir.path().join("exchange_edited.txt"),
+            b"user-race-edit",
+        )
+        .expect("concurrent edit");
+        let mut backup_ed = io::Cursor::new(b"orig-edited".as_slice());
+        assert_eq!(
+            root.exchange_restore_file_conditional(
+                Path::new("exchange_edited.txt"),
+                &mut backup_ed,
+                false,
+                Some(0o644),
+                &edited_exp,
+            )
+            .expect("exchange restore detects concurrent edit"),
+            AtomicRollbackResult::PreservedConcurrent
+        );
+        assert_eq!(
+            fs::read(workdir.path().join("exchange_edited.txt")).expect("read preserved edit"),
+            b"user-race-edit",
+            "RENAME_EXCHANGE swap-back must preserve concurrent content edit"
+        );
+
+        //    (c) concurrent atomic replacement with a NEW inode (even with identical bytes!) -> swapped back intact!
+        let replaced_id = root
+            .write_file_atomic(
+                Path::new("exchange_ino.txt"),
+                b"cp-same-bytes",
+                false,
+                &preexisting,
+                &mut created_dirs,
+            )
+            .expect("write exchange_ino");
+        let replaced_exp = AppliedPathExpectation::RegularFile {
+            sha256: hash_bytes_sha256(b"cp-same-bytes"),
+            len: 13,
+            applied_identity: replaced_id,
+        };
+        let replacement_tmp = workdir.path().join("user_new_inode.tmp");
+        fs::write(&replacement_tmp, b"cp-same-bytes").expect("write replacement tmp");
+        fs::rename(&replacement_tmp, workdir.path().join("exchange_ino.txt"))
+            .expect("atomically replace with new inode");
+        let new_ino_meta =
+            fs::symlink_metadata(workdir.path().join("exchange_ino.txt")).expect("stat new inode");
+        let mut backup_ino = io::Cursor::new(b"orig-ino".as_slice());
+        assert_eq!(
+            root.exchange_restore_file_conditional(
+                Path::new("exchange_ino.txt"),
+                &mut backup_ino,
+                false,
+                Some(0o644),
+                &replaced_exp,
+            )
+            .expect("exchange restore detects new inode"),
+            AtomicRollbackResult::PreservedConcurrent
+        );
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::symlink_metadata(workdir.path().join("exchange_ino.txt"))
+                .expect("stat after swap-back")
+                .ino(),
+            new_ino_meta.ino(),
+            "concurrent inode replacement must be preserved even when content bytes match"
+        );
+
+        // 3. Quarantine-rename unlink for originally-missing file:
+        //    (a) untouched write -> cleanly removed
+        let added_ok_id = root
+            .write_file_atomic(
+                Path::new("quarantine_ok.txt"),
+                b"cp-added",
+                false,
+                &preexisting,
+                &mut created_dirs,
+            )
+            .expect("write quarantine_ok");
+        let added_ok_exp = AppliedPathExpectation::RegularFile {
+            sha256: hash_bytes_sha256(b"cp-added"),
+            len: 8,
+            applied_identity: added_ok_id,
+        };
+        assert_eq!(
+            root.quarantine_unlink_conditional(Path::new("quarantine_ok.txt"), &added_ok_exp)
+                .expect("quarantine unlink untouched"),
+            AtomicRollbackResult::Reverted
+        );
+        assert!(!workdir.path().join("quarantine_ok.txt").exists());
+
+        //    (b) concurrent edit -> quarantined, detected, restored back to leaf with zero loss!
+        let added_ed_id = root
+            .write_file_atomic(
+                Path::new("quarantine_edited.txt"),
+                b"cp-added",
+                false,
+                &preexisting,
+                &mut created_dirs,
+            )
+            .expect("write quarantine_edited");
+        let added_ed_exp = AppliedPathExpectation::RegularFile {
+            sha256: hash_bytes_sha256(b"cp-added"),
+            len: 8,
+            applied_identity: added_ed_id,
+        };
+        fs::write(
+            workdir.path().join("quarantine_edited.txt"),
+            b"user-edited-added",
+        )
+        .expect("concurrent edit added file");
+        assert_eq!(
+            root.quarantine_unlink_conditional(Path::new("quarantine_edited.txt"), &added_ed_exp)
+                .expect("quarantine unlink preserves concurrent edit"),
+            AtomicRollbackResult::PreservedConcurrent
+        );
+        assert_eq!(
+            fs::read(workdir.path().join("quarantine_edited.txt")).expect("read restored added"),
+            b"user-edited-added"
+        );
+
+        // Verify zero stray `.libra-cp-*` temp or quarantine files remain in workdir!
+        for entry in fs::read_dir(workdir.path()).expect("read workdir") {
+            let name = entry.expect("dir entry").file_name();
+            let s = name.to_string_lossy();
+            assert!(
+                !s.starts_with(".libra-cp"),
+                "stray temp/quarantine entry left behind in workdir: {s}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_removes_previously_absent_index_instead_of_writing_empty_file() {
+        let hash_b: ObjectHash = "2".repeat(40).parse().expect("hash_b");
+        let mut new_index = Index::new();
+        new_index.add(IndexEntry::new_from_blob(
+            "picked.txt".to_string(),
+            hash_b,
+            6,
+        ));
+
+        // Sub-case A: WorktreeIndexRollbackGuard::rollback when index did not exist before apply.
+        {
+            let workdir = tempfile::tempdir().expect("workdir");
+            let meta_dir = tempfile::tempdir().expect("meta_dir");
+            let index_file = meta_dir.path().join("index");
+            assert!(!index_file.exists(), "index must start absent");
+
+            let (current_index, loaded_sha256) =
+                load_index_with_baseline_sha256(&index_file).expect("load absent index");
+            assert_eq!(loaded_sha256, None);
+
+            let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+            let mut delta = CherryPickWorktreeDelta::default();
+            delta.affected_paths.insert(PathBuf::from("conflict.txt"));
+            let snapshot = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+                &root,
+                &delta.affected_paths,
+                meta_dir.path(),
+            )
+            .expect("capture snapshot");
+            let rendered = vec![RenderedConflictFile {
+                path: PathBuf::from("conflict.txt"),
+                content: b"temp-conflict".to_vec(),
+                executable: false,
+            }];
+
+            let guard = apply_index_and_worktree_with_snapshot(
+                &root,
+                &current_index,
+                loaded_sha256,
+                &new_index,
+                &index_file,
+                &delta,
+                &rendered,
+                snapshot,
+            )
+            .expect("apply over absent index");
+            assert!(index_file.exists(), "index should exist after publish");
+            assert!(workdir.path().join("conflict.txt").exists());
+
+            let _ = guard.rollback(CherryPickSingleError::SaveFailed(
+                "simulated ref update failure".to_string(),
+            ));
+            assert!(
+                !index_file.exists(),
+                "rollback must remove previously-absent index completely instead of writing an empty index file"
+            );
+            assert!(
+                !workdir.path().join("conflict.txt").exists(),
+                "worktree write must also be rolled back"
+            );
+        }
+
+        // Sub-case B: post-replace publish error (epoch obstacle dir) when index did not exist before.
+        {
+            let workdir = tempfile::tempdir().expect("workdir");
+            let meta_dir = tempfile::tempdir().expect("meta_dir");
+            let index_file = meta_dir.path().join("index");
+            assert!(!index_file.exists(), "index must start absent");
+
+            let epoch_obstacle = crate::utils::index_tx::epoch_path(&index_file);
+            fs::create_dir(&epoch_obstacle).expect("create epoch obstacle dir");
+
+            let (current_index, loaded_sha256) =
+                load_index_with_baseline_sha256(&index_file).expect("load absent index");
+            assert_eq!(loaded_sha256, None);
+
+            let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+            let delta = CherryPickWorktreeDelta::default();
+            let snapshot = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+                &root,
+                &delta.affected_paths,
+                meta_dir.path(),
+            )
+            .expect("capture snapshot");
+
+            let err = apply_index_and_worktree_with_snapshot(
+                &root,
+                &current_index,
+                loaded_sha256,
+                &new_index,
+                &index_file,
+                &delta,
+                &[],
+                snapshot,
+            )
+            .err()
+            .expect("post-replace epoch obstacle must fail publish");
+            assert!(
+                matches!(err, CherryPickSingleError::SaveFailed(ref msg) if msg.contains("failed to save index")),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                !index_file.exists(),
+                "post-replace publish error rollback must remove previously-absent index completely"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_index_lock_blocks_publish_and_rollback_without_mutating_index() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        let meta_dir = tempfile::tempdir().expect("meta_dir");
+        let index_file = meta_dir.path().join("index");
+        let git_lock_path = crate::utils::index_tx::git_lock_path(&index_file);
+
+        let hash_a: ObjectHash = "1".repeat(40).parse().expect("hash_a");
+        let hash_b: ObjectHash = "2".repeat(40).parse().expect("hash_b");
+
+        let mut initial = Index::new();
+        initial.add(IndexEntry::new_from_blob("base.txt".to_string(), hash_a, 4));
+        crate::utils::index_tx::publish(&initial, &index_file).expect("publish initial index");
+        let (current_index, loaded_sha256) =
+            load_index_with_baseline_sha256(&index_file).expect("load baseline index");
+
+        let mut new_index = Index::new();
+        new_index.add(IndexEntry::new_from_blob("base.txt".to_string(), hash_a, 4));
+        new_index.add(IndexEntry::new_from_blob(
+            "picked.txt".to_string(),
+            hash_b,
+            6,
+        ));
+
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+        let mut delta = CherryPickWorktreeDelta::default();
+        delta.affected_paths.insert(PathBuf::from("conflict.txt"));
+        let rendered = vec![RenderedConflictFile {
+            path: PathBuf::from("conflict.txt"),
+            content: b"conflict-data".to_vec(),
+            executable: false,
+        }];
+
+        // Pre-existing `.libra/index.lock` simulates a concurrent `git` writer.
+        fs::write(&git_lock_path, b"concurrent-git-lock").expect("create index.lock");
+        let snapshot_blocked = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+            &root,
+            &delta.affected_paths,
+            meta_dir.path(),
+        )
+        .expect("capture snapshot");
+        let err = apply_index_and_worktree_with_snapshot(
+            &root,
+            &current_index,
+            loaded_sha256,
+            &new_index,
+            &index_file,
+            &delta,
+            &rendered,
+            snapshot_blocked,
+        )
+        .err()
+        .expect("pre-existing index.lock must block index publication");
+        assert!(
+            matches!(
+                err,
+                CherryPickSingleError::SaveFailed(ref msg)
+                    if msg.contains("Unable to create") && msg.contains("File exists")
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            hash_file_nofollow_bounded(&index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)
+                .expect("hash index after refusal"),
+            loaded_sha256,
+            "index must remain completely untouched while index.lock is held"
+        );
+        assert!(
+            !workdir.path().join("conflict.txt").exists(),
+            "worktree must remain untouched when index.lock blocks publish"
+        );
+        assert_eq!(
+            fs::read(&git_lock_path).expect("pre-existing index.lock must survive"),
+            b"concurrent-git-lock",
+            "cherry-pick must never delete another process's index.lock"
+        );
+
+        // Once the external lock is released, publish succeeds and cleans up its own index.lock.
+        fs::remove_file(&git_lock_path).expect("remove external index.lock");
+        let snapshot_ok = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+            &root,
+            &delta.affected_paths,
+            meta_dir.path(),
+        )
+        .expect("capture snapshot ok");
+        let guard = apply_index_and_worktree_with_snapshot(
+            &root,
+            &current_index,
+            loaded_sha256,
+            &new_index,
+            &index_file,
+            &delta,
+            &rendered,
+            snapshot_ok,
+        )
+        .expect("publish succeeds once index.lock is gone");
+        assert!(
+            !git_lock_path.exists(),
+            "cherry-pick must unlink index.lock immediately after publish verification"
+        );
+        let published_hash =
+            hash_file_nofollow_bounded(&index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)
+                .expect("hash published index");
+
+        // If another `git` process acquires index.lock before rollback, rollback refuses to
+        // clobber `.libra/index` and leaves the external index.lock intact.
+        fs::write(&git_lock_path, b"git-lock-during-rollback").expect("create rollback index.lock");
+        let rb_err = guard.rollback(CherryPickSingleError::SaveFailed(
+            "simulated ref failure".to_string(),
+        ));
+        assert!(
+            matches!(
+                rb_err,
+                CherryPickSingleError::SaveFailed(ref msg)
+                    if msg.contains("failed to lock git index") && msg.contains("File exists")
+            ),
+            "rollback must report git index.lock contention: {rb_err:?}"
+        );
+        assert_eq!(
+            hash_file_nofollow_bounded(&index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)
+                .expect("hash index after blocked rollback"),
+            published_hash,
+            "index must not be mutated during rollback while external index.lock exists"
+        );
+        assert_eq!(
+            fs::read(&git_lock_path).expect("rollback external index.lock preserved"),
+            b"git-lock-during-rollback"
+        );
+    }
+
+    #[test]
+    fn verify_published_index_hash_rejects_missing_mismatch_and_errors() {
+        let expected = hash_bytes_sha256(b"candidate-index");
+        let different = hash_bytes_sha256(b"different-index");
+
+        assert_eq!(
+            verify_published_index_hash(Ok(Some(expected)), expected),
+            Ok(expected)
+        );
+        let missing_err = verify_published_index_hash(Ok(None), expected)
+            .expect_err("Ok(None) must be rejected instead of silently succeeding");
+        assert!(
+            missing_err.contains("published index disappeared during post-publish verification"),
+            "unexpected missing-index diagnostic: {missing_err}"
+        );
+        let mismatch_err = verify_published_index_hash(Ok(Some(different)), expected)
+            .expect_err("hash mismatch must be rejected");
+        assert!(
+            mismatch_err.contains("published index changed unexpectedly"),
+            "unexpected mismatch diagnostic: {mismatch_err}"
+        );
+        let io_err = verify_published_index_hash(Err("permission denied".to_string()), expected)
+            .expect_err("I/O error must be rejected");
+        assert!(
+            io_err.contains("failed to verify published index: permission denied"),
+            "unexpected I/O error diagnostic: {io_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conditional_apply_preserves_concurrent_creation_and_tracked_edits() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        let meta_dir = tempfile::tempdir().expect("meta_dir");
+        let index_file = meta_dir.path().join("index");
+
+        let hash_a: ObjectHash = "1".repeat(40).parse().expect("hash_a");
+        let hash_b: ObjectHash = "2".repeat(40).parse().expect("hash_b");
+
+        let mut initial = Index::new();
+        initial.add(IndexEntry::new_from_blob(
+            "tracked.txt".to_string(),
+            hash_a,
+            4,
+        ));
+        initial.add(IndexEntry::new_from_blob(
+            "to_remove.txt".to_string(),
+            hash_a,
+            8,
+        ));
+        crate::utils::index_tx::publish(&initial, &index_file).expect("publish initial index");
+        let (current_index, loaded_sha256) =
+            load_index_with_baseline_sha256(&index_file).expect("load baseline index");
+
+        let mut new_index = Index::new();
+        new_index.add(IndexEntry::new_from_blob(
+            "tracked.txt".to_string(),
+            hash_b,
+            9,
+        ));
+
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+
+        // Case 1: Path captured as `Missing` is concurrently created before apply -> EEXIST abort!
+        {
+            let mut delta = CherryPickWorktreeDelta::default();
+            delta.affected_paths.insert(PathBuf::from("new_file.txt"));
+            let snapshot = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+                &root,
+                &delta.affected_paths,
+                meta_dir.path(),
+            )
+            .expect("capture missing snapshot");
+
+            fs::write(workdir.path().join("new_file.txt"), b"user-untracked-file")
+                .expect("concurrently create new_file.txt");
+
+            let rendered = vec![RenderedConflictFile {
+                path: PathBuf::from("new_file.txt"),
+                content: b"cherry-pick-should-not-overwrite".to_vec(),
+                executable: false,
+            }];
+            let err = apply_index_and_worktree_with_snapshot(
+                &root,
+                &current_index,
+                loaded_sha256,
+                &new_index,
+                &index_file,
+                &delta,
+                &rendered,
+                snapshot,
+            )
+            .err()
+            .expect("concurrent creation at Missing path must abort apply");
+            assert!(
+                matches!(
+                    err,
+                    CherryPickSingleError::SaveFailed(ref msg)
+                        if msg.contains("refusing to overwrite concurrently created path 'new_file.txt'")
+                ),
+                "unexpected error: {err:?}"
+            );
+            assert_eq!(
+                fs::read(workdir.path().join("new_file.txt")).expect("read preserved file"),
+                b"user-untracked-file",
+                "concurrently created file must remain 100% untouched"
+            );
+            assert_eq!(
+                hash_file_nofollow_bounded(
+                    &index_file,
+                    crate::utils::index_tx::MAX_INDEX_LOAD_BYTES,
+                )
+                .expect("hash rolled-back index"),
+                loaded_sha256,
+                "index must roll back cleanly after EEXIST abort"
+            );
+            fs::remove_file(workdir.path().join("new_file.txt")).expect("cleanup new_file");
+        }
+
+        // Case 2: Tracked file modified concurrently after snapshot -> RENAME_EXCHANGE swaps back!
+        {
+            fs::write(workdir.path().join("tracked.txt"), b"orig").expect("write tracked.txt");
+            let mut delta = CherryPickWorktreeDelta::default();
+            delta
+                .affected_paths
+                .insert(PathBuf::from("clean_first.txt"));
+            delta.affected_paths.insert(PathBuf::from("tracked.txt"));
+            let snapshot = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+                &root,
+                &delta.affected_paths,
+                meta_dir.path(),
+            )
+            .expect("capture tracked snapshot");
+
+            // Concurrent edit after snapshot!
+            fs::write(workdir.path().join("tracked.txt"), b"user-concurrent-edit")
+                .expect("concurrently edit tracked.txt");
+
+            let rendered = vec![
+                RenderedConflictFile {
+                    path: PathBuf::from("clean_first.txt"),
+                    content: b"applied-before-race".to_vec(),
+                    executable: false,
+                },
+                RenderedConflictFile {
+                    path: PathBuf::from("tracked.txt"),
+                    content: b"cp-replacement".to_vec(),
+                    executable: false,
+                },
+            ];
+            let err = apply_index_and_worktree_with_snapshot(
+                &root,
+                &current_index,
+                loaded_sha256,
+                &new_index,
+                &index_file,
+                &delta,
+                &rendered,
+                snapshot,
+            )
+            .err()
+            .expect("concurrent modification of tracked file must abort apply");
+            assert!(
+                matches!(
+                    err,
+                    CherryPickSingleError::SaveFailed(ref msg)
+                        if msg.contains("refusing to overwrite concurrently modified path 'tracked.txt'")
+                ),
+                "unexpected error: {err:?}"
+            );
+            assert_eq!(
+                fs::read(workdir.path().join("tracked.txt")).expect("read swapped-back tracked"),
+                b"user-concurrent-edit",
+                "RENAME_EXCHANGE swap-back must preserve concurrent tracked edit intact"
+            );
+            assert!(
+                !workdir.path().join("clean_first.txt").exists(),
+                "earlier applied file must be rolled back when a later path hits concurrent edit"
+            );
+            assert_eq!(
+                hash_file_nofollow_bounded(
+                    &index_file,
+                    crate::utils::index_tx::MAX_INDEX_LOAD_BYTES,
+                )
+                .expect("hash rolled-back index"),
+                loaded_sha256,
+                "index must roll back cleanly after concurrent write conflict"
+            );
+        }
+
+        // Case 3: Tracked file scheduled for removal is modified concurrently after snapshot ->
+        // quarantine restores it untouched and aborts apply!
+        {
+            fs::write(workdir.path().join("to_remove.txt"), b"orig-del")
+                .expect("write to_remove.txt");
+            let mut delta = CherryPickWorktreeDelta::default();
+            delta.removed_paths.insert(PathBuf::from("to_remove.txt"));
+            delta.affected_paths.insert(PathBuf::from("to_remove.txt"));
+            let snapshot = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+                &root,
+                &delta.affected_paths,
+                meta_dir.path(),
+            )
+            .expect("capture remove snapshot");
+
+            // Concurrent edit after snapshot!
+            fs::write(
+                workdir.path().join("to_remove.txt"),
+                b"user-keep-before-delete",
+            )
+            .expect("concurrently edit to_remove.txt");
+
+            let err = apply_index_and_worktree_with_snapshot(
+                &root,
+                &current_index,
+                loaded_sha256,
+                &new_index,
+                &index_file,
+                &delta,
+                &[],
+                snapshot,
+            )
+            .err()
+            .expect("concurrent modification of removed tracked file must abort apply");
+            assert!(
+                matches!(
+                    err,
+                    CherryPickSingleError::SaveFailed(ref msg)
+                        if msg.contains("refusing to remove concurrently modified path 'to_remove.txt'")
+                ),
+                "unexpected error: {err:?}"
+            );
+            assert_eq!(
+                fs::read(workdir.path().join("to_remove.txt")).expect("read restored to_remove"),
+                b"user-keep-before-delete",
+                "quarantine restore must preserve concurrent edit before removal with zero data loss"
+            );
+            assert_eq!(
+                hash_file_nofollow_bounded(
+                    &index_file,
+                    crate::utils::index_tx::MAX_INDEX_LOAD_BYTES,
+                )
+                .expect("hash rolled-back index"),
+                loaded_sha256,
+                "index must roll back cleanly after concurrent remove conflict"
+            );
+        }
+
+        // Verify zero stray `.libra-cp-*` temp/quarantine files remain.
+        for entry in fs::read_dir(workdir.path()).expect("read workdir") {
+            let name = entry.expect("dir entry").file_name();
+            let s = name.to_string_lossy();
+            assert!(
+                !s.starts_with(".libra-cp"),
+                "stray temp/quarantine entry left behind: {s}"
+            );
+        }
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn redb_head_reflog_fence_detects_checkout_away_and_back_aba() {
+        use crate::{
+            internal::db::schema::DatabaseRole,
+            storage::{GitStore, RedbConfigStore, RedbGitStore, RefKey, RefTarget},
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_store = RedbGitStore::create(dir.path().join("git.redb")).expect("create git.redb");
+        let cfg_store =
+            RedbConfigStore::create(dir.path().join("config.redb"), DatabaseRole::Repository)
+                .expect("create config.redb");
+
+        let old_oid: ObjectHash = "1".repeat(40).parse().expect("old_oid");
+        git_store
+            .update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "main".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(old_oid.to_string())),
+                &[],
+            )
+            .await
+            .expect("seed main");
+        git_store
+            .update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "other".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(old_oid.to_string())),
+                &[],
+            )
+            .await
+            .expect("seed other");
+        git_store
+            .update_ref_cas(
+                &RefKey::LocalHead { worktree_id: None },
+                None,
+                Some(&RefTarget::Symbolic("main".to_string())),
+                &[],
+            )
+            .await
+            .expect("seed HEAD -> main");
+
+        let fence_before = capture_redb_head_reflog_fence_with_store(&git_store, None)
+            .await
+            .expect("capture initial Redb HEAD reflog fence");
+
+        // Simulate `checkout other && checkout main` away-and-back transition with reflogs!
+        let ctx_away = ReflogContext {
+            old_oid: old_oid.to_string(),
+            new_oid: old_oid.to_string(),
+            action: ReflogAction::Checkout {
+                from: "main".to_string(),
+                to: "other".to_string(),
+            },
+        };
+        let log_away = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+            &cfg_store, &ctx_away, "HEAD",
+        )
+        .await
+        .expect("build away reflog");
+        git_store
+            .update_ref_cas(
+                &RefKey::LocalHead { worktree_id: None },
+                Some(&RefTarget::Symbolic("main".to_string())),
+                Some(&RefTarget::Symbolic("other".to_string())),
+                &[log_away],
+            )
+            .await
+            .expect("checkout other");
+
+        let ctx_back = ReflogContext {
+            old_oid: old_oid.to_string(),
+            new_oid: old_oid.to_string(),
+            action: ReflogAction::Checkout {
+                from: "other".to_string(),
+                to: "main".to_string(),
+            },
+        };
+        let log_back = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+            &cfg_store, &ctx_back, "HEAD",
+        )
+        .await
+        .expect("build back reflog");
+        git_store
+            .update_ref_cas(
+                &RefKey::LocalHead { worktree_id: None },
+                Some(&RefTarget::Symbolic("other".to_string())),
+                Some(&RefTarget::Symbolic("main".to_string())),
+                &[log_back],
+            )
+            .await
+            .expect("checkout main");
+
+        // `HEAD` is back on `main` at `old_oid`, yet the reflog fence MUST detect the ABA!
+        assert_eq!(
+            git_store
+                .get_ref(&RefKey::LocalHead { worktree_id: None })
+                .await
+                .expect("read HEAD"),
+            Some(RefTarget::Symbolic("main".to_string()))
+        );
+        let err = verify_redb_head_reflog_fence(&git_store, &fence_before)
+            .await
+            .expect_err("Redb HEAD reflog fence must detect away-and-back ABA");
+        assert!(
+            matches!(
+                err,
+                CherryPickSingleError::SaveFailed(ref msg)
+                    if msg.contains("HEAD transition (ABA)")
+            ),
+            "unexpected ABA error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_head_reflog_fence_detects_away_and_back_aba_and_worktree_scoping() {
+        use sea_orm::{Database, DbBackend, Statement};
+
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("connect sqlite::memory:");
+
+        // Before `reflog` table exists -> (0, 0).
+        let fence_no_table = capture_sqlite_head_reflog_fence_with_conn(&db, None)
+            .await
+            .expect("capture fence without table");
+        assert_eq!(
+            fence_no_table,
+            HeadReflogFence::Sqlite {
+                worktree_id: None,
+                count: 0,
+                max_id: 0,
+            }
+        );
+
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "CREATE TABLE reflog (id INTEGER PRIMARY KEY AUTOINCREMENT, ref_name TEXT NOT NULL, worktree_id TEXT)".to_string(),
+        ))
+        .await
+        .expect("create reflog table");
+
+        let fence_initial = capture_sqlite_head_reflog_fence_with_conn(&db, None)
+            .await
+            .expect("capture initial fence");
+
+        // Linked worktree HEAD reflog entry does NOT perturb main worktree fence.
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "INSERT INTO reflog (ref_name, worktree_id) VALUES ('HEAD', 'wt-linked')".to_string(),
+        ))
+        .await
+        .expect("insert linked worktree HEAD reflog");
+        assert_eq!(
+            capture_sqlite_head_reflog_fence_with_conn(&db, None)
+                .await
+                .expect("re-check main fence"),
+            fence_initial,
+            "linked worktree HEAD reflog must not affect main worktree fence"
+        );
+
+        // Main worktree checkout away-and-back inserts 2 HEAD rows -> fence changes!
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "INSERT INTO reflog (ref_name, worktree_id) VALUES ('HEAD', NULL), ('HEAD', NULL)"
+                .to_string(),
+        ))
+        .await
+        .expect("insert main HEAD ABA rows");
+        let fence_after_aba = capture_sqlite_head_reflog_fence_with_conn(&db, None)
+            .await
+            .expect("capture post-ABA fence");
+        assert_ne!(
+            fence_after_aba, fence_initial,
+            "SQLite HEAD reflog fence must change after away-and-back transitions"
+        );
+        assert_eq!(
+            fence_after_aba,
+            HeadReflogFence::Sqlite {
+                worktree_id: None,
+                count: 2,
+                max_id: 3,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ref_update_index_locks_block_external_git_lock_and_release_cleanly() {
+        let meta_dir = tempfile::tempdir().expect("meta_dir");
+        let index_file = meta_dir.path().join("index");
+        let tx_lock_path = crate::utils::index_tx::lock_path(&index_file);
+        let git_lock_path = crate::utils::index_tx::git_lock_path(&index_file);
+
+        let hash_a: ObjectHash = "1".repeat(40).parse().expect("hash_a");
+        let hash_b: ObjectHash = "2".repeat(40).parse().expect("hash_b");
+
+        let mut published = Index::new();
+        published.add(IndexEntry::new_from_blob(
+            "picked.txt".to_string(),
+            hash_a,
+            4,
+        ));
+        crate::utils::index_tx::publish(&published, &index_file).expect("publish index");
+        let published_sha =
+            hash_file_nofollow_bounded(&index_file, crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)
+                .expect("hash published index");
+
+        // 1. Pre-existing external `.libra/index.lock` right before ref update must
+        //    block `lock_and_verify_published_index_for_ref_update` without advancing
+        //    HEAD or deleting the external lock.
+        let mut head_oid = hash_a;
+        fs::write(&git_lock_path, b"external-git-lock-before-ref-update")
+            .expect("create external index.lock");
+        let blocked = (|| -> Result<(), CherryPickSingleError> {
+            let held =
+                lock_and_verify_published_index_for_ref_update(Some((&index_file, published_sha)))?;
+            head_oid = hash_b;
+            drop(held);
+            Ok(())
+        })();
+        let err = blocked.expect_err("external index.lock must block ref-update phase");
+        assert!(
+            matches!(
+                err,
+                CherryPickSingleError::SaveFailed(ref msg)
+                    if msg.contains("failed to lock git index before ref update")
+                        && msg.contains("File exists")
+            ),
+            "unexpected error when external index.lock exists: {err:?}"
+        );
+        assert_eq!(
+            head_oid, hash_a,
+            "HEAD must not advance when external index.lock blocks ref-update lock acquisition"
+        );
+        assert_eq!(
+            fs::read(&git_lock_path).expect("external index.lock must remain intact"),
+            b"external-git-lock-before-ref-update",
+            "cherry-pick must never unlink an external index.lock"
+        );
+        // `IndexTxLock` must also have been cleanly released on failure.
+        {
+            let probe = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tx_lock_path)
+                .expect("open tx lock path");
+            probe
+                .try_lock()
+                .expect("IndexTxLock must be released when GitIndexLockGuard acquisition fails");
+            let _ = probe.unlock();
+        }
+
+        // 2. Once external lock is gone, acquiring `HeldPublishedIndexLocks` holds
+        //    BOTH `IndexTxLock` and `GitIndexLockGuard` continuously across the ref
+        //    update, blocking concurrent writers until dropped, then releases both cleanly.
+        fs::remove_file(&git_lock_path).expect("remove external index.lock");
+        let held =
+            lock_and_verify_published_index_for_ref_update(Some((&index_file, published_sha)))
+                .expect("lock and verify should succeed once external lock is removed")
+                .expect("expected HeldPublishedIndexLocks");
+        assert!(
+            git_lock_path.exists(),
+            "`.libra/index.lock` must be held continuously across the ref update"
+        );
+        assert_eq!(
+            crate::utils::index_tx::acquire_git_index_lock(&index_file)
+                .err()
+                .expect("concurrent git lock must fail with AlreadyExists while held")
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        {
+            let probe = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tx_lock_path)
+                .expect("open tx lock while held");
+            assert!(
+                probe.try_lock().is_err(),
+                "IndexTxLock must remain exclusively held across the ref update"
+            );
+        }
+        // Advance HEAD while both locks are continuously held, then release both.
+        head_oid = hash_b;
+        drop(held);
+
+        assert_eq!(head_oid, hash_b);
+        assert!(
+            !git_lock_path.exists(),
+            "`.libra/index.lock` must be cleanly unlinked after ref update"
+        );
+        {
+            let probe = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tx_lock_path)
+                .expect("open tx lock after drop");
+            probe
+                .try_lock()
+                .expect("IndexTxLock must be cleanly released after HeldPublishedIndexLocks drop");
+            let _ = probe.unlock();
+        }
+
+        // 3. Index drift detected under locks must reject AND release both locks cleanly.
+        let mut drifted = Index::new();
+        drifted.add(IndexEntry::new_from_blob(
+            "drifted.txt".to_string(),
+            hash_b,
+            7,
+        ));
+        crate::utils::index_tx::publish(&drifted, &index_file).expect("publish drifted index");
+        let drift_err =
+            lock_and_verify_published_index_for_ref_update(Some((&index_file, published_sha)))
+                .err()
+                .expect("drifted index hash must fail verification");
+        assert!(
+            matches!(
+                drift_err,
+                CherryPickSingleError::SaveFailed(ref msg)
+                    if msg.contains("concurrent modification: index changed before ref update")
+            ),
+            "unexpected drift error: {drift_err:?}"
+        );
+        assert!(
+            !git_lock_path.exists(),
+            "`.libra/index.lock` must be cleaned up when hash verification fails"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_writable_fd_blocks_quarantined_replace_and_remove_without_unlinking() {
+        use std::{
+            io::{Seek as _, Write as _},
+            os::unix::fs::MetadataExt as _,
+        };
+
+        let workdir = tempfile::tempdir().expect("workdir");
+        let meta_dir = tempfile::tempdir().expect("meta_dir");
+        let index_file = meta_dir.path().join("index");
+
+        let hash_a: ObjectHash = "1".repeat(40).parse().expect("hash_a");
+        let hash_b: ObjectHash = "2".repeat(40).parse().expect("hash_b");
+
+        let mut initial = Index::new();
+        initial.add(IndexEntry::new_from_blob(
+            "tracked_rw.txt".to_string(),
+            hash_a,
+            9,
+        ));
+        initial.add(IndexEntry::new_from_blob(
+            "remove_rw.txt".to_string(),
+            hash_a,
+            10,
+        ));
+        crate::utils::index_tx::publish(&initial, &index_file).expect("publish initial index");
+        let (current_index, loaded_sha256) =
+            load_index_with_baseline_sha256(&index_file).expect("load baseline index");
+
+        let mut new_index = Index::new();
+        new_index.add(IndexEntry::new_from_blob(
+            "tracked_rw.txt".to_string(),
+            hash_b,
+            14,
+        ));
+
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+
+        // (a1) Open `O_RDWR` FD on an existing worktree file during
+        //      `exchange_write_file_conditional` (exercised end-to-end via
+        //      `apply_index_and_worktree_with_snapshot`): must reject, restore the
+        //      exact original inode without unlinking it, roll back the index, and
+        //      persist late bytes written through the open FD to the target path!
+        {
+            let target = workdir.path().join("tracked_rw.txt");
+            fs::write(&target, b"orig-data").expect("seed tracked_rw.txt");
+            let orig_meta = fs::symlink_metadata(&target).expect("stat tracked_rw.txt");
+            let orig_id = (orig_meta.dev(), orig_meta.ino());
+
+            let mut delta = CherryPickWorktreeDelta::default();
+            delta.affected_paths.insert(PathBuf::from("tracked_rw.txt"));
+            let snapshot = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+                &root,
+                &delta.affected_paths,
+                meta_dir.path(),
+            )
+            .expect("capture tracked_rw snapshot");
+
+            // Hold an open `O_RDWR` FD without writing yet (content STILL matches snapshot!).
+            let mut open_rw = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&target)
+                .expect("open tracked_rw.txt O_RDWR");
+
+            let rendered = vec![RenderedConflictFile {
+                path: PathBuf::from("tracked_rw.txt"),
+                content: b"cp-replacement".to_vec(),
+                executable: false,
+            }];
+            let err = apply_index_and_worktree_with_snapshot(
+                &root,
+                &current_index,
+                loaded_sha256,
+                &new_index,
+                &index_file,
+                &delta,
+                &rendered,
+                snapshot,
+            )
+            .err()
+            .expect("open O_RDWR FD must block exchange_write_file_conditional");
+            assert!(
+                matches!(
+                    err,
+                    CherryPickSingleError::SaveFailed(ref msg)
+                        if msg.contains("refusing to overwrite concurrently modified path 'tracked_rw.txt'")
+                ),
+                "unexpected error: {err:?}"
+            );
+            let after_meta = fs::symlink_metadata(&target).expect("stat restored tracked_rw.txt");
+            assert_eq!(
+                (after_meta.dev(), after_meta.ino()),
+                orig_id,
+                "original inode must be restored at target path, never unlinked"
+            );
+            assert_eq!(after_meta.nlink(), 1);
+            assert_eq!(
+                hash_file_nofollow_bounded(
+                    &index_file,
+                    crate::utils::index_tx::MAX_INDEX_LOAD_BYTES,
+                )
+                .expect("hash rolled-back index"),
+                loaded_sha256,
+                "index must roll back cleanly after open-FD conflict"
+            );
+
+            // Late write through the already-open FD must persist directly to `target`.
+            open_rw
+                .seek(io::SeekFrom::End(0))
+                .expect("seek open_rw to end");
+            open_rw
+                .write_all(b"+late-rw-write")
+                .expect("write late bytes through open O_RDWR FD");
+            open_rw.flush().expect("flush open_rw");
+            drop(open_rw);
+            assert_eq!(
+                fs::read(&target).expect("read target after late O_RDWR write"),
+                b"orig-data+late-rw-write",
+                "late bytes written via open O_RDWR FD must persist at target path"
+            );
+        }
+
+        // (a2) Open `O_WRONLY` FD during direct `exchange_write_file_conditional`.
+        {
+            let rel = Path::new("tracked_wo.txt");
+            let target = workdir.path().join(rel);
+            fs::write(&target, b"wo-orig").expect("seed tracked_wo.txt");
+            let orig_meta = fs::symlink_metadata(&target).expect("stat tracked_wo.txt");
+            let orig_id = (orig_meta.dev(), orig_meta.ino());
+            let pre_exp = AppliedPathExpectation::RegularFile {
+                sha256: hash_bytes_sha256(b"wo-orig"),
+                len: 7,
+                applied_identity: Some(orig_id),
+            };
+
+            let mut open_wo = fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .expect("open tracked_wo.txt O_WRONLY");
+
+            let res = root
+                .exchange_write_file_conditional(rel, b"cp-should-not-win", false, &pre_exp)
+                .expect("exchange_write_file_conditional should return Ok(ConcurrentConflict)");
+            assert_eq!(
+                res,
+                ConditionalApplyWriteResult::ConcurrentConflict,
+                "open O_WRONLY FD must trigger ConcurrentConflict"
+            );
+            let after_meta = fs::symlink_metadata(&target).expect("stat restored tracked_wo.txt");
+            assert_eq!((after_meta.dev(), after_meta.ino()), orig_id);
+            assert_eq!(after_meta.nlink(), 1);
+
+            open_wo
+                .seek(io::SeekFrom::End(0))
+                .expect("seek open_wo to end");
+            open_wo
+                .write_all(b"+late-wo")
+                .expect("write late bytes via O_WRONLY");
+            open_wo.flush().expect("flush open_wo");
+            drop(open_wo);
+            assert_eq!(
+                fs::read(&target).expect("read target after late O_WRONLY write"),
+                b"wo-orig+late-wo"
+            );
+        }
+
+        // (b1) Open `O_RDWR` FD during `quarantine_remove_conditional` (end-to-end
+        //      via `apply_index_and_worktree_with_snapshot`): must reject, restore
+        //      exact original inode without unlinking it, roll back index, and
+        //      persist late bytes written through the open FD!
+        {
+            let target = workdir.path().join("remove_rw.txt");
+            fs::write(&target, b"remove-ori").expect("seed remove_rw.txt");
+            let orig_meta = fs::symlink_metadata(&target).expect("stat remove_rw.txt");
+            let orig_id = (orig_meta.dev(), orig_meta.ino());
+
+            let mut delta = CherryPickWorktreeDelta::default();
+            delta.removed_paths.insert(PathBuf::from("remove_rw.txt"));
+            delta.affected_paths.insert(PathBuf::from("remove_rw.txt"));
+            let snapshot = CherryPickWorktreeSnapshot::capture_with_spill_parent(
+                &root,
+                &delta.affected_paths,
+                meta_dir.path(),
+            )
+            .expect("capture remove_rw snapshot");
+
+            let mut open_rw = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&target)
+                .expect("open remove_rw.txt O_RDWR");
+
+            let err = apply_index_and_worktree_with_snapshot(
+                &root,
+                &current_index,
+                loaded_sha256,
+                &new_index,
+                &index_file,
+                &delta,
+                &[],
+                snapshot,
+            )
+            .err()
+            .expect("open O_RDWR FD must block quarantine_remove_conditional");
+            assert!(
+                matches!(
+                    err,
+                    CherryPickSingleError::SaveFailed(ref msg)
+                        if msg.contains("refusing to remove concurrently modified path 'remove_rw.txt'")
+                ),
+                "unexpected error: {err:?}"
+            );
+            let after_meta = fs::symlink_metadata(&target).expect("stat restored remove_rw.txt");
+            assert_eq!(
+                (after_meta.dev(), after_meta.ino()),
+                orig_id,
+                "original inode must be restored at target path, never unlinked"
+            );
+            assert_eq!(after_meta.nlink(), 1);
+            assert_eq!(
+                hash_file_nofollow_bounded(
+                    &index_file,
+                    crate::utils::index_tx::MAX_INDEX_LOAD_BYTES,
+                )
+                .expect("hash rolled-back index"),
+                loaded_sha256
+            );
+
+            open_rw
+                .seek(io::SeekFrom::End(0))
+                .expect("seek open_rw to end");
+            open_rw
+                .write_all(b"+kept-alive")
+                .expect("write late bytes through open O_RDWR FD");
+            open_rw.flush().expect("flush open_rw");
+            drop(open_rw);
+            assert_eq!(
+                fs::read(&target).expect("read target after late remove O_RDWR write"),
+                b"remove-ori+kept-alive"
+            );
+        }
+
+        // (b2) Open `O_WRONLY` FD during direct `quarantine_remove_conditional`.
+        {
+            let rel = Path::new("remove_wo.txt");
+            let target = workdir.path().join(rel);
+            fs::write(&target, b"rem-wo").expect("seed remove_wo.txt");
+            let orig_meta = fs::symlink_metadata(&target).expect("stat remove_wo.txt");
+            let orig_id = (orig_meta.dev(), orig_meta.ino());
+            let pre_exp = AppliedPathExpectation::RegularFile {
+                sha256: hash_bytes_sha256(b"rem-wo"),
+                len: 6,
+                applied_identity: Some(orig_id),
+            };
+
+            let mut open_wo = fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .expect("open remove_wo.txt O_WRONLY");
+
+            let res = root
+                .quarantine_remove_conditional(rel, &pre_exp)
+                .expect("quarantine_remove_conditional should return Ok(PreservedConcurrent)");
+            assert_eq!(
+                res,
+                AtomicRollbackResult::PreservedConcurrent,
+                "open O_WRONLY FD must preserve inode during quarantine_remove_conditional"
+            );
+            let after_meta = fs::symlink_metadata(&target).expect("stat restored remove_wo.txt");
+            assert_eq!((after_meta.dev(), after_meta.ino()), orig_id);
+            assert_eq!(after_meta.nlink(), 1);
+
+            open_wo
+                .seek(io::SeekFrom::End(0))
+                .expect("seek open_wo to end");
+            open_wo
+                .write_all(b"+wo-kept")
+                .expect("write late bytes via O_WRONLY");
+            open_wo.flush().expect("flush open_wo");
+            drop(open_wo);
+            assert_eq!(
+                fs::read(&target).expect("read target after late remove O_WRONLY write"),
+                b"rem-wo+wo-kept"
+            );
+        }
+
+        // (c) Concurrent `O_RDONLY` reader FD must NOT falsely block replacement OR removal!
+        {
+            let rel_rep = Path::new("ro_replace.txt");
+            let rep_path = workdir.path().join(rel_rep);
+            fs::write(&rep_path, b"ro-old").expect("seed ro_replace.txt");
+            let rep_meta = fs::symlink_metadata(&rep_path).expect("stat ro_replace.txt");
+            let rep_exp = AppliedPathExpectation::RegularFile {
+                sha256: hash_bytes_sha256(b"ro-old"),
+                len: 6,
+                applied_identity: Some((rep_meta.dev(), rep_meta.ino())),
+            };
+            let _ro_reader_rep = fs::OpenOptions::new()
+                .read(true)
+                .open(&rep_path)
+                .expect("open ro_replace.txt O_RDONLY");
+            let rep_res = root
+                .exchange_write_file_conditional(rel_rep, b"ro-new-content", false, &rep_exp)
+                .expect("O_RDONLY reader must not fail exchange_write_file_conditional");
+            assert!(
+                matches!(rep_res, ConditionalApplyWriteResult::Applied(_)),
+                "concurrent O_RDONLY reader must NOT falsely block replacement: {rep_res:?}"
+            );
+            assert_eq!(
+                fs::read(&rep_path).expect("read replaced ro_replace.txt"),
+                b"ro-new-content"
+            );
+
+            let rel_rem = Path::new("ro_remove.txt");
+            let rem_path = workdir.path().join(rel_rem);
+            fs::write(&rem_path, b"ro-del").expect("seed ro_remove.txt");
+            let rem_meta = fs::symlink_metadata(&rem_path).expect("stat ro_remove.txt");
+            let rem_exp = AppliedPathExpectation::RegularFile {
+                sha256: hash_bytes_sha256(b"ro-del"),
+                len: 6,
+                applied_identity: Some((rem_meta.dev(), rem_meta.ino())),
+            };
+            let _ro_reader_rem = fs::OpenOptions::new()
+                .read(true)
+                .open(&rem_path)
+                .expect("open ro_remove.txt O_RDONLY");
+            let rem_res = root
+                .quarantine_remove_conditional(rel_rem, &rem_exp)
+                .expect("O_RDONLY reader must not fail quarantine_remove_conditional");
+            assert_eq!(
+                rem_res,
+                AtomicRollbackResult::Reverted,
+                "concurrent O_RDONLY reader must NOT falsely block removal"
+            );
+            assert!(
+                !rem_path.exists(),
+                "ro_remove.txt must be unlinked even while an O_RDONLY reader is open"
+            );
+        }
+
+        // Verify zero stray `.libra-cp-*` temp/quarantine entries remain.
+        for entry in fs::read_dir(workdir.path()).expect("read workdir") {
+            let name = entry.expect("dir entry").file_name();
+            let s = name.to_string_lossy();
+            assert!(
+                !s.starts_with(".libra-cp"),
+                "stray temp/quarantine entry left behind: {s}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lease_break_sigio_does_not_terminate_and_reports_contention() {
+        use std::{os::fd::AsRawFd, time::Duration};
+
+        let workdir = tempfile::tempdir().expect("tempdir");
+        let target = workdir.path().join("lease_target.txt");
+        fs::write(&target, b"lease-data").expect("seed target");
+
+        PinnedWorktreeRoot::ensure_sigio_ignored_for_lease_breaks()
+            .expect("install SIG_IGN for SIGIO lease breaks");
+
+        let qfile = fs::OpenOptions::new()
+            .read(true)
+            .open(&target)
+            .expect("open target O_RDONLY");
+        // SAFETY: `qfile` is a valid open `O_RDONLY` regular file owned by us.
+        let rc = unsafe { libc::fcntl(qfile.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) };
+        assert_eq!(
+            rc,
+            0,
+            "F_SETLEASE(F_RDLCK) must succeed: {}",
+            io::Error::last_os_error()
+        );
+
+        // Trigger a real competing writable open from another thread; the Linux
+        // kernel delivers `SIGIO` to break our lease and blocks the opener
+        // until we release the lease.
+        let target_clone = target.clone();
+        let opener = std::thread::spawn(move || {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .open(&target_clone)
+                .expect("competing O_WRONLY open after lease break");
+            use std::io::Write as _;
+            f.write_all(b"late-write").expect("write through opened fd");
+        });
+
+        let mut broken = false;
+        for _ in 0..100 {
+            // SAFETY: `qfile` is still open and valid.
+            let cur = unsafe { libc::fcntl(qfile.as_raw_fd(), libc::F_GETLEASE) };
+            if cur != libc::F_RDLCK {
+                broken = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            broken,
+            "competing O_WRONLY open must transition F_GETLEASE away from F_RDLCK without killing the process"
+        );
+
+        // Release the lease and close `qfile` so the competing opener completes cleanly.
+        // SAFETY: `qfile` is still open and valid.
+        unsafe {
+            let _ = libc::fcntl(qfile.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK);
+        }
+        drop(qfile);
+        opener
+            .join()
+            .expect("competing opener thread must complete cleanly");
+        assert_eq!(
+            fs::read(&target).expect("read late write"),
+            b"late-write",
+            "late writable opener must preserve its write cleanly"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retired_regular_file_stays_linked_in_quarantine_and_preserves_late_writes() {
+        use std::os::unix::fs::MetadataExt;
+
+        let workdir = tempfile::tempdir().expect("tempdir");
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open pinned root");
+        let qdir = root
+            .test_quarantine_subdir()
+            .expect("linux test quarantine subdir");
+
+        // 1. Replace and remove two files so both old inodes are retired into
+        //    quarantine with `st_nlink == 1` (never unlinked into `nlink == 0`).
+        let f1 = workdir.path().join("late_written.txt");
+        fs::write(&f1, b"orig-one").expect("seed f1");
+        let m1 = fs::symlink_metadata(&f1).expect("stat f1");
+        let id1 = (m1.dev(), m1.ino());
+        let exp1 = AppliedPathExpectation::RegularFile {
+            sha256: hash_bytes_sha256(b"orig-one"),
+            len: 8,
+            applied_identity: Some(id1),
+        };
+        let r1 = root
+            .exchange_write_file_conditional(
+                Path::new("late_written.txt"),
+                b"new-one",
+                false,
+                &exp1,
+            )
+            .expect("replace f1");
+        assert!(matches!(r1, ConditionalApplyWriteResult::Applied(_)));
+        assert_eq!(fs::read(&f1).expect("read new f1"), b"new-one");
+
+        let f2 = workdir.path().join("untouched.txt");
+        fs::write(&f2, b"orig-two").expect("seed f2");
+        let m2 = fs::symlink_metadata(&f2).expect("stat f2");
+        let id2 = (m2.dev(), m2.ino());
+        let exp2 = AppliedPathExpectation::RegularFile {
+            sha256: hash_bytes_sha256(b"orig-two"),
+            len: 8,
+            applied_identity: Some(id2),
+        };
+        let r2 = root
+            .quarantine_remove_conditional(Path::new("untouched.txt"), &exp2)
+            .expect("remove f2");
+        assert_eq!(r2, AtomicRollbackResult::Reverted);
+        assert!(!f2.exists());
+
+        // 2. Verify zero stray temp entries remain in the worktree.
+        for entry in fs::read_dir(workdir.path()).expect("read workdir") {
+            let name = entry.expect("workdir entry").file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".libra-cp"),
+                "stray temp file left in worktree: {name:?}"
+            );
+        }
+
+        // 3. Locate both retired inodes in the quarantine directory; verify exact
+        //    `(dev, ino)` and `st_nlink == 1`.
+        let mut q1_path = None;
+        let mut q2_path = None;
+        for entry in fs::read_dir(&qdir).expect("read quarantine dir") {
+            let p = entry.expect("q entry").path();
+            let meta = fs::symlink_metadata(&p).expect("stat q entry");
+            assert_eq!(
+                meta.nlink(),
+                1,
+                "retired file must stay linked (nlink == 1)"
+            );
+            let id = (meta.dev(), meta.ino());
+            if id == id1 {
+                q1_path = Some(p);
+            } else if id == id2 {
+                q2_path = Some(p);
+            }
+        }
+        let q1_path = q1_path.expect("retired inode 1 must remain linked in quarantine");
+        let q2_path = q2_path.expect("retired inode 2 must remain linked in quarantine");
+
+        // 4. Simulate a kernel-preempted late writer writing to retired inode 1
+        //    after retirement; because it stayed linked (and cherry-pick never
+        //    unlinks retired regular-file inodes online), the write persists.
+        fs::write(&q1_path, b"late-writer-payload")
+            .expect("simulate late write on retired inode 1");
+        assert_eq!(
+            fs::read(&q1_path).expect("read preserved late write"),
+            b"late-writer-payload"
+        );
+        assert_eq!(
+            fs::read(&q2_path).expect("read preserved retired inode 2"),
+            b"orig-two"
+        );
     }
 }

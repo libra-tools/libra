@@ -173,6 +173,9 @@ pub(crate) struct PreparedPatch {
     clean_merges: Vec<String>,
     /// Conflict sides `(base, ours, theirs)` for unmerged index stages.
     conflict_sides: HashMap<String, ConflictSides>,
+    /// Non-fatal whitespace diagnostic lines collected under `--whitespace=warn`
+    /// or `--whitespace=fix`/`strip` (`SAA-01`).
+    whitespace_warnings: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -189,13 +192,24 @@ struct PreparedFile {
     mode_only: bool,
 }
 
-/// Whitespace handling mode for the shared patch pipeline (`AM-10` / ADR-AP-03).
+/// Whitespace handling mode for the shared patch pipeline (`AM-10` / `SAA-01` / ADR-AP-03).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum WhitespaceMode {
     #[default]
     Default,
+    Nowarn,
+    Warn,
     Fix,
+    Strip,
+    Error,
+    ErrorAll,
+}
+
+impl WhitespaceMode {
+    pub(crate) fn fixes_whitespace(self) -> bool {
+        matches!(self, Self::Fix | Self::Strip)
+    }
 }
 
 #[derive(Debug)]
@@ -207,6 +221,10 @@ pub(crate) enum PatchPreparationError {
 impl PreparedPatch {
     pub(crate) fn targets(&self) -> Vec<String> {
         self.files.iter().map(|file| file.target.clone()).collect()
+    }
+
+    pub(crate) fn whitespace_warnings(&self) -> &[String] {
+        &self.whitespace_warnings
     }
 
     pub(crate) fn deleted_targets(&self) -> Vec<String> {
@@ -1800,8 +1818,12 @@ fn preprocess_named_patches_pipeline(
         return Ok(out);
     }
     match whitespace {
-        WhitespaceMode::Default => Ok(out),
-        WhitespaceMode::Fix => fix_patch_whitespace(&out, strip),
+        WhitespaceMode::Fix | WhitespaceMode::Strip => fix_patch_whitespace(&out, strip),
+        WhitespaceMode::Default
+        | WhitespaceMode::Nowarn
+        | WhitespaceMode::Warn
+        | WhitespaceMode::Error
+        | WhitespaceMode::ErrorAll => Ok(out),
     }
 }
 
@@ -1809,7 +1831,7 @@ fn preprocess_named_patches_pipeline(
 /// 1. traditional header recognition / safe quoted-prefix handling
 /// 2. verified SVN empty-deletion metadata projection
 /// 3. hunk validation and optional `--recount`
-/// 4. optional `--whitespace=fix` on added (`+`) hunk lines
+/// 4. optional `--whitespace=fix`/`strip` on added (`+`) hunk lines
 ///
 /// Each optional step runs only when enabled, and `MAX_PATCH_BYTES` is enforced
 /// at every stage so patch data can never be rewritten outside the memory cap.
@@ -1831,9 +1853,164 @@ pub(crate) fn preprocess_patch_pipeline(
     }
     let preprocessed = preprocess_patch_hunks(normalized.as_ref(), strip, recount)?;
     match whitespace {
-        WhitespaceMode::Default => Ok(preprocessed),
-        WhitespaceMode::Fix => fix_patch_whitespace(&preprocessed, strip),
+        WhitespaceMode::Fix | WhitespaceMode::Strip => fix_patch_whitespace(&preprocessed, strip),
+        WhitespaceMode::Default
+        | WhitespaceMode::Nowarn
+        | WhitespaceMode::Warn
+        | WhitespaceMode::Error
+        | WhitespaceMode::ErrorAll => Ok(preprocessed),
     }
+}
+
+struct WhitespaceIssue {
+    patch_line: usize,
+    reason: &'static str,
+    payload: String,
+}
+
+fn added_line_whitespace_reason(line: &str) -> Option<&'static str> {
+    let has_trailing = line.ends_with([' ', '\t']);
+    let bytes = line.as_bytes();
+    let mut saw_space = false;
+    let mut has_space_before_tab = false;
+    for &b in bytes {
+        match b {
+            b' ' => saw_space = true,
+            b'\t' => {
+                if saw_space {
+                    has_space_before_tab = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    if has_trailing {
+        Some("trailing whitespace.")
+    } else if has_space_before_tab {
+        Some("space before tab in indent.")
+    } else {
+        None
+    }
+}
+
+/// Scan validated text hunks for default Git whitespace errors (`blank-at-eol`,
+/// `space-before-tab`, and `blank-at-eof` on trailing added blank lines).
+fn scan_patch_whitespace_issues(
+    patch_text: &str,
+    strip: u32,
+) -> Result<Vec<WhitespaceIssue>, String> {
+    let mut issues = Vec::new();
+    let mut budget = PatchMemoryBudget::new(MAX_TOTAL_PATCH_DECODED_BYTES);
+    for (section_start_line, section) in split_file_patches_with_lines(patch_text) {
+        let headers = parse_section_headers_metadata(&section, strip, &mut budget)?;
+        if !headers.has_hunks {
+            continue;
+        }
+        let raw_lines: Vec<&str> = section.split_inclusive('\n').collect();
+        let Some(first_hunk_idx) = raw_lines
+            .iter()
+            .position(|line| split_line_eol(line).0.starts_with("@@"))
+        else {
+            continue;
+        };
+        let mut idx = first_hunk_idx;
+        let mut last_hunk_trailing_blank_line: Option<usize> = None;
+        while idx < raw_lines.len() {
+            let raw_line = raw_lines[idx];
+            let (line_body, _) = split_line_eol(raw_line);
+            if !line_body.starts_with("@@") {
+                idx += 1;
+                continue;
+            }
+            let hdr = parse_hunk_header(line_body)?;
+            idx += 1;
+            let mut old_rem = hdr.old_count;
+            let mut new_rem = hdr.new_count;
+            let mut hunk_trailing_blank: Option<usize> = None;
+            let mut saw_trailing_context = false;
+            while old_rem > 0 || new_rem > 0 {
+                let Some(&body_raw) = raw_lines.get(idx) else {
+                    return Err("corrupt patch: truncated hunk".to_string());
+                };
+                let patch_line = section_start_line + idx;
+                let (body_content, _) = split_line_eol(body_raw);
+                if let Some(added_payload) = body_content.strip_prefix('+') {
+                    if new_rem == 0 {
+                        return Err("corrupt patch: hunk line count mismatch".to_string());
+                    }
+                    new_rem -= 1;
+                    saw_trailing_context = false;
+                    if let Some(reason) = added_line_whitespace_reason(added_payload) {
+                        issues.push(WhitespaceIssue {
+                            patch_line,
+                            reason,
+                            payload: added_payload.to_string(),
+                        });
+                        hunk_trailing_blank = None;
+                    } else if added_payload.is_empty() {
+                        if hunk_trailing_blank.is_none() {
+                            hunk_trailing_blank = Some(patch_line);
+                        }
+                    } else {
+                        hunk_trailing_blank = None;
+                    }
+                } else if body_content.starts_with('-') {
+                    if old_rem == 0 {
+                        return Err("corrupt patch: hunk line count mismatch".to_string());
+                    }
+                    old_rem -= 1;
+                    saw_trailing_context = false;
+                    hunk_trailing_blank = None;
+                } else if body_content.starts_with(' ') || body_content.is_empty() {
+                    if old_rem == 0 || new_rem == 0 {
+                        return Err("corrupt patch: hunk line count mismatch".to_string());
+                    }
+                    old_rem -= 1;
+                    new_rem -= 1;
+                    saw_trailing_context = true;
+                    hunk_trailing_blank = None;
+                } else if body_content.starts_with('\\') {
+                    // No-newline marker.
+                } else {
+                    return Err(format!(
+                        "corrupt patch: unexpected line in hunk: '{body_content}'"
+                    ));
+                }
+                idx += 1;
+            }
+            last_hunk_trailing_blank_line = if saw_trailing_context {
+                None
+            } else {
+                hunk_trailing_blank
+            };
+        }
+        if let Some(eof_line) = last_hunk_trailing_blank_line {
+            issues.push(WhitespaceIssue {
+                patch_line: eof_line,
+                reason: "new blank line at EOF.",
+                payload: String::new(),
+            });
+        }
+    }
+    Ok(issues)
+}
+
+fn format_whitespace_diagnostics(
+    issues: &[WhitespaceIssue],
+    max_items: Option<usize>,
+    summary: String,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let limit = max_items.unwrap_or(issues.len()).min(issues.len());
+    for issue in &issues[..limit] {
+        lines.push(format!("patch:{}: {}", issue.patch_line, issue.reason));
+        if !issue.payload.is_empty() {
+            lines.push(format!("+{}", issue.payload));
+        }
+    }
+    lines.push(summary);
+    lines
 }
 
 /// Fix default Git whitespace errors (`blank-at-eol` and `space-before-tab` in
@@ -3144,13 +3321,75 @@ pub(crate) fn prepare_patch_for_am(
     context: Option<usize>,
     whitespace: WhitespaceMode,
 ) -> Result<PreparedPatch, PatchPreparationError> {
-    let preprocessed = preprocess_patch_pipeline(patch_text, strip, false, whitespace)
-        .map_err(PatchPreparationError::Invalid)?;
+    let base_preprocessed =
+        preprocess_patch_pipeline(patch_text, strip, false, WhitespaceMode::Default)
+            .map_err(PatchPreparationError::Invalid)?;
+    let issues = match whitespace {
+        WhitespaceMode::Default | WhitespaceMode::Nowarn => Vec::new(),
+        WhitespaceMode::Warn
+        | WhitespaceMode::Fix
+        | WhitespaceMode::Strip
+        | WhitespaceMode::Error
+        | WhitespaceMode::ErrorAll => scan_patch_whitespace_issues(&base_preprocessed, strip)
+            .map_err(PatchPreparationError::Invalid)?,
+    };
+    let (preprocessed, whitespace_warnings) = match whitespace {
+        WhitespaceMode::Default | WhitespaceMode::Nowarn => (base_preprocessed, Vec::new()),
+        WhitespaceMode::Warn => {
+            let warnings = if issues.is_empty() {
+                Vec::new()
+            } else {
+                let count = issues.len();
+                let noun = if count == 1 { "line adds" } else { "lines add" };
+                format_whitespace_diagnostics(
+                    &issues,
+                    None,
+                    format!("warning: {count} {noun} whitespace errors."),
+                )
+            };
+            (base_preprocessed, warnings)
+        }
+        WhitespaceMode::Fix | WhitespaceMode::Strip => {
+            let fixed = fix_patch_whitespace(&base_preprocessed, strip)
+                .map_err(PatchPreparationError::Invalid)?;
+            let warnings = if issues.is_empty() {
+                Vec::new()
+            } else {
+                let count = issues.len();
+                let noun = if count == 1 { "line" } else { "lines" };
+                format_whitespace_diagnostics(
+                    &issues,
+                    None,
+                    format!("warning: {count} {noun} applied after fixing whitespace errors."),
+                )
+            };
+            (fixed, warnings)
+        }
+        WhitespaceMode::Error | WhitespaceMode::ErrorAll => {
+            if !issues.is_empty() {
+                let count = issues.len();
+                let noun = if count == 1 { "line adds" } else { "lines add" };
+                let max_items = if whitespace == WhitespaceMode::Error {
+                    Some(5)
+                } else {
+                    None
+                };
+                let diag = format_whitespace_diagnostics(
+                    &issues,
+                    max_items,
+                    format!("error: {count} {noun} whitespace errors."),
+                )
+                .join("\n");
+                return Err(PatchPreparationError::DoesNotApply(diag));
+            }
+            (base_preprocessed, Vec::new())
+        }
+    };
     let resolver_mode = match resolve_base {
         Some(resolver) => BaseResolverMode::Custom(resolver),
         None => BaseResolverMode::None,
     };
-    prepare_patch_with_context_and_budget(
+    let mut prepared = prepare_patch_with_context_and_budget(
         &preprocessed,
         strip,
         workdir,
@@ -3161,7 +3400,9 @@ pub(crate) fn prepare_patch_for_am(
         context,
         whitespace,
         MAX_TOTAL_PATCH_DECODED_BYTES,
-    )
+    )?;
+    prepared.whitespace_warnings = whitespace_warnings;
+    Ok(prepared)
 }
 
 /// `apply`-dedicated entry point that enables three-way fallback on payloadless
@@ -4042,6 +4283,7 @@ fn prepare_patch_with_context_and_budget(
         conflicted,
         clean_merges,
         conflict_sides: conflict_side_map,
+        whitespace_warnings: Vec::new(),
     })
 }
 
@@ -4120,11 +4362,11 @@ fn apply_text_patch(
     context: Option<usize>,
     whitespace: WhitespaceMode,
 ) -> Result<String, ()> {
-    if context.is_none() && whitespace == WhitespaceMode::Default {
+    if context.is_none() && !whitespace.fixes_whitespace() {
         return diffy::apply(base_text, patch).map_err(|_| ());
     }
     if context.is_some()
-        && whitespace == WhitespaceMode::Default
+        && !whitespace.fixes_whitespace()
         && let Ok(applied) = diffy::apply(base_text, patch)
     {
         return Ok(applied);
@@ -4253,9 +4495,9 @@ fn apply_text_patch(
             return Err(());
         };
 
-        // `--whitespace=fix` `blank-at-eof`: when the final hunk reaches EOF
+        // `--whitespace=fix`/`strip` `blank-at-eof`: when the final hunk reaches EOF
         // with zero trailing context, strip trailing newly-added blank lines.
-        if whitespace == WhitespaceMode::Fix
+        if whitespace.fixes_whitespace()
             && is_last_hunk
             && matched_trail == 0
             && pos + pre_len == lines.len()
@@ -8292,6 +8534,7 @@ index 1111111..2222222 100644\n\
             conflicted: Vec::new(),
             clean_merges: Vec::new(),
             conflict_sides: HashMap::new(),
+            whitespace_warnings: Vec::new(),
         };
         prepared4
             .write()

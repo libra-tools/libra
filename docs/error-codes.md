@@ -107,7 +107,7 @@ structured report is always present.
 | `128` | `LBR-CONFIG-001` | `config` | Required Global/System config has a future configuration schema or unsupported migration receipt | `pull`, `push`, `fetch`, `clone`, or `cloud` must not silently ignore unsupported defaults; `configuration_schema_versions` is role-scoped and known Repository receipts / valid configuration barriers are accepted |
 | `128` | `LBR-UPGRADE-001` | `config` | Reserved upgrade settings file (`{LIBRA_HOME}/upgrade/settings.json`) is unreadable or corrupt (unsupported `upgrade.*` config spellings are usage errors, `LBR-CLI-002`) | `libra config get --global upgrade.mode` on a hand-edited, non-JSON settings file |
 | `128` | `LBR-CLOUD-001` | `config` | Cloud backup is not configured; required D1/R2 keys are missing from both the environment and `vault.env.*` | running `libra cloud sync` or `libra cloud restore` without configuring D1/R2 keys |
-| `128` / `1` | `LBR-CONFLICT-001` | `conflict` | Unresolved conflict is present | merge/rebase conflict still unresolved; `revert` also uses it to refuse a staged index before writing (`your local changes would be overwritten by revert`); `cherry-pick` empty replay stop uses the command-level exit code 1 |
+| `128` / `1` | `LBR-CONFLICT-001` | `conflict` | Unresolved conflict is present | merge/rebase conflict still unresolved; `revert` also uses it to refuse a staged index before writing (`your local changes would be overwritten by revert`); `cherry-pick` (including `-n`) conflict and empty replay stop use Git exit code `1` |
 | `128` / `1` / `2` | `LBR-CONFLICT-002` | `conflict` | Operation blocked to avoid overwriting state | merge/pull conflict exits **1**; a fast-forward dirty/untracked refusal exits **1** and a three-way dirty/untracked refusal exits **2**; other failures such as non-fast-forward or an unsafe state remain **128** |
 | `128` | `LBR-POLICY-001` | `conflict` | Branch policy (protect/archive metadata) blocked the ref update | `branch reset`, `branch -f`, or `update-ref` on a protected or archived branch |
 | `128` | `LBR-CASE-001` | `conflict` | Paths that differ only by case collide on a case-insensitive filesystem | `add`/`checkout`/`switch`/`mv` under `core.casehandling=error` |
@@ -117,7 +117,7 @@ structured report is always present.
 | `128` | `LBR-OBLITERATE-003` | `conflict` | Obliteration not confirmed; it is irreversible and requires --yes | `file obliterate` without `--yes` (lore.md 2.5) |
 | `128` | `LBR-NET-001` | `network` | Remote unreachable or transport unavailable | DNS, timeout, TLS, connection refused |
 | `128` | `LBR-NET-002` | `network` | Protocol, negotiation, or pack failure | detected packet-line framing / empty discovery response, sideband, unpack/ref update protocol errors, unexpected receive-pack status lines / missing status-report flush |
-| `128` | `LBR-AUTH-001` | `auth` | Missing identity, token, or credentials | missing commit identity, missing API key, missing SSH material, `rebase` replay signing failure (`SA-08j`), external `gpg.program` signing failure (`CS-03a`/`CS-03j`), or `gpg.format=ssh` missing `user.signingkey` / agent-less public key (`CS-03b`/`CS-03e`) |
+| `128` | `LBR-AUTH-001` | `auth` | Missing identity, token, or credentials | missing commit identity, missing API key, missing SSH material, `rebase` replay signing failure (`SA-08j`), external `gpg.program` signing failure (`CS-03a`/`CS-03j`), `gpg.format=ssh` missing `user.signingkey` / agent-less public key (`CS-03b`/`CS-03e`), or `merge`/`pull --verify-signatures` untrusted (`UntrustedMergeSignature`) / bad (`BadMergeSignature`) commit signature (`MP2-12`) |
 | `128` | `LBR-AUTH-002` | `auth` | Remote rejected authentication or authorization; exact cause not established | SSH public-key rejection, forbidden push, insufficient scope |
 | `128` | `LBR-IO-001` | `io` | Read/open/load failure | failed to open pack, failed to read index, failed to read `core.sharedRepository` / `init.templateDir` / `init.defaultObjectFormat` (`IN-06`/`IN-07`/`IN-08`/`IN-09`), `update-index --remove --again` `stat` permission error (`UX-04`), `reset` pathspec stat/content/racy refresh I/O error (`I660-19`/`I660-22`/`I660-23`) |
 | `128` | `LBR-IO-002` | `io` | Write/save/update/remove failure | failed to write index, failed to remove file, failed to register its cloud object-index repair marker, `grep -O` pager command spawn failure (`GR-02`/`GR-26`), failed to adjust shared permissions on pack/idx, database, index, `COMMIT_EDITMSG`, `info/operation-pointer.json`, lease dirs, `maintenance.lock`, or object-index repair markers (`IN-06`/`IN-07`) |
@@ -186,15 +186,17 @@ structured report is always present.
 > prints `Error-Code: LBR-CLI-003` and exits `128`. Aligning the implementation with the table
 > would change an already-published exit-code contract, so the table records the exception instead.
 >
-> **reset pathspec-conflict exit-code exception** — `src/command/reset.rs` stamps the six Git
+> **reset pathspec-conflict and fatal exit-code exception** — `src/command/reset.rs` stamps the six Git
 > `die()` pathspec option-conflict diagnostics (`options '--pathspec-from-file' and '--patch'
 > cannot be used together`, `the option '--pathspec-file-nul' requires '--pathspec-from-file'`,
 > `'--pathspec-from-file' and pathspec arguments cannot be used together`, `Cannot do soft reset
 > with paths.`, `Cannot do hard reset with paths.`, `Cannot do <merge|keep> reset with paths.`),
-> alongside the existing `--no-auto-advance`/`--auto-advance` requires `--patch` check, with
-> `LBR-CLI-002` and exit code **128** via `CliError::with_exit_code(128)` (matching Git's `fatal:`
-> convention). Per the `with_exit_code` rule above, these remain **128** under
-> `LIBRA_FINE_EXIT_CODES=1` (`RS-10`).
+> alongside `--no-auto-advance`/`--auto-advance` requires `--patch`, `-N`/`--intent-to-add` with
+> non-mixed modes, invalid targets (`InvalidRevision`), empty pathspec `""` (`EmptyPathspec`),
+> invalid `core.bare` (`InvalidCoreBare`), and `--end-of-options --hard`, with
+> `LBR-CLI-002` / `LBR-CLI-003` and exit code **128** via `CliError::with_exit_code(128)` (matching Git's `fatal:`
+> convention; unmatched pathspecs exit `0` per `GAW-02`). Per the `with_exit_code` rule above, these remain **128** under
+> `LIBRA_FINE_EXIT_CODES=1` (`RS-10`, `GAW-02`).
 >
 > **cat-file D-type exit-code exception** — `cat-file` content/type errors that correspond to Git
 > `die()` (exit `128`) use `LBR-CLI-002` with exit code **128** (instead of `129` used for U-type
@@ -291,7 +293,7 @@ evidence on uncertainty. See [repair recovery](commands/config.md#confirmed-lega
 
 | Stable code | Meaning |
 | --- | --- |
-| `LBR-CONFLICT-001` | Unresolved conflict is present, or `revert` refused a staged index before writing (a `cherry-pick` empty replay stop exits 1) |
+| `LBR-CONFLICT-001` | Unresolved conflict is present, or `revert` refused a staged index before writing (a conflicted `cherry-pick` / `cherry-pick -n` or empty replay stop exits `1`) |
 | `LBR-CONFLICT-002` | Operation blocked to avoid overwriting state (including managed cloud storage server conflicts and gate/quota blocks: `SESSION_CLOSED`, `STALE_EPOCH`, `INCARNATION_CHANGED`, `BASE_CHANGED`, `RETIREMENT_PENDING`, `IDEMPOTENCY_CONFLICT`, `QUOTA_EXCEEDED`, `LIMIT_EXCEEDED`, `WRITE_CLOSED`, `DRILL_SUBJECT_DENIED`, `CAPACITY_BUSY`, `RESULT_EXPIRED`, `LEASE_EXPIRED`, `LEASE_LIMIT`, `PUT_PENDING`, `REPOSITORY_NAME_INVALID`, `REPOSITORY_NAME_TAKEN`) |
 | `LBR-POLICY-001` | Branch policy (protect/archive metadata) blocked the ref update. |
 | `LBR-CASE-001` | Paths that differ only by case collide on a case-insensitive filesystem. |

@@ -161,3 +161,12 @@ flowchart TD
 
 - 2026-11-13（#478 LG-16）：hunk 头函数上下文（`@@ … @@ <func>`）改为复用 `utils::funcname` 的默认/gitattributes 规则，追加在 `compute_unified_hunks` 的规范头之后；回归 `test_diff_hunk_header_function_context`。
 
+
+## Wave AD（2026-12-06，`DFP-04` / `DFP-07` / `DFP-11` / `DFP-15` / `DFP-23` / `PLM-05`）
+
+- `DFP-04`（`#785`）：支持显式 `-B<n>[/<m>]` 二进制重写评分、`--summary` `rewrite` 行与 `-B --raw` 工作树 OID。
+- `DFP-07`（`#809`）：新增 `--combined-all-paths` 与 4/40 树 `--cc --raw`（`t4038#7-#9`），配合新命令 [`mktree`](mktree.md)。
+- `DFP-11`（`#822`）：`-O <orderfile>` 支持 FIFO 排序文件并应用于 combine-diff。
+- `DFP-15`（`#841`）：完整实现 `--color-moved` `blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved` 与 `MIN_ALNUM_COUNT=20` 回退语义，在 `diff`/`log`/`show` 统一。
+- `DFP-23`（`#859`）：`GIT_EXTERNAL_DIFF` 传递实时工作树路径、支持类型变更与 `--output`。
+- `PLM-05`（`#540`）：工作树 diff 遵循索引 `CE_VALID`（`assume-unchanged`）标记。

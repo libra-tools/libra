@@ -227,6 +227,20 @@ impl WorktreePseudoRefs {
                     source: "sequence_state",
                 });
             }
+        } else if let Some(am_state) =
+            crate::internal::sequencer::load_am_for_scope(&self.scope).await?
+        {
+            let trimmed = am_state.head_orig.trim();
+            // SAA-10: a paused `am` session projects `ORIG_HEAD` when started
+            // from a born commit, and suppresses all-zero `head_orig` on unborn
+            // starts without raising `unknown sequence kind 'am'`.
+            if !trimmed.is_empty() && !trimmed.bytes().all(|b| b == b'0') {
+                found.push(ResolvedPseudoRef {
+                    name: PseudoRef::OrigHead.name(),
+                    oid: am_state.head_orig,
+                    source: "sequence_state",
+                });
+            }
         }
         if let Some(oid) = read_rebase_row_for_scope(&self.scope)
             .await?

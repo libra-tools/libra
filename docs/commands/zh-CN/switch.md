@@ -51,7 +51,8 @@ Libra 不管理子模块内容。如果切换到分支或 detached 目标需要�
 | `-f` | `--force` / `--discard-changes` | | 即使工作树或索引与 `HEAD` 不同仍强制切换，丢弃已跟踪改动、删除挡路普通文件或前导目录符号链接（不触碰符号链接目标）、替换含未跟踪文件的非空普通目录（如 `destdir/`），且删除路径时不跟随前导符号链接 |
 | | `--orphan` | `<name>` | 创建 unborn 无父提交分支并切换到它 |
 | `-d` | `--detach` | | 在给定提交、标签或分支上 detach HEAD。不给目标时在当前 HEAD 处分离（未诞生 HEAD 拒绝：`You are on a branch yet to be born`，`LBR-REPO-003`，退出码 128） |
-| | `--track` | | 创建跟踪给定远程分支的本地分支，并切换到它 |
+| | `--track[=direct\|inherit]` | | 创建本地分支时配置上游跟踪（`direct` 或 `inherit`，默认 `direct`）；遵循 `branch.autoSetupMerge=inherit` 与自定义 `remote.<name>.fetch` DWIM refspec（`CSR2-13`） |
+| | `--no-track` | | 即使从远程跟踪分支创建或配置了 `branch.autoSetupMerge` 也不设置上游跟踪（覆盖 `--track`；`CSR2-13`） |
 | | `--guess` | | 当 `<branch>` 唯一匹配某个远程跟踪分支时自动创建 tracking 分支（默认；DWIM） |
 | | `--no-guess` | | 禁用远程跟踪猜测；要求本地分支或显式 `--track` |
 | | `--ignore-other-worktrees` | | 为 CLI 兼容而接受，但**不会**绕过 Libra 的 other-worktree 安全保护（有意与 Git 不同）：Libra 绝不允许同一共享分支在两个 worktree 同时 checkout。单 worktree 仓库中为静默 no-op；存在真实冲突时 switch 仍被拒绝，且拒绝信息会指向 `libra worktree doctor` / `libra worktree repair --confirm` 以处置疑似过期的登记属主。 |

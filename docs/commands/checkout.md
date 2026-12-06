@@ -384,3 +384,9 @@ same-name unborn orphan without -f clears the index. `checkout --orphan <same>` 
 - Ambiguous remote-tracking branch DWIM honors `advice.checkoutAmbiguousRemoteBranchName` (emitting Git-style `hint:` guidance unless disabled; `CFP-05`).
 - Same-commit `checkout -B <branch>`, `checkout --detach`, and `checkout -b <branch>` preserve staged and unstaged local changes (`CSR2-11`).
 - On an unborn `HEAD`, `checkout -b/-B <new> <start-point>` succeeds when the index matches `<start-point>` (`CSR2-12`).
+
+## Wave AD Notes (`RBT-04`, `RBT-08`, `CSR2-13`)
+
+- Supports non-`refs/heads/*` symbolic `HEAD` targets and checkout (`RBT-04` / `TC-0347`).
+- `@{-1}` expands even when the previously checked-out branch has been deleted in `-b`, `-B`, and `--orphan` (`RBT-08`).
+- Supports custom `remote.<name>.fetch` DWIM refspecs and explicit `checkout <branch> --` disambiguation without falling back to pathspec matching (`CSR2-13`).

@@ -83,9 +83,10 @@ Every Libra command accepts the following global flags:
 | `libra shortlog` | `slog` | Summarize reachable commits grouped by author | [shortlog.md](shortlog.md) |
 | `libra show` | | Display a commit, tag, tree, blob, or `REV:path` content | [show.md](show.md) |
 | `libra diff` | | Compare differences between HEAD, index, working tree, or two revisions | [diff.md](diff.md) |
-| `libra diff-tree` | | Diff between two trees (git diff-tree) | [diff-tree.md](diff-tree.md) |
+| `libra diff-tree` | | Diff between two trees or merge commits (`-c`/`--cc`, `--combined-all-paths`, `-z`, `-C`) | [diff-tree.md](diff-tree.md) |
 | `libra diff-index` | | Diff a tree against the working tree (git diff-index) | [diff-index.md](diff-index.md) |
 | `libra diff-files` | | Diff the index against the working tree (git diff-files) | [diff-files.md](diff-files.md) |
+| `libra diff-pairs` | | Compute diff output from NUL-terminated raw diff file pairs on stdin (git diff-pairs) | [diff-pairs.md](diff-pairs.md) |
 | `libra fast-export` | | Emit multi-ref/range history, tags, and notes as a Git fast-import stream | [fast-export.md](fast-export.md) |
 | `libra fast-import` | | Import quoted/inline/tag/notes fast-import streams with atomic ref publication | [fast-import.md](fast-import.md) |
 | `libra blame` | | Trace each line of a file to its introducing commit | [blame.md](blame.md) |
@@ -174,6 +175,7 @@ Every Libra command accepts the following global flags:
 | `libra fsck` | | Verify the integrity of objects, refs, and index in a Libra repository | [fsck.md](fsck.md) |
 | `libra hash-object` | | Compute Git-compatible blob object IDs from files or standard input | [hash-object.md](hash-object.md) |
 | `libra write-tree` | | Write the current index out as a tree object | [write-tree.md](write-tree.md) |
+| `libra mktree` | | Build one or more tree objects from `ls-tree`-formatted entries on stdin (`-z`, `--missing`, `--batch`) | [mktree.md](mktree.md) |
 | `libra read-tree` | | Read a tree object into the index (index-only) | [read-tree.md](read-tree.md) |
 | `libra update-index` | | Modify the index directly (add/remove/cacheinfo) | [update-index.md](update-index.md) |
 | `libra var` | | Print `GIT_AUTHOR_IDENT` / `GIT_COMMITTER_IDENT` | [var.md](var.md) |

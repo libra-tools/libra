@@ -5,8 +5,10 @@
 ## 用法
 
 ```
-libra diff-tree [-r] [-t] [-p] [--stat] [--full-index] [-M[<n>] | --find-renames[=<n>]] [-s] [--raw]
-                [--name-only] [--name-status] [--exit-code] [--quiet] [-c] [--output=<file>]
+libra diff-tree [-r] [-t] [-p] [--stat] [--full-index] [-M[<n>] | --find-renames[=<n>]]
+                [-C[<n>] | --find-copies[=<n>]] [--find-copies-harder] [-s] [--raw]
+                [--name-only] [--name-status] [--exit-code] [--quiet] [-c | --cc]
+                [--combined-all-paths] [-z | --null] [--output=<file>]
                 [--root] [--no-commit-id] [--format=<fmt> | --pretty=<fmt>] <tree-a> [<tree-b>] [-- <path>...]
 ```
 
@@ -37,18 +39,22 @@ raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），缺失侧�
 | `--stat` | 输出 diffstat（隐含递归）；与 `-p` 组合时在单次 diff 后依次输出 diffstat、一个空行与补丁。 | `libra diff-tree --no-commit-id --stat -p HEAD` |
 | `--full-index` | 仅作用于补丁输出：在 patch 的 `index` 行输出完整前后 blob 对象 ID（raw、`--json`、`--machine` 不变；上游 `t4103` setup 结论以 DTR-05 钉版复跑为准）。 | `libra diff-tree --full-index -p HEAD` |
 | `-M[<n>]`, `--find-renames[=<n>]` | 按给定相似度阈值检测重命名（默认 `50%`）；未传入时即使 `diff.renames=true` 也不检测重命名。 | `libra diff-tree -M -r a b` |
+| `-C[<n>]`, `--find-copies[=<n>]` | 检测拷贝与重命名（默认 `50%`）；可重复传入，`-C -C` 同时将未修改文件纳入拷贝源候选。 | `libra diff-tree -C -C -r a b` |
+| `--find-copies-harder` | 将未修改文件也作为拷贝源候选（等价于 `-C -C`）。 | `libra diff-tree --find-copies-harder -r a b` |
 | `--raw` | 强制 raw 记录（默认）。 | `libra diff-tree --raw a b` |
 | `--name-only` | 只打印变更路径名。 | `libra diff-tree --name-only a b` |
 | `--name-status` | 打印路径与状态字母。 | `libra diff-tree --name-status a b` |
 | `--exit-code` | 有差异时退出 1（默认 0）。 | `libra diff-tree --exit-code a b` |
 | `--quiet` | 不打印 diff 输出，有差异时退出 1；显式 `--format` 头部仍会打印。 | `libra diff-tree --quiet a b` |
 | `-s`, `--no-patch` | 完全抑制 diff 输出体（单提交有差异时保留提交 id 头部）。 | `libra diff-tree -s HEAD` |
-| `-c`, `--cc` | 接受拼写；完整 combined 合并渲染为明确不支持项（见 DEFER-DTR-01）。 | `libra diff-tree -c a b` |
+| `-c`, `--cc` | 对合并提交输出 combined（`-c`）或 dense combined（`--cc`）多父差异（含 `--raw` 与 `-z`）。 | `libra diff-tree -c --raw HEAD` |
+| `--combined-all-paths` | 在 combined raw 输出中列出所有父提交的原始路径名（需配合 `-c` 或 `--cc`）。 | `libra diff-tree -c --combined-all-paths --raw HEAD` |
+| `-z`, `--null` | 不对路径加引号并以 NUL 字节终止记录和字段（可直接通过管道传给 [`libra diff-pairs -z`](diff-pairs.md)）。 | `libra diff-tree -r -z HEAD~1 HEAD` |
 | `--output=<file>` | 将人读 diff 输出写入 `<file>` 而不输出到 stdout（`--json`/`--machine` 下忽略；写入失败以 `LBR-IO-002` / 退出 128 fail-closed）。 | `libra diff-tree --output out.diff HEAD` |
 | `-- <path>...` | 将 diff 限定到路径。 | `libra diff-tree a b -- src/` |
 | `--json` / `--machine` | 结构化 diff 输出（统一采用既有 `"diff"` 命令信封：Pretty JSON / 单行 NDJSON，不混入文本提交 id 头部）。 | `libra --json diff-tree a b` |
 
-明确不支持（DEFER-DTR-01，责任人：协调者；重启条件：完整多父 combined diff 与 plumbing stdin 管线排期时）：`--combined-all-paths`、`-c --raw`（含 `-z` 与特殊文件名）、完整 combined（`-c`/`--cc`）合并渲染、`--stdin` 与 `-m`。
+剩余延后 plumbing 标志：`--stdin` 与 `-m`（`-c`/`--cc`、`--combined-all-paths`、`-z` 与 `-C`/`-C -C`/`--find-copies-harder` 已于 Wave AD `DFP-08` 随 [`libra diff-pairs`](diff-pairs.md) 落地）。
 
 ## 退出码
 
@@ -78,4 +84,4 @@ libra diff-tree main feature -- src/
 |------|-------|-----|
 | 比较两个 tree | `libra diff-tree a b` | `git diff-tree a b` |
 
-明确不支持 / 延后：`--stdin`、`-m`、`--combined-all-paths`、`-c --raw`（含 `-z` 与特殊文件名）、完整 combined（`-c`/`--cc`）合并渲染（DEFER-DTR-01）、`oneline` 之外的命名预设与 `tformat:` 终止符语义。更多选项用 `libra diff`。
+明确不支持 / 延后：`--stdin`、`-m`、`oneline` 之外的命名预设与 `tformat:` 终止符语义。NUL 原始文件对管线可使用 [`libra diff-pairs`](diff-pairs.md)，更多选项用 [`libra diff`](diff.md)。

@@ -178,7 +178,7 @@ async fn run_local_head(
         return Ok(SymbolicRefOutput {
             name: HEAD_REF.to_string(),
             target: target.to_string(),
-            short: Some(branch_name_from_full_ref(target)?.to_string()),
+            short: Some(shorten_ref_name(target)),
             action: "set",
         });
     }
@@ -200,11 +200,12 @@ async fn run_local_head(
         }
     };
 
+    let full_head_target = canonical_head_target(&branch_name);
     if args.no_recurse {
         return Ok(SymbolicRefOutput {
             name: HEAD_REF.to_string(),
-            target: format!("{HEADS_PREFIX}{branch_name}"),
-            short: Some(branch_name),
+            short: Some(shorten_ref_name(&full_head_target)),
+            target: full_head_target,
             action: "read",
         });
     }
@@ -221,8 +222,8 @@ async fn run_local_head(
         }
         Err(SymbolicRefResolveError::NotSymbolic { .. }) => Ok(SymbolicRefOutput {
             name: HEAD_REF.to_string(),
-            target: format!("{HEADS_PREFIX}{branch_name}"),
-            short: Some(branch_name),
+            short: Some(shorten_ref_name(&full_head_target)),
+            target: full_head_target,
             action: "read",
         }),
         Err(err) => Err(map_resolve_error(
@@ -287,26 +288,15 @@ async fn run_remote_head(
                     .with_stable_code(StableErrorCode::CliInvalidTarget),
             );
         }
-        return match Head::set_symbolic_remote_head(remote, branch)
+        symbolic_ref::upsert_remote_head_symbolic_replacing_direct(remote, target)
             .await
-            .map_err(map_head_write_error)?
-        {
-            RemoteHeadSymbolicMutation::Applied => Ok(SymbolicRefOutput {
-                name: name.to_string(),
-                target: target.to_string(),
-                short: Some(shorten_ref_name(target)),
-                action: "set",
-            }),
-            RemoteHeadSymbolicMutation::BlockedByDirect => Err(CliError::failure(format!(
-                "cannot update symbolic ref '{name}': direct remote HEAD already exists"
-            ))
-            .with_exit_code(128)
-            .with_stable_code(StableErrorCode::CliInvalidTarget)),
-            RemoteHeadSymbolicMutation::NotFound => Err(CliError::fatal(format!(
-                "failed to update symbolic ref '{name}': unexpected NotFound state"
-            ))
-            .with_stable_code(StableErrorCode::IoWriteFailed)),
-        };
+            .map_err(|err| map_symbolic_ref_error("update", name, err))?;
+        return Ok(SymbolicRefOutput {
+            name: name.to_string(),
+            target: target.to_string(),
+            short: Some(shorten_ref_name(target)),
+            action: "set",
+        });
     }
 
     let resolved = symbolic_ref::resolve_symbolic_ref(name, scope, !args.no_recurse)
@@ -348,7 +338,7 @@ async fn run_generic_symref(
     }
 
     if let Some(target) = args.target.as_deref() {
-        symbolic_ref::upsert_symbolic_ref(name, target, scope)
+        symbolic_ref::upsert_symbolic_ref_replacing_direct(name, target, scope)
             .await
             .map_err(|err| map_symbolic_ref_error("update", name, err))?;
         return Ok(SymbolicRefOutput {
@@ -441,46 +431,64 @@ fn map_symbolic_ref_error(action: &str, name: &str, error: SymbolicRefError) -> 
     }
 }
 
-async fn set_head_target(target: &str) -> CliResult<()> {
-    let branch_name = branch_name_from_full_ref(target)?;
-    // Part C W0 (§C.11): pointing this worktree's HEAD at a branch already
-    // checked out in ANOTHER worktree would create a forbidden duplicate
-    // checkout. `branch_checked_out_elsewhere` excludes the current worktree, so
-    // re-pointing at this worktree's own current branch is still allowed.
-    let checked_out = Head::branch_checked_out_elsewhere_result(branch_name)
-        .await
-        .map_err(|error| {
-            CliError::fatal(format!(
-                "cannot determine whether branch '{branch_name}' is checked out in another \
-                 worktree: {error}"
-            ))
-            .with_stable_code(StableErrorCode::RepoCorrupt)
-        })?;
-    if let Some(other) = checked_out {
-        return Err(CliError::fatal(format!(
-            "cannot point HEAD at '{branch_name}': it is already checked out at worktree '{other}'"
-        ))
-        // §C.13: branch checked out in another worktree → LBR-CONFLICT-002.
-        .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-        .with_hint("check out a different branch, or run the command in that worktree"));
+fn canonical_head_target(stored: &str) -> String {
+    if stored.starts_with("refs/") {
+        stored.to_string()
+    } else {
+        format!("{HEADS_PREFIX}{stored}")
     }
-    Head::update_result(Head::Branch(branch_name.to_string()), None)
+}
+
+async fn set_head_target(target: &str) -> CliResult<()> {
+    if !target.starts_with("refs/") {
+        return Err(CliError::fatal("Refusing to point HEAD outside of refs/")
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_hint("use a full reference starting with 'refs/' such as 'refs/heads/main'."));
+    }
+
+    let stored_target = if let Some(branch_name) = target.strip_prefix(HEADS_PREFIX) {
+        validate_branch_name(branch_name)?;
+        // Part C W0 (§C.11): pointing this worktree's HEAD at a branch already
+        // checked out in ANOTHER worktree would create a forbidden duplicate
+        // checkout. `branch_checked_out_elsewhere` excludes the current worktree, so
+        // re-pointing at this worktree's own current branch is still allowed.
+        let checked_out = Head::branch_checked_out_elsewhere_result(branch_name)
+            .await
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "cannot determine whether branch '{branch_name}' is checked out in another \
+                     worktree: {error}"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+        if let Some(other) = checked_out {
+            return Err(CliError::fatal(format!(
+                "cannot point HEAD at '{branch_name}': it is already checked out at worktree '{other}'"
+            ))
+            // §C.13: branch checked out in another worktree → LBR-CONFLICT-002.
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_hint("check out a different branch, or run the command in that worktree"));
+        }
+        branch_name.to_string()
+    } else {
+        // RBT-04 / DEFER-SY-05 (TC-0347): allow any valid `refs/*` target for HEAD
+        // outside `refs/heads/` (e.g. `refs/foo`, `refs/remotes/origin/branch1`),
+        // storing the canonical `refs/...` string directly in the HEAD row.
+        if !util::is_valid_refname(target) {
+            return Err(CliError::fatal(format!(
+                "Refusing to set 'HEAD' to invalid ref '{target}'"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        target.to_string()
+    };
+
+    Head::update_result(Head::Branch(stored_target), None)
         .await
         .map_err(map_head_write_error)?;
     Ok(())
-}
-
-fn branch_name_from_full_ref(target: &str) -> CliResult<&str> {
-    let Some(branch_name) = target.strip_prefix(HEADS_PREFIX) else {
-        return Err(CliError::failure(format!(
-            "unsupported symbolic ref target '{target}'; expected refs/heads/<branch>"
-        ))
-        .with_stable_code(StableErrorCode::CliInvalidTarget)
-        .with_hint("use a local branch ref such as 'refs/heads/main'."));
-    };
-
-    validate_branch_name(branch_name)?;
-    Ok(branch_name)
 }
 
 fn validate_branch_name(branch_name: &str) -> CliResult<()> {

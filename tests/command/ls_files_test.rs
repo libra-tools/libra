@@ -5436,3 +5436,70 @@ fn lf08_read_only() {
         "ls-files :(icase) queries must remain strictly read-only"
     );
 }
+
+#[test]
+fn plm05_ls_files_v_lowercase_assume_valid_tags() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    fs::write(root.join("au.txt"), "one\n").expect("write au.txt");
+    fs::write(root.join("both.txt"), "two\n").expect("write both.txt");
+    fs::write(root.join("normal.txt"), "three\n").expect("write normal.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "au.txt", "both.txt", "normal.txt"], root),
+        "add files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], root),
+        "commit files",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--assume-unchanged", "au.txt"], root),
+        "mark au.txt assume-unchanged",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--assume-unchanged", "both.txt"], root),
+        "mark both.txt assume-unchanged",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--skip-worktree", "both.txt"], root),
+        "mark both.txt skip-worktree",
+    );
+
+    // `-v` prints lowercase `h` and `s` for assume-unchanged entries; `-t` stays uppercase.
+    let v_out = run_libra_command(
+        &["ls-files", "-v", "au.txt", "both.txt", "normal.txt"],
+        root,
+    );
+    assert_cli_success(&v_out, "ls-files -v");
+    assert_eq!(
+        stdout_lines(&v_out),
+        vec!["h au.txt", "s both.txt", "H normal.txt"]
+    );
+
+    let t_out = run_libra_command(
+        &["ls-files", "-t", "au.txt", "both.txt", "normal.txt"],
+        root,
+    );
+    assert_cli_success(&t_out, "ls-files -t");
+    assert_eq!(
+        stdout_lines(&t_out),
+        vec!["H au.txt", "S both.txt", "H normal.txt"]
+    );
+
+    // Modifying `au.txt` does NOT show up under `-m`.
+    fs::write(root.join("au.txt"), "modified\n").expect("modify au.txt");
+    let m_out = run_libra_command(&["ls-files", "-m", "au.txt"], root);
+    assert_cli_success(&m_out, "ls-files -m on modified assume-unchanged");
+    assert!(
+        stdout_lines(&m_out).is_empty(),
+        "ls-files -m must skip modified assume-unchanged entry"
+    );
+
+    // Deleting `au.txt` shows lowercase `r` under `-v -d`.
+    fs::remove_file(root.join("au.txt")).expect("remove au.txt");
+    let vd_out = run_libra_command(&["ls-files", "-v", "-d", "au.txt"], root);
+    assert_cli_success(&vd_out, "ls-files -v -d on deleted assume-unchanged");
+    assert_eq!(stdout_lines(&vd_out), vec!["r au.txt"]);
+}

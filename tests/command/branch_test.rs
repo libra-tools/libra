@@ -1130,7 +1130,8 @@ async fn test_rename_current_branch() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1544,7 +1545,8 @@ async fn test_branch_delete_safe() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1576,7 +1578,8 @@ async fn test_branch_delete_safe() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1634,7 +1637,8 @@ async fn test_branch_delete_safe() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1649,7 +1653,8 @@ async fn test_branch_delete_safe() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1810,7 +1815,8 @@ async fn test_branch_contains_commit_filter() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1832,7 +1838,8 @@ async fn test_branch_contains_commit_filter() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -13213,5 +13220,413 @@ fn rbt06_color_cascade_env_slots_and_column_alignment() {
     assert!(
         det_str.starts_with(&format!("* \x1b[33m(HEAD detached at {short})\x1b[m\n")),
         "expected yellow detached HEAD line, got: {det_str:?}"
+    );
+}
+
+#[test]
+fn rbt08_edit_description_and_branch_ops_expand_prior_tc0284() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Create desc-branch and switch away to second so @{-1} == desc-branch.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "desc-branch"], root),
+        "checkout -b desc-branch",
+    );
+    std::fs::write(root.join("d.txt"), "d\n").expect("write d");
+    assert_cli_success(&run_libra_command(&["add", "d.txt"], root), "add d");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "desc commit", "--no-verify"], root),
+        "commit desc",
+    );
+    let desc_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "second"], root),
+        "checkout -b second",
+    );
+    std::fs::write(root.join("s.txt"), "s\n").expect("write s");
+    assert_cli_success(&run_libra_command(&["add", "s.txt"], root), "add s");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second commit", "--no-verify"], root),
+        "commit second",
+    );
+    let second_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+
+    // 1. TC-0284 (t3204#15): `EDITOR=... libra branch --edit-description @{-1}`
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let editor_script = root.join("fake-editor.sh");
+        std::fs::write(
+            &editor_script,
+            "#!/bin/sh\nprintf 'prior branch description\\n' > \"$1\"\n",
+        )
+        .expect("write fake editor");
+        let mut perms = std::fs::metadata(&editor_script)
+            .expect("stat fake editor")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&editor_script, perms).expect("chmod fake editor");
+
+        let edit = run_libra_command_with_env(
+            &["branch", "--edit-description", "@{-1}"],
+            root,
+            &[("EDITOR", editor_script.to_str().expect("editor utf8"))],
+        );
+        assert_cli_success(&edit, "branch --edit-description @{-1}");
+
+        let desc_val =
+            run_libra_command(&["config", "get", "branch.desc-branch.description"], root);
+        assert_cli_success(&desc_val, "get branch.desc-branch.description");
+        assert_eq!(
+            String::from_utf8_lossy(&desc_val.stdout).trim(),
+            "prior branch description"
+        );
+        let second_desc = run_libra_command(&["config", "get", "branch.second.description"], root);
+        assert!(
+            !second_desc.status.success(),
+            "current branch description must stay unset"
+        );
+
+        // Also verify @{-1}@{upstream} with --edit-description.
+        assert_cli_success(
+            &run_libra_command(&["branch", "upstream-branch"], root),
+            "create upstream-branch",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["branch", "--set-upstream-to=upstream-branch", "desc-branch"],
+                root,
+            ),
+            "set upstream of desc-branch",
+        );
+        let edit_up = run_libra_command_with_env(
+            &["branch", "--edit-description", "@{-1}@{upstream}"],
+            root,
+            &[("EDITOR", editor_script.to_str().expect("editor utf8"))],
+        );
+        assert_cli_success(&edit_up, "branch --edit-description @{-1}@{upstream}");
+        let up_desc = run_libra_command(
+            &["config", "get", "branch.upstream-branch.description"],
+            root,
+        );
+        assert_cli_success(&up_desc, "get upstream-branch description");
+        assert_eq!(
+            String::from_utf8_lossy(&up_desc.stdout).trim(),
+            "prior branch description"
+        );
+    }
+
+    // 2. DEFER-BR-07: `branch -f @{-1} HEAD` moves `desc-branch` to `second_oid`.
+    assert_ne!(desc_oid, second_oid);
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "@{-1}", "HEAD"], root),
+        "branch -f @{-1} HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "desc-branch"], root).stdout)
+            .trim(),
+        second_oid
+    );
+
+    // 3. `branch @{-1}` fails with already-exists (not invalid name).
+    let create_existing = run_libra_command(&["branch", "@{-1}"], root);
+    assert!(!create_existing.status.success());
+    let ce_stderr = String::from_utf8_lossy(&create_existing.stderr);
+    assert!(
+        ce_stderr.contains("desc-branch") && ce_stderr.contains("already exists"),
+        "expected already-exists for desc-branch, got: {ce_stderr}"
+    );
+
+    // 4. `branch -c @{-1} copied-prior` and `branch -m @{-1} renamed-prior`.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-c", "@{-1}", "copied-prior"], root),
+        "branch -c @{-1} copied-prior",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "copied-prior"], root).stdout)
+            .trim(),
+        second_oid
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "@{-1}", "renamed-prior"], root),
+        "branch -m @{-1} renamed-prior",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "renamed-prior"], root).stdout)
+            .trim(),
+        second_oid
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/desc-branch"], root)
+            .status
+            .success(),
+        "desc-branch must be renamed away"
+    );
+
+    // 5. Missing @{-99} fails cleanly with invalid branch name diagnostic.
+    let bad_prior = run_libra_command(&["branch", "-m", "@{-99}", "nope"], root);
+    assert!(!bad_prior.status.success());
+    let bp_stderr = String::from_utf8_lossy(&bad_prior.stderr);
+    assert!(
+        bp_stderr.contains("@{-99}"),
+        "expected diagnostic mentioning @{{-99}}, got: {bp_stderr}"
+    );
+}
+
+#[test]
+fn rbt11_branch_lists_heads_symrefs_and_t3203_ahead_behind_tc0301_tc0305() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Build pinned t3203 fixture:
+    // - c1 tagged `fromtag`
+    // - branch-one at c2 (1 commit ahead of fromtag)
+    // - branch-two at c1 (at fromtag)
+    // - main at c3 (2 commits ahead of fromtag)
+    // - detach HEAD at `fromtag` then advance with c_det so HEAD is
+    //   `(HEAD detached from fromtag)` and has distinct ahead-behind counts!
+    assert_cli_success(&run_libra_command(&["tag", "fromtag"], root), "tag fromtag");
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-two"], root),
+        "branch branch-two at c1",
+    );
+
+    std::fs::write(root.join("b2.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "b2.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-one"], root),
+        "branch branch-one at c2",
+    );
+    let b1_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "branch-one"], root).stdout)
+            .trim()
+            .to_string();
+
+    std::fs::write(root.join("b3.txt"), "c3\n").expect("write c3");
+    assert_cli_success(&run_libra_command(&["add", "b3.txt"], root), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], root),
+        "commit c3",
+    );
+
+    // Seed remote-tracking branch and refs/heads/* symbolic refs (+ dangling & cyclic).
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/remotes/origin/branch-one", &b1_oid],
+            root,
+        ),
+        "seed origin/branch-one",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/ref-to-branch",
+                "refs/heads/branch-one",
+            ],
+            root,
+        ),
+        "symbolic-ref ref-to-branch",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/ref-to-remote",
+                "refs/remotes/origin/branch-one",
+            ],
+            root,
+        ),
+        "symbolic-ref ref-to-remote",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/ref-to-dangling",
+                "refs/heads/missing-target",
+            ],
+            root,
+        ),
+        "symbolic-ref ref-to-dangling",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/ref-to-cycle",
+                "refs/heads/ref-to-cycle",
+            ],
+            root,
+        ),
+        "symbolic-ref ref-to-cycle",
+    );
+
+    // Part A: detach HEAD AT `fromtag` (ahead-behind: branch-one/ref-to-* are `1 0`,
+    // branch-two is `0 0`, main is `2 0`).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "fromtag"], root),
+        "checkout fromtag",
+    );
+
+    // 1. Default `libra branch` renders `<sym> -> <short-target>` and omits dangling/cyclic.
+    let plain = run_libra_command(&["branch"], root);
+    assert_cli_success(&plain, "branch default listing");
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout),
+        concat!(
+            "* (HEAD detached at fromtag)\n",
+            "  branch-one\n",
+            "  branch-two\n",
+            "  main\n",
+            "  ref-to-branch -> branch-one\n",
+            "  ref-to-remote -> origin/branch-one\n",
+        )
+    );
+
+    // 2. `branch -v` renders symrefs with commit OID + subject (no `->`), matching Git.
+    let verbose = run_libra_command(&["branch", "-v"], root);
+    assert_cli_success(&verbose, "branch -v listing");
+    let v_str = String::from_utf8_lossy(&verbose.stdout);
+    let b1_short = &b1_oid[..7];
+    assert!(
+        v_str.contains("  ref-to-branch") && v_str.contains(&format!("{b1_short} c2")),
+        "branch -v should list ref-to-branch with target commit: {v_str}"
+    );
+    assert!(
+        !v_str.contains("ref-to-branch ->"),
+        "branch -v must not print '->' for local symref: {v_str}"
+    );
+
+    // 3. `%(symref)` and `%(symref:short)` reflect each symref's target.
+    let sym_fmt = run_libra_command(
+        &["branch", "--format=%(refname)|%(symref)|%(symref:short)"],
+        root,
+    );
+    assert_cli_success(&sym_fmt, "branch --format %(symref)");
+    assert_eq!(
+        String::from_utf8_lossy(&sym_fmt.stdout),
+        concat!(
+            "(HEAD detached at fromtag)||\n",
+            "refs/heads/branch-one||\n",
+            "refs/heads/branch-two||\n",
+            "refs/heads/main||\n",
+            "refs/heads/ref-to-branch|refs/heads/branch-one|branch-one\n",
+            "refs/heads/ref-to-remote|refs/remotes/origin/branch-one|origin/branch-one\n",
+        )
+    );
+
+    // 4. Filters (`--points-at`, `<pattern>`) apply to resolved `refs/heads/*` symrefs.
+    let pts = run_libra_command(&["branch", "--points-at", "branch-one"], root);
+    assert_cli_success(&pts, "branch --points-at branch-one");
+    assert_eq!(
+        String::from_utf8_lossy(&pts.stdout),
+        concat!(
+            "  branch-one\n",
+            "  ref-to-branch -> branch-one\n",
+            "  ref-to-remote -> origin/branch-one\n",
+        )
+    );
+
+    // 5. TC-0305 (t3203#32) & TC-0301 (t3203#33) with `(HEAD detached at fromtag)`:
+    //    ref-to-branch 1 0, ref-to-remote 1 0, main 2 0, branch-two 0 0.
+    let ab_default = run_libra_command(
+        &["branch", "--format=%(refname) %(ahead-behind:HEAD)"],
+        root,
+    );
+    assert_cli_success(&ab_default, "t3203#32 ahead-behind default");
+    assert_eq!(
+        String::from_utf8_lossy(&ab_default.stdout),
+        concat!(
+            "(HEAD detached at fromtag) 0 0\n",
+            "refs/heads/branch-one 1 0\n",
+            "refs/heads/branch-two 0 0\n",
+            "refs/heads/main 2 0\n",
+            "refs/heads/ref-to-branch 1 0\n",
+            "refs/heads/ref-to-remote 1 0\n",
+        )
+    );
+
+    let ab_asc = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=ahead-behind:HEAD",
+        ],
+        root,
+    );
+    assert_cli_success(&ab_asc, "t3203#33 --sort=ahead-behind:HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&ab_asc.stdout),
+        concat!(
+            "(HEAD detached at fromtag) 0 0\n",
+            "refs/heads/branch-two 0 0\n",
+            "refs/heads/branch-one 1 0\n",
+            "refs/heads/ref-to-branch 1 0\n",
+            "refs/heads/ref-to-remote 1 0\n",
+            "refs/heads/main 2 0\n",
+        )
+    );
+
+    let ab_desc = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=-ahead-behind:HEAD",
+        ],
+        root,
+    );
+    assert_cli_success(&ab_desc, "t3203#33 --sort=-ahead-behind:HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&ab_desc.stdout),
+        concat!(
+            "(HEAD detached at fromtag) 0 0\n",
+            "refs/heads/main 2 0\n",
+            "refs/heads/branch-one 1 0\n",
+            "refs/heads/ref-to-branch 1 0\n",
+            "refs/heads/ref-to-remote 1 0\n",
+            "refs/heads/branch-two 0 0\n",
+        )
+    );
+
+    // Part B: advance detached HEAD so label becomes `(HEAD detached from fromtag)`.
+    std::fs::write(root.join("det.txt"), "det\n").expect("write det");
+    assert_cli_success(&run_libra_command(&["add", "det.txt"], root), "add det");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "detached commit", "--no-verify"], root),
+        "commit det",
+    );
+    let from_ab = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=-ahead-behind:HEAD",
+        ],
+        root,
+    );
+    assert_cli_success(&from_ab, "t3203#33 detached from fromtag");
+    assert_eq!(
+        String::from_utf8_lossy(&from_ab.stdout),
+        concat!(
+            "(HEAD detached from fromtag) 0 0\n",
+            "refs/heads/main 2 1\n",
+            "refs/heads/branch-one 1 1\n",
+            "refs/heads/ref-to-branch 1 1\n",
+            "refs/heads/ref-to-remote 1 1\n",
+            "refs/heads/branch-two 0 1\n",
+        )
     );
 }

@@ -109,3 +109,7 @@ apply rebuilds full-index binary patches without payload.
 
 - 畸形文本与二进制补丁输出与 Git 一致的 `error: corrupt patch at <file>:<line>`（包含 `<stdin>:<line>`，并覆盖 `--stat`/`--numstat`/`--summary`）。
 - `--summary` 按 Git 花括号前缀折叠规则（`{old => new}`）输出 `rename` / `copy` 摘要行。
+
+## Wave AD 补充说明（`SAA-01`）
+
+- 共享补丁预处理管线完整支持 Git 的全套 `WhitespaceMode`（`nowarn`、`warn`、`fix`、`strip`、`error`、`error-all`），同时服务 `apply` 与 `am --whitespace`。

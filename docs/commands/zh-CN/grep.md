@@ -531,3 +531,8 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | 启动 `-O` 分页器失败 | `LBR-IO-002`（IoWriteFailed） | 128 |
 | `--recurse-submodules` 与 `--untracked` 同用（`--untracked not supported with --recurse-submodules`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
 | `--recurse-submodules` 范围内存在已检出子模块（`--recurse-submodules cannot search populated submodule '<path>'`） | `LBR-UNSUPPORTED-001`（Unsupported） | 2 |
+
+## Wave AD 补充说明（`GAW-09`、`PLM-05`）
+
+- `libra grep -L` / `--files-without-match` 排除 `intent-to-add`（`add -N`）与 `assume-unchanged`（`CE_VALID`）索引条目，与 Git 对齐（`GAW-09` / `#918`）。
+- 工作树 `grep` 遵守索引 `CE_VALID`（`update-index --assume-unchanged`）标记（`PLM-05` / `#540`）。

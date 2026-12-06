@@ -306,3 +306,8 @@ libra --json show HEAD              # 结构化 JSON 输出
 
 - `--show-signature` / `--no-show-signature`（末次生效）与级联配置 `log.showSignature` 校验 OpenPGP/SSH 提交签名（与 [`libra verify-commit`](verify-commit.md) 共享引擎）；开启签名展示时 `--json` 附带结构化 `signature` 对象（`CSN-10`）。
 - 交互分页遵循 Git 优先级 `GIT_PAGER` > `core.pager` > `PAGER` > 默认 `less`，未设置时注入 `LESS=FRX` 与 `LV=-c`，解析为 `""` 或 `"cat"` 时绕过分页器（`LSD-11`）。
+
+## Wave AD 补充说明（`DFP-15`、`LSD-06`）
+
+- 统一支持与 `diff`/`log` 共享的 `--color-moved`（`blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved` 与 `MIN_ALNUM_COUNT=20` 回退语义；`DFP-15`）。
+- 支持对原始二进制 `<rev>:<path>` blob 使用 `--textconv` / `--no-textconv`（`TC-1332` / `TC-1333`；`LSD-06`）。

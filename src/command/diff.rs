@@ -352,10 +352,9 @@ pub struct DiffArgs {
     )]
     pub ignore_matching_lines: Vec<String>,
 
-    /// Break complete rewrite changes into pairs of delete and create (`-B`,
-    /// `--break-rewrites`), using Git's default thresholds (50% break, 60% merge,
-    /// 400-byte minimum). Explicit thresholds (`-B<n>[/<m>]`,
-    /// `--break-rewrites=<n>[/<m>]`) remain unsupported (`LBR-UNSUPPORTED-001`).
+    /// Break complete rewrite changes into pairs of delete and create (`-B[<n>][/<m>]`,
+    /// `--break-rewrites[=<n>[/<m>]]`), defaulting to Git's 50% break / 60% merge
+    /// thresholds and 400-byte minimum file size.
     #[clap(short = 'B', long = "break-rewrites", value_name = "N[/M]", num_args = 0..=1, default_missing_value = "")]
     pub break_rewrites: Option<String>,
 
@@ -364,6 +363,11 @@ pub struct DiffArgs {
     /// unsupported (`LBR-UNSUPPORTED-001`).
     #[clap(long = "cc")]
     pub combined_diff: bool,
+
+    /// Show per-parent original path names in combined raw diff output
+    /// (`--combined-all-paths`, used with `--cc` / `-c`).
+    #[clap(long = "combined-all-paths")]
+    pub combined_all_paths: bool,
 
     /// Show whole function as context lines for changes (`-W`, `--function-context`).
     #[clap(short = 'W', long = "function-context")]
@@ -528,23 +532,21 @@ pub struct DiffArgs {
     #[clap(long = "plumbing-stat-only", hide = true)]
     pub plumbing_stat_only: bool,
 
-    /// Color moved lines (lines deleted in one place and added in another) with a
-    /// distinct color in terminal output. Bare `--color-moved` and the
-    /// block-significance modes (`default`/`zebra`/`blocks`/`dimmed-zebra`) are
-    /// accepted but approximated by `plain` — Libra colors EVERY moved line
-    /// (removed → bold magenta, added → bold cyan); it does not implement Git's
-    /// conservative moved-block significance/zebra striping. `--color-moved=no`
-    /// or `--no-color-moved` turns it off (the default). Only affects colored
-    /// output (a terminal or `--color=always`).
+    /// Color moved lines (lines deleted in one place and added in another) with
+    /// distinct moved-line colors in terminal output (`no`, `default`, `plain`,
+    /// `blocks`, `zebra`, or `dimmed-zebra`). Bare `--color-moved` uses
+    /// `diff.colorMoved` from config (or `zebra` when unset). `--color-moved=no`
+    /// or `--no-color-moved` disables it. Only affects colored output.
     // `require_equals` is safe here (unlike `-M`, this is long-only with no glued
-    // short form): bare `--color-moved` uses the default mode, `--color-moved=<m>`
-    // sets it, and `--color-moved <pathspec>` is NOT swallowed as the mode.
+    // short form): bare `--color-moved` passes `""` (honoring `diff.colorMoved`),
+    // `--color-moved=<m>` sets it explicitly, and `--color-moved <pathspec>` is
+    // NOT swallowed as the mode.
     #[clap(
         long = "color-moved",
         value_name = "mode",
         num_args = 0..=1,
         require_equals = true,
-        default_missing_value = "default",
+        default_missing_value = "",
         overrides_with = "no_color_moved"
     )]
     pub color_moved: Option<String>,
@@ -707,11 +709,14 @@ pub struct DiffHunk {
     pub lines: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct CombinedParentMeta {
     pub(crate) mode: Option<u32>,
     pub(crate) id: Option<ObjectHash>,
     pub(crate) status: char,
+    /// Original path in this parent when rename/copy detection matched a
+    /// different path (`--combined-all-paths`). `None` means the merged path.
+    pub(crate) old_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -722,7 +727,7 @@ pub struct DiffFileStat {
     pub deletions: usize,
     pub hunks: Vec<DiffHunk>,
     #[serde(skip_serializing)]
-    raw_diff: String,
+    pub(crate) raw_diff: String,
     /// For a detected rename (`-M`), the original path; `path` holds the new
     /// name. `None` for non-rename entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -730,6 +735,10 @@ pub struct DiffFileStat {
     /// For a detected rename, the similarity index as a whole percent (0-100).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub similarity: Option<u32>,
+    /// For a complete rewrite (`-B` / `--break-rewrites`), the dissimilarity
+    /// index as a whole percent (0-100). `None` for non-rewrite entries.
+    #[serde(skip)]
+    pub(crate) rewrite_dissimilarity: Option<u32>,
     /// For a binary file, the `(old_size, new_size)` byte counts (used by
     /// `--stat`'s `Bin <old> -> <new> bytes` and to mark `--numstat` with `-`).
     /// `None` for text files.
@@ -750,13 +759,13 @@ pub struct DiffFileStat {
     /// Directional object/mode metadata used by `--raw`, compact summaries, and
     /// `--diff-filter`. Worktree object ids remain `None`, matching Git raw output.
     #[serde(skip)]
-    old_id: Option<ObjectHash>,
+    pub(crate) old_id: Option<ObjectHash>,
     #[serde(skip)]
-    new_id: Option<ObjectHash>,
+    pub(crate) new_id: Option<ObjectHash>,
     #[serde(skip)]
-    old_mode: Option<u32>,
+    pub(crate) old_mode: Option<u32>,
     #[serde(skip)]
-    new_mode: Option<u32>,
+    pub(crate) new_mode: Option<u32>,
     /// Set by bounded MCP diff (`run_diff_for_service_bounded`) when a file's
     /// patch body is omitted due to per-file byte or line limits.
     #[serde(skip)]
@@ -829,6 +838,55 @@ impl DiffFileStat {
     pub(crate) fn is_unmerged(&self) -> bool {
         self.unmerged || self.raw_diff.starts_with("diff --cc ")
     }
+
+    /// Construct a `DiffFileStat` from parsed plumbing pair metadata (used by
+    /// `libra diff-pairs`, `DFP-08`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_plumbing_pair(
+        path: String,
+        status: String,
+        insertions: usize,
+        deletions: usize,
+        raw_diff: String,
+        rename_from: Option<String>,
+        similarity: Option<u32>,
+        rewrite_dissimilarity: Option<u32>,
+        binary: Option<(u64, u64)>,
+        old_id: Option<ObjectHash>,
+        new_id: Option<ObjectHash>,
+        old_mode: Option<u32>,
+        new_mode: Option<u32>,
+        unmerged: bool,
+    ) -> Self {
+        let hunks = if raw_diff.is_empty() {
+            Vec::new()
+        } else {
+            parse_diff_hunks(&raw_diff)
+        };
+        Self {
+            path,
+            status,
+            insertions,
+            deletions,
+            hunks,
+            raw_diff,
+            rename_from,
+            similarity,
+            rewrite_dissimilarity,
+            binary,
+            check_trailing_blank_start: None,
+            check_old_trailing_blank_start: None,
+            no_index_old_path: None,
+            old_id,
+            new_id,
+            old_mode,
+            new_mode,
+            patch_omitted: false,
+            omitted_reason: None,
+            combined_parents: None,
+            unmerged,
+        }
+    }
 }
 
 fn is_zero_usize(value: &usize) -> bool {
@@ -892,6 +950,9 @@ pub enum DiffError {
 
     #[error("invalid argument to find-copies: '{0}'")]
     InvalidCopyScore(String),
+
+    #[error("break-rewrites expects <n>/<m> form: '{0}'")]
+    InvalidBreakRewrites(String),
 
     #[error("invalid argument to -l: '{0}'")]
     InvalidRenameLimit(String),
@@ -1012,6 +1073,9 @@ impl From<DiffError> for CliError {
                 .with_hint(
                     "use -C, -C<n> (e.g. -C90%), -C -C, or --find-copies=<n>",
                 ),
+            DiffError::InvalidBreakRewrites(_) => CliError::command_usage(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint("use -B, -B<n>[/<m>], or --break-rewrites=<n>[/<m>] (e.g. -B50%/60%)"),
             DiffError::InvalidRenameLimit(_) => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("pass an integer limit to -l (e.g. -l 100, or -l 0 for unlimited)"),
@@ -1086,19 +1150,17 @@ pub async fn execute(args: DiffArgs) {
 }
 
 pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()> {
-    // Recognised-but-unimplemented Git options: classify them explicitly
-    // (`LBR-UNSUPPORTED-001`) instead of letting clap report an unknown option
-    // (issues/524).
-    if args
-        .break_rewrites
-        .as_deref()
-        .is_some_and(|val| !val.is_empty())
-    {
-        return Err(CliError::fatal(
-            "diff --break-rewrites/-B is not implemented: explicit rewrite thresholds (-B<n>[/<m>], --break-rewrites=<n>[/<m>]) are not implemented; pass bare -B or --break-rewrites for Git default thresholds",
-        )
-        .with_stable_code(StableErrorCode::Unsupported)
-        .with_hint("drop the option, or run 'git diff' for this comparison"));
+    // Validate `-B[<n>][/<m>]` syntax up front so invalid thresholds fail with
+    // usage error 129 even before repo/no-index branching.
+    if let Some(raw) = args.break_rewrites.as_deref() {
+        options::parse_break_rewrites_option(raw).map_err(CliError::from)?;
+    }
+    if args.combined_all_paths && !args.combined_diff {
+        return Err(
+            CliError::fatal("--combined-all-paths makes no sense without -c or --cc")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
+        );
     }
 
     let mut args = args;
@@ -1240,6 +1302,7 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
         &args,
         &result,
         output,
+        config.color_moved,
         config.core_whitespace,
         config.ws_error_highlight,
         config.quote_path,
@@ -2458,6 +2521,7 @@ impl NoIndexDiffProcessor<'_> {
             raw_diff: raw,
             rename_from: None,
             similarity: None,
+            rewrite_dissimilarity: None,
             binary: binary.then_some((a_slice.len() as u64, b_slice.len() as u64)),
             check_trailing_blank_start: new_trailing_blank,
             check_old_trailing_blank_start: old_trailing_blank,
@@ -2482,7 +2546,7 @@ impl NoIndexDiffProcessor<'_> {
 /// prefixes, and exits 1 when anything differs (Git's `--no-index` implies
 /// `--exit-code`).
 async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliResult<()> {
-    let (result, core_whitespace, ws_error_highlight, quote_path, palette) =
+    let (result, color_moved, core_whitespace, ws_error_highlight, quote_path, palette) =
         compute_no_index_diff_with_budget(args, output, NoIndexBudget::default()).await?;
     let mut local_args = args.clone();
     local_args.exit_code = true;
@@ -2490,6 +2554,7 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
         &local_args,
         &result,
         output,
+        color_moved,
         core_whitespace,
         ws_error_highlight,
         quote_path,
@@ -2503,6 +2568,7 @@ async fn compute_no_index_diff_with_budget(
     budget: NoIndexBudget,
 ) -> CliResult<(
     DiffOutput,
+    ColorMovedMode,
     options::WhitespaceRule,
     options::WsErrorHighlight,
     bool,
@@ -2528,6 +2594,9 @@ async fn compute_no_index_diff_with_budget(
         .await
         .map_err(CliError::from)?;
     let in_repo = util::require_repo().is_ok();
+    let color_moved = options::resolve_effective_color_moved(args, in_repo)
+        .await
+        .map_err(CliError::from)?;
     let core_whitespace = if in_repo {
         options::configured_core_whitespace()
             .await
@@ -3168,6 +3237,7 @@ async fn compute_no_index_diff_with_budget(
     apply_rotate_or_skip(args, &mut result).map_err(CliError::from)?;
     Ok((
         result,
+        color_moved,
         core_whitespace,
         ws_error_highlight,
         quote_path,
@@ -5844,10 +5914,11 @@ fn append_mode_only_changes(
             ),
             rename_from: None,
             similarity: None,
+            rewrite_dissimilarity: None,
             binary: None,
             check_trailing_blank_start: None,
-        check_old_trailing_blank_start: None,
-        no_index_old_path: None,
+            check_old_trailing_blank_start: None,
+            no_index_old_path: None,
             old_id: Some(*old_hash),
             new_id: Some(*new_hash),
             old_mode: Some(*old_mode),
@@ -6303,7 +6374,7 @@ fn tree_mode_to_index_mode(mode: TreeItemMode) -> u32 {
 /// trees, reusing the same diff engine and `--stat` formatter as `libra diff
 /// --stat`. Used by `libra merge --stat` to show what a merge changed. Returns
 /// an empty string when the two trees are identical.
-fn load_repo_blob_content(hash: &ObjectHash) -> Result<Vec<u8>, DiffError> {
+pub(crate) fn load_repo_blob_content(hash: &ObjectHash) -> Result<Vec<u8>, DiffError> {
     if let Some(content) = preview_object::read(hash).map_err(|error| DiffError::FileRead {
         path: format!("temporary preview object {hash}"),
         detail: error.to_string(),
@@ -6421,6 +6492,7 @@ fn build_unmerged_diff_file(
         raw_diff,
         rename_from: None,
         similarity: None,
+        rewrite_dissimilarity: None,
         binary: None,
         check_trailing_blank_start: None,
         check_old_trailing_blank_start: None,
@@ -6435,6 +6507,7 @@ fn build_unmerged_diff_file(
             mode: None,
             id: None,
             status: 'U',
+            old_path: None,
         }]),
         unmerged: true,
     })
@@ -6960,30 +7033,25 @@ fn worktree_file_mode(path: &Path) -> String {
     }
 }
 
-/// Resolved `--color-moved[=<mode>]` mode (`DIFF-39`, `DIFF-40`).
+/// Resolved `--color-moved[=<mode>]` / `diff.colorMoved` mode (`DIFF-39`,
+/// `DIFF-40`, `DFP-15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ColorMovedMode {
+pub(crate) enum ColorMovedMode {
     No,
     Plain,
+    Blocks,
     Zebra,
+    DimmedZebra,
 }
 
-/// Resolve `--color-moved[=<mode>]`: `no`/`--no-color-moved`/unset → `No`;
-/// `plain` → `Plain`; `default`/`blocks`/`zebra`/`dimmed-zebra`/`dimmed_zebra`
-/// → `Zebra`. An unrecognized mode is a usage error.
-pub(super) fn resolve_color_moved_mode(args: &DiffArgs) -> Result<ColorMovedMode, DiffError> {
-    if args.no_color_moved {
-        return Ok(ColorMovedMode::No);
-    }
-    let Some(mode) = args.color_moved.as_deref() else {
-        return Ok(ColorMovedMode::No);
-    };
+/// Parse an explicit CLI `--color-moved=<mode>` value.
+pub(super) fn parse_cli_color_moved_mode(mode: &str) -> Result<ColorMovedMode, DiffError> {
     match mode {
         "no" => Ok(ColorMovedMode::No),
         "plain" => Ok(ColorMovedMode::Plain),
-        "default" | "blocks" | "zebra" | "dimmed-zebra" | "dimmed_zebra" => {
-            Ok(ColorMovedMode::Zebra)
-        }
+        "blocks" => Ok(ColorMovedMode::Blocks),
+        "default" | "zebra" => Ok(ColorMovedMode::Zebra),
+        "dimmed-zebra" | "dimmed_zebra" => Ok(ColorMovedMode::DimmedZebra),
         other => Err(DiffError::InvalidColorMoved(other.to_string())),
     }
 }
@@ -7096,6 +7164,7 @@ fn build_rename_or_copy_entry(
         raw_diff: raw,
         rename_from: Some(old_path.to_string()),
         similarity: Some(percent),
+        rewrite_dissimilarity: None,
         binary: None,
         check_trailing_blank_start: None,
         check_old_trailing_blank_start: None,
@@ -7151,13 +7220,17 @@ fn build_rewrite_entry(
     let new_abbrev = new_hash
         .map(|h| h.to_string()[..7].to_string())
         .unwrap_or_else(|| "0000000".to_string());
+    let mode_change_lines = match (old_mode, new_mode) {
+        (Some(o), Some(n)) if o != n => format!("old mode {o:06o}\nnew mode {n:06o}\n"),
+        _ => String::new(),
+    };
     let mode_suffix = match (old_mode, new_mode) {
         (Some(o), Some(n)) if o == n => format!(" {n:06o}"),
         _ => String::new(),
     };
 
     let mut raw = format!(
-        "diff --git a/{path} b/{path}\ndissimilarity index {dissimilarity_percent}%\nindex {old_abbrev}..{new_abbrev}{mode_suffix}\n--- a/{path}\n+++ b/{path}\n"
+        "diff --git a/{path} b/{path}\ndissimilarity index {dissimilarity_percent}%\n{mode_change_lines}index {old_abbrev}..{new_abbrev}{mode_suffix}\n--- a/{path}\n+++ b/{path}\n"
     );
     raw.push_str(&format!(
         "@@ -{} +{} @@\n",
@@ -7190,6 +7263,7 @@ fn build_rewrite_entry(
         raw_diff: raw,
         rename_from: None,
         similarity: None,
+        rewrite_dissimilarity: Some(dissimilarity_percent),
         binary: None,
         check_trailing_blank_start: None,
         check_old_trailing_blank_start: None,
@@ -7737,7 +7811,11 @@ fn apply_binary_detection(
                 load(&file.path, second_map)?,
                 true,
             )
-        } else if file.status == "renamed" || file.status == "copied" || is_mode_only {
+        } else if file.status == "renamed"
+            || file.status == "copied"
+            || file.rewrite_dissimilarity.is_some()
+            || is_mode_only
+        {
             let is_binary_bytes = |b: &[u8]| b.contains(&0) || std::str::from_utf8(b).is_err();
             let old = load(old_path, first_map)?;
             let new = load(&file.path, second_map)?;
@@ -7869,9 +7947,15 @@ fn apply_external_diff(
 ) -> Result<(), DiffError> {
     use std::io::Write as _;
 
-    // Materialize one side to a temp file (or `/dev/null` when absent), returning
-    // (file-arg, hex-arg, mode-arg, keep-alive temp). The temp must outlive the
-    // command run, so the caller holds the returned handle.
+    // Materialize one side for `GIT_EXTERNAL_DIFF` (matching Git's
+    // `diff.c:prepare_temp_file`):
+    // - Missing side -> `/dev/null`, `.`, `.`
+    // - Live working-tree regular file (NOT a symlink) -> pass the live
+    //   repo-relative worktree path directly (`$5`, or `$2` under `-R`) with
+    //   all-zero hex and on-disk mode, avoiding an unnecessary temp file copy.
+    // - Working-tree symlinks (`120000`) and repository/index blobs -> write
+    //   the content (symlink target text or blob bytes) to a `NamedTempFile`
+    //   whose handle is kept alive for the child invocation.
     let materialize = |hash: Option<&ObjectHash>,
                        is_worktree: bool,
                        wt_path: &Path,
@@ -7885,6 +7969,27 @@ fn apply_external_diff(
                 None,
             ));
         };
+        let mode = if is_worktree {
+            worktree_file_mode(wt_path)
+        } else {
+            mode.to_string()
+        };
+        // An uncommitted working-tree side has no object id yet: Git reports an
+        // all-zero hash (of the active hash kind's hex width).
+        let hex = if is_worktree {
+            "0".repeat(hash.to_string().len())
+        } else {
+            hash.to_string()
+        };
+        if is_worktree {
+            let absolute = util::workdir_to_absolute(wt_path);
+            if let Ok(meta) = std::fs::symlink_metadata(&absolute)
+                && meta.file_type().is_file()
+            {
+                let arg = wt_path.to_string_lossy().replace('\\', "/");
+                return Ok((arg, hex, mode, None));
+            }
+        }
         let content = if is_worktree {
             read_worktree_blob_content(&wt_path.to_path_buf())?
         } else {
@@ -7899,27 +8004,10 @@ fn apply_external_diff(
             detail: format!("failed to write external-diff temp file: {e}"),
         })?;
         let arg = tmp.path().to_string_lossy().into_owned();
-        // For a live working-tree side, read the real mode from disk (accurate for
-        // executables/symlinks). For a tree/index side, use the mode carried in
-        // the internal patch headers. (Libra's internal diff currently renders a
-        // regular-file mode of 100644 even for an executable tree entry, so a
-        // tree-side mode can under-report the executable bit — a pre-existing diff
-        // limitation, not specific to the external driver.)
-        let mode = if is_worktree {
-            worktree_file_mode(wt_path)
-        } else {
-            mode.to_string()
-        };
-        // An uncommitted working-tree side has no object id yet: Git reports an
-        // all-zero hash (of the active hash kind's hex width).
-        let hex = if is_worktree {
-            "0".repeat(hash.to_string().len())
-        } else {
-            hash.to_string()
-        };
         Ok((arg, hex, mode, Some(tmp)))
     };
 
+    let workdir = util::working_dir();
     let total = files.len();
     for (index, file) in files.iter_mut().enumerate() {
         let path = PathBuf::from(&file.path);
@@ -7954,6 +8042,7 @@ fn apply_external_diff(
             .unwrap_or(&file.path);
 
         let result = std::process::Command::new("sh")
+            .current_dir(&workdir)
             .arg("-c")
             .arg(format!("{command} \"$@\""))
             .arg(command)
@@ -8235,7 +8324,7 @@ fn check_whitespace_in_file(
 /// whitespace damage is `1 + 2 = 3`, not `2`.
 /// Join name/numstat records: NUL-terminate each record under `-z`, otherwise
 /// newline-separate them (the trailing newline is added by the caller).
-fn join_diff_records(records: impl Iterator<Item = String>, null: bool) -> String {
+pub(crate) fn join_diff_records(records: impl Iterator<Item = String>, null: bool) -> String {
     if null {
         records.map(|r| format!("{r}\0")).collect()
     } else {
@@ -10206,7 +10295,7 @@ fn compute_unified_hunks_ignore_blank_inner_into(
 /// header). Used to recompute per-file insertion/deletion counts after a `-w`
 /// re-diff drops whitespace-only changes. Hunk headers (`@@`) and context lines
 /// (leading space) are ignored.
-fn count_body_changes(body: &str) -> (usize, usize) {
+pub(crate) fn count_body_changes(body: &str) -> (usize, usize) {
     let mut insertions = 0;
     let mut deletions = 0;
     for line in body.lines() {
@@ -10596,6 +10685,7 @@ async fn diff_text(
         ignore_matching_lines: Vec::new(),
         break_rewrites: None,
         combined_diff: false,
+        combined_all_paths: false,
         function_context: false,
         raw: false,
         compact_summary: false,
@@ -10663,6 +10753,7 @@ async fn diff_text(
 /// as BOTH a removed (`-`) and an added (`+`) line somewhere in the patch is
 /// "moved". (Git's `plain` semantics — Libra approximates the block modes with
 /// this.) File-header lines (`---`/`+++`) are excluded.
+#[cfg(test)]
 fn moved_line_bodies(
     diff_text: &str,
     ws: options::ColorMovedWs,
@@ -10778,6 +10869,7 @@ fn parse_diff_item(item: &git_internal::diff::DiffItem) -> DiffFileStat {
         raw_diff: data,
         rename_from: None,
         similarity: None,
+        rewrite_dissimilarity: None,
         binary: None,
         check_trailing_blank_start: None,
         check_old_trailing_blank_start: None,
@@ -11225,6 +11317,7 @@ mod test {
             raw_diff: String::new(),
             rename_from: None,
             similarity: None,
+            rewrite_dissimilarity: None,
             binary: None,
             check_trailing_blank_start: None,
             check_old_trailing_blank_start: None,
@@ -11531,6 +11624,7 @@ mod test {
                 raw_diff: raw_diff.to_string(),
                 rename_from: None,
                 similarity: None,
+                rewrite_dissimilarity: None,
                 binary: None,
                 check_trailing_blank_start: None,
                 check_old_trailing_blank_start: None,
@@ -12943,6 +13037,7 @@ mod tests {
                 raw_diff: patch,
                 rename_from: None,
                 similarity: None,
+                rewrite_dissimilarity: None,
                 binary: None,
                 check_trailing_blank_start: None,
                 check_old_trailing_blank_start: None,
@@ -12957,6 +13052,7 @@ mod tests {
                     mode: None,
                     id: None,
                     status: 'U',
+                    old_path: None,
                 }]),
                 unmerged: true,
             }],
@@ -13154,6 +13250,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(cwd, env)]
     async fn no_index_directory_enforces_depth_entry_read_and_diff_budgets() {
         // 1. Recursion depth budget.
         {
@@ -13311,6 +13408,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(cwd, env)]
     async fn no_index_diff_budget_aborts_before_and_during_hunk_generation() {
         let dir = tempfile::tempdir().unwrap();
 

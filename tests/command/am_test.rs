@@ -138,6 +138,61 @@ fn am_unborn_series_matches_git_history() {
         text.contains("commit 1") && text.contains("commit 0"),
         "{text}"
     );
+
+    // SAA-10 AC1 (#907 AC3): compare per-commit tree OID, parent chain, author
+    // name/email, author date, and commit message body byte-for-byte against Git.
+    let git_target = tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(git_target.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "user.name", "A U Thor"]);
+    run_git(&["config", "user.email", "author@example.com"]);
+    let mut git_am_args = vec!["am"];
+    let patch_strs: Vec<&str> = patches.iter().map(|p| p.to_str().unwrap()).collect();
+    git_am_args.extend(patch_strs);
+    run_git(&git_am_args);
+
+    let libra_meta = run_libra_command(&["log", "--format=%an|%ae|%at|%B<<END>>"], target.path());
+    assert_cli_success(&libra_meta, "libra log metadata");
+    let git_meta = run_git(&["log", "--format=%an|%ae|%at|%B<<END>>"]);
+    assert_eq!(
+        String::from_utf8_lossy(&libra_meta.stdout),
+        String::from_utf8_lossy(&git_meta.stdout),
+        "unborn am series must match Git per-commit author, date, and message byte-for-byte"
+    );
+    for rev in ["HEAD^{tree}", "HEAD^^{tree}"] {
+        let libra_tree = run_libra_command(&["rev-parse", rev], target.path());
+        assert_cli_success(&libra_tree, rev);
+        let git_tree = run_git(&["rev-parse", rev]);
+        assert_eq!(
+            String::from_utf8_lossy(&libra_tree.stdout).trim(),
+            String::from_utf8_lossy(&git_tree.stdout).trim(),
+            "tree OID for {rev} must match Git byte-for-byte"
+        );
+    }
+    let root_parents = run_libra_command(&["log", "--reverse", "--format=%P"], target.path());
+    let root_parents_str = String::from_utf8_lossy(&root_parents.stdout);
+    let parent_lines: Vec<&str> = root_parents_str.lines().collect();
+    assert_eq!(parent_lines.len(), 2);
+    assert!(parent_lines[0].is_empty(), "first commit must be root");
+    assert!(
+        !parent_lines[1].is_empty(),
+        "second commit must have root parent"
+    );
 }
 
 #[test]
@@ -977,6 +1032,8 @@ index {full_pre}..{full_post} 100644\n\
             no_signoff: false,
             whitespace: None,
             quoted_cr: None,
+            empty: None,
+            allow_empty: false,
         },
         &libra::utils::output::OutputConfig::default(),
     )
@@ -1225,5 +1282,410 @@ fn am_abort_refuses_reset_when_ancestry_check_fails() {
     assert_eq!(
         head_after, tip_oid,
         "am --abort must not hard-reset away commits when ancestry check fails"
+    );
+}
+
+/// SAA-10 AC1 (`t4150` "am into an unborn branch" / TC-1551):
+/// `format-patch --numbered-files -o subdir -1 first`, `init`, `am 1`,
+/// verifying `HEAD^{tree}` matches `first^{tree}`.
+#[test]
+fn saa10_t4150_am_into_unborn_branch_tc1551() {
+    let source = source_repo_with_commits(1);
+    let first_tree = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD^{tree}"], source.path()).stdout,
+    )
+    .trim()
+    .to_string();
+    let subdir = source.path().join("subdir");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "format-patch",
+                "--numbered-files",
+                "-o",
+                subdir.to_str().unwrap(),
+                "-1",
+                "HEAD",
+            ],
+            source.path(),
+        ),
+        "format-patch --numbered-files",
+    );
+    let patch_file = subdir.join("1");
+    assert!(patch_file.is_file(), "expected numbered file subdir/1");
+
+    let target = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], target.path()),
+        "init unborn",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], target.path()),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            target.path(),
+        ),
+        "email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["am", patch_file.to_str().unwrap()], target.path()),
+        "am numbered patch into unborn branch",
+    );
+    let actual_tree = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD^{tree}"], target.path()).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(actual_tree, first_tree, "t4150 unborn tree parity");
+}
+
+/// SAA-10 AC2 (`DEFER-SA-20`): unborn first-mail pause recovery via `--skip`
+/// (single-mail returning cleanly to unborn, and multi-mail promoting mail #1
+/// to root) and `--continue` (creating the root commit and applying mail #1).
+#[test]
+fn saa10_unborn_first_mail_skip_and_continue_recovery() {
+    let source = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], source.path()),
+        "source init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], source.path()),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            source.path(),
+        ),
+        "email",
+    );
+    fs::write(source.path().join("a.txt"), "base\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], source.path()),
+        "add a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base"], source.path()),
+        "commit base",
+    );
+    fs::write(source.path().join("a.txt"), "modified\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], source.path()),
+        "add mod",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "modify a"], source.path()),
+        "commit mod",
+    );
+    fs::write(source.path().join("b.txt"), "second\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "b.txt"], source.path()),
+        "add b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add b"], source.path()),
+        "commit b",
+    );
+
+    let out = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "format-patch",
+                "-2",
+                "-o",
+                out.path().to_str().unwrap(),
+                "HEAD",
+            ],
+            source.path(),
+        ),
+        "format-patch",
+    );
+    let mut patches: Vec<_> = fs::read_dir(out.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    patches.sort();
+
+    let init_unborn = || {
+        let dir = tempdir().unwrap();
+        assert_cli_success(
+            &run_libra_command(&["init", "--vault=false"], dir.path()),
+            "init",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "A U Thor"], dir.path()),
+            "name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "author@example.com"], dir.path()),
+            "email",
+        );
+        dir
+    };
+
+    // 1. Single failing mail on unborn -> `--skip` clears state and stays unborn.
+    let t1 = init_unborn();
+    let p1 = run_libra_command(&["am", patches[0].to_str().unwrap()], t1.path());
+    assert!(!p1.status.success(), "mail #0 must pause on unborn");
+    assert_cli_success(
+        &run_libra_command(&["am", "--skip"], t1.path()),
+        "single-mail unborn --skip",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "HEAD"], t1.path())
+            .status
+            .success(),
+        "branch stays unborn after skipping only mail"
+    );
+
+    // 2. Two mails where mail #0 pauses on unborn -> `--skip` promotes mail #1 to root commit.
+    let t2 = init_unborn();
+    let p2 = run_libra_command(
+        &[
+            "am",
+            patches[0].to_str().unwrap(),
+            patches[1].to_str().unwrap(),
+        ],
+        t2.path(),
+    );
+    assert!(!p2.status.success(), "mail #0 must pause");
+    assert_cli_success(
+        &run_libra_command(&["am", "--skip"], t2.path()),
+        "multi-mail unborn --skip",
+    );
+    let log2 =
+        String::from_utf8_lossy(&run_libra_command(&["log", "--format=%s|%P"], t2.path()).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(log2, "add b|", "mail #1 must become root commit");
+    assert_eq!(
+        fs::read_to_string(t2.path().join("b.txt")).unwrap(),
+        "second\n"
+    );
+
+    // 3. Mail #0 pauses on unborn -> stage manual resolution -> `--continue` creates
+    //    root commit and applies mail #1 cleanly.
+    let t3 = init_unborn();
+    let p3 = run_libra_command(
+        &[
+            "am",
+            patches[0].to_str().unwrap(),
+            patches[1].to_str().unwrap(),
+        ],
+        t3.path(),
+    );
+    assert!(!p3.status.success(), "mail #0 must pause");
+    fs::write(t3.path().join("a.txt"), "resolved-root\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], t3.path()),
+        "add a.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["am", "--continue"], t3.path()),
+        "unborn first-mail --continue",
+    );
+    let log3_out = run_libra_command(&["log", "--format=%s"], t3.path());
+    let log3 = String::from_utf8_lossy(&log3_out.stdout);
+    assert_eq!(log3.lines().collect::<Vec<_>>(), ["add b", "modify a"]);
+    assert_eq!(
+        fs::read_to_string(t3.path().join("a.txt")).unwrap(),
+        "resolved-root\n"
+    );
+    assert_eq!(
+        fs::read_to_string(t3.path().join("b.txt")).unwrap(),
+        "second\n"
+    );
+}
+
+/// SAA-10 AC3, AC4, AC5:
+/// - second-mail pause + manual user commit -> `am --abort` refuses with `LBR-REPO-003`
+/// - `rev-parse ORIG_HEAD` works during paused born `am` (returns pre-am OID) and
+///   suppresses all-zero `ORIG_HEAD` on paused unborn `am` (never `unknown sequence kind 'am'`)
+/// - `libra gc` succeeds during paused born AND unborn `am` sessions with pending `todo` labels.
+#[test]
+fn saa10_am_orig_head_gc_safety_and_second_mail_user_commit_abort_refusal() {
+    let source = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], source.path()),
+        "source init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], source.path()),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            source.path(),
+        ),
+        "email",
+    );
+    fs::write(source.path().join("a.txt"), "clean\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], source.path()),
+        "add a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one"], source.path()),
+        "commit one",
+    );
+    fs::write(source.path().join("a.txt"), "changed\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], source.path()),
+        "add two",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "two"], source.path()),
+        "commit two",
+    );
+    fs::write(source.path().join("c.txt"), "third\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "c.txt"], source.path()),
+        "add three",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "three"], source.path()),
+        "commit three",
+    );
+    let patches_dir = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "format-patch",
+                "-3",
+                "-o",
+                patches_dir.path().to_str().unwrap(),
+                "HEAD",
+            ],
+            source.path(),
+        ),
+        "format-patch",
+    );
+    let mut files: Vec<_> = fs::read_dir(patches_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    // Mutate mail #0 so mail #1 fails to apply and mail #2 stays in `sequence_state.todo`.
+    let first = fs::read_to_string(&files[0])
+        .unwrap()
+        .replace("\n+clean\n", "\n+different\n");
+    fs::write(&files[0], first).unwrap();
+
+    // Part 1: Unborn pause on mail #1 with mail #2 in `todo`.
+    let unborn = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], unborn.path()),
+        "unborn init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], unborn.path()),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            unborn.path(),
+        ),
+        "email",
+    );
+    let paused = run_libra_command(
+        &[
+            "am",
+            files[0].to_str().unwrap(),
+            files[1].to_str().unwrap(),
+            files[2].to_str().unwrap(),
+        ],
+        unborn.path(),
+    );
+    assert!(!paused.status.success(), "mail #1 must pause");
+
+    // AC4: `ORIG_HEAD` on unborn am is absent (NOT `unknown sequence kind 'am'`).
+    let orig_unborn = run_libra_command(&["rev-parse", "--verify", "ORIG_HEAD"], unborn.path());
+    assert!(
+        !orig_unborn.status.success(),
+        "unborn am must suppress all-zero ORIG_HEAD"
+    );
+    let orig_err = String::from_utf8_lossy(&orig_unborn.stderr);
+    assert!(
+        !orig_err.contains("unknown sequence kind"),
+        "ORIG_HEAD must not fail with unknown sequence kind: {orig_err}"
+    );
+    let cp_head = run_libra_command(
+        &["rev-parse", "--verify", "CHERRY_PICK_HEAD"],
+        unborn.path(),
+    );
+    assert!(
+        !String::from_utf8_lossy(&cp_head.stderr).contains("unknown sequence kind"),
+        "CHERRY_PICK_HEAD must not fail with unknown sequence kind"
+    );
+
+    // AC5: `libra gc` succeeds while unborn `am` is paused with pending `todo` mail labels.
+    assert_cli_success(
+        &run_libra_command(&["gc"], unborn.path()),
+        "gc during paused unborn am",
+    );
+
+    // AC3: user makes a manual commit -> `am --abort` refuses with LBR-REPO-003 preserving commit.
+    fs::write(unborn.path().join("user.txt"), "keep me\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "user.txt"], unborn.path()),
+        "add user",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "manual user commit"], unborn.path()),
+        "manual commit",
+    );
+    let manual_tip =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], unborn.path()).stdout)
+            .trim()
+            .to_string();
+    let refused = run_libra_command(&["am", "--abort"], unborn.path());
+    assert!(
+        !refused.status.success(),
+        "am --abort must refuse user commit"
+    );
+    let (_h, report) = parse_cli_error_stderr(&refused.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-003");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], unborn.path()).stdout)
+            .trim(),
+        manual_tip,
+        "user commit preserved"
+    );
+
+    // Part 2: Born `am` pause -> `rev-parse ORIG_HEAD` returns pre-am HEAD & `libra gc` succeeds.
+    let born = source_repo_with_commits(1);
+    let pre_am_head =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], born.path()).stdout)
+            .trim()
+            .to_string();
+    let born_pause = run_libra_command(
+        &["am", files[1].to_str().unwrap(), files[2].to_str().unwrap()],
+        born.path(),
+    );
+    assert!(
+        !born_pause.status.success(),
+        "born am must pause on mail #1"
+    );
+    let orig_born = run_libra_command(&["rev-parse", "ORIG_HEAD"], born.path());
+    assert_cli_success(&orig_born, "rev-parse ORIG_HEAD during born am");
+    assert_eq!(
+        String::from_utf8_lossy(&orig_born.stdout).trim(),
+        pre_am_head,
+        "ORIG_HEAD must equal pre-am HEAD"
+    );
+    assert_cli_success(
+        &run_libra_command(&["gc"], born.path()),
+        "gc during paused born am",
+    );
+    assert_cli_success(
+        &run_libra_command(&["am", "--abort"], born.path()),
+        "abort born am",
     );
 }

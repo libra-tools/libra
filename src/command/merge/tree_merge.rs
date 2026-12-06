@@ -180,6 +180,31 @@ pub(crate) fn automatic_conflict_entry(
                 })?;
             theirs_blob.data
         }
+        ConflictKind::FileDirectory {
+            content_conflict: Some(cc),
+            ..
+        } => {
+            let merged_mode = if cc.ours.mode == cc.theirs.mode {
+                cc.ours.mode
+            } else if cc.ours.mode == cc.base.mode {
+                cc.theirs.mode
+            } else {
+                cc.ours.mode
+            };
+            let mut entry = automatic_conflict_entry(
+                &ConflictKind::BothChanged {
+                    base: Some(cc.base.hash),
+                    ours: cc.ours.hash,
+                    theirs: cc.theirs.hash,
+                    driver: cc.driver,
+                    rendered: cc.rendered,
+                },
+                labels,
+                conflict_style,
+            )?;
+            entry.mode = merged_mode;
+            return Ok(entry);
+        }
         ConflictKind::FileDirectory { file, .. } => return Ok(file),
         ConflictKind::RenameMerged { content, .. } | ConflictKind::DirectorySplit { content } => {
             return Ok(content);

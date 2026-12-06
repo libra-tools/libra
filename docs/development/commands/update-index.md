@@ -63,3 +63,5 @@
 
 - 改进本命令前先阅读 [docs/development/commands/_general.md](_general.md)。
 - 新增 flag 必须明确 tier、退出码、JSON/机器输出契约与回归测试。
+
+- 2026-12-06（Wave AD `PLM-05` / `#540`）：交付 `--assume-unchanged` / `--no-assume-unchanged`（`CE_VALID` 端到端贯通 `update-index`、`refresh`、`ls-files`、`grep`、`status`、`diff`）、`--really-refresh` 与 `--unresolve`，关闭 `DEFER-UX-03..09`。

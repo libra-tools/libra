@@ -145,7 +145,7 @@ fn log_missing_history_error(error: impl std::fmt::Display) -> CliError {
         .with_hint("run 'libra fsck' to inspect missing history")
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct DiffFormatPositions {
     patch: Option<usize>,
     no_patch: Option<usize>,
@@ -158,6 +158,9 @@ pub(crate) struct DiffFormatPositions {
     numstat: Option<usize>,
     dirstat: Option<usize>,
     quiet: Option<usize>,
+    clear_decorations: Option<usize>,
+    decorate_refs_indices: Vec<usize>,
+    decorate_refs_exclude_indices: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -273,7 +276,7 @@ pub struct LogArgs {
     pub no_decorate: bool,
     /// Clear every earlier `--decorate-refs`/`--decorate-refs-exclude` and stop
     /// applying the default decoration namespace filter
-    #[clap(long = "clear-decorations", overrides_with_all = ["decorate_refs", "decorate_refs_exclude"])]
+    #[clap(long = "clear-decorations", overrides_with = "clear_decorations")]
     pub clear_decorations: bool,
     /// Simplify history to the decorated commits (and repository roots)
     #[clap(long = "simplify-by-decoration")]
@@ -369,7 +372,7 @@ pub struct LogArgs {
         value_name = "mode",
         num_args = 0..=1,
         require_equals = true,
-        default_missing_value = "default",
+        default_missing_value = "",
         overrides_with = "no_color_moved"
     )]
     pub color_moved: Option<String>,
@@ -641,8 +644,14 @@ pub struct LogArgs {
     #[clap(long = "no-follow", overrides_with_all = ["follow", "no_follow"])]
     pub no_follow: bool,
 
+    /// Show the full diff for commits matching pathspecs instead of limiting
+    /// the diff to the specified paths (Git's `--full-diff`).
+    #[clap(long = "full-diff")]
+    pub full_diff: bool,
+
     /// Trace the evolution of the line range in the given file.
-    /// Format: `<start>,<end>:<file>` or `:funcname:<file>`.
+    /// Format: `<start>,<end>:<file>`, `<start>,+<count>:<file>`,
+    /// `<start>,-<count>:<file>`, or `:<funcname>:<file>`.
     #[clap(short = 'L', value_name = "RANGE:FILE")]
     pub line_range: Vec<String>,
 
@@ -692,12 +701,14 @@ struct SelectedLogCommit {
     commit: Commit,
     cached_changes: Option<Vec<FileChange>>,
     path_filters: Vec<PathBuf>,
+    line_ranges: Option<Vec<LineRange>>,
 }
 
 #[derive(Debug)]
 struct TraversedLogCommit {
     commit: Commit,
     follow_paths: Option<Vec<PathBuf>>,
+    line_ranges: Option<Vec<LineRange>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -824,11 +835,13 @@ fn decorate_name_allowed(
     initial_all: bool,
 ) -> bool {
     // Git's default decoration filter only covers HEAD, refs/heads/,
-    // refs/tags/, refs/remotes/ and refs/stash; other namespaces (notably
-    // refs/notes/) stay hidden unless `--clear-decorations` or
-    // `log.initialDecorationSet=all` widens the set.
+    // refs/tags/, refs/remotes/ and refs/stash when no include/exclude option
+    // or config setting is active, and neither `--clear-decorations` nor
+    // `log.initialDecorationSet=all` widens the set (Git `set_default_decoration_filter`).
     if !args.clear_decorations
         && args.decorate_refs.is_empty()
+        && args.decorate_refs_exclude.is_empty()
+        && config_excludes.is_empty()
         && !initial_all
         && !name.starts_with("refs/heads/")
         && !name.starts_with("refs/tags/")
@@ -871,13 +884,28 @@ fn decorate_name_allowed(
 
 /// `log.initialDecorationSet=all` widens the default decoration filter.
 ///
-/// Git recognises only `all`; any other value is ignored silently.
-async fn initial_decoration_set_is_all() -> bool {
-    ConfigKv::get("log.initialDecorationSet")
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|entry| entry.value.trim() == "all")
+/// Accepts `default` (`false`) and `all` (`true`); fails closed on any
+/// unrecognized value or unreadable config store (LSD-10 / #954 AC3).
+async fn initial_decoration_set_is_all() -> CliResult<bool> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "log.initialDecorationSet",
+    )
+    .await
+    .map_err(|err| {
+        CliError::fatal(format!(
+            "failed to read config 'log.initialDecorationSet': {err}"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    match raw.as_deref().map(str::trim) {
+        None | Some("default") => Ok(false),
+        Some("all") => Ok(true),
+        Some(_) => Err(
+            CliError::command_usage("invalid value for 'log.initialDecorationSet'")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        ),
+    }
 }
 
 /// Decoration colours resolved from `color.decorate.*` and `color.diff.commit`.
@@ -888,7 +916,8 @@ struct DecorateColors {
     branch: Option<String>,
     remote: Option<String>,
     tag: Option<String>,
-    replaced: Option<String>,
+    stash: Option<String>,
+    grafted: Option<String>,
 }
 
 /// Strip SGR sequences from `text` (the plain `%D` form).
@@ -917,35 +946,99 @@ fn paint(sgr: &Option<String>, text: &str, enabled: bool) -> String {
     }
 }
 
-/// Parse a Git colour slot value into SGR parameters (`None` = unset/invalid).
-fn color_slot_to_sgr(value: &str) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    for token in value.split_whitespace() {
-        let part = match token {
-            "normal" | "default" => continue,
-            "black" => "30".to_string(),
-            "red" => "31".to_string(),
-            "green" => "32".to_string(),
-            "yellow" => "33".to_string(),
-            "blue" => "34".to_string(),
-            "magenta" => "35".to_string(),
-            "cyan" => "36".to_string(),
-            "white" => "37".to_string(),
-            "bold" => "1".to_string(),
-            "dim" => "2".to_string(),
-            "italic" => "3".to_string(),
-            "underline" => "4".to_string(),
-            "blink" => "5".to_string(),
-            "reverse" => "7".to_string(),
-            hex if hex.starts_with('#') && hex.len() == 7 => {
-                let r = u8::from_str_radix(&hex[1..3], 16).ok()?;
-                let g = u8::from_str_radix(&hex[3..5], 16).ok()?;
-                let b = u8::from_str_radix(&hex[5..7], 16).ok()?;
-                format!("38;2;{r};{g};{b}")
+fn parse_git_color_token(token: &str, background: bool) -> Option<String> {
+    let base: u8 = if background { 40 } else { 30 };
+    let bright_base: u8 = if background { 100 } else { 90 };
+    match token {
+        "black" => Some(base.to_string()),
+        "red" => Some((base + 1).to_string()),
+        "green" => Some((base + 2).to_string()),
+        "yellow" => Some((base + 3).to_string()),
+        "blue" => Some((base + 4).to_string()),
+        "magenta" => Some((base + 5).to_string()),
+        "cyan" => Some((base + 6).to_string()),
+        "white" => Some((base + 7).to_string()),
+        "brightblack" => Some(bright_base.to_string()),
+        "brightred" => Some((bright_base + 1).to_string()),
+        "brightgreen" => Some((bright_base + 2).to_string()),
+        "brightyellow" => Some((bright_base + 3).to_string()),
+        "brightblue" => Some((bright_base + 4).to_string()),
+        "brightmagenta" => Some((bright_base + 5).to_string()),
+        "brightcyan" => Some((bright_base + 6).to_string()),
+        "brightwhite" => Some((bright_base + 7).to_string()),
+        hex if hex.starts_with('#') && hex.len() == 7 => {
+            let r = u8::from_str_radix(&hex[1..3], 16).ok()?;
+            let g = u8::from_str_radix(&hex[3..5], 16).ok()?;
+            let b = u8::from_str_radix(&hex[5..7], 16).ok()?;
+            let prefix = if background { 48 } else { 38 };
+            Some(format!("{prefix};2;{r};{g};{b}"))
+        }
+        numeric if !numeric.is_empty() && numeric.bytes().all(|b| b.is_ascii_digit()) => {
+            let code = numeric.parse::<u8>().ok()?;
+            let prefix = if background { 48 } else { 38 };
+            if code < 8 {
+                Some((base + code).to_string())
+            } else if code < 16 {
+                Some((bright_base + (code - 8)).to_string())
+            } else {
+                Some(format!("{prefix};5;{code}"))
             }
-            _ => return None,
+        }
+        _ => None,
+    }
+}
+
+/// Parse a Git colour slot value into SGR parameters in Git's canonical order
+/// (attributes ascending `1;2;3;4;5;7;9`, then foreground, then background).
+fn color_slot_to_sgr(value: &str) -> Option<String> {
+    let mut attrs: Vec<u8> = Vec::new();
+    let mut fg: Option<Option<String>> = None;
+    let mut bg: Option<Option<String>> = None;
+    for raw in value.split_whitespace() {
+        let token = raw.to_ascii_lowercase();
+        let attr = match token.as_str() {
+            "bold" => Some(1),
+            "dim" => Some(2),
+            "italic" => Some(3),
+            "ul" | "underline" => Some(4),
+            "blink" => Some(5),
+            "reverse" => Some(7),
+            "strike" => Some(9),
+            _ => None,
         };
-        parts.push(part);
+        if let Some(code) = attr {
+            if !attrs.contains(&code) {
+                attrs.push(code);
+            }
+            continue;
+        }
+        if token == "normal" || token == "default" {
+            if fg.is_none() {
+                fg = Some(None);
+            } else if bg.is_none() {
+                bg = Some(None);
+            } else {
+                return None;
+            }
+            continue;
+        }
+        if fg.is_none() {
+            let parsed = parse_git_color_token(&token, false)?;
+            fg = Some(Some(parsed));
+        } else if bg.is_none() {
+            let parsed = parse_git_color_token(&token, true)?;
+            bg = Some(Some(parsed));
+        } else {
+            return None;
+        }
+    }
+    attrs.sort_unstable();
+    let mut parts: Vec<String> = attrs.into_iter().map(|c| c.to_string()).collect();
+    if let Some(Some(code)) = fg {
+        parts.push(code);
+    }
+    if let Some(Some(code)) = bg {
+        parts.push(code);
     }
     if parts.is_empty() {
         None
@@ -954,19 +1047,25 @@ fn color_slot_to_sgr(value: &str) -> Option<String> {
     }
 }
 
-/// Read one colour configuration slot (`None` when unset or unparseable).
-async fn resolve_color_slot(key: &str) -> Option<String> {
-    ConfigKv::get(key)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|entry| color_slot_to_sgr(&entry.value))
+/// Read one colour configuration slot (`Ok(None)` when unset or unparseable,
+/// failing closed on config-store read errors).
+async fn resolve_color_slot(key: &str) -> CliResult<Option<String>> {
+    let value = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        key,
+    )
+    .await
+    .map_err(|err| {
+        CliError::fatal(format!("failed to read config '{key}': {err}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    Ok(value.and_then(|raw| color_slot_to_sgr(&raw)))
 }
 
 /// Resolve the decoration palette (Git's defaults, overridden by config).
-async fn resolve_decorate_colors(enabled: bool) -> DecorateColors {
+async fn resolve_decorate_colors(enabled: bool) -> CliResult<DecorateColors> {
     if !enabled {
-        return DecorateColors::default();
+        return Ok(DecorateColors::default());
     }
     let mut colors = DecorateColors {
         commit: Some("33".to_string()),
@@ -974,38 +1073,46 @@ async fn resolve_decorate_colors(enabled: bool) -> DecorateColors {
         branch: Some("1;32".to_string()),
         remote: Some("1;31".to_string()),
         tag: Some("1;33".to_string()),
-        replaced: Some("1;34".to_string()),
+        stash: Some("1;35".to_string()),
+        grafted: Some("1;34".to_string()),
     };
-    if let Some(value) = resolve_color_slot("color.diff.commit").await {
+    if let Some(value) = resolve_color_slot("color.diff.commit").await? {
         colors.commit = Some(value);
-    } else if let Some(value) = resolve_color_slot("diff.color.commit").await {
+    } else if let Some(value) = resolve_color_slot("diff.color.commit").await? {
         colors.commit = Some(value);
     }
-    if let Some(value) = resolve_color_slot("color.decorate.HEAD").await {
+    if let Some(value) = resolve_color_slot("color.decorate.HEAD").await? {
         colors.head = Some(value);
     }
-    if let Some(value) = resolve_color_slot("color.decorate.branch").await {
+    if let Some(value) = resolve_color_slot("color.decorate.branch").await? {
         colors.branch = Some(value);
     }
-    if let Some(value) = resolve_color_slot("color.decorate.remoteBranch").await {
+    if let Some(value) = resolve_color_slot("color.decorate.remoteBranch").await? {
         colors.remote = Some(value);
     }
-    if let Some(value) = resolve_color_slot("color.decorate.tag").await {
+    if let Some(value) = resolve_color_slot("color.decorate.tag").await? {
         colors.tag = Some(value);
     }
-    if let Some(value) = resolve_color_slot("color.decorate.replaced").await {
-        colors.replaced = Some(value);
+    if let Some(value) = resolve_color_slot("color.decorate.stash").await? {
+        colors.stash = Some(value);
     }
-    colors
+    if let Some(value) = resolve_color_slot("color.decorate.grafted").await? {
+        colors.grafted = Some(value);
+    }
+    Ok(colors)
 }
 
 /// Every `log.excludeDecoration` value, in configuration order.
-async fn resolve_exclude_decoration_config() -> Vec<String> {
-    ConfigKv::get_var_all_case_insensitive("log.", "excludeDecoration")
+async fn resolve_exclude_decoration_config() -> CliResult<Vec<String>> {
+    let entries = ConfigKv::get_var_all_case_insensitive("log.", "excludeDecoration")
         .await
-        .ok()
-        .map(|entries| entries.into_iter().map(|entry| entry.value).collect())
-        .unwrap_or_default()
+        .map_err(|err| {
+            CliError::fatal(format!(
+                "failed to read config 'log.excludeDecoration': {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    Ok(entries.into_iter().map(|entry| entry.value).collect())
 }
 
 fn decorate_ref_allowed(
@@ -1015,7 +1122,7 @@ fn decorate_ref_allowed(
     initial_all: bool,
 ) -> bool {
     decorate_name_allowed(
-        &format!("{}{}", reference_namespace(&reference.kind), reference.name),
+        &reference_full_name(reference),
         args,
         config_excludes,
         initial_all,
@@ -1570,15 +1677,17 @@ pub async fn get_reachable_commits(
 }
 
 // Ordered as they should appear in log
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Hash)]
 enum ReferenceKind {
     Tag,    // decorate color = yellow
+    Stash,  // decorate color = bold magenta (`refs/stash`)
     Remote, // red
     Local,  // green
-    Notes,  // not part of Git's default decoration namespaces
+    Notes,  // `refs/notes/*` (not part of Git's default decoration namespaces)
+    Other,  // arbitrary `refs/<ns>/*` (not part of Git's default decoration namespaces)
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Hash)]
 struct Reference {
     kind: ReferenceKind,
     name: String,
@@ -1587,18 +1696,55 @@ struct Reference {
 fn reference_namespace(kind: &ReferenceKind) -> &'static str {
     match kind {
         ReferenceKind::Tag => "refs/tags/",
+        ReferenceKind::Stash => "",
         ReferenceKind::Remote => "refs/remotes/",
         ReferenceKind::Local => "refs/heads/",
         ReferenceKind::Notes => "refs/notes/",
+        ReferenceKind::Other => "",
     }
 }
 
+fn reference_full_name(reference: &Reference) -> String {
+    format!("{}{}", reference_namespace(&reference.kind), reference.name)
+}
+
 fn sort_references_by_full_ref_name_descending(references: &mut [Reference]) {
-    references.sort_by(|left, right| {
-        reference_namespace(&right.kind)
-            .cmp(reference_namespace(&left.kind))
-            .then_with(|| right.name.cmp(&left.name))
-    });
+    references.sort_by_key(|reference| std::cmp::Reverse(reference_full_name(reference)));
+}
+
+/// Read the current `refs/stash` tip OID from `.libra/refs/stash` without
+/// mutating repository state (read-only parity across SQLite & Redb, LSD-14).
+fn read_stash_tip_oid() -> CliResult<Option<ObjectHash>> {
+    let stash_ref = util::request_storage_path().join("refs/stash");
+    match std::fs::symlink_metadata(&stash_ref) {
+        Ok(metadata) if metadata.is_file() => {
+            let raw = std::fs::read_to_string(&stash_ref).map_err(|err| {
+                CliError::fatal(format!(
+                    "failed to read stash ref '{}': {err}",
+                    stash_ref.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            let oid =
+                crate::internal::object_format::parse_repo_oid(raw.trim()).map_err(|err| {
+                    log_repo_corrupt_error(format!(
+                        "stash ref '{}' contains an invalid object id: {err}",
+                        stash_ref.display()
+                    ))
+                })?;
+            Ok(Some(oid))
+        }
+        Ok(_) => Err(log_repo_corrupt_error(format!(
+            "stash ref '{}' is not a regular file",
+            stash_ref.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CliError::fatal(format!(
+            "failed to inspect stash ref '{}': {err}",
+            stash_ref.display()
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)),
+    }
 }
 
 fn parse_date_arg(value: &str) -> CliResult<i64> {
@@ -1999,36 +2145,83 @@ async fn resolve_log_start_commits(
     Ok((includes, Some(excludes)))
 }
 
-/// Collect the current tips of all local branches and tags.
+/// Collect the current tips of all refs under `refs/` (local branches,
+/// remote-tracking branches, tags, `refs/stash`, and arbitrary `refs/*`
+/// namespaces) plus `HEAD`.
 async fn collect_all_reference_tips() -> CliResult<Vec<ObjectHash>> {
     // Git seeds `--all` from every ref under `refs/` in refname order and then
     // HEAD. Collect `(refname, oid)` first so the initial graph tips are
     // deterministic and match Git regardless of database row order.
     let mut refs: Vec<(String, ObjectHash)> = Vec::new();
+    let mut seen_ref_names: HashSet<String> = HashSet::new();
+    let replace_base = replace_ref_base();
+
     let branches = Branch::list_branches_result(None)
         .await
         .map_err(|e| log_branch_store_error("list branches", e))?;
     for branch in branches {
-        refs.push((format!("refs/heads/{}", branch.name), branch.commit));
-    }
-    // Git's `--all` covers every ref under `refs/`, so remote-tracking branches
-    // and `refs/notes/*` rows (for example imported notes refs) participate too.
-    let remotes = ConfigKv::all_remote_configs().await.map_err(|e| {
-        CliError::fatal(format!("failed to list remotes: {e}"))
-            .with_stable_code(StableErrorCode::IoReadFailed)
-    })?;
-    for remote in remotes {
-        let remote_branches = Branch::list_branches_result(Some(&remote.name))
-            .await
-            .map_err(|e| log_branch_store_error("list remote branches", e))?;
-        for branch in remote_branches {
-            refs.push((
-                format!("refs/remotes/{}/{}", remote.name, branch.name),
-                branch.commit,
-            ));
+        let full_name = if branch.name.starts_with("refs/") {
+            branch.name
+        } else {
+            format!("refs/heads/{}", branch.name)
+        };
+        if seen_ref_names.insert(full_name.clone()) {
+            refs.push((full_name, branch.commit));
         }
     }
-    refs.extend(collect_notes_reference_tips().await);
+
+    // Include ALL remote-tracking branches (both configured and unconfigured
+    // remotes created via `update-ref refs/remotes/<r>/<b>`) across SQLite & Redb.
+    let remote_branches = Branch::list_all_remote_branches_result()
+        .await
+        .map_err(|e| log_branch_store_error("list remote branches", e))?;
+    for branch in remote_branches {
+        if let Some(remote) = branch.remote {
+            let short = branch
+                .name
+                .strip_prefix(&format!("refs/remotes/{remote}/"))
+                .unwrap_or(&branch.name);
+            let full_name = format!("refs/remotes/{remote}/{short}");
+            if seen_ref_names.insert(full_name.clone()) {
+                refs.push((full_name, branch.commit));
+            }
+        }
+    }
+
+    for (full_name, oid) in Branch::list_generic_refs_result()
+        .await
+        .map_err(|e| log_branch_store_error("list generic refs", e))?
+    {
+        if full_name.starts_with("refs/heads/")
+            || full_name.starts_with("refs/remotes/")
+            || full_name.starts_with("refs/tags/")
+            || full_name.starts_with("refs/replace/")
+            || full_name.starts_with(&replace_base)
+        {
+            continue;
+        }
+        let Ok((commit_id, git_internal::internal::object::types::ObjectType::Commit)) =
+            util::peel_to_non_tag_typed(oid, &full_name)
+        else {
+            continue;
+        };
+        if seen_ref_names.insert(full_name.clone()) {
+            refs.push((full_name, commit_id));
+        }
+    }
+
+    if let Some(stash_oid) = read_stash_tip_oid()?
+        && seen_ref_names.insert("refs/stash".to_string())
+    {
+        refs.push(("refs/stash".to_string(), stash_oid));
+    }
+
+    for (name, oid) in collect_notes_reference_tips().await {
+        if seen_ref_names.insert(name.clone()) {
+            refs.push((name, oid));
+        }
+    }
+
     let tags = tag::list().await.map_err(|e| {
         CliError::fatal(format!("failed to list tags: {e}"))
             .with_stable_code(StableErrorCode::IoReadFailed)
@@ -2040,13 +2233,19 @@ async fn collect_all_reference_tips() -> CliResult<Vec<ObjectHash>> {
             TagObject::Tree(tree) => tree.id,
             TagObject::Blob(blob) => blob.id,
         };
-        refs.push((format!("refs/tags/{}", t.name), oid));
+        let full_name = format!("refs/tags/{}", t.name);
+        if seen_ref_names.insert(full_name.clone()) {
+            refs.push((full_name, oid));
+        }
     }
 
     refs.sort_by(|left, right| left.0.cmp(&right.0));
     let mut tips: Vec<ObjectHash> = refs.into_iter().map(|(_, oid)| oid).collect();
     // Also include HEAD if it points to a commit.
-    if let Some(head_commit) = Head::current_commit_result().await.ok().flatten() {
+    if let Some(head_commit) = Head::current_commit_result().await.map_err(|err| {
+        CliError::fatal(format!("failed to read HEAD: {err}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
         tips.push(head_commit);
     }
     Ok(tips)
@@ -2396,6 +2595,10 @@ fn eligible_date_priority_yield(
     let ineligible = args.reverse
         || args.graph
         || args.children
+        || args.simplify_by_decoration
+        || args.no_walk.is_some()
+        || !args.find_objects.is_empty()
+        || args.diff_filter.is_some()
         || args.author_date_order
         || args.follow.is_some()
         || configured_follow_active
@@ -2454,9 +2657,25 @@ async fn collect_log_history(
     })
 }
 
-/// Parsed line-range specifier for `-L`.
-#[derive(Debug)]
-#[allow(dead_code)] // -L parsing validates the spec; range-aware filtering is a best-effort stub
+/// Parsed `-L` specification before tree-based resolution against the starting
+/// commit (`LSD-16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedLineRangeKind {
+    /// 1-based inclusive line span; `end == usize::MAX` denotes EOF (`<start>,`).
+    Lines { start: usize, end: usize },
+    /// `:<funcname>:` function-range target.
+    Func { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedLineRange {
+    file: PathBuf,
+    kind: ParsedLineRangeKind,
+}
+
+/// Resolved line-range specifier for `-L`, anchored to a concrete commit tree.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct LineRange {
     start: usize,
     end: usize,
@@ -2467,47 +2686,95 @@ struct LineRange {
     context: Option<String>,
 }
 
-fn parse_line_range(spec: &str) -> CliResult<LineRange> {
+fn parse_line_range(spec: &str) -> CliResult<ParsedLineRange> {
     let parts: Vec<&str> = spec.rsplitn(2, ':').collect();
-    if parts.len() != 2 {
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
         return Err(
             CliError::command_usage(format!("invalid -L format: '{spec}'"))
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
-                .with_hint("use '<start>,<end>:<file>' or ':<funcname>:<file>'"),
+                .with_hint(
+                    "use '<start>,<end>:<file>', '<start>,+<count>:<file>', '<start>,-<count>:<file>', or ':<funcname>:<file>'",
+                ),
         );
     }
     let file = PathBuf::from(parts[0]);
     let range_spec = parts[1];
 
-    let mut func = None;
-    let (start, end) = if let Some(name) = range_spec.strip_prefix(':') {
-        func = Some(name.to_string());
-        (1, usize::MAX)
-    } else if let Some((s, e)) = range_spec.split_once(',') {
-        let start = s.parse::<usize>().map_err(|_| {
-            CliError::command_usage(format!("invalid line number in -L: '{s}'"))
+    let parse_positive_line = |raw: &str| -> CliResult<usize> {
+        let value = raw.parse::<usize>().map_err(|_| {
+            CliError::command_usage(format!("invalid line number in -L: '{raw}'"))
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
         })?;
-        let end = e.parse::<usize>().map_err(|_| {
-            CliError::command_usage(format!("invalid line number in -L: '{e}'"))
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-        })?;
-        (start, end)
-    } else {
-        let line = range_spec.parse::<usize>().map_err(|_| {
-            CliError::command_usage(format!("invalid line number in -L: '{range_spec}'"))
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-        })?;
-        (line, line)
+        if value == 0 {
+            return Err(CliError::fatal("-L invalid line number: 0")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        Ok(value)
     };
 
-    Ok(LineRange {
-        start,
-        end,
-        file,
-        func,
-        context: None,
-    })
+    let kind = if let Some(name) = range_spec.strip_prefix(':') {
+        if name.is_empty() {
+            return Err(
+                CliError::command_usage(format!("invalid -L format: '{spec}'"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_hint("use ':<funcname>:<file>'"),
+            );
+        }
+        ParsedLineRangeKind::Func {
+            name: name.to_string(),
+        }
+    } else if let Some((s, e)) = range_spec.split_once(',') {
+        let start = if s.is_empty() {
+            1
+        } else {
+            parse_positive_line(s)?
+        };
+        let (actual_start, actual_end) = if e.is_empty() {
+            (start, usize::MAX)
+        } else if let Some(count_str) = e.strip_prefix('+') {
+            let count = count_str.parse::<usize>().map_err(|_| {
+                CliError::command_usage(format!("invalid line count in -L: '{e}'"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+            })?;
+            if count == 0 {
+                return Err(CliError::fatal("-L invalid empty range")
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments));
+            }
+            (start, start.saturating_add(count - 1))
+        } else if let Some(count_str) = e.strip_prefix('-') {
+            let count = count_str.parse::<usize>().map_err(|_| {
+                CliError::command_usage(format!("invalid line count in -L: '{e}'"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+            })?;
+            if count == 0 {
+                return Err(CliError::fatal("-L invalid empty range")
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments));
+            }
+            (start.saturating_sub(count - 1).max(1), start)
+        } else {
+            let end = parse_positive_line(e)?;
+            if end < start {
+                (end, start)
+            } else {
+                (start, end)
+            }
+        };
+        ParsedLineRangeKind::Lines {
+            start: actual_start,
+            end: actual_end,
+        }
+    } else {
+        let line = parse_positive_line(range_spec)?;
+        ParsedLineRangeKind::Lines {
+            start: line,
+            end: line,
+        }
+    };
+
+    Ok(ParsedLineRange { file, kind })
 }
 
 /// Keep only the hunks of `patch` whose new-side range intersects `ranges`,
@@ -2521,9 +2788,9 @@ fn filter_patch_to_ranges(patch: &str, ranges: &[LineRange]) -> String {
 
     // Per-line old/new numbering: `+` advances only the new side, `-` only
     // the old one, context advances both.
-    let numbered = |start: usize, lines: &[String]| -> Vec<(usize, usize)> {
-        let mut old_no = start;
-        let mut new_no = start;
+    let numbered = |old_start: usize, new_start: usize, lines: &[String]| -> Vec<(usize, usize)> {
+        let mut old_no = old_start;
+        let mut new_no = new_start;
         let mut numbers = Vec::with_capacity(lines.len());
         for line in lines {
             numbers.push((old_no, new_no));
@@ -2531,34 +2798,25 @@ fn filter_patch_to_ranges(patch: &str, ranges: &[LineRange]) -> String {
                 new_no += 1;
             } else if line.starts_with('-') {
                 old_no += 1;
-            } else {
+            } else if !line.starts_with('\\') {
                 old_no += 1;
                 new_no += 1;
             }
         }
         numbers
     };
-    let in_range = |old_no: usize, new_no: usize| -> bool {
-        ranges.iter().any(|range| {
-            (range.start <= old_no && old_no <= range.end)
-                || (range.start <= new_no && new_no <= range.end)
-        })
+    let in_new_range = |line_no: usize| -> bool {
+        ranges
+            .iter()
+            .any(|range| range.start <= line_no && line_no <= range.end)
     };
 
     let flush = |hunk: &mut Option<(usize, usize, Vec<String>)>, kept: &mut Vec<String>| {
-        if let Some((start, _end, lines)) = hunk.take() {
-            let numbers = numbered(start, &lines);
-            // A pure creation has no old side, so only new lines count.
-            let creation = !lines
-                .iter()
-                .any(|line| line.starts_with('-') && !line.starts_with("---"));
+        if let Some((hunk_old_start, hunk_new_start, lines)) = hunk.take() {
+            let numbers = numbered(hunk_old_start, hunk_new_start, &lines);
             let relevant = |index: usize| -> bool {
-                let (old_no, new_no) = numbers[index];
-                if creation {
-                    in_range(new_no, new_no)
-                } else {
-                    in_range(old_no, new_no)
-                }
+                let (_old_no, new_no) = numbers[index];
+                in_new_range(new_no)
             };
             let mut begin = 0;
             while begin < lines.len() && !relevant(begin) {
@@ -2576,11 +2834,11 @@ fn filter_patch_to_ranges(patch: &str, ranges: &[LineRange]) -> String {
                 if has_change {
                     let old_len = lines[begin..finish]
                         .iter()
-                        .filter(|line| !line.starts_with('+'))
+                        .filter(|line| !line.starts_with('+') && !line.starts_with('\\'))
                         .count();
                     let new_len = lines[begin..finish]
                         .iter()
-                        .filter(|line| !line.starts_with('-'))
+                        .filter(|line| !line.starts_with('-') && !line.starts_with('\\'))
                         .count();
                     let (old_start, new_start) = numbers[begin];
                     // Git numbers a creation hunk's old side from 0.
@@ -2613,12 +2871,26 @@ fn filter_patch_to_ranges(patch: &str, ranges: &[LineRange]) -> String {
         let owned = line.to_string();
         if let Some(rest) = line.strip_prefix("@@ -") {
             flush(&mut hunk, &mut kept_hunks);
-            let start = rest
-                .split(',')
-                .next()
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(1);
-            hunk = Some((start, start, Vec::new()));
+            let (old_start, new_start) = match rest.split_once(" +") {
+                Some((old_part, new_part)) => {
+                    let old_s = old_part
+                        .split(',')
+                        .next()
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    let new_s = new_part
+                        .split(" @@")
+                        .next()
+                        .unwrap_or(new_part)
+                        .split(',')
+                        .next()
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    (old_s, new_s)
+                }
+                None => (1, 1),
+            };
+            hunk = Some((old_start, new_start, Vec::new()));
             continue;
         }
         if owned.starts_with("diff --git ")
@@ -2699,15 +2971,16 @@ async fn commit_touches_path_follow(
     Ok(Some(target.clone()))
 }
 
-/// Filter reachable commits for `--follow` and `-L` paths.
+/// Filter reachable commits for `--follow` and `-L` paths, preserving per-commit
+/// remapped `-L` ranges so rendering uses each commit's own line coordinates.
 async fn apply_follow_and_line_filters(
     commits: Vec<Commit>,
     follow: &Option<PathBuf>,
-    line_ranges: &[String],
+    initial_line_ranges: Vec<LineRange>,
 ) -> Result<Vec<TraversedLogCommit>, CliError> {
     let mut result = Vec::new();
     let mut current_path = follow.clone();
-    let mut ranges: Vec<LineRange> = resolve_line_ranges(line_ranges)?;
+    let mut ranges = initial_line_ranges;
 
     for commit in commits {
         let (path_to_check, follow_paths) = if let Some(path) = &current_path {
@@ -2727,40 +3000,61 @@ async fn apply_follow_and_line_filters(
             (None, None)
         };
 
-        if !ranges.is_empty() {
-            // `-L` names its own file; without `--follow` that name is the
-            // path each commit is checked against.
-            let path = path_to_check
-                .clone()
-                .unwrap_or_else(|| ranges[0].file.clone());
-            if !commit_affects_line_range(&commit, &path, &ranges).await? {
+        let commit_line_ranges = if !ranges.is_empty() {
+            let commit_ranges = ranges.clone();
+            let mut unique_paths: Vec<PathBuf> = Vec::new();
+            if let Some(path) = &path_to_check {
+                unique_paths.push(path.clone());
+            } else {
+                for range in &commit_ranges {
+                    if !unique_paths.contains(&range.file) {
+                        unique_paths.push(range.file.clone());
+                    }
+                }
+            }
+            let mut touched_any = false;
+            for path in &unique_paths {
+                if commit_affects_line_range(&commit, path, &commit_ranges).await? {
+                    touched_any = true;
+                    break;
+                }
+            }
+            // Always remap ranges back to parent line coordinates — even when
+            // this commit did not touch the tracked lines (for example, an
+            // unrelated insertion above the tracked range still shifts earlier
+            // commits' line numbers).
+            for path in &unique_paths {
+                ranges = remap_ranges_to_parent(&commit, ranges, path).await?;
+            }
+            if !touched_any {
                 continue;
             }
-            // Walking newest → oldest: shift the tracked range back over each
-            // hunk that sits entirely before it, so earlier commits are judged
-            // against the line numbers they actually had.
-            ranges = remap_ranges_to_parent(&commit, ranges, &path).await?;
-        }
+            Some(commit_ranges)
+        } else {
+            None
+        };
 
         result.push(TraversedLogCommit {
             commit,
             follow_paths,
+            line_ranges: commit_line_ranges,
         });
     }
 
     Ok(result)
 }
 
-/// Best-effort check whether a commit affected any of the requested line ranges.
-/// Reject the `-L` combinations Git refuses (pathspec / `--follow`) and a
-/// missing tracked file, before any history walk starts.
-fn validate_line_range_args(args: &LogArgs, paths: &[String]) -> CliResult<()> {
+/// Pre-walk, pre-path-resolution guard for `-L` combinations that Git rejects
+/// before inspecting any commits or paths (TC-1792 / `t/t4211-line-log.sh#93`,
+/// LSD-16).
+fn validate_line_range_early(args: &LogArgs) -> CliResult<()> {
     if args.line_range.is_empty() {
         return Ok(());
     }
-    if !paths.is_empty() {
+    if args.full_diff {
         return Err(
-            CliError::command_usage("-L<range>:<file> cannot be used with pathspec")
+            CliError::fatal("-L does not yet support the requested diff format")
+                .with_exit_code(128)
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         );
     }
@@ -2769,15 +3063,26 @@ fn validate_line_range_args(args: &LogArgs, paths: &[String]) -> CliResult<()> {
             .with_exit_code(128)
             .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
-    let ranges = resolve_line_ranges(&args.line_range)?;
-    for range in &ranges {
-        if !range.file.exists() {
-            return Err(CliError::command_usage(format!(
-                "There is no path {} in the commit",
-                range.file.display()
-            ))
-            .with_stable_code(StableErrorCode::CliInvalidTarget));
-        }
+    Ok(())
+}
+
+/// Reject `-L` with pathspecs and validate `-L` syntax before resolving trees
+/// (actual path existence, EOF bounds, and function matches are validated
+/// against the starting commit's tree in [`resolve_line_ranges_from_commit`]).
+fn validate_line_range_args(args: &LogArgs, paths: &[String]) -> CliResult<()> {
+    if args.line_range.is_empty() {
+        return Ok(());
+    }
+    validate_line_range_early(args)?;
+    if !paths.is_empty() {
+        return Err(
+            CliError::fatal("-L<range>:<file> cannot be used with pathspec")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+    for spec in &args.line_range {
+        let _ = parse_line_range(spec)?;
     }
     Ok(())
 }
@@ -2896,50 +3201,167 @@ async fn apply_find_object_filter(
     Ok(kept)
 }
 
-/// Resolve `:<funcname>:` specs against the working-tree file: the range runs
-/// from the definition line to the line before the next definition.
-fn resolve_line_ranges(specs: &[String]) -> CliResult<Vec<LineRange>> {
-    let mut ranges = Vec::new();
-    for spec in specs {
-        let mut range = parse_line_range(spec)?;
-        if let Some(func) = range.func.clone() {
-            let content = std::fs::read_to_string(&range.file).map_err(|error| {
-                CliError::command_usage(format!(
-                    "cannot read '{}' for -L :{func}: {error}",
-                    range.file.display()
-                ))
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-            })?;
-            let lines: Vec<&str> = content.lines().collect();
-            let Some(start_index) = lines
-                .iter()
-                .position(|line| line_names_function(line, &func))
-            else {
-                // Git: `-L parameter '<name>' starting at line 1: no match`.
-                return Err(CliError::command_usage(format!(
-                    "-L parameter '{func}' starting at line 1: no match"
-                ))
-                .with_stable_code(StableErrorCode::CliInvalidTarget));
-            };
-            let next = lines
-                .iter()
-                .enumerate()
-                .skip(start_index + 1)
-                .find(|(_, line)| is_function_definition(line))
-                .map(|(index, _)| index)
-                .unwrap_or(lines.len());
-            range.start = start_index + 1;
-            range.end = next;
-            // Git appends the definition enclosing the hunk start, which is the
-            // previous one when the hunk starts on this function's first line.
-            range.context = lines
-                .iter()
-                .take(start_index)
-                .rev()
-                .find(|line| is_function_definition(line))
-                .or(Some(&lines[start_index]))
-                .map(|line| line.trim_end().to_string());
+/// Iteratively resolve `repo_path` inside `root_tree_id`, returning its mode
+/// and object id (`None` if absent).
+fn lookup_tree_entry(
+    root_tree_id: &ObjectHash,
+    repo_path: &Path,
+) -> CliResult<
+    Option<(
+        git_internal::internal::object::tree::TreeItemMode,
+        ObjectHash,
+    )>,
+> {
+    use git_internal::internal::object::tree::TreeItemMode;
+
+    let normalized = repo_path.to_string_lossy().replace('\\', "/");
+    let mut components: Vec<&str> = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
         }
+        if part == ".." {
+            return Ok(None);
+        }
+        components.push(part);
+    }
+    if components.is_empty() {
+        return Ok(None);
+    }
+
+    let mut current_tree = load_object::<Tree>(root_tree_id)
+        .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
+    for (idx, component) in components.iter().enumerate() {
+        let Some(item) = current_tree
+            .tree_items
+            .iter()
+            .find(|entry| entry.name == *component)
+        else {
+            return Ok(None);
+        };
+        let is_last = idx + 1 == components.len();
+        if is_last {
+            return Ok(Some((item.mode, item.id)));
+        }
+        if item.mode != TreeItemMode::Tree {
+            return Ok(None);
+        }
+        current_tree = load_object::<Tree>(&item.id)
+            .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
+    }
+    Ok(None)
+}
+
+/// Resolve `-L` specs against `start_commit`'s tree (NEVER the working tree),
+/// validating path existence, blob traceability, EOF bounds, and `:<funcname>:`
+/// matches with Git-compatible exit-128 diagnostics (LSD-16).
+fn resolve_line_ranges_from_commit(
+    specs: &[String],
+    start_commit: &Commit,
+) -> CliResult<Vec<LineRange>> {
+    use git_internal::internal::object::tree::TreeItemMode;
+
+    let mut ranges = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let parsed = parse_line_range(spec)?;
+        let candidate_path = util::to_workdir_path(&parsed.file);
+        let (repo_path, entry) = match lookup_tree_entry(&start_commit.tree_id, &candidate_path)? {
+            Some(found) => (candidate_path, found),
+            None if candidate_path != parsed.file => {
+                match lookup_tree_entry(&start_commit.tree_id, &parsed.file)? {
+                    Some(found) => (parsed.file.clone(), found),
+                    None => {
+                        return Err(CliError::fatal(format!(
+                            "There is no path {} in the commit",
+                            parsed.file.display()
+                        ))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::CliInvalidTarget));
+                    }
+                }
+            }
+            None => {
+                return Err(CliError::fatal(format!(
+                    "There is no path {} in the commit",
+                    parsed.file.display()
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidTarget));
+            }
+        };
+
+        let (mode, blob_id) = entry;
+        if matches!(mode, TreeItemMode::Tree | TreeItemMode::Commit) {
+            return Err(CliError::fatal(format!(
+                "path {} cannot be traced",
+                parsed.file.display()
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+
+        let blob = load_object::<Blob>(&blob_id)
+            .map_err(|e| log_repo_corrupt_error(format!("failed to load blob {blob_id}: {e}")))?;
+        let content = String::from_utf8_lossy(&blob.data);
+        let lines: Vec<&str> = content.lines().collect();
+        let total_lines = lines.len();
+
+        let range = match parsed.kind {
+            ParsedLineRangeKind::Func { name } => {
+                let Some(start_index) = lines
+                    .iter()
+                    .position(|line| line_names_function(line, &name))
+                else {
+                    // Git: `-L parameter '<name>' starting at line 1: no match`.
+                    return Err(CliError::fatal(format!(
+                        "-L parameter '{name}' starting at line 1: no match"
+                    ))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidTarget));
+                };
+                let next = lines
+                    .iter()
+                    .enumerate()
+                    .skip(start_index + 1)
+                    .find(|(_, line)| is_function_definition(line))
+                    .map(|(index, _)| index)
+                    .unwrap_or(total_lines);
+                // Git appends the definition enclosing the hunk start, which is the
+                // previous one when the hunk starts on this function's first line.
+                let context = lines
+                    .iter()
+                    .take(start_index)
+                    .rev()
+                    .find(|line| is_function_definition(line))
+                    .or_else(|| lines.get(start_index))
+                    .map(|line| line.trim_end().to_string());
+                LineRange {
+                    start: start_index + 1,
+                    end: next.max(start_index + 1),
+                    file: repo_path,
+                    func: Some(name),
+                    context,
+                }
+            }
+            ParsedLineRangeKind::Lines { start, end } => {
+                if total_lines == 0 || start > total_lines {
+                    return Err(CliError::fatal(format!(
+                        "file {} has only {total_lines} lines",
+                        parsed.file.display()
+                    ))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidTarget));
+                }
+                let clamped_end = end.min(total_lines).max(start);
+                LineRange {
+                    start,
+                    end: clamped_end,
+                    file: repo_path,
+                    func: None,
+                    context: None,
+                }
+            }
+        };
         ranges.push(range);
     }
     Ok(ranges)
@@ -2984,8 +3406,7 @@ fn line_names_function(line: &str, name: &str) -> bool {
     boundary_before && boundary_after
 }
 
-/// New-side numbers of added lines and old-side numbers of removed lines: only
-/// changed lines decide whether a commit touches a range, not its context.
+/// New-side line coordinates of every added or removed line in `patch`.
 fn patch_changed_lines(patch: &str) -> Vec<usize> {
     let mut changed = Vec::new();
     let mut old_no = 0usize;
@@ -3013,46 +3434,81 @@ fn patch_changed_lines(patch: &str) -> Vec<usize> {
             changed.push(new_no);
             new_no += 1;
         } else if line.starts_with('-') && !line.starts_with("---") {
-            changed.push(old_no);
+            changed.push(new_no);
             old_no += 1;
         } else if !line.starts_with('\\') {
             old_no += 1;
             new_no += 1;
         }
     }
+    let _ = old_no;
     changed
 }
 
-/// `(new_start, new_len, old_len)` for every hunk of `patch`, used to map a
-/// tracked line range back to the parent commit.
-fn patch_hunk_spans(patch: &str) -> Vec<(usize, usize, usize)> {
+/// Tight `(new_start, new_len, old_len)` spans for every contiguous `+`/`-`
+/// change block in `patch` (excluding surrounding context lines), used to shift
+/// tracked line ranges back to the parent commit's line numbering.
+fn patch_change_spans(patch: &str) -> Vec<(usize, usize, usize)> {
     let mut spans = Vec::new();
+    let mut in_hunk = false;
+    let mut new_no = 1usize;
+    let mut active: Option<(usize, usize, usize)> = None;
+
+    let flush_active = |active: &mut Option<(usize, usize, usize)>,
+                        spans: &mut Vec<(usize, usize, usize)>| {
+        if let Some(span) = active.take() {
+            spans.push(span);
+        }
+    };
+
     for line in patch.lines() {
-        let Some(rest) = line.strip_prefix("@@ -") else {
+        if let Some(rest) = line.strip_prefix("@@ -") {
+            flush_active(&mut active, &mut spans);
+            in_hunk = true;
+            new_no = rest
+                .split_once(" +")
+                .and_then(|(_, new)| {
+                    new.split(" @@")
+                        .next()
+                        .unwrap_or(new)
+                        .split(',')
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                })
+                .unwrap_or(1);
             continue;
-        };
-        let Some((old, new)) = rest.split_once(" +") else {
+        }
+        if line.starts_with("diff --git ")
+            || line.starts_with("index ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("new file mode ")
+            || line.starts_with("deleted file mode ")
+        {
+            flush_active(&mut active, &mut spans);
+            in_hunk = false;
             continue;
-        };
-        let new = new.split(" @@").next().unwrap_or(new);
-        let parse = |text: &str, default: usize| -> (usize, usize) {
-            match text.split_once(',') {
-                Some((start, len)) => (
-                    start.parse().unwrap_or(default),
-                    len.parse().unwrap_or(default),
-                ),
-                None => (text.parse().unwrap_or(default), default),
-            }
-        };
-        let (old_start, old_len) = parse(old, 1);
-        let (new_start, new_len) = parse(new, 1);
-        let _ = old_start;
-        spans.push((new_start, new_len, old_len));
+        }
+        if !in_hunk {
+            continue;
+        }
+        if line.starts_with('+') {
+            let entry = active.get_or_insert((new_no, 0, 0));
+            entry.1 += 1;
+            new_no += 1;
+        } else if line.starts_with('-') {
+            let entry = active.get_or_insert((new_no, 0, 0));
+            entry.2 += 1;
+        } else if !line.starts_with('\\') {
+            flush_active(&mut active, &mut spans);
+            new_no += 1;
+        }
     }
+    flush_active(&mut active, &mut spans);
     spans
 }
 
-/// Shift `ranges` back to the parent's line numbering.
+/// Shift `ranges` back to the parent's line numbering using tight change spans.
 async fn remap_ranges_to_parent(
     commit: &Commit,
     ranges: Vec<LineRange>,
@@ -3062,33 +3518,37 @@ async fn remap_ranges_to_parent(
     if patch.is_empty() {
         return Ok(ranges);
     }
-    let spans = patch_hunk_spans(&patch);
+    let spans = patch_change_spans(&patch);
     let mut remapped = ranges;
     for range in &mut remapped {
         if &range.file != path {
             continue;
         }
-        for (new_start, new_len, old_len) in &spans {
-            let new_end = new_start + new_len.saturating_sub(1);
-            if *new_start > range.start {
-                continue;
-            }
-            let shift = *old_len as isize - *new_len as isize;
-            if new_end < range.start {
-                range.start = (range.start as isize + shift).max(1) as usize;
-                range.end = (range.end as isize + shift).max(1) as usize;
+        let orig_start = range.start;
+        let orig_end = range.end;
+        let mut start_delta: isize = 0;
+        let mut end_delta: isize = 0;
+        for &(new_start, new_len, old_len) in &spans {
+            let shift = old_len as isize - new_len as isize;
+            let strictly_before = if new_len == 0 {
+                new_start <= orig_start
+            } else {
+                new_start + new_len - 1 < orig_start
+            };
+            if strictly_before {
+                start_delta += shift;
+                end_delta += shift;
+            } else if new_start <= orig_end {
+                end_delta += shift;
             }
         }
+        range.start = (orig_start as isize + start_delta).max(1) as usize;
+        range.end = (orig_end as isize + end_delta).max(range.start as isize) as usize;
     }
     Ok(remapped)
 }
 
 /// Whether `commit` changes any tracked line of `path` (`-L start,end:file`).
-///
-/// Git tracks the range through the history; this implementation keeps the
-/// simpler but honest contract of intersecting the commit's own hunks with the
-/// requested range, so commits that only touch lines outside the range are
-/// filtered out instead of always matching.
 async fn commit_affects_line_range(
     commit: &Commit,
     path: &PathBuf,
@@ -3105,7 +3565,7 @@ async fn commit_affects_line_range(
     if patch_changed_lines(&patch).iter().any(|line| {
         tracked
             .iter()
-            .any(|range| range.start <= *line && *line <= range.end.saturating_add(1))
+            .any(|range| range.start <= *line && *line <= range.end)
     }) {
         return Ok(true);
     }
@@ -3120,6 +3580,19 @@ fn last_command_line_position(matches: &ArgMatches, id: &str) -> Option<usize> {
         return None;
     }
     matches.indices_of(id).and_then(|indices| indices.max())
+}
+
+fn command_line_positions(matches: &ArgMatches, id: &str) -> Vec<usize> {
+    if !matches.ids().any(|present| present == id) {
+        return Vec::new();
+    }
+    if matches.value_source(id) != Some(ValueSource::CommandLine) {
+        return Vec::new();
+    }
+    matches
+        .indices_of(id)
+        .map(|indices| indices.collect())
+        .unwrap_or_default()
 }
 
 pub(crate) fn diff_format_positions(matches: &ArgMatches) -> DiffFormatPositions {
@@ -3142,6 +3615,39 @@ pub(crate) fn diff_format_positions(matches: &ArgMatches) -> DiffFormatPositions
         numstat: last_command_line_position(matches, "numstat"),
         dirstat,
         quiet: last_command_line_position(matches, "quiet"),
+        clear_decorations: last_command_line_position(matches, "clear_decorations"),
+        decorate_refs_indices: command_line_positions(matches, "decorate_refs"),
+        decorate_refs_exclude_indices: command_line_positions(matches, "decorate_refs_exclude"),
+    }
+}
+
+/// Apply Git's left-to-right CLI ordering for `--clear-decorations` relative to
+/// `--decorate-refs` and `--decorate-refs-exclude` (LSD-10 / TC-1727, TC-1728):
+/// any `--decorate-refs` or `--decorate-refs-exclude` appearing before the last
+/// `--clear-decorations` is cleared, while options appearing after it survive
+/// and `clear_decorations` remains active.
+fn apply_clear_decorations_order(args: &mut LogArgs, positions: &DiffFormatPositions) {
+    let Some(clear_pos) = positions.clear_decorations else {
+        return;
+    };
+    args.clear_decorations = true;
+    if positions.decorate_refs_indices.len() == args.decorate_refs.len() {
+        args.decorate_refs = args
+            .decorate_refs
+            .iter()
+            .zip(positions.decorate_refs_indices.iter())
+            .filter(|&(_, &idx)| idx > clear_pos)
+            .map(|(pattern, _)| pattern.clone())
+            .collect();
+    }
+    if positions.decorate_refs_exclude_indices.len() == args.decorate_refs_exclude.len() {
+        args.decorate_refs_exclude = args
+            .decorate_refs_exclude
+            .iter()
+            .zip(positions.decorate_refs_exclude_indices.iter())
+            .filter(|&(_, &idx)| idx > clear_pos)
+            .map(|(pattern, _)| pattern.clone())
+            .collect();
     }
 }
 
@@ -3153,7 +3659,7 @@ fn after_last_no_patch(position: Option<usize>, no_patch: Option<usize>) -> bool
     }
 }
 
-fn resolve_diff_formats(positions: DiffFormatPositions) -> ResolvedDiffFormats {
+fn resolve_diff_formats(positions: &DiffFormatPositions) -> ResolvedDiffFormats {
     let patch = after_last_no_patch(positions.patch, positions.no_patch);
     let stat = after_last_no_patch(positions.stat, positions.no_patch);
     let shortstat = after_last_no_patch(positions.shortstat, positions.no_patch);
@@ -3201,6 +3707,7 @@ fn resolved_diff_formats(
 ) -> CliResult<ResolvedDiffFormats> {
     let has_positions = positions.is_some();
     let mut resolved = positions
+        .as_ref()
         .map(resolve_diff_formats)
         .unwrap_or_else(|| legacy_diff_formats(args));
     let name_output_conflict = (resolved.no_patch && (resolved.name_only || resolved.name_status))
@@ -3616,11 +4123,12 @@ pub async fn execute_safe(args: LogArgs, output: &OutputConfig) -> CliResult<()>
 }
 
 pub(crate) async fn execute_safe_with_positions_and_identity_filters(
-    args: LogArgs,
+    mut args: LogArgs,
     output: &OutputConfig,
     positions: DiffFormatPositions,
     identity_filters: LogIdentityFilters,
 ) -> CliResult<()> {
+    apply_clear_decorations_order(&mut args, &positions);
     let quiet_output_redirect = output.quiet && args.output.is_some() && !output.is_json();
     let diff_formats = resolved_diff_formats(&args, Some(positions), quiet_output_redirect)?;
     execute_safe_with_diff_formats(args, output, diff_formats, identity_filters).await
@@ -3649,9 +4157,14 @@ async fn execute_safe_with_diff_formats(
     if args.walk_reflogs {
         validate_walk_reflogs_args(&args, output)?;
     }
+    // LSD-16 (TC-1792 / t4211#93): reject incompatible `-L` diff formats
+    // (such as `-L ... --full-diff`) BEFORE resolving HEAD, commits, or paths.
+    validate_line_range_early(&args)?;
 
     let log_config = resolve_log_config(&args, !output.is_json()).await?;
     let decorate_option = resolve_decorate_option(&args).await?;
+    let initial_all = initial_decoration_set_is_all().await?;
+    let config_excludes = resolve_exclude_decoration_config().await?;
     let show_signature = crate::command::commit::resolve_log_show_signature(
         args.show_signature,
         args.no_show_signature,
@@ -3663,7 +4176,14 @@ async fn execute_safe_with_diff_formats(
     }
 
     if output.is_json() {
-        let result = run_log(&args, &log_config, &identity_filters).await?;
+        let result = run_log(
+            &args,
+            &log_config,
+            &identity_filters,
+            &config_excludes,
+            initial_all,
+        )
+        .await?;
         if args.output.is_some() {
             // `--output` redirects the JSON envelope; stdout stays empty.
             let bytes = crate::utils::output::json_command_envelope_bytes("log", &result, output)?;
@@ -3756,6 +4276,13 @@ async fn execute_safe_with_diff_formats(
     if start_commits.is_empty() {
         return Err(log_no_commits_error(branch_name.as_deref()));
     }
+    let initial_line_ranges = if args.line_range.is_empty() {
+        Vec::new()
+    } else {
+        let start_commit = load_object::<Commit>(&start_commits[0])
+            .map_err(|e| log_missing_history_error(format!("failed to load start commit: {e}")))?;
+        resolve_line_ranges_from_commit(&args.line_range, &start_commit)?
+    };
 
     let history = collect_log_history(
         &args,
@@ -3773,7 +4300,7 @@ async fn execute_safe_with_diff_formats(
         Some(abbrev_length_for(&reachable_commits))
     };
     let mut traversed_commits =
-        apply_follow_and_line_filters(reachable_commits, &effective_follow, &args.line_range)
+        apply_follow_and_line_filters(reachable_commits, &effective_follow, initial_line_ranges)
             .await?;
     if let Some(mode) = args.no_walk.as_deref() {
         // `--no-walk` keeps only the explicitly named starting commits.
@@ -3805,13 +4332,33 @@ async fn execute_safe_with_diff_formats(
         }
         traversed_commits = kept;
     }
+    let shallow = load_walk_shallow()?;
+    let ref_commits = if decorate_option == DecorateOptions::No && !args.simplify_by_decoration {
+        HashMap::new()
+    } else {
+        create_reference_commit_map().await?
+    };
+
+    // LSD-09: apply `--simplify-by-decoration` with iterative topological
+    // parent rewriting BEFORE `--graph`, `--reverse`, `--skip`, and `-n`.
+    if args.simplify_by_decoration {
+        traversed_commits = simplify_history_by_decoration(
+            traversed_commits,
+            &shallow,
+            &ref_commits,
+            current_head_commit,
+            &args,
+            &config_excludes,
+            initial_all,
+        );
+    }
+
     // ADR-LG-05 item 4 / I1040-07: `--graph` implies Git's graph (topological)
     // order BEFORE `--skip` / `-n` truncation so skip and limit slice the
     // topological sequence rather than the raw committer-date walk. `--reverse`
     // then flips the resulting order.
     let use_graph_topo = args.graph && !args.author_date_order && !args.date_order;
     if use_graph_topo {
-        let shallow = load_walk_shallow()?;
         let explicit_tip_lifo = (!args.all && ranges.len() > 1).then_some(no_walk_order.as_slice());
         traversed_commits = graph_topo_order(traversed_commits, &shallow, explicit_tip_lifo);
     } else if args.reverse {
@@ -3864,46 +4411,6 @@ async fn execute_safe_with_diff_formats(
     };
 
     let mut pager = LogSink::open(&args, output).await?;
-
-    // `--simplify-by-decoration` keeps the decorated commits plus repository
-    // roots (Git's by-decoration simplification on the fixtures exercised
-    // here); it needs the reference map even when decoration output is off.
-    let ref_commits = if decorate_option == DecorateOptions::No && !args.simplify_by_decoration {
-        HashMap::new()
-    } else {
-        create_reference_commit_map().await
-    };
-
-    let config_excludes_simplify = resolve_exclude_decoration_config().await;
-    let initial_all_simplify = initial_decoration_set_is_all().await;
-    if args.simplify_by_decoration {
-        let head_allowed = decorate_name_allowed(
-            "HEAD",
-            &args,
-            &config_excludes_simplify,
-            initial_all_simplify,
-        );
-        selected_commits.retain(|selected| {
-            let commit = &selected.commit;
-            if commit.parent_commit_ids.is_empty() {
-                // SHALLOW-DISPLAY: presence check only, no parent walk.
-                return true;
-            }
-            if head_allowed && commit.id == current_head_commit {
-                return true;
-            }
-            ref_commits.get(&commit.id).is_some_and(|refs| {
-                refs.iter().any(|reference| {
-                    decorate_ref_allowed(
-                        reference,
-                        &args,
-                        &config_excludes_simplify,
-                        initial_all_simplify,
-                    )
-                })
-            })
-        });
-    }
 
     let full_hash_len = current_head_commit.to_string().len();
 
@@ -4004,15 +4511,14 @@ async fn execute_safe_with_diff_formats(
         std::collections::HashMap::new()
     };
 
-    let config_excludes = resolve_exclude_decoration_config().await;
-    let initial_all = initial_decoration_set_is_all().await;
-    let decorate_colors = resolve_decorate_colors(color_enabled).await;
+    let decorate_colors = resolve_decorate_colors(color_enabled).await?;
     let mut first_commit = true;
     for selected in selected_commits {
         let SelectedLogCommit {
             commit,
             mut cached_changes,
             path_filters: commit_path_filters,
+            line_ranges: commit_line_ranges,
         } = selected;
         let ref_msg = if decorate_option != DecorateOptions::No {
             let mut ref_msgs: Vec<String> = vec![];
@@ -4085,6 +4591,9 @@ async fn execute_safe_with_diff_formats(
                                         color_enabled,
                                     )
                                 ),
+                                ReferenceKind::Stash => {
+                                    paint(&decorate_colors.stash, "refs/stash", color_enabled)
+                                }
                                 ReferenceKind::Remote => paint(
                                     &decorate_colors.remote,
                                     &format!(
@@ -4100,22 +4609,26 @@ async fn execute_safe_with_diff_formats(
                                     color_enabled,
                                 ),
                                 ReferenceKind::Notes => paint(
-                                    &decorate_colors.tag,
-                                    &format!(
-                                        "{}{}",
-                                        if full { "refs/notes/" } else { "notes/" },
-                                        r.name
-                                    ),
+                                    &Some(String::new()),
+                                    &format!("refs/notes/{}", r.name),
                                     color_enabled,
                                 ),
+                                ReferenceKind::Other => {
+                                    paint(&Some(String::new()), &r.name, color_enabled)
+                                }
                             })
                         }
                     })
                     .collect(),
             );
-            // Git appends the `replaced` marker after the other decorations.
+            // Git appends `grafted` (shallow boundary) and `replaced` markers
+            // after ordinary ref decorations, both coloured with
+            // `color.decorate.grafted` (`t/t4207-log-decoration-colors.sh`).
+            if shallow.is_boundary(&commit.id) {
+                ref_msgs.push(paint(&decorate_colors.grafted, "grafted", color_enabled));
+            }
             if has_replace_ref(&commit.id) {
-                ref_msgs.push(paint(&decorate_colors.replaced, "replaced", color_enabled));
+                ref_msgs.push(paint(&decorate_colors.grafted, "replaced", color_enabled));
             }
             let ref_msgs_plain: Vec<String> =
                 ref_msgs.iter().map(|segment| strip_sgr(segment)).collect();
@@ -4339,25 +4852,55 @@ async fn execute_safe_with_diff_formats(
             } else if args.line_range.is_empty() {
                 generate_diff(&commit, commit_path_filters.clone()).await?
             } else {
-                // `-L` prints only the hunks touching the tracked range.
-                let ranges: Vec<LineRange> = resolve_line_ranges(&args.line_range)?;
-                let path = ranges[0].file.clone();
-                let full = generate_diff(&commit, vec![path.clone()]).await?;
-                filter_patch_to_ranges(&full, &ranges)
+                // `-L` prints only the hunks touching this commit's tracked
+                // (already remapped) line ranges.
+                let ranges = commit_line_ranges.unwrap_or_default();
+                let mut unique_paths: Vec<PathBuf> = Vec::new();
+                for range in &ranges {
+                    if !unique_paths.contains(&range.file) {
+                        unique_paths.push(range.file.clone());
+                    }
+                }
+                let mut combined = String::new();
+                for path in unique_paths {
+                    let file_ranges: Vec<LineRange> = ranges
+                        .iter()
+                        .filter(|range| range.file == path)
+                        .cloned()
+                        .collect();
+                    let full = generate_diff(&commit, vec![path]).await?;
+                    combined.push_str(&filter_patch_to_ranges(&full, &file_ranges));
+                }
+                combined
             };
             if args.diff_reverse {
                 patch_output = reverse_patch(&patch_output);
             }
-            // Moved-line colouring reuses the diff engine's renderer.
-            let moved_active = args.color_moved.as_deref().is_some_and(|mode| mode != "no");
-            if moved_active && color_enabled && !patch_output.is_empty() {
+            // Moved-line colouring reuses the diff engine's renderer and mode resolution.
+            let moved_mode = if word_diff_active {
+                crate::command::diff::ColorMovedMode::No
+            } else {
+                crate::command::diff::options::resolve_effective_color_moved_parts(
+                    args.color_moved.as_deref(),
+                    args.no_color_moved,
+                    true,
+                )
+                .await
+                .map_err(CliError::from)?
+            };
+            if moved_mode != crate::command::diff::ColorMovedMode::No
+                && color_enabled
+                && !patch_output.is_empty()
+            {
                 let ws = crate::command::diff::options::parse_color_moved_ws(&args.color_moved_ws)
                     .unwrap_or_default();
-                patch_output = crate::command::diff::render::maybe_colorize_diff(
+                let palette = crate::command::diff::options::load_diff_color_palette().await;
+                patch_output = crate::command::diff::render::maybe_colorize_diff_with_mode(
                     &patch_output,
                     true,
-                    true,
+                    moved_mode,
                     ws,
+                    &palette,
                 );
             }
             block.push_str(&patch_output);
@@ -4840,10 +5383,13 @@ async fn run_log(
     args: &LogArgs,
     log_config: &ResolvedLogConfig,
     identity_filters: &LogIdentityFilters,
+    config_excludes: &[String],
+    initial_all: bool,
 ) -> CliResult<LogOutput> {
     let since = args.since.as_deref().map(parse_date_arg).transpose()?;
     let until = args.until.as_deref().map(parse_date_arg).transpose()?;
     let (ranges, paths) = resolve_log_inputs(args).await?;
+    validate_line_range_args(args, &paths)?;
     let path_filters: Vec<PathBuf> = paths.iter().map(util::to_workdir_path).collect();
     let configured_follow = configured_follow_path(&path_filters, log_config.follow);
     let effective_follow = resolve_follow_path(args, &paths)?.or_else(|| configured_follow.clone());
@@ -4904,6 +5450,13 @@ async fn run_log(
     if start_commits.is_empty() {
         return Err(log_no_commits_error(branch_name.as_deref()));
     }
+    let initial_line_ranges = if args.line_range.is_empty() {
+        Vec::new()
+    } else {
+        let start_commit = load_object::<Commit>(&start_commits[0])
+            .map_err(|e| log_missing_history_error(format!("failed to load start commit: {e}")))?;
+        resolve_line_ranges_from_commit(&args.line_range, &start_commit)?
+    };
 
     let history = collect_log_history(
         args,
@@ -4915,7 +5468,7 @@ async fn run_log(
     .await?;
     let reachable_commits = history.commits;
     let mut traversed_commits =
-        apply_follow_and_line_filters(reachable_commits, &effective_follow, &args.line_range)
+        apply_follow_and_line_filters(reachable_commits, &effective_follow, initial_line_ranges)
             .await?;
     if let Some(mode) = args.no_walk.as_deref() {
         // `--no-walk` keeps only the explicitly named starting commits.
@@ -4948,6 +5501,19 @@ async fn run_log(
         }
         traversed_commits = kept;
     }
+    let ref_commits = create_reference_commit_map().await?;
+    if args.simplify_by_decoration {
+        let shallow = load_walk_shallow()?;
+        traversed_commits = simplify_history_by_decoration(
+            traversed_commits,
+            &shallow,
+            &ref_commits,
+            current_head_commit,
+            args,
+            config_excludes,
+            initial_all,
+        );
+    }
     if args.reverse {
         traversed_commits.reverse();
     }
@@ -4959,7 +5525,6 @@ async fn run_log(
         args.no_show_signature,
     )
     .await?;
-    let ref_commits = create_reference_commit_map().await;
     let mut commits = Vec::new();
     let mut total = 0usize;
     let skip = args.skip.unwrap_or(0);
@@ -5127,6 +5692,7 @@ async fn select_log_commits(
             commit,
             cached_changes,
             path_filters: render_paths,
+            line_ranges: traversed.line_ranges,
         });
     }
 
@@ -5336,8 +5902,9 @@ fn collect_log_refs(
 
         refs.push(match reference.kind {
             ReferenceKind::Tag => format!("tag: {}", reference.name),
-            ReferenceKind::Remote | ReferenceKind::Local => reference.name,
-            ReferenceKind::Notes => format!("notes/{}", reference.name),
+            ReferenceKind::Stash => "refs/stash".to_string(),
+            ReferenceKind::Remote | ReferenceKind::Local | ReferenceKind::Other => reference.name,
+            ReferenceKind::Notes => format!("refs/notes/{}", reference.name),
         });
     }
 
@@ -6476,59 +7043,337 @@ fn apply_graph_to_message(message: &str, graph: &GraphRender, padding: &str) -> 
     out
 }
 
-async fn create_reference_commit_map() -> HashMap<ObjectHash, Vec<Reference>> {
-    let mut commit_to_refs: HashMap<ObjectHash, Vec<Reference>> = HashMap::new();
+/// Safety cap for walking ancestors outside the traversed commit set when
+/// pruning redundant rewritten parents across a range boundary (`A..B`).
+const MAX_SIMPLIFY_EXTERNAL_ANCESTOR_VISITS: usize = 4096;
 
-    let all_branches = Branch::list_branches_best_effort(None).await;
-    for branch in all_branches {
-        commit_to_refs
-            .entry(branch.commit)
-            .or_default()
-            .push(match &branch.remote {
-                Some(remote) => Reference {
-                    name: format!("{}/{}", remote, branch.name),
-                    kind: ReferenceKind::Remote,
-                },
-                None => match branch.name.strip_prefix("refs/notes/") {
-                    // A row stored under `refs/notes/*` is a notes reference,
-                    // not a local branch: it stays out of the default
-                    // decoration namespaces.
-                    Some(note) => Reference {
-                        name: note.to_string(),
-                        kind: ReferenceKind::Notes,
-                    },
-                    None => Reference {
-                        name: branch.name,
-                        kind: ReferenceKind::Local,
-                    },
-                },
-            });
+/// Iterative topological `--simplify-by-decoration` pass matching Git's
+/// `revision.c:simplify_commit` / `rewrite_parents`:
+/// - Keeps commits that are decorated (passing active decoration filters) or
+///   roots (zero walk parents under `shallow`).
+/// - Walks bottom-up (oldest-first) via Kahn's algorithm with zero recursion.
+/// - Rewrites parents through omitted single-parent chains, deduplicates
+///   parents, prunes redundant ancestors in the simplified DAG, and retains
+///   undecorated merge commits with `>= 2` distinct non-redundant parents.
+/// - Rewrites `commit.parent_commit_ids` in memory on kept commits so
+///   `--parents`, `%p`/`%P`, `--graph`, `--children`, and `--json` all display
+///   the simplified parent graph.
+fn simplify_history_by_decoration(
+    traversed: Vec<TraversedLogCommit>,
+    shallow: &ShallowSet,
+    ref_commits: &HashMap<ObjectHash, Vec<Reference>>,
+    current_head_commit: ObjectHash,
+    args: &LogArgs,
+    config_excludes: &[String],
+    initial_all: bool,
+) -> Vec<TraversedLogCommit> {
+    if traversed.is_empty() {
+        return traversed;
     }
 
-    // Remote-tracking refs decorate too (Git lists them after tags and before
-    // local branches). The stored name is sometimes the full ref.
-    if let Ok(remotes) = ConfigKv::all_remote_configs().await {
-        for remote in remotes {
-            for branch in Branch::list_branches_best_effort(Some(&remote.name)).await {
-                let short = branch
-                    .name
-                    .strip_prefix(&format!("refs/remotes/{}/", remote.name))
-                    .unwrap_or(&branch.name);
-                commit_to_refs
-                    .entry(branch.commit)
-                    .or_default()
-                    .push(Reference {
-                        name: format!("{}/{}", remote.name, short),
-                        kind: ReferenceKind::Remote,
-                    });
+    let head_allowed = decorate_name_allowed("HEAD", args, config_excludes, initial_all);
+    let mut raw_parents: HashMap<ObjectHash, Vec<ObjectHash>> =
+        HashMap::with_capacity(traversed.len());
+    let mut interesting_base: HashSet<ObjectHash> = HashSet::new();
+    for entry in &traversed {
+        let id = entry.commit.id;
+        let walk_parents = history_parents(shallow, &entry.commit);
+        let parents: Vec<ObjectHash> = if args.first_parent {
+            walk_parents.iter().copied().take(1).collect()
+        } else {
+            walk_parents.to_vec()
+        };
+        let is_root = parents.is_empty();
+        let is_decorated = (head_allowed && id == current_head_commit)
+            || ref_commits.get(&id).is_some_and(|refs| {
+                refs.iter().any(|reference| {
+                    decorate_ref_allowed(reference, args, config_excludes, initial_all)
+                })
+            });
+        if is_root || is_decorated {
+            interesting_base.insert(id);
+        }
+        raw_parents.insert(id, parents);
+    }
+
+    // Kahn's algorithm for bottom-up (oldest-first) topological order.
+    let mut in_degree: HashMap<ObjectHash, usize> = HashMap::with_capacity(raw_parents.len());
+    let mut children: HashMap<ObjectHash, Vec<ObjectHash>> = HashMap::new();
+    for (&id, parents) in &raw_parents {
+        let mut seen_parents = HashSet::new();
+        let mut deg = 0usize;
+        for &parent in parents {
+            if raw_parents.contains_key(&parent) && seen_parents.insert(parent) {
+                deg += 1;
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        in_degree.insert(id, deg);
+    }
+
+    let mut ready: VecDeque<ObjectHash> = VecDeque::new();
+    for entry in traversed.iter().rev() {
+        let id = entry.commit.id;
+        if in_degree.get(&id).copied().unwrap_or(0) == 0 {
+            ready.push_back(id);
+        }
+    }
+
+    let mut topo_oldest_first: Vec<ObjectHash> = Vec::with_capacity(raw_parents.len());
+    let mut ordered: HashSet<ObjectHash> = HashSet::with_capacity(raw_parents.len());
+    while let Some(u) = ready.pop_front() {
+        if !ordered.insert(u) {
+            continue;
+        }
+        topo_oldest_first.push(u);
+        if let Some(kids) = children.get(&u) {
+            for &kid in kids {
+                if let Some(deg) = in_degree.get_mut(&kid) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.push_back(kid);
+                    }
+                }
+            }
+        }
+    }
+    if topo_oldest_first.len() < raw_parents.len() {
+        for entry in traversed.iter().rev() {
+            if ordered.insert(entry.commit.id) {
+                topo_oldest_first.push(entry.commit.id);
             }
         }
     }
 
-    let all_tags = tag::list().await.unwrap_or_else(|e| {
-        tracing::warn!("failed to list tags for log decoration: {e}");
-        Vec::new()
-    });
+    let mut kept: HashSet<ObjectHash> = HashSet::new();
+    let mut rewritten_parents: HashMap<ObjectHash, Vec<ObjectHash>> = HashMap::new();
+    let mut pass_through: HashMap<ObjectHash, Vec<ObjectHash>> =
+        HashMap::with_capacity(raw_parents.len());
+
+    for u in topo_oldest_first {
+        let mut cand: Vec<ObjectHash> = Vec::new();
+        let mut seen: HashSet<ObjectHash> = HashSet::new();
+        if let Some(parents) = raw_parents.get(&u) {
+            for &p in parents {
+                if let Some(mapped) = pass_through.get(&p) {
+                    for &mp in mapped {
+                        if seen.insert(mp) {
+                            cand.push(mp);
+                        }
+                    }
+                } else if seen.insert(p) {
+                    // External boundary parent outside the traversed set.
+                    cand.push(p);
+                }
+            }
+        }
+
+        // Prune redundant parents: drop any candidate `p` that is already a
+        // proper ancestor of another candidate `q` in the simplified DAG.
+        if cand.len() >= 2 {
+            let mut proper_ancestors: HashSet<ObjectHash> = HashSet::new();
+            let mut queue: VecDeque<ObjectHash> = VecDeque::new();
+            let mut ext_visits = 0usize;
+
+            let enqueue_parents_of =
+                |node: ObjectHash,
+                 rewritten: &HashMap<ObjectHash, Vec<ObjectHash>>,
+                 ext_visits: &mut usize,
+                 proper_ancestors: &mut HashSet<ObjectHash>,
+                 queue: &mut VecDeque<ObjectHash>| {
+                    if let Some(ps) = rewritten.get(&node) {
+                        for &p in ps {
+                            if proper_ancestors.insert(p) {
+                                queue.push_back(p);
+                            }
+                        }
+                    } else if *ext_visits < MAX_SIMPLIFY_EXTERNAL_ANCESTOR_VISITS {
+                        *ext_visits += 1;
+                        if let Ok(ext_commit) = load_object::<Commit>(&node) {
+                            for &p in history_parents(shallow, &ext_commit) {
+                                if proper_ancestors.insert(p) {
+                                    queue.push_back(p);
+                                }
+                            }
+                        }
+                    }
+                };
+
+            for &q in &cand {
+                enqueue_parents_of(
+                    q,
+                    &rewritten_parents,
+                    &mut ext_visits,
+                    &mut proper_ancestors,
+                    &mut queue,
+                );
+            }
+            while let Some(node) = queue.pop_front() {
+                enqueue_parents_of(
+                    node,
+                    &rewritten_parents,
+                    &mut ext_visits,
+                    &mut proper_ancestors,
+                    &mut queue,
+                );
+            }
+
+            let pruned: Vec<ObjectHash> = cand
+                .iter()
+                .copied()
+                .filter(|p| !proper_ancestors.contains(p))
+                .collect();
+            if !pruned.is_empty() {
+                cand = pruned;
+            }
+        }
+
+        if interesting_base.contains(&u) || cand.len() >= 2 {
+            kept.insert(u);
+            rewritten_parents.insert(u, cand);
+            pass_through.insert(u, vec![u]);
+        } else {
+            pass_through.insert(u, cand);
+        }
+    }
+
+    let mut out = Vec::with_capacity(kept.len());
+    for mut entry in traversed {
+        let id = entry.commit.id;
+        if kept.contains(&id) {
+            entry.commit.parent_commit_ids = rewritten_parents.remove(&id).unwrap_or_default();
+            out.push(entry);
+        }
+    }
+    out
+}
+
+async fn create_reference_commit_map() -> CliResult<HashMap<ObjectHash, Vec<Reference>>> {
+    let mut commit_to_refs: HashMap<ObjectHash, Vec<Reference>> = HashMap::new();
+    let mut seen: HashSet<(ObjectHash, Reference)> = HashSet::new();
+    let mut push_ref = |commit_id: ObjectHash, reference: Reference| {
+        if seen.insert((commit_id, reference.clone())) {
+            commit_to_refs.entry(commit_id).or_default().push(reference);
+        }
+    };
+    let replace_base = replace_ref_base();
+
+    let all_branches = Branch::list_branches_result(None)
+        .await
+        .map_err(|e| log_branch_store_error("list branches", e))?;
+    for branch in all_branches {
+        let reference = match &branch.remote {
+            Some(remote) => Reference {
+                name: format!("{}/{}", remote, branch.name),
+                kind: ReferenceKind::Remote,
+            },
+            None => {
+                if let Some(local) = branch.name.strip_prefix("refs/heads/") {
+                    Reference {
+                        name: local.to_string(),
+                        kind: ReferenceKind::Local,
+                    }
+                } else if let Some(note) = branch.name.strip_prefix("refs/notes/") {
+                    Reference {
+                        name: note.to_string(),
+                        kind: ReferenceKind::Notes,
+                    }
+                } else if branch.name == "refs/stash" {
+                    Reference {
+                        name: "refs/stash".to_string(),
+                        kind: ReferenceKind::Stash,
+                    }
+                } else if branch.name.starts_with("refs/") {
+                    Reference {
+                        name: branch.name,
+                        kind: ReferenceKind::Other,
+                    }
+                } else {
+                    Reference {
+                        name: branch.name,
+                        kind: ReferenceKind::Local,
+                    }
+                }
+            }
+        };
+        push_ref(branch.commit, reference);
+    }
+
+    // Remote-tracking refs decorate too (both configured and unconfigured
+    // remotes created via `update-ref refs/remotes/<r>/<b>`).
+    let remote_branches = Branch::list_all_remote_branches_result()
+        .await
+        .map_err(|e| log_branch_store_error("list remote branches", e))?;
+    for branch in remote_branches {
+        if let Some(remote) = branch.remote {
+            let short = branch
+                .name
+                .strip_prefix(&format!("refs/remotes/{remote}/"))
+                .unwrap_or(&branch.name);
+            push_ref(
+                branch.commit,
+                Reference {
+                    name: format!("{remote}/{short}"),
+                    kind: ReferenceKind::Remote,
+                },
+            );
+        }
+    }
+
+    // Arbitrary `refs/*` namespaces (`refs/hidden/*`, `refs/rewritten/*`,
+    // `refs/prefetch/*`, `refs/notes/*`, `refs/other/*`, etc.) stored in the
+    // generic reference table across SQLite & Redb (LSD-10).
+    let generic_refs = Branch::list_generic_refs_result()
+        .await
+        .map_err(|e| log_branch_store_error("list generic refs", e))?;
+    for (full_name, oid) in generic_refs {
+        if full_name.starts_with("refs/heads/")
+            || full_name.starts_with("refs/remotes/")
+            || full_name.starts_with("refs/tags/")
+            || full_name.starts_with("refs/replace/")
+            || full_name.starts_with(&replace_base)
+        {
+            continue;
+        }
+        let Ok((commit_id, git_internal::internal::object::types::ObjectType::Commit)) =
+            util::peel_to_non_tag_typed(oid, &full_name)
+        else {
+            continue;
+        };
+        let reference = if full_name == "refs/stash" {
+            Reference {
+                name: "refs/stash".to_string(),
+                kind: ReferenceKind::Stash,
+            }
+        } else if let Some(note) = full_name.strip_prefix("refs/notes/") {
+            Reference {
+                name: note.to_string(),
+                kind: ReferenceKind::Notes,
+            }
+        } else {
+            Reference {
+                name: full_name,
+                kind: ReferenceKind::Other,
+            }
+        };
+        push_ref(commit_id, reference);
+    }
+
+    // File-backed `.libra/refs/stash` tip (LSD-14).
+    if let Some(stash_oid) = read_stash_tip_oid()? {
+        push_ref(
+            stash_oid,
+            Reference {
+                name: "refs/stash".to_string(),
+                kind: ReferenceKind::Stash,
+            },
+        );
+    }
+
+    let all_tags = tag::list().await.map_err(|e| {
+        CliError::fatal(format!("failed to list tags for log decoration: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
     // Follow the in-memory tag edges before peeling the terminal object. This
     // keeps a chain with one tag per level linear in object reads instead of
     // re-reading the remaining chain from every tag.
@@ -6544,9 +7389,9 @@ async fn create_reference_commit_map() -> HashMap<ObjectHash, Vec<Reference>> {
             TagObject::Commit(c) => c.id,
             TagObject::Tag(t) => {
                 let mut target = t.object_hash;
-                let mut seen = std::collections::HashSet::new();
+                let mut seen_tags = std::collections::HashSet::new();
                 while let Some(next) = tag_edges.get(&target) {
-                    if !seen.insert(target) {
+                    if !seen_tags.insert(target) {
                         tracing::warn!(tag = %tag.name, "tag chain cycle while decorating log");
                         target = next.to_owned();
                         break;
@@ -6564,16 +7409,16 @@ async fn create_reference_commit_map() -> HashMap<ObjectHash, Vec<Reference>> {
             }
             _ => continue,
         };
-        commit_to_refs
-            .entry(commit_id)
-            .or_default()
-            .push(Reference {
+        push_ref(
+            commit_id,
+            Reference {
                 name: tag.name,
                 kind: ReferenceKind::Tag,
-            });
+            },
+        );
     }
 
-    commit_to_refs
+    Ok(commit_to_refs)
 }
 
 /// Generate unified diff between commit and its first parent (or empty tree)
@@ -6954,9 +7799,10 @@ async fn word_diff_patch(
 /// Validate `--color-moved` / `--color-moved-ws` values before rendering.
 fn validate_color_moved_args(args: &LogArgs) -> CliResult<()> {
     if let Some(mode) = args.color_moved.as_deref()
+        && !mode.is_empty()
         && !matches!(
             mode,
-            "default" | "plain" | "zebra" | "blocks" | "dimmed-zebra" | "no"
+            "default" | "plain" | "zebra" | "blocks" | "dimmed-zebra" | "dimmed_zebra" | "no"
         )
     {
         return Err(
@@ -8538,5 +9384,195 @@ mod tests {
 
         let dirstat_then_q = resolve(&["libra", "log", "--dirstat", "-q", "--output=out.txt"]);
         assert!(dirstat_then_q.suppress_dirstat);
+    }
+
+    #[test]
+    fn parse_line_range_supports_relative_and_edge_forms() {
+        assert_eq!(
+            parse_line_range("1,+3:f.txt").expect("plus count"),
+            ParsedLineRange {
+                file: PathBuf::from("f.txt"),
+                kind: ParsedLineRangeKind::Lines { start: 1, end: 3 },
+            }
+        );
+        assert_eq!(
+            parse_line_range("3,-2:f.txt").expect("minus count"),
+            ParsedLineRange {
+                file: PathBuf::from("f.txt"),
+                kind: ParsedLineRangeKind::Lines { start: 2, end: 3 },
+            }
+        );
+        assert_eq!(
+            parse_line_range("3,-10:f.txt").expect("minus clamp to 1"),
+            ParsedLineRange {
+                file: PathBuf::from("f.txt"),
+                kind: ParsedLineRangeKind::Lines { start: 1, end: 3 },
+            }
+        );
+        assert_eq!(
+            parse_line_range("3,:f.txt").expect("open end"),
+            ParsedLineRange {
+                file: PathBuf::from("f.txt"),
+                kind: ParsedLineRangeKind::Lines {
+                    start: 3,
+                    end: usize::MAX,
+                },
+            }
+        );
+        assert_eq!(
+            parse_line_range(",3:f.txt").expect("open start"),
+            ParsedLineRange {
+                file: PathBuf::from("f.txt"),
+                kind: ParsedLineRangeKind::Lines { start: 1, end: 3 },
+            }
+        );
+        assert_eq!(
+            parse_line_range("4,2:f.txt").expect("swapped bounds"),
+            ParsedLineRange {
+                file: PathBuf::from("f.txt"),
+                kind: ParsedLineRangeKind::Lines { start: 2, end: 4 },
+            }
+        );
+        assert_eq!(
+            parse_line_range("5:f.txt").expect("single line"),
+            ParsedLineRange {
+                file: PathBuf::from("f.txt"),
+                kind: ParsedLineRangeKind::Lines { start: 5, end: 5 },
+            }
+        );
+        assert_eq!(
+            parse_line_range(":my_fn:dir/a.rs").expect("funcname"),
+            ParsedLineRange {
+                file: PathBuf::from("dir/a.rs"),
+                kind: ParsedLineRangeKind::Func {
+                    name: "my_fn".to_string(),
+                },
+            }
+        );
+        assert!(parse_line_range("3,+0:f.txt").is_err());
+        assert!(parse_line_range("3,-0:f.txt").is_err());
+        assert!(parse_line_range("0,2:f.txt").is_err());
+        assert!(parse_line_range("::f.txt").is_err());
+        assert!(parse_line_range("1,2:").is_err());
+    }
+
+    #[test]
+    fn clear_decorations_cli_ordering_clears_earlier_keeps_later() {
+        use clap::CommandFactory;
+
+        let resolve = |argv: &[&str]| {
+            let cli_matches = crate::cli::Cli::command()
+                .try_get_matches_from(argv)
+                .expect("cli parse");
+            let log_matches = cli_matches
+                .subcommand_matches("log")
+                .expect("log subcommand");
+            let positions = diff_format_positions(log_matches);
+            let sub_argv: Vec<&str> = std::iter::once("log")
+                .chain(
+                    argv.iter()
+                        .skip_while(|arg| **arg != "log")
+                        .skip(1)
+                        .copied(),
+                )
+                .collect();
+            let mut args = LogArgs::try_parse_from(sub_argv).expect("log args");
+            apply_clear_decorations_order(&mut args, &positions);
+            args
+        };
+
+        let a = resolve(&[
+            "libra",
+            "log",
+            "--decorate-refs-exclude=refs/tags/*",
+            "--clear-decorations",
+            "--decorate-refs-exclude=refs/hidden/*",
+        ]);
+        assert!(a.clear_decorations);
+        assert!(a.decorate_refs.is_empty());
+        assert_eq!(a.decorate_refs_exclude, vec!["refs/hidden/*"]);
+
+        let b = resolve(&[
+            "libra",
+            "log",
+            "--decorate-refs=refs/tags/*",
+            "--clear-decorations",
+            "--clear-decorations",
+            "--decorate-refs=refs/heads/*",
+        ]);
+        assert!(b.clear_decorations);
+        assert_eq!(b.decorate_refs, vec!["refs/heads/*"]);
+        assert!(b.decorate_refs_exclude.is_empty());
+    }
+
+    #[test]
+    fn color_slot_to_sgr_matches_git_canonical_order() {
+        assert_eq!(
+            color_slot_to_sgr("reverse bold yellow").as_deref(),
+            Some("1;7;33")
+        );
+        assert_eq!(color_slot_to_sgr("magenta").as_deref(), Some("35"));
+        assert_eq!(color_slot_to_sgr("black").as_deref(), Some("30"));
+        assert_eq!(
+            color_slot_to_sgr("bold yellow blue").as_deref(),
+            Some("1;33;44")
+        );
+        assert_eq!(color_slot_to_sgr("brightred").as_deref(), Some("91"));
+        assert_eq!(color_slot_to_sgr("normal"), None);
+    }
+
+    #[test]
+    fn simplify_history_by_decoration_iterative_deep_and_diamond() {
+        use git_internal::internal::object::{signature::Signature, types::ObjectType};
+
+        let make_commit = |idx: usize, parents: Vec<ObjectHash>| -> Commit {
+            let tree = ObjectHash::from_type_and_data(ObjectType::Tree, &idx.to_le_bytes());
+            let sig = Signature::new(
+                git_internal::internal::object::signature::SignatureType::Author,
+                "Test".to_string(),
+                "test@example.com".to_string(),
+            );
+            Commit::new(sig.clone(), sig, tree, parents, &format!("c{idx}"))
+        };
+
+        // 2500-deep linear chain (verifies zero recursion / stack overflow).
+        let mut chain: Vec<Commit> = Vec::with_capacity(2500);
+        for i in 0..2500 {
+            let parents = if i == 0 {
+                Vec::new()
+            } else {
+                vec![chain[i - 1].id]
+            };
+            chain.push(make_commit(i, parents));
+        }
+        let root_id = chain[0].id;
+        let tip_id = chain[2499].id;
+        let mid_id = chain[1250].id;
+        let mut refs: HashMap<ObjectHash, Vec<Reference>> = HashMap::new();
+        refs.insert(
+            mid_id,
+            vec![Reference {
+                kind: ReferenceKind::Tag,
+                name: "v-mid".to_string(),
+            }],
+        );
+        let traversed: Vec<TraversedLogCommit> = chain
+            .into_iter()
+            .rev()
+            .map(|commit| TraversedLogCommit {
+                commit,
+                follow_paths: None,
+                line_ranges: None,
+            })
+            .collect();
+        let args = LogArgs::try_parse_from(["log", "--simplify-by-decoration"]).expect("parse");
+        let shallow = ShallowSet::default();
+        let simplified =
+            simplify_history_by_decoration(traversed, &shallow, &refs, tip_id, &args, &[], false);
+        let ids: Vec<ObjectHash> = simplified.iter().map(|c| c.commit.id).collect();
+        assert_eq!(ids, vec![tip_id, mid_id, root_id]);
+        assert_eq!(simplified[0].commit.parent_commit_ids, vec![mid_id]);
+        assert_eq!(simplified[1].commit.parent_commit_ids, vec![root_id]);
+        assert!(simplified[2].commit.parent_commit_ids.is_empty());
     }
 }

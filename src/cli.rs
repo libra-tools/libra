@@ -62,7 +62,7 @@ Command Groups:
   Commit And Branching    commit, branch, switch, checkout, tag, merge, mergetool, rebase, reset, cherry-pick, revert, am, rerere, metadata
   Remote And Cloud        remote, fetch, pull, push, open, cloud, cache, credential, bundle, auth, login, logout, whoami, mega2
   AI And Automation       automation, memory, sandbox, agent, review, investigate, service
-  Maintenance And Plumbing fsck, gc, maintenance, repack, logfile, upgrade, cat-file, hash-object, write-tree, read-tree, update-index, update-ref, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
+  Maintenance And Plumbing fsck, gc, maintenance, repack, logfile, upgrade, cat-file, hash-object, write-tree, mktree, read-tree, update-index, update-ref, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
   Desktop                 ui
 
 Help Topics:
@@ -1372,6 +1372,11 @@ enum Commands {
     )]
     WriteTree(command::write_tree::WriteTreeArgs),
     #[command(
+        about = "Build a tree-object from ls-tree formatted text (git mktree)",
+        after_help = command::mktree::MKTREE_EXAMPLES
+    )]
+    Mktree(command::mktree::MktreeArgs),
+    #[command(
         about = "Create a commit object from an existing tree (plumbing; no ref updates)",
         after_help = command::commit_tree::COMMIT_TREE_EXAMPLES,
         name = "commit-tree"
@@ -1456,6 +1461,11 @@ enum Commands {
         after_help = command::diff_plumbing::DIFF_FILES_EXAMPLES
     )]
     DiffFiles(command::diff_plumbing::DiffFilesArgs),
+    #[command(
+        about = "Compute diff output from pre-computed raw diff pairs (git diff-pairs)",
+        after_help = command::diff_pairs::DIFF_PAIRS_EXAMPLES
+    )]
+    DiffPairs(command::diff_pairs::DiffPairsArgs),
     #[command(
         about = "Vault-backed Git credential helper (fill/store/erase)",
         after_help = command::credential::CREDENTIAL_EXAMPLES
@@ -2997,7 +3007,13 @@ fn reset_has_positional_target_before_separator(
 fn reset_flag_takes_separate_value(arg: &str) -> bool {
     matches!(
         arg,
-        "--pathspec-from-file" | "--color" | "--progress" | "--max-connections"
+        "--pathspec-from-file"
+            | "--color"
+            | "--progress"
+            | "--max-connections"
+            | "-U"
+            | "--unified"
+            | "--inter-hunk-context"
     )
 }
 
@@ -4361,6 +4377,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Credential(_)
         | Commands::HashObject(_)
         | Commands::WriteTree(_)
+        | Commands::Mktree(_)
         | Commands::CommitTree(_)
         | Commands::FastImport(_)
         | Commands::IndexPack(_)
@@ -4403,6 +4420,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::DiffTree(_)
         | Commands::DiffIndex(_)
         | Commands::DiffFiles(_)
+        | Commands::DiffPairs(_)
         | Commands::MergeBase(_)
         | Commands::FmtMergeMsg(_)
         | Commands::Grep(_)
@@ -4709,6 +4727,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::Push(_)
         | Commands::FastImport(_)
         | Commands::WriteTree(_)
+        | Commands::Mktree(_)
         | Commands::CommitTree(_)
         | Commands::PackObjects(_)
         | Commands::MultiPackIndex(_)
@@ -4824,6 +4843,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::DiffTree(_)
         | Commands::DiffIndex(_)
         | Commands::DiffFiles(_)
+        | Commands::DiffPairs(_)
         | Commands::MergeBase(_)
         | Commands::FmtMergeMsg(_)
         | Commands::Grep(_)
@@ -5662,17 +5682,6 @@ pub const DECLINED_INTERACTIVE_FLAGS: &[DeclinedInteractiveFlag] = &[
             "use 'libra stash push -m <message>' or 'libra stash push -- <pathspec>'",
         ],
         docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
-        command: "rebase",
-        nested: None,
-        flags: &["-r", "--rebase-merges"],
-        message: "rebase --rebase-merges is not supported",
-        hints: &[
-            "see D16 in docs/development/commands/_compatibility.md",
-            "linear history can use 'libra rebase -i'",
-        ],
-        docs_anchor: "D16",
     },
 ];
 
@@ -7006,6 +7015,7 @@ async fn parse_async_scoped_inner(
     let argv = rewrite_clone_progress_args(argv);
     let argv = rewrite_pull_args(argv);
     let argv = rewrite_reset_pathspec_separator_args(argv);
+    let argv = command::checkout::rewrite_checkout_pathspec_separator_args(argv);
     let argv = rewrite_show_pathspec_separator_args(argv);
     // §B.4.3 (R0-4): rewrite the status/st argument slice so Git's raw
     // `--find-renames` grammar survives clap and the three rename spellings
@@ -7663,6 +7673,9 @@ async fn parse_async_scoped_inner(
                 Commands::DiffFiles(cmd_args) => {
                     command::diff_plumbing::execute_files_safe(cmd_args, &output).await?
                 }
+                Commands::DiffPairs(cmd_args) => {
+                    command::diff_pairs::execute_safe(cmd_args, &output).await?
+                }
                 Commands::Credential(cmd_args) => {
                     command::credential::execute_safe(cmd_args, &output).await?
                 }
@@ -7715,6 +7728,9 @@ async fn parse_async_scoped_inner(
                 }
                 Commands::WriteTree(cmd_args) => {
                     command::write_tree::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Mktree(cmd_args) => {
+                    command::mktree::execute_safe(cmd_args, &output).await?
                 }
                 Commands::CommitTree(cmd_args) => {
                     command::commit_tree::execute_safe(cmd_args, &output).await?
@@ -10840,6 +10856,7 @@ mod tests {
             ("push", vec!["libra", "push"], true),
             ("fast-import", vec!["libra", "fast-import"], true),
             ("write-tree", vec!["libra", "write-tree"], true),
+            ("mktree", vec!["libra", "mktree"], true),
             (
                 "commit-tree",
                 vec!["libra", "commit-tree", "deadbeef"],
@@ -11033,6 +11050,7 @@ mod tests {
             ("diff-tree", vec!["libra", "diff-tree", "HEAD"], false),
             ("diff-index", vec!["libra", "diff-index", "HEAD"], false),
             ("diff-files", vec!["libra", "diff-files"], false),
+            ("diff-pairs", vec!["libra", "diff-pairs", "-z"], false),
             (
                 "merge-base",
                 vec!["libra", "merge-base", "HEAD", "HEAD"],
@@ -11064,6 +11082,11 @@ mod tests {
             ("archive", vec!["libra", "archive", "HEAD"], false),
             ("format-patch", vec!["libra", "format-patch", "-1"], false),
             ("mailinfo", vec!["libra", "mailinfo", "msg", "patch"], false),
+            (
+                "verify-commit",
+                vec!["libra", "verify-commit", "HEAD"],
+                false,
+            ),
             ("verify-pack", vec!["libra", "verify-pack", "a.idx"], false),
             ("count-objects", vec!["libra", "count-objects"], false),
             ("completions", vec!["libra", "completions", "bash"], false),

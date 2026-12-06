@@ -17,18 +17,18 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 | `DFP-01` | `#529` | `P0` | `implementation` | DFP-24, DFP-25, DFP-26, DFP-27, DFP-28 | `pending` | Close format-patch #529 residuals (--base in rev list, --all, hunk headers, exit 128, am rerere/--empty/--abort, FP-12/TC-0072 audit) |
 | `DFP-02` | `#544` | `P1` | `implementation` | DFP-05 | `pending` | Close diff-files #544 residuals (apply --whitespace=error & t4124 rules, DEFER-DFF-02 option audit, DFF-03 closeout) |
 | `DFP-03` | `#555` | `P1` | `implementation` | DFP-08, DFP-01 | `pending` | Close diff-tree #555 residuals (DEFER-DTR-05 options, D-layout .libra decisions, t4103/t4150 verification & DTR-05/CLOSE-555) |
-| `DFP-04` | `#785` | `P1` | `implementation` | - | `pending` | Complete diff -B/--break-rewrites binary rewrite, --summary rewrite line, explicit thresholds, and commit summary parity (#785) |
+| `DFP-04` | `#785` | `P1` | `implementation` | - | `done / locally-accepted` | Complete diff -B/--break-rewrites binary rewrite, --summary rewrite line, explicit thresholds, and commit summary parity (#785) |
 | `DFP-05` | `#806` | `P0` | `implementation` | - | `done / locally-accepted` | Fix diff-files -s/--no-patch clearing all prior format flags before trailing -p (TC-1063 / #806) |
 | `DFP-06` | `#807` | `P2` | `verify_and_test` | DFP-16 | `done / locally-accepted` | Verify and test diff --dirstat=0 --cumulative [-M] and --dirstat-by-file --cumulative [-M] (t4047#13/#24 / #807) |
-| `DFP-07` | `#809` | `P1` | `implementation` | - | `pending` | Implement libra mktree plumbing and verify 4-tree & 40-tree diff --cc --raw (t4038#7-#9 / #809) |
-| `DFP-08` | `#810` | `P1` | `implementation` | DFP-09 | `pending` | Implement diff-tree -c/--combined-all-paths/-z/funny-names/-C and libra diff-pairs plumbing (#810) |
+| `DFP-07` | `#809` | `P1` | `implementation` | - | `done / locally-accepted` | Implement libra mktree plumbing and verify 4-tree & 40-tree diff --cc --raw (t4038#7-#9 / #809) |
+| `DFP-08` | `#810` | `P1` | `implementation` | DFP-09 | `done / locally-accepted` | Implement diff-tree -c/--combined-all-paths/-z/funny-names/-C and libra diff-pairs plumbing (#810) |
 | `DFP-09` | `#813` | `P0` | `implementation` | - | `done / locally-accepted` | Implement diff -C/-C -C copy detection and Git C-style path quoting (core.quotePath) (#813) |
 | `DFP-10` | `#818` | `P1` | `implementation` | - | `done / locally-accepted` | Validate core.whitespace tab-in-indent + indent-with-non-tab conflict and test t4015#86-#89 (#818) |
-| `DFP-11` | `#822` | `P1` | `implementation` | - | `pending` | Support FIFO orderfiles and combine-diff -O ordering in libra diff (#822) |
+| `DFP-11` | `#822` | `P1` | `implementation` | - | `done / locally-accepted` | Support FIFO orderfiles and combine-diff -O ordering in libra diff (#822) |
 | `DFP-12` | `#827` | `P1` | `implementation` | DFP-09 | `done / locally-accepted` | Wire -l rename/copy limit and warning into -C -C copy detection (t4001#15 / #827) |
 | `DFP-13` | `#830` | `P1` | `implementation` | - | `done / locally-accepted` | Preserve index OID for clean worktree entries in diff HEAD so binary mode-only --stat prints bare Bin (t4006#6 / #830) |
 | `DFP-14` | `#840` | `P1` | `implementation` | - | `done / locally-accepted` | Implement core.whitespace incomplete-line rule for diff --ws-error-highlight and --check (t4015#106 / #840) |
-| `DFP-15` | `#841` | `P1` | `implementation` | - | `pending` | Complete --color-moved blocks, dimmed-zebra, diff.colorMoved config, and MIN_ALNUM_COUNT rewind (#841) |
+| `DFP-15` | `#841` | `P1` | `implementation` | - | `done / locally-accepted` | Complete --color-moved blocks, dimmed-zebra, diff.colorMoved config, and MIN_ALNUM_COUNT rewind (#841) |
 | `DFP-16` | `#846` | `P1` | `implementation` | DFP-09 | `done / locally-accepted` | Accumulate repeated --dirstat flags left-to-right and align --dirstat with -M and -C -C (t4047 / #846) |
 | `DFP-17` | `#847` | `P2` | `verify_and_test` | DFP-09, DFP-16 | `done / locally-accepted` | Verify and test attached -X<param> dirstat options with -M and -C -C (t4047#7/#11/#15 / #847) |
 | `DFP-18` | `#849` | `P0` | `implementation` | - | `done / locally-accepted` | Auto-route outside-repo two-path libra diff to --no-index and honor GIT_CEILING_DIRECTORIES (#849) |
@@ -36,7 +36,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 | `DFP-20` | `#853` | `P1` | `implementation` | - | `pending` | Fix rm -f on tracked file replaced by directory to complete diff -I t4013#216 (#853) |
 | `DFP-21` | `#855` | `P1` | `implementation` | - | `pending` | Add --[no-]indent-heuristic to blame, diff-tree, and diff-index (t4061#10/#12/#16/#18/#22 / #855) |
 | `DFP-22` | `#856` | `P1` | `implementation` | - | `pending` | Support applying non-rename cross-path --no-index patches (a/pre -> b/post) in libra apply (t4065#5 / #856) |
-| `DFP-23` | `#859` | `P1` | `implementation` | - | `pending` | Pass live worktree path to GIT_EXTERNAL_DIFF and verify typechange & --output (t4020#5/#6 / #859) |
+| `DFP-23` | `#859` | `P1` | `implementation` | - | `done / locally-accepted` | Pass live worktree path to GIT_EXTERNAL_DIFF and verify typechange & --output (t4020#5/#6 / #859) |
 | `DFP-24` | `#886` | `P1` | `implementation` | - | `done / locally-accepted` | Fold long From: (and general) headers at 78 columns under --no-encode-email-headers (TC-1469 / #886) |
 | `DFP-25` | `#891` | `P1` | `implementation` | - | `pending` | Implement format-patch --description-file <path> cover-letter composition (TC-1504 / #891) |
 | `DFP-26` | `#905` | `P1` | `implementation` | - | `done / locally-accepted` | Emit diffstat --summary lines (rename/create/delete/mode) in format-patch cover letters and patches (#905) |
@@ -184,7 +184,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-04] Issue #785: Complete diff -B/--break-rewrites binary rewrite, --summary rewrite line, explicit thresholds, and commit summary parity (#785)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AD, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`DIFF-14` implemented bare `-B`/`--break-rewrites` for text files in `src/command/diff/compare.rs:715-749, 2033-2055` and `src/command/diff.rs:6747-6825`. Still missing on `bf950be`: (1) `src/command/diff.rs:1021-1031` rejects explicit `-B<n>[/<m>]` thresholds (`DEFER-DIFF-10`); (2) `build_rewrite_entry` (`diff.rs:6747-6825`) treats binary rewrites as lossy UTF-8 text and `apply_binary_detection` (`diff.rs:7369-7445`) skips rewrite entries without a NUL raw-diff signal or discards rewrite metadata; (3) `DiffFileStat` lacks a `rewrite_dissimilarity: Option<u32>` field and `summary_line` (`src/command/diff/render.rs:621-667`) never emits ` rewrite <file> (<N>%)` (blocking Comments #1-#2); (4) `src/command/commit.rs:5461-5474` prints `1 file changed (new: 0, modified: 1, deleted: 0)` instead of Git's `1 file changed, X insertions(+), Y deletions(-)` diffstat total (`DEFER-DIFF-05`, blocking Body AC #2 / `t7524#2`).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Acceptance #2 & `DEFER-DIFF-05`: `commit` summary must ignore rewrites and report `1 file changed, ...` matching plain `diff --stat` total (`t/t7524-commit-summary.sh#2` / TC-0920).
@@ -211,12 +211,12 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   4. In `src/command/commit.rs:1120-1195` and `5461-5474`, compute Git-compatible insertions/deletions diffstat summary (with rewrites disabled, matching `git commit` / `t7524-commit-summary.sh#2`) and render `format_stat_summary_line` (` 1 file changed, N insertions(+), M deletions(-)`) in human commit output while preserving existing JSON fields and verifying existing `commit_test` assertions (update any tests asserting the legacy `(new: ..., modified: ..., deleted: ...)` string if needed, or verify compatibility).
   5. Add regression tests in `tests/command/diff_test.rs` (`t4031#4,#5,#6`: `-B --binary`, `-B --numstat --summary`, `-B --stat --summary`, explicit `-B50%/60%`) and `tests/command/commit_test.rs` (`t7524#2`: `diff --stat` vs `diff --stat --break-rewrites` vs `commit` summary), and sync `COMPATIBILITY.md:241,260`, `docs/commands/{diff,commit}.md` (EN + zh-CN), and `../libra-backend`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra diff` accepts both bare `-B`/`--break-rewrites` and explicit thresholds `-B<n>[/<m>]` / `--break-rewrites=<n>[/<m>]` (percentage or raw score, matching Git's `diffcore-break` defaults 50%/60%; closes `DEFER-DIFF-10`).
-  - [ ] AC2: `libra diff -B --binary` on a rewritten binary file emits BOTH `dissimilarity index <N>%` and `GIT binary patch` (Comment #3 TC-1185 / `t4031-diff-rewrite-binary.sh#4`).
-  - [ ] AC3: `libra diff -B --numstat --summary` on a rewritten binary file emits `-\t-\t<file>` and ` rewrite <file> (<N>%)` (Comment #1 TC-1083 / `t4031-diff-rewrite-binary.sh#5`).
-  - [ ] AC4: `libra diff -B --stat --summary` on a rewritten binary file emits `Bin`, `0 insertions(+), 0 deletions(-)`, and ` rewrite <file> (<N>%)` (Comment #2 TC-1135 / `t4031-diff-rewrite-binary.sh#6`).
-  - [ ] AC5: `libra commit` prints Git-compatible diffstat total (`1 file changed, ...`) ignoring rewrites so `grep "1 file"` matches `libra diff --stat` total (Body AC #2 TC-0920 / `t7524-commit-summary.sh#2`; closes `DEFER-DIFF-05`).
-  - [ ] AC6: All new/existing diff & commit tests pass on both SQLite and pure-Redb, with `COMPATIBILITY.md:241,260`, `docs/commands/{diff,commit}.md` (EN + zh-CN), and `../libra-backend` synced.
+  - [x] AC1: `libra diff` accepts both bare `-B`/`--break-rewrites` and explicit thresholds `-B<n>[/<m>]` / `--break-rewrites=<n>[/<m>]` (percentage or raw score, matching Git's `diffcore-break` defaults 50%/60%; closes `DEFER-DIFF-10`).
+  - [x] AC2: `libra diff -B --binary` on a rewritten binary file emits BOTH `dissimilarity index <N>%` and `GIT binary patch` (Comment #3 TC-1185 / `t4031-diff-rewrite-binary.sh#4`).
+  - [x] AC3: `libra diff -B --numstat --summary` on a rewritten binary file emits `-\t-\t<file>` and ` rewrite <file> (<N>%)` (Comment #1 TC-1083 / `t4031-diff-rewrite-binary.sh#5`).
+  - [x] AC4: `libra diff -B --stat --summary` on a rewritten binary file emits `Bin`, `0 insertions(+), 0 deletions(-)`, and ` rewrite <file> (<N>%)` (Comment #2 TC-1135 / `t4031-diff-rewrite-binary.sh#6`).
+  - [x] AC5: `libra commit` prints Git-compatible diffstat total (`1 file changed, ...`) ignoring rewrites so `grep "1 file"` matches `libra diff --stat` total (Body AC #2 TC-0920 / `t7524-commit-summary.sh#2`; closes `DEFER-DIFF-05`).
+  - [x] AC6: All new/existing diff & commit tests pass on both SQLite and pure-Redb, with `COMPATIBILITY.md:241,260`, `docs/commands/{diff,commit}.md` (EN + zh-CN), and `../libra-backend` synced.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_test::break_rewrites`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_test::break_rewrites`
@@ -279,7 +279,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-07] Issue #809: Implement libra mktree plumbing and verify 4-tree & 40-tree diff --cc --raw (t4038#7-#9 / #809)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AD, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`DIFF-13` implemented multi-revision `diff --cc --raw` in `src/command/diff.rs:4538-4587` and `src/command/diff/render.rs:696-721` (tested up to 4 parents using commits). Still missing on `bf950be`: (1) `libra mktree` does NOT exist anywhere in `src/cli.rs` or `src/command/` (`DEFER-DIFF-06`), blocking upstream `t4038#7/#8/#9` setup (Body AC #3); (2) 40-tree `diff --cc --raw` (`^::::...[^:]` 40 colons, Comment #1 TC-1073 / `t4038#9`) has no test verification or guarantee against arbitrary parent-count limits when tree OIDs (not commits) are passed directly to `diff --cc --raw`.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body AC #3 & `DEFER-DIFF-06`: full upstream `t/t4038-diff-combined.sh#8` (TC-1072) depends on `mktree` setup (`#7`), which is unimplemented in `src/`.
@@ -303,10 +303,10 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   3. Add integration tests in `tests/command/diff_test.rs` (and `tests/command/mktree_test.rs` registered in `tests/command/mod.rs`) reproducing `t4038-diff-combined.sh#7-#9`: build 40 trees via `libra mktree`, assert `libra diff --cc --raw` matches `^::::[^:]` (4 trees, TC-1072) and `^::::::::::::::::::::::::::::::::::::::::[^:]` (40 trees, TC-1073).
   4. Add `mktree` row to `COMPATIBILITY.md`, author `docs/commands/mktree.md`, `docs/commands/zh-CN/mktree.md`, and `docs/development/commands/mktree.md`, update `COMPATIBILITY.md:260` for `diff --cc --raw`, and sync `../libra-backend` (`--only mktree diff`).
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra mktree` plumbing subcommand is implemented (reading `ls-tree`-formatted entries `<mode> <type> <object>\t<path>` from stdin, supporting `--missing`, `--batch`, `-z`, C-quoted paths, SHA-1 & SHA-256 via global hash-kind preflight, writing tree object to storage, printing tree OID on stdout) and registered in `src/cli.rs` with `MKTREE_EXAMPLES` and root Command Groups entry (closes `DEFER-DIFF-06`).
-  - [ ] AC2: `libra diff --cc --raw <4 trees> <base_tree>` (using trees created by `libra mktree`) emits combined raw lines matching `^::::[^:]` (Body AC #3 TC-1072 / `t4038-diff-combined.sh#7-#8`).
-  - [ ] AC3: `libra diff --cc --raw <40 trees> <base_tree>` emits combined raw lines matching `^::::::::::::::::::::::::::::::::::::::::[^:]` (40 colons, Comment #1 TC-1073 / `t4038-diff-combined.sh#9`).
-  - [ ] AC4: `compat_matrix_alignment`, `compat_help_examples_banner`, `compat_command_docs_examples_section`, and both SQLite and pure-Redb nextest suites pass (`ER-13 T-1` due to `src/cli.rs` registration), with `COMPATIBILITY.md`, `docs/commands/mktree.md` (EN + zh-CN), `docs/development/commands/mktree.md`, and `../libra-backend` synced.
+  - [x] AC1: `libra mktree` plumbing subcommand is implemented (reading `ls-tree`-formatted entries `<mode> <type> <object>\t<path>` from stdin, supporting `--missing`, `--batch`, `-z`, C-quoted paths, SHA-1 & SHA-256 via global hash-kind preflight, writing tree object to storage, printing tree OID on stdout) and registered in `src/cli.rs` with `MKTREE_EXAMPLES` and root Command Groups entry (closes `DEFER-DIFF-06`).
+  - [x] AC2: `libra diff --cc --raw <4 trees> <base_tree>` (using trees created by `libra mktree`) emits combined raw lines matching `^::::[^:]` (Body AC #3 TC-1072 / `t4038-diff-combined.sh#7-#8`).
+  - [x] AC3: `libra diff --cc --raw <40 trees> <base_tree>` emits combined raw lines matching `^::::::::::::::::::::::::::::::::::::::::[^:]` (40 colons, Comment #1 TC-1073 / `t4038-diff-combined.sh#9`).
+  - [x] AC4: `compat_matrix_alignment`, `compat_help_examples_banner`, `compat_command_docs_examples_section`, and both SQLite and pure-Redb nextest suites pass (`ER-13 T-1` due to `src/cli.rs` registration), with `COMPATIBILITY.md`, `docs/commands/mktree.md` (EN + zh-CN), `docs/development/commands/mktree.md`, and `../libra-backend` synced.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_test::combined`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_test::combined`
@@ -317,7 +317,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-08] Issue #810: Implement diff-tree -c/--combined-all-paths/-z/funny-names/-C and libra diff-pairs plumbing (#810)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: `DFP-09`
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AD, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: `DFP-09`
 - **基线现状（`bf950be`）**：`DIFF-02` added two-tree `diff-tree -M` in `src/command/diff_plumbing.rs:105-113, 531-550`. Still missing on `bf950be`: (1) `DiffTreeArgs` (`src/command/diff_plumbing.rs:47-123`) has NO `--combined-all-paths`, NO `-z`, and NO `-C`/`--find-copies`/`--find-copies-harder`, and `-c`/`--cc` is only a placeholder; (2) `format_diff_raw` (`src/command/diff/render.rs:696-721`) only prints a single `file.path` for combined entries (no per-parent `all_paths` vector, no C-style quoting for funny names, no merge-commit `-c`/`--cc` parent-list diffing in `diff-tree`); (3) `libra diff-pairs` does NOT exist in `src/cli.rs` or `src/command/` (blocking Comment #3 TC-1078 / `t4070#2`).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body & `DEFER-DIFF-03`: TC-1074 (`t/t4038-diff-combined.sh#21`) `diff-tree -c -M --raw --combined-all-paths HEAD` emitting `::... RR\tfilename-side1c\tfilename-side2c\tfilename-merged`.
@@ -344,11 +344,11 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   4. Register `DiffPairs` in `src/command/mod.rs` and `src/cli.rs` (including hash-kind preflight and root `after_help` Command Groups), add integration tests in `tests/command/diff_plumbing_test.rs` covering `t4038#21/#24/#25` (TC-1074..1076) and `t4070#2` (TC-1078).
   5. Update `COMPATIBILITY.md:261` and add `diff-pairs` row, create `docs/commands/diff-pairs.md`, `docs/commands/zh-CN/diff-pairs.md`, `docs/development/commands/diff-pairs.md`, update `docs/commands/diff-tree.md` (EN + zh-CN), and sync `../libra-backend` (`--only diff-tree diff-pairs`).
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra diff-tree -c -M --raw --combined-all-paths HEAD` computes per-parent diffs (with rename detection) on merge commits and emits `::100644 100644 100644 <oid1> <oid2> <merged> RR\t<path1>\t<path2>\t<merged>` (Body TC-1074 / `t4038-diff-combined.sh#21`, closing `DEFER-DIFF-03`).
-  - [ ] AC2: With funny/special paths containing tabs or control chars, `libra diff-tree -c -M --raw --combined-all-paths HEAD` C-quotes each path (`"file\twith\ttabs"`) per `core.quotePath` (Comment #1 TC-1075 / `t4038#24`), and with `-z` emits NUL-separated unquoted paths (`<head>\0::<modes> <oids> RR\0<path1>\0<path2>\0<merged>\0`, Comment #2 TC-1076 / `t4038#25`).
-  - [ ] AC3: `libra diff-tree` accepts `-C` / `--find-copies` (repeatable: `-C -C` / `--find-copies-harder`) and `-z` and emits Git-exact NUL-terminated raw records for `diff-tree -r -M -C -C -z base new` (reusing DFP-09 copy detection).
-  - [ ] AC4: `libra diff-pairs` plumbing command is implemented and registered in `src/cli.rs` (consuming NUL-separated `diff-tree --raw -z` pairs on stdin and re-rendering `--raw -z`, `-p`, `--stat`, `--numstat`, `--name-only`, `--name-status`), so `libra diff-tree -r -M -C -C -z base new | libra diff-pairs --raw -z` matches byte-for-byte (Comment #3 TC-1078 / `t4070-diff-pairs.sh#2`).
-  - [ ] AC5: `compat_matrix_alignment`, `compat_help_examples_banner`, `compat_command_docs_examples_section`, and both SQLite and pure-Redb nextest suites pass (`ER-13 T-1`), with `COMPATIBILITY.md`, `docs/commands/{diff-tree,diff-pairs}.md` (EN + zh-CN), and `../libra-backend` synced.
+  - [x] AC1: `libra diff-tree -c -M --raw --combined-all-paths HEAD` computes per-parent diffs (with rename detection) on merge commits and emits `::100644 100644 100644 <oid1> <oid2> <merged> RR\t<path1>\t<path2>\t<merged>` (Body TC-1074 / `t4038-diff-combined.sh#21`, closing `DEFER-DIFF-03`).
+  - [x] AC2: With funny/special paths containing tabs or control chars, `libra diff-tree -c -M --raw --combined-all-paths HEAD` C-quotes each path (`"file\twith\ttabs"`) per `core.quotePath` (Comment #1 TC-1075 / `t4038#24`), and with `-z` emits NUL-separated unquoted paths (`<head>\0::<modes> <oids> RR\0<path1>\0<path2>\0<merged>\0`, Comment #2 TC-1076 / `t4038#25`).
+  - [x] AC3: `libra diff-tree` accepts `-C` / `--find-copies` (repeatable: `-C -C` / `--find-copies-harder`) and `-z` and emits Git-exact NUL-terminated raw records for `diff-tree -r -M -C -C -z base new` (reusing DFP-09 copy detection).
+  - [x] AC4: `libra diff-pairs` plumbing command is implemented and registered in `src/cli.rs` (consuming NUL-separated `diff-tree --raw -z` pairs on stdin and re-rendering `--raw -z`, `-p`, `--stat`, `--numstat`, `--name-only`, `--name-status`), so `libra diff-tree -r -M -C -C -z base new | libra diff-pairs --raw -z` matches byte-for-byte (Comment #3 TC-1078 / `t4070-diff-pairs.sh#2`).
+  - [x] AC5: `compat_matrix_alignment`, `compat_help_examples_banner`, `compat_command_docs_examples_section`, and both SQLite and pure-Redb nextest suites pass (`ER-13 T-1`), with `COMPATIBILITY.md`, `docs/commands/{diff-tree,diff-pairs}.md` (EN + zh-CN), and `../libra-backend` synced.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_plumbing_test`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_plumbing_test`
@@ -424,7 +424,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-11] Issue #822: Support FIFO orderfiles and combine-diff -O ordering in libra diff (#822)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AD, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`DIFF-19` implemented `-O <orderfile>` for regular files (`src/command/diff/render.rs:2359-2419`) and `apply_orderfile` (`render.rs:2970-3010`, called at `src/command/diff.rs:1135-1137`). Still broken/unverified on `bf950be`: (1) `read_orderfile` (`src/command/diff/render.rs:2372-2403`) opens with `O_NONBLOCK` and explicitly rejects non-regular files via `if !meta.is_file()` -> `"not a regular file"`, breaking Comment #1 (TC-1143 / `t4056#7/#11` FIFO input); (2) combine-diff `-Oorder_file --name-only HEAD HEAD^ HEAD^2` (Comment #2 TC-1145 / `t4056#16/#17`) has zero test coverage and needs verification that `apply_orderfile` runs on the combined-diff path (including `HEAD^2` resolution).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Comment #1: TC-1143 (`t/t4056-diff-order.sh#7/#11`) `diff -O order_fifo --name-only HEAD^..HEAD` must read orderfile from a FIFO (currently rejected at `src/command/diff/render.rs:2398` as `not a regular file`).
@@ -440,9 +440,9 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   3. Add integration tests in `tests/command/diff_test.rs`: (a) `#[cfg(unix)]` FIFO test spawning a background writer into `mkfifo` + `libra diff -O order_fifo --name-only HEAD^..HEAD` (TC-1143 / `t4056#7/#11`); (b) merge-commit 3-revision test `libra diff -Oorder_file --name-only HEAD HEAD^ HEAD^2` (TC-1145 / `t4056#16/#17`); (c) directory rejection control test.
   4. Update `COMPATIBILITY.md:260` / `docs/commands/diff.md` (EN + zh-CN) if `-O` FIFO caveat was documented, and sync `../libra-backend` (`--only diff`) if docs changed.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: On Unix, `libra diff -O <fifo>` reads orderfile patterns from a named pipe (`mkfifo order_fifo`) up to `MAX_ORDERFILE_BYTES` (16 MiB) without rejecting it as `not a regular file`, while still rejecting directories and sockets (Comment #1 TC-1143 / `t4056-diff-order.sh#7/#11`).
-  - [ ] AC2: `libra diff -Oorder_file --name-only HEAD HEAD^ HEAD^2` applies the orderfile ordering to 3+-revision combine-diff `--name-only` (and `--raw`) output identically to Git (Comment #2 TC-1145 / `t4056-diff-order.sh#16/#17`).
-  - [ ] AC3: Regular file `-O<file>`, `-O /dev/null`, oversized orderfile cap, and `orderfile_option_t4056` remain green across both SQLite and pure-Redb nextest runs.
+  - [x] AC1: On Unix, `libra diff -O <fifo>` reads orderfile patterns from a named pipe (`mkfifo order_fifo`) up to `MAX_ORDERFILE_BYTES` (16 MiB) without rejecting it as `not a regular file`, while still rejecting directories and sockets (Comment #1 TC-1143 / `t4056-diff-order.sh#7/#11`).
+  - [x] AC2: `libra diff -Oorder_file --name-only HEAD HEAD^ HEAD^2` applies the orderfile ordering to 3+-revision combine-diff `--name-only` (and `--raw`) output identically to Git (Comment #2 TC-1145 / `t4056-diff-order.sh#16/#17`).
+  - [x] AC3: Regular file `-O<file>`, `-O /dev/null`, oversized orderfile cap, and `orderfile_option_t4056` remain green across both SQLite and pure-Redb nextest runs.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_test::orderfile`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_test::orderfile`
@@ -532,7 +532,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-15] Issue #841: Complete --color-moved blocks, dimmed-zebra, diff.colorMoved config, and MIN_ALNUM_COUNT rewind (#841)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AD, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`DIFF-39`, `DIFF-40`, and `DIFF-43` implemented `ColorMovedMode::Plain` and `Zebra` with `oldMoved`/`oldMovedAlternative`/`newMoved`/`newMovedAlternative` (`src/command/diff/options.rs:265-281`) and `compute_move_tags_zebra_exact` (`src/command/diff/render.rs:1592-1707`). Still missing on `bf950be`: (1) `resolve_color_moved_mode` (`src/command/diff.rs:6609-6624`) aliases `blocks` and `dimmed-zebra` directly to `Zebra` and never reads `diff.colorMoved` config (`DEFER-DIFF-14`, Comments #1, #2, #4); (2) `DiffColorPalette` lacks `old_moved_dimmed`, `old_moved_alt_dimmed`, `new_moved_dimmed`, `new_moved_alt_dimmed` slots and `MoveTag` lacks dimmed variants; (3) `compute_move_tags_zebra_exact` (`render.rs:1650-1707`) does not rewind on `MIN_ALNUM_COUNT` failure and lacks tests/verification for adjacent blocks and empty-file `--- a/bar` headers (Comments #5-#8 TC-1202..1205 / `t4015#125-#128`).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Comment #1 & `DEFER-DIFF-14`: TC-1194 (`t/t4015-diff-whitespace.sh#113`) `--color-moved=blocks` mode semantics (currently aliased to `Zebra` at `src/command/diff.rs:6619`).
@@ -558,11 +558,11 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   4. Verify existing tracked empty-file diffs (where `bar` existed empty in `HEAD` and gains lines in worktree) emit `<BOLD>--- a/bar<RESET>` (never `--- /dev/null`) and compact `@@ -0,0 +1 @@` headers with proper context `<RESET>` and no trailing blank line (`fix_empty_side_labels` in `src/command/diff/compare.rs:762`).
   5. Add integration tests in `tests/command/diff_test.rs` mirroring `t4015#113` (blocks), `#114` (dimmed-zebra), `#117` (`diff.colorMoved=zebra` + bare `--color-moved`), and `#125-#128` (`MIN_ALNUM_COUNT`, adjacent blocks, rewind, empty-file `bar`), and sync `COMPATIBILITY.md:260`, `docs/commands/diff.md` (EN + zh-CN), and `../libra-backend` (`--only diff`).
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra diff --color-moved=blocks --color` uses non-alternating block moved colors (`color.diff.oldMoved`/`newMoved`), BOLD headers, proper `<RESET>` placement on context lines, and no extra trailing blank line (Comment #1 TC-1194 / `t4015#113`).
-  - [ ] AC2: `libra diff --color-moved=dimmed-zebra --color` honors `color.diff.{old,new}MovedDimmed` and `color.diff.{old,new}MovedAlternativeDimmed` for interior/non-boundary permuted lines per Git's `dimmed-zebra` algorithm (Comment #2 TC-1195 / `t4015#114`).
-  - [ ] AC3: Bare `--color-moved` (and no CLI flag when configured) reads `diff.colorMoved` from config (via storage-agnostic `ConfigKv`), honoring `zebra`/`blocks`/`dimmed-zebra`/`plain`/`no` (Comment #4 TC-1198 / `t4015#117`).
-  - [ ] AC4: `compute_move_tags` enforces `MIN_ALNUM_COUNT` (20) per independent block, treats adjacent blocks as separate for `MIN_ALNUM_COUNT`, rewinds/restarts matching when a greedy block falls below 20 alnums, and renders exact `--- a/bar` vs `--- /dev/null` headers and `@@ -0,0 +1 @@` ranges for empty-to-nonempty files (Comments #5-#8 TC-1202..1205 / `t4015#125-#128`).
-  - [ ] AC5: Both SQLite and pure-Redb nextest runs pass, and `COMPATIBILITY.md:260`, `docs/commands/diff.md` (EN + zh-CN), and `../libra-backend` are synced.
+  - [x] AC1: `libra diff --color-moved=blocks --color` uses non-alternating block moved colors (`color.diff.oldMoved`/`newMoved`), BOLD headers, proper `<RESET>` placement on context lines, and no extra trailing blank line (Comment #1 TC-1194 / `t4015#113`).
+  - [x] AC2: `libra diff --color-moved=dimmed-zebra --color` honors `color.diff.{old,new}MovedDimmed` and `color.diff.{old,new}MovedAlternativeDimmed` for interior/non-boundary permuted lines per Git's `dimmed-zebra` algorithm (Comment #2 TC-1195 / `t4015#114`).
+  - [x] AC3: Bare `--color-moved` (and no CLI flag when configured) reads `diff.colorMoved` from config (via storage-agnostic `ConfigKv`), honoring `zebra`/`blocks`/`dimmed-zebra`/`plain`/`no` (Comment #4 TC-1198 / `t4015#117`).
+  - [x] AC4: `compute_move_tags` enforces `MIN_ALNUM_COUNT` (20) per independent block, treats adjacent blocks as separate for `MIN_ALNUM_COUNT`, rewinds/restarts matching when a greedy block falls below 20 alnums, and renders exact `--- a/bar` vs `--- /dev/null` headers and `@@ -0,0 +1 @@` ranges for empty-to-nonempty files (Comments #5-#8 TC-1202..1205 / `t4015#125-#128`).
+  - [x] AC5: Both SQLite and pure-Redb nextest runs pass, and `COMPATIBILITY.md:260`, `docs/commands/diff.md` (EN + zh-CN), and `../libra-backend` are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_test::color_moved`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_test::color_moved`
@@ -778,7 +778,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-23] Issue #859: Pass live worktree path to GIT_EXTERNAL_DIFF and verify typechange & --output (t4020#5/#6 / #859)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AD, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`DIFF-48` wired `GIT_EXTERNAL_DIFF` for regular-file modifications and `--relative=subdir` (`src/command/diff.rs:7470-7626`, Body TC-1313). Still broken/unverified on `bf950be`: (1) `apply_external_diff` (`src/command/diff.rs:7504-7550`) unconditionally copies worktree files into a `NamedTempFile` and passes `/tmp/.tmp...` as `$5` (`new-file`) instead of the live worktree filename (`file`), breaking Comment #2 (`t4020#5` TC-1336 `cut -d" " -f1,3- <out` which keeps `$5`!); (2) Comment #1 (`t4020#6` TC-1331: typechange `100644` -> `120000` symlink with `GIT_EXTERNAL_DIFF=echo` and `--no-ext-diff`) and Comment #2 (`--output=out` with `GIT_EXTERNAL_DIFF=echo`) have zero tests in `tests/command/diff_test.rs`.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Comment #1: TC-1331 (`t/t4020-diff-external.sh#6`) `GIT_EXTERNAL_DIFF=echo` on typechange diff (`100644` regular file -> `120000` symlink) and `--no-ext-diff` parity not covered by `DIFF-48`.
@@ -795,9 +795,9 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   4. Add integration tests in `tests/command/diff_test.rs` mirroring `t4020-diff-external.sh#5` (TC-1336: `GIT_EXTERNAL_DIFF=echo libra diff --output=out`, empty stdout, `cut -d" " -f1,3-` asserting `$5 == "file"`, `$6 == 40 zeros`, `$7 == "100644"`) and `#[cfg(unix)]` `t4020-diff-external.sh#6` (TC-1331: regular file replaced by symlink `120000` with `GIT_EXTERNAL_DIFF=echo` and `--no-ext-diff`).
   5. Update `COMPATIBILITY.md:260` / `docs/commands/diff.md` if needed, and sync `../libra-backend` (`--only diff`).
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: In `apply_external_diff`, when a side is a live working-tree regular file (not a symlink or missing file), `$5` (`new-file`, or `$2` under `-R`) receives the repo/worktree path (e.g. `file`) rather than a `/tmp/.tmp...` `NamedTempFile` path, matching Git's `prepare_temp_file` (`diff.c`) so `GIT_EXTERNAL_DIFF=echo libra diff --output=out` produces empty stdout and `cut -d" " -f1,3- <out` matches Git byte-for-byte (Comment #2 TC-1336 / `t4020-diff-external.sh#5`).
-  - [ ] AC2: For typechange diffs (`100644` regular file -> `120000` symlink, or vice versa), `GIT_EXTERNAL_DIFF=echo libra diff` invokes the external helper with accurate modes (`100644` and `120000`) and `cut -d" " -f1,3-4,6- <out` matches Git, while `GIT_EXTERNAL_DIFF=echo libra diff --no-ext-diff` disables the helper and matches plain `libra diff` (Comment #1 TC-1331 / `t4020-diff-external.sh#6`).
-  - [ ] AC3: `GIT_EXTERNAL_DIFF` with `--relative=subdir` (Body TC-1313 / `t4045#35`) remains green on both SQLite and pure-Redb.
+  - [x] AC1: In `apply_external_diff`, when a side is a live working-tree regular file (not a symlink or missing file), `$5` (`new-file`, or `$2` under `-R`) receives the repo/worktree path (e.g. `file`) rather than a `/tmp/.tmp...` `NamedTempFile` path, matching Git's `prepare_temp_file` (`diff.c`) so `GIT_EXTERNAL_DIFF=echo libra diff --output=out` produces empty stdout and `cut -d" " -f1,3- <out` matches Git byte-for-byte (Comment #2 TC-1336 / `t4020-diff-external.sh#5`).
+  - [x] AC2: For typechange diffs (`100644` regular file -> `120000` symlink, or vice versa), `GIT_EXTERNAL_DIFF=echo libra diff` invokes the external helper with accurate modes (`100644` and `120000`) and `cut -d" " -f1,3-4,6- <out` matches Git, while `GIT_EXTERNAL_DIFF=echo libra diff --no-ext-diff` disables the helper and matches plain `libra diff` (Comment #1 TC-1331 / `t4020-diff-external.sh#6`).
+  - [x] AC3: `GIT_EXTERNAL_DIFF` with `--relative=subdir` (Body TC-1313 / `t4045#35`) remains green on both SQLite and pure-Redb.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_test::external_diff`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_test::external_diff`

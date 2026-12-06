@@ -4980,3 +4980,788 @@ fn diff_files_no_patch_clears_all_prior_formats_before_patch() {
     assert!(l_raw_raw_s.stdout.is_empty());
     assert_eq!(out_str(&l_raw_raw_sp), expected_patch);
 }
+
+/// DFP-08 AC1 & AC2 (TC-1074 / TC-1075 / TC-1076; `t4038-diff-combined.sh#21/#24/#25`):
+/// `libra diff-tree -c -M --raw --combined-all-paths [-z] HEAD` on merge commits
+/// with both regular and tab-containing funny filenames, plus `--combined-all-paths`
+/// refusal without `-c`/`--cc`.
+#[test]
+fn diff_tree_combined_all_paths_and_funny_names_t4038() {
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> std::process::Output {
+        std::process::Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .expect("spawn git")
+    };
+    let base_body: String = (1..=20).map(|i| format!("line {i:02}\n")).collect();
+    let side1_body = format!("{base_body}side1\n");
+    let side2_body = format!("{base_body}side2\n");
+    let merged_body = format!("{base_body}side1\nside2\n");
+
+    let build_merge_repo = |name_s1: &str, name_s2: &str, name_merged: &str| {
+        let libra_repo = tempfile::tempdir().expect("libra tempdir");
+        let git_repo = tempfile::tempdir().expect("git tempdir");
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        assert!(run_git(gp, &["init", "-q", "-b", "main"]).status.success());
+        assert!(
+            run_git(gp, &["config", "user.name", "Tester"])
+                .status
+                .success()
+        );
+        assert!(
+            run_git(gp, &["config", "user.email", "tester@example.com"])
+                .status
+                .success()
+        );
+
+        // Base commit
+        for root in [lp, gp] {
+            fs::write(root.join("orig"), &base_body).expect("write orig");
+        }
+        assert_cli_success(&run_libra_command(&["add", "orig"], lp), "libra add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
+            "libra commit base",
+        );
+        assert!(run_git(gp, &["add", "orig"]).status.success());
+        assert!(
+            run_git(gp, &["commit", "-q", "-m", "base"])
+                .status
+                .success()
+        );
+
+        // Create side2 branch
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "side2"], lp),
+            "libra switch side2",
+        );
+        assert!(
+            run_git(gp, &["checkout", "-q", "-b", "side2"])
+                .status
+                .success()
+        );
+        for root in [lp, gp] {
+            fs::remove_file(root.join("orig")).expect("rm orig s2");
+            fs::write(root.join(name_s2), &side2_body).expect("write s2");
+        }
+        assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add s2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "side2", "--no-verify"], lp),
+            "libra commit s2",
+        );
+        assert!(run_git(gp, &["add", "-A"]).status.success());
+        assert!(
+            run_git(gp, &["commit", "-q", "-m", "side2"])
+                .status
+                .success()
+        );
+
+        // Back to main for side1
+        assert_cli_success(
+            &run_libra_command(&["switch", "main"], lp),
+            "libra switch main",
+        );
+        assert!(run_git(gp, &["checkout", "-q", "main"]).status.success());
+        for root in [lp, gp] {
+            fs::remove_file(root.join("orig")).expect("rm orig s1");
+            fs::write(root.join(name_s1), &side1_body).expect("write s1");
+        }
+        assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add s1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "side1", "--no-verify"], lp),
+            "libra commit s1",
+        );
+        assert!(run_git(gp, &["add", "-A"]).status.success());
+        assert!(
+            run_git(gp, &["commit", "-q", "-m", "side1"])
+                .status
+                .success()
+        );
+
+        // Build exact 2-parent merge commit via commit-tree + update-ref so
+        // both repos share the exact same merge topology without conflict noise.
+        let p1_l = out_str(&run_libra_command(&["rev-parse", "main"], lp))
+            .trim()
+            .to_string();
+        let p2_l = out_str(&run_libra_command(&["rev-parse", "side2"], lp))
+            .trim()
+            .to_string();
+        let p1_g = out_str(&run_git(gp, &["rev-parse", "main"]))
+            .trim()
+            .to_string();
+        let p2_g = out_str(&run_git(gp, &["rev-parse", "side2"]))
+            .trim()
+            .to_string();
+
+        for root in [lp, gp] {
+            fs::remove_file(root.join(name_s1)).expect("rm s1");
+            fs::write(root.join(name_merged), &merged_body).expect("write merged");
+        }
+        assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add merged");
+        let tree_l = out_str(&run_libra_command(&["write-tree"], lp))
+            .trim()
+            .to_string();
+        let merge_l = out_str(&run_libra_command(
+            &[
+                "commit-tree",
+                &tree_l,
+                "-p",
+                &p1_l,
+                "-p",
+                &p2_l,
+                "-m",
+                "merge",
+            ],
+            lp,
+        ))
+        .trim()
+        .to_string();
+        assert_cli_success(
+            &run_libra_command(&["update-ref", "refs/heads/main", &merge_l], lp),
+            "libra update-ref merge",
+        );
+
+        assert!(run_git(gp, &["add", "-A"]).status.success());
+        let tree_g = out_str(&run_git(gp, &["write-tree"])).trim().to_string();
+        let merge_g = out_str(&run_git(
+            gp,
+            &[
+                "commit-tree",
+                &tree_g,
+                "-p",
+                &p1_g,
+                "-p",
+                &p2_g,
+                "-m",
+                "merge",
+            ],
+        ))
+        .trim()
+        .to_string();
+        assert!(
+            run_git(gp, &["update-ref", "refs/heads/main", &merge_g])
+                .status
+                .success()
+        );
+        (libra_repo, git_repo)
+    };
+
+    // Strip the first commit-id line/field (commit timestamps differ between repos)
+    // and compare the combined raw records byte-for-byte.
+    let tail_after_newline = |bytes: &[u8]| -> Vec<u8> {
+        let pos = bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .expect("commit header LF");
+        bytes[pos + 1..].to_vec()
+    };
+    let tail_after_nul = |bytes: &[u8]| -> Vec<u8> {
+        let pos = bytes
+            .iter()
+            .position(|&b| b == 0)
+            .expect("commit header NUL");
+        bytes[pos + 1..].to_vec()
+    };
+
+    // Case 1 (TC-1074 / t4038#21): normal paths.
+    let (l_repo, g_repo) =
+        build_merge_repo("filename-side1c", "filename-side2c", "filename-merged");
+    let l_out = run_libra_command(
+        &[
+            "diff-tree",
+            "-c",
+            "-M",
+            "--raw",
+            "--combined-all-paths",
+            "HEAD",
+        ],
+        l_repo.path(),
+    );
+    let g_out = run_git(
+        g_repo.path(),
+        &[
+            "diff-tree",
+            "-c",
+            "-M",
+            "--raw",
+            "--combined-all-paths",
+            "HEAD",
+        ],
+    );
+    assert_cli_success(&l_out, "t4038#21");
+    assert!(g_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&tail_after_newline(&l_out.stdout)),
+        String::from_utf8_lossy(&tail_after_newline(&g_out.stdout)),
+        "t4038#21 combined-all-paths record must match Git"
+    );
+    assert!(
+        out_str(&l_out).contains("RR\tfilename-side1c\tfilename-side2c\tfilename-merged\n"),
+        "expected RR all-paths line, got: {}",
+        out_str(&l_out)
+    );
+
+    // `--combined-all-paths` without `-c`/`--cc` must exit 128.
+    let invalid = run_libra_command(
+        &["diff-tree", "--raw", "--combined-all-paths", "HEAD"],
+        l_repo.path(),
+    );
+    assert_eq!(invalid.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("--combined-all-paths makes no sense without -c or --cc")
+    );
+
+    // Case 2 & 3 (TC-1075 / TC-1076 / t4038#24/#25): tab-containing funny filenames,
+    // both C-quoted default and `-z` NUL-separated unquoted.
+    let (l_funny, g_funny) = build_merge_repo("file\tside1", "file\tside2", "file\tmerged");
+    let l_q = run_libra_command(
+        &[
+            "diff-tree",
+            "-c",
+            "-M",
+            "--raw",
+            "--combined-all-paths",
+            "HEAD",
+        ],
+        l_funny.path(),
+    );
+    let g_q = run_git(
+        g_funny.path(),
+        &[
+            "diff-tree",
+            "-c",
+            "-M",
+            "--raw",
+            "--combined-all-paths",
+            "HEAD",
+        ],
+    );
+    assert_cli_success(&l_q, "t4038#24");
+    assert!(g_q.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&tail_after_newline(&l_q.stdout)),
+        String::from_utf8_lossy(&tail_after_newline(&g_q.stdout)),
+        "t4038#24 C-quoted funny names must match Git"
+    );
+
+    let l_z = run_libra_command(
+        &[
+            "diff-tree",
+            "-c",
+            "-M",
+            "--raw",
+            "--combined-all-paths",
+            "-z",
+            "HEAD",
+        ],
+        l_funny.path(),
+    );
+    let g_z = run_git(
+        g_funny.path(),
+        &[
+            "diff-tree",
+            "-c",
+            "-M",
+            "--raw",
+            "--combined-all-paths",
+            "-z",
+            "HEAD",
+        ],
+    );
+    assert_cli_success(&l_z, "t4038#25");
+    assert!(g_z.status.success());
+    assert_eq!(
+        tail_after_nul(&l_z.stdout),
+        tail_after_nul(&g_z.stdout),
+        "t4038#25 -z NUL-separated funny names must match Git byte-for-byte"
+    );
+}
+
+/// PLM-05 (#540): `diff-files` / `diff` skip worktree modifications for entries
+/// marked `CE_VALID` (`update-index --assume-unchanged`) until cleared via
+/// `--no-assume-unchanged`.
+#[test]
+fn plm05_diff_files_skips_assume_unchanged_ce_valid() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    fs::write(root.join("tracked.txt"), "v1\n").expect("write tracked");
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], root), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "seed", "--no-verify"], root),
+        "commit",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--assume-unchanged", "tracked.txt"], root),
+        "mark assume-unchanged",
+    );
+    fs::write(root.join("tracked.txt"), "v2-worktree-only\n").expect("modify tracked");
+
+    let df_hidden = run_libra_command(&["diff-files"], root);
+    assert_cli_success(&df_hidden, "diff-files while assume-unchanged");
+    assert!(
+        String::from_utf8_lossy(&df_hidden.stdout).trim().is_empty(),
+        "diff-files must suppress CE_VALID worktree modification, got:\n{}",
+        String::from_utf8_lossy(&df_hidden.stdout)
+    );
+
+    let diff_hidden = run_libra_command(&["diff", "--name-only"], root);
+    assert_cli_success(&diff_hidden, "diff --name-only while assume-unchanged");
+    assert!(
+        String::from_utf8_lossy(&diff_hidden.stdout)
+            .trim()
+            .is_empty(),
+        "diff must suppress CE_VALID worktree modification, got:\n{}",
+        String::from_utf8_lossy(&diff_hidden.stdout)
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &["update-index", "--no-assume-unchanged", "tracked.txt"],
+            root,
+        ),
+        "clear assume-unchanged",
+    );
+    let df_visible = run_libra_command(&["diff-files", "--name-only"], root);
+    assert_cli_success(&df_visible, "diff-files after clearing assume-unchanged");
+    assert_eq!(
+        String::from_utf8_lossy(&df_visible.stdout).trim(),
+        "tracked.txt"
+    );
+}
+
+/// Combined `diff-tree -c` / `--cc` with `-p`, `--raw -p`, `--stat`,
+/// `--stat -p`, `--name-only`, `--name-status` (including `-z`,
+/// `--combined-all-paths`, `--no-commit-id`, `--full-index`, `--pretty`/`--format`,
+/// `--output`, `--exit-code`, `--quiet`, pathspecs, and `--json`) on a real
+/// merge commit containing:
+/// - conflict resolution differing from both parents (`conflict.txt`),
+/// - non-overlapping changes from each parent (`dense_vs_c.txt`: shown by `-c -p`,
+///   hidden by `--cc -p`),
+/// - trivial 1-parent merge files (`only_p1.txt`, `only_p2.txt`: omitted by combined
+///   patch/raw/name views, while `only_p2.txt` appears in first-parent `--stat`),
+/// - evil-merge addition (`added_in_merge.txt`),
+/// - evil-merge deletion (`del_merge.txt`),
+/// - binary conflict (`bin.dat`).
+#[test]
+fn diff_tree_combined_patch_stat_and_name_formats_match_git() {
+    use std::process::Command;
+
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> Output {
+        Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .output()
+            .expect("spawn /usr/bin/git")
+    };
+
+    let libra_repo = TempDir::new().expect("libra tempdir");
+    let git_repo = TempDir::new().expect("git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    assert!(run_git(gp, &["init", "-q", "-b", "main"]).status.success());
+
+    // Base commit
+    for root in [lp, gp] {
+        fs::write(
+            root.join("conflict.txt"),
+            "line1\nline2\nline3\nline4\nline5\n",
+        )
+        .unwrap();
+        fs::write(root.join("only_p1.txt"), "base\n").unwrap();
+        fs::write(root.join("only_p2.txt"), "base\n").unwrap();
+        fs::write(root.join("del_merge.txt"), "delbase\n").unwrap();
+        fs::write(
+            root.join("dense_vs_c.txt"),
+            "a1\na2\na3\na4\na5\na6\na7\na8\na9\na10\na11\na12\n",
+        )
+        .unwrap();
+        fs::write(root.join("bin.dat"), b"\x00\x01base").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
+        "libra commit base",
+    );
+    assert!(run_git(gp, &["add", "."]).status.success());
+    assert!(
+        run_git(gp, &["commit", "-q", "-m", "base"])
+            .status
+            .success()
+    );
+
+    // Side branch (parent 2)
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], lp),
+        "libra switch -c side",
+    );
+    assert!(
+        run_git(gp, &["checkout", "-q", "-b", "side"])
+            .status
+            .success()
+    );
+    for root in [lp, gp] {
+        fs::write(
+            root.join("conflict.txt"),
+            "line1\nline2-side\nline3\nline4\nline5\n",
+        )
+        .unwrap();
+        fs::write(root.join("only_p2.txt"), "p2-change\n").unwrap();
+        fs::write(root.join("del_merge.txt"), "del-side\n").unwrap();
+        fs::write(
+            root.join("dense_vs_c.txt"),
+            "a1\na2\na3\na4\na5\na6\na7\na8\na9\na10\na11-side\na12\n",
+        )
+        .unwrap();
+        fs::write(root.join("bin.dat"), b"\x00\x02side").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], lp),
+        "libra commit side",
+    );
+    assert!(run_git(gp, &["add", "."]).status.success());
+    assert!(
+        run_git(gp, &["commit", "-q", "-m", "side"])
+            .status
+            .success()
+    );
+
+    // Main branch (parent 1)
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], lp),
+        "libra switch main",
+    );
+    assert!(run_git(gp, &["checkout", "-q", "main"]).status.success());
+    for root in [lp, gp] {
+        fs::write(
+            root.join("conflict.txt"),
+            "line1\nline2-main\nline3\nline4\nline5\n",
+        )
+        .unwrap();
+        fs::write(root.join("only_p1.txt"), "p1-change\n").unwrap();
+        fs::write(root.join("del_merge.txt"), "del-main\n").unwrap();
+        fs::write(
+            root.join("dense_vs_c.txt"),
+            "a1\na2-main\na3\na4\na5\na6\na7\na8\na9\na10\na11\na12\n",
+        )
+        .unwrap();
+        fs::write(root.join("bin.dat"), b"\x00\x03main").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main", "--no-verify"], lp),
+        "libra commit main",
+    );
+    assert!(run_git(gp, &["add", "."]).status.success());
+    assert!(
+        run_git(gp, &["commit", "-q", "-m", "main"])
+            .status
+            .success()
+    );
+
+    let p1_l = rev_parse(&libra_repo, "main");
+    let p2_l = rev_parse(&libra_repo, "side");
+    let p1_g = out_str(&run_git(gp, &["rev-parse", "main"]))
+        .trim()
+        .to_string();
+    let p2_g = out_str(&run_git(gp, &["rev-parse", "side"]))
+        .trim()
+        .to_string();
+
+    // Craft merge tree
+    for root in [lp, gp] {
+        fs::write(
+            root.join("conflict.txt"),
+            "line1\nline2-merged\nline3\nline4\nline5\n",
+        )
+        .unwrap();
+        fs::write(root.join("only_p2.txt"), "p2-change\n").unwrap();
+        fs::remove_file(root.join("del_merge.txt")).unwrap();
+        fs::write(
+            root.join("dense_vs_c.txt"),
+            "a1\na2-main\na3\na4\na5\na6\na7\na8\na9\na10\na11-side\na12\n",
+        )
+        .unwrap();
+        fs::write(root.join("added_in_merge.txt"), "evil merge addition\n").unwrap();
+        fs::write(root.join("bin.dat"), b"\x00\x04merged").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add merge");
+    let tree_l = out_str(&run_libra_command(&["write-tree"], lp))
+        .trim()
+        .to_string();
+    let merge_l = out_str(&run_libra_command(
+        &[
+            "commit-tree",
+            &tree_l,
+            "-p",
+            &p1_l,
+            "-p",
+            &p2_l,
+            "-m",
+            "merge commit",
+        ],
+        lp,
+    ))
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/heads/main", &merge_l], lp),
+        "libra update-ref merge",
+    );
+
+    assert!(run_git(gp, &["add", "-A"]).status.success());
+    let tree_g = out_str(&run_git(gp, &["write-tree"])).trim().to_string();
+    let merge_g = out_str(&run_git(
+        gp,
+        &[
+            "commit-tree",
+            &tree_g,
+            "-p",
+            &p1_g,
+            "-p",
+            &p2_g,
+            "-m",
+            "merge commit",
+        ],
+    ))
+    .trim()
+    .to_string();
+    assert!(
+        run_git(gp, &["update-ref", "refs/heads/main", &merge_g])
+            .status
+            .success()
+    );
+
+    // Strip the commit-id header line (commit timestamps differ between repos)
+    // and normalize optional Git hunk-context trailing text after closing `@@@`.
+    let normalize_hunk_headers = |s: &str| -> String {
+        s.lines()
+            .map(|line| {
+                if let Some(rest) = line.strip_prefix("@@@ ")
+                    && let Some(pos) = rest.find(" @@@")
+                {
+                    return format!("@@@ {} @@@", &rest[..pos]);
+                }
+                line.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + if s.ends_with('\n') { "\n" } else { "" }
+    };
+    let tail_after_lf = |bytes: &[u8]| -> Vec<u8> {
+        let pos = bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .expect("commit header LF");
+        bytes[pos + 1..].to_vec()
+    };
+    let tail_after_nul = |bytes: &[u8]| -> Vec<u8> {
+        let pos = bytes
+            .iter()
+            .position(|&b| b == 0)
+            .expect("commit header NUL");
+        bytes[pos + 1..].to_vec()
+    };
+
+    // 1. Compare `-c -p`, `--cc -p`, `--cc`, `-c --raw -p`, `-c --stat`, `--cc --stat`,
+    //    `-c --stat -p`, `-c --name-only`, `--cc --name-only`, `-c --name-status`,
+    //    `-c --name-status --combined-all-paths`, `-c --full-index -p`, and pathspecs.
+    for args in [
+        &["diff-tree", "-c", "-p", "HEAD"][..],
+        &["diff-tree", "--cc", "-p", "HEAD"][..],
+        &["diff-tree", "--cc", "HEAD"][..],
+        &["diff-tree", "-c", "--raw", "-p", "HEAD"][..],
+        &["diff-tree", "-c", "--stat", "HEAD"][..],
+        &["diff-tree", "--cc", "--stat", "HEAD"][..],
+        &["diff-tree", "-c", "--stat", "-p", "HEAD"][..],
+        &["diff-tree", "-c", "--name-only", "HEAD"][..],
+        &["diff-tree", "--cc", "--name-only", "HEAD"][..],
+        &["diff-tree", "-c", "--name-status", "HEAD"][..],
+        &["diff-tree", "--cc", "--name-status", "HEAD"][..],
+        &[
+            "diff-tree",
+            "-c",
+            "--name-status",
+            "--combined-all-paths",
+            "HEAD",
+        ][..],
+        &["diff-tree", "-c", "--full-index", "-p", "HEAD"][..],
+        &["diff-tree", "-c", "-p", "HEAD", "--", "conflict.txt"][..],
+    ] {
+        let l_out = run_libra_command(args, lp);
+        assert_cli_success(&l_out, &format!("libra {args:?}"));
+        let g_out = run_git(gp, args);
+        assert!(g_out.status.success(), "git {args:?}");
+
+        let l_header = String::from_utf8_lossy(&l_out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert_eq!(l_header, merge_l, "commit id header for {args:?}");
+
+        let l_body =
+            normalize_hunk_headers(&String::from_utf8_lossy(&tail_after_lf(&l_out.stdout)));
+        let g_body =
+            normalize_hunk_headers(&String::from_utf8_lossy(&tail_after_lf(&g_out.stdout)));
+        assert_eq!(
+            l_body, g_body,
+            "libra {args:?} body must match Git 2.56 semantics"
+        );
+    }
+
+    // Verify `--cc -p` hides `dense_vs_c.txt` while `-c -p` shows it.
+    let c_patch = out_str(&run_libra_command(&["diff-tree", "-c", "-p", "HEAD"], lp));
+    let cc_patch = out_str(&run_libra_command(&["diff-tree", "--cc", "-p", "HEAD"], lp));
+    assert!(
+        c_patch.contains("diff --combined dense_vs_c.txt"),
+        "-c -p must include non-overlapping multi-parent file:\n{c_patch}"
+    );
+    assert!(
+        !cc_patch.contains("dense_vs_c.txt"),
+        "--cc -p must hide non-overlapping 1-parent-per-hunk file:\n{cc_patch}"
+    );
+    assert!(
+        !c_patch.contains("only_p1.txt") && !c_patch.contains("only_p2.txt"),
+        "-c -p must hide trivial 1-parent merge files:\n{c_patch}"
+    );
+
+    // 2. `-z` variants for `--name-only` and `--name-status` (+ `--combined-all-paths`).
+    for args in [
+        &["diff-tree", "-c", "--name-only", "-z", "HEAD"][..],
+        &["diff-tree", "-c", "--name-status", "-z", "HEAD"][..],
+        &[
+            "diff-tree",
+            "-c",
+            "--name-status",
+            "--combined-all-paths",
+            "-z",
+            "HEAD",
+        ][..],
+    ] {
+        let l_out = run_libra_command(args, lp);
+        assert_cli_success(&l_out, &format!("libra {args:?}"));
+        let g_out = run_git(gp, args);
+        assert!(g_out.status.success(), "git {args:?}");
+        assert_eq!(
+            tail_after_nul(&l_out.stdout),
+            tail_after_nul(&g_out.stdout),
+            "libra {args:?} must match Git byte-for-byte"
+        );
+    }
+
+    // 3. `--no-commit-id`, `--pretty=oneline`, `--format`, `--output`, `--exit-code`, `--quiet`, `--json`.
+    let no_cid = run_libra_command(&["diff-tree", "-c", "--no-commit-id", "-p", "HEAD"], lp);
+    assert_cli_success(&no_cid, "diff-tree -c --no-commit-id -p");
+    assert!(
+        out_str(&no_cid).starts_with("diff --combined "),
+        "expected no commit id header, got:\n{}",
+        out_str(&no_cid)
+    );
+
+    let oneline_stat = run_libra_command(
+        &["diff-tree", "-c", "--pretty=oneline", "--stat", "HEAD"],
+        lp,
+    );
+    assert_cli_success(&oneline_stat, "diff-tree -c --pretty=oneline --stat");
+    assert!(
+        out_str(&oneline_stat).starts_with(&format!("{merge_l} merge commit\n\n")),
+        "unexpected oneline stat:\n{}",
+        out_str(&oneline_stat)
+    );
+
+    let fmt_names = run_libra_command(
+        &["diff-tree", "-c", "--format=%H %s", "--name-only", "HEAD"],
+        lp,
+    );
+    assert_cli_success(&fmt_names, "diff-tree -c --format=%H %s --name-only");
+    assert!(
+        out_str(&fmt_names).starts_with(&format!("{merge_l} merge commit\n\nadded_in_merge.txt\n")),
+        "unexpected formatted name-only:\n{}",
+        out_str(&fmt_names)
+    );
+
+    let out_file = lp.join("combined.patch");
+    let to_file = run_libra_command(
+        &[
+            "diff-tree",
+            "-c",
+            "-p",
+            "--output",
+            out_file.to_str().unwrap(),
+            "HEAD",
+        ],
+        lp,
+    );
+    assert_cli_success(&to_file, "diff-tree -c -p --output");
+    assert!(to_file.stdout.is_empty());
+    assert_eq!(fs::read_to_string(&out_file).unwrap(), c_patch);
+
+    let exit_code_diff = run_libra_command(&["diff-tree", "-c", "--exit-code", "-p", "HEAD"], lp);
+    assert_eq!(exit_code_diff.status.code(), Some(1));
+    assert!(out_str(&exit_code_diff).contains("diff --combined conflict.txt"));
+
+    let quiet_diff = run_libra_command(&["diff-tree", "-c", "--quiet", "-p", "HEAD"], lp);
+    assert_eq!(quiet_diff.status.code(), Some(1));
+    assert!(quiet_diff.stdout.is_empty());
+
+    let unmatched_exit = run_libra_command(
+        &[
+            "diff-tree",
+            "-c",
+            "--exit-code",
+            "-p",
+            "HEAD",
+            "--",
+            "nonexistent.txt",
+        ],
+        lp,
+    );
+    assert_eq!(unmatched_exit.status.code(), Some(0));
+    assert!(unmatched_exit.stdout.is_empty());
+
+    let json_cc = run_libra_command(&["--json", "diff-tree", "--cc", "-p", "HEAD"], lp);
+    assert_cli_success(&json_cc, "libra --json diff-tree --cc -p");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_cc.stdout).expect("valid combined diff json");
+    let file_paths: Vec<&str> = parsed["data"]["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(
+        file_paths,
+        vec![
+            "added_in_merge.txt",
+            "bin.dat",
+            "conflict.txt",
+            "del_merge.txt"
+        ]
+    );
+}

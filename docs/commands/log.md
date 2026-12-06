@@ -1262,3 +1262,11 @@ flag only affects the human rendering layer.
 ## Pager Precedence (Wave AC `LSD-11`)
 
 - Interactive paging follows Git precedence `GIT_PAGER` > `core.pager` > `PAGER` > default `less`, setting `LESS=FRX` and `LV=-c` when unset and bypassing paging when resolved to `""` or `"cat"`.
+
+## Wave AD Notes (`DFP-15`, `LSD-09`, `LSD-10`, `LSD-14`, `LSD-16`)
+
+- Unified `--color-moved` (`blocks`/`dimmed-zebra`/`zebra`/`plain`, `diff.colorMoved`, `MIN_ALNUM_COUNT=20` rewind) shared across `diff`, `log`, and `show` (`DFP-15`).
+- `--simplify-by-decoration` uses iterative Kahn's topological sort with parent rewriting, pre-limit filtering, and hidden-ref awareness (`LSD-09`).
+- Decoration resolution adds `ReferenceKind::Other` and `Stash`, preserves left-to-right `--clear-decorations` CLI ordering (clearing earlier decoration filters while retaining later ones), and fails closed on invalid `log.initialDecorationSet` values (`LSD-10`).
+- Supports `color.decorate.stash`, `color.decorate.grafted`, canonical SGR ordering, and `refs/stash` + grafted decorations (`LSD-14`).
+- `-L` supports `+count` and `-count` line counts, tree-based EOF and cannot-be-traced checks, plus `--full-diff` with Git's pre-path exit-128 guard when combined with `-L` (`LSD-16`).

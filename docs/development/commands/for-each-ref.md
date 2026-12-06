@@ -81,3 +81,5 @@ flowchart TD
 - 任何行为变更都要先核对实现源码，再同步 `COMPATIBILITY.md`、`docs/commands/<cmd>.md` 和相关测试。
 - 新增 Git 兼容参数时必须明确 tier、错误码、JSON/机器输出契约和回归测试。
 - 若决定发布该命令，最小闭环是：CLI 变体、`src/command/mod.rs` 导出、dispatch、用户文档、兼容矩阵和测试。
+
+- 2026-12-06（Wave AD `RBT-04` / `#556`）：新增 `--include-root-refs`（基于双后端 `list_symbolic_refs` 枚举 `HEAD`、工作树伪引用与已解析的根级符号引用，过滤悬空根级 symref）。

@@ -174,9 +174,9 @@ unsupported 子面。
 
 ### D16：交互式 rebase 和 todo 编辑
 
-- 状态：`rebase -i`/`--edit-todo` 已实现；DEFER-02 项延后。`pick`/`reword`/`edit`/`squash`/`fixup [-C|-c]`/`exec`/`break`/`drop` 与 `--autosquash`（含 `rebase.autosquash`）、`--root`、`--exec`、`--autostash` 组合可用。`-i --update-refs` 为用法错误（129）。`rebase -r`/`--rebase-merges`、`label`/`reset`/`merge`/`update-ref` todo 行仍延后；解析失败时映射为 `LBR-UNSUPPORTED-001`（128，D16）。
-- 原因：#477 交付线性交互式 rebase；merge 拓扑与 `update-ref` 指令仍缺 sequencer 扩展。
-- 重启条件：`--rebase-merges` 与 `update-ref` todo 行另立计划后再开放。
+- 状态：`rebase -i`/`--edit-todo` 及 Wave AD `SAA-08` 的 `rebase -r`/`--rebase-merges[=rebase-cousins|no-rebase-cousins]`（含 `label`/`reset`/`merge` todo 指令、`-s`/`--strategy`、`-X`/`--strategy-option`、`--show-current-patch` 与 `DEFER-SA-08` 签名暂停恢复）已实现；仅余 `-i --update-refs` 与 `update-ref` todo 行（`DEFER-02`）继续延后，`-i --update-refs` 返回用法错误（129）。
+- 原因：`#477` 交付线性交互式 rebase，`SAA-08`（`#780`）补齐 merge 拓扑重放与策略参数；`update-ref` todo 行仍待后续 sequencer 扩展。
+- 重启条件：`update-ref` todo 行另立计划后再开放。
 
 ### D-clean-pathspec：`clean <pathspec>`
 
@@ -266,8 +266,8 @@ D-empty-message 已由 HF-06 实现
 
 以下四项来自 [`docs/development/plan/issues/479.md`](../plan/issues/479.md) 的「非目标与延后项」表，逐项与 [`update-index`](update-index.md)、[`update-ref`](update-ref.md)、[`symbolic-ref`](symbolic-ref.md)、[`diff-files`](diff-files.md) 的未实现表一致；本节的 `DEFER-*` 编号是 #479 计划内的编号，不与 D 系列共用序列。
 
-- **DEFER-01**（部分承接，2026-12-01）`update-index --again` 已由 [`issues/540.md`](../plan/issues/540.md) UX-04 交付（含局部 `HEAD` 树比较、CWD 相对 pathspec 与 fail-closed 诊断）；`update-index --unresolve`（以及 `--again` 短名 `-g`）继续延后，由 #540 的 `DEFER-UX-02` / `DEFER-UX-03` 承接。
-- **DEFER-02** `update-index --assume-unchanged` / `--no-assume-unchanged` 及其在 `status` / `diff` / `add` / `refresh` 中的生效面：index v2 已有 `assume_valid` 位，但生效面横跨多个命令，属独立行为轴。重启条件：用户需求或用例移植，另立计划后再开放。
+- **DEFER-01**（已于 2026-12-06 Wave AD `PLM-05` 收口）`update-index --again` 已由 [`issues/540.md`](../plan/issues/540.md) UX-04 交付，`update-index --unresolve`（含从 resolve-undo 日志或活动合并/sequencer 状态恢复 stage 1/2/3）已由 Wave AD `PLM-05`（`#540`，关闭 `DEFER-UX-03..09`）交付；仅 `--again` 短名 `-g` 保持延后。
+- **DEFER-02**（已于 2026-12-06 Wave AD `PLM-05` 交付）`update-index --assume-unchanged` / `--no-assume-unchanged`（`CE_VALID` 位）及 `--really-refresh` 现已端到端贯通 `update-index`、`refresh`、`ls-files`、`grep`（含 `GAW-09` `grep -L` 排除 `intent-to-add` 与 `assume-unchanged`）、`status` 与 `diff`。保留本条作为历史闭环记录。
 - **DEFER-03**（已撤销，2026-11-01 起生效）`update-index --skip-worktree` / `--no-skip-worktree`：原判断为需要 index v3 扩展标志位，实测已生效——`ls-files -v` 输出 `S`、`status --porcelain` 与 `diff-files` 忽略该路径、`--no-skip-worktree` 可清除。保留本条只作历史判断更正，不再是延后项。
 - **DEFER-04**（已于 2026-12-06 Wave AC `RBT-02` 全量闭环，[`issues/541.md`](../plan/issues/541.md) & [`issues/556.md`](../plan/issues/556.md)）#479 `DEFER-04` 与 `DEFER-UR-01..07` 全部交付：`update-ref` 完整支持 `HEAD`（含 `--no-deref HEAD`、`-d HEAD` 与 unborn `HEAD`）、`refs/heads/*`、`refs/tags/*`（含悬空/畸形但对象存在的 tag ref）、`refs/remotes/<r>/*`、symbolic 与 direct detached `refs/remotes/<r>/HEAD`（含解引用与 `--no-deref` 以及在 `branch`/`show-ref`/`for-each-ref` 中可见）、任意 `refs/*` 命名空间（含 `refs/notes/*` 同步）、worktree 作用域可写伪引用（`ORIG_HEAD`/`CHERRY_PICK_HEAD` 等）以及 `--stdin [-z]` `symref-update`/`symref-create`/`symref-delete`/`symref-verify` 与 C 风格引号解码；`symbolic-ref` 与 `branch` 已完整交付 [`issues/556.md`](../plan/issues/556.md)（`SY-01..SY-14`）。`symbolic-ref` 侧仅余 `DEFER-SY-01..02`（`HEAD` 嵌套符号引用链附着、跨远端/任意目标 `refs/remotes/<r>/HEAD` 写入）。
 
@@ -348,6 +348,7 @@ D-empty-message 已由 HF-06 实现
 | `archive` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `hash-object` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `write-tree` | 拒绝（`LBR-UNSUPPORTED-001`） |
+| `mktree` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `commit-tree` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `read-tree` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `update-index` | 拒绝（`LBR-UNSUPPORTED-001`） |
@@ -368,6 +369,7 @@ D-empty-message 已由 HF-06 实现
 | `diff-tree` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `diff-index` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `diff-files` | 拒绝（`LBR-UNSUPPORTED-001`） |
+| `diff-pairs` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `credential` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `rerere` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `rebase` | 拒绝（`LBR-UNSUPPORTED-001`） |

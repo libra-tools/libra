@@ -161,13 +161,14 @@ pub(crate) fn render_merge_output(result: &MergeOutput, output: &OutputConfig) -
         info_println!(output, "Merge completed.");
     } else if !result.conflicted_paths.is_empty() {
         for report in &result.conflict_kinds {
-            if report.kind != "content" {
+            if !matches!(report.kind.as_str(), "content" | "add/add") {
                 continue;
             }
             info_println!(output, "Auto-merging {}", report.path);
             info_println!(
                 output,
-                "CONFLICT (content): Merge conflict in {}",
+                "CONFLICT ({}): Merge conflict in {}",
+                report.kind,
                 report.path
             );
         }

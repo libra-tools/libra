@@ -360,3 +360,12 @@ SQUASH_MSG 冲突段使用 core.commentChar（单字符，默认 #）。
   - `GIC-18`（#1014）：验证 `t6415#23`（`TC-1931`）目录到符号链接合并场景，保留嵌套普通文件与符号链接且不触发 `ELOOP`。
 
 - 2026-12-06（Wave AC `CSN-06`）：合并提交接入沙箱化 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 优先级、`GIT_EDITOR` 透传、合并编辑器前作用于 `MERGE_MSG` 的原子 `$1` `prepare-commit-msg`，以及对齐 Git 的 `--no-verify`（仍运行 `prepare-commit-msg`）与 `LIBRA_NO_HOOKS=1` 全跳过。
+
+## Wave AD（2026-12-06，`MP2-04` / `MP2-11` / `MP2-12` / `MP2-15` / `MP2-17` / `MP2-18`）
+
+- `MP2-04`（`#981`）：`CONFLICT (add/add)`、`Auto-merging <path>` 与冲突 `--squash` 提示。
+- `MP2-11`（`#1003`）：无参 `merge` 在 unborn 与 born 分支默认上游合并。
+- `MP2-12`（`#1004`）：`--verify-signatures` 区分 `UntrustedMergeSignature` 与 `BadMergeSignature`。
+- `MP2-15`（`#1016`）：rename/directory 干净与冲突 `newfile~HEAD` 处理。
+- `MP2-17`（`#1024`）：传递性与双目录重命名 `CONFLICT (file location)` 及三路冲突保留。
+- `MP2-18`（`#1025`）：多头合并显式两头策略退出 `2` 与多 `-s` 策略回退链。

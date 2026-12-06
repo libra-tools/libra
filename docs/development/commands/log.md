@@ -196,3 +196,11 @@ log --graph keeps topological order across interleaved dates
   - `LSD-20`（#965）：`--since`/`--after` 与 `--until`/`--before` 改为后出现优先，且日期解析新增 RFC 2822、原始 `<ts> <tz>` 与 `@<ts>` 支持。
 
 - 2026-12-06（Wave AC `CSN-10` / `LSD-11`）：① `CSN-10` 新增 `--show-signature`（与 `--no-show-signature` 末次生效，覆盖 `log.showSignature`），人类输出展示 OpenPGP/SSH 验签信息，`--json` 附带结构化 `signature` 对象；② `LSD-11` 分页器对齐 `GIT_PAGER` > `core.pager` > `PAGER` > `less`、默认注入 `LESS=FRX`/`LV=-c` 与 `""`/`"cat"` 绕过。
+
+## Wave AD（2026-12-06，`DFP-15` / `LSD-09` / `LSD-10` / `LSD-14` / `LSD-16`）
+
+- `DFP-15`（`#841`）：统一 `--color-moved`（`blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved`、`MIN_ALNUM_COUNT=20` 回退）。
+- `LSD-09`（`#953`）：`--simplify-by-decoration` 迭代 Kahn 拓扑排序父提交重写、pre-limit 过滤与隐藏引用处理。
+- `LSD-10`（`#954`）：新增 `ReferenceKind::Other`/`Stash`、`--clear-decorations` 从左到右 CLI 顺序与 `log.initialDecorationSet` fail-closed。
+- `LSD-14`（`#959`）：新增 `color.decorate.stash`、`color.decorate.grafted`、规范 SGR 顺序与 `refs/stash`/grafted 装饰。
+- `LSD-16`（`#961`）：`-L` `+count`/`-count`、基于树的 EOF/cannot-be-traced 校验及新增 `--full-diff`（`-L --full-diff` 路径前 exit-128 守卫）。

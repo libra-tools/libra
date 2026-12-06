@@ -89,6 +89,29 @@ impl Drop for IndexTxLock {
     }
 }
 
+/// RAII guard for Git's standard `<index>.lock` file (`O_CREAT | O_EXCL | O_NOFOLLOW`).
+///
+/// Always acquired strictly AFTER [`IndexTxLock`] so Libra's index publisher
+/// coordinates cleanly with concurrent `git` commands (which synchronize on
+/// `.libra/index.lock` / `.git/index.lock`). On drop, only the lock file
+/// created by this guard is removed.
+pub struct GitIndexLockGuard {
+    lock_path: PathBuf,
+}
+
+impl GitIndexLockGuard {
+    /// Returns the `<index>.lock` path guarded by this instance.
+    pub fn path(&self) -> &Path {
+        &self.lock_path
+    }
+}
+
+impl Drop for GitIndexLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = OsString::from(path.as_os_str());
     os.push(suffix);
@@ -98,6 +121,53 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// Lock file path derived from the full index path.
 pub fn lock_path(index_path: &Path) -> PathBuf {
     append_suffix(index_path, ".index-tx.lock")
+}
+
+/// Git-compatible lock file path (`<index>.lock`) derived from the full index path.
+pub fn git_lock_path(index_path: &Path) -> PathBuf {
+    append_suffix(index_path, ".lock")
+}
+
+/// Acquire Git's standard `<index>.lock` atomically without following symlinks.
+///
+/// Callers must already hold [`IndexTxLock`] for `index_path` to preserve the
+/// strict lock hierarchy (`IndexTxLock -> GitIndexLockGuard`).
+pub fn acquire_git_index_lock(index_path: &Path) -> io::Result<GitIndexLockGuard> {
+    let lp = git_lock_path(index_path);
+    if let Some(parent) = lp.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("Unable to create '{}': {err}", lp.display()),
+            )
+        })?;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    match opts.open(&lp) {
+        Ok(file) => {
+            drop(file);
+            Ok(GitIndexLockGuard { lock_path: lp })
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "Unable to create '{}': File exists. Another git process seems to be running in this repository",
+                lp.display()
+            ),
+        )),
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!("Unable to create '{}': {err}", lp.display()),
+        )),
+    }
 }
 
 /// Resolve-undo journal path derived from the full index path.
@@ -412,11 +482,36 @@ fn publish_bytes_locked(
 }
 
 fn publish_bytes_locked_detailed(
-    _lock: &IndexTxLock,
+    lock: &IndexTxLock,
     index_bytes: &[u8],
     index_path: &Path,
     updates: &[PendingResolveUndo],
 ) -> Result<EpochState, LockedPublishError> {
+    let git_lock = acquire_git_index_lock(index_path)
+        .map_err(|err| LockedPublishError::BeforeReplace(GitError::IOError(err)))?;
+    publish_bytes_with_git_lock_locked_detailed(lock, &git_lock, index_bytes, index_path, updates)
+}
+
+fn publish_bytes_with_git_lock_locked_detailed(
+    _lock: &IndexTxLock,
+    git_lock: &GitIndexLockGuard,
+    index_bytes: &[u8],
+    index_path: &Path,
+    updates: &[PendingResolveUndo],
+) -> Result<EpochState, LockedPublishError> {
+    let expected_lock = git_lock_path(index_path);
+    if git_lock.path() != expected_lock {
+        return Err(LockedPublishError::BeforeReplace(GitError::IOError(
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "mismatched Git index lock '{}' for index '{}'",
+                    git_lock.path().display(),
+                    index_path.display()
+                ),
+            ),
+        )));
+    }
     let prev_epoch = read_epoch_state_locked(index_path).map_or(0, |s| s.epoch);
     // Read existing journal to emit warnings for oversized/corrupt files and
     // drop any records belonging to previous epochs in memory.
@@ -534,9 +629,36 @@ pub fn publish_with_resolve_undo_locked_detailed(
     index_path: &Path,
     updates: &[PendingResolveUndo],
 ) -> Result<EpochState, LockedPublishError> {
+    let git_lock = acquire_git_index_lock(index_path)
+        .map_err(|err| LockedPublishError::BeforeReplace(GitError::IOError(err)))?;
+    publish_with_git_lock_locked_detailed(lock, &git_lock, index, index_path, updates)
+}
+
+/// Like [`publish_with_resolve_undo_locked_detailed`], for callers that already
+/// hold both [`IndexTxLock`] and [`GitIndexLockGuard`] (in that strict order)
+/// across a wider verification or transaction boundary.
+pub fn publish_with_git_lock_locked_detailed(
+    lock: &IndexTxLock,
+    git_lock: &GitIndexLockGuard,
+    index: &Index,
+    index_path: &Path,
+    updates: &[PendingResolveUndo],
+) -> Result<EpochState, LockedPublishError> {
     let index_bytes =
         serialize_index_to_bytes(index, index_path).map_err(LockedPublishError::BeforeReplace)?;
-    publish_bytes_locked_detailed(lock, &index_bytes, index_path, updates)
+    publish_bytes_with_git_lock_locked_detailed(lock, git_lock, &index_bytes, index_path, updates)
+}
+
+/// Publish pre-serialized index bytes under already-held [`IndexTxLock`] and
+/// [`GitIndexLockGuard`] guards.
+pub fn publish_raw_bytes_with_git_lock_locked(
+    lock: &IndexTxLock,
+    git_lock: &GitIndexLockGuard,
+    index_bytes: &[u8],
+    index_path: &Path,
+) -> Result<EpochState, GitError> {
+    publish_bytes_with_git_lock_locked_detailed(lock, git_lock, index_bytes, index_path, &[])
+        .map_err(LockedPublishError::into_inner)
 }
 
 /// Publish pre-serialized index bytes to `index_path` under the same epoch lock.
@@ -571,11 +693,25 @@ pub fn write_external_index(
         .map_err(|err| err.error)
 }
 
-/// Remove `index_path` under the same epoch lock, bumping the epoch and
-/// clearing the resolve-undo journal (ADR-I1041-04 item 6). Missing index file
-/// is treated as success.
-pub fn remove_index(index_path: &Path) -> Result<EpochState, GitError> {
-    let lock = acquire_lock(index_path).map_err(GitError::IOError)?;
+/// Remove `index_path` while the caller already holds [`IndexTxLock`] and
+/// [`GitIndexLockGuard`], bumping the epoch and clearing the resolve-undo
+/// journal. Missing index file is treated as success.
+pub fn remove_index_with_git_lock_locked(
+    _lock: &IndexTxLock,
+    git_lock: &GitIndexLockGuard,
+    index_path: &Path,
+) -> Result<EpochState, GitError> {
+    let expected_lock = git_lock_path(index_path);
+    if git_lock.path() != expected_lock {
+        return Err(GitError::IOError(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "mismatched Git index lock '{}' for index '{}'",
+                git_lock.path().display(),
+                index_path.display()
+            ),
+        )));
+    }
     let prev_epoch = read_epoch_state_locked(index_path).map_or(0, |s| s.epoch);
 
     match fs::remove_file(index_path) {
@@ -606,6 +742,150 @@ pub fn remove_index(index_path: &Path) -> Result<EpochState, GitError> {
     crate::utils::atomic_write::write_atomic(&epoch_path(index_path), &epoch_bytes, false)
         .map_err(GitError::IOError)?;
 
+    Ok(next_state)
+}
+
+/// Remove `index_path` while the caller already holds [`IndexTxLock`],
+/// acquiring `<index>.lock`, bumping the epoch, and clearing the resolve-undo
+/// journal. Missing index file is treated as success.
+pub fn remove_index_locked(lock: &IndexTxLock, index_path: &Path) -> Result<EpochState, GitError> {
+    let git_lock = acquire_git_index_lock(index_path).map_err(GitError::IOError)?;
+    remove_index_with_git_lock_locked(lock, &git_lock, index_path)
+}
+
+/// Remove `index_path` under the same epoch lock, bumping the epoch and
+/// clearing the resolve-undo journal (ADR-I1041-04 item 6). Missing index file
+/// is treated as success.
+pub fn remove_index(index_path: &Path) -> Result<EpochState, GitError> {
+    let lock = acquire_lock(index_path).map_err(GitError::IOError)?;
+    let next_state = remove_index_locked(&lock, index_path)?;
     drop(lock);
     Ok(next_state)
+}
+
+/// Maximum index file size accepted by [`load_index_nofollow_bounded`] (512 MiB).
+pub const MAX_INDEX_LOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Failure reasons from [`load_index_nofollow_bounded`] and
+/// [`load_index_from_open_file_bounded`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SafeIndexLoadError {
+    /// Target path is a symbolic link or Windows reparse point.
+    Symlink,
+    /// Target path exists but is not a regular file (e.g. directory or FIFO).
+    NotRegularFile,
+    /// Target file exceeds [`MAX_INDEX_LOAD_BYTES`].
+    TooLarge { limit: u64 },
+    /// Underlying I/O or platform-support failure.
+    Io(String),
+    /// Index parser rejected the file contents.
+    Parse(String),
+}
+
+impl std::fmt::Display for SafeIndexLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Symlink => write!(f, "symbolic-link index file is not supported"),
+            Self::NotRegularFile => write!(f, "index path is not a regular file"),
+            Self::TooLarge { limit } => {
+                write!(f, "index file exceeds maximum size limit ({limit} bytes)")
+            }
+            Self::Io(detail) | Self::Parse(detail) => write!(f, "{detail}"),
+        }
+    }
+}
+
+/// Load a Git index directly from an already-opened regular-file handle without
+/// ever reopening the original path, enforcing [`MAX_INDEX_LOAD_BYTES`].
+pub fn load_index_from_open_file_bounded(file: &mut fs::File) -> Result<Index, SafeIndexLoadError> {
+    let meta = file
+        .metadata()
+        .map_err(|err| SafeIndexLoadError::Io(err.to_string()))?;
+    if !meta.is_file() {
+        return Err(SafeIndexLoadError::NotRegularFile);
+    }
+    if meta.len() > MAX_INDEX_LOAD_BYTES {
+        return Err(SafeIndexLoadError::TooLarge {
+            limit: MAX_INDEX_LOAD_BYTES,
+        });
+    }
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".libra-idx-load-")
+        .tempfile()
+        .map_err(|err| SafeIndexLoadError::Io(err.to_string()))?;
+    let copied = io::copy(
+        &mut file.take(MAX_INDEX_LOAD_BYTES.saturating_add(1)),
+        &mut tmp,
+    )
+    .map_err(|err| SafeIndexLoadError::Io(err.to_string()))?;
+    if copied > MAX_INDEX_LOAD_BYTES {
+        return Err(SafeIndexLoadError::TooLarge {
+            limit: MAX_INDEX_LOAD_BYTES,
+        });
+    }
+    use std::io::Write as _;
+    tmp.flush()
+        .map_err(|err| SafeIndexLoadError::Io(err.to_string()))?;
+
+    Index::load(tmp.path()).map_err(|err| SafeIndexLoadError::Parse(err.to_string()))
+}
+
+/// Open `index_file` without following symbolic links or Windows reparse
+/// points, validate that the opened handle refers to a regular file within
+/// [`MAX_INDEX_LOAD_BYTES`], and parse it without reopening `index_file` by
+/// path. Returns an empty [`Index`] only when `index_file` genuinely does not
+/// exist (`ErrorKind::NotFound`).
+pub fn load_index_nofollow_bounded(index_file: &Path) -> Result<Index, SafeIndexLoadError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(index_file)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Index::new()),
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(SafeIndexLoadError::Symlink);
+            }
+            Err(err) => return Err(SafeIndexLoadError::Io(err.to_string())),
+        };
+        load_index_from_open_file_bounded(&mut file)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let mut file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(index_file)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Index::new()),
+            Err(err) => return Err(SafeIndexLoadError::Io(err.to_string())),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|err| SafeIndexLoadError::Io(err.to_string()))?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(SafeIndexLoadError::Symlink);
+        }
+        load_index_from_open_file_bounded(&mut file)
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = index_file;
+        Err(SafeIndexLoadError::Io(
+            "safe no-follow index loading is unsupported on this platform".to_string(),
+        ))
+    }
 }

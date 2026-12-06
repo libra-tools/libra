@@ -5,7 +5,7 @@
 ## 概要
 
 ```
-libra revert [-n | --no-commit] [-m | --mainline <parent-number>] [-s | --signoff]
+libra revert [-n | --no-commit] [-m | --mainline <parent-number>] [-s | --signoff] [--reference | --no-reference]
              [-e | --edit] [--no-edit] [-X <ours|theirs>] [--cleanup=<mode>]
              [--no-rerere-autoupdate] [--json] [--quiet] <commit>...
 libra revert --continue
@@ -236,3 +236,9 @@ revert 当前把文本冲突保存为 stage-0 blob。整树 reset 收尾前也�
 
 --continue 不会重新提交已在序列外结束的停止项
 冲突标记以「parent of」加缩写提交标注被 revert 的一侧
+
+## Wave AD 补充说明（`SAA-05`）
+
+- 支持 `--reference` / `--no-reference`（末次生效）与 `revert.reference` 配置，使用 Git `reference` 风格（`<abbrev> (<subject>, <date>)`）生成 revert 提交消息而非完整哈希。
+- 发生冲突时写入 `MERGE_MSG` 默认 revert 消息，使冲突后直接执行 `libra commit -a` 可自动沿用默认消息。
+- 支持 `libra revert -` 作为 `@{-1}` 的快捷写法。

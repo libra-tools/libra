@@ -3105,8 +3105,11 @@ async fn collect_reachable_objects_redb(storage: &ClientStorage) -> CliResult<Ha
             &seq.current_oid,
             &mut reachable,
         )?;
-        for line in seq.todo.lines() {
-            walk_strict_oid("sequence_state", "todo", line, &mut reachable)?;
+        // SAA-10: `am` rows store mail source labels in `todo`, not commit OIDs.
+        if seq.kind != "am" {
+            for line in seq.todo.lines() {
+                walk_strict_oid("sequence_state", "todo", line, &mut reachable)?;
+            }
         }
         walk_payload_oids(&seq.payload, storage, boundaries, &mut reachable)?;
     }
@@ -5361,16 +5364,17 @@ async fn collect_sequencer_state_roots<C: sea_orm::ConnectionTrait>(
     //    payload (lenient JSON scan) ─────────────────────────────────────────
     match db
         .query_all_raw(stmt_of(
-            "SELECT worktree_id, head_orig, current_oid, todo, payload FROM sequence_state",
+            "SELECT worktree_id, kind, head_orig, current_oid, todo, payload FROM sequence_state",
         ))
         .await
     {
         Ok(rows) => {
             for row in rows {
-                let head_orig: String = row.try_get_by_index(1).map_err(state_row_error)?;
-                let current_oid: String = row.try_get_by_index(2).map_err(state_row_error)?;
-                let todo: String = row.try_get_by_index(3).map_err(state_row_error)?;
-                let payload: String = row.try_get_by_index(4).map_err(state_row_error)?;
+                let kind: String = row.try_get_by_index(1).map_err(state_row_error)?;
+                let head_orig: String = row.try_get_by_index(2).map_err(state_row_error)?;
+                let current_oid: String = row.try_get_by_index(3).map_err(state_row_error)?;
+                let todo: String = row.try_get_by_index(4).map_err(state_row_error)?;
+                let payload: String = row.try_get_by_index(5).map_err(state_row_error)?;
                 for cell in [&head_orig, &current_oid] {
                     if !is_null_oid(cell) {
                         walk_cell(
@@ -5383,15 +5387,18 @@ async fn collect_sequencer_state_roots<C: sea_orm::ConnectionTrait>(
                         )?;
                     }
                 }
-                for line in todo.lines() {
-                    walk_cell(
-                        "sequence_state",
-                        "todo",
-                        line,
-                        storage,
-                        boundaries,
-                        reachable,
-                    )?;
+                // SAA-10: `am` rows store mail source labels in `todo`, not commit OIDs.
+                if kind != "am" {
+                    for line in todo.lines() {
+                        walk_cell(
+                            "sequence_state",
+                            "todo",
+                            line,
+                            storage,
+                            boundaries,
+                            reachable,
+                        )?;
+                    }
                 }
                 walk_payload_oids(&payload, storage, boundaries, reachable)?;
             }

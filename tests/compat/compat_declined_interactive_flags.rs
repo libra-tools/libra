@@ -175,13 +175,17 @@ fn help_does_not_advertise_declined_flags() {
             );
         }
         // HF-24 / ADR-HF-19 §7: rebase -i/--interactive is a public surface.
+        // SAA-08: rebase -r/--rebase-merges is now supported.
         // CS-15a: commit -i/--include is Git's partial-commit include flag (not
-        // --interactive). add -i remains declined (D15). --rebase-merges stays
-        // declined (D16).
+        // --interactive). add -i remains declined (D15).
         if command == "rebase" {
             assert!(
                 text.contains("--interactive") && text.contains(" -i,"),
                 "rebase --help must advertise -i/--interactive after HF-24"
+            );
+            assert!(
+                text.contains("--rebase-merges") && text.contains(" -r,"),
+                "rebase --help must advertise -r/--rebase-merges after SAA-08"
             );
         } else if command == "commit" {
             assert!(
@@ -202,9 +206,11 @@ fn help_does_not_advertise_declined_flags() {
                 "{command} --help must not advertise -i/--interactive"
             );
         }
-        assert!(
-            !text.contains("--rebase-merges"),
-            "{command} --help must not advertise --rebase-merges"
-        );
+        if command != "rebase" {
+            assert!(
+                !text.contains("--rebase-merges"),
+                "{command} --help must not advertise --rebase-merges"
+            );
+        }
     }
 }

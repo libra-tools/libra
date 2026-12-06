@@ -366,43 +366,61 @@ async fn test_checkout_new_branch_with_dirty_worktree_returns_error() {
     .await
     .expect("initial commit should succeed");
 
-    // Stage a change without committing — working tree is "dirty"
-    test::ensure_file("dirty.txt", Some("uncommitted"));
+    // Second commit modifying `base.txt` so checking out the earlier commit
+    // (`HEAD~1`) conflicts with local uncommitted changes to `base.txt`.
+    test::ensure_file("base.txt", Some("base-v2"));
     add::execute_safe(
-        AddArgs {
-            intent_to_add: false,
-            sparse: false,
-            pathspec: vec!["dirty.txt".into()],
+        AddArgs::try_parse_from(["add", "base.txt"]).unwrap(),
+        &OutputConfig::default(),
+    )
+    .await
+    .expect("add base v2 should succeed");
+    commit::execute_safe(
+        commit::CommitArgs {
+            message: Some("second".into()),
+            file: None,
+            allow_empty: false,
+            conventional: false,
+            no_edit: false,
+            amend: false,
+            signoff: false,
+            disable_pre: true,
             all: false,
-            update: false,
-            refresh: false,
-            verbose: false,
-            force: false,
-            dry_run: false,
-            ignore_errors: false,
-            pathspec_from_file: None,
-            pathspec_file_nul: false,
-            chmod: None,
-            renormalize: false,
-            ignore_missing: false,
-            resolved: false,
-            patch: false,
-            auto_advance: false,
-            no_auto_advance: false,
+            no_verify: false,
+            author: None,
+            ..Default::default()
         },
+        &OutputConfig::default(),
+    )
+    .await
+    .expect("second commit should succeed");
+
+    // Stage an uncommitted change to `base.txt` (which differs between HEAD and HEAD~1).
+    test::ensure_file("base.txt", Some("local-dirty"));
+    add::execute_safe(
+        AddArgs::try_parse_from(["add", "base.txt"]).unwrap(),
         &OutputConfig::default(),
     )
     .await
     .expect("add dirty file should succeed");
 
+    // Same-commit `checkout -b same` preserves dirty changes (Git parity / CSR2-12).
+    checkout::execute_safe(
+        CheckoutArgs::try_parse_from(["checkout", "-b", "same"]).unwrap(),
+        &OutputConfig::default(),
+    )
+    .await
+    .expect("same-commit checkout -b should preserve local changes");
+
+    // Switching to an older commit (`HEAD~1`) that modifies `base.txt` must fail.
     let result = checkout::execute_safe(
-        CheckoutArgs::try_parse_from(["checkout", "-b", "new"]).unwrap(),
+        CheckoutArgs::try_parse_from(["checkout", "-b", "new", "HEAD~1"]).unwrap(),
         &OutputConfig::default(),
     )
     .await;
     assert!(
         result.is_err(),
-        "checkout should fail when worktree is dirty"
+        "checkout -b to conflicting commit should fail when worktree is dirty"
     );
     let err = result.unwrap_err();
     assert!(
@@ -11687,4 +11705,405 @@ fn checkout_b_threedot_caret_and_tag_startpoints_tc0403_tc2284_tc2318() {
     );
     assert_eq!(csr_libra_rev_parse(&lp, "HEAD"), l_t1);
     assert_eq!(csr_git_rev_parse(&gp, "HEAD"), g_t1);
+}
+
+#[test]
+fn rbt04_checkout_without_refs_heads_prefix_tc0347() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "branch1"], root),
+        "checkout -b branch1",
+    );
+    std::fs::write(root.join("b1.txt"), "branch1\n").expect("write b1");
+    assert_cli_success(&run_libra_command(&["add", "b1.txt"], root), "add b1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "branch1 commit", "--no-verify"], root),
+        "commit b1",
+    );
+    let b1_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/remotes/origin/branch1", &b1_oid],
+            root,
+        ),
+        "seed origin/branch1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/custom_branch", &b1_oid], root),
+        "seed refs/custom_branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], root),
+        "checkout main",
+    );
+    let main_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    // 1. t2018#2: `refs/heads/a-branch -> refs/remotes/origin/branch1`, repeated `checkout -f a-branch`.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/a-branch",
+                "refs/remotes/origin/branch1",
+            ],
+            root,
+        ),
+        "symbolic-ref a-branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "a-branch"], root),
+        "1st checkout -f a-branch",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        b1_oid
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "a-branch"], root),
+        "2nd checkout -f a-branch",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        b1_oid
+    );
+
+    // 2. Multi-hop symbolic branch chain: `refs/heads/chained -> refs/heads/a-branch -> refs/remotes/origin/branch1`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], root),
+        "back to main",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/chained", "refs/heads/a-branch"],
+            root,
+        ),
+        "symbolic-ref chained",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "chained"], root),
+        "checkout -f chained",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        b1_oid
+    );
+
+    // 3. Direct ref without `refs/heads/` prefix: `checkout custom_branch` and `checkout refs/custom_branch`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], root),
+        "return to main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "custom_branch"], root),
+        "checkout custom_branch (refs/custom_branch)",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        b1_oid
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], root),
+        "return to main before refs/custom_branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "refs/custom_branch"], root),
+        "checkout refs/custom_branch",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        b1_oid
+    );
+
+    // 4. Non-`refs/heads/*` HEAD (`symbolic-ref HEAD refs/custom_branch`), then `checkout main` and `checkout -b from-nonheads`.
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "HEAD", "refs/custom_branch"], root),
+        "symbolic-ref HEAD refs/custom_branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "from-nonheads"], root),
+        "checkout -b from-nonheads from non-heads HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        b1_oid
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "HEAD", "refs/custom_branch"], root),
+        "re-point HEAD to refs/custom_branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], root),
+        "checkout main from non-heads HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        main_oid
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], root).stdout).trim(),
+        "refs/heads/main"
+    );
+
+    // 5. Unborn non-`refs/heads/*` HEAD (`symbolic-ref HEAD refs/missing`), then `checkout -f main`.
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "HEAD", "refs/missing"], root),
+        "symbolic-ref HEAD refs/missing",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "main"], root),
+        "checkout -f main from unborn non-heads HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], root).stdout).trim(),
+        "refs/heads/main"
+    );
+}
+
+#[test]
+fn rbt08_checkout_b_and_big_b_expand_prior_tc0391() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Switch main -> branch1 -> branch2 so @{-1} == branch1.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "branch1"], root),
+        "checkout -b branch1",
+    );
+    std::fs::write(root.join("f1.txt"), "1\n").expect("write f1");
+    assert_cli_success(&run_libra_command(&["add", "f1.txt"], root), "add f1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], root),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "branch2"], root),
+        "checkout -b branch2",
+    );
+    std::fs::write(root.join("f2.txt"), "2\n").expect("write f2");
+    assert_cli_success(&run_libra_command(&["add", "f2.txt"], root), "add f2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+    let c2_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    // 1. TC-0391 (t2018#11): `checkout -b @{-1}` expands `@{-1}` to `branch1`
+    // and fails with exit 128 + `a branch named 'branch1' already exists`.
+    let dup = run_libra_command(&["checkout", "-b", "@{-1}"], root);
+    assert_eq!(
+        dup.status.code(),
+        Some(128),
+        "expected exit 128, stderr={}",
+        String::from_utf8_lossy(&dup.stderr)
+    );
+    let dup_stderr = String::from_utf8_lossy(&dup.stderr);
+    assert!(
+        dup_stderr.contains("a branch named 'branch1' already exists"),
+        "expected already-exists for branch1, got: {dup_stderr}"
+    );
+
+    // 2. `checkout -B @{-1}` resets `branch1` to HEAD (c2) and switches to it.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "@{-1}"], root),
+        "checkout -B @{-1}",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "--short", "HEAD"], root).stdout
+        )
+        .trim(),
+        "branch1"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "branch1"], root).stdout).trim(),
+        c2_oid
+    );
+
+    // 3. Delete prior branch `branch2` (now @{-1}) and recreate via `checkout -b @{-1}`.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "branch2"], root),
+        "delete branch2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "@{-1}"], root),
+        "checkout -b @{-1} recreates deleted branch2",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "--short", "HEAD"], root).stdout
+        )
+        .trim(),
+        "branch2"
+    );
+
+    // 4. Unresolvable `@{-99}` fails with invalid branch name diagnostic.
+    let bad = run_libra_command(&["checkout", "-b", "@{-99}"], root);
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("'@{-99}' is not a valid branch name"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
+/// CSR2-13 (#724 / TC-0411 / TC-0416 / TC-0417): custom `remote.<name>.fetch`
+/// DWIM refspecs resolve `baz` (`refs/remotes/other_b/*`), `spam`
+/// (`refs/remotes/extra_dir/repo_c/extra_dir/*`), and `eggs` (`refs/repo_d/*`)
+/// and record `branch.<name>.remote` + `branch.<name>.merge = refs/heads/<name>`.
+#[test]
+fn checkout_dwim_custom_refspec_tc0411_tc0416_tc0417() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    for (remote, refspec, tracking_ref) in [
+        (
+            "repo_b",
+            "+refs/heads/*:refs/remotes/other_b/*",
+            "refs/remotes/other_b/baz",
+        ),
+        (
+            "repo_c",
+            "+refs/heads/*:refs/remotes/extra_dir/repo_c/extra_dir/*",
+            "refs/remotes/extra_dir/repo_c/extra_dir/spam",
+        ),
+        ("repo_d", "+refs/heads/*:refs/repo_d/*", "refs/repo_d/eggs"),
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["remote", "add", remote, "/nonexistent"], root),
+            "remote add",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "set", &format!("remote.{remote}.fetch"), refspec],
+                root,
+            ),
+            "set custom fetch refspec",
+        );
+        assert_cli_success(
+            &run_libra_command(&["update-ref", tracking_ref, &oid], root),
+            "seed custom tracking ref",
+        );
+    }
+
+    for (branch_name, expected_remote) in
+        [("baz", "repo_b"), ("spam", "repo_c"), ("eggs", "repo_d")]
+    {
+        assert_cli_success(
+            &run_libra_command(&["checkout", branch_name], root),
+            &format!("checkout {branch_name}"),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_libra_command(&["symbolic-ref", "--short", "HEAD"], root).stdout
+            )
+            .trim(),
+            branch_name
+        );
+        assert_eq!(
+            csr_libra_config_get(root, &format!("branch.{branch_name}.remote")).as_deref(),
+            Some(expected_remote),
+            "branch.{branch_name}.remote mismatch"
+        );
+        assert_eq!(
+            csr_libra_config_get(root, &format!("branch.{branch_name}.merge")).as_deref(),
+            Some(format!("refs/heads/{branch_name}").as_str()),
+            "branch.{branch_name}.merge mismatch"
+        );
+    }
+}
+
+/// CSR2-13 (#724 / TC-0420): when a same-named file `spam` exists alongside a
+/// custom-refspec tracking branch `spam`, `checkout spam` (without `--`) fails
+/// with exit 128 disambiguation error, whereas `checkout spam --` (via the
+/// explicit double-dash sentinel) creates the tracking branch `spam`.
+#[test]
+fn checkout_branch_double_dash_tc0420() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "repo_c", "/nonexistent"], root),
+        "remote add repo_c",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "remote.repo_c.fetch",
+                "+refs/heads/*:refs/remotes/extra_dir/repo_c/extra_dir/*",
+            ],
+            root,
+        ),
+        "set repo_c fetch refspec",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-ref",
+                "refs/remotes/extra_dir/repo_c/extra_dir/spam",
+                &oid,
+            ],
+            root,
+        ),
+        "seed custom spam tracking ref",
+    );
+
+    // Create untracked local file `spam` colliding with tracking branch `spam`.
+    fs::write(root.join("spam"), "local-file-content\n").expect("write spam file");
+
+    let ambig = run_libra_command(&["checkout", "spam"], root);
+    assert_eq!(
+        ambig.status.code(),
+        Some(128),
+        "checkout spam without -- must fail with exit 128, stderr={}",
+        String::from_utf8_lossy(&ambig.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ambig.stderr)
+            .contains("'spam' could be both a local file and a tracking branch"),
+        "expected ambiguity diagnostic, got:\n{}",
+        String::from_utf8_lossy(&ambig.stderr)
+    );
+
+    // Explicit `--` disambiguates `spam` as a branch via `src/cli.rs`'s
+    // `rewrite_checkout_pathspec_separator_args` hook.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "spam", "--"], root),
+        "checkout spam --",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "--short", "HEAD"], root).stdout
+        )
+        .trim(),
+        "spam"
+    );
+    assert_eq!(
+        csr_libra_config_get(root, "branch.spam.remote").as_deref(),
+        Some("repo_c")
+    );
+    assert_eq!(
+        csr_libra_config_get(root, "branch.spam.merge").as_deref(),
+        Some("refs/heads/spam")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("spam")).expect("read local spam file"),
+        "local-file-content\n",
+        "untracked local file must remain intact"
+    );
 }

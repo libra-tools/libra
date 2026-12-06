@@ -282,7 +282,8 @@ async fn test_basic_cherry_pick() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -389,7 +390,8 @@ async fn test_basic_cherry_pick() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -546,7 +548,8 @@ async fn test_cherry_pick_with_commit() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -606,7 +609,8 @@ async fn test_cherry_pick_with_commit() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -715,7 +719,8 @@ async fn test_cherry_pick_multiple_commits() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -815,7 +820,8 @@ async fn test_cherry_pick_multiple_commits() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1089,7 +1095,8 @@ async fn test_cherry_pick_sha256_hash_handling() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1146,7 +1153,8 @@ async fn test_cherry_pick_sha256_hash_handling() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1373,7 +1381,7 @@ fn cherry_pick_cleanup_survives_conflict_resume() {
         run_libra_command(&["cherry-pick", "--cleanup=strip", &oid], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "pick conflicts"
     );
 
@@ -1904,7 +1912,7 @@ fn cherry_pick_conflict_honors_diff3_style() {
         "set conflictStyle",
     );
     let out = run_libra_command(&["cherry-pick", &feat], p);
-    assert_eq!(out.status.code(), Some(128), "conflict exit");
+    assert_eq!(out.status.code(), Some(1), "conflict exit");
     let body = std::fs::read_to_string(p.join("shared.txt")).unwrap();
     assert!(
         body.contains(&format!("||||||| parent of {pick}\nbase\n=======\n")),
@@ -1924,7 +1932,7 @@ fn cherry_pick_conflict_honors_zdiff3_style() {
         "set conflictStyle",
     );
     let out = run_libra_command(&["cherry-pick", &feat], p);
-    assert_eq!(out.status.code(), Some(128), "conflict exit");
+    assert_eq!(out.status.code(), Some(1), "conflict exit");
     let body = std::fs::read_to_string(p.join("shared.txt")).unwrap();
     let pick = cherry_pick_subject_label(&feat, "feature edit");
     assert!(
@@ -2028,14 +2036,14 @@ fn cherry_pick_invalid_conflict_style_does_not_block_clean_content_merge() {
     );
 }
 
-/// A conflict exits 128/LBR-CONFLICT-001, writes worktree markers, and persists
+/// A conflict exits 1/LBR-CONFLICT-001, writes worktree markers, and persists
 /// resumable state (proven by a follow-up new pick being blocked).
 #[test]
 fn cherry_pick_conflict_persists_state() {
     let (repo, feat) = conflict_repo();
     let p = repo.path();
     let out = run_libra_command(&["cherry-pick", &feat], p);
-    assert_eq!(out.status.code(), Some(128), "conflict exit");
+    assert_eq!(out.status.code(), Some(1), "conflict exit");
     let (_h, report) = parse_cli_error_stderr(&out.stderr);
     assert_eq!(report.error_code, "LBR-CONFLICT-001");
     let body = std::fs::read_to_string(p.join("shared.txt")).unwrap();
@@ -2059,7 +2067,7 @@ fn cherry_pick_rerere_autoupdate_flags_override_configured_staging() {
     // Seed the reusable resolution cache, then abandon the first sequence.
     assert_eq!(
         run_libra_command(&["cherry-pick", &feat], p).status.code(),
-        Some(128),
+        Some(1),
         "first pick conflicts"
     );
     fs::write(p.join("shared.txt"), "resolved\n").expect("write resolution");
@@ -2077,7 +2085,7 @@ fn cherry_pick_rerere_autoupdate_flags_override_configured_staging() {
         run_libra_command(&["cherry-pick", "--no-rerere-autoupdate", &feat], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "explicit off still stops on the replayed conflict"
     );
     assert_eq!(
@@ -2101,7 +2109,7 @@ fn cherry_pick_rerere_autoupdate_flags_override_configured_staging() {
         run_libra_command(&["cherry-pick", "--rerere-autoupdate", &feat], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "explicit on still reports the replayed conflict"
     );
     assert_eq!(
@@ -2129,7 +2137,7 @@ fn cherry_pick_rerere_autoupdate_off_survives_conflict_resume() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "f1 seed conflict"
     );
     fs::write(p.join("first.txt"), "resolved first\n").unwrap();
@@ -2142,7 +2150,7 @@ fn cherry_pick_rerere_autoupdate_off_survives_conflict_resume() {
         run_libra_command(&["cherry-pick", "--continue"], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "f2 seed conflict"
     );
     fs::write(p.join("second.txt"), "resolved second\n").unwrap();
@@ -2160,7 +2168,7 @@ fn cherry_pick_rerere_autoupdate_off_survives_conflict_resume() {
         run_libra_command(&["cherry-pick", "--no-rerere-autoupdate", &f1, &f2], p,)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "f1 replay stops unstaged"
     );
     assert_cli_success(
@@ -2174,7 +2182,7 @@ fn cherry_pick_rerere_autoupdate_off_survives_conflict_resume() {
         run_libra_command(&["cherry-pick", "--continue"], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "f2 replay stops after continue"
     );
     assert_eq!(
@@ -2194,7 +2202,7 @@ fn cherry_pick_in_progress_blocks_merge() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["cherry-pick", &feat], p).status.code(),
-        Some(128)
+        Some(1)
     );
     let out = run_libra_command(&["merge", "feature"], p);
     let (_h, report) = parse_cli_error_stderr(&out.stderr);
@@ -2208,7 +2216,7 @@ fn cherry_pick_in_progress_blocks_rebase() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["cherry-pick", &feat], p).status.code(),
-        Some(128)
+        Some(1)
     );
     let out = run_libra_command(&["rebase", "feature"], p);
     let (_h, report) = parse_cli_error_stderr(&out.stderr);
@@ -2223,7 +2231,7 @@ fn cherry_pick_abort_restores_head() {
     let head_before = cp_rev_parse(p, "HEAD");
     assert_eq!(
         run_libra_command(&["cherry-pick", &feat], p).status.code(),
-        Some(128)
+        Some(1)
     );
     assert_cli_success(&run_libra_command(&["cherry-pick", "--abort"], p), "abort");
     assert_eq!(cp_rev_parse(p, "HEAD"), head_before, "HEAD restored");
@@ -2245,7 +2253,7 @@ fn cherry_pick_quit_clears_state_keeps_worktree() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["cherry-pick", &feat], p).status.code(),
-        Some(128)
+        Some(1)
     );
     assert_cli_success(&run_libra_command(&["cherry-pick", "--quit"], p), "quit");
     // Worktree still has the conflict markers.
@@ -2267,7 +2275,7 @@ fn cherry_pick_continue_requires_resolved_index() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["cherry-pick", &feat], p).status.code(),
-        Some(128)
+        Some(1)
     );
     // Do NOT resolve/add; continue must refuse.
     let out = run_libra_command(&["cherry-pick", "--continue"], p);
@@ -2286,7 +2294,7 @@ fn cherry_pick_continue_resumes_sequence() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "f1 conflicts"
     );
     // Resolve the conflict and stage it.
@@ -2320,7 +2328,7 @@ fn cherry_pick_skip_advances() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128)
+        Some(1)
     );
     assert_cli_success(&run_libra_command(&["cherry-pick", "--skip"], p), "skip");
     // f1 dropped (shared.txt stays main side), f2 applied.
@@ -2379,7 +2387,7 @@ fn cherry_pick_no_commit_sequence_conflict_does_not_persist_state() {
     let (repo, f1, f2) = conflict_sequence_repo();
     let p = repo.path();
     let out = run_libra_command(&["cherry-pick", "-n", &f1, &f2], p);
-    assert_eq!(out.status.code(), Some(128), "no-commit conflict");
+    assert_eq!(out.status.code(), Some(1), "no-commit conflict");
     let (_h, report) = parse_cli_error_stderr(&out.stderr);
     assert_eq!(report.error_code, "LBR-CONFLICT-001");
     // No resumable state: --continue reports nothing in progress.
@@ -2395,7 +2403,7 @@ fn cherry_pick_continue_on_wrong_branch_rejected() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["cherry-pick", &feat], p).status.code(),
-        Some(128)
+        Some(1)
     );
     // Move off the sequence branch. Discard the dirty conflict worktree first
     // (`reset --hard` leaves the cherry_pick_state row intact), then switch.
@@ -2422,7 +2430,7 @@ async fn cherry_pick_malformed_todo_oid_errors_not_panics() {
         run_libra_command(&["cherry-pick", &f1, &f2], &p)
             .status
             .code(),
-        Some(128)
+        Some(1)
     );
     // Corrupt the persisted todo OID directly in the repo store.
     let store = open_git_state_store_read_write(&p.join(".libra"))
@@ -2692,7 +2700,7 @@ fn cherry_pick_continue_retains_gpg_sign() {
         run_libra_command(&["cherry-pick", "-S", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "f1 conflicts"
     );
     std::fs::write(p.join("shared.txt"), "resolved\n").unwrap();
@@ -2776,7 +2784,7 @@ fn cherry_pick_resume_nonconflict_error_keeps_accurate_state() {
         run_libra_command(&["cherry-pick", &f1, &f2, &f3], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "f1 conflicts"
     );
     // Resolve f1 + continue → f2 applies cleanly, f3 hard-errors (empty commit).
@@ -2955,7 +2963,7 @@ fn cherry_pick_empty_drop_survives_conflict_resume() {
         run_libra_command(&["cherry-pick", "--empty=drop", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "f1 conflicts"
     );
 
@@ -3019,7 +3027,7 @@ fn cherry_pick_conflict_is_line_level() {
     );
 
     let out = run_libra_command(&["cherry-pick", &feat], p);
-    assert_eq!(out.status.code(), Some(128), "conflict exits 128");
+    assert_eq!(out.status.code(), Some(1), "conflict exits 1");
     let body = std::fs::read_to_string(p.join("shared.txt")).unwrap();
 
     // Shared context is OUTSIDE the conflict region (line-level, like Git).
@@ -3064,7 +3072,7 @@ fn cherry_pick_in_progress_blocks_other_sequences() {
         run_libra_command(&["cherry-pick", &f1, &f2], &p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "cherry-pick conflicts and pauses"
     );
     // A NEW sequence of a DIFFERENT kind is refused, naming the blocking op.
@@ -3249,7 +3257,7 @@ fn unmerged_index_repo() -> (tempfile::TempDir, String, String) {
 
     // U5: the single-commit `-n` conflict is terminal and points at `libra add`.
     let stop = run_libra_command(&["cherry-pick", "-n", &feat], p);
-    assert_eq!(stop.status.code(), Some(128), "no-commit conflict exit");
+    assert_eq!(stop.status.code(), Some(1), "no-commit conflict exit");
     let (human, report) = parse_cli_error_stderr(&stop.stderr);
     assert_eq!(report.error_code, "LBR-CONFLICT-001");
     assert!(!human.contains("multi-commit"), "U5 wording: {human}");
@@ -3447,7 +3455,7 @@ fn test_cherry_pick_untracked_overwrite_on_ff_and_sequences() {
             run_libra_command(&["cherry-pick", &f1, &f2], p)
                 .status
                 .code(),
-            Some(128),
+            Some(1),
             "{row} setup"
         );
         std::fs::write(p.join("extra.txt"), "mine\n").unwrap();
@@ -3652,7 +3660,7 @@ fn test_cherry_pick_interrupted_after_head_move_does_not_replay() {
         run_libra_command(&["cherry-pick", "--empty=keep", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "U16 conflict"
     );
     std::fs::write(p.join("shared.txt"), "resolved\n").unwrap();
@@ -3820,7 +3828,7 @@ fn test_cherry_pick_sequence_survives_interruption_matrix() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "X3 conflict"
     );
     let before = log_subjects(p);
@@ -3861,7 +3869,7 @@ fn test_cherry_pick_sequence_survives_interruption_matrix() {
         run_libra_command(&["cherry-pick", &f2, &f1], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "X4: f2 lands, then f1 conflicts"
     );
     assert_ne!(
@@ -3950,7 +3958,7 @@ fn test_cherry_pick_sequence_state_edge_cases() {
             run_libra_command(&["cherry-pick", &f1, &f2], p)
                 .status
                 .code(),
-            Some(128),
+            Some(1),
             "X5 {verb} conflict"
         );
         set_sequence_payload(p, r#"{"signoff":false}"#);
@@ -3989,7 +3997,7 @@ fn test_cherry_pick_sequence_state_edge_cases() {
             run_libra_command(&["cherry-pick", &f1, &f2], p)
                 .status
                 .code(),
-            Some(128),
+            Some(1),
             "X5 corrupt conflict"
         );
         set_sequence_payload(p, "not json");
@@ -4012,7 +4020,7 @@ fn test_cherry_pick_sequence_state_edge_cases() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "X5 marked conflict"
     );
     run_interrupted_after_control_reset(&["cherry-pick", "--abort"], p);
@@ -4079,7 +4087,7 @@ fn test_cherry_pick_sequence_state_edge_cases() {
         run_libra_command(&["cherry-pick", "--empty=drop", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "X6 resume conflict"
     );
     std::fs::write(p.join("shared.txt"), "resolved\n").unwrap();
@@ -4263,7 +4271,7 @@ fn test_reset_keeps_multi_pick_sequence() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "S7a multi pick conflicts"
     );
     assert_cli_success(
@@ -4329,7 +4337,7 @@ fn test_cherry_pick_inconsistent_conclusion_marker_fails_closed() {
             let p = repo.path();
             assert_eq!(
                 run_libra_command(&["cherry-pick", &f1], p).status.code(),
-                Some(128),
+                Some(1),
                 "{verb} {payload}: the pick conflicts"
             );
             set_sequence_payload(p, payload);
@@ -4373,7 +4381,7 @@ fn test_reset_warns_when_the_stopped_sequence_payload_is_unreadable() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "the multi-commit pick conflicts"
     );
     set_sequence_payload(p, "{not json");
@@ -4419,7 +4427,7 @@ fn test_commit_concludes_stopped_pick_matrix() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["cherry-pick", &f1], p).status.code(),
-        Some(128),
+        Some(1),
         "S3 pick conflicts"
     );
     resolve_shared_and_commit(p, "resolved pick");
@@ -4440,7 +4448,7 @@ fn test_commit_concludes_stopped_pick_matrix() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "S7b multi pick conflicts"
     );
     resolve_shared_and_commit(p, "resolved stop");
@@ -4473,7 +4481,7 @@ fn test_commit_concludes_stopped_pick_matrix() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["cherry-pick", &f1], p).status.code(),
-        Some(128),
+        Some(1),
         "S9b pick conflicts"
     );
     let before = repo_table_rows(p, "sequence_state");
@@ -4503,7 +4511,7 @@ fn test_continue_after_external_conclusion_skips_stopped_pick_matrix() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "C1 pick conflicts"
     );
     assert_cli_success(&run_libra_command(&["reset", "--hard"], p), "C1 reset");
@@ -4533,7 +4541,7 @@ fn test_continue_after_external_conclusion_skips_stopped_pick_matrix() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "C2 pick conflicts"
     );
     resolve_shared_and_commit(p, "resolved");
@@ -4560,7 +4568,7 @@ fn test_continue_after_external_conclusion_skips_stopped_pick_matrix() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "C4 pick conflicts"
     );
     assert_cli_success(&run_libra_command(&["reset", "--hard"], p), "C4 reset");
@@ -4591,7 +4599,7 @@ fn test_continue_after_external_conclusion_skips_stopped_pick_matrix() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "C5 pick conflicts"
     );
     std::fs::write(p.join("shared.txt"), "resolved\n").unwrap();
@@ -4613,7 +4621,7 @@ fn test_continue_after_external_conclusion_skips_stopped_pick_matrix() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "C6a pick conflicts"
     );
     assert_cli_success(&run_libra_command(&["reset", "--hard"], p), "C6a reset");
@@ -4633,7 +4641,7 @@ fn test_continue_after_external_conclusion_skips_stopped_pick_matrix() {
         run_libra_command(&["cherry-pick", &f1, &f2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "C6b pick conflicts"
     );
     assert_cli_success(&run_libra_command(&["reset", "--hard"], p), "C6b reset");
@@ -4655,7 +4663,7 @@ fn test_cherry_pick_conflict_label_includes_subject() {
     let parent = format!("parent of {pick}");
 
     let out = run_libra_command(&["cherry-pick", &feat], p);
-    assert_eq!(out.status.code(), Some(128), "L5 conflict");
+    assert_eq!(out.status.code(), Some(1), "L5 conflict");
     let body = fs::read_to_string(p.join("shared.txt")).unwrap();
     assert!(
         body.contains("<<<<<<< HEAD\n") && body.contains(&format!(">>>>>>> {pick}\n")),
@@ -4671,7 +4679,7 @@ fn test_cherry_pick_conflict_label_includes_subject() {
         "L8b style",
     );
     let out = run_libra_command(&["cherry-pick", &feat], p);
-    assert_eq!(out.status.code(), Some(128), "L8b conflict");
+    assert_eq!(out.status.code(), Some(1), "L8b conflict");
     let body = fs::read_to_string(p.join("shared.txt")).unwrap();
     assert!(
         body.contains(&format!("||||||| {parent}\n"))
@@ -5988,7 +5996,7 @@ fn cherry_pick_continue_commit_reset_author() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["cherry-pick", &feat], p).status.code(),
-        Some(128),
+        Some(1),
         "conflict"
     );
     fs::write(p.join("shared.txt"), "resolved\n").unwrap();
@@ -7653,5 +7661,2816 @@ fn saa06_born_ff_protects_staged_entries_and_preserves_untouched_edits() {
         std::fs::read_to_string(p.join("tracked.txt")).unwrap(),
         "local-untouched-edit\n",
         "dirty touched file preserved"
+    );
+}
+
+/// MP2-21 (#1028, TC-3030 / `t8003-blame-corner-cases.sh#15`): conflicted
+/// `cherry-pick` (including `HEAD@{1}`) exits with Git exit code 1 while
+/// keeping `LBR-CONFLICT-001`, JSON `exit_code: 1`, conflict markers, index
+/// stages 1/2/3, and persisted state resumable through `add` + `--continue` + `blame`.
+#[test]
+fn mp2_21_cherry_pick_conflict_exits_1_tc3030_t8003() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("uno"), "uno\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "uno"], p), "add uno");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial uno", "--no-verify"], p),
+        "commit initial uno",
+    );
+
+    std::fs::write(p.join("uno"), "uno\ndos-a\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "uno"], p), "add dos-a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "dos-a", "--no-verify"], p),
+        "commit dos-a",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD^"], p),
+        "reset to base",
+    );
+    std::fs::write(p.join("uno"), "uno\ndos-b\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "uno"], p), "add dos-b");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "dos-b", "--no-verify"], p),
+        "commit dos-b",
+    );
+
+    // HEAD@{1} points to the reset-away `dos-a` commit (note: reset moved HEAD
+    // once, then commit moved HEAD again, so `dos-a` is `HEAD@{2}`).
+    let conflict = run_libra_command(&["cherry-pick", "HEAD@{2}"], p);
+    assert_eq!(
+        conflict.status.code(),
+        Some(1),
+        "conflicted cherry-pick must exit 1 (MP2-21 / TC-3030): {}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+    let (_human, report) = parse_cli_error_stderr(&conflict.stderr);
+    assert_eq!(report.error_code, "LBR-CONFLICT-001");
+    assert_eq!(report.exit_code, 1);
+
+    let unmerged = run_libra_command(&["ls-files", "-u"], p);
+    assert_cli_success(&unmerged, "ls-files -u");
+    let unmerged_stdout = String::from_utf8_lossy(&unmerged.stdout);
+    assert!(
+        unmerged_stdout.contains(" 1\tuno")
+            && unmerged_stdout.contains(" 2\tuno")
+            && unmerged_stdout.contains(" 3\tuno"),
+        "expected stages 1/2/3 on uno: {unmerged_stdout}"
+    );
+    let body = std::fs::read_to_string(p.join("uno")).unwrap();
+    assert!(body.contains("<<<<<<< HEAD") && body.contains(">>>>>>>"));
+
+    // Resolve, stage, continue, and run blame.
+    std::fs::write(p.join("uno"), "uno\ndos-a\ndos-b\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "uno"], p), "add resolved uno");
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--continue"], p),
+        "continue after conflict",
+    );
+    let blame = run_libra_command(&["blame", "uno"], p);
+    assert_cli_success(&blame, "blame uno");
+    let blame_stdout = String::from_utf8_lossy(&blame.stdout);
+    assert!(
+        blame_stdout.contains("dos-a") && blame_stdout.contains("dos-b"),
+        "blame output should show resolved lines: {blame_stdout}"
+    );
+}
+
+/// MP2-21 (#1028): `--json` on conflicted `cherry-pick` and `cherry-pick -n`
+/// both exit 1 with `LBR-CONFLICT-001` and `exit_code: 1`.
+#[test]
+fn mp2_21_cherry_pick_and_no_commit_conflict_json_exit_1() {
+    let (repo, feat) = conflict_repo();
+    let p = repo.path();
+
+    let nocommit = run_libra_command(&["cherry-pick", "--json", "-n", &feat], p);
+    assert_eq!(
+        nocommit.status.code(),
+        Some(1),
+        "cherry-pick -n conflict must exit 1"
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&nocommit.stderr).expect("valid JSON error envelope for -n");
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["error_code"], "LBR-CONFLICT-001");
+    assert_eq!(json["exit_code"], 1);
+    let body = std::fs::read_to_string(p.join("shared.txt")).unwrap();
+    assert!(body.contains("<<<<<<< HEAD") && body.contains(">>>>>>>"));
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD"], p),
+        "reset after -n conflict",
+    );
+
+    let normal = run_libra_command(&["cherry-pick", "--json", &feat], p);
+    assert_eq!(
+        normal.status.code(),
+        Some(1),
+        "cherry-pick conflict must exit 1"
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&normal.stderr).expect("valid JSON error envelope");
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["error_code"], "LBR-CONFLICT-001");
+    assert_eq!(json["exit_code"], 1);
+}
+
+/// SAA-05 AC3 & AC4 (`DEFER-SA-17`, `DEFER-SA-13`, `DEFER-SA-23`):
+/// 1. Full `t3501#8-#9` -> `#12` sequence: orphan unborn non-fast-forward
+///    cherry-pick -> `checkout --detach` -> `checkout -b side-branch` -> `cherry-pick -s -`.
+/// 2. `cherry-pick -` preserves `LBR-REPO-002` / `LBR-IO-001` error passthrough
+///    when the previous-checkout navigation record is corrupt.
+#[test]
+fn saa05_t3501_orphan_non_ff_detach_signoff_dash_and_error_passthrough() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("a.txt"), "initial\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add initial");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial commit", "--no-verify"], p),
+        "commit initial",
+    );
+    let initial = cp_rev_parse(p, "HEAD");
+
+    std::fs::write(p.join("b.txt"), "second\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], p), "add second");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second commit", "--no-verify"], p),
+        "commit second",
+    );
+    let second = cp_rev_parse(p, "HEAD");
+
+    // t3501#8-#9: switch --orphan unborn -> non-ff cherry-pick initial -> checkout --detach.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "unborn"], p),
+        "switch --orphan unborn",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", &initial], p),
+        "non-ff cherry-pick onto unborn branch",
+    );
+    let unborn_head = cp_rev_parse(p, "HEAD");
+    assert_ne!(
+        unborn_head, initial,
+        "non-ff pick creates a new root commit"
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", &second], p),
+        "checkout --detach second",
+    );
+
+    // t3501#12: create side-branch from initial, then `cherry-pick -s -` picks @{-1} (`second`).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "side-branch", &initial], p),
+        "checkout -b side-branch initial",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "-s", "-"], p),
+        "cherry-pick -s -",
+    );
+    let body = String::from_utf8_lossy(
+        &run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], p).stdout,
+    )
+    .to_string();
+    assert!(
+        body.contains("second commit") && body.contains("Signed-off-by: "),
+        "cherry-pick -s - must apply previous checkout target with signoff: {body:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("b.txt")).unwrap(),
+        "second\n"
+    );
+
+    // DEFER-SA-23: missing previous-checkout navigation passes through `LBR-CLI-003`.
+    let repo_bad = create_committed_repo_via_cli();
+    let p_bad = repo_bad.path();
+    let missing_out = run_libra_command(&["cherry-pick", "-"], p_bad);
+    assert!(
+        !missing_out.status.success(),
+        "no previous checkout must fail"
+    );
+    let (_h, report) = parse_cli_error_stderr(&missing_out.stderr);
+    assert_eq!(
+        report.error_code, "LBR-CLI-003",
+        "expected switch missing-target error passthrough, got: {report:?}"
+    );
+}
+
+/// SAA-05 AC3 (`DEFER-SA-23`): corrupt previous-checkout navigation records
+/// fail closed with `LBR-REPO-002` (never masked as `InvalidCommit`).
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn saa05_cherry_pick_dash_corrupt_navigation_preserves_repo_corrupt_code() {
+    use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "-c", "topic"], p), "topic");
+    let db_url = format!("sqlite://{}?mode=rwc", p.join(".libra/libra.db").display());
+    let db = Database::connect(db_url).await.expect("open repo db");
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "UPDATE reflog SET message = 'malformed movement' \
+         WHERE id = (SELECT id FROM reflog WHERE ref_name = 'HEAD' \
+         AND action IN ('switch', 'checkout') ORDER BY timestamp DESC, id DESC LIMIT 1)"
+            .to_string(),
+    ))
+    .await
+    .expect("corrupt navigation reflog");
+    db.close().await.expect("close db");
+
+    for cmd in ["cherry-pick", "revert"] {
+        let out = run_libra_command(&["--json", cmd, "-"], p);
+        assert_eq!(out.status.code(), Some(128), "{cmd} - corrupt nav exit");
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.stderr).expect("valid JSON error");
+        assert_eq!(json["error_code"], "LBR-REPO-002", "{cmd} -: {json}");
+    }
+}
+
+#[test]
+fn cherry_pick_conflict_io_failure_rolls_back_index_and_worktree() {
+    // Sub-case A: directory obstacle prevents conflict-marker write after
+    // `reset_workdir_tracked_only` already modified `clean.txt` and the index
+    // was published with unmerged stages. Cherry-pick must fail cleanly, leave
+    // ZERO unmerged entries in the index, restore `clean.txt`, and leave no
+    // active cherry-pick sequence state.
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+
+        std::fs::write(p.join("clean.txt"), "clean-base\n").expect("write clean.txt");
+        std::fs::write(p.join("conflict.txt"), "base\n").expect("write conflict.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "clean.txt", "conflict.txt"], p),
+            "add base files",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "create topic branch",
+        );
+        std::fs::write(p.join("clean.txt"), "clean-theirs\n").expect("update clean.txt");
+        std::fs::write(p.join("conflict.txt"), "theirs\n").expect("update conflict.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "clean.txt", "conflict.txt"], p),
+            "add topic files",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "topic change", "--no-verify"], p),
+            "commit topic",
+        );
+        let topic_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        assert_cli_success(
+            &run_libra_command(&["rm", "conflict.txt"], p),
+            "rm conflict.txt on main",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["commit", "-m", "delete conflict on main", "--no-verify"],
+                p,
+            ),
+            "commit main delete",
+        );
+
+        // Place an empty directory obstacle at `conflict.txt` so writing the
+        // delete/modify conflict markers fails with an I/O error (`EISDIR`).
+        std::fs::create_dir(p.join("conflict.txt")).expect("create directory obstacle");
+
+        let pick = run_libra_command(&["cherry-pick", &topic_oid], p);
+        assert!(
+            !pick.status.success(),
+            "cherry-pick must fail when conflict-marker write hits directory obstacle"
+        );
+        assert_ne!(
+            pick.status.code(),
+            Some(1),
+            "I/O failure must not report a normal resumable conflict; stderr:\n{}",
+            String::from_utf8_lossy(&pick.stderr)
+        );
+
+        let unmerged = run_libra_command(&["ls-files", "--unmerged"], p);
+        assert_cli_success(&unmerged, "ls-files --unmerged");
+        assert!(
+            String::from_utf8_lossy(&unmerged.stdout).trim().is_empty(),
+            "index must have ZERO unmerged entries after rollback, got:\n{}",
+            String::from_utf8_lossy(&unmerged.stdout)
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("clean.txt")).expect("read clean.txt"),
+            "clean-base\n",
+            "clean.txt must be rolled back to its original content"
+        );
+        assert!(
+            p.join("conflict.txt").is_dir(),
+            "directory obstacle must remain untouched"
+        );
+        assert!(
+            !p.join(".libra/CHERRY_PICK_HEAD").exists(),
+            "CHERRY_PICK_HEAD must not be left behind after I/O rollback"
+        );
+        let status = run_libra_command(&["status", "--porcelain"], p);
+        assert_cli_success(&status, "status after rollback");
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "repository must be clean after rollback, got:\n{}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+    }
+
+    // Sub-case B (Unix): read-only parent directory blocks modify/modify
+    // conflict-marker write; index and other modified worktree files roll back.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+
+        std::fs::create_dir_all(p.join("sub")).expect("mkdir sub");
+        std::fs::write(p.join("clean.txt"), "clean-base\n").expect("write clean.txt");
+        std::fs::write(p.join("sub/conflict.txt"), "base\n").expect("write sub/conflict.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "clean.txt", "sub/conflict.txt"], p),
+            "add base files",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "switch -c topic",
+        );
+        std::fs::write(p.join("clean.txt"), "clean-theirs\n").expect("update clean.txt");
+        std::fs::write(p.join("sub/conflict.txt"), "theirs\n").expect("update sub/conflict.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "clean.txt", "sub/conflict.txt"], p),
+            "add topic",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "topic", "--no-verify"], p),
+            "commit topic",
+        );
+        let topic_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        std::fs::write(p.join("sub/conflict.txt"), "ours\n").expect("update ours");
+        assert_cli_success(
+            &run_libra_command(&["add", "sub/conflict.txt"], p),
+            "add ours",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "main ours", "--no-verify"], p),
+            "commit ours",
+        );
+
+        let sub_dir = p.join("sub");
+        let orig_perms = std::fs::metadata(&sub_dir).expect("stat sub").permissions();
+        std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod 0555 sub");
+
+        // Skip only if running as root where mode 0555 does not block writes.
+        let probe_path = sub_dir.join(".perm-probe");
+        let enforced = std::fs::write(&probe_path, b"x").is_err();
+        if !enforced {
+            let _ = std::fs::remove_file(&probe_path);
+            let _ = std::fs::set_permissions(&sub_dir, orig_perms);
+        } else {
+            let pick = run_libra_command(&["cherry-pick", &topic_oid], p);
+            let _ = std::fs::set_permissions(&sub_dir, orig_perms);
+
+            assert!(
+                !pick.status.success(),
+                "cherry-pick must fail when conflict-marker parent dir is read-only"
+            );
+            let unmerged = run_libra_command(&["ls-files", "--unmerged"], p);
+            assert_cli_success(&unmerged, "ls-files --unmerged");
+            assert!(
+                String::from_utf8_lossy(&unmerged.stdout).trim().is_empty(),
+                "index must have ZERO unmerged entries after read-only rollback, got:\n{}",
+                String::from_utf8_lossy(&unmerged.stdout)
+            );
+            assert_eq!(
+                std::fs::read_to_string(p.join("clean.txt")).expect("read clean.txt"),
+                "clean-base\n",
+                "clean.txt must be restored after rollback"
+            );
+            assert_eq!(
+                std::fs::read_to_string(p.join("sub/conflict.txt")).expect("read conflict.txt"),
+                "ours\n",
+                "sub/conflict.txt must retain its original content"
+            );
+            let status = run_libra_command(&["status", "--porcelain"], p);
+            assert_cli_success(&status, "status after read-only rollback");
+            assert!(
+                String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+                "status must be clean after read-only rollback, got:\n{}",
+                String::from_utf8_lossy(&status.stdout)
+            );
+        }
+    }
+
+    // Sub-case C: `cherry-pick --no-commit` I/O failure rolls back both index
+    // and previously-written worktree files.
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+
+        std::fs::write(p.join("clean.txt"), "clean-base\n").expect("write clean.txt");
+        assert_cli_success(&run_libra_command(&["add", "clean.txt"], p), "add clean");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "switch -c topic",
+        );
+        std::fs::write(p.join("clean.txt"), "clean-theirs\n").expect("update clean.txt");
+        std::fs::write(p.join("z_blocked.txt"), "new-file\n").expect("write z_blocked.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "clean.txt", "z_blocked.txt"], p),
+            "add topic files",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "topic", "--no-verify"], p),
+            "commit topic",
+        );
+        let topic_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        std::fs::create_dir(p.join("z_blocked.txt")).expect("create directory obstacle");
+
+        let pick = run_libra_command(&["cherry-pick", "--no-commit", &topic_oid], p);
+        assert!(
+            !pick.status.success(),
+            "cherry-pick --no-commit must fail on directory obstacle"
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("clean.txt")).expect("read clean.txt"),
+            "clean-base\n",
+            "--no-commit rollback must restore clean.txt"
+        );
+        let staged = run_libra_command(&["diff", "--cached", "--name-only"], p);
+        assert_cli_success(&staged, "diff --cached");
+        assert!(
+            String::from_utf8_lossy(&staged.stdout).trim().is_empty(),
+            "--no-commit rollback must restore index cleanly, got:\n{}",
+            String::from_utf8_lossy(&staged.stdout)
+        );
+    }
+}
+
+/// Write a loose object directly into `<repo>/.libra/objects` for crafted-tree
+/// regression tests without touching global process state or CWD.
+fn write_loose_object_in_repo(
+    repo_root: &std::path::Path,
+    obj_type: git_internal::internal::object::types::ObjectType,
+    data: &[u8],
+) -> git_internal::hash::ObjectHash {
+    let oid = git_internal::hash::ObjectHash::from_type_and_data(obj_type, data);
+    let storage =
+        libra::utils::client_storage::ClientStorage::try_init(repo_root.join(".libra/objects"))
+            .expect("open crafted object storage");
+    storage
+        .put(&oid, data, obj_type)
+        .expect("store crafted loose object");
+    oid
+}
+
+/// Build and store a crafted commit (with `parent_oid` as single parent) whose
+/// root tree is `tree_id`, returning its commit hash string.
+fn write_crafted_commit_in_repo(
+    repo_root: &std::path::Path,
+    parent_oid: &str,
+    tree_id: git_internal::hash::ObjectHash,
+    message: &str,
+) -> String {
+    use std::str::FromStr;
+
+    use git_internal::{
+        hash::ObjectHash,
+        internal::object::{
+            ObjectTrait,
+            commit::Commit,
+            signature::{Signature, SignatureType},
+            types::ObjectType,
+        },
+    };
+
+    let parent = ObjectHash::from_str(parent_oid).expect("parse parent oid");
+    let author = Signature::new(
+        SignatureType::Author,
+        "Crafted Tester".to_string(),
+        "crafted@example.com".to_string(),
+    );
+    let committer = Signature::new(
+        SignatureType::Committer,
+        "Crafted Tester".to_string(),
+        "crafted@example.com".to_string(),
+    );
+    let commit = Commit::new(author, committer, tree_id, vec![parent], message);
+    let data = commit.to_data().expect("serialize crafted commit");
+    let oid = write_loose_object_in_repo(repo_root, ObjectType::Commit, &data);
+    oid.to_string()
+}
+
+/// Codex R3 #1: crafted commits carrying traversal paths (`../escape.txt`,
+/// `../...` subtrees) or repository-metadata paths (`.libra/pwned`, `.git/pwned`)
+/// must fail closed BEFORE mutating the index, worktree, HEAD, or sequencer.
+#[test]
+fn cherry_pick_rejects_unsafe_tree_paths_without_mutation() {
+    use git_internal::internal::object::{
+        ObjectTrait,
+        tree::{Tree, TreeItem, TreeItemMode},
+        types::ObjectType,
+    };
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head_oid = cp_rev_parse(p, "HEAD");
+
+    let payload_oid = write_loose_object_in_repo(p, ObjectType::Blob, b"pwned\n");
+
+    // Case 1: tree item with literal `../escape.txt`
+    let escape_tree = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        payload_oid,
+        "../escape.txt".to_string(),
+    )])
+    .expect("build escape tree");
+    let escape_tree_oid =
+        write_loose_object_in_repo(p, ObjectType::Tree, &escape_tree.to_data().unwrap());
+    let escape_commit =
+        write_crafted_commit_in_repo(p, &head_oid, escape_tree_oid, "crafted traversal entry\n");
+
+    // Case 2: nested `.libra/pwned` tree
+    let inner_libra_tree = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        payload_oid,
+        "pwned".to_string(),
+    )])
+    .expect("build inner .libra tree");
+    let inner_libra_oid =
+        write_loose_object_in_repo(p, ObjectType::Tree, &inner_libra_tree.to_data().unwrap());
+    let libra_tree = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Tree,
+        inner_libra_oid,
+        ".libra".to_string(),
+    )])
+    .expect("build .libra tree");
+    let libra_tree_oid =
+        write_loose_object_in_repo(p, ObjectType::Tree, &libra_tree.to_data().unwrap());
+    let libra_commit =
+        write_crafted_commit_in_repo(p, &head_oid, libra_tree_oid, "crafted .libra entry\n");
+
+    // Case 3: nested `.git/pwned` tree
+    let git_tree = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Tree,
+        inner_libra_oid,
+        ".git".to_string(),
+    )])
+    .expect("build .git tree");
+    let git_tree_oid =
+        write_loose_object_in_repo(p, ObjectType::Tree, &git_tree.to_data().unwrap());
+    let git_commit =
+        write_crafted_commit_in_repo(p, &head_oid, git_tree_oid, "crafted .git entry\n");
+
+    let before = refusal_snapshot(p);
+
+    for (label, commit_oid) in [
+        ("../escape.txt", escape_commit.as_str()),
+        (".libra/pwned", libra_commit.as_str()),
+        (".git/pwned", git_commit.as_str()),
+    ] {
+        for mode_args in [
+            vec!["cherry-pick", commit_oid],
+            vec!["cherry-pick", "--no-commit", commit_oid],
+            vec!["cherry-pick", "--ff", commit_oid],
+        ] {
+            let out = run_libra_command(&mode_args, p);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "{label} ({mode_args:?}) must fail with exit 128; stderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let (_human, report) = parse_cli_error_stderr(&out.stderr);
+            assert_eq!(
+                report.error_code, "LBR-REPO-002",
+                "{label} ({mode_args:?}) expected RepoCorrupt, got {report:?}"
+            );
+            assert_eq!(
+                refusal_snapshot(p),
+                before,
+                "{label} ({mode_args:?}) must leave index, worktree, HEAD, and state untouched"
+            );
+        }
+    }
+
+    assert!(
+        !p.join(".libra/pwned").exists(),
+        ".libra/pwned must never be created"
+    );
+    assert!(
+        !p.join(".git/pwned").exists(),
+        ".git/pwned must never be created"
+    );
+    if let Some(parent) = p.parent() {
+        assert!(
+            !parent.join("escape.txt").exists(),
+            "../escape.txt must never escape worktree"
+        );
+    }
+}
+
+/// Codex R3 #2 (Unix): planting an ignored or untracked symlinked parent
+/// directory `dir -> <outside_tempdir>` must cause cherry-pick (for both writes
+/// and deletes of `dir/file`) to refuse BEFORE touching `<outside_tempdir>` or
+/// mutating the index.
+#[cfg(unix)]
+#[test]
+fn cherry_pick_refuses_symlinked_parent_dir_for_write_and_delete() {
+    use std::os::unix::fs::symlink;
+
+    // Sub-case A: picked commit writes `dir/file` while `dir` is an ignored symlink -> outside.
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let outside = tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("file");
+        fs::write(&outside_file, "outside-original\n").expect("write outside file");
+
+        fs::write(p.join(".gitignore"), "dir/\n").expect("write .gitignore");
+        assert_cli_success(
+            &run_libra_command(&["add", ".gitignore"], p),
+            "add .gitignore",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "ignore dir", "--no-verify"], p),
+            "commit .gitignore",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "switch -c topic",
+        );
+        fs::create_dir_all(p.join("dir")).expect("mkdir dir");
+        fs::write(p.join("dir/file"), "pwned-via-cherry-pick\n").expect("write dir/file");
+        assert_cli_success(
+            &run_libra_command(&["add", "-f", "dir/file"], p),
+            "add -f dir/file",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "add dir/file", "--no-verify"], p),
+            "commit dir/file",
+        );
+        let topic_write_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        assert!(!p.join("dir").exists());
+        symlink(outside.path(), p.join("dir")).expect("plant ignored symlink dir -> outside");
+
+        let index_before = fs::read(p.join(".libra/index")).expect("read index before");
+        let head_before = cp_rev_parse(p, "HEAD");
+
+        for args in [
+            vec!["cherry-pick", topic_write_oid.as_str()],
+            vec!["cherry-pick", "--no-commit", topic_write_oid.as_str()],
+            vec!["cherry-pick", "--ff", topic_write_oid.as_str()],
+        ] {
+            let out = run_libra_command(&args, p);
+            assert!(
+                !out.status.success(),
+                "write through symlinked parent ({args:?}) must fail"
+            );
+            assert_eq!(
+                fs::read_to_string(&outside_file).expect("read outside file"),
+                "outside-original\n",
+                "outside file must NEVER be modified ({args:?})"
+            );
+            assert_eq!(
+                fs::read(p.join(".libra/index")).expect("read index after"),
+                index_before,
+                "index must remain untouched ({args:?})"
+            );
+            assert_eq!(
+                cp_rev_parse(p, "HEAD"),
+                head_before,
+                "HEAD must remain untouched ({args:?})"
+            );
+        }
+    }
+
+    // Sub-case B: picked commit deletes tracked `dir/file` while `dir` on disk was
+    // replaced with a symlink -> outside containing `file`.
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let outside = tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("file");
+        fs::write(&outside_file, "outside-do-not-delete\n").expect("write outside file");
+
+        fs::create_dir_all(p.join("dir")).expect("mkdir dir");
+        fs::write(p.join("dir/file"), "tracked-content\n").expect("write dir/file");
+        assert_cli_success(&run_libra_command(&["add", "dir/file"], p), "add dir/file");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "track dir/file", "--no-verify"], p),
+            "commit dir/file",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "switch -c topic",
+        );
+        assert_cli_success(&run_libra_command(&["rm", "dir/file"], p), "rm dir/file");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "delete dir/file", "--no-verify"], p),
+            "commit delete",
+        );
+        let topic_del_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        fs::remove_dir_all(p.join("dir")).expect("remove dir");
+        symlink(outside.path(), p.join("dir")).expect("plant symlink dir -> outside");
+
+        let index_before = fs::read(p.join(".libra/index")).expect("read index before");
+        let head_before = cp_rev_parse(p, "HEAD");
+
+        for args in [
+            vec!["cherry-pick", topic_del_oid.as_str()],
+            vec!["cherry-pick", "--no-commit", topic_del_oid.as_str()],
+            vec!["cherry-pick", "--ff", topic_del_oid.as_str()],
+        ] {
+            let out = run_libra_command(&args, p);
+            assert!(
+                !out.status.success(),
+                "delete through symlinked parent ({args:?}) must fail"
+            );
+            assert!(
+                outside_file.exists(),
+                "outside file must NEVER be unlinked ({args:?})"
+            );
+            assert_eq!(
+                fs::read_to_string(&outside_file).expect("read outside file"),
+                "outside-do-not-delete\n",
+                "outside file must remain intact ({args:?})"
+            );
+            assert_eq!(
+                fs::read(p.join(".libra/index")).expect("read index after"),
+                index_before,
+                "index must remain untouched ({args:?})"
+            );
+            assert_eq!(
+                cp_rev_parse(p, "HEAD"),
+                head_before,
+                "HEAD must remain untouched ({args:?})"
+            );
+        }
+    }
+}
+
+/// Codex R3 #4: cherry-pick preserves unstaged edits to unrelated tracked files
+/// AND refuses cleanly (without mutating HEAD, index, or worktree) when an
+/// unstaged edit overlaps a file modified or removed by the picked commit.
+#[test]
+fn cherry_pick_preserves_unrelated_unstaged_edits_and_refuses_dirty_overlap() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("unrelated.txt"), "unrelated-base\n").expect("write unrelated");
+    fs::write(p.join("touched.txt"), "touched-base\n").expect("write touched");
+    fs::write(p.join("to_delete.txt"), "delete-base\n").expect("write to_delete");
+    assert_cli_success(
+        &run_libra_command(&["add", "unrelated.txt", "touched.txt", "to_delete.txt"], p),
+        "add base files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    let base_oid = cp_rev_parse(p, "HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic"], p),
+        "switch -c topic",
+    );
+    fs::write(p.join("touched.txt"), "touched-theirs\n").expect("update touched");
+    fs::write(p.join("added.txt"), "added-theirs\n").expect("write added");
+    assert_cli_success(
+        &run_libra_command(&["add", "touched.txt", "added.txt"], p),
+        "add topic modify",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "modify touched", "--no-verify"], p),
+        "commit modify",
+    );
+    let modify_oid = cp_rev_parse(p, "HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["rm", "to_delete.txt"], p),
+        "rm to_delete",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "delete file", "--no-verify"], p),
+        "commit delete",
+    );
+    let delete_oid = cp_rev_parse(p, "HEAD");
+
+    // 1. Unstaged edit to UNRELATED tracked file must survive cherry-pick intact.
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    fs::write(p.join("unrelated.txt"), "precious-unrelated-edit\n")
+        .expect("edit unrelated unstaged");
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", &modify_oid], p),
+        "cherry-pick with unrelated unstaged edit",
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("unrelated.txt")).expect("read unrelated"),
+        "precious-unrelated-edit\n",
+        "unstaged edit to unrelated tracked file must survive intact"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("touched.txt")).expect("read touched"),
+        "touched-theirs\n"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("added.txt")).expect("read added"),
+        "added-theirs\n"
+    );
+
+    // 2. Unstaged edit to tracked file MODIFIED by picked commit must fail cleanly.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &base_oid], p),
+        "reset to base",
+    );
+    fs::write(p.join("touched.txt"), "precious-local-work\n").expect("edit touched unstaged");
+    let before_mod = refusal_snapshot(p);
+    for args in [
+        vec!["cherry-pick", modify_oid.as_str()],
+        vec!["cherry-pick", "--no-commit", modify_oid.as_str()],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "dirty touched file ({args:?}) must exit 1; stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (human, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, "LBR-CONFLICT-001");
+        assert!(
+            human.contains(
+                "Your local changes to the following files would be overwritten by merge"
+            ) && human.contains("touched.txt"),
+            "expected Git-style overwrite error naming touched.txt, got:\n{human}"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("touched.txt")).expect("read touched"),
+            "precious-local-work\n",
+            "user's local edits must NOT be overwritten"
+        );
+        assert_eq!(
+            refusal_snapshot(p),
+            before_mod,
+            "HEAD, index, worktree, and state must remain untouched ({args:?})"
+        );
+    }
+
+    // 3. Unstaged edit to tracked file DELETED by picked commit must fail cleanly.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &base_oid], p),
+        "reset to base for delete check",
+    );
+    fs::write(p.join("to_delete.txt"), "precious-unsaved-edit\n").expect("edit to_delete unstaged");
+    let before_del = refusal_snapshot(p);
+    let del_out = run_libra_command(&["cherry-pick", &delete_oid], p);
+    assert_eq!(
+        del_out.status.code(),
+        Some(1),
+        "dirty file deleted by pick must exit 1; stderr:\n{}",
+        String::from_utf8_lossy(&del_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("to_delete.txt")).expect("read to_delete"),
+        "precious-unsaved-edit\n"
+    );
+    assert_eq!(
+        refusal_snapshot(p),
+        before_del,
+        "HEAD, index, worktree, and state must remain untouched on delete overlap"
+    );
+}
+
+/// Codex R3 #6 & #9: rollback preserves pre-existing empty parent directories,
+/// cleans up newly created parent directories even when leaf creation fails
+/// before creating the leaf, spills large (> 64 KiB) snapshot files to disk
+/// and cleans up the spill tempdir, and never snapshots/rewrites unchanged files.
+#[test]
+fn cherry_pick_rollback_preserves_preexisting_empty_dir_and_cleans_created_dirs() {
+    // Sub-case A: pre-existing empty parent dir preserved, large (> 64 KiB) file
+    // restored from spilled backup, spill dir cleaned up, and unchanged tracked
+    // file keeps exact inode (never rewritten).
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+
+        let large_base = vec![b'A'; 96 * 1024];
+        fs::write(p.join("unchanged.txt"), "unchanged-base\n").expect("write unchanged");
+        fs::write(p.join("large.bin"), &large_base).expect("write large.bin");
+        assert_cli_success(
+            &run_libra_command(&["add", "unchanged.txt", "large.bin"], p),
+            "add base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "switch -c topic",
+        );
+        fs::write(p.join("large.bin"), vec![b'B'; 96 * 1024]).expect("update large.bin");
+        fs::create_dir_all(p.join("pre_empty")).expect("mkdir pre_empty");
+        fs::write(p.join("pre_empty/new_file.txt"), "added\n").expect("write new_file");
+        fs::write(p.join("z_blocked.txt"), "blocked\n").expect("write z_blocked");
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "add",
+                    "large.bin",
+                    "pre_empty/new_file.txt",
+                    "z_blocked.txt",
+                ],
+                p,
+            ),
+            "add topic",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "topic", "--no-verify"], p),
+            "commit topic",
+        );
+        let topic_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        // Plant pre-existing empty parent dir and directory obstacle at z_blocked.txt.
+        fs::create_dir(p.join("pre_empty")).expect("create pre-existing empty dir");
+        fs::create_dir(p.join("z_blocked.txt")).expect("create obstacle dir");
+
+        #[cfg(unix)]
+        let unchanged_ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::symlink_metadata(p.join("unchanged.txt"))
+                .expect("stat unchanged before")
+                .ino()
+        };
+
+        let pick = run_libra_command(&["cherry-pick", &topic_oid], p);
+        assert!(
+            !pick.status.success(),
+            "cherry-pick must fail on directory obstacle"
+        );
+        assert!(
+            p.join("pre_empty").is_dir(),
+            "pre-existing empty parent directory must be preserved on rollback"
+        );
+        assert!(
+            !p.join("pre_empty/new_file.txt").exists(),
+            "newly created leaf inside pre_empty must be removed on rollback"
+        );
+        assert_eq!(
+            fs::read(p.join("large.bin")).expect("read rolled-back large.bin"),
+            large_base,
+            "large (> 64 KiB) spilled snapshot file must roll back byte-for-byte"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let unchanged_ino_after = fs::symlink_metadata(p.join("unchanged.txt"))
+                .expect("stat unchanged after")
+                .ino();
+            assert_eq!(
+                unchanged_ino_after, unchanged_ino_before,
+                "unchanged tracked file must never be rewritten"
+            );
+        }
+        // Verify no snapshot spill tempdir leaked inside .libra/.
+        let leaked_spills: Vec<_> = fs::read_dir(p.join(".libra"))
+            .expect("read .libra")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("cherry-pick-snapshot-")
+            })
+            .collect();
+        assert!(
+            leaked_spills.is_empty(),
+            "snapshot spill tempdirs must be cleaned up on Drop: {leaked_spills:?}"
+        );
+    }
+
+    // Sub-case B (Unix): newly created parent directory is cleaned up on
+    // rollback even when creating the leaf file itself fails (ENAMETOOLONG).
+    #[cfg(unix)]
+    {
+        use git_internal::internal::object::{
+            ObjectTrait,
+            tree::{Tree, TreeItem, TreeItemMode},
+            types::ObjectType,
+        };
+
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        fs::write(p.join("clean.txt"), "clean-base\n").expect("write clean.txt");
+        assert_cli_success(&run_libra_command(&["add", "clean.txt"], p), "add clean");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+        let base_oid = cp_rev_parse(p, "HEAD");
+
+        let clean_theirs_oid = write_loose_object_in_repo(p, ObjectType::Blob, b"clean-theirs\n");
+        let leaf_blob_oid = write_loose_object_in_repo(p, ObjectType::Blob, b"leaf\n");
+        let overlong_leaf = "x".repeat(300);
+        let nested_tree = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            leaf_blob_oid,
+            overlong_leaf,
+        )])
+        .expect("nested tree");
+        let nested_tree_oid =
+            write_loose_object_in_repo(p, ObjectType::Tree, &nested_tree.to_data().unwrap());
+        let parent_tree = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            nested_tree_oid,
+            "nested".to_string(),
+        )])
+        .expect("parent tree");
+        let parent_tree_oid =
+            write_loose_object_in_repo(p, ObjectType::Tree, &parent_tree.to_data().unwrap());
+        let root_tree = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, parent_tree_oid, "brand_new".to_string()),
+            TreeItem::new(
+                TreeItemMode::Blob,
+                clean_theirs_oid,
+                "clean.txt".to_string(),
+            ),
+        ])
+        .expect("root tree");
+        let root_tree_oid =
+            write_loose_object_in_repo(p, ObjectType::Tree, &root_tree.to_data().unwrap());
+        let crafted_oid = write_crafted_commit_in_repo(
+            p,
+            &base_oid,
+            root_tree_oid,
+            "create brand_new/nested/<overlong>\n",
+        );
+
+        let pick = run_libra_command(&["cherry-pick", &crafted_oid], p);
+        assert!(
+            !pick.status.success(),
+            "overlong leaf filename must fail worktree apply"
+        );
+        assert!(
+            !p.join("brand_new").exists(),
+            "newly created parent directories brand_new/nested must be cleaned up on rollback even though leaf was never created"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("clean.txt")).expect("read clean.txt"),
+            "clean-base\n",
+            "clean.txt must be rolled back"
+        );
+        let status = run_libra_command(&["status", "--porcelain"], p);
+        assert_cli_success(&status, "status after rollback");
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "worktree and index must be clean after rollback, got:\n{}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+    }
+}
+
+/// Codex R3 #3 (Redb): simulating a crash strictly AFTER `git_store.update_ref_cas`
+/// commits (`git.redb`) and BEFORE `sequencer::save(next)` / `sequencer::clear`
+/// (`git_state.redb`) leaves `pending_advance` on disk; the next cherry-pick
+/// invocation reconciles deterministically without re-picking the landed commit
+/// or leaving a finished sequence stuck active.
+#[cfg(feature = "storage-redb")]
+#[test]
+fn cherry_pick_redb_two_phase_reconciles_after_post_ref_crash() {
+    // Sub-case A: multi-commit sequence crashes after commit 1 lands (before
+    // `sequencer::save(next)`). `--continue` must advance to commit 2 without
+    // re-picking commit 1.
+    // Sub-case B: on commit 2 (the final commit), crash after `update_ref_cas`
+    // (before `sequencer::clear`). A brand-new `cherry-pick c3` must reconcile
+    // and clear the finished sequence cleanly, then apply c3!
+    let (repo, ids) = feature_commits_repo(&["c1.txt", "c2.txt", "c3.txt"]);
+    let p = repo.path();
+
+    let crash1 = spawn_libra_command_with_env(
+        &["cherry-pick", &ids[0], &ids[1]],
+        p,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_CHERRY_PICK_FAIL_REDB_POST_REF_ADVANCE", "1"),
+        ],
+    )
+    .wait_with_output()
+    .expect("wait for Redb crash1");
+    assert!(
+        !crash1.status.success(),
+        "failpoint must interrupt after update_ref_cas on commit 1"
+    );
+    assert!(
+        String::from_utf8_lossy(&crash1.stderr)
+            .contains("test-injected Redb interruption after update_ref_cas"),
+        "expected Redb post-ref failpoint message, got:\n{}",
+        String::from_utf8_lossy(&crash1.stderr)
+    );
+    // Commit 1 already landed in git.redb even though git_state.redb still holds
+    // the pre-advance row with `pending_advance`.
+    assert!(
+        head_paths(p).contains("c1.txt"),
+        "c1.txt must already be at HEAD after update_ref_cas"
+    );
+    let raw_seq_after_crash1 = repo_table_rows(p, "sequence_state").join("\n");
+    assert!(
+        raw_seq_after_crash1.contains("pending_advance"),
+        "sequence_state must hold durable pending_advance before reconciliation: {raw_seq_after_crash1}"
+    );
+
+    // Resume with `--continue`, injecting the same Redb post-ref crash on commit 2
+    // (the final commit, whose pending action is `Clear`).
+    let crash2 = spawn_libra_command_with_env(
+        &["cherry-pick", "--continue"],
+        p,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_CHERRY_PICK_FAIL_REDB_POST_REF_ADVANCE", "1"),
+        ],
+    )
+    .wait_with_output()
+    .expect("wait for Redb crash2");
+    assert!(
+        !crash2.status.success(),
+        "failpoint must interrupt after update_ref_cas on final commit 2"
+    );
+    assert!(
+        head_paths(p).contains("c2.txt"),
+        "c2.txt must already be at HEAD after update_ref_cas"
+    );
+    let raw_seq_after_crash2 = repo_table_rows(p, "sequence_state").join("\n");
+    assert!(
+        raw_seq_after_crash2.contains("pending_advance")
+            && raw_seq_after_crash2.contains("\"action\":\"clear\""),
+        "sequence_state must hold durable pending_advance clear marker: {raw_seq_after_crash2}"
+    );
+
+    // Now start a brand-new `cherry-pick c3`. Reconciliation at entry must detect
+    // HEAD == landed c2, clear the completed sequence, and pick c3 cleanly!
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", &ids[2]], p),
+        "new cherry-pick c3 must reconcile completed Redb sequence and succeed",
+    );
+    assert!(head_paths(p).contains("c3.txt"), "c3.txt must be landed");
+    assert!(
+        !status_text(p).contains("cherry-pick in progress"),
+        "no cherry-pick sequence may remain active"
+    );
+    let subjects = log_subjects(p);
+    for file in ["c1.txt", "c2.txt", "c3.txt"] {
+        let subject = format!("adds {file}");
+        assert_eq!(
+            subjects.iter().filter(|s| **s == subject).count(),
+            1,
+            "{file} must be applied exactly once (no duplicate replay): {subjects:?}"
+        );
+    }
+
+    // Sub-case C: simulated pre-`update_ref_cas` crash (`pending_advance` on
+    // disk whose `landed_commit_oid` != HEAD). Reconciliation must strip
+    // `pending_advance` and resume normally without skipping the unlanded commit!
+    {
+        use libra::storage::{
+            git_state_store::SequenceStateRecord, runtime::open_git_state_store_read_write,
+        };
+
+        let (repo_pre, pre_ids) = feature_commits_repo(&["p1.txt", "p2.txt"]);
+        let p_pre = repo_pre.path();
+        let orig_head = cp_rev_parse(p_pre, "HEAD");
+
+        let unlanded_oid = "f".repeat(40);
+        let payload = serde_json::json!({
+            "stopped_on_conflict": false,
+            "pending_advance": {
+                "landed_commit_oid": unlanded_oid,
+                "next": {
+                    "action": "save",
+                    "head_name": "main",
+                    "head_orig": orig_head,
+                    "current_oid": pre_ids[1],
+                    "todo": [],
+                    "payload": "{\"stopped_on_conflict\":false}"
+                }
+            }
+        })
+        .to_string();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        runtime.block_on(async {
+            let store = open_git_state_store_read_write(&p_pre.join(".libra"))
+                .await
+                .expect("open redb state store");
+            store
+                .put_sequence_state(&SequenceStateRecord {
+                    worktree_id: String::new(),
+                    kind: "cherry_pick".to_string(),
+                    head_name: "main".to_string(),
+                    head_orig: orig_head.clone(),
+                    current_oid: pre_ids[0].clone(),
+                    todo: pre_ids[1].clone(),
+                    payload,
+                    updated_at: "2026-12-06T00:00:00Z".to_string(),
+                })
+                .await
+                .expect("seed pre-ref pending_advance row");
+        });
+
+        assert_cli_success(
+            &run_libra_command(&["cherry-pick", "--continue"], p_pre),
+            "pre-ref pending_advance must strip marker and apply both p1 and p2",
+        );
+        let paths = head_paths(p_pre);
+        assert!(
+            paths.contains("p1.txt") && paths.contains("p2.txt"),
+            "both unlanded commits must be applied: {paths}"
+        );
+        assert!(
+            repo_table_rows(p_pre, "sequence_state").is_empty(),
+            "sequence_state must be cleared after completing"
+        );
+    }
+}
+
+/// Codex R4 #3: when a fast-forward (single or multi-commit sequence) or normal
+/// commit ref update fails (CAS conflict / storage error before HEAD moves),
+/// BOTH the index AND worktree roll back cleanly to the pre-pick state, and any
+/// pre-written `ff_landing` / `pending_advance` sequence markers are restored.
+#[test]
+fn cherry_pick_rolls_back_index_and_worktree_when_ref_update_fails() {
+    // Sub-case A: single-commit `--ff` fails at ref update -> worktree (modified,
+    // deleted, newly added nested file + dir, pre-existing empty dir) and index
+    // both roll back completely to HEAD.
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+
+        fs::write(p.join("tracked.txt"), "base-tracked\n").expect("write tracked");
+        fs::write(p.join("to_delete.txt"), "base-delete\n").expect("write to_delete");
+        fs::write(p.join("untouched.txt"), "untouched-base\n").expect("write untouched");
+        assert_cli_success(
+            &run_libra_command(&["add", "tracked.txt", "to_delete.txt", "untouched.txt"], p),
+            "add base files",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "switch -c topic",
+        );
+        fs::write(p.join("tracked.txt"), "ff-tracked\n").expect("modify tracked");
+        assert_cli_success(
+            &run_libra_command(&["rm", "to_delete.txt"], p),
+            "rm to_delete",
+        );
+        fs::create_dir_all(p.join("nested/sub")).expect("mkdir nested/sub");
+        fs::write(p.join("nested/sub/added.txt"), "ff-added\n").expect("write added");
+        assert_cli_success(
+            &run_libra_command(&["add", "tracked.txt", "nested/sub/added.txt"], p),
+            "add topic changes",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "ff child", "--no-verify"], p),
+            "commit ff child",
+        );
+        let child_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        fs::create_dir(p.join("pre_empty")).expect("mkdir pre_empty");
+        let head_before = cp_rev_parse(p, "HEAD");
+        let ls_before =
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout)
+                .to_string();
+
+        let failed = spawn_libra_command_with_env(
+            &["cherry-pick", "--ff", &child_oid],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_CHERRY_PICK_FAIL_BEFORE_REF_UPDATE", "1"),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for failed --ff");
+        assert!(
+            !failed.status.success(),
+            "injected ref-update failure must fail cherry-pick --ff"
+        );
+        assert!(
+            String::from_utf8_lossy(&failed.stderr)
+                .contains("test-injected cherry-pick failure before ref update"),
+            "unexpected stderr:\n{}",
+            String::from_utf8_lossy(&failed.stderr)
+        );
+
+        assert_eq!(
+            cp_rev_parse(p, "HEAD"),
+            head_before,
+            "HEAD must stay at pre-FF commit"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("tracked.txt")).expect("read tracked"),
+            "base-tracked\n",
+            "modified file must roll back to pre-FF content"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("to_delete.txt")).expect("read to_delete"),
+            "base-delete\n",
+            "deleted file must be restored on FF ref-update rollback"
+        );
+        assert!(
+            !p.join("nested").exists(),
+            "newly created nested file and parent dirs must be cleaned up on rollback"
+        );
+        assert!(
+            p.join("pre_empty").is_dir(),
+            "pre-existing empty dir must remain intact"
+        );
+        let ls_after =
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout)
+                .to_string();
+        assert_eq!(
+            ls_after, ls_before,
+            "index must roll back completely to pre-FF entries"
+        );
+        let status = run_libra_command(&["status", "--porcelain"], p);
+        assert_cli_success(&status, "status after FF rollback");
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "worktree and index must be clean after FF rollback, got:\n{}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+        assert!(
+            repo_table_rows(p, "sequence_state").is_empty(),
+            "no sequence_state row may remain after single-commit FF failure"
+        );
+    }
+
+    // Sub-case B: multi-commit `--ff` sequence (`c1`, `c2`) fails at `c1`'s ref
+    // update -> index, worktree, and sequence claim all roll back cleanly;
+    // then `c1` lands cleanly and `c2`'s ref update fails -> HEAD, index, and
+    // worktree stay at `c1`, sequence pauses cleanly at `c2` without stale
+    // `ff_landing` / `pending_advance`, and `--continue` finishes `c2`!
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "switch -c topic",
+        );
+        fs::write(p.join("c1.txt"), "c1\n").expect("write c1");
+        assert_cli_success(&run_libra_command(&["add", "c1.txt"], p), "add c1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "adds c1", "--no-verify"], p),
+            "commit c1",
+        );
+        let c1 = cp_rev_parse(p, "HEAD");
+
+        fs::write(p.join("c2.txt"), "c2\n").expect("write c2");
+        assert_cli_success(&run_libra_command(&["add", "c2.txt"], p), "add c2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "adds c2", "--no-verify"], p),
+            "commit c2",
+        );
+        let c2 = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        let base_head = cp_rev_parse(p, "HEAD");
+
+        let fail_first = spawn_libra_command_with_env(
+            &["cherry-pick", "--ff", &c1, &c2],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_CHERRY_PICK_FAIL_BEFORE_REF_UPDATE", "1"),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for multi-ff fail on c1");
+        assert!(!fail_first.status.success());
+        assert_eq!(cp_rev_parse(p, "HEAD"), base_head);
+        assert!(
+            !p.join("c1.txt").exists(),
+            "c1.txt must be rolled back when first FF ref update fails"
+        );
+        let status = run_libra_command(&["status", "--porcelain"], p);
+        assert_cli_success(&status, "status after multi-ff c1 rollback");
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "index and worktree must be clean after multi-ff c1 rollback"
+        );
+        assert!(
+            repo_table_rows(p, "sequence_state").is_empty(),
+            "sequence claim must be released when nothing landed"
+        );
+
+        // Now let c1 land via normal `--ff` first, then run a 2-commit sequence
+        // where c1 is already at HEAD and only c2 is picked — or start a 2-commit
+        // sequence interrupted after c1 lands, then inject ref-update failure on
+        // `--continue` for c2.
+        let interrupt_after_c1 = spawn_libra_command_with_env(
+            &["cherry-pick", "--ff", &c1, &c2],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_CHERRY_PICK_FAIL_AFTER_HEAD", "1"),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for interrupt after c1");
+        assert!(!interrupt_after_c1.status.success());
+        assert_eq!(cp_rev_parse(p, "HEAD"), c1, "c1 must have landed");
+
+        // Now fail `--continue` BEFORE c2's ref update!
+        let fail_c2 = spawn_libra_command_with_env(
+            &["cherry-pick", "--continue"],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_CHERRY_PICK_FAIL_BEFORE_REF_UPDATE", "1"),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for fail on c2 ref update");
+        assert!(!fail_c2.status.success());
+        assert_eq!(cp_rev_parse(p, "HEAD"), c1, "HEAD must stay at c1");
+        assert!(
+            !p.join("c2.txt").exists(),
+            "c2.txt must be rolled back when c2 FF ref update fails"
+        );
+        let status2 = run_libra_command(&["status", "--porcelain"], p);
+        assert_cli_success(&status2, "status after c2 FF rollback");
+        assert!(
+            String::from_utf8_lossy(&status2.stdout).trim().is_empty(),
+            "index and worktree must match c1 cleanly, got:\n{}",
+            String::from_utf8_lossy(&status2.stdout)
+        );
+        let seq_rows = repo_table_rows(p, "sequence_state").join("\n");
+        let c2_ff_marker = format!("\"ff_landing\":\"{c2}\"");
+        assert!(
+            !seq_rows.is_empty()
+                && !seq_rows.contains(&c2_ff_marker)
+                && !seq_rows.contains("pending_advance"),
+            "sequence row must stay paused before c2 without c2's ff_landing or pending_advance: {seq_rows}"
+        );
+
+        // Retrying `--continue` without failpoint finishes c2 cleanly!
+        assert_cli_success(
+            &run_libra_command(&["cherry-pick", "--continue"], p),
+            "retry --continue after c2 rollback must succeed",
+        );
+        assert_eq!(cp_rev_parse(p, "HEAD"), c2);
+        assert!(p.join("c2.txt").is_file());
+        assert!(repo_table_rows(p, "sequence_state").is_empty());
+    }
+
+    // Sub-case C: non-FF normal commit fails before ref update -> BOTH index
+    // and worktree roll back cleanly.
+    {
+        let (repo, ids) = feature_commits_repo(&["normal.txt"]);
+        let p = repo.path();
+        let head_before = cp_rev_parse(p, "HEAD");
+
+        let failed = spawn_libra_command_with_env(
+            &["cherry-pick", &ids[0]],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_CHERRY_PICK_FAIL_BEFORE_REF_UPDATE", "1"),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for non-FF ref failure");
+        assert!(!failed.status.success());
+        assert_eq!(cp_rev_parse(p, "HEAD"), head_before);
+        assert!(
+            !p.join("normal.txt").exists(),
+            "normal.txt must be rolled back on non-FF ref-update failure"
+        );
+        let status = run_libra_command(&["status", "--porcelain"], p);
+        assert_cli_success(&status, "status after non-FF rollback");
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "index and worktree must be clean after non-FF rollback, got:\n{}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+    }
+}
+
+/// Codex R4 #4: `cherry-pick --continue` validates every path in the resolved
+/// index before building a tree or creating a commit, refusing traversal paths
+/// (`../evil.txt`) and repository metadata paths (`.libra/evil`) fail-closed.
+#[test]
+fn cherry_pick_continue_rejects_unsafe_index_paths() {
+    use git_internal::{
+        hash::{HashKind, ObjectHash},
+        internal::index::{Index, IndexEntry},
+    };
+
+    for bad_path in ["../evil.txt", ".libra/evil"] {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+
+        fs::write(p.join("conflict.txt"), "base\n").expect("write base conflict.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "conflict.txt"], p),
+            "add base conflict.txt",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "switch -c topic",
+        );
+        fs::write(p.join("conflict.txt"), "theirs\n").expect("write theirs");
+        assert_cli_success(
+            &run_libra_command(&["add", "conflict.txt"], p),
+            "add theirs",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "topic change", "--no-verify"], p),
+            "commit topic",
+        );
+        let topic_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        fs::write(p.join("conflict.txt"), "ours\n").expect("write ours");
+        assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add ours");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "main change", "--no-verify"], p),
+            "commit main",
+        );
+
+        // Start a cherry-pick that pauses on conflict.
+        let conflict = run_libra_command(&["cherry-pick", &topic_oid], p);
+        assert!(
+            !conflict.status.success(),
+            "cherry-pick must pause on conflict"
+        );
+
+        // Resolve conflict.txt cleanly, then inject an unsafe stage-0 entry directly
+        // into `.libra/index` to simulate a tampered index before `--continue`.
+        fs::write(p.join("conflict.txt"), "resolved\n").expect("write resolved");
+        assert_cli_success(
+            &run_libra_command(&["add", "conflict.txt"], p),
+            "stage resolved conflict.txt",
+        );
+
+        let index_path = p.join(".libra/index");
+        let mut idx = Index::load(&index_path).expect("load resolved index");
+        let blob_hash = idx.get_hash("conflict.txt", 0).unwrap_or_else(|| {
+            ObjectHash::zero_str(HashKind::Sha1)
+                .parse()
+                .expect("zero hash")
+        });
+        idx.add(IndexEntry::new_from_blob(
+            bad_path.to_string(),
+            blob_hash,
+            9,
+        ));
+        idx.save(&index_path).expect("save tampered index");
+
+        let head_before = cp_rev_parse(p, "HEAD");
+        let seq_before = repo_table_rows(p, "sequence_state");
+
+        let cont = run_libra_command(&["cherry-pick", "--continue"], p);
+        assert!(
+            !cont.status.success(),
+            "--continue must reject unsafe index path '{bad_path}'"
+        );
+        let (human, report) = parse_cli_error_stderr(&cont.stderr);
+        assert_eq!(
+            report.error_code, "LBR-REPO-002",
+            "expected RepoCorrupt stable code for '{bad_path}', stderr:\n{human}"
+        );
+        assert!(
+            human.contains("refusing unsafe worktree path"),
+            "expected unsafe path message for '{bad_path}', got:\n{human}"
+        );
+        assert_eq!(
+            cp_rev_parse(p, "HEAD"),
+            head_before,
+            "HEAD must NOT advance when --continue rejects '{bad_path}'"
+        );
+        assert_eq!(
+            repo_table_rows(p, "sequence_state"),
+            seq_before,
+            "sequence_state must remain intact when --continue rejects '{bad_path}'"
+        );
+        assert!(
+            !p.join(".libra/evil").exists(),
+            ".libra/evil must never be created"
+        );
+    }
+}
+
+/// Codex R4 #5: replacing `.libra/index` with a symlink pointing to an external
+/// valid index causes `cherry-pick` (normal, `--ff`, `--no-commit`, and
+/// `--continue`) to fail closed with a symlink-index error without following it.
+#[cfg(unix)]
+#[test]
+fn cherry_pick_rejects_symlink_index() {
+    use std::os::unix::fs::symlink;
+
+    // Sub-case A: new `cherry-pick`, `--ff`, and `--no-commit` refuse symlink `.libra/index`.
+    {
+        let (repo, ids) = feature_commits_repo(&["feat.txt"]);
+        let p = repo.path();
+        let outside = tempdir().expect("outside tempdir");
+        let external_index = outside.path().join("external.index");
+
+        let index_path = p.join(".libra/index");
+        let index_bytes = fs::read(&index_path).expect("read original index");
+        fs::write(&external_index, &index_bytes).expect("write external index");
+        fs::remove_file(&index_path).expect("remove real index");
+        symlink(&external_index, &index_path).expect("symlink .libra/index -> external");
+
+        let head_before = cp_rev_parse(p, "HEAD");
+
+        for args in [
+            vec!["cherry-pick", ids[0].as_str()],
+            vec!["cherry-pick", "--ff", ids[0].as_str()],
+            vec!["cherry-pick", "--no-commit", ids[0].as_str()],
+        ] {
+            let out = run_libra_command(&args, p);
+            assert!(
+                !out.status.success(),
+                "{args:?} must fail closed when .libra/index is a symlink"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("symbolic-link"),
+                "expected symbolic-link index error for {args:?}, got:\n{stderr}"
+            );
+            assert_eq!(
+                cp_rev_parse(p, "HEAD"),
+                head_before,
+                "HEAD must not advance ({args:?})"
+            );
+            assert!(
+                !p.join("feat.txt").exists(),
+                "worktree must not be mutated ({args:?})"
+            );
+            assert_eq!(
+                fs::read(&external_index).expect("read external index"),
+                index_bytes,
+                "external index target must remain untouched ({args:?})"
+            );
+        }
+    }
+
+    // Sub-case B: paused `cherry-pick --continue` refuses symlink `.libra/index`.
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let outside = tempdir().expect("outside tempdir");
+        let external_index = outside.path().join("resolved.index");
+
+        fs::write(p.join("conflict.txt"), "base\n").expect("write base");
+        assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "switch -c topic",
+        );
+        fs::write(p.join("conflict.txt"), "theirs\n").expect("write theirs");
+        assert_cli_success(
+            &run_libra_command(&["add", "conflict.txt"], p),
+            "add theirs",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "topic", "--no-verify"], p),
+            "commit topic",
+        );
+        let topic_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        fs::write(p.join("conflict.txt"), "ours\n").expect("write ours");
+        assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add ours");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "main", "--no-verify"], p),
+            "commit main",
+        );
+
+        let conflict = run_libra_command(&["cherry-pick", &topic_oid], p);
+        assert!(!conflict.status.success());
+
+        fs::write(p.join("conflict.txt"), "resolved\n").expect("write resolved");
+        assert_cli_success(
+            &run_libra_command(&["add", "conflict.txt"], p),
+            "stage resolved",
+        );
+
+        let index_path = p.join(".libra/index");
+        let resolved_bytes = fs::read(&index_path).expect("read resolved index");
+        fs::write(&external_index, &resolved_bytes).expect("write external resolved index");
+        fs::remove_file(&index_path).expect("remove real index");
+        symlink(&external_index, &index_path).expect("symlink .libra/index -> external");
+
+        let head_before = cp_rev_parse(p, "HEAD");
+        let cont = run_libra_command(&["cherry-pick", "--continue"], p);
+        assert!(
+            !cont.status.success(),
+            "--continue must fail closed when .libra/index is a symlink"
+        );
+        let stderr = String::from_utf8_lossy(&cont.stderr);
+        assert!(
+            stderr.contains("symbolic-link"),
+            "expected symbolic-link index error on --continue, got:\n{stderr}"
+        );
+        assert_eq!(
+            cp_rev_parse(p, "HEAD"),
+            head_before,
+            "HEAD must not advance on symlink-index --continue"
+        );
+    }
+}
+
+/// Codex R5 #1: on both SQLite and Redb, if another writer concurrently
+/// advances the target branch (or switches HEAD to another branch) after
+/// worktree/index apply and before ref update commits, cherry-pick (both
+/// normal and `--ff`) rejects the stale update with a concurrent-modification
+/// error, preserves the concurrent ref tip, and rolls back its worktree/index.
+#[test]
+fn cherry_pick_rejects_concurrent_ref_update_and_rolls_back() {
+    // Sub-case A: normal cherry-pick rejects concurrent branch advance on SQLite & Redb.
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+
+        fs::write(p.join("base.txt"), "base\n").expect("write base");
+        assert_cli_success(&run_libra_command(&["add", "base.txt"], p), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+
+        // Create a concurrent target commit on a side branch that we'll advance `main` to mid-pick.
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "concurrent"], p),
+            "switch -c concurrent",
+        );
+        fs::write(p.join("concurrent.txt"), "concurrent\n").expect("write concurrent");
+        assert_cli_success(
+            &run_libra_command(&["add", "concurrent.txt"], p),
+            "add concurrent",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "concurrent tip", "--no-verify"], p),
+            "commit concurrent",
+        );
+        let concurrent_oid = cp_rev_parse(p, "HEAD");
+
+        // Create a feature commit to cherry-pick onto `main`.
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "switch -c topic",
+        );
+        fs::write(p.join("picked.txt"), "picked\n").expect("write picked");
+        assert_cli_success(&run_libra_command(&["add", "picked.txt"], p), "add picked");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "topic pick", "--no-verify"], p),
+            "commit topic",
+        );
+        let pick_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        let ls_before =
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout)
+                .to_string();
+
+        let failed = spawn_libra_command_with_env(
+            &["cherry-pick", &pick_oid],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_CHERRY_PICK_RACE_ADVANCE_REF", &concurrent_oid),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for raced cherry-pick");
+        assert!(
+            !failed.status.success(),
+            "cherry-pick must reject stale ref update when branch advanced concurrently"
+        );
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            stderr.contains("concurrent modification"),
+            "expected concurrent-modification diagnostic, got:\n{stderr}"
+        );
+        assert_eq!(
+            cp_rev_parse(p, "HEAD"),
+            concurrent_oid,
+            "concurrent ref tip must be preserved intact (not overwritten by stale pick)"
+        );
+        assert!(
+            !p.join("picked.txt").exists(),
+            "picked.txt must be rolled back from worktree after concurrent ref rejection"
+        );
+        let ls_after =
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout)
+                .to_string();
+        assert_eq!(
+            ls_after, ls_before,
+            "index must roll back cleanly to pre-cherry-pick entries"
+        );
+        assert!(
+            repo_table_rows(p, "sequence_state").is_empty(),
+            "no sequence_state row may remain after rejected cherry-pick"
+        );
+    }
+
+    // Sub-case B: `--ff` cherry-pick rejects concurrent branch advance and rolls back.
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "concurrent"], p),
+            "switch -c concurrent",
+        );
+        fs::write(p.join("concurrent.txt"), "concurrent\n").expect("write concurrent");
+        assert_cli_success(
+            &run_libra_command(&["add", "concurrent.txt"], p),
+            "add concurrent",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "concurrent tip", "--no-verify"], p),
+            "commit concurrent",
+        );
+        let concurrent_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "ff_topic"], p),
+            "switch -c ff_topic",
+        );
+        fs::write(p.join("ff_file.txt"), "ff\n").expect("write ff_file");
+        assert_cli_success(
+            &run_libra_command(&["add", "ff_file.txt"], p),
+            "add ff_file",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "ff child", "--no-verify"], p),
+            "commit ff child",
+        );
+        let ff_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        let ls_before =
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout)
+                .to_string();
+
+        let failed = spawn_libra_command_with_env(
+            &["cherry-pick", "--ff", &ff_oid],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_CHERRY_PICK_RACE_ADVANCE_REF", &concurrent_oid),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for raced --ff cherry-pick");
+        assert!(
+            !failed.status.success(),
+            "--ff cherry-pick must reject stale ref update on concurrent branch advance"
+        );
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            stderr.contains("concurrent modification"),
+            "expected concurrent-modification diagnostic on --ff, got:\n{stderr}"
+        );
+        assert_eq!(
+            cp_rev_parse(p, "HEAD"),
+            concurrent_oid,
+            "concurrent ref tip must be preserved on --ff rejection"
+        );
+        assert!(
+            !p.join("ff_file.txt").exists(),
+            "ff_file.txt must be rolled back from worktree"
+        );
+        let ls_after =
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout)
+                .to_string();
+        assert_eq!(
+            ls_after, ls_before,
+            "index must roll back cleanly after rejected --ff"
+        );
+    }
+
+    // Sub-case C: concurrent HEAD branch switch (even when target branch points
+    // at the same commit OID) is rejected and rolled back without moving either branch.
+    {
+        let (repo, ids) = feature_commits_repo(&["switched.txt"]);
+        let p = repo.path();
+        let main_before = cp_rev_parse(p, "HEAD");
+        assert_cli_success(
+            &run_libra_command(&["branch", "other"], p),
+            "create branch other at same commit",
+        );
+
+        let failed = spawn_libra_command_with_env(
+            &["cherry-pick", &ids[0]],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_CHERRY_PICK_RACE_SWITCH_HEAD", "other"),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for branch-switched cherry-pick");
+        assert!(
+            !failed.status.success(),
+            "cherry-pick must reject update when HEAD switched branches concurrently"
+        );
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            stderr.contains("concurrent modification"),
+            "expected concurrent-modification diagnostic on branch switch, got:\n{stderr}"
+        );
+        assert_eq!(cp_rev_parse(p, "main"), main_before);
+        assert_eq!(cp_rev_parse(p, "other"), main_before);
+        assert!(
+            !p.join("switched.txt").exists(),
+            "switched.txt must be rolled back after concurrent HEAD switch"
+        );
+    }
+
+    // Sub-case D: `--ff` cherry-pick rejects concurrent HEAD branch switch
+    // (even when the original branch tip is unchanged) and rolls back without
+    // mutating the old branch or the new branch.
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let main_before = cp_rev_parse(p, "HEAD");
+        assert_cli_success(
+            &run_libra_command(&["branch", "other"], p),
+            "create branch other at same commit",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "ff_switch_topic"], p),
+            "switch -c ff_switch_topic",
+        );
+        fs::write(p.join("ff_switched.txt"), "ff-switched\n").expect("write ff_switched");
+        assert_cli_success(
+            &run_libra_command(&["add", "ff_switched.txt"], p),
+            "add ff_switched",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "ff switched commit", "--no-verify"], p),
+            "commit ff switched",
+        );
+        let ff_oid = cp_rev_parse(p, "HEAD");
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        let ls_before =
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout)
+                .to_string();
+
+        let failed = spawn_libra_command_with_env(
+            &["cherry-pick", "--ff", &ff_oid],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_CHERRY_PICK_RACE_SWITCH_HEAD", "other"),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for branch-switched --ff cherry-pick");
+        assert!(
+            !failed.status.success(),
+            "--ff cherry-pick must reject update when HEAD switched branches concurrently"
+        );
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            stderr.contains("concurrent modification"),
+            "expected concurrent-modification diagnostic on --ff branch switch, got:\n{stderr}"
+        );
+        assert_eq!(
+            cp_rev_parse(p, "main"),
+            main_before,
+            "old branch `main` must NOT be mutated after HEAD switched to `other`"
+        );
+        assert_eq!(cp_rev_parse(p, "other"), main_before);
+        assert!(
+            !p.join("ff_switched.txt").exists(),
+            "ff_switched.txt must be rolled back after concurrent HEAD switch"
+        );
+        let ls_after =
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout)
+                .to_string();
+        assert_eq!(
+            ls_after, ls_before,
+            "index must roll back cleanly after --ff HEAD switch rejection"
+        );
+    }
+}
+
+/// Codex R5 #2: when `index_tx::publish` atomically replaces `.libra/index` and
+/// then fails on a post-replace sidecar (e.g. `.libra/index.index-tx-epoch` is
+/// an obstacle directory), cherry-pick detects the replacement and immediately
+/// rolls `.libra/index` back to `current_index` before returning the error.
+#[cfg(unix)]
+#[test]
+fn cherry_pick_rolls_back_index_on_post_replace_publish_error() {
+    let (repo, ids) = feature_commits_repo(&["epoch_fail.txt"]);
+    let p = repo.path();
+    let head_before = cp_rev_parse(p, "HEAD");
+    let ls_before =
+        String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout).to_string();
+
+    // Make `.libra/index.index-tx-epoch` a directory obstacle so `index_tx`
+    // replaces `.libra/index` with the candidate index and THEN fails writing
+    // the epoch metadata file.
+    let epoch_obstacle = p.join(".libra/index.index-tx-epoch");
+    if epoch_obstacle.exists() {
+        fs::remove_file(&epoch_obstacle).expect("remove existing epoch file");
+    }
+    fs::create_dir(&epoch_obstacle).expect("create epoch obstacle directory");
+
+    let failed = run_libra_command(&["cherry-pick", &ids[0]], p);
+    assert!(
+        !failed.status.success(),
+        "cherry-pick must fail when .libra/index.index-tx-epoch is an obstacle directory"
+    );
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("failed to save index"),
+        "expected index publish error, got:\n{stderr}"
+    );
+
+    assert_eq!(cp_rev_parse(p, "HEAD"), head_before);
+    assert!(
+        !p.join("epoch_fail.txt").exists(),
+        "worktree must not be modified when index publish fails"
+    );
+    let ls_after =
+        String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout).to_string();
+    assert_eq!(
+        ls_after, ls_before,
+        ".libra/index must roll back cleanly to current_index after post-replace publish error"
+    );
+    let status = run_libra_command(&["status", "--porcelain"], p);
+    assert_cli_success(&status, "status after post-replace index rollback");
+    assert!(
+        String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+        "index and worktree must be clean after post-replace index rollback, got:\n{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}
+
+/// Codex R5 #3: when a user or concurrent process edits affected worktree files
+/// (both an originally-missing file in a newly-created directory and an
+/// originally-existing modified file) between worktree apply and ref failure,
+/// rollback preserves those concurrent edits intact while still rolling back
+/// untouched cherry-pick writes.
+#[test]
+fn cherry_pick_rollback_preserves_concurrent_worktree_edits() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("existing.txt"), "base-existing\n").expect("write existing");
+    fs::write(p.join("to_delete.txt"), "base-delete\n").expect("write to_delete");
+    assert_cli_success(
+        &run_libra_command(&["add", "existing.txt", "to_delete.txt"], p),
+        "add base files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic"], p),
+        "switch -c topic",
+    );
+    fs::write(p.join("existing.txt"), "topic-existing\n").expect("modify existing");
+    assert_cli_success(
+        &run_libra_command(&["rm", "to_delete.txt"], p),
+        "rm to_delete",
+    );
+    fs::create_dir_all(p.join("added_dir")).expect("mkdir added_dir");
+    fs::write(p.join("added_dir/added.txt"), "topic-added\n").expect("write added");
+    fs::create_dir_all(p.join("untouched_dir")).expect("mkdir untouched_dir");
+    fs::write(p.join("untouched_dir/clean.txt"), "topic-clean\n").expect("write clean");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "add",
+                "existing.txt",
+                "added_dir/added.txt",
+                "untouched_dir/clean.txt",
+            ],
+            p,
+        ),
+        "add topic changes",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "topic pick", "--no-verify"], p),
+        "commit topic",
+    );
+    let pick_oid = cp_rev_parse(p, "HEAD");
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    let head_before = cp_rev_parse(p, "HEAD");
+
+    let failed = spawn_libra_command_with_env(
+        &["cherry-pick", &pick_oid],
+        p,
+        &[
+            ("LIBRA_TEST", "1"),
+            (
+                "LIBRA_TEST_CHERRY_PICK_RACE_WORKTREE_EDIT",
+                "existing.txt=user-edit-existing\n;added_dir/added.txt=user-edit-added\n",
+            ),
+            ("LIBRA_TEST_CHERRY_PICK_FAIL_BEFORE_REF_UPDATE", "1"),
+        ],
+    )
+    .wait_with_output()
+    .expect("wait for cherry-pick with concurrent worktree edits");
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("preserved concurrent modification"),
+        "expected preserved concurrent modification warning in stderr, got:\n{stderr}"
+    );
+    assert_eq!(cp_rev_parse(p, "HEAD"), head_before);
+
+    // Concurrent edits to both originally-existing and originally-missing files MUST survive.
+    assert_eq!(
+        fs::read_to_string(p.join("existing.txt")).expect("read existing"),
+        "user-edit-existing\n",
+        "concurrent edit to originally-existing file must be preserved"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("added_dir/added.txt")).expect("read added"),
+        "user-edit-added\n",
+        "concurrent edit to originally-missing file must be preserved"
+    );
+    assert!(
+        p.join("added_dir").is_dir(),
+        "parent dir of preserved concurrent edit must not be removed"
+    );
+
+    // Untouched cherry-pick writes MUST still roll back cleanly.
+    assert!(
+        !p.join("untouched_dir").exists(),
+        "untouched added file and its newly-created dir must still be rolled back"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("to_delete.txt")).expect("read restored to_delete"),
+        "base-delete\n",
+        "untouched removed file must still be restored"
+    );
+}
+
+/// Codex R5 #4: when a concurrent writer updates `.libra/index` (e.g. a
+/// concurrent `libra add`) between cherry-pick's index publish and ref-update
+/// failure, rollback detects the changed index SHA-256 and preserves the
+/// concurrent index update intact instead of clobbering it.
+#[test]
+fn cherry_pick_rollback_preserves_concurrent_index_update() {
+    let (repo, ids) = feature_commits_repo(&["picked.txt"]);
+    let p = repo.path();
+    let head_before = cp_rev_parse(p, "HEAD");
+
+    let failed = spawn_libra_command_with_env(
+        &["cherry-pick", &ids[0]],
+        p,
+        &[
+            ("LIBRA_TEST", "1"),
+            (
+                "LIBRA_TEST_CHERRY_PICK_RACE_INDEX_STAGE",
+                "concurrent_staged.txt=from-concurrent-add\n",
+            ),
+            ("LIBRA_TEST_CHERRY_PICK_FAIL_BEFORE_REF_UPDATE", "1"),
+        ],
+    )
+    .wait_with_output()
+    .expect("wait for cherry-pick with concurrent index update");
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("preserved concurrent index modification"),
+        "expected preserved concurrent index diagnostic in stderr, got:\n{stderr}"
+    );
+    assert_eq!(cp_rev_parse(p, "HEAD"), head_before);
+
+    // Untouched worktree write MUST still roll back.
+    assert!(
+        !p.join("picked.txt").exists(),
+        "untouched picked.txt must still roll back from worktree"
+    );
+    // Concurrent index staging MUST survive intact.
+    let ls_after =
+        String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout).to_string();
+    assert!(
+        ls_after.contains("concurrent_staged.txt"),
+        "concurrently staged index entry must be preserved on rollback, got:\n{ls_after}"
+    );
+}
+
+/// Codex R6 #2: when a concurrent writer updates `.libra/index` after
+/// cherry-pick loads the baseline index and before it acquires `IndexTxLock` to
+/// publish, cherry-pick detects the baseline SHA-256 mismatch and refuses to
+/// overwrite the newer staged state, leaving both the newer index and worktree
+/// untouched.
+#[test]
+fn cherry_pick_refuses_to_overwrite_concurrent_index_before_publish() {
+    let (repo, ids) = feature_commits_repo(&["picked.txt"]);
+    let p = repo.path();
+    let head_before = cp_rev_parse(p, "HEAD");
+
+    let failed = spawn_libra_command_with_env(
+        &["cherry-pick", &ids[0]],
+        p,
+        &[
+            ("LIBRA_TEST", "1"),
+            (
+                "LIBRA_TEST_CHERRY_PICK_RACE_INDEX_BEFORE_PUBLISH",
+                "newer_staged.txt=from-concurrent-add\n",
+            ),
+        ],
+    )
+    .wait_with_output()
+    .expect("wait for cherry-pick racing with pre-publish index update");
+    assert!(
+        !failed.status.success(),
+        "cherry-pick must refuse to overwrite newer index staged before IndexTxLock"
+    );
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("index changed concurrently before cherry-pick could publish"),
+        "expected concurrent-index diagnostic in stderr, got:\n{stderr}"
+    );
+    assert_eq!(cp_rev_parse(p, "HEAD"), head_before);
+    assert!(
+        !p.join("picked.txt").exists(),
+        "picked.txt must not be written to worktree when index publish is refused"
+    );
+    let ls_after =
+        String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout).to_string();
+    assert!(
+        ls_after.contains("newer_staged.txt"),
+        "concurrently staged entry must remain intact in index, got:\n{ls_after}"
+    );
+    assert!(
+        !ls_after.contains("picked.txt"),
+        "picked.txt must not appear in index after concurrent-index refusal, got:\n{ls_after}"
+    );
+}
+
+/// Codex R7 #1: cherry-pick acquires Git's `.libra/index.lock` alongside
+/// `IndexTxLock`; a pre-existing `.libra/index.lock` (from a concurrent `git`
+/// process) fails publication closed without mutating `.libra/index` or
+/// deleting the external lock file, and a clean run unlinks `.libra/index.lock`.
+#[test]
+fn cherry_pick_respects_git_index_lock() {
+    let (repo, ids) = feature_commits_repo(&["picked_locked.txt"]);
+    let p = repo.path();
+    let head_before = cp_rev_parse(p, "HEAD");
+    let ls_before =
+        String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout).to_string();
+
+    let git_lock = p.join(".libra/index.lock");
+    fs::write(&git_lock, b"external-git-lock").expect("create external index.lock");
+
+    let blocked = run_libra_command(&["cherry-pick", &ids[0]], p);
+    assert!(
+        !blocked.status.success(),
+        "cherry-pick must fail closed when .libra/index.lock already exists"
+    );
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        stderr.contains("Unable to create") && stderr.contains("File exists"),
+        "expected Git-style index.lock error, got:\n{stderr}"
+    );
+    assert_eq!(cp_rev_parse(p, "HEAD"), head_before);
+    assert!(!p.join("picked_locked.txt").exists());
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout),
+        ls_before,
+        "index must remain unchanged while .libra/index.lock is held"
+    );
+    assert_eq!(
+        fs::read(&git_lock).expect("external index.lock must remain intact"),
+        b"external-git-lock"
+    );
+
+    fs::remove_file(&git_lock).expect("release external index.lock");
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", &ids[0]], p),
+        "cherry-pick must succeed once index.lock is removed",
+    );
+    assert!(p.join("picked_locked.txt").is_file());
+    assert!(
+        !git_lock.exists(),
+        ".libra/index.lock must be unlinked cleanly after cherry-pick"
+    );
+}
+
+/// Codex R7 #2: kernel-atomic conditional worktree apply refuses to overwrite
+/// concurrently created files (`Missing` -> `EEXIST`) and swaps back / restores
+/// concurrently modified tracked files (both writes and removals) with zero
+/// data loss while rolling back earlier writes and `.libra/index`.
+#[cfg(unix)]
+#[test]
+fn cherry_pick_conditional_apply_preserves_concurrent_worktree_creation_and_edits() {
+    // Sub-case A: file created concurrently at a path captured as `Missing` after snapshot.
+    {
+        let (repo, ids) = feature_commits_repo(&["added_after_preflight.txt"]);
+        let p = repo.path();
+        let head_before = cp_rev_parse(p, "HEAD");
+        let ls_before =
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout)
+                .to_string();
+
+        let failed = spawn_libra_command_with_env(
+            &["cherry-pick", &ids[0]],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                (
+                    "LIBRA_TEST_CHERRY_PICK_RACE_WORKTREE_BEFORE_APPLY",
+                    "added_after_preflight.txt=user-untracked-after-snapshot\n",
+                ),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for concurrent-create cherry-pick");
+        assert!(
+            !failed.status.success(),
+            "cherry-pick must abort on EEXIST when path was concurrently created"
+        );
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            stderr.contains("refusing to overwrite concurrently created path"),
+            "expected concurrent-creation diagnostic, got:\n{stderr}"
+        );
+        assert_eq!(cp_rev_parse(p, "HEAD"), head_before);
+        assert_eq!(
+            fs::read_to_string(p.join("added_after_preflight.txt")).expect("read preserved file"),
+            "user-untracked-after-snapshot\n",
+            "concurrently created file must survive intact"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout),
+            ls_before,
+            "index must roll back cleanly after EEXIST abort"
+        );
+    }
+
+    // Sub-case B: tracked file modified concurrently after snapshot (both write and remove!).
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+
+        fs::write(p.join("modified.txt"), "base-mod\n").expect("write modified.txt");
+        fs::write(p.join("removed.txt"), "base-rem\n").expect("write removed.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "modified.txt", "removed.txt"], p),
+            "add base files",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "switch -c topic",
+        );
+        fs::write(p.join("modified.txt"), "topic-mod\n").expect("modify file");
+        assert_cli_success(
+            &run_libra_command(&["rm", "removed.txt"], p),
+            "rm removed.txt",
+        );
+        fs::write(p.join("clean_added.txt"), "topic-clean\n").expect("write clean_added");
+        assert_cli_success(
+            &run_libra_command(&["add", "modified.txt", "clean_added.txt"], p),
+            "add topic changes",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "topic changes", "--no-verify"], p),
+            "commit topic",
+        );
+        let pick_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        let head_before = cp_rev_parse(p, "HEAD");
+        let ls_before =
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout)
+                .to_string();
+
+        // B1: concurrent edit on tracked file being overwritten -> swapped back intact!
+        let failed_write = spawn_libra_command_with_env(
+            &["cherry-pick", &pick_oid],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                (
+                    "LIBRA_TEST_CHERRY_PICK_RACE_WORKTREE_BEFORE_APPLY",
+                    "modified.txt=user-edit-before-write\n",
+                ),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for concurrent-write cherry-pick");
+        assert!(!failed_write.status.success());
+        let stderr_write = String::from_utf8_lossy(&failed_write.stderr);
+        assert!(
+            stderr_write
+                .contains("refusing to overwrite concurrently modified path 'modified.txt'"),
+            "expected concurrent-write diagnostic, got:\n{stderr_write}"
+        );
+        assert_eq!(cp_rev_parse(p, "HEAD"), head_before);
+        assert_eq!(
+            fs::read_to_string(p.join("modified.txt")).expect("read swapped-back modified"),
+            "user-edit-before-write\n",
+            "concurrent tracked edit must be swapped back intact"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("removed.txt")).expect("read restored removed"),
+            "base-rem\n",
+            "earlier removed file must be restored by rollback"
+        );
+        assert!(
+            !p.join("clean_added.txt").exists(),
+            "earlier added file must be rolled back"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout),
+            ls_before,
+            "index must roll back cleanly"
+        );
+
+        // Restore modified.txt to clean state before testing B2 (concurrent edit before remove).
+        fs::write(p.join("modified.txt"), "base-mod\n").expect("restore base-mod");
+
+        // B2: concurrent edit on tracked file being removed -> quarantine restores it intact!
+        let failed_remove = spawn_libra_command_with_env(
+            &["cherry-pick", &pick_oid],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                (
+                    "LIBRA_TEST_CHERRY_PICK_RACE_WORKTREE_BEFORE_APPLY",
+                    "removed.txt=user-keep-before-delete\n",
+                ),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for concurrent-remove cherry-pick");
+        assert!(!failed_remove.status.success());
+        let stderr_remove = String::from_utf8_lossy(&failed_remove.stderr);
+        assert!(
+            stderr_remove.contains("refusing to remove concurrently modified path 'removed.txt'"),
+            "expected concurrent-remove diagnostic, got:\n{stderr_remove}"
+        );
+        assert_eq!(cp_rev_parse(p, "HEAD"), head_before);
+        assert_eq!(
+            fs::read_to_string(p.join("removed.txt")).expect("read preserved removed"),
+            "user-keep-before-delete\n",
+            "concurrent edit on removed tracked file must survive with zero data loss"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout),
+            ls_before,
+            "index must roll back cleanly after concurrent remove conflict"
+        );
+    }
+}
+
+/// Codex R7 #3 (Test A): a checkout-away-and-back ABA transition (`checkout
+/// other && checkout main`, returning `HEAD -> main` to the exact same parent
+/// OID while advancing `HEAD` reflog) is detected and rejected on BOTH SQLite
+/// and pure-Redb (normal commit AND `--ff`), preserving the post-checkout state.
+#[test]
+fn cherry_pick_rejects_checkout_away_and_back_aba() {
+    // Sub-case A: normal single-commit cherry-pick (no sequencer row!).
+    {
+        let (repo, ids) = feature_commits_repo(&["aba_normal.txt"]);
+        let p = repo.path();
+        let main_before = cp_rev_parse(p, "HEAD");
+        assert_cli_success(
+            &run_libra_command(&["branch", "other"], p),
+            "create branch other at same commit",
+        );
+        let ls_before =
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout)
+                .to_string();
+
+        let failed = spawn_libra_command_with_env(
+            &["cherry-pick", &ids[0]],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_CHERRY_PICK_RACE_HEAD_ABA", "other"),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for ABA normal cherry-pick");
+        assert!(
+            !failed.status.success(),
+            "cherry-pick must reject stale ref update after checkout-away-and-back ABA"
+        );
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            stderr.contains("HEAD transition (ABA)"),
+            "expected HEAD ABA diagnostic, got:\n{stderr}"
+        );
+        assert_eq!(
+            cp_rev_parse(p, "HEAD"),
+            main_before,
+            "HEAD must stay at parent commit after ABA rejection"
+        );
+        assert_eq!(cp_rev_parse(p, "main"), main_before);
+        assert!(
+            !p.join("aba_normal.txt").exists(),
+            "aba_normal.txt must be rolled back after ABA rejection"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout),
+            ls_before,
+            "index must roll back cleanly after ABA rejection"
+        );
+        let reflog_out = run_libra_command(&["reflog", "show", "HEAD"], p);
+        assert_cli_success(&reflog_out, "reflog show HEAD after ABA");
+        let reflog_text = String::from_utf8_lossy(&reflog_out.stdout);
+        assert!(
+            reflog_text.contains("moving from other to main"),
+            "away-and-back checkout reflog entries must be preserved, got:\n{reflog_text}"
+        );
+    }
+
+    // Sub-case B: `--ff` single-commit cherry-pick.
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let main_before = cp_rev_parse(p, "HEAD");
+        assert_cli_success(
+            &run_libra_command(&["branch", "other"], p),
+            "create branch other",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "ff_aba_topic"], p),
+            "switch -c ff_aba_topic",
+        );
+        fs::write(p.join("aba_ff.txt"), "ff-aba\n").expect("write aba_ff");
+        assert_cli_success(&run_libra_command(&["add", "aba_ff.txt"], p), "add aba_ff");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "ff aba commit", "--no-verify"], p),
+            "commit ff aba",
+        );
+        let ff_oid = cp_rev_parse(p, "HEAD");
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        let ls_before =
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout)
+                .to_string();
+
+        let failed = spawn_libra_command_with_env(
+            &["cherry-pick", "--ff", &ff_oid],
+            p,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_CHERRY_PICK_RACE_HEAD_ABA", "other"),
+            ],
+        )
+        .wait_with_output()
+        .expect("wait for ABA --ff cherry-pick");
+        assert!(
+            !failed.status.success(),
+            "--ff cherry-pick must reject stale ref update after checkout-away-and-back ABA"
+        );
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            stderr.contains("HEAD transition (ABA)"),
+            "expected HEAD ABA diagnostic on --ff, got:\n{stderr}"
+        );
+        assert_eq!(cp_rev_parse(p, "HEAD"), main_before);
+        assert!(
+            !p.join("aba_ff.txt").exists(),
+            "aba_ff.txt must be rolled back after --ff ABA rejection"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_libra_command(&["ls-files", "--stage"], p).stdout),
+            ls_before,
+            "index must roll back cleanly after --ff ABA rejection"
+        );
+    }
+}
+
+/// Codex R7 #3 (Test B): `cherry-pick` holds the repository-wide
+/// `branch-attach.lock` shared with `checkout`/`switch`/`worktree`:
+/// 1. Holding `.libra/branch-attach.lock` blocks `cherry-pick` before it mutates
+///    index/worktree or advances HEAD, then lets it complete cleanly once unlocked.
+/// 2. While `cherry-pick` is inside its apply+ref-advance critical section,
+///    `.libra/branch-attach.lock` is held exclusively (blocking both OS `try_lock`
+///    and a concurrent `switch` in a linked worktree until `cherry-pick` finishes).
+#[test]
+fn cherry_pick_serializes_with_checkout_via_branch_attach_lock() {
+    let (repo, ids) = feature_commits_repo(&["serialized_1.txt", "serialized_2.txt"]);
+    let p = repo.path();
+    let main_before = cp_rev_parse(p, "HEAD");
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], p),
+        "create branch other",
+    );
+
+    // Part 1: externally holding `.libra/branch-attach.lock` (as `checkout`/`switch`
+    // does) blocks `cherry-pick` before worktree/index/ref mutation, then unblocks cleanly.
+    {
+        let lock_path = p.join(".libra/branch-attach.lock");
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .expect("open branch-attach.lock");
+        lock_file.lock().expect("acquire branch-attach.lock");
+
+        let mut blocked_cp = spawn_libra_command_with_env(&["cherry-pick", &ids[0]], p, &[]);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Some(status) = blocked_cp.try_wait().expect("poll blocked cherry-pick") {
+            let out = blocked_cp
+                .wait_with_output()
+                .expect("read blocked cherry-pick output");
+            panic!(
+                "cherry-pick must block while branch-attach.lock is held (exited with {status:?}, stderr={})",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(
+            !p.join("serialized_1.txt").exists(),
+            "cherry-pick must not mutate worktree while blocked on branch-attach.lock"
+        );
+        assert_eq!(
+            cp_rev_parse(p, "HEAD"),
+            main_before,
+            "cherry-pick must not advance HEAD while blocked on branch-attach.lock"
+        );
+
+        lock_file.unlock().expect("release branch-attach.lock");
+        drop(lock_file);
+
+        let cp_out = blocked_cp
+            .wait_with_output()
+            .expect("wait for unblocked cherry-pick");
+        assert_cli_success(
+            &cp_out,
+            "cherry-pick must succeed once branch-attach.lock is released",
+        );
+        assert!(p.join("serialized_1.txt").is_file());
+    }
+
+    // Part 2: while `cherry-pick` is inside its apply+ref-advance critical section,
+    // it holds `.libra/branch-attach.lock` exclusively, blocking both direct
+    // `try_lock` AND a concurrent `switch -f other` in a linked worktree.
+    let main_before_second = cp_rev_parse(p, "main");
+    let linked_wt_parent = tempdir().expect("linked worktree parent");
+    let linked_wt = linked_wt_parent.path().join("wt-linked");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                linked_wt.to_str().expect("utf8 linked_wt"),
+            ],
+            p,
+        ),
+        "add linked worktree",
+    );
+
+    let rendezvous = tempdir().expect("rendezvous tempdir");
+    let rdir_str = rendezvous.path().to_str().expect("utf8 rendezvous path");
+    let ready_file = rendezvous.path().join("ready");
+    let go_file = rendezvous.path().join("go");
+
+    let mut cp_child = spawn_libra_command_with_env(
+        &["cherry-pick", &ids[1]],
+        p,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_CHERRY_PICK_RENDEZVOUS_DIR", rdir_str),
+        ],
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready_file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for cherry-pick rendezvous ready file"
+        );
+        assert!(
+            cp_child.try_wait().expect("poll cp child").is_none(),
+            "cherry-pick exited unexpectedly before reaching rendezvous"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Confirm `.libra/branch-attach.lock` is held exclusively right now.
+    let probe = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(p.join(".libra/branch-attach.lock"))
+        .expect("open branch-attach.lock for probe");
+    assert!(
+        matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "cherry-pick must hold exclusive branch-attach.lock across apply and ref update"
+    );
+
+    // Spawn concurrent `switch -f other` in the linked worktree (independent
+    // operation-v2 scope, sharing common `.libra/branch-attach.lock`).
+    let mut switch_child =
+        spawn_libra_command_with_env(&["switch", "-f", "other"], &linked_wt, &[]);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    if let Some(status) = switch_child.try_wait().expect("poll linked switch child") {
+        let out = switch_child
+            .wait_with_output()
+            .expect("read linked switch output");
+        panic!(
+            "concurrent linked-worktree `switch -f other` must block on branch-attach.lock while cherry-pick is in its critical section (exited early with {status:?}, stdout={}, stderr={})",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    // Release cherry-pick so it completes its ref advance and drops `branch-attach.lock`.
+    fs::write(&go_file, b"go\n").expect("write go file");
+    let cp_out = cp_child.wait_with_output().expect("wait for cherry-pick");
+    assert_cli_success(&cp_out, "cherry-pick must finish cleanly once released");
+    let main_after_cp = cp_rev_parse(p, "main");
+    assert_ne!(
+        main_after_cp, main_before_second,
+        "main must advance to the second cherry-picked commit"
+    );
+
+    // Now the linked worktree's `switch -f other` unblocks and completes cleanly.
+    let switch_out = switch_child
+        .wait_with_output()
+        .expect("wait for linked switch");
+    assert_cli_success(
+        &switch_out,
+        "queued linked-worktree `switch -f other` must succeed once cherry-pick releases branch-attach.lock",
+    );
+    assert_eq!(
+        cp_rev_parse(p, "main"),
+        main_after_cp,
+        "main must retain the landed cherry-pick commit after serialized linked switch"
+    );
+    assert_eq!(
+        cp_rev_parse(&linked_wt, "HEAD"),
+        main_before,
+        "linked worktree HEAD must now be on branch `other`"
     );
 }

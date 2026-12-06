@@ -49,6 +49,21 @@ pub enum TodoInstruction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
     },
+    Label {
+        name: String,
+    },
+    Reset {
+        label: String,
+    },
+    Merge {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reword: bool,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oneline: Option<String>,
+    },
 }
 
 impl TodoInstruction {
@@ -61,7 +76,8 @@ impl TodoInstruction {
             | Self::Squash { commit }
             | Self::Fixup { commit, .. } => Some(commit.as_str()),
             Self::Drop { commit } => commit.as_deref(),
-            Self::Exec { .. } | Self::Break => None,
+            Self::Merge { commit, .. } => commit.as_deref(),
+            Self::Exec { .. } | Self::Break | Self::Label { .. } | Self::Reset { .. } => None,
         }
     }
 }
@@ -184,6 +200,70 @@ pub fn render_todo_with_commands(
     out
 }
 
+/// Help comments when `-r`/`--rebase-merges` is active, including `l`/`t`/`m`.
+pub const TODO_HELP_COMMENTS_WITH_MERGES: &str = "\
+#\n\
+# Commands:\n\
+# p, pick <commit> = use commit\n\
+# r, reword <commit> = use commit, but edit the commit message\n\
+# e, edit <commit> = use commit, but stop for amending\n\
+# s, squash <commit> = use commit, but meld into previous commit\n\
+# f, fixup [-C | -c] <commit> = like \"squash\" but keep only the previous\n\
+#                    commit's log message, unless -C is used, in which case\n\
+#                    keep only this commit's message; -c is same as -C but\n\
+#                    opens the editor\n\
+# x, exec <command> = run command (the rest of the line) using shell\n\
+# b, break = stop here (continue rebase later with 'git rebase --continue')\n\
+# d, drop <commit> = remove commit\n\
+# l, label <label> = label current HEAD with a name\n\
+# t, reset <label> = reset HEAD to a label\n\
+# m, merge [-C <commit> | -c <commit>] <label> [# <oneline>]\n\
+#         create a merge commit using the original merge commit's\n\
+#         message (or the oneline, if no original merge commit was\n\
+#         specified); use -c <commit> to reword the commit message\n\
+#\n\
+# These lines can be re-ordered; they are executed from top to bottom.\n\
+#\n\
+# If you remove a line here THAT COMMIT WILL BE LOST.\n\
+#\n\
+# However, if you remove everything, the rebase will be aborted.\n\
+#\n";
+
+/// Render a merge-preserving (`-r`/`--rebase-merges`) command list.
+/// Blank lines and `# Branch ...` header comments are preserved in the buffer
+/// while only executable commands are counted in the summary line.
+pub fn render_todo_with_commands_for_merges(
+    lines: &[String],
+    onto_abbrev: &str,
+    head_abbrev: &str,
+) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for line in lines {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            count += 1;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push('\n');
+    let noun = if count == 1 { "command" } else { "commands" };
+    out.push_str("# Rebase ");
+    out.push_str(onto_abbrev);
+    out.push_str("..");
+    out.push_str(head_abbrev);
+    out.push_str(" onto ");
+    out.push_str(onto_abbrev);
+    out.push_str(" (");
+    out.push_str(&count.to_string());
+    out.push(' ');
+    out.push_str(noun);
+    out.push_str(")\n");
+    out.push_str(TODO_HELP_COMMENTS_WITH_MERGES);
+    out
+}
+
 /// Comment Git prints when `--edit-todo` rewrites an in-progress list (I7 / S5).
 pub const ONGOING_REBASE_TODO_HINT: &str =
     "# You are editing the todo file of an ongoing interactive rebase.\n";
@@ -239,6 +319,31 @@ fn format_instruction_line(instruction: &TodoInstruction) -> String {
             commit: Some(commit),
         } => format!("drop {commit}"),
         TodoInstruction::Drop { commit: None } => "drop".to_string(),
+        TodoInstruction::Label { name } => format!("label {name}"),
+        TodoInstruction::Reset { label } => format!("reset {label}"),
+        TodoInstruction::Merge {
+            commit,
+            reword,
+            label,
+            oneline,
+        } => {
+            let mut line = String::from("merge ");
+            if let Some(commit) = commit {
+                if *reword {
+                    line.push_str("-c ");
+                } else {
+                    line.push_str("-C ");
+                }
+                line.push_str(commit);
+                line.push(' ');
+            }
+            line.push_str(label);
+            if let Some(oneline) = oneline {
+                line.push_str(" # ");
+                line.push_str(oneline);
+            }
+            line
+        }
     }
 }
 
@@ -310,8 +415,72 @@ fn parse_instruction(command: &str, rest: &str) -> Result<Option<TodoInstruction
                 }))
             }
         }
+        "label" | "l" => parse_label(rest).map(Some),
+        "reset" | "t" => parse_reset(rest).map(Some),
+        "merge" | "m" => parse_merge(rest).map(Some),
         _ => Ok(None),
     }
+}
+
+fn strip_todo_comment(rest: &str) -> (&str, Option<&str>) {
+    match rest.find('#') {
+        Some(idx) => {
+            let before = rest[..idx].trim();
+            let comment = rest[idx + 1..].trim();
+            let oneline = (!comment.is_empty()).then_some(comment);
+            (before, oneline)
+        }
+        None => (rest.trim(), None),
+    }
+}
+
+fn parse_label(rest: &str) -> Result<TodoInstruction, ()> {
+    let (body, _) = strip_todo_comment(rest);
+    let mut tokens = body.split_whitespace();
+    let name = tokens.next().ok_or(())?;
+    if tokens.next().is_some() {
+        return Err(());
+    }
+    Ok(TodoInstruction::Label {
+        name: name.to_string(),
+    })
+}
+
+fn parse_reset(rest: &str) -> Result<TodoInstruction, ()> {
+    let (body, _) = strip_todo_comment(rest);
+    if body.is_empty() {
+        return Err(());
+    }
+    Ok(TodoInstruction::Reset {
+        label: body.to_string(),
+    })
+}
+
+fn parse_merge(rest: &str) -> Result<TodoInstruction, ()> {
+    let (body, oneline) = strip_todo_comment(rest);
+    let mut tokens = body.split_whitespace();
+    let first = tokens.next().ok_or(())?;
+    let (commit, reword, first_label) = match first {
+        "-C" => {
+            let commit = tokens.next().ok_or(())?;
+            let label = tokens.next().ok_or(())?;
+            (Some(commit.to_string()), false, label)
+        }
+        "-c" => {
+            let commit = tokens.next().ok_or(())?;
+            let label = tokens.next().ok_or(())?;
+            (Some(commit.to_string()), true, label)
+        }
+        label => (None, false, label),
+    };
+    let mut labels = vec![first_label];
+    labels.extend(tokens);
+    Ok(TodoInstruction::Merge {
+        commit,
+        reword,
+        label: labels.join(" "),
+        oneline: oneline.map(str::to_string),
+    })
 }
 
 fn parse_fixup(rest: &str) -> Result<TodoInstruction, ()> {
@@ -606,5 +775,78 @@ d nnn4444
             3,
             "exec/break must not invent oids: {oids:?}"
         );
+    }
+
+    #[test]
+    fn parse_and_format_rebase_merges_instructions() {
+        let text = "\
+label onto
+l branch-a # side branch
+reset onto
+t c74e33b # base
+merge -C fc365aa branch-a # merge branch-a
+m -c 1122334 branch-a # reword merge
+merge branch-a # custom merge
+";
+        let parsed = parse_todo(text).expect("merge-preserving todo must parse");
+        assert_eq!(
+            parsed,
+            vec![
+                TodoInstruction::Label {
+                    name: "onto".into(),
+                },
+                TodoInstruction::Label {
+                    name: "branch-a".into(),
+                },
+                TodoInstruction::Reset {
+                    label: "onto".into(),
+                },
+                TodoInstruction::Reset {
+                    label: "c74e33b".into(),
+                },
+                TodoInstruction::Merge {
+                    commit: Some("fc365aa".into()),
+                    reword: false,
+                    label: "branch-a".into(),
+                    oneline: Some("merge branch-a".into()),
+                },
+                TodoInstruction::Merge {
+                    commit: Some("1122334".into()),
+                    reword: true,
+                    label: "branch-a".into(),
+                    oneline: Some("reword merge".into()),
+                },
+                TodoInstruction::Merge {
+                    commit: None,
+                    reword: false,
+                    label: "branch-a".into(),
+                    oneline: Some("custom merge".into()),
+                },
+            ]
+        );
+        assert_eq!(parsed[4].commit_oid(), Some("fc365aa"));
+        assert_eq!(parsed[6].commit_oid(), None);
+
+        let remaining = render_remaining_todo(&parsed, "onto000", "headfff");
+        assert!(remaining.contains("label onto\n"), "{remaining}");
+        assert!(remaining.contains("reset c74e33b\n"), "{remaining}");
+        assert!(
+            remaining.contains("merge -C fc365aa branch-a # merge branch-a\n"),
+            "{remaining}"
+        );
+        assert!(
+            remaining.contains("merge -c 1122334 branch-a # reword merge\n"),
+            "{remaining}"
+        );
+        assert!(
+            remaining.contains("merge branch-a # custom merge\n"),
+            "{remaining}"
+        );
+
+        assert!(parse_todo("label\n").is_err());
+        assert!(parse_todo("label a b\n").is_err());
+        assert!(parse_todo("reset\n").is_err());
+        assert!(parse_todo("merge\n").is_err());
+        assert!(parse_todo("merge -C fc365aa\n").is_err());
     }
 }

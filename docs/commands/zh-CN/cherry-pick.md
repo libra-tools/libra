@@ -335,3 +335,7 @@ Cherry-pick revision 使用 sidecar Change ID 投影和类型化 predecessor 谱
 - `--empty=<stop|drop|keep>` 拒绝与 sequencer 控制选项（`--continue`/`--skip`/`--abort`/`--quit`）组合，支持显式 `--empty=stop` 与多提交空提交停止恢复（`SAA-03`）。
 - 修订范围遵循 `rev-list --reverse` 非线性顺序并支持 `..B`、`A..`、`A...B`、`^A B`，对齐 Git >= 2.21 的 `-m` / `--mainline` 语义（`SAA-04`）。
 - `--rerere-autoupdate` / `--no-rerere-autoupdate` 校验互斥并跨多次冲突 `--continue` 持久化；支持常规 unborn `HEAD` cherry-pick（在 unborn `HEAD` 上抑制写入 `ORIG_HEAD`）以及 `--ff` 暂存条目保护（`SAA-06`）。
+
+## Wave AD 补充说明（`MP2-21`）
+
+- 发生冲突的 `libra cherry-pick` 与 `libra cherry-pick -n` / `--no-commit` 现统一返回对齐 Git 的退出码 `1`（`MP2-21` / `#1028`）。

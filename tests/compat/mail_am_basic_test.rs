@@ -5570,10 +5570,15 @@ fn am10_whitespace_shared_pipeline() {
 fn am10_whitespace_unsupported_rejected() {
     let (fixture, patches) = setup_whitespace_series();
     let p1 = patches[0].to_str().expect("p1");
-    for unsupported in ["nowarn", "warn", "error", "error-all", "bogus"] {
+    for unsupported in ["bogus", "unknown-action"] {
         let out = fixture.run(
             &fixture.repo,
             &["am", &format!("--whitespace={unsupported}"), p1],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "invalid --whitespace exits 129"
         );
         assert_failure(&out, "unsupported --whitespace action");
         assert_no_am_state(&fixture);
@@ -6662,7 +6667,7 @@ fn am11_quoted_cr_am_config() {
 #[test]
 fn am11_quoted_cr_invalid_config() {
     let (fixture, patch) = setup_quoted_cr_am_fixture();
-    for bad in ["bogus", "warn", "nowarn"] {
+    for bad in ["bogus", "invalid-mode"] {
         fixture.success(&fixture.repo, &["config", "set", "mailinfo.quotedCr", bad]);
         let out = fixture.run(&fixture.repo, &["am", patch.to_str().expect("p")]);
         assert_failure(&out, "mailinfo.quotedCr");
@@ -6687,7 +6692,7 @@ fn am11_quoted_cr_cli_precedence() {
         "line1\nline2-updated\n"
     );
 
-    // 2. Invalid CLI `--quoted-cr=warn` overrides valid config `mailinfo.quotedCr=strip` and fails.
+    // 2. Invalid CLI `--quoted-cr=bogus` overrides valid config `mailinfo.quotedCr=strip` and fails.
     let (fixture2, patch2) = setup_quoted_cr_am_fixture();
     fixture2.success(
         &fixture2.repo,
@@ -6695,8 +6700,9 @@ fn am11_quoted_cr_cli_precedence() {
     );
     let out = fixture2.run(
         &fixture2.repo,
-        &["am", "--quoted-cr=warn", patch2.to_str().expect("p")],
+        &["am", "--quoted-cr=bogus", patch2.to_str().expect("p")],
     );
+    assert_eq!(out.status.code(), Some(129));
     assert_failure(&out, "unsupported --quoted-cr action");
     assert_no_am_state(&fixture2);
 }
@@ -6705,12 +6711,266 @@ fn am11_quoted_cr_cli_precedence() {
 fn am11_quoted_cr_unsupported_cli() {
     let (fixture, patch) = setup_quoted_cr_am_fixture();
     let p = patch.to_str().expect("p");
-    for unsupported in ["warn", "nowarn", "bogus"] {
+    for unsupported in ["bogus", "invalid-action"] {
         let out = fixture.run(
             &fixture.repo,
             &["am", &format!("--quoted-cr={unsupported}"), p],
         );
+        assert_eq!(out.status.code(), Some(129));
         assert_failure(&out, "unsupported --quoted-cr action");
         assert_no_am_state(&fixture);
+    }
+}
+
+/// SAA-01 AC1 (TC-0113/0114/0116/0117): `am --empty=stop|drop|keep` and
+/// `--allow-empty` (both as start alias and as resume verb after `--empty=stop`).
+#[test]
+fn saa01_am_empty_modes_and_allow_empty() {
+    let empty_mail = concat!(
+        "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\n",
+        "From: Empty Author <empty@example.com>\n",
+        "Date: Tue, 14 Jul 2026 10:00:00 +0800\n",
+        "Subject: [PATCH] empty subject\n",
+        "\n",
+        "Empty body paragraph.\n",
+        "---\n",
+    );
+    let real_mail = format_mail(
+        "real change",
+        "Real body.",
+        concat!(
+            "diff --git a/file.txt b/file.txt\n",
+            "--- a/file.txt\n",
+            "+++ b/file.txt\n",
+            "@@ -1 +1 @@\n",
+            "-base\n",
+            "+updated\n",
+        ),
+    );
+
+    // 1. `--empty=stop` pauses with exit 128 and active am session; `--allow-empty`
+    //    resumes by recording the empty commit and applying the following patch.
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("file.txt", "base\n", "base");
+    let p_empty = fixture.root.join("0001-empty.patch");
+    let p_real = fixture.root.join("0002-real.patch");
+    fs::write(&p_empty, empty_mail).unwrap();
+    fs::write(&p_real, &real_mail).unwrap();
+
+    let stop = fixture.run(
+        &fixture.repo,
+        &[
+            "am",
+            "--empty=stop",
+            p_empty.to_str().unwrap(),
+            p_real.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(stop.status.code(), Some(128), "empty=stop exits 128");
+    assert_failure(&stop, "Patch is empty.");
+    assert_eq!(fixture.rev_parse("HEAD"), base);
+
+    let resume = fixture.success(&fixture.repo, &["am", "--allow-empty"]);
+    assert!(
+        String::from_utf8_lossy(&resume.stdout)
+            .contains("No changes - recorded it as an empty commit.")
+    );
+    let log = stdout_trim(&fixture.success(&fixture.repo, &["log", "--format=%s|%an"]));
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines[..2],
+        ["real change|Mail Author", "empty subject|Empty Author"]
+    );
+    assert_eq!(
+        stdout_trim(&fixture.success(&fixture.repo, &["rev-parse", "HEAD^^{tree}"])),
+        stdout_trim(&fixture.success(&fixture.repo, &["rev-parse", &format!("{base}^{{tree}}")]))
+    );
+    assert_no_am_state(&fixture);
+
+    // 2. `--empty=drop` skips empty mail with notice and applies remaining mail.
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let drop_out = fixture.success(
+        &fixture.repo,
+        &[
+            "am",
+            "--empty=drop",
+            p_empty.to_str().unwrap(),
+            p_real.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&drop_out.stdout).contains("Skipping: empty subject"),
+        "expected Skipping notice: {}",
+        String::from_utf8_lossy(&drop_out.stdout)
+    );
+    let drop_log = stdout_trim(&fixture.success(&fixture.repo, &["log", "--format=%s"]));
+    assert_eq!(
+        drop_log.lines().collect::<Vec<_>>(),
+        ["real change", "base"]
+    );
+    assert_no_am_state(&fixture);
+
+    // 3. `--empty=keep` and start-mode `--allow-empty` create empty commit preserving metadata.
+    for flag in ["--empty=keep", "--allow-empty"] {
+        fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+        let keep_out = fixture.success(&fixture.repo, &["am", flag, p_empty.to_str().unwrap()]);
+        assert!(
+            String::from_utf8_lossy(&keep_out.stdout)
+                .contains("Creating an empty commit: empty subject"),
+            "{flag}: {}",
+            String::from_utf8_lossy(&keep_out.stdout)
+        );
+        let msg = stdout_trim(
+            &fixture.success(&fixture.repo, &["show", "-s", "--pretty=format:%B", "HEAD"]),
+        );
+        assert_eq!(msg, "empty subject\n\nEmpty body paragraph.");
+        assert_eq!(
+            stdout_trim(&fixture.success(&fixture.repo, &["log", "-1", "--format=%an <%ae>"])),
+            "Empty Author <empty@example.com>"
+        );
+    }
+
+    // 4. Last-wins between `--empty=...` and `--allow-empty`, plus control mutual exclusion.
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    fixture.success(
+        &fixture.repo,
+        &[
+            "am",
+            "--allow-empty",
+            "--empty=drop",
+            p_empty.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        fixture.rev_parse("HEAD"),
+        base,
+        "--empty=drop wins over earlier --allow-empty"
+    );
+    fixture.success(
+        &fixture.repo,
+        &[
+            "am",
+            "--empty=drop",
+            "--allow-empty",
+            p_empty.to_str().unwrap(),
+        ],
+    );
+    assert_ne!(
+        fixture.rev_parse("HEAD"),
+        base,
+        "--allow-empty wins over earlier --empty=drop"
+    );
+    for control in ["--continue", "--skip", "--abort", "--retry"] {
+        let bad = fixture.run(&fixture.repo, &["am", "--empty=keep", control]);
+        assert_eq!(
+            bad.status.code(),
+            Some(129),
+            "--empty with {control} must fail"
+        );
+    }
+}
+
+/// SAA-01 AC2: all Git `--whitespace` actions (`nowarn`, `warn`, `fix`, `strip`,
+/// `error`, `error-all`).
+#[test]
+fn saa01_am_all_whitespace_modes() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("f.txt", "init\n", "base");
+
+    let patch = fixture.root.join("ws.patch");
+    fs::write(
+        &patch,
+        format_mail(
+            "ws test",
+            "",
+            concat!(
+                "diff --git a/f.txt b/f.txt\n",
+                "--- a/f.txt\n",
+                "+++ b/f.txt\n",
+                "@@ -1 +1,3 @@\n",
+                " init\n",
+                "+trailing   \n",
+                "+ \tindent  \n",
+            ),
+        ),
+    )
+    .unwrap();
+    let p = patch.to_str().unwrap();
+
+    // `nowarn`: quiet stderr, whitespace preserved.
+    let nowarn = fixture.success(&fixture.repo, &["am", "--whitespace=nowarn", p]);
+    assert!(nowarn.stderr.is_empty(), "nowarn must stay silent");
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("f.txt")).unwrap(),
+        "init\ntrailing   \n \tindent  \n"
+    );
+
+    // `warn`: warns on stderr, whitespace preserved.
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let warn = fixture.success(&fixture.repo, &["am", "--whitespace=warn", p]);
+    let warn_err = String::from_utf8_lossy(&warn.stderr);
+    assert!(
+        warn_err.contains("trailing whitespace.")
+            && warn_err.contains("2 lines add whitespace errors."),
+        "expected warn diagnostics, got: {warn_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("f.txt")).unwrap(),
+        "init\ntrailing   \n \tindent  \n"
+    );
+
+    // `strip` (synonym for `fix`): fixes added whitespace.
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    fixture.success(&fixture.repo, &["am", "--whitespace=strip", p]);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("f.txt")).unwrap(),
+        "init\ntrailing\n\tindent\n"
+    );
+
+    // `error` and `error-all`: reject patch and leave resumable am session.
+    for mode in ["error", "error-all"] {
+        fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+        let err_out = fixture.run(&fixture.repo, &["am", &format!("--whitespace={mode}"), p]);
+        assert!(!err_out.status.success(), "--whitespace={mode} must reject");
+        assert_failure(&err_out, "2 lines add whitespace errors.");
+        assert_eq!(
+            fs::read_to_string(fixture.repo.join("f.txt")).unwrap(),
+            "init\n",
+            "rejected patch must not modify worktree"
+        );
+        fixture.success(&fixture.repo, &["am", "--abort"]);
+        assert_no_am_state(&fixture);
+    }
+}
+
+/// SAA-01 AC3: `am --quoted-cr=warn` & `nowarn` (plus `mailinfo.quotedCr=warn`).
+#[test]
+fn saa01_am_quoted_cr_warn_and_nowarn() {
+    let (fixture, patch) = setup_quoted_cr_am_fixture();
+    let p = patch.to_str().unwrap();
+
+    // `warn` emits `warning: quoted CRLF detected` on stderr (patch has CRLF so it
+    // preserves CRLF and does not match LF file — abort cleanly after checking warning).
+    let warn_out = fixture.run(&fixture.repo, &["am", "--quoted-cr=warn", p]);
+    let warn_err = String::from_utf8_lossy(&warn_out.stderr);
+    assert!(
+        warn_err.contains("warning: quoted CRLF detected"),
+        "am --quoted-cr=warn must emit CRLF warning: {warn_err}"
+    );
+    if !warn_out.status.success() {
+        let _ = fixture.run(&fixture.repo, &["am", "--abort"]);
+    }
+
+    // `nowarn` emits NO CRLF warning on stderr.
+    let nowarn_out = fixture.run(&fixture.repo, &["am", "--quoted-cr=nowarn", p]);
+    let nowarn_err = String::from_utf8_lossy(&nowarn_out.stderr);
+    assert!(
+        !nowarn_err.contains("warning: quoted CRLF detected"),
+        "am --quoted-cr=nowarn must not emit CRLF warning: {nowarn_err}"
+    );
+    if !nowarn_out.status.success() {
+        let _ = fixture.run(&fixture.repo, &["am", "--abort"]);
     }
 }

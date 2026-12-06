@@ -508,3 +508,7 @@ merge and pull ff-only print git's diverging advice，配置 `advice.diverging=f
 显式仓库与 refspec 时，`pull --rebase . <branch>` 直接变基到该本地分支，不要求跟踪配置；`--ff`/`--no-ff` 不会关闭变基，`--ff-only` 仍拒绝分叉历史。
 
 pull 冲突退出码为 **1**；可快进脏工作区/未跟踪冲突拒绝为 **1**，三方等价场景为 **2**；稳定码仍为 `LBR-CONFLICT-002`。
+
+## Wave AD 补充说明（`MP2-12`）
+
+- `libra pull --verify-signatures` 与 `libra merge --verify-signatures` 保持一致，明确区分 `UntrustedMergeSignature` 与 `BadMergeSignature`（`MP2-12` / `#1004`）。

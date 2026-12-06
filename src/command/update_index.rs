@@ -57,12 +57,16 @@ EXAMPLES:
     libra update-index --force-remove old.txt   Drop a path even when its file is gone
     libra update-index --skip-worktree s.txt    Mark s.txt index-only (status/diff ignore its worktree copy)
     libra update-index --no-skip-worktree s.txt Clear the skip-worktree mark again
+    libra update-index --assume-unchanged a.txt Mark a.txt assume-unchanged (CE_VALID)
+    libra update-index --no-assume-unchanged a.txt Clear the assume-unchanged mark again
+    libra update-index --unresolve conflict.txt Restore unmerged stages (1/2/3) for a resolved conflict
     libra update-index --cacheinfo 100644,<oid>,dir/f.txt
                                                  Register an entry directly from an object id
     libra update-index --add --cacheinfo 100644 <oid> dir/f.txt
                                                  Legacy 3-argument --cacheinfo form
-    libra update-index --again                  Re-stage entries that differ from HEAD
+    libra update-index --again                  Re-stage entries that differ from HEAD (short: -g)
     libra update-index --refresh                Re-stat the index; exit 1 when a file needs update
+    libra update-index --really-refresh         Like --refresh, but also re-check assume-unchanged entries
     libra update-index --chmod=+x run.sh        Flip the executable bit in the index
     printf '100644,<oid>,f.txt' | libra update-index --index-info
                                                  Read entries from stdin, apply all-or-nothing
@@ -108,6 +112,22 @@ pub struct UpdateIndexArgs {
     #[clap(long = "no-skip-worktree")]
     pub no_skip_worktree: bool,
 
+    /// Set the assume-unchanged (`CE_VALID`) bit on tracked stage-0 paths so
+    /// status, diff, refresh, and worktree grep treat them as unchanged without
+    /// inspecting the working tree. Paths absent from the index fail with
+    /// `Unable to mark file` (exit 128).
+    #[clap(long = "assume-unchanged")]
+    pub assume_unchanged: bool,
+
+    /// Clear the assume-unchanged (`CE_VALID`) bit from tracked stage-0 paths.
+    #[clap(long = "no-assume-unchanged")]
+    pub no_assume_unchanged: bool,
+
+    /// Restore unmerged conflict stages (1/2/3) for previously resolved paths
+    /// from the resolve-undo journal or active merge/sequencer state.
+    #[clap(long = "unresolve")]
+    pub unresolve: bool,
+
     /// Register an index entry directly from `<mode>,<object>,<path>` or the
     /// legacy 3-argument form `<mode> <object> <path>` without reading the
     /// working tree (the object need not exist yet). Repeatable.
@@ -125,14 +145,15 @@ pub struct UpdateIndexArgs {
     /// Re-stat the index against the working tree (git's `--refresh`):
     /// entries whose stat changed but whose content still matches are
     /// re-statted silently; modified files print `<path>: needs update` and
-    /// the command exits 1. `-q`/`--ignore-missing`/`--unmerged` must precede
-    /// `--refresh`, exactly as in git (options are processed in order).
+    /// the command exits 1. Entries marked assume-unchanged (`CE_VALID`) are
+    /// skipped without clearing the bit. `-q`/`--ignore-missing`/`--unmerged`
+    /// must precede `--refresh`, exactly as in git (options are processed in order).
     #[clap(long)]
     pub refresh: bool,
 
-    /// Like `--refresh`, but re-checks entries marked assume-unchanged.
-    /// Libra has no assume-unchanged bit (DEFER-02), so the two flags are
-    /// equivalent.
+    /// Like `--refresh`, but re-checks entries marked assume-unchanged
+    /// (`CE_VALID`) against the working tree, clearing the bit and reporting
+    /// `needs update` when a file differs.
     #[clap(long = "really-refresh")]
     pub really_refresh: bool,
 
@@ -191,6 +212,7 @@ pub struct UpdateIndexArgs {
     /// on an unborn HEAD). Consumes all remaining tokens as pathspecs
     /// (defaulting to the current directory when omitted).
     #[clap(
+        short = 'g',
         long = "again",
         value_name = "PATHSPEC",
         num_args = 0..,
@@ -243,6 +265,24 @@ pub async fn execute_safe(args: UpdateIndexArgs, output: &OutputConfig) -> CliRe
         .clone()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(path::index);
+
+    let needs_resolve_undo_lock = ops.iter().any(|op| {
+        matches!(
+            op,
+            Op::Path { ctx, .. } if ctx.unresolve
+        ) || matches!(op, Op::Stdin { .. }) && args.unresolve
+    });
+    let tx_lock = if needs_resolve_undo_lock {
+        Some(
+            crate::utils::index_tx::acquire_lock(&index_path).map_err(|error| {
+                CliError::fatal(format!("failed to lock index: {error}"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?,
+        )
+    } else {
+        None
+    };
+
     // GIT_INDEX_FILE parity: an explicit --index-file that doesn't exist yet
     // starts as an EMPTY index (scratch composition).
     let mut index = if args.index_file.is_some() && !index_path.exists() {
@@ -254,12 +294,26 @@ pub async fn execute_safe(args: UpdateIndexArgs, output: &OutputConfig) -> CliRe
         })?
     };
 
+    let mut resolve_undo_journal = tx_lock
+        .as_ref()
+        .and_then(|lock| crate::utils::index_tx::load_valid_journal_locked(lock, &index_path));
+    let mut resolve_undo_consumed: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut pending_resolve_undo: Vec<crate::utils::index_tx::PendingResolveUndo> = Vec::new();
+    let head_oid_for_undo = Head::current_commit_result()
+        .await
+        .ok()
+        .flatten()
+        .map(|h| h.to_string())
+        .unwrap_or_default();
+
     // ADR-FM-04: `core.fileMode=false` keeps an existing entry's mode and makes
     // new paths plain 100644. (--cacheinfo carries an explicit mode and is
     // unaffected.)
     let file_mode = crate::internal::config::core_file_mode().await?;
 
     let workdir = util::working_dir();
+    let current_dir = util::cur_dir();
     let mut updated = 0usize;
     let mut removed = 0usize;
     let mut refresh_errors = false;
@@ -268,7 +322,18 @@ pub async fn execute_safe(args: UpdateIndexArgs, output: &OutputConfig) -> CliRe
         match op {
             Op::Cacheinfo(spec) => {
                 let entry = parse_cacheinfo_entry(&spec)?;
-                crate::utils::index_ext::update_preserving_flags(&mut index, entry);
+                if let Some(undo) = capture_resolve_undo_for_path(
+                    &index,
+                    &entry.name,
+                    &head_oid_for_undo,
+                    entry.mode,
+                    &entry.hash.to_string(),
+                ) {
+                    pending_resolve_undo.push(undo);
+                }
+                crate::utils::index_ext::replace_clearing_flags_and_higher_stages(
+                    &mut index, entry,
+                );
                 if spec.verbose {
                     verbose_line(
                         output,
@@ -282,21 +347,43 @@ pub async fn execute_safe(args: UpdateIndexArgs, output: &OutputConfig) -> CliRe
                 updated += 1;
             }
             Op::Path { path, ctx } => {
-                let (added, dropped) =
-                    process_one_path(&mut index, &path, &ctx, &workdir, file_mode, output)?;
-                updated += added;
-                removed += dropped;
+                if ctx.unresolve {
+                    let repo_path = resolve_positional_index_path(&path, &current_dir, &workdir)?;
+                    let (added, dropped) = apply_unresolve_path(
+                        &mut index,
+                        &repo_path,
+                        &ctx,
+                        resolve_undo_journal.as_ref(),
+                        &mut resolve_undo_consumed,
+                        output,
+                    )
+                    .await?;
+                    updated += added;
+                    removed += dropped;
+                } else {
+                    let repo_path = resolve_positional_index_path(&path, &current_dir, &workdir)?;
+                    let (added, dropped) = process_one_path(
+                        &mut index,
+                        &repo_path,
+                        &path,
+                        &ctx,
+                        &workdir,
+                        file_mode,
+                        &head_oid_for_undo,
+                        &mut pending_resolve_undo,
+                        output,
+                    )?;
+                    updated += added;
+                    removed += dropped;
+                }
             }
             Op::Refresh { switches } => {
-                // `--really-refresh` ≡ `--refresh`: it only re-checks git's
-                // assume-unchanged (CE_VALID) entries, which Libra does not
-                // support (DEFER-02). Both drop a leftover CE_VALID bit from
-                // every stage-0 entry they visit (issues/637).
                 let options = refresh::RefreshOptions {
                     quiet: switches.quiet,
                     ignore_missing: switches.ignore_missing,
                     allow_unmerged: switches.allow_unmerged,
                     file_mode,
+                    ignore_valid: switches.really,
                 };
                 let candidates = all_refresh_candidates(&index);
                 let report =
@@ -317,28 +404,94 @@ pub async fn execute_safe(args: UpdateIndexArgs, output: &OutputConfig) -> CliRe
                     &workdir,
                     file_mode,
                     &ctx_final(&args),
+                    &head_oid_for_undo,
+                    &mut pending_resolve_undo,
+                    resolve_undo_journal.as_ref(),
+                    &mut resolve_undo_consumed,
                     output,
-                )?;
+                )
+                .await?;
                 updated += added;
                 removed += dropped;
             }
             Op::Again { pathspecs, ctx } => {
-                let (added, dropped) =
-                    apply_again(&mut index, &pathspecs, ctx, &workdir, file_mode, output).await?;
+                let (added, dropped) = apply_again(
+                    &mut index,
+                    &pathspecs,
+                    ctx,
+                    &workdir,
+                    file_mode,
+                    &head_oid_for_undo,
+                    &mut pending_resolve_undo,
+                    output,
+                )
+                .await?;
                 updated += added;
                 removed += dropped;
             }
         }
     }
 
-    // ADR-UX-04: refuse to save any index containing an all-zero object id in
-    // stages 0..=3 so Libra never writes a null-OID index that Git rejects.
+    // ADR-UX-04 / DEFER-UX-09: refuse to save any index containing an all-zero
+    // object id in stages 0..=3 unless `GIT_ALLOW_NULL_SHA1` is set.
     reject_null_object_ids(&index, args.index_file.as_deref())?;
 
-    crate::utils::index_tx::publish(&index, &index_path).map_err(|error| {
-        CliError::fatal(format!("failed to save index: {error}"))
-            .with_stable_code(StableErrorCode::RepoStateInvalid)
-    })?;
+    if let Some(lock) = tx_lock {
+        let mut final_undo: Vec<crate::utils::index_tx::PendingResolveUndo> = Vec::new();
+        if let Some(journal) = resolve_undo_journal.take() {
+            for (path_str, rec) in journal.records {
+                if !resolve_undo_consumed.contains(&path_str) {
+                    final_undo.push(crate::utils::index_tx::PendingResolveUndo {
+                        path: path_str,
+                        head: rec.head,
+                        stage0_mode: rec.stage0_mode,
+                        stage0_hash: rec.stage0_hash,
+                        stage1: rec.stage1,
+                        stage2: rec.stage2,
+                        stage3: rec.stage3,
+                    });
+                }
+            }
+        }
+        final_undo.extend(pending_resolve_undo);
+        crate::utils::index_tx::publish_with_resolve_undo_locked(
+            &lock,
+            &index,
+            &index_path,
+            &final_undo,
+        )
+        .map_err(|error| {
+            CliError::fatal(format!("failed to save index: {error}"))
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+        })?;
+        if final_undo.is_empty() && !resolve_undo_consumed.is_empty() {
+            let journal_file = crate::utils::index_tx::journal_path(&index_path);
+            if let Err(err) = fs::remove_file(&journal_file)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "warning: resolve-undo journal was not removed ({}): {err}",
+                    journal_file.display()
+                );
+            }
+        }
+        drop(lock);
+    } else if !pending_resolve_undo.is_empty() {
+        crate::utils::index_tx::publish_with_resolve_undo(
+            &index,
+            &index_path,
+            &pending_resolve_undo,
+        )
+        .map_err(|error| {
+            CliError::fatal(format!("failed to save index: {error}"))
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+        })?;
+    } else {
+        crate::utils::index_tx::publish(&index, &index_path).map_err(|error| {
+            CliError::fatal(format!("failed to save index: {error}"))
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+        })?;
+    }
 
     if output.is_json() && !refresh_errors {
         emit_json_data(
@@ -365,6 +518,9 @@ struct PathContext {
     force_remove: bool,
     skip_worktree: bool,
     no_skip_worktree: bool,
+    assume_unchanged: bool,
+    no_assume_unchanged: bool,
+    unresolve: bool,
     info_only: bool,
     verbose: bool,
     /// Target mode after the most recent `--chmod=(+|-)x` in argv order.
@@ -379,6 +535,7 @@ struct RefreshSwitches {
     quiet: bool,
     ignore_missing: bool,
     allow_unmerged: bool,
+    really: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,8 +653,23 @@ fn ordered_operations_from(tokens: &[String]) -> CliResult<Vec<Op>> {
             "--add" => ctx.add = true,
             "--remove" => ctx.remove = true,
             "--force-remove" => ctx.force_remove = true,
-            "--skip-worktree" => ctx.skip_worktree = true,
-            "--no-skip-worktree" => ctx.no_skip_worktree = true,
+            "--skip-worktree" => {
+                ctx.skip_worktree = true;
+                ctx.no_skip_worktree = false;
+            }
+            "--no-skip-worktree" => {
+                ctx.no_skip_worktree = true;
+                ctx.skip_worktree = false;
+            }
+            "--assume-unchanged" => {
+                ctx.assume_unchanged = true;
+                ctx.no_assume_unchanged = false;
+            }
+            "--no-assume-unchanged" => {
+                ctx.no_assume_unchanged = true;
+                ctx.assume_unchanged = false;
+            }
+            "--unresolve" => ctx.unresolve = true,
             "--info-only" => ctx.info_only = true,
             "--verbose" => ctx.verbose = true,
             _ if token.starts_with("--chmod=") => {
@@ -552,8 +724,18 @@ fn ordered_operations_from(tokens: &[String]) -> CliResult<Vec<Op>> {
             _ if token.starts_with("--cacheinfo=") => {
                 return Err(CliError::command_usage("option `cacheinfo' takes no value"));
             }
-            "--refresh" => ops.push(Op::Refresh { switches }),
-            "--really-refresh" => ops.push(Op::Refresh { switches }),
+            "--refresh" => ops.push(Op::Refresh {
+                switches: RefreshSwitches {
+                    really: false,
+                    ..switches
+                },
+            }),
+            "--really-refresh" => ops.push(Op::Refresh {
+                switches: RefreshSwitches {
+                    really: true,
+                    ..switches
+                },
+            }),
             "--ignore-missing" => switches.ignore_missing = true,
             "--unmerged" => switches.allow_unmerged = true,
             "-z" | "--null" => nul = true,
@@ -565,13 +747,36 @@ fn ordered_operations_from(tokens: &[String]) -> CliResult<Vec<Op>> {
                 must_be_last(tokens, index, "--stdin", &usage_128)?;
                 ops.push(Op::Stdin { nul });
             }
-            "--again" => {
+            "--again" | "-g" => {
                 let pathspecs = tokens[index + 1..].to_vec();
                 ops.push(Op::Again { pathspecs, ctx });
                 break;
             }
             _ if token.starts_with("--again=") => {
                 return Err(CliError::command_usage("option `again' takes no value"));
+            }
+            _ if token.starts_with('-')
+                && !token.starts_with("--")
+                && token.len() > 2
+                && token[1..].bytes().all(|b| matches!(b, b'q' | b'z' | b'g')) =>
+            {
+                let mut hit_again = false;
+                for ch in token[1..].bytes() {
+                    match ch {
+                        b'q' => switches.quiet = true,
+                        b'z' => nul = true,
+                        b'g' => {
+                            let pathspecs = tokens[index + 1..].to_vec();
+                            ops.push(Op::Again { pathspecs, ctx });
+                            hit_again = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if hit_again {
+                    break;
+                }
             }
             _ => ops.push(Op::Path {
                 path: token.clone(),
@@ -617,6 +822,9 @@ fn ctx_final(args: &UpdateIndexArgs) -> PathContext {
         force_remove: args.force_remove,
         skip_worktree: args.skip_worktree,
         no_skip_worktree: args.no_skip_worktree,
+        assume_unchanged: args.assume_unchanged,
+        no_assume_unchanged: args.no_assume_unchanged,
+        unresolve: args.unresolve,
         info_only: args.info_only,
         verbose: args.verbose,
         chmod: args.chmod.last().and_then(|flip| match flip.as_str() {
@@ -627,6 +835,314 @@ fn ctx_final(args: &UpdateIndexArgs) -> PathContext {
     }
 }
 
+/// Lexically normalize `path` by resolving `.` and `..` without touching disk.
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Resolve a CLI positional path relative to `current_dir` against `workdir`,
+/// returning the repo-root-relative forward-slash index key (DEFER-UX-05).
+/// When invoked at the repository root with a simple relative path, preserves
+/// the exact spelling for diagnostics.
+fn resolve_positional_index_path(
+    raw: &str,
+    current_dir: &Path,
+    workdir: &Path,
+) -> CliResult<String> {
+    let outside_err = || {
+        CliError::command_usage(format!("path '{raw}' is outside the repository"))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128)
+    };
+    let canon_cur = fs::canonicalize(current_dir).unwrap_or_else(|_| current_dir.to_path_buf());
+    let canon_root = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    let raw_path = Path::new(raw);
+    let needs_resolution = raw_path.is_absolute()
+        || canon_cur != canon_root
+        || raw.starts_with("./")
+        || raw.contains("/./")
+        || raw.contains("..")
+        || raw == ".";
+    if !needs_resolution {
+        return Ok(raw.replace('\\', "/"));
+    }
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        canon_cur.join(raw_path)
+    };
+    let normalized = lexical_normalize_path(&joined);
+    let rel = normalized
+        .strip_prefix(&canon_root)
+        .or_else(|_| normalized.strip_prefix(workdir))
+        .map_err(|_| outside_err())?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if rel_str.is_empty() {
+        return Err(outside_err());
+    }
+    Ok(rel_str)
+}
+
+/// Capture existing conflict stages 1..=3 into a `PendingResolveUndo` before
+/// replacing `path_str` with stage 0, so `update-index --unresolve` can restore
+/// them later.
+fn capture_resolve_undo_for_path(
+    index: &Index,
+    path_str: &str,
+    head_oid: &str,
+    stage0_mode: u32,
+    stage0_hash: &str,
+) -> Option<crate::utils::index_tx::PendingResolveUndo> {
+    let stage1 = index
+        .get(path_str, 1)
+        .map(|e| crate::utils::index_tx::ResolveUndoStage {
+            mode: e.mode,
+            hash: e.hash.to_string(),
+        });
+    let stage2 = index
+        .get(path_str, 2)
+        .map(|e| crate::utils::index_tx::ResolveUndoStage {
+            mode: e.mode,
+            hash: e.hash.to_string(),
+        });
+    let stage3 = index
+        .get(path_str, 3)
+        .map(|e| crate::utils::index_tx::ResolveUndoStage {
+            mode: e.mode,
+            hash: e.hash.to_string(),
+        });
+    if stage1.is_none() && stage2.is_none() && stage3.is_none() {
+        return None;
+    }
+    Some(crate::utils::index_tx::PendingResolveUndo {
+        path: path_str.to_string(),
+        head: head_oid.to_string(),
+        stage0_mode,
+        stage0_hash: stage0_hash.to_string(),
+        stage1,
+        stage2,
+        stage3,
+    })
+}
+
+/// Look up `(mode, oid)` for `path_str` inside a commit's root tree.
+fn lookup_path_in_commit_tree(
+    storage: &ClientStorage,
+    commit_id: &ObjectHash,
+    path_str: &str,
+) -> CliResult<Option<(u32, ObjectHash)>> {
+    let commit = load_commit_with_storage(storage, commit_id).map_err(|error| {
+        CliError::fatal(format!("unable to read commit {commit_id}: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+    })?;
+    let root_tree = load_tree_with_storage(storage, &commit.tree_id).map_err(|error| {
+        CliError::fatal(format!(
+            "unable to read tree of commit {commit_id}: {error}"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::RepoCorrupt)
+    })?;
+    let mut cursor = HeadTreeCursor::new(root_tree);
+    cursor.lookup(storage, commit_id, path_str)
+}
+
+/// Reconstruct conflict stages (1/2/3) for `path_str` from active
+/// `MERGE_HEAD` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` state when no resolve-undo
+/// journal record exists.
+async fn reconstruct_conflict_stages_from_state(
+    path_str: &str,
+) -> CliResult<Option<Vec<(u8, u32, ObjectHash)>>> {
+    use crate::internal::pseudo_ref::{PseudoRef, WorktreePseudoRefs};
+
+    let pseudo = WorktreePseudoRefs::for_request();
+    let merge_head = pseudo
+        .resolve(PseudoRef::MergeHead)
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!("failed to read MERGE_HEAD: {err}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+        })?
+        .map(|r| r.oid);
+    let cherry_pick_head = pseudo
+        .resolve(PseudoRef::CherryPickHead)
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!("failed to read CHERRY_PICK_HEAD: {err}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+        })?
+        .map(|r| r.oid);
+    let revert_head = pseudo
+        .resolve(PseudoRef::RevertHead)
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!("failed to read REVERT_HEAD: {err}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+        })?
+        .map(|r| r.oid);
+
+    let Some(head_id) = Head::current_commit_result().await.map_err(|error| {
+        CliError::fatal(format!("failed to resolve HEAD: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+    })?
+    else {
+        return Ok(None);
+    };
+
+    let storage = ClientStorage::try_init_local(path::objects()).map_err(|error| {
+        CliError::fatal(format!("failed to open local object store: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+
+    let (base_id, ours_id, theirs_id): (
+        Option<ObjectHash>,
+        Option<ObjectHash>,
+        Option<ObjectHash>,
+    ) = if let Some(oid_str) = merge_head {
+        let theirs = crate::internal::object_format::parse_repo_oid(&oid_str).map_err(|e| {
+            CliError::fatal(format!("invalid MERGE_HEAD '{oid_str}': {e}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        let bases = crate::internal::merge_base::merge_bases(&head_id, &theirs).map_err(|e| {
+            CliError::fatal(format!("failed to compute merge base: {e}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        (bases.first().copied(), Some(head_id), Some(theirs))
+    } else if let Some(oid_str) = cherry_pick_head {
+        let picked = crate::internal::object_format::parse_repo_oid(&oid_str).map_err(|e| {
+            CliError::fatal(format!("invalid CHERRY_PICK_HEAD '{oid_str}': {e}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        let commit = load_commit_with_storage(&storage, &picked).map_err(|e| {
+            CliError::fatal(format!("unable to read CHERRY_PICK_HEAD {picked}: {e}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        (
+            commit.parent_commit_ids.first().copied(),
+            Some(head_id),
+            Some(picked),
+        )
+    } else if let Some(oid_str) = revert_head {
+        let reverted = crate::internal::object_format::parse_repo_oid(&oid_str).map_err(|e| {
+            CliError::fatal(format!("invalid REVERT_HEAD '{oid_str}': {e}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        let commit = load_commit_with_storage(&storage, &reverted).map_err(|e| {
+            CliError::fatal(format!("unable to read REVERT_HEAD {reverted}: {e}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        (
+            Some(reverted),
+            Some(head_id),
+            commit.parent_commit_ids.first().copied(),
+        )
+    } else {
+        return Ok(None);
+    };
+
+    let mut stages = Vec::new();
+    for (stage_num, maybe_commit) in [(1u8, base_id), (2u8, ours_id), (3u8, theirs_id)] {
+        if let Some(cid) = maybe_commit
+            && let Some((mode, oid)) = lookup_path_in_commit_tree(&storage, &cid, path_str)?
+        {
+            stages.push((stage_num, mode, oid));
+        }
+    }
+    if stages.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(stages))
+    }
+}
+
+/// Apply `update-index --unresolve` for one repo-relative path (DEFER-01 / DEFER-UX-02).
+async fn apply_unresolve_path(
+    index: &mut Index,
+    repo_path: &str,
+    ctx: &PathContext,
+    journal: Option<&crate::utils::index_tx::ResolveUndoJournal>,
+    consumed: &mut std::collections::HashSet<String>,
+    output: &OutputConfig,
+) -> CliResult<(usize, usize)> {
+    // Already unmerged with no stage 0: no-op.
+    let has_higher = [1u8, 2, 3]
+        .iter()
+        .any(|stage| index.get(repo_path, *stage).is_some());
+    if has_higher && index.get(repo_path, 0).is_none() {
+        return Ok((0, 0));
+    }
+
+    // 1. Prefer the resolve-undo journal recorded when the conflict was resolved.
+    if let Some(journal) = journal
+        && let Some(record) = journal.records.get(repo_path)
+    {
+        let mut stages = Vec::new();
+        for (stage_num, maybe_stage) in [
+            (1u8, &record.stage1),
+            (2u8, &record.stage2),
+            (3u8, &record.stage3),
+        ] {
+            if let Some(stage_rec) = maybe_stage {
+                let oid = crate::internal::object_format::parse_repo_oid(&stage_rec.hash).map_err(
+                    |e| {
+                        CliError::fatal(format!(
+                            "corrupt resolve-undo record for '{repo_path}': {e}"
+                        ))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                    },
+                )?;
+                stages.push((stage_num, stage_rec.mode, oid));
+            }
+        }
+        if !stages.is_empty() {
+            crate::utils::index_ext::replace_stage0_with_conflict_stages(index, repo_path, &stages);
+            consumed.insert(repo_path.to_string());
+            verbose_line(output, ctx, &format!("unresolve '{repo_path}'"));
+            return Ok((stages.len(), 0));
+        }
+    }
+
+    // 2. Fallback to reconstructing stages 1/2/3 from HEAD + MERGE_HEAD / sequencer state.
+    if let Some(stages) = reconstruct_conflict_stages_from_state(repo_path).await? {
+        crate::utils::index_ext::replace_stage0_with_conflict_stages(index, repo_path, &stages);
+        verbose_line(output, ctx, &format!("unresolve '{repo_path}'"));
+        return Ok((stages.len(), 0));
+    }
+
+    Err(CliError::fatal(format!(
+        "cannot unresolve '{repo_path}': no resolve-undo or active merge state"
+    ))
+    .with_exit_code(128)
+    .with_stable_code(StableErrorCode::RepoStateInvalid))
+}
+
 /// Process one path the way git's `update_one` + trailing `chmod_path` do,
 /// under the flag state captured at that argv position. Returns the number of
 /// entries added/updated and removed.
@@ -634,9 +1150,12 @@ fn ctx_final(args: &UpdateIndexArgs) -> PathContext {
 fn process_one_path(
     index: &mut Index,
     path_str: &str,
+    display_path: &str,
     ctx: &PathContext,
     workdir: &Path,
     file_mode: bool,
+    head_oid_for_undo: &str,
+    pending_resolve_undo: &mut Vec<crate::utils::index_tx::PendingResolveUndo>,
     output: &OutputConfig,
 ) -> CliResult<(usize, usize)> {
     let mut updated = 0usize;
@@ -647,17 +1166,43 @@ fn process_one_path(
             .with_exit_code(128)
     };
 
-    // `--skip-worktree`/`--no-skip-worktree` mark existing stage-0 entries
-    // without reading the working tree, and win over `--force-remove`
-    // (git's update_one handles the mark modes before the force-remove
-    // branch). A path the index does not know is git's
-    // `fatal: Unable to mark file <path>` (exit 128); nothing is saved,
-    // so earlier marks in the same invocation do not persist either.
-    if ctx.skip_worktree || ctx.no_skip_worktree {
-        if !crate::utils::index_ext::set_skip_worktree(index, path_str, ctx.skip_worktree) {
-            return Err(CliError::fatal(format!("Unable to mark file {path_str}"))
-                .with_exit_code(128)
-                .with_stable_code(StableErrorCode::CliInvalidTarget));
+    // `--skip-worktree`/`--no-skip-worktree` and `--assume-unchanged`/
+    // `--no-assume-unchanged` mark existing stage-0 entries without reading the
+    // working tree, and win over `--force-remove` (git's update_one handles
+    // mark modes before the force-remove branch). A path absent from stage 0
+    // fails with git's `fatal: Unable to mark file <path>` (exit 128); nothing
+    // is saved, so earlier marks in the same invocation do not persist either.
+    if ctx.skip_worktree || ctx.no_skip_worktree || ctx.assume_unchanged || ctx.no_assume_unchanged
+    {
+        if ctx.skip_worktree || ctx.no_skip_worktree {
+            if !crate::utils::index_ext::set_skip_worktree(index, path_str, ctx.skip_worktree) {
+                return Err(
+                    CliError::fatal(format!("Unable to mark file {display_path}"))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::CliInvalidTarget),
+                );
+            }
+            let verb = if ctx.skip_worktree {
+                "skip-worktree"
+            } else {
+                "no-skip-worktree"
+            };
+            verbose_line(output, ctx, &format!("{verb} '{path_str}'"));
+        }
+        if ctx.assume_unchanged || ctx.no_assume_unchanged {
+            if !crate::utils::index_ext::set_assume_valid(index, path_str, ctx.assume_unchanged) {
+                return Err(
+                    CliError::fatal(format!("Unable to mark file {display_path}"))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::CliInvalidTarget),
+                );
+            }
+            let verb = if ctx.assume_unchanged {
+                "assume-unchanged"
+            } else {
+                "no-assume-unchanged"
+            };
+            verbose_line(output, ctx, &format!("{verb} '{path_str}'"));
         }
         updated += 1;
         return Ok((updated, removed));
@@ -680,17 +1225,65 @@ fn process_one_path(
         return Ok((updated, removed));
     }
 
-    // A skip-worktree entry short-circuits the add/remove handling (git
-    // `process_path`): its working-tree copy is assumed good, so plain
-    // update is a no-op — the file is never restaged, present or not —
-    // and only an explicit `--remove` drops the entry.
-    if index
+    // A skip-worktree or assume-unchanged (`CE_VALID`) stage-0 entry
+    // short-circuits plain restaging (git `process_path`): its working-tree
+    // copy is assumed good, so plain update never restages it and emits
+    // `add '<path>'` under `--verbose` (DEFER-UX-08). An explicit `--remove`
+    // drops a skip-worktree entry (or an assume-unchanged entry when `!add` or
+    // missing on disk), and `--chmod` still updates the index mode.
+    if let Some((is_skip_worktree, is_assume_valid)) = index
         .get(path_str, 0)
-        .is_some_and(|entry| entry.flags.skip_worktree)
+        .map(|entry| (entry.flags.skip_worktree, entry.flags.assume_valid))
+        && (is_skip_worktree || is_assume_valid)
     {
-        if ctx.remove && index.remove(path_str, 0).is_some() {
-            removed += 1;
-            verbose_line(output, ctx, &format!("remove '{path_str}'"));
+        if ctx.remove {
+            let should_remove = if is_skip_worktree || !ctx.add {
+                true
+            } else {
+                match workdir.join(path_str).symlink_metadata() {
+                    Ok(_) => false,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        true
+                    }
+                    Err(error) => {
+                        return Err(
+                            CliError::fatal(format!("cannot stat '{path_str}': {error}"))
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::IoReadFailed),
+                        );
+                    }
+                }
+            };
+            if should_remove && index.remove(path_str, 0).is_some() {
+                removed += 1;
+                verbose_line(output, ctx, &format!("remove '{path_str}'"));
+                return Ok((updated, removed));
+            }
+        }
+        verbose_line(output, ctx, &format!("add '{path_str}'"));
+        if let Some(target_mode) = ctx.chmod {
+            match refresh::chmod_entry(index, path_str, target_mode) {
+                Ok(true) => {
+                    updated += 1;
+                    let flip = if target_mode & 0o111 != 0 { '+' } else { '-' };
+                    verbose_line(output, ctx, &format!("chmod {flip}x '{path_str}'"));
+                }
+                Ok(false) => {}
+                Err(reason) => {
+                    let flip = if target_mode & 0o111 != 0 { '+' } else { '-' };
+                    return Err(CliError::fatal(format!(
+                        "git update-index: cannot chmod {flip}x '{path_str}'"
+                    ))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
+                    .with_hint(reason));
+                }
+            }
         }
         return Ok((updated, removed));
     }
@@ -726,7 +1319,13 @@ fn process_one_path(
             }
         };
         if !ctx.add || !present {
-            if index.remove(path_str, 0).is_some() {
+            let mut removed_any = false;
+            for stage in [0u8, 1, 2, 3] {
+                if index.remove(path_str, stage).is_some() {
+                    removed_any = true;
+                }
+            }
+            if removed_any {
                 removed += 1;
                 verbose_line(output, ctx, &format!("remove '{path_str}'"));
             }
@@ -734,7 +1333,10 @@ fn process_one_path(
         }
     }
 
-    let tracked = index.tracked(path_str, 0);
+    let has_higher_stages = [1u8, 2, 3]
+        .iter()
+        .any(|stage| index.get(path_str, *stage).is_some());
+    let tracked = index.tracked(path_str, 0) || has_higher_stages;
     if !tracked && !ctx.add {
         return Err(usage(format!(
             "cannot add '{path_str}' to the index without --add (it is not already tracked)"
@@ -743,6 +1345,20 @@ fn process_one_path(
 
     let absolute = resolve_within_worktree(path_str, workdir).map_err(usage)?;
     let entry = stage_working_tree_path(path_str, &absolute, workdir, ctx.info_only)?;
+    if has_higher_stages {
+        if let Some(undo) = capture_resolve_undo_for_path(
+            index,
+            path_str,
+            head_oid_for_undo,
+            entry.mode,
+            &entry.hash.to_string(),
+        ) {
+            pending_resolve_undo.push(undo);
+        }
+        for stage in [1u8, 2, 3] {
+            index.remove(path_str, stage);
+        }
+    }
     crate::utils::index_ext::update_preserving_file_mode_except_intent(index, entry, file_mode);
     updated += 1;
     verbose_line(output, ctx, &format!("add '{path_str}'"));
@@ -848,8 +1464,10 @@ fn null_oid_recovery_hint(index_file: Option<&str>) -> String {
     }
 }
 
-/// ADR-UX-04: scan stages 0..=3 in index order and refuse saving when any entry
-/// carries an all-zero object id.
+/// ADR-UX-04 / DEFER-UX-09: scan stages 0..=3 in index order and refuse saving
+/// when any entry carries an all-zero object id, unless `GIT_ALLOW_NULL_SHA1`
+/// is set in the environment (in which case warn on stderr and allow saving,
+/// matching Git's `read-cache.c`).
 fn reject_null_object_ids(index: &Index, index_file: Option<&str>) -> CliResult<()> {
     let mut null_paths = std::collections::BTreeSet::new();
     for stage in 0u8..=3u8 {
@@ -863,6 +1481,13 @@ fn reject_null_object_ids(index: &Index, index_file: Option<&str>) -> CliResult<
         return Ok(());
     }
     let paths_list: Vec<String> = null_paths.into_iter().collect();
+    if std::env::var_os("GIT_ALLOW_NULL_SHA1").is_some() {
+        eprintln!(
+            "warning: cache entry has null sha1: {}",
+            paths_list.join(", ")
+        );
+        return Ok(());
+    }
     let msg = format!(
         "Unable to write new index file: cache entry has null sha1: {}",
         paths_list.join(", ")
@@ -951,9 +1576,10 @@ fn parse_cacheinfo_entry(spec: &CacheinfoOp) -> CliResult<IndexEntry> {
     Ok(entry)
 }
 
-/// Reject paths that can never be index keys: absolute (POSIX `/...` and
-/// Windows `C:\...`), empty, or containing `..` / empty components, so an
-/// entry can never escape the worktree.
+/// Reject paths that can never be index keys (DEFER-UX-06 / Git `verify_path`):
+/// absolute (POSIX `/...` and Windows `C:\...`), empty, or containing `.`,
+/// `..`, empty, `.git`, or `.libra` components, so an entry can never escape
+/// the worktree or target repository metadata.
 fn validate_index_path(path_str: &str) -> Result<(), String> {
     if path_str.is_empty() {
         return Err("empty path".to_string());
@@ -963,9 +1589,13 @@ fn validate_index_path(path_str: &str) -> Result<(), String> {
     let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if normalized.starts_with('/')
         || has_drive_prefix
-        || normalized
-            .split('/')
-            .any(|component| component == ".." || component.is_empty())
+        || normalized.split('/').any(|component| {
+            component == "."
+                || component == ".."
+                || component.is_empty()
+                || component.eq_ignore_ascii_case(".git")
+                || component.eq_ignore_ascii_case(".libra")
+        })
     {
         return Err(format!(
             "invalid path '{path_str}' (absolute or `..` traversal not allowed)"
@@ -1250,12 +1880,15 @@ impl HeadTreeCursor {
 /// invoked from a subdirectory) that differ from `HEAD` (mode or oid; or all
 /// stage-0 entries when `HEAD` is unborn), then process each candidate through
 /// [`process_one_path`] with `chmod = None` and `add = true`.
+#[allow(clippy::too_many_arguments)]
 async fn apply_again(
     index: &mut Index,
     pathspecs: &[String],
     ctx: PathContext,
     workdir: &Path,
     file_mode: bool,
+    head_oid_for_undo: &str,
+    pending_resolve_undo: &mut Vec<crate::utils::index_tx::PendingResolveUndo>,
     output: &OutputConfig,
 ) -> CliResult<(usize, usize)> {
     if pathspecs.iter().any(|spec| spec.is_empty()) {
@@ -1377,8 +2010,17 @@ async fn apply_again(
     let mut updated = 0usize;
     let mut removed = 0usize;
     for candidate in candidates {
-        let (added, dropped) =
-            process_one_path(index, &candidate, &again_ctx, workdir, file_mode, output)?;
+        let (added, dropped) = process_one_path(
+            index,
+            &candidate,
+            &candidate,
+            &again_ctx,
+            workdir,
+            file_mode,
+            head_oid_for_undo,
+            pending_resolve_undo,
+            output,
+        )?;
         updated += added;
         removed += dropped;
     }
@@ -1538,11 +2180,9 @@ pub(crate) fn parse_index_info_line(
     if mode == 0 {
         return Ok(IndexInfoLine::Remove { path });
     }
-    // Stricter than git (which accepts any mode bits): the same mode set
-    // `--cacheinfo` enforces. A mode outside it makes the line malformed.
-    if !matches!(mode, 0o100644 | 0o100755 | 0o120000 | 0o160000) {
-        return Err(format!("unsupported mode {mode:o}"));
-    }
+    // DEFER-UX-07: normalize `--index-info` mode bits via Git's `create_ce_mode`
+    // (`canonical_cacheinfo_mode`), rejecting directory entries `040000`.
+    let mode = canonical_cacheinfo_mode(mode)?;
     Ok(IndexInfoLine::Entry {
         path,
         mode,
@@ -1653,12 +2293,17 @@ fn apply_index_info_stream(
 /// `verify_path` rejects is skipped with a stderr note (exit 0), and each
 /// accepted path goes through the same `update_one` as a positional path
 /// (with the flag state current at the `--stdin` position).
-fn apply_stdin_stream(
+#[allow(clippy::too_many_arguments)]
+async fn apply_stdin_stream(
     index: &mut Index,
     nul: bool,
     workdir: &Path,
     file_mode: bool,
     ctx: &PathContext,
+    head_oid_for_undo: &str,
+    pending_resolve_undo: &mut Vec<crate::utils::index_tx::PendingResolveUndo>,
+    resolve_undo_journal: Option<&crate::utils::index_tx::ResolveUndoJournal>,
+    resolve_undo_consumed: &mut std::collections::HashSet<String>,
     output: &OutputConfig,
 ) -> CliResult<(usize, usize)> {
     let mut updated = 0usize;
@@ -1686,7 +2331,29 @@ fn apply_stdin_stream(
             eprintln!("Ignoring path {path}");
             continue;
         }
-        let (added, dropped) = process_one_path(index, &path, ctx, workdir, file_mode, output)?;
+        let (added, dropped) = if ctx.unresolve {
+            apply_unresolve_path(
+                index,
+                &path,
+                ctx,
+                resolve_undo_journal,
+                resolve_undo_consumed,
+                output,
+            )
+            .await?
+        } else {
+            process_one_path(
+                index,
+                &path,
+                &path,
+                ctx,
+                workdir,
+                file_mode,
+                head_oid_for_undo,
+                pending_resolve_undo,
+                output,
+            )?
+        };
         updated += added;
         removed += dropped;
     }
@@ -1881,19 +2548,70 @@ mod tests {
         assert!(parse_index_info_line(&format!("100644 {oid}"), false).is_err());
         assert!(parse_index_info_line(&format!("100644 {oid} 4\tf.txt"), false).is_err());
         assert!(parse_index_info_line(&format!("10064z {oid}\tf.txt"), false).is_err());
-        assert!(parse_index_info_line(&format!("100600 {oid}\tf.txt"), false).is_err());
+        // Directory mode `040000` is rejected; file modes like `100600` normalize
+        // per Git's `create_ce_mode` (DEFER-UX-07).
+        assert!(parse_index_info_line(&format!("040000 {oid}\tf.txt"), false).is_err());
+        match parse_index_info_line(&format!("100600 {oid}\tf.txt"), false) {
+            Ok(IndexInfoLine::Entry { mode, .. }) => assert_eq!(mode, 0o100644),
+            other => panic!("100600 must normalize to 100644: {other:?}"),
+        }
         assert!(
             parse_index_info_line(&format!("100644 {}\tf.txt", "0".repeat(39)), false).is_err()
         );
         assert!(parse_index_info_line(&format!("100644 {} no-space\tf.txt", oid), false).is_err());
-        match parse_index_info_line(&format!("100644 {oid}\t../escape.txt"), false) {
-            Ok(IndexInfoLine::Ignored { .. }) => {}
-            other => panic!("`..` path must soft-skip: {other:?}"),
+        for bad_path in ["../escape.txt", "", "./dot.txt", ".git/config", ".libra/x"] {
+            match parse_index_info_line(&format!("100644 {oid}\t{bad_path}"), false) {
+                Ok(IndexInfoLine::Ignored { .. }) => {}
+                other => panic!("`{bad_path}` must soft-skip: {other:?}"),
+            }
         }
-        match parse_index_info_line(&format!("100644 {oid}\t"), false) {
-            Ok(IndexInfoLine::Ignored { .. }) => {}
-            other => panic!("empty path must soft-skip: {other:?}"),
-        }
+    }
+
+    #[test]
+    fn plm05_unit_assume_unchanged_unresolve_and_short_g_parse() {
+        let args = UpdateIndexArgs::try_parse_from([
+            "update-index",
+            "--assume-unchanged",
+            "--no-assume-unchanged",
+            "--unresolve",
+            "a.txt",
+        ])
+        .expect("new flags parse");
+        assert!(args.assume_unchanged && args.no_assume_unchanged && args.unresolve);
+
+        let short_g =
+            UpdateIndexArgs::try_parse_from(["update-index", "-g", "a.txt"]).expect("-g parses");
+        assert_eq!(short_g.again, Some(vec!["a.txt".into()]));
+
+        let tokens: Vec<String> = vec!["-qg".into(), "dir/".into()];
+        let ops = super::ordered_operations_from(&tokens).expect("-qg parses");
+        assert_eq!(
+            ops,
+            vec![super::Op::Again {
+                pathspecs: vec!["dir/".into()],
+                ctx: super::PathContext::default(),
+            }]
+        );
+
+        let refresh_tokens: Vec<String> = vec!["--refresh".into(), "--really-refresh".into()];
+        let refresh_ops = super::ordered_operations_from(&refresh_tokens).expect("refresh parses");
+        assert_eq!(
+            refresh_ops,
+            vec![
+                super::Op::Refresh {
+                    switches: super::RefreshSwitches {
+                        really: false,
+                        ..Default::default()
+                    },
+                },
+                super::Op::Refresh {
+                    switches: super::RefreshSwitches {
+                        really: true,
+                        ..Default::default()
+                    },
+                },
+            ]
+        );
     }
 
     #[test]

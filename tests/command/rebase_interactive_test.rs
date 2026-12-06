@@ -1322,7 +1322,8 @@ fn test_rebase_i_combinations_matrix() {
         "Q6 clears aux"
     );
 
-    // Q7: `-i --update-refs` is usage 129 + DEFER-02; `-r` stays declined.
+    // Q7: `-i --update-refs` is usage 129 + DEFER-02; `--rebase-merges` is now
+    // supported (SAA-08 / #780) and succeeds cleanly on up-to-date HEAD.
     let repo = create_repo();
     let root = repo.path();
     commit_file(root, "init.txt", "init", "init");
@@ -1338,17 +1339,15 @@ fn test_rebase_i_combinations_matrix() {
     );
     assert_zero_writes(root, &head, &index);
 
-    let declined = run_libra_command(&["rebase", "--rebase-merges", "HEAD"], root);
-    assert_eq!(declined.status.code(), Some(128), "Q7 -r");
-    let (stderr, report) = parse_cli_error_stderr(&declined.stderr);
-    assert_eq!(report.error_code, "LBR-UNSUPPORTED-001");
+    let supported_r = run_libra_command(&["rebase", "--rebase-merges", "HEAD"], root);
     assert!(
-        stderr.contains("rebase-merges") || stderr.contains("not supported"),
-        "Q7 declined: {stderr}"
+        supported_r.status.success(),
+        "Q7 -r should now succeed: {}",
+        String::from_utf8_lossy(&supported_r.stderr)
     );
     assert_zero_writes(root, &head, &index);
 
-    // Q8: public help lists `-i` / `--interactive` / `--edit-todo`.
+    // Q8: public help lists `-i` / `--interactive` / `--edit-todo` / `-r` / `-s` / `-X` / `--show-current-patch`.
     let help = run_libra_command(&["rebase", "--help"], root);
     assert!(help.status.success(), "Q8 help");
     let help_text = format!(
@@ -1360,7 +1359,191 @@ fn test_rebase_i_combinations_matrix() {
         help_text.contains("-i")
             && help_text.contains("--interactive")
             && help_text.contains("--edit-todo")
+            && help_text.contains("--rebase-merges")
+            && help_text.contains("--strategy")
+            && help_text.contains("--strategy-option")
+            && help_text.contains("--show-current-patch")
             && help_text.contains("libra rebase -i"),
         "Q8 help: {help_text}"
+    );
+}
+
+/// SAA-08 AC3 (`TC-2488` / `t3415#23`): `rebase -i --force-rebase --autosquash HEAD~4`
+/// preserves empty commits (`empty2`) in the generated `git-rebase-todo` visible
+/// to `GIT_SEQUENCE_EDITOR` (`backup-git-rebase-todo`) and folds autosquash targets.
+#[test]
+fn saa08_rebase_interactive_force_autosquash_preserves_empty_commit_t3415_23() {
+    let repo = create_repo();
+    let root = repo.path();
+
+    commit_file(root, "f.txt", "0", "initial");
+    commit_file(root, "f.txt", "1", "first");
+    let first_orig = rev_parse(root, "HEAD");
+    let empty_out = run_libra_command(&["commit", "--allow-empty", "-m", "empty2"], root);
+    assert!(
+        empty_out.status.success(),
+        "allow-empty commit: {}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+    commit_file(root, "g.txt", "2", "fixup! first");
+    commit_file(root, "h.txt", "3", "last");
+
+    let backup_todo = root.join("backup-git-rebase-todo");
+    let editor = write_capture_editor(root, &backup_todo);
+
+    let out = run_libra_command_with_env(
+        &["rebase", "-i", "--force-rebase", "--autosquash", "HEAD~4"],
+        root,
+        &[("GIT_SEQUENCE_EDITOR", editor.as_str())],
+    );
+    assert!(
+        out.status.success(),
+        "rebase -i --force-rebase --autosquash HEAD~4 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let todo = fs::read_to_string(&backup_todo).expect("read backup-git-rebase-todo");
+    assert!(
+        todo.contains("empty2"),
+        "backup-git-rebase-todo must retain empty2 (TC-2488):\n{todo}"
+    );
+    let non_comment_lines: Vec<&str> = todo
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert_eq!(
+        non_comment_lines.len(),
+        4,
+        "expected 4 todo commands:\n{todo}"
+    );
+    assert!(
+        non_comment_lines[0].starts_with("pick ") && non_comment_lines[0].contains("first"),
+        "line 0 should pick first: {non_comment_lines:?}"
+    );
+    assert!(
+        non_comment_lines[1].starts_with("fixup ") && non_comment_lines[1].contains("fixup! first"),
+        "line 1 should fixup! first immediately after first: {non_comment_lines:?}"
+    );
+    assert!(
+        non_comment_lines[2].starts_with("pick ") && non_comment_lines[2].contains("empty2"),
+        "line 2 should preserve empty2: {non_comment_lines:?}"
+    );
+    assert!(
+        non_comment_lines[3].starts_with("pick ") && non_comment_lines[3].contains("last"),
+        "line 3 should pick last: {non_comment_lines:?}"
+    );
+
+    assert_eq!(
+        log_subjects(root),
+        vec!["last", "empty2", "first", "initial"]
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("g.txt")).expect("g.txt folded into first"),
+        "2\n"
+    );
+    let first_rebased = rev_parse(root, "HEAD~2");
+    assert_ne!(
+        first_rebased, first_orig,
+        "--force-rebase + autosquash must produce a fresh commit for first"
+    );
+}
+
+/// SAA-08 AC1 (`TC-2371` / `t3418#7`): `rebase -i -f -r -m -s recursive --strategy-option=theirs HEAD~2`
+/// generates merge-preserving `label`/`reset`/`merge` instructions, honors `-X theirs`
+/// on conflicting merges, and preserves the 2-parent merge topology.
+#[test]
+fn saa08_rebase_interactive_merges_strategy_theirs_t3418_7() {
+    let repo = create_repo();
+    let root = repo.path();
+
+    commit_file(root, "f.txt", "base", "base");
+    assert!(
+        run_libra_command(&["checkout", "-b", "side"], root)
+            .status
+            .success()
+    );
+    commit_file(root, "f.txt", "side-change", "side1");
+    assert!(
+        run_libra_command(&["checkout", "main"], root)
+            .status
+            .success()
+    );
+    commit_file(root, "f.txt", "main-change", "main1");
+
+    // Merge `side` into `main` resolving the conflict manually, then add a commit on top.
+    let merge_out = run_libra_command(&["merge", "--no-ff", "side", "-m", "merge side"], root);
+    if !merge_out.status.success() {
+        fs::write(root.join("f.txt"), "manual-merge\n").unwrap();
+        assert!(run_libra_command(&["add", "f.txt"], root).status.success());
+        let mc = run_libra_command(&["commit", "-m", "merge side"], root);
+        assert!(
+            mc.status.success(),
+            "complete merge commit: {}",
+            String::from_utf8_lossy(&mc.stderr)
+        );
+    }
+    let orig_merge = rev_parse(root, "HEAD");
+    commit_file(root, "after.txt", "after", "after");
+
+    let captured = root.join(".t3418.todo");
+    let editor = write_capture_editor(root, &captured);
+    let out = run_libra_command_with_env(
+        &[
+            "rebase",
+            "-i",
+            "-f",
+            "-r",
+            "-m",
+            "-s",
+            "recursive",
+            "--strategy-option=theirs",
+            "HEAD~2",
+        ],
+        root,
+        &[("GIT_SEQUENCE_EDITOR", editor.as_str())],
+    );
+    assert!(
+        out.status.success(),
+        "TC-2371 rebase -i -f -r -m -s recursive --strategy-option=theirs HEAD~2 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let todo = fs::read_to_string(&captured).expect("read captured -r todo");
+    assert!(todo.contains("label onto"), "missing label onto:\n{todo}");
+    assert!(todo.contains("reset "), "missing reset:\n{todo}");
+    assert!(todo.contains("merge -C "), "missing merge -C:\n{todo}");
+
+    // Verify merge topology preserved (HEAD~1 is a 2-parent merge commit) and `-X theirs`
+    // resolved the re-executed merge in favor of `side` (`side-change\n`).
+    let parents_out = run_libra_command(&["rev-list", "--parents", "-n", "1", "HEAD~1"], root);
+    assert!(parents_out.status.success());
+    let parent_tokens: Vec<&str> = String::from_utf8_lossy(&parents_out.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+        .leak()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        parent_tokens.len(),
+        3,
+        "rebased merge commit must retain 2 parents (commit + p1 + p2), got: {parent_tokens:?}"
+    );
+    assert_ne!(
+        parent_tokens[0], orig_merge,
+        "-f -r must rewrite the merge commit"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("f.txt")).expect("f.txt"),
+        "side-change\n",
+        "-X theirs must favor side branch during rebased merge"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("after.txt")).expect("after.txt"),
+        "after\n"
     );
 }

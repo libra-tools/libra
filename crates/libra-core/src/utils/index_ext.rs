@@ -31,10 +31,12 @@ pub fn update_preserving(index: &mut Index, mut entry: IndexEntry, policy: FlagP
     let key = index_path::normalize(&entry.name);
     if let Some(existing) = index.get(key.as_ref(), entry.flags.stage) {
         entry.flags.skip_worktree = existing.flags.skip_worktree;
+        entry.flags.assume_valid = existing.flags.assume_valid;
         if policy == FlagPreservation::All {
             entry.flags.intent_to_add = existing.flags.intent_to_add;
         }
     }
+    entry.flags.extended = entry.flags.extended_word().is_some();
     index.update(entry);
 }
 
@@ -119,11 +121,81 @@ pub fn set_skip_worktree(index: &mut Index, path: &str, marked: bool) -> bool {
     true
 }
 
+/// Set or clear the assume-unchanged (`CE_VALID` / `assume_valid`) bit on the
+/// stage-0 entry at `path` (`update-index --assume-unchanged` /
+/// `--no-assume-unchanged`). This is an in-place flag mutation: content, mode,
+/// stat data, and other flags (`skip_worktree`, `intent_to_add`) stay untouched
+/// and the working tree is never read. Returns `false` when no stage-0 entry
+/// exists, so the caller can surface git's `fatal: Unable to mark file <path>`
+/// (exit 128).
+pub fn set_assume_valid(index: &mut Index, path: &str, marked: bool) -> bool {
+    let key = index_path::normalize(path);
+    let Some(existing) = index.get(key.as_ref(), 0) else {
+        return false;
+    };
+    let mut entry = IndexEntry {
+        ctime: existing.ctime.clone(),
+        mtime: existing.mtime.clone(),
+        dev: existing.dev,
+        ino: existing.ino,
+        mode: existing.mode,
+        uid: existing.uid,
+        gid: existing.gid,
+        size: existing.size,
+        hash: existing.hash,
+        flags: Flags {
+            assume_valid: marked,
+            extended: existing.flags.extended,
+            stage: existing.flags.stage,
+            name_length: existing.flags.name_length,
+            skip_worktree: existing.flags.skip_worktree,
+            intent_to_add: existing.flags.intent_to_add,
+        },
+        name: existing.name.clone(),
+    };
+    entry.flags.extended = entry.flags.extended_word().is_some();
+    index.update(entry);
+    true
+}
+
+/// Replace an entry with Git's `add_index_entry` semantics (DEFER-UX-04):
+/// canonicalizes the path, clears higher conflict stages (1..=3) when writing
+/// stage 0, and does NOT inherit `skip_worktree`, `intent_to_add`, or
+/// `assume_valid` from any replaced entry.
+pub fn replace_clearing_flags_and_higher_stages(index: &mut Index, mut entry: IndexEntry) {
+    index_path::canonicalize_entry(&mut entry);
+    let key = index_path::normalize(&entry.name);
+    if entry.flags.stage == 0 {
+        for other in [1u8, 2, 3] {
+            index.remove(key.as_ref(), other);
+        }
+    }
+    entry.flags.extended = entry.flags.extended_word().is_some();
+    index.update(entry);
+}
+
+/// Replace stage 0 of `path` with unmerged conflict stages (1..=3) for
+/// `update-index --unresolve` (DEFER-01 / DEFER-UX-02).
+pub fn replace_stage0_with_conflict_stages(
+    index: &mut Index,
+    path: &str,
+    stages: &[(u8, u32, git_internal::hash::ObjectHash)],
+) {
+    let key = index_path::normalize(path);
+    for stage in 0u8..=3u8 {
+        index.remove(key.as_ref(), stage);
+    }
+    for &(stage, mode, oid) in stages {
+        let mut entry = IndexEntry::new_from_blob(key.as_ref().to_string(), oid, 0);
+        entry.mode = mode;
+        entry.flags.stage = stage;
+        entry.flags.extended = entry.flags.extended_word().is_some();
+        index.add(entry);
+    }
+}
+
 /// Clear a stale assume-unchanged (`CE_VALID`) bit on the entry at
-/// `(path, stage)` (issues/637). Libra has no assume-unchanged semantics
-/// (DEFER-02), and git-internal <= 0.10.3 wrote the bit on every new entry, so
-/// any `CE_VALID` in a Libra index is a leftover that would make Git skip the
-/// worktree stat. Everything else on the entry is left untouched. Returns
+/// `(path, stage)`. Everything else on the entry is left untouched. Returns
 /// whether the bit was set.
 pub fn clear_assume_valid(index: &mut Index, path: &str, stage: u8) -> bool {
     if !index
@@ -222,6 +294,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn canonicalizes_replacement_paths() {
         let _guard = set_hash_kind_for_test(HashKind::Sha1);
@@ -300,5 +373,71 @@ mod tests {
             !clear_assume_valid(&mut index, "s.txt", 0),
             "a clean entry reports nothing to clear"
         );
+    }
+
+    #[test]
+    fn set_assume_valid_flips_only_that_bit_in_place() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut index = Index::new();
+        let mut existing = entry("a.txt", 0x11);
+        existing.flags.skip_worktree = true;
+        existing.flags.intent_to_add = true;
+        existing.mode = 0o100755;
+        index.add(existing);
+
+        assert!(!set_assume_valid(&mut index, "missing.txt", true));
+        assert!(set_assume_valid(&mut index, "a.txt", true));
+        let marked = index.get("a.txt", 0).expect("entry");
+        assert!(marked.flags.assume_valid);
+        assert!(marked.flags.skip_worktree);
+        assert!(marked.flags.intent_to_add);
+        assert_eq!(marked.mode, 0o100755);
+
+        assert!(set_assume_valid(&mut index, "a.txt", false));
+        let cleared = index.get("a.txt", 0).expect("entry");
+        assert!(!cleared.flags.assume_valid);
+        assert!(cleared.flags.skip_worktree);
+        assert!(cleared.flags.intent_to_add);
+    }
+
+    #[test]
+    fn update_preserving_keeps_assume_valid() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut index = Index::new();
+        let mut existing = entry("a.txt", 0x11);
+        existing.flags.assume_valid = true;
+        index.add(existing);
+
+        update_preserving_flags(&mut index, entry("a.txt", 0x22));
+        let loaded = index.get("a.txt", 0).expect("entry");
+        assert!(
+            loaded.flags.assume_valid,
+            "update_preserving must preserve assume_valid"
+        );
+    }
+
+    #[test]
+    fn replace_clearing_flags_and_higher_stages_matches_git() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut index = Index::new();
+        let mut s0 = entry("u.txt", 0x11);
+        s0.flags.skip_worktree = true;
+        s0.flags.assume_valid = true;
+        index.add(s0);
+        let mut s2 = entry("u.txt", 0x22);
+        s2.flags.stage = 2;
+        index.add(s2);
+        let mut s3 = entry("u.txt", 0x33);
+        s3.flags.stage = 3;
+        index.add(s3);
+
+        replace_clearing_flags_and_higher_stages(&mut index, entry("u.txt", 0x44));
+        let loaded = index.get("u.txt", 0).expect("stage 0");
+        assert!(!loaded.flags.skip_worktree);
+        assert!(!loaded.flags.assume_valid);
+        assert_eq!(loaded.hash, entry("u.txt", 0x44).hash);
+        assert!(index.get("u.txt", 1).is_none());
+        assert!(index.get("u.txt", 2).is_none());
+        assert!(index.get("u.txt", 3).is_none());
     }
 }

@@ -44,3 +44,5 @@ flowchart TD
   - 幂等（无 loose 时 `repack` 输出「Nothing new to pack」）；
   - `--json` 输出结构；仓库外失败。
 - `cargo test --test command_test maintenance` 保持全绿（gc / incremental-repack 已改调共享写入器）。
+
+- 2026-12-06（Wave AD `PLM-08` / `#674`）：新增 `--cruft` / `--cruft-expiration`（写出 `.mtimes` v1 cruft pack）与 `-b` / `--write-bitmap-index`（写出 `.bitmap` v1 可达性位图索引，位于 `crates/libra-core/src/internal/pack_bitmap.rs`）。

@@ -4106,7 +4106,7 @@ impl SpecReadLimits {
             max_tag_bytes: u64::MAX,
             max_commit_bytes: u64::MAX,
             max_tree_bytes: u64::MAX,
-            max_tag_peel_depth: Some(MAX_SPEC_TAG_PEEL_DEPTH),
+            max_tag_peel_depth: None,
             max_total_bytes: None,
             decoded_bytes: 0,
         }

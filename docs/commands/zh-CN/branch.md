@@ -305,3 +305,8 @@ Git 将分支引用存储为 `.git/refs/heads/` 下的单独文件。这在规�
 
 
 > 支持 `--separate-git-dir` 指针布局：当 `<worktree>/.libra` 是指向 `<dir>` 的 `gitdir:` 指针文件（由 `libra clone --separate-git-dir` 创建）时，本命令会解析真实元数据目录并读取 `<dir>/libra.db` 与 `<dir>/objects`，而不是 `<worktree>/.libra`。
+
+## Wave AD 补充说明（`RBT-08`、`RBT-11`）
+
+- 在 `--edit-description`、创建分支、`-f`、`-m` 与 `-c` 场景下，即使上一个分支已被删除，`@{-1}` 仍展开为原记录分支名（`RBT-08`）。
+- `refs/heads/*` 符号引用现纳入分支列表、`--format`、`--sort`、`-v` 与 `-vv` 枚举输出（`t3203#32/#33`；`RBT-11`）。

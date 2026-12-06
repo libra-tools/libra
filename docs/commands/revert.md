@@ -5,7 +5,7 @@ Revert some existing commits.
 ## Synopsis
 
 ```
-libra revert [-n | --no-commit] [-m | --mainline <parent-number>] [-s | --signoff]
+libra revert [-n | --no-commit] [-m | --mainline <parent-number>] [-s | --signoff] [--reference | --no-reference]
              [-e | --edit] [--no-edit] [-X <ours|theirs>] [--cleanup=<mode>]
              [--no-rerere-autoupdate] [--json] [--quiet] <commit>...
 libra revert --continue
@@ -316,3 +316,9 @@ three-way merge while preserving every clean inverse hunk.
 
 --continue does not re-commit a stop that was concluded outside the sequence
 conflict markers label the reverted side as parent of the abbreviated commit
+
+## Wave AD Notes (`SAA-05`)
+
+- Supports `--reference` / `--no-reference` (last wins) and `revert.reference` config to format generated revert messages using Git's `reference` style (`<abbrev> (<subject>, <date>)`) instead of the full commit hash.
+- Seeds `MERGE_MSG` with the default revert message on conflict so concluding a conflicted revert via `libra commit -a` uses the default revert commit message.
+- Supports `libra revert -` as shorthand for reverting `@{-1}` (previous checkout target).

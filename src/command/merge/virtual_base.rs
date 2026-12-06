@@ -268,6 +268,7 @@ pub(crate) fn merge_virtual_items(
                 ancestor_label: "merged common ancestors".to_string(),
                 ours_label: VIRTUAL_OURS_LABEL.to_string(),
                 theirs_label: VIRTUAL_THEIRS_LABEL.to_string(),
+                auto_merged_paths: BTreeSet::new(),
                 virtual_blobs: blobs,
             };
             resolve_three_way(&path, base, ours, theirs, &mut context)?
@@ -432,6 +433,7 @@ pub(crate) fn virtual_conflict_resolution(
             ancestor_label: "merged common ancestors".to_string(),
             ours_label: VIRTUAL_OURS_LABEL.to_string(),
             theirs_label: VIRTUAL_THEIRS_LABEL.to_string(),
+            auto_merged_paths: BTreeSet::new(),
             virtual_blobs: blobs,
         }
         .record_merged_blob(blob)

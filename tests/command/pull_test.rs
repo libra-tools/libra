@@ -7183,3 +7183,208 @@ fn pull_ff_only_advice_diverging_suppression() {
         assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]), head_before);
     }
 }
+
+/// MP2-12 (#1004 / t5573): `pull --verify-signatures` distinguishes untrusted
+/// valid GPG signatures (`has an untrusted GPG signature, allegedly by`) from
+/// cryptographically bad signatures (`has a bad GPG signature`), unsigned tips,
+/// and trusted good signatures, honoring `gpg.minTrustLevel`.
+#[cfg(unix)]
+#[test]
+fn pull_verify_signatures_distinguishes_untrusted_from_bad() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = PlEnv::new();
+    let repo = env.root.join("mp212-pull");
+    fs::create_dir_all(&repo).expect("create repo dir");
+    env.ok(&repo, &["init"]);
+    env.ok(&repo, &["config", "user.name", "PL Tester"]);
+    env.ok(&repo, &["config", "user.email", "pl@example.test"]);
+
+    // Deterministic fake `gpg.program` that signs commits and emits explicit
+    // GNUPG status-fd lines controlled by `FAKE_GPG_MODE` so we test all trust
+    // levels (TRUST_ULTIMATE, TRUST_MARGINAL, TRUST_UNDEFINED, TRUST_NEVER)
+    // and BADSIG quickly and hermetically.
+    let fake_gpg = env.root.join("fake-gpg.sh");
+    fs::write(
+        &fake_gpg,
+        r#"#!/bin/sh
+case "$*" in
+  *--verify*)
+    mode="${FAKE_GPG_MODE:-ultimate}"
+    case "$mode" in
+      ultimate)
+        echo "[GNUPG:] GOODSIG 1111222233334444 Trusted Ultimate <u@example.test>"
+        echo "[GNUPG:] TRUST_ULTIMATE 0 pgp"
+        exit 0
+        ;;
+      marginal)
+        echo "[GNUPG:] GOODSIG 1111222233334444 Marginal Signer <m@example.test>"
+        echo "[GNUPG:] TRUST_MARGINAL 0 pgp"
+        exit 0
+        ;;
+      undefined)
+        echo "[GNUPG:] GOODSIG 1111222233334444 Untrusted Signer <e@example.test>"
+        echo "[GNUPG:] TRUST_UNDEFINED 0 pgp"
+        exit 0
+        ;;
+      never)
+        echo "[GNUPG:] GOODSIG 1111222233334444 Never Signer <n@example.test>"
+        echo "[GNUPG:] TRUST_NEVER 0 pgp"
+        exit 0
+        ;;
+      bad)
+        echo "[GNUPG:] BADSIG 1111222233334444 Bad Signer <b@example.test>"
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    echo "[GNUPG:] SIG_CREATED D 1 8 00 1700000000 1111222233334444" >&2
+    printf -- "-----BEGIN PGP SIGNATURE-----\nfake-sig\n-----END PGP SIGNATURE-----\n"
+    exit 0
+    ;;
+esac
+"#,
+    )
+    .expect("write fake-gpg.sh");
+    fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).expect("chmod fake-gpg");
+    env.ok(
+        &repo,
+        &[
+            "config",
+            "gpg.program",
+            fake_gpg.to_str().expect("utf8 path"),
+        ],
+    );
+
+    let c0 = env.commit(&repo, "base.txt", "base\n", "base");
+    env.ok(&repo, &["branch", "unsigned"]);
+    env.ok(&repo, &["switch", "unsigned"]);
+    env.commit(&repo, "unsigned.txt", "u\n", "unsigned");
+
+    env.ok(&repo, &["switch", "main"]);
+    env.ok(&repo, &["branch", "signed"]);
+    env.ok(&repo, &["switch", "signed"]);
+    fs::write(repo.join("signed.txt"), "s\n").expect("write signed.txt");
+    env.ok(&repo, &["add", "signed.txt"]);
+    env.ok(&repo, &["commit", "-S", "-m", "signed", "--no-verify"]);
+    let s1 = env.ok(&repo, &["rev-parse", "HEAD"]);
+
+    env.ok(&repo, &["switch", "main"]);
+    assert_eq!(env.ok(&repo, &["rev-parse", "HEAD"]), c0);
+
+    let run_with_mode = |args: &[&str], mode: &str| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+        cmd.args(args)
+            .current_dir(&repo)
+            .env("HOME", &env.home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &env.global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &env.system_db)
+            .env("LIBRA_ERROR_JSON", "1")
+            .env("FAKE_GPG_MODE", mode);
+        cmd.output().expect("run libra pull")
+    };
+
+    // 1. Unsigned commit -> UnsignedMergeCommit.
+    let out_unsigned = run_with_mode(
+        &["pull", "--ff-only", "--verify-signatures", ".", "unsigned"],
+        "ultimate",
+    );
+    assert_eq!(out_unsigned.status.code(), Some(128));
+    let (stderr_u, report_u) = parse_cli_error_stderr(&out_unsigned.stderr);
+    assert_eq!(report_u.error_code, "LBR-REPO-003");
+    assert!(
+        stderr_u.contains("does not have a GPG signature"),
+        "{stderr_u}"
+    );
+
+    // 2. TRUST_UNDEFINED -> UntrustedMergeSignature (`has an untrusted GPG signature, allegedly by`).
+    let out_undef = run_with_mode(
+        &["pull", "--ff-only", "--verify-signatures", ".", "signed"],
+        "undefined",
+    );
+    assert_eq!(out_undef.status.code(), Some(128));
+    let (stderr_undef, report_undef) = parse_cli_error_stderr(&out_undef.stderr);
+    assert_eq!(report_undef.error_code, "LBR-REPO-003");
+    assert!(
+        stderr_undef.contains(
+            "has an untrusted GPG signature, allegedly by \"Untrusted Signer <e@example.test>\""
+        ),
+        "{stderr_undef}"
+    );
+    assert!(
+        !stderr_undef.contains("has a bad GPG signature"),
+        "{stderr_undef}"
+    );
+    assert_eq!(env.ok(&repo, &["rev-parse", "HEAD"]), c0);
+
+    // 3. TRUST_NEVER -> UntrustedMergeSignature.
+    let out_never = run_with_mode(
+        &["pull", "--ff-only", "--verify-signatures", ".", "signed"],
+        "never",
+    );
+    assert_eq!(out_never.status.code(), Some(128));
+    let (stderr_never, report_never) = parse_cli_error_stderr(&out_never.stderr);
+    assert_eq!(report_never.error_code, "LBR-REPO-003");
+    assert!(
+        stderr_never.contains("has an untrusted GPG signature, allegedly by"),
+        "{stderr_never}"
+    );
+    assert_eq!(env.ok(&repo, &["rev-parse", "HEAD"]), c0);
+
+    // 4. TRUST_MARGINAL with gpg.minTrustLevel=fully -> UntrustedMergeSignature.
+    let out_marg_fully = run_with_mode(
+        &[
+            "-c",
+            "gpg.minTrustLevel=fully",
+            "pull",
+            "--ff-only",
+            "--verify-signatures",
+            ".",
+            "signed",
+        ],
+        "marginal",
+    );
+    assert_eq!(out_marg_fully.status.code(), Some(128));
+    let (stderr_mf, report_mf) = parse_cli_error_stderr(&out_marg_fully.stderr);
+    assert_eq!(report_mf.error_code, "LBR-REPO-003");
+    assert!(
+        stderr_mf.contains("has an untrusted GPG signature, allegedly by"),
+        "{stderr_mf}"
+    );
+
+    // 5. BADSIG -> BadMergeSignature (`has a bad GPG signature`).
+    let out_bad = run_with_mode(
+        &["pull", "--ff-only", "--verify-signatures", ".", "signed"],
+        "bad",
+    );
+    assert_eq!(out_bad.status.code(), Some(128));
+    let (stderr_bad, report_bad) = parse_cli_error_stderr(&out_bad.stderr);
+    assert_eq!(report_bad.error_code, "LBR-REPO-003");
+    assert!(
+        stderr_bad.contains("has a bad GPG signature"),
+        "{stderr_bad}"
+    );
+    assert!(
+        !stderr_bad.contains("has an untrusted GPG signature"),
+        "{stderr_bad}"
+    );
+    assert_eq!(env.ok(&repo, &["rev-parse", "HEAD"]), c0);
+
+    // 6. TRUST_ULTIMATE -> succeeds and announces good GPG signature.
+    let out_ok = run_with_mode(
+        &["pull", "--ff-only", "--verify-signatures", ".", "signed"],
+        "ultimate",
+    );
+    assert!(
+        out_ok.status.success(),
+        "trusted pull failed:\n{}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_ok.stdout).contains("has a good GPG signature by"),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&out_ok.stdout)
+    );
+    assert_eq!(env.ok(&repo, &["rev-parse", "HEAD"]), s1);
+}

@@ -73,6 +73,12 @@ pub struct ForEachRefArgs {
     #[clap(long)]
     pub all: bool,
 
+    /// Include root-level refs (`HEAD`, worktree pseudo-refs such as
+    /// `ORIG_HEAD`/`CHERRY_PICK_HEAD`, and resolved root symbolic refs) in
+    /// addition to `refs/*`; dangling root symrefs are omitted.
+    #[clap(long = "include-root-refs")]
+    pub include_root_refs: bool,
+
     /// Custom output format with %(atoms)
     #[clap(long, value_name = "FORMAT")]
     pub format: Option<String>,
@@ -501,11 +507,88 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
         }
     }
 
+    let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
+
+    // When `--include-root-refs` is active, include worktree-scoped pseudo-refs
+    // (`ORIG_HEAD`, `CHERRY_PICK_HEAD`, `MERGE_HEAD`, `REVERT_HEAD`,
+    // `REBASE_HEAD`, `FETCH_HEAD`, `AUTO_MERGE`, `MERGE_AUTOSTASH`, plus any
+    // writable `RefKey::PseudoRef` matching Git's root-ref syntax) and detached
+    // `HEAD` before symbolic-ref resolution so root symrefs targeting `HEAD` or
+    // pseudo-refs can resolve cleanly.
+    let mut head_symref_target: Option<String> = None;
+    if _args.include_root_refs {
+        let pseudo_refs = crate::internal::pseudo_ref::WorktreePseudoRefs::new(scope.clone())
+            .resolve_all()
+            .await
+            .map_err(|detail| {
+                CliError::fatal(format!("failed to read worktree pseudo-refs: {detail}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        for pr in pseudo_refs {
+            let refname = pr.name.to_string();
+            if !is_root_ref(&refname) || !seen.insert(refname.clone()) {
+                continue;
+            }
+            let oid = crate::internal::object_format::parse_repo_oid(&pr.oid).map_err(|err| {
+                CliError::fatal(format!(
+                    "corrupt pseudo-ref '{refname}' object id '{}': {err}",
+                    pr.oid
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            let storage = get_or_init_obj_storage(&mut obj_storage)?;
+            let objtype = probe_ref_object_type(storage, &refname, &oid)?;
+            entries.push(direct_ref_entry(refname, oid.to_string(), objtype));
+        }
+
+        // Also scan stored worktree `RefKey::PseudoRef` rows (e.g.
+        // `BISECT_EXPECTED_REV`, `NOTES_MERGE_REF`) across SQLite and Redb.
+        for (refname, oid) in list_stored_pseudo_refs_for_scope(&scope).await? {
+            if !is_root_ref(&refname) || !seen.insert(refname.clone()) {
+                continue;
+            }
+            let storage = get_or_init_obj_storage(&mut obj_storage)?;
+            let objtype = probe_ref_object_type(storage, &refname, &oid)?;
+            entries.push(direct_ref_entry(refname, oid.to_string(), objtype));
+        }
+
+        match Head::current_result().await.map_err(|err| {
+            CliError::fatal(format!("failed to read HEAD: {err}"))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })? {
+            Head::Detached(oid) => {
+                if seen.insert("HEAD".to_string()) {
+                    let storage = get_or_init_obj_storage(&mut obj_storage)?;
+                    let objtype = probe_ref_object_type(storage, "HEAD", &oid)?;
+                    entries.push(direct_ref_entry(
+                        "HEAD".to_string(),
+                        oid.to_string(),
+                        objtype,
+                    ));
+                }
+            }
+            Head::Branch(stored) => {
+                let target = if stored.starts_with("refs/") {
+                    stored
+                } else {
+                    format!("refs/heads/{stored}")
+                };
+                head_symref_target = Some(target);
+            }
+        }
+    }
+
     // Enumerate resolved `refs/*` symbolic references matching the active scope
-    // (omitting dangling/cyclic symrefs).
-    let sym_rows = crate::command::show_ref::list_symbolic_refs_for_show_ref().await?;
-    if !sym_rows.is_empty() {
-        let direct_map: HashMap<String, (String, String)> = entries
+    // and (under `--include-root-refs`) `HEAD` + resolved root-level symrefs,
+    // silently omitting unborn `HEAD` and dangling/cyclic symrefs.
+    let sym_rows = crate::internal::symbolic_ref::list_symbolic_refs(&scope)
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!("failed to list symbolic refs: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    if !sym_rows.is_empty() || head_symref_target.is_some() {
+        let mut direct_map: HashMap<String, (String, String)> = entries
             .iter()
             .map(|e| {
                 (
@@ -514,22 +597,61 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
                 )
             })
             .collect();
-        let sym_map: HashMap<String, String> = sym_rows.iter().cloned().collect();
-        for (name, immediate_target) in &sym_rows {
-            if !name.starts_with("refs/") || seen.contains(name) {
+        // Ensure local branches are available as resolution targets for `HEAD`
+        // or root symrefs even when `--heads` wasn't explicitly included.
+        if _args.include_root_refs && !(show_all || _args.heads) {
+            let branches = Branch::list_branches_result(None)
+                .await
+                .map_err(branch_error)?;
+            for branch in branches {
+                direct_map
+                    .entry(format!("refs/heads/{}", branch.name))
+                    .or_insert_with(|| (branch.commit.to_string(), "commit".to_string()));
+            }
+        }
+        let mut sym_map: HashMap<String, String> = sym_rows.iter().cloned().collect();
+        for entry in &entries {
+            if let Some(target) = &entry.symref {
+                sym_map
+                    .entry(entry.refname.clone())
+                    .or_insert_with(|| target.clone());
+            }
+        }
+        if let Some(head_target) = &head_symref_target {
+            sym_map.insert("HEAD".to_string(), head_target.clone());
+        }
+
+        if head_symref_target.is_some()
+            && !seen.contains("HEAD")
+            && let Some((final_target, oid, objtype)) =
+                resolve_symref_target_info("HEAD", &sym_map, &direct_map)
+            && seen.insert("HEAD".to_string())
+        {
+            let mut entry = symbolic_ref_entry("HEAD".to_string(), final_target, oid);
+            entry.objecttype = objtype;
+            entries.push(entry);
+        }
+
+        for (name, _immediate_target) in &sym_rows {
+            if seen.contains(name) {
                 continue;
             }
-            let in_scope = show_all
-                || (_args.heads && name.starts_with("refs/heads/"))
-                || (_args.remotes && name.starts_with("refs/remotes/"))
-                || (_args.tags && name.starts_with("refs/tags/"));
+            let in_scope = if name.starts_with("refs/") {
+                show_all
+                    || (_args.heads && name.starts_with("refs/heads/"))
+                    || (_args.remotes && name.starts_with("refs/remotes/"))
+                    || (_args.tags && name.starts_with("refs/tags/"))
+            } else {
+                _args.include_root_refs && is_root_ref(name)
+            };
             if !in_scope {
                 continue;
             }
-            if let Some((oid, objtype)) = resolve_symref_target_info(name, &sym_map, &direct_map)
+            if let Some((final_target, oid, objtype)) =
+                resolve_symref_target_info(name, &sym_map, &direct_map)
                 && seen.insert(name.clone())
             {
-                let mut entry = symbolic_ref_entry(name.clone(), immediate_target.clone(), oid);
+                let mut entry = symbolic_ref_entry(name.clone(), final_target, oid);
                 entry.objecttype = objtype;
                 entries.push(entry);
             }
@@ -863,11 +985,80 @@ fn probe_ref_object_type(
     }
 }
 
+/// Match Git's `refs.c::is_root_ref` predicate: `HEAD`, well-known root
+/// pseudo-refs, or valid all-uppercase pseudoref syntax ending with `_HEAD`.
+fn is_root_ref(name: &str) -> bool {
+    if matches!(
+        name,
+        "HEAD" | "AUTO_MERGE" | "BISECT_EXPECTED_REV" | "NOTES_MERGE_REF" | "MERGE_AUTOSTASH"
+    ) {
+        return true;
+    }
+    let Some(prefix) = name.strip_suffix("_HEAD") else {
+        return false;
+    };
+    !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+}
+
+async fn list_stored_pseudo_refs_for_scope(
+    scope: &crate::internal::worktree_scope::WorktreeScope,
+) -> CliResult<Vec<(String, git_internal::hash::ObjectHash)>> {
+    use crate::storage::StorageBackendKind;
+
+    let wt_id = scope.worktree_id();
+    let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|err| {
+        CliError::fatal(format!("failed to list pseudo-refs: {err}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let rows = match backend {
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::storage::GitStore;
+                let db = crate::internal::db::get_db_conn_instance().await;
+                let store = crate::storage::SqliteGitStore::from_connection(db, true);
+                store.list_pseudo_refs(wt_id).await.map_err(|err| {
+                    CliError::fatal(format!("failed to list pseudo-refs: {err}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                let _ = wt_id;
+                Vec::new()
+            }
+        }
+        StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|err| {
+                    CliError::fatal(format!("failed to list pseudo-refs: {err}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            store.list_pseudo_refs(wt_id).await.map_err(|err| {
+                CliError::fatal(format!("failed to list pseudo-refs: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?
+        }
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for (name, raw_oid) in rows {
+        let oid = crate::internal::object_format::parse_repo_oid(&raw_oid).map_err(|err| {
+            CliError::fatal(format!(
+                "corrupt pseudo-ref '{name}' object id '{raw_oid}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        out.push((name, oid));
+    }
+    Ok(out)
+}
+
 fn resolve_symref_target_info(
     start: &str,
     sym_map: &HashMap<String, String>,
     direct_map: &HashMap<String, (String, String)>,
-) -> Option<(String, String)> {
+) -> Option<(String, String, String)> {
     let mut cur = sym_map.get(start)?.as_str();
     let mut visited = HashSet::new();
     visited.insert(start);
@@ -879,44 +1070,58 @@ fn resolve_symref_target_info(
             cur = next.as_str();
             continue;
         }
-        return direct_map.get(cur).cloned();
+        return direct_map
+            .get(cur)
+            .map(|(oid, objtype)| (cur.to_string(), oid.clone(), objtype.clone()));
     }
     None
 }
 
-fn wildcard_matches(pattern: &str, text: &str) -> bool {
+/// Pathname-aware wildcard matching matching Git's `WM_PATHNAME` semantics for
+/// refname globs: `*` and `?` do not cross `/`, while `**` matches across `/`.
+fn wildcard_matches_pathname(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_idx, mut match_idx) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(si) = star_idx {
-            pi = si + 1;
-            match_idx += 1;
-            ti = match_idx;
-        } else {
-            return false;
+    fn rec(p: &[char], t: &[char], pi: usize, ti: usize, memo: &mut [Vec<Option<bool>>]) -> bool {
+        if let Some(cached) = memo[pi][ti] {
+            return cached;
         }
+        let ans = if pi == p.len() {
+            ti == t.len()
+        } else if p[pi] == '*' {
+            let is_double = pi + 1 < p.len() && p[pi + 1] == '*';
+            if is_double {
+                // `**` matches zero or more chars including `/`.
+                rec(p, t, pi + 2, ti, memo) || (ti < t.len() && rec(p, t, pi, ti + 1, memo))
+            } else {
+                // Single `*` matches zero or more non-`/` chars.
+                rec(p, t, pi + 1, ti, memo)
+                    || (ti < t.len() && t[ti] != '/' && rec(p, t, pi, ti + 1, memo))
+            }
+        } else if p[pi] == '?' {
+            ti < t.len() && t[ti] != '/' && rec(p, t, pi + 1, ti + 1, memo)
+        } else {
+            ti < t.len() && p[pi] == t[ti] && rec(p, t, pi + 1, ti + 1, memo)
+        };
+        memo[pi][ti] = Some(ans);
+        ans
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+    rec(&p, &t, 0, 0, &mut memo)
 }
 
 fn matches_ref_pattern(refname: &str, pattern: &str) -> bool {
     if pattern.contains('*') || pattern.contains('?') {
-        return wildcard_matches(pattern, refname)
-            || wildcard_matches(&format!("{pattern}/*"), refname);
+        return wildcard_matches_pathname(pattern, refname);
     }
-    refname == pattern || refname.ends_with(pattern) || refname.contains(pattern)
+    if !refname.contains('/') || is_root_ref(pattern) {
+        return refname == pattern;
+    }
+    let trimmed = pattern.trim_end_matches('/');
+    refname == pattern
+        || (!trimmed.is_empty() && refname.starts_with(&format!("{trimmed}/")))
+        || refname.ends_with(pattern)
+        || refname.contains(pattern)
 }
 
 /// A date-based `--sort` key. `committerdate`/`authordate` use the (peeled)
@@ -1883,6 +2088,7 @@ async fn render_ref_entries_format_lines(
 ///
 /// When `detached_head_refname` is `Some(label)` and HEAD is detached, `%(HEAD)`
 /// marks the pseudo-entry whose `refname` equals `label` with `*` (BR-21).
+#[allow(dead_code)]
 pub(crate) async fn render_ref_format_lines(
     refs: &[(String, String)],
     format: &str,
@@ -1894,6 +2100,27 @@ pub(crate) async fn render_ref_format_lines(
         .iter()
         .map(|(refname, objectname)| {
             direct_ref_entry(refname.clone(), objectname.clone(), "commit")
+        })
+        .collect();
+    render_ref_entries_format_lines(&mut entries, format, color_enabled, detached_head_refname)
+        .await
+}
+
+/// Variant of [`render_ref_format_lines`] that preserves `%(symref)` targets
+/// for symbolic branch entries (e.g. `refs/heads/ref-to-branch` and
+/// `refs/remotes/<remote>/HEAD`, `RBT-11` / `#700`).
+pub(crate) async fn render_ref_format_lines_with_symrefs(
+    refs: &[(String, String, Option<String>)],
+    format: &str,
+    color_enabled: bool,
+    detached_head_refname: Option<&str>,
+) -> CliResult<Vec<String>> {
+    validate_ref_format(format)?;
+    let mut entries: Vec<RefEntry> = refs
+        .iter()
+        .map(|(refname, objectname, symref)| match symref {
+            Some(target) => symbolic_ref_entry(refname.clone(), target.clone(), objectname.clone()),
+            None => direct_ref_entry(refname.clone(), objectname.clone(), "commit"),
         })
         .collect();
     render_ref_entries_format_lines(&mut entries, format, color_enabled, detached_head_refname)
@@ -2986,10 +3213,20 @@ fn message_body(message: &str) -> String {
 }
 
 /// The `:short` form of a ref name: strip the well-known namespace prefix
-/// (`refs/heads/`, `refs/tags/`, `refs/remotes/`), falling back to stripping a
-/// leading `refs/`, otherwise the name unchanged.
+/// (`refs/heads/`, `refs/tags/`, `refs/remotes/`), shorten
+/// `refs/remotes/<remote>/HEAD` to `<remote>` (matching Git's
+/// `shorten_unambiguous_ref`), falling back to stripping a leading `refs/`,
+/// otherwise returning the name unchanged.
 fn short_refname(refname: &str) -> String {
-    for prefix in ["refs/heads/", "refs/tags/", "refs/remotes/"] {
+    if let Some(rest) = refname.strip_prefix("refs/remotes/") {
+        if let Some(remote) = rest.strip_suffix("/HEAD")
+            && !remote.is_empty()
+        {
+            return remote.to_string();
+        }
+        return rest.to_string();
+    }
+    for prefix in ["refs/heads/", "refs/tags/"] {
         if let Some(rest) = refname.strip_prefix(prefix) {
             return rest.to_string();
         }

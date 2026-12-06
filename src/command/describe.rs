@@ -11,10 +11,9 @@ use git_internal::{
 };
 
 use crate::{
-    command::{load_object, status},
+    command::{load_object, log::decorate_filter::wildmatch, status},
     internal::{
         branch::Branch,
-        config::ConfigKv,
         shallow::ShallowSet,
         tag::{self, TagObject},
     },
@@ -262,10 +261,12 @@ async fn run_describe(args: DescribeArgs) -> Result<DescribeOutput, DescribeErro
     let shallow = ShallowSet::load()
         .map_err(|error| DescribeError::CorruptReference(format!("{error}; {}", error.hint())))?;
 
-    // Compile the --match / --exclude name filters once. Overly long or malformed
-    // patterns are rejected up front as usage errors (CliInvalidArguments, 129).
-    let matchers = compile_globs(&args.match_patterns)?;
-    let excluders = compile_globs(&args.exclude)?;
+    // Validate the --match / --exclude wildmatch patterns once. Overly long or
+    // malformed patterns are rejected up front as usage errors
+    // (CliInvalidArguments, 129).
+    validate_wildmatch_patterns(&args.match_patterns)?;
+    validate_wildmatch_patterns(&args.exclude)?;
+    let has_ref_filters = !args.match_patterns.is_empty() || !args.exclude.is_empty();
 
     // 2. Load all tags and build a mapping table: commit hash -> tag info (name, is_annotated)
     let all_tags = tag::list()
@@ -278,9 +279,9 @@ async fn run_describe(args: DescribeArgs) -> Result<DescribeOutput, DescribeErro
 
         // Only include light-weight tags if --tags is specified
         if is_annotated || include_lightweight {
-            // Apply --match / --exclude name filters to the bare tag name
+            // Apply --match / --exclude wildmatch filters to the bare tag name
             // (exclude wins over match), then prefix with `tags/` under --all.
-            if !tag_passes_filters(&t.name, &matchers, &excluders) {
+            if !ref_passes_wildmatch_filters(&t.name, &args.match_patterns, &args.exclude) {
                 continue;
             }
             let ref_name = t.name.clone();
@@ -305,7 +306,17 @@ async fn run_describe(args: DescribeArgs) -> Result<DescribeOutput, DescribeErro
             };
             let target_commit_hash = match t.object {
                 TagObject::Commit(c) => c.id,
-                TagObject::Tag(tg) => tg.object_hash,
+                TagObject::Tag(tg) => {
+                    match util::peel_to_non_tag_typed(tg.object_hash, &ref_name) {
+                        Ok((commit_id, ObjectType::Commit)) => commit_id,
+                        Ok(_) => continue,
+                        Err(error) => {
+                            return Err(DescribeError::CorruptReference(format!(
+                                "failed to peel tag '{ref_name}': {error}"
+                            )));
+                        }
+                    }
+                }
                 _ => continue,
             };
 
@@ -326,24 +337,32 @@ async fn run_describe(args: DescribeArgs) -> Result<DescribeOutput, DescribeErro
         }
     }
 
-    // Under --all, also consider local branches (`heads/<name>`) and
-    // remote-tracking branches (`remotes/<remote>/<name>`) as candidates.
-    // Tags take precedence at a shared commit (inserted first), then heads,
-    // then remotes; `or_insert_with` never overrides an existing tag entry.
+    // Under --all, also consider local branches (`heads/<name>`), remote-tracking
+    // branches (`remotes/<remote>/<name>`), and — ONLY when neither `--match`
+    // nor `--exclude` is active — other `refs/*` namespaces (Git's
+    // `builtin/describe.c`: `--match`/`--exclude` strictly restrict candidates
+    // to `refs/tags/`, `refs/heads/`, and `refs/remotes/`, excluding all other
+    // ref types such as `refs/notes/*` or `refs/original/*`).
+    // Priority at a shared commit: tags > heads > remotes > other refs.
     if include_all {
+        let mut legacy_other_refs: Vec<(String, ObjectHash)> = Vec::new();
         let mut locals = Branch::list_branches_result(None)
             .await
             .map_err(|e| DescribeError::CorruptReference(e.to_string()))?;
         locals.sort_by(|a, b| a.name.cmp(&b.name));
         for branch in locals {
-            // Branch candidates obey the same `--match`/`--exclude` filters as
-            // tags, matched on the short branch name (`br-x`).
+            if branch.name.starts_with("refs/") && !branch.name.starts_with("refs/heads/") {
+                legacy_other_refs.push((branch.name, branch.commit));
+                continue;
+            }
+            // Branch candidates obey the same `--match`/`--exclude` wildmatch
+            // filters as tags, matched on the short branch name (`br-x`).
             let short = branch
                 .name
                 .strip_prefix("refs/heads/")
                 .unwrap_or(&branch.name)
                 .to_string();
-            if !tag_passes_filters(&short, &matchers, &excluders) {
+            if !ref_passes_wildmatch_filters(&short, &args.match_patterns, &args.exclude) {
                 continue;
             }
             tag_map.entry(branch.commit).or_insert_with(|| TagInfo {
@@ -354,25 +373,62 @@ async fn run_describe(args: DescribeArgs) -> Result<DescribeOutput, DescribeErro
             });
         }
 
-        for remote in describe_remote_names().await? {
-            let mut remote_branches = Branch::list_branches_result(Some(&remote))
+        let mut remote_candidates: Vec<(String, ObjectHash)> =
+            Branch::list_all_remote_branches_result()
+                .await
+                .map_err(|e| DescribeError::CorruptReference(e.to_string()))?
+                .into_iter()
+                .filter_map(|branch| {
+                    let remote = branch.remote?;
+                    let suffix = branch
+                        .name
+                        .strip_prefix(&format!("refs/remotes/{remote}/"))
+                        .unwrap_or(&branch.name);
+                    Some((format!("{remote}/{suffix}"), branch.commit))
+                })
+                .collect();
+        remote_candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        for (short, commit) in remote_candidates {
+            if !ref_passes_wildmatch_filters(&short, &args.match_patterns, &args.exclude) {
+                continue;
+            }
+            tag_map.entry(commit).or_insert_with(|| TagInfo {
+                name: format!("remotes/{short}"),
+                ref_name: format!("remotes/{short}"),
+                is_annotated: false,
+                misnamed: false,
+            });
+        }
+
+        if !has_ref_filters {
+            let mut other_refs = Branch::list_generic_refs_result()
                 .await
                 .map_err(|e| DescribeError::CorruptReference(e.to_string()))?;
-            remote_branches.sort_by(|a, b| a.name.cmp(&b.name));
-            for branch in remote_branches {
-                // Remote-tracking candidates match on `<remote>/<branch>`; the
-                // stored name is sometimes already the full ref.
-                let suffix = branch
-                    .name
-                    .strip_prefix(&format!("refs/remotes/{remote}/"))
-                    .unwrap_or(&branch.name);
-                let short = format!("{remote}/{suffix}");
-                if !tag_passes_filters(&short, &matchers, &excluders) {
+            other_refs.extend(legacy_other_refs);
+            other_refs.sort_by(|a, b| a.0.cmp(&b.0));
+            for (full_name, oid) in other_refs {
+                if full_name.starts_with("refs/tags/")
+                    || full_name.starts_with("refs/heads/")
+                    || full_name.starts_with("refs/remotes/")
+                    || full_name.starts_with("refs/replace/")
+                {
                     continue;
                 }
-                tag_map.entry(branch.commit).or_insert_with(|| TagInfo {
-                    name: format!("remotes/{short}"),
-                    ref_name: format!("remotes/{short}"),
+                let Some(display) = full_name.strip_prefix("refs/") else {
+                    continue;
+                };
+                let commit_id = match util::peel_to_non_tag_typed(oid, &full_name) {
+                    Ok((id, ObjectType::Commit)) => id,
+                    Ok(_) => continue,
+                    Err(error) => {
+                        return Err(DescribeError::CorruptReference(format!(
+                            "failed to peel ref '{full_name}': {error}"
+                        )));
+                    }
+                };
+                tag_map.entry(commit_id).or_insert_with(|| TagInfo {
+                    name: display.to_string(),
+                    ref_name: display.to_string(),
                     is_annotated: false,
                     misnamed: false,
                 });
@@ -701,9 +757,95 @@ async fn has_tracked_dirty_changes() -> Result<bool, DescribeError> {
         || !unstaged.renamed.is_empty())
 }
 
-/// Compile `--match`/`--exclude` glob patterns, rejecting overly long or malformed
-/// patterns with [`DescribeError::InvalidArgument`] (`CliInvalidArguments`, exit 129).
-/// Returned globs borrow `patterns`, so the slice must outlive the filter loop.
+/// Validate `--match`/`--exclude` Git `wildmatch` patterns up front, rejecting
+/// overly long patterns or unterminated `[` character classes with
+/// [`DescribeError::InvalidArgument`] (`CliInvalidArguments`, exit 129).
+fn validate_wildmatch_patterns(patterns: &[String]) -> Result<(), DescribeError> {
+    for pattern in patterns {
+        if pattern.len() > MAX_GLOB_LEN {
+            return Err(DescribeError::InvalidArgument(format!(
+                "glob pattern too long ({} chars); the limit is {MAX_GLOB_LEN}",
+                pattern.len()
+            )));
+        }
+        if has_unterminated_char_class(pattern.as_bytes()) {
+            return Err(DescribeError::InvalidArgument(format!(
+                "invalid glob pattern '{pattern}': unterminated character class"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Detect an unterminated `[` character class in a Git `wildmatch` pattern.
+fn has_unterminated_char_class(pattern: &[u8]) -> bool {
+    let mut i = 0;
+    while i < pattern.len() {
+        match pattern[i] {
+            b'\\' => {
+                i += 2;
+            }
+            b'[' => {
+                i += 1;
+                if i < pattern.len() && (pattern[i] == b'!' || pattern[i] == b'^') {
+                    i += 1;
+                }
+                let mut first = true;
+                let mut closed = false;
+                while i < pattern.len() {
+                    if pattern[i] == b']' && !first {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    first = false;
+                    match pattern[i] {
+                        b'\\' => {
+                            i += 2;
+                        }
+                        b'[' if matches!(pattern.get(i + 1), Some(b':' | b'=' | b'.')) => {
+                            let delim = pattern[i + 1];
+                            if let Some(rel_end) = pattern[i + 2..].iter().position(|&b| b == delim)
+                                && pattern.get(i + 2 + rel_end + 1) == Some(&b']')
+                            {
+                                i += 2 + rel_end + 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        _ => {
+                            i += 1;
+                        }
+                    }
+                }
+                if !closed {
+                    return true;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a ref name survives `--match`/`--exclude` under Git `wildmatch`
+/// semantics (where `*` and `?` match across `/`, and `--exclude` always wins
+/// over `--match`).
+fn ref_passes_wildmatch_filters(name: &str, matchers: &[String], excluders: &[String]) -> bool {
+    if excluders.iter().any(|pattern| wildmatch(pattern, name)) {
+        return false;
+    }
+    if matchers.is_empty() {
+        return true;
+    }
+    matchers.iter().any(|pattern| wildmatch(pattern, name))
+}
+
+/// Legacy `wax::Glob` helpers retained solely for untouched unit tests in
+/// `describe_tests.rs`.
+#[cfg(test)]
 fn compile_globs(patterns: &[String]) -> Result<Vec<wax::Glob<'_>>, DescribeError> {
     let mut globs = Vec::with_capacity(patterns.len());
     for pattern in patterns {
@@ -721,9 +863,7 @@ fn compile_globs(patterns: &[String]) -> Result<Vec<wax::Glob<'_>>, DescribeErro
     Ok(globs)
 }
 
-/// Whether a tag name survives the `--match`/`--exclude` filters. An exclude match
-/// always rejects; with no `--match` patterns every non-excluded name passes,
-/// otherwise the name must match at least one `--match` glob.
+#[cfg(test)]
 fn tag_passes_filters(name: &str, matchers: &[wax::Glob<'_>], excluders: &[wax::Glob<'_>]) -> bool {
     if excluders
         .iter()
@@ -737,24 +877,6 @@ fn tag_passes_filters(name: &str, matchers: &[wax::Glob<'_>], excluders: &[wax::
     matchers
         .iter()
         .any(|glob| wax::Program::is_match(glob, name))
-}
-
-/// Enumerate configured remote names (for `--all`) from `remote.<name>.*`
-/// config keys, mirroring `remote`'s own listing. Returns a sorted, de-duped
-/// list so describe output is deterministic.
-async fn describe_remote_names() -> Result<Vec<String>, DescribeError> {
-    let entries = ConfigKv::get_by_prefix("remote.")
-        .await
-        .map_err(|e| DescribeError::CorruptReference(e.to_string()))?;
-    let mut names = std::collections::BTreeSet::new();
-    for entry in entries {
-        if let Some(rest) = entry.key.strip_prefix("remote.")
-            && let Some((name, _subkey)) = rest.rsplit_once('.')
-        {
-            names.insert(name.to_string());
-        }
-    }
-    Ok(names.into_iter().collect())
 }
 
 fn prefer_tag(existing: &TagInfo, candidate_name: &str, candidate_is_annotated: bool) -> bool {

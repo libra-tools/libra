@@ -93,3 +93,5 @@ flowchart TD
 - **unborn `HEAD` 上的 `switch -C <branch>`（CSR-22）**：当 `HEAD` 尚无提交且未显式给 `<start-point>` 时，`switch -C <branch>` 校验分支名、检查重名/D/F 引用冲突与其它 worktree 占用，调用 `switch_head_to_unborn_branch` 将 unborn `HEAD` 指向 `refs/heads/<branch>` 并保留索引与工作树。
 
 - **Wave AC（2026-12-06，`CFP-05` / `CSR2-11`）**：远端 DWIM 歧义接入 `advice.checkoutAmbiguousRemoteBranchName`（输出 `hint:`）；同提交 `switch` / `-c` / `-C` / `--detach` 保留暂存与工作区本地修改。
+
+- **Wave AD（2026-12-06，`CSR2-13` / `#724`）**：支持自定义 `remote.<name>.fetch` DWIM refspec、`--track=direct|inherit`、`--no-track` 及 `branch.autoSetupMerge=inherit`。

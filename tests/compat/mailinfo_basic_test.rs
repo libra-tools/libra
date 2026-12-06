@@ -1158,7 +1158,13 @@ fn am11_quoted_cr_mailinfo_invalid_config_no_write() {
     fs::create_dir_all(&outside).unwrap();
     env2.ok(
         &outside,
-        &["config", "set", "--global", "mailinfo.quotedCr", "warn"],
+        &[
+            "config",
+            "set",
+            "--global",
+            "mailinfo.quotedCr",
+            "invalid-mode",
+        ],
     );
     fs::write(outside.join("msg"), orig_msg).unwrap();
     fs::write(outside.join("patch"), orig_patch).unwrap();
@@ -1170,4 +1176,85 @@ fn am11_quoted_cr_mailinfo_invalid_config_no_write() {
     assert_failure(&out2, "mailinfo.quotedCr");
     assert_eq!(fs::read(outside.join("msg")).unwrap(), orig_msg);
     assert_eq!(fs::read(outside.join("patch")).unwrap(), orig_patch);
+}
+
+/// SAA-01 AC3: `mailinfo --quoted-cr=nowarn|warn|strip` and `mailinfo.quotedCr`
+/// warn on stderr under `warn` without mutating CRLF bytes, stay silent under
+/// `nowarn`, and strip trailing CR under `strip`.
+#[test]
+fn saa01_mailinfo_quoted_cr_nowarn_warn_and_strip() {
+    // 1. CLI `--quoted-cr=warn`: emits `warning: quoted CRLF detected` on stderr
+    //    and preserves CRLF bytes untouched.
+    let env = IsolatedMailinfoEnv::new();
+    let repo = env.init_repo("repo");
+    let warn_out = env.run_mailinfo(
+        &repo,
+        &["mailinfo", "--quoted-cr=warn", "msg-warn", "patch-warn"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert!(
+        warn_out.status.success(),
+        "mailinfo --quoted-cr=warn should succeed: {}",
+        String::from_utf8_lossy(&warn_out.stderr)
+    );
+    let warn_stderr = String::from_utf8_lossy(&warn_out.stderr);
+    assert!(
+        warn_stderr.contains("warning: quoted CRLF detected"),
+        "expected quoted CRLF warning on stderr, got: {warn_stderr:?}"
+    );
+    assert!(
+        fs::read(repo.join("msg-warn"))
+            .unwrap()
+            .windows(2)
+            .any(|w| w == b"\r\n"),
+        "warn mode must not mutate decoded CRLF bytes"
+    );
+
+    // 2. CLI `--quoted-cr=nowarn`: silent stderr and preserves CRLF bytes.
+    let nowarn_out = env.run_mailinfo(
+        &repo,
+        &[
+            "mailinfo",
+            "--quoted-cr=nowarn",
+            "msg-nowarn",
+            "patch-nowarn",
+        ],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert!(nowarn_out.status.success());
+    assert!(
+        nowarn_out.stderr.is_empty(),
+        "nowarn mode must keep stderr empty: {}",
+        String::from_utf8_lossy(&nowarn_out.stderr)
+    );
+    assert!(
+        fs::read(repo.join("msg-nowarn"))
+            .unwrap()
+            .windows(2)
+            .any(|w| w == b"\r\n"),
+        "nowarn mode must preserve decoded CRLF bytes"
+    );
+
+    // 3. Config `mailinfo.quotedCr=warn` also warns without CLI flag.
+    env.ok(&repo, &["config", "set", "mailinfo.quotedCr", "warn"]);
+    let cfg_warn = env.run_mailinfo(
+        &repo,
+        &["mailinfo", "msg-cfg", "patch-cfg"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert!(cfg_warn.status.success());
+    assert!(
+        String::from_utf8_lossy(&cfg_warn.stderr).contains("warning: quoted CRLF detected"),
+        "mailinfo.quotedCr=warn must emit warning"
+    );
+
+    // 4. Config `mailinfo.quotedCr=nowarn` suppresses warning.
+    env.ok(&repo, &["config", "set", "mailinfo.quotedCr", "nowarn"]);
+    let cfg_nowarn = env.run_mailinfo(
+        &repo,
+        &["mailinfo", "msg-cfg2", "patch-cfg2"],
+        QP_CRLF_MAIL.as_bytes(),
+    );
+    assert!(cfg_nowarn.status.success());
+    assert!(cfg_nowarn.stderr.is_empty());
 }

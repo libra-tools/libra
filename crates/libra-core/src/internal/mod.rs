@@ -33,6 +33,7 @@ pub mod object_format;
 pub mod object_io;
 pub mod obliteration;
 pub mod operation;
+pub mod pack_bitmap;
 pub mod pack_writer;
 pub mod patch_mode;
 pub mod process_terminate;

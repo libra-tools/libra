@@ -139,9 +139,8 @@ pub struct LsFilesArgs {
     #[clap(short = 't')]
     pub tag: bool,
 
-    /// Like `-t`: prefix each path with a status tag. Git's `-v` spells
-    /// assume-unchanged files in lowercase, which Libra does not support
-    /// (DEFER with issues/479), so `-v` output equals `-t` output.
+    /// Like `-t`, but use lowercase letters for files marked assume-unchanged
+    /// (`CE_VALID`, e.g. `h` for cached or `s` for skip-worktree + assume-unchanged).
     #[clap(short = 'v')]
     pub show_valid: bool,
 
@@ -214,6 +213,11 @@ pub struct FileEntry {
     /// shape stays stable (visible through `-t`/`-v` instead).
     #[serde(skip)]
     pub skip_worktree: bool,
+    /// Index `CE_VALID` (`assume-unchanged`) flag; omitted from JSON so the
+    /// documented output shape stays stable (visible through `-v` lowercase
+    /// tags and `--debug` flags word).
+    #[serde(skip)]
+    pub assume_valid: bool,
     /// Cached stat data for `--debug`; `None` for worktree-only (`-o`) rows.
     /// Omitted from JSON for the same reason as `skip_worktree`.
     #[serde(skip)]
@@ -710,15 +714,22 @@ async fn run_ls_files(
                     continue;
                 }
                 let skip_worktree = entry.flags.skip_worktree;
+                let assume_valid = entry.flags.assume_valid;
                 // Git never consults the working tree for a skip-worktree entry:
                 // `builtin/ls-files.c` skips the -d/-m lstat via
                 // `if (ce_skip_worktree(ce)) continue;`, so the entry is never
-                // reported deleted/modified and always tags `S`.
+                // reported deleted/modified and always tags `S` (or `s` under
+                // `-v` when `assume_valid` is also set).
+                // For `assume_valid` (`CE_VALID`), Git's `ie_match_stat` treats
+                // existing files as unmodified without hashing; a missing file
+                // on disk is still detected as deleted (`-d`, tagged `r` under
+                // `-v`).
                 let (is_deleted, is_modified) = if skip_worktree {
                     (false, false)
                 } else if needs_worktree_state {
                     let exists = fs::symlink_metadata(&worktree_path).is_ok();
                     let modified = exists
+                        && !assume_valid
                         && entry_modified(
                             &worktree_path,
                             &entry.name,
@@ -744,6 +755,7 @@ async fn run_ls_files(
                         stage: Some(*stage as u32),
                         status: status.to_string(),
                         skip_worktree,
+                        assume_valid,
                         stat: Some(CachedStat::from_entry(entry)),
                     });
                 };
@@ -840,6 +852,7 @@ async fn run_ls_files(
                     stage: None,
                     status: "other".to_string(),
                     skip_worktree: false,
+                    assume_valid: false,
                     stat: None,
                 });
             }
@@ -888,6 +901,7 @@ async fn run_ls_files(
                     stage: None,
                     status: "other".to_string(),
                     skip_worktree: false,
+                    assume_valid: false,
                     stat: None,
                 });
             }
@@ -1845,17 +1859,22 @@ fn render_output(
             } else {
                 format!("{}{}", eol_col, display)
             };
-            // `-t`/`-v` prefix a status tag (matching `git ls-files -t`).
+            // `-t`/`-v` prefix a status tag (matching `git ls-files -t`/`-v`).
             // Unmerged wins over skip-worktree, which wins over the worktree-state
             // tags (git's `ce_stage ? M : ce_skip_worktree ? S : H/C/R/...`).
+            // Under `-v`, entries carrying `CE_VALID` (`assume_valid`) render in
+            // lowercase (`h`/`s`/`m`/`r`/`c`/`k`), while `-t` alone stays uppercase.
             if args.tag || args.show_valid {
-                let tag = if entry.stage.unwrap_or(0) > 0 {
+                let mut tag = if entry.stage.unwrap_or(0) > 0 {
                     'M'
                 } else if entry.skip_worktree {
                     'S'
                 } else {
                     status_tag(&entry.status)
                 };
+                if args.show_valid && entry.assume_valid {
+                    tag = tag.to_ascii_lowercase();
+                }
                 record = format!("{} {}", tag, record);
             }
 

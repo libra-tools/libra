@@ -74,6 +74,10 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | | `--keep-empty` | Keep commits that begin empty (already empty before replay) rather than dropping them. Accepted no-op for Git parity: Libra's rebase already keeps empty commits by default. Toggle pair with `--no-keep-empty`; the last one wins. |
 | | `--no-keep-empty` | Drop commits that begin empty (their tree equals their parent's — they introduce no change) instead of replaying them. Toggle pair with `--keep-empty`. (This controls commits that *begin* empty; `--empty=<mode>` controls commits that *become* empty after replay.) |
 | | `--empty=<mode>` | How to handle a commit that *becomes* empty after replay (its change is already on the new base): `drop` skips it (HEAD does not advance; a `dropping <sha> <subject> -- patch contents already upstream` notice is printed), `keep` records the empty commit. Omitted, Libra **keeps** it — an intentional divergence from Git, which drops by default; pass `--empty=drop` for Git's behavior. The mode survives a conflict into `--continue`/`--skip`. Git's `stop`/`ask` (halt for you to decide) are not supported (Libra's non-interactive rebase has no halt-on-empty resume flow); they and any unknown value are usage errors (`LBR-CLI-002`, exit 129). |
+| `-r` | `--rebase-merges[=<mode>]` | Preserve merge commit topology during replay (`no-rebase-cousins` by default, or `rebase-cousins`), generating `label`/`reset`/`merge` todo instructions (`SAA-08`). |
+| `-s` | `--strategy=<strategy>` | Select the merge strategy (`ort` or `recursive`) used during rebase replay (`SAA-08`). |
+| `-X` | `--strategy-option=<option>` | Pass a strategy-specific option (`ours` or `theirs`) through to the merge engine; repeatable, last wins (`SAA-08`). |
+| | `--show-current-patch` | Display the current commit/patch (`REBASE_HEAD`) of a paused rebase (`SAA-08`). |
 
 ### Interactive todo commands
 
@@ -401,7 +405,7 @@ object is written. `--signoff` is independent of signing.
 
 `libra rebase -i` generates a Git-shaped `git-rebase-todo`, opens the sequence editor (`GIT_SEQUENCE_EDITOR` → `sequence.editor` → the ordinary editor chain), and replays `pick`/`reword`/`edit`/`squash`/`fixup [-C|-c]`/`exec`/`break`/`drop`. `--edit-todo` rewrites only the remaining commands of an in-progress interactive rebase.
 
-`-i` combines with `--autosquash` (and `rebase.autosquash=true`), `--root`, `--exec` (each generated pick is followed by `exec <cmd>`), and `--autostash`. `-i --update-refs` is a usage error (129). `--rebase-merges` remains declined (`LBR-UNSUPPORTED-001`, D16 / DEFER-02).
+`-i` combines with `--autosquash` (and `rebase.autosquash=true`), `--root`, `--exec` (each generated pick is followed by `exec <cmd>`), `--autostash`, and `-r`/`--rebase-merges` (`SAA-08`, including `label`/`reset`/`merge` todo commands and full `DEFER-SA-08` signing-stop recovery). `-i --update-refs` remains a usage error (129, D16 / DEFER-02).
 
 ### Using `--onto`
 
@@ -469,7 +473,7 @@ Libra provides a middle ground: a linear rebase with conflict-stop semantics (fa
 | Fork point | Supported with upstream-reflog selection and merge-base fallback | `--fork-point` / `--no-fork-point` | N/A |
 | Rerere autoupdate | Both flags override replay staging (last wins); omit to inherit `rerere.autoUpdate` | `--rerere-autoupdate` / `--no-rerere-autoupdate` | Choice persists across `--continue` |
 | Reapply cherry-picks | Supported; Libra replays by default | `--reapply-cherry-picks` | N/A |
-| Rebase merges | Not supported | `--rebase-merges` | Default behavior |
+| Rebase merges | `-r` / `--rebase-merges[=rebase-cousins\|no-rebase-cousins]` (`SAA-08`) | `--rebase-merges` | Default behavior |
 | Keep empty | `--keep-empty` (no-op; already keeps empty) / `--no-keep-empty` (drop start-empty commits) | `--keep-empty` / `--no-keep-empty` | Default keeps empty |
 | Empty mode | `--empty=<drop\|keep>` (become-empty; default **keep**) | `--empty=<drop\|keep\|stop>` (default drop) | N/A |
 | Force rebase | Not supported | `--force-rebase` | N/A |

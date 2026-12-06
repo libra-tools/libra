@@ -1792,8 +1792,10 @@ fn map_merge_error_to_cli(error: &merge::PullMergeError) -> CliError {
                 "merge the branches' common ancestors together first, so the history has a single merge base",
             )
             .with_hint("or pull with --rebase, which replays commits one at a time"),
-        merge::PullMergeError::OctopusStrategyUnsupported { .. } => {
-            CliError::failure(error.to_string()).with_stable_code(StableErrorCode::Unsupported)
+        merge::PullMergeError::TwoHeadOnlyStrategyFailed { .. } => {
+            CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(2)
         }
         merge::PullMergeError::ExternalStrategyFailed { .. } => {
             CliError::failure(error.to_string())
@@ -1920,6 +1922,7 @@ fn map_merge_error_to_cli(error: &merge::PullMergeError) -> CliError {
         // `merge.verifySignatures=true` on any merge-dispatched pull path
         // (including fast-forwardable rebase, ADR-PL-09 / PL-09).
         merge::PullMergeError::UnsignedMergeCommit { .. }
+        | merge::PullMergeError::UntrustedMergeSignature { .. }
         | merge::PullMergeError::BadMergeSignature { .. }
         | merge::PullMergeError::SignatureCheck(..)
         | merge::PullMergeError::OctopusUnbornHead

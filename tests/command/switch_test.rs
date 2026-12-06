@@ -499,7 +499,8 @@ async fn test_switch_function() {
             force_create: None,
             orphan: None,
             detach: false,
-            track: false,
+            track: None,
+            no_track: false,
             force: false,
             ignore_other_worktrees: false,
             guess: false,
@@ -557,7 +558,8 @@ async fn test_switch_function() {
             force_create: None,
             orphan: None,
             detach: true,
-            track: false,
+            track: None,
+            no_track: false,
             force: false,
             ignore_other_worktrees: false,
             guess: false,
@@ -586,7 +588,8 @@ async fn test_switch_function() {
             force_create: None,
             orphan: None,
             detach: false,
-            track: false,
+            track: None,
+            no_track: false,
             force: false,
             ignore_other_worktrees: false,
             guess: false,
@@ -717,7 +720,8 @@ async fn test_switch_track_sets_upstream() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: true,
+        track: Some(libra::command::branch::BranchTrackMode::Direct),
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1009,7 +1013,8 @@ async fn switch_to_detach(branch_test: String) -> String {
         force_create: None,
         orphan: None,
         detach: true,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1033,7 +1038,8 @@ async fn switch_to_branch(branch_test: String) {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -3272,5 +3278,205 @@ fn switch_same_commit_preserves_staged_and_unstaged() {
     assert!(
         st.contains(" M tracked.txt"),
         "tracked.txt edit lost:\n{st}"
+    );
+}
+
+/// CSR2-13 (#724 / TC-2819 / TC-0411 / TC-0416 / TC-0417): `switch -c` honors
+/// `branch.autoSetupMerge=inherit|always|true|false` and `switch <branch>` DWIM
+/// resolves custom `remote.<name>.fetch` refspecs.
+#[test]
+fn switch_track_inherit_auto_setup_merge_and_custom_refspec_tc2819() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    // Seed custom fetch refspecs and tracking refs.
+    for (remote, refspec, tracking_ref) in [
+        (
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+            "refs/remotes/origin/main",
+        ),
+        (
+            "repo_b",
+            "+refs/heads/*:refs/remotes/other_b/*",
+            "refs/remotes/other_b/baz",
+        ),
+        (
+            "repo_c",
+            "+refs/heads/*:refs/remotes/extra_dir/repo_c/extra_dir/*",
+            "refs/remotes/extra_dir/repo_c/extra_dir/spam",
+        ),
+        ("repo_d", "+refs/heads/*:refs/repo_d/*", "refs/repo_d/eggs"),
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["remote", "add", remote, "/nonexistent"], root),
+            "remote add",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "set", &format!("remote.{remote}.fetch"), refspec],
+                root,
+            ),
+            "set fetch refspec",
+        );
+        assert_cli_success(
+            &run_libra_command(&["update-ref", tracking_ref, &oid], root),
+            "seed tracking ref",
+        );
+    }
+
+    // 1. Custom fetch refspec DWIM via `switch baz`, `switch spam`, `switch eggs`.
+    for (branch_name, expected_remote) in
+        [("baz", "repo_b"), ("spam", "repo_c"), ("eggs", "repo_d")]
+    {
+        assert_cli_success(
+            &run_libra_command(&["switch", branch_name], root),
+            &format!("switch {branch_name}"),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+                .trim(),
+            branch_name
+        );
+        let remote_cfg = run_libra_command(
+            &["config", "get", &format!("branch.{branch_name}.remote")],
+            root,
+        );
+        assert_cli_success(&remote_cfg, "config get remote");
+        assert_eq!(
+            String::from_utf8_lossy(&remote_cfg.stdout).trim(),
+            expected_remote
+        );
+        let merge_cfg = run_libra_command(
+            &["config", "get", &format!("branch.{branch_name}.merge")],
+            root,
+        );
+        assert_cli_success(&merge_cfg, "config get merge");
+        assert_eq!(
+            String::from_utf8_lossy(&merge_cfg.stdout).trim(),
+            format!("refs/heads/{branch_name}")
+        );
+    }
+
+    // 2. `branch.autoSetupMerge=inherit` with `switch -c` (TC-2819):
+    //    inheriting from a local branch tracking `origin/main` copies `origin` + `refs/heads/main`.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "branch.main.remote", "origin"], root),
+        "set branch.main.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "branch.main.merge", "refs/heads/main"],
+            root,
+        ),
+        "set branch.main.merge",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "branch.autoSetupMerge", "inherit"], root),
+        "set branch.autoSetupMerge=inherit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "inherited-topic", "main"], root),
+        "switch -c inherited-topic main",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "get", "branch.inherited-topic.remote"], root).stdout
+        )
+        .trim(),
+        "origin"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "get", "branch.inherited-topic.merge"], root).stdout
+        )
+        .trim(),
+        "refs/heads/main"
+    );
+
+    // 3. `branch.autoSetupMerge=inherit` from a remote-tracking start point (`origin/main`)
+    //    warns and leaves no upstream configured, matching Git.
+    let from_remote = run_libra_command(&["switch", "-c", "from-remote", "origin/main"], root);
+    assert_cli_success(&from_remote, "switch -c from-remote origin/main");
+    let remote_unset = run_libra_command(&["config", "get", "branch.from-remote.remote"], root);
+    assert!(
+        !remote_unset.status.success(),
+        "branch.from-remote.remote must remain unset when inheriting from remote ref"
+    );
+
+    // 4. `branch.autoSetupMerge=always` sets direct local tracking `.` + `refs/heads/main`.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "branch.autoSetupMerge", "always"], root),
+        "set branch.autoSetupMerge=always",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "direct-topic", "main"], root),
+        "switch -c direct-topic main",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "get", "branch.direct-topic.remote"], root).stdout
+        )
+        .trim(),
+        "."
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "get", "branch.direct-topic.merge"], root).stdout
+        )
+        .trim(),
+        "refs/heads/main"
+    );
+
+    // 5. Explicit CLI `--track=inherit`, `--track=direct`, and `--no-track` flags
+    //    override `branch.autoSetupMerge` cleanly (`TC-2819`).
+    assert_cli_success(
+        &run_libra_command(
+            &["switch", "-c", "cli-inherit", "--track=inherit", "main"],
+            root,
+        ),
+        "switch -c cli-inherit --track=inherit main",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "get", "branch.cli-inherit.remote"], root).stdout
+        )
+        .trim(),
+        "origin"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "get", "branch.cli-inherit.merge"], root).stdout
+        )
+        .trim(),
+        "refs/heads/main"
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &["switch", "-c", "cli-direct", "--track=direct", "main"],
+            root,
+        ),
+        "switch -c cli-direct --track=direct main",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "get", "branch.cli-direct.remote"], root).stdout
+        )
+        .trim(),
+        "."
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "cli-notrack", "--no-track", "main"], root),
+        "switch -c cli-notrack --no-track main",
+    );
+    let no_track_remote = run_libra_command(&["config", "get", "branch.cli-notrack.remote"], root);
+    assert!(
+        !no_track_remote.status.success(),
+        "--no-track must leave branch.cli-notrack.remote unset"
     );
 }

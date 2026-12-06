@@ -3386,6 +3386,20 @@ impl ClientStorage {
         self.block_on_storage(async move { storage.get(&hash).await.map(|(_, t)| t) })
     }
 
+    /// Read an object's payload and type synchronously while enforcing a hard
+    /// `max_payload_bytes` cap before/during decoding.
+    pub fn get_typed_bounded_sync(
+        &self,
+        obj_id: &ObjectHash,
+        max_payload_bytes: u64,
+    ) -> Result<(Vec<u8>, ObjectType), GitError> {
+        let storage = self.ready_storage()?;
+        let hash = *obj_id;
+        self.block_on_storage(
+            async move { storage.get_typed_bounded(&hash, max_payload_bytes).await },
+        )
+    }
+
     /// Inspect an object's type without an unbounded body read. Local loose
     /// and pack objects use header-only probes; a remote-only object is read
     /// through the verified 4 MiB typed bound or rejected if larger.

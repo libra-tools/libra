@@ -170,7 +170,7 @@ Gate L2 / L3 tests with the small `env_is_present(name) -> bool` helper (see e.g
 - **Builder pattern**: Used for `AgentBuilder`, with validation in builder methods returning `Result`
 - **Guard pattern (RAII)**: `ChangeDirGuard` for safe directory changes in tests
 - **Provider pattern**: Each AI provider has `mod.rs` + `client.rs` + `completion.rs`
-- **Global hash-kind preflight**: Before dispatching most object-touching subcommands, `cli.rs` reads `core.objectformat` (defaulting to `"sha1"`, also accepting `"sha256"`) and calls `git_internal::hash::set_hash_kind` so the entire process hashes consistently. New commands that read/write objects must run through this preflight rather than assuming SHA-1 or hard-coding object-ID byte lengths (20 vs 32).
+- **Global hash-kind preflight**: Before dispatching most object-touching subcommands (including Git plumbing commands such as `mktree`, `diff-tree`, `diff-pairs`, `hash-object`, `write-tree`, `commit-tree`, `cat-file`, `rev-list`, and `rev-parse`), `cli.rs` reads `core.objectformat` (defaulting to `"sha1"`, also accepting `"sha256"`) and calls `git_internal::hash::set_hash_kind` so the entire process hashes consistently. New commands that read/write objects must run through this preflight rather than assuming SHA-1 or hard-coding object-ID byte lengths (20 vs 32).
 
 ### Documentation
 
@@ -276,7 +276,7 @@ The internal LLM provider stack was removed with the Code runtime in 0.23.x, so 
 - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SDK_DISABLED` — OTLP telemetry gate (only with `--features otlp`; no default endpoint — unset means nothing is exported)
 - `GIT_TRACE2_EVENT` — absolute path for Git-compatible JSONL trace2 event output (`version`, `start`, `cmd_name`, `exit`, plus `child_start`/`child_exit` for traced child processes); zero I/O when unset/empty/`0`/`false`/non-absolute, and unwritable targets are silently ignored without affecting command results (`CS-24`)
 - `LIBRA_NO_AUTO_MAINTENANCE=1` — disables post-commit automatic maintenance (`libra maintenance run --auto`) after successful non-preview commits (`ADR-CS-03` / `CS-25b`); automatically suppressed under `cargo-nextest` via `NEXTEST_RUN_ID` and injected by default by the shared command test harness (`tests/command/mod.rs::base_libra_command`, documented in `.env.test.example`)
-- `COMPLETE=<shell>` — opt-in dynamic shell completion callback protocol (`clap_complete` `unstable-dynamic`, `plan-20260923` `CP-07..19`), intercepted in `src/main.rs` before side-effectful startup; strictly read-only SQLite + pure-Redb queries across `src/internal/completion/{context.rs,registry.rs,providers/*.rs}` (235 dynamic registrations, 100 ms provider / 250 ms process deadlines, 500-candidate cap, 2,389-row reconciled `docs/development/plan/plan-20260923-coverage.tsv` guarded by `completions_coverage_ledger_reconciled`)
+- `COMPLETE=<shell>` — opt-in dynamic shell completion callback protocol (`clap_complete` `unstable-dynamic`, `plan-20260923` `CP-07..19`), intercepted in `src/main.rs` before side-effectful startup; strictly read-only SQLite + pure-Redb queries across `src/internal/completion/{context.rs,registry.rs,providers/*.rs}` (235 dynamic registrations, 100 ms provider / 250 ms process deadlines, 500-candidate cap, 2,447-row reconciled `docs/development/plan/plan-20260923-coverage.tsv` guarded by `completions_coverage_ledger_reconciled`)
 
 The following are baked-in constants (no env-var override) — listed
 here so contributors do not waste time trying to set them at runtime:

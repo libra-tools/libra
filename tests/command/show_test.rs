@@ -3322,3 +3322,142 @@ esac
         "HEAD must be unchanged after failed signing"
     );
 }
+
+/// LSD-06 (TC-1332 / TC-1333 / t4030#12,#13): `show --textconv <rev>:<path>`
+/// invokes `diff.<driver>.textconv` on blobs, while `show --no-textconv` and
+/// plain `show <rev>:<path>` emit the exact raw binary blob bytes verbatim.
+#[cfg(unix)]
+#[test]
+fn show_textconv_and_no_textconv_blob_tc1332_tc1333() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "test@example.com"], &repo),
+        "user.email",
+    );
+
+    let conv = work.path().join("conv.sh");
+    std::fs::write(&conv, "#!/bin/sh\ntr '\\000\\001' '01' < \"$1\"\n").expect("write conv.sh");
+    let mut perms = std::fs::metadata(&conv).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&conv, perms).expect("chmod conv.sh");
+
+    let override_conv = work.path().join("override-conv.sh");
+    std::fs::write(&override_conv, "#!/bin/sh\necho overridden\n").expect("write override");
+    let mut perms2 = std::fs::metadata(&override_conv)
+        .expect("meta2")
+        .permissions();
+    perms2.set_mode(0o755);
+    std::fs::set_permissions(&override_conv, perms2).expect("chmod override");
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "diff.test.textconv",
+                conv.to_str().expect("conv path"),
+            ],
+            &repo,
+        ),
+        "config diff.test.textconv",
+    );
+
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "file diff=test\nbin2 diff=test\n",
+    )
+    .expect("write .gitattributes");
+    let raw_file: &[u8] = b"\x00\n\x01\n";
+    let raw_non_utf8: &[u8] = b"\x80\xff\x00\n";
+    std::fs::write(repo.join("file"), raw_file).expect("write file");
+    std::fs::write(repo.join("bin2"), raw_non_utf8).expect("write bin2");
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes", "file", "bin2"], &repo),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+
+    // AC1 (TC-1332 / t4030#12): explicit `--textconv` runs textconv on `<rev>:<path>`.
+    let tc = run_libra_command(&["show", "--textconv", "HEAD:file"], &repo);
+    assert_cli_success(&tc, "show --textconv HEAD:file");
+    assert_eq!(tc.stdout, b"0\n1\n");
+
+    // AC2 (TC-1333 / t4030#13): `--no-textconv` emits raw bytes verbatim.
+    let no_tc = run_libra_command(&["show", "--no-textconv", "HEAD:file"], &repo);
+    assert_cli_success(&no_tc, "show --no-textconv HEAD:file");
+    assert_eq!(no_tc.stdout, raw_file);
+
+    // AC2 non-UTF-8 binary blob: raw bytes preserved with zero UTF-8 lossy or summary text.
+    let no_tc_bin = run_libra_command(&["show", "--no-textconv", "HEAD:bin2"], &repo);
+    assert_cli_success(&no_tc_bin, "show --no-textconv HEAD:bin2");
+    assert_eq!(no_tc_bin.stdout, raw_non_utf8);
+
+    // AC3: plain `show HEAD:file` / `show HEAD:bin2` does NOT run textconv and outputs raw bytes.
+    let plain = run_libra_command(&["show", "HEAD:file"], &repo);
+    assert_cli_success(&plain, "show HEAD:file");
+    assert_eq!(plain.stdout, raw_file);
+    let plain_bin = run_libra_command(&["show", "HEAD:bin2"], &repo);
+    assert_cli_success(&plain_bin, "show HEAD:bin2");
+    assert_eq!(plain_bin.stdout, raw_non_utf8);
+
+    // AC4: last-one-wins precedence for `--textconv` / `--no-textconv`.
+    let tc_then_no =
+        run_libra_command(&["show", "--textconv", "--no-textconv", "HEAD:file"], &repo);
+    assert_cli_success(&tc_then_no, "show --textconv --no-textconv HEAD:file");
+    assert_eq!(tc_then_no.stdout, raw_file);
+
+    let no_then_tc =
+        run_libra_command(&["show", "--no-textconv", "--textconv", "HEAD:file"], &repo);
+    assert_cli_success(&no_then_tc, "show --no-textconv --textconv HEAD:file");
+    assert_eq!(no_then_tc.stdout, b"0\n1\n");
+
+    // Index blob `:<path>` also supports `--textconv`.
+    let idx_tc = run_libra_command(&["show", "--textconv", ":file"], &repo);
+    assert_cli_success(&idx_tc, "show --textconv :file");
+    assert_eq!(idx_tc.stdout, b"0\n1\n");
+
+    // Cascaded `-c diff.<driver>.textconv=...` override applies to blob `--textconv`.
+    let cli_override = run_libra_command(
+        &[
+            "-c",
+            &format!("diff.test.textconv={}", override_conv.display()),
+            "show",
+            "--textconv",
+            "HEAD:file",
+        ],
+        &repo,
+    );
+    assert_cli_success(
+        &cli_override,
+        "-c diff.test.textconv show --textconv HEAD:file",
+    );
+    assert_eq!(cli_override.stdout, b"overridden\n");
+
+    // Commit patch (`show HEAD`) still enables textconv by default unless `--no-textconv`.
+    let commit_default = run_libra_command(&["show", "HEAD", "--", "file"], &repo);
+    assert_cli_success(&commit_default, "show HEAD -- file");
+    let commit_default_str = String::from_utf8_lossy(&commit_default.stdout);
+    assert!(
+        commit_default_str.contains("+0\n+1\n"),
+        "default commit show should apply textconv: {commit_default_str}"
+    );
+    let commit_no_tc = run_libra_command(&["show", "--no-textconv", "HEAD", "--", "file"], &repo);
+    assert_cli_success(&commit_no_tc, "show --no-textconv HEAD -- file");
+    let commit_no_tc_str = String::from_utf8_lossy(&commit_no_tc.stdout);
+    assert!(
+        commit_no_tc_str.contains("Binary files"),
+        "--no-textconv commit show should skip textconv: {commit_no_tc_str}"
+    );
+}

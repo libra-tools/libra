@@ -83,7 +83,8 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | Name only | | `--name-only` | 只显示已更改文件名。 |
 | Name status | | `--name-status` | 显示已更改文件名和状态字母（适用时为 A/D/M/R/T/U）。 |
 | Raw | | `--raw` | 输出 Git 形状的 `:<oldmode> <newmode> <oldid> <newid> <status>\t<path>` 记录。ID 缩写为 7 字符；工作树或缺失侧为零。重命名带 `R<score>` 与旧/新路径。对于 3 个及以上修订（`diff --raw M P1 P2` 或 `diff --cc --raw M P1 P2`），输出 Git combined raw 记录（每个父一列冒号、所有父与结果的 mode/ID 以及逐父状态字母）。任意路径名请配合 `-z`。 |
-| Combined raw | | `--cc` | 配合 `--raw` 用于 3 个及以上修订的 combined raw 输出（`libra diff --cc --raw <result> <parent1> <parent2>...`）。不带 `--raw` 的 dense combined patch 以及少于 3 个修订（含单修订、工作区或未合并索引）上的 `--cc` 继续以 `LBR-UNSUPPORTED-001` 拒绝。 |
+| Combined raw | | `--cc` | 配合 `--raw` 用于 3 个及以上修订（含 4 树 / 40 树比较，`t4038#7-#9`）的 combined raw 输出（`libra diff --cc --raw <result> <parent1> <parent2>...`）。不带 `--raw` 的 dense combined patch 以及少于 3 个修订（含单修订、工作区或未合并索引）上的 `--cc` 继续以 `LBR-UNSUPPORTED-001` 拒绝。 |
+| Combined 全部路径 | | `--combined-all-paths` | 在 combined raw 输出中列出每个父提交的原始路径名（配合 `--cc` / `-c` 使用）。 |
 | Word diff | | `--word-diff[=<mode>]` | 以单词粒度重新渲染补丁。MODE 为 `plain`（默认；删除词 `[-…-]`、新增词 `{+…+}`）、`color`（终端着色、无括号）、`porcelain`（每 token 一行，` `/`-`/`+` 前缀，`~` 标记换行）或 `none`（常规补丁）。词按空白分隔。须写作 `--word-diff` 或 `--word-diff=<mode>`。 |
 | 单词正则 | | `--word-diff-regex=<REGEX>` | 把每个非重叠 Rust regex 匹配当作词；匹配间文本不参与比较（旧侧分隔符消失，新侧分隔符保留可见）。跨换行匹配在换行处截断。单独使用时隐含 plain mode；显式 `--word-diff=none` 关闭渲染。无效 regex 在 config、progress、textconv、external driver 之前以 `LBR-CLI-002` 失败。 |
 | 单词着色 | | `--color-words[=<REGEX>]` | `--word-diff=color` 的简写，可附同一自定义分词 regex。自动颜色策略下，即使 stdout 被重定向也输出单词颜色；显式全局 `--color=never` 仍禁止 ANSI。只能裸用或使用等号形式；两种 regex 同时给出时，显式 `--word-diff-regex` 优先。 |
@@ -128,11 +129,11 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | 对移动行着色 | | `--color-moved[=<mode>]` | 在彩色输出中按 `color.diff.oldMoved`、`color.diff.oldMovedAlternative`、`color.diff.newMoved`、`color.diff.newMovedAlternative`（未配置时用 Git 默认色）高亮移动行。`plain` 对所有移动行着色；`zebra`（及 `default`/`blocks`/`dimmed-zebra`）遵守 Git 20 字母数字字符的块显著性阈值并对相邻移动块交替使用 `*Alternative` 颜色，可与 `--color-moved-ws=allow-indentation-change` 组合识别块级统一缩进变化。`--color-moved=no` / `--no-color-moved` 关闭。仅影响彩色输出（终端或 `--color=always`）。 |
 | 移动行空白规则 | | `--color-moved-ws=<modes>` | 匹配移动行时使用的空白规则：`no`（清空此前模式）、`ignore-space-at-eol`、`ignore-space-change`、`ignore-all-space`、`allow-indentation-change`（在 `zebra` 下允许整个移动块统一增减缩进），逗号分隔且可重复；`no` 清空此前模式，且 `allow-indentation-change` 不能与 `ignore-*` 组合（否则 `LBR-CLI-002`）。 |
 | 不对移动行着色 | | `--no-color-moved` | 不对移动行单独着色（默认行为；countermand 先前的 `--color-moved`）。 |
-| 拆解完全重写 | `-B` | `--break-rewrites` | 使用 Git 默认阈值（50% 拆解、60% 合并、400 字节下限）将完全重写拆解为删除+新增：未配对的重写输出 `dissimilarity index N%`、完整增删 hunk 与重写 `--stat` 计数；`-B -M` 允许拆解片段参与重命名/拷贝配对。带显式阈值的形式（`-B<n>[/<m>]`、`--break-rewrites=<n>[/<m>]`）继续以 `LBR-UNSUPPORTED-001` 拒绝。 |
+| 拆解完全重写 | `-B[<n>][/<m>]` | `--break-rewrites[=<n>][/<m>]` | 使用 Git 默认阈值（50% 拆解、60% 合并、400 字节下限）或显式 `-B<n>[/<m>]` 阈值（含二进制重写评分）将完全重写拆解为删除+新增：未配对的重写输出 `dissimilarity index N%`、`--summary` `rewrite <path> (<pct>%)` 行、`-B --raw` 工作树 OID 与完整增删 hunk；`-B -M` 允许拆解片段参与重命名/拷贝配对。 |
 | 检测重命名 | `-M[<n>]` | `--find-renames[=<n>]` | 检测重命名：内容足够相似的 删除+新增 文件对会合并为一条重命名（`similarity index N%` / `rename from`/`rename to`，name-status/numstat/stat/summary 表面显示 `R<score>` / `old => new`，并在 `/` 边界提取公共前后缀，例如 `d/{ => f}/e` 与 `d/f/{ => f}/e`）。与 Git 一致，默认按 50% 阈值开启。裸 `-M` / `--find-renames` 使用 50% 且不会吞并其后的独立修订或数字 pathspec（如 `libra diff --numstat -M HEAD`、`libra diff -M HEAD~1 HEAD`、`libra diff -M 50`）；仅粘连的 `-M<n>` / `-M<n>%` 或 `--find-renames=<n>` 解析为显式阈值（裸整数与 Git 一样读作 `0.<digits>`，故 `-M5` 为 50%、`-M100%` 仅精确匹配）。精确阶段按 blob id 建索引；任一剩余侧超过 1000 个文件时保留精确**与已评分的唯一 basename** 重命名、仅跳过二次方穷举阶段并告警（见*重命名检测预算*）。相似度对真实内容与 Git 一致（分块哈希不同，故专门构造的哈希碰撞输入可能不同）；同时重命名多个文件时，所选的 old/new 配对可能与 Git 不同。`diff.renames=true|false|copies` 通过严格 local → global → system 级联生效；真值或未设置时使用 50%，`copies`/`copy` 退化为普通重命名检测（Libra 无 `-C`），`--no-renames`/`-M` 恒胜。无效值在进度或 diff 输出前以 `LBR-CLI-002` fail-closed；该 porcelain-only 配置被 `diff-tree`、`diff-index`、`diff-files` 忽略。 |
 | 不检测重命名 | | `--no-renames` | 关闭重命名检测，覆盖默认行为、`diff.renames` 与先前的 `-M`/`--find-renames`。 |
 | 重命名候选上限 | `-l <n>` | | 覆盖本次运行的 `diff.renameLimit` 配置（支持带可选 `k`/`m`/`g` 后缀的 Git 整数；`0` 与负数均表示不设上限；重复 `-l` 后者生效）。非整数值以 `LBR-CLI-002` fail-closed。当上限跳过穷举 inexact 阶段（保留 exact 与唯一 basename 配对）时，Libra 在 stderr 打印包含 `warning:` 与 `diff.renameLimit` 的告警（具体文案与 Git 的两行告警略有不同）。 |
-| 输出排序文件 | `-O <orderfile>` | | 按 `<orderfile>` 中的逐行 glob 模式对差异文件列表排序（支持粘连 `-O<orderfile>` 与分写 `-O <orderfile>`；重复 `-O` 后者生效；未命中任何模式的文件按原顺序置于末尾）。空行与 `#` 注释行会被忽略，`\#` 转义字面 `#`，模式同时尝试完整路径与父目录前缀（`-O /dev/null` 清空排序）。文件缺失、不可读、超限或非普通文件（如目录、FIFO）以 `LBR-IO-001` 立即 fail-closed 且不阻塞。`diff.orderFile` 配置回退尚未实现。 |
+| 输出排序文件 | `-O <orderfile>` | | 按 `<orderfile>` 中的逐行 glob 模式对差异文件列表排序（支持粘连 `-O<orderfile>` 与分写 `-O <orderfile>`；重复 `-O` 后者生效；未命中任何模式的文件按原顺序置于末尾）。空行与 `#` 注释行会被忽略，`\#` 转义字面 `#`，模式同时尝试完整路径与父目录前缀（`-O /dev/null` 清空排序）。支持 FIFO 排序文件与 combined diff 的 `-O` 排序（`DFP-11`）。文件缺失、不可读、超限或目录以 `LBR-IO-001` fail-closed。`diff.orderFile` 配置回退尚未实现。 |
 | 旋转输出起点 | | `--rotate-to=<file>` | 将差异文件顺序旋转至仓库根相对路径 `<file>` 起始，此前文件移至末尾（在 `-O` 之后、`--relative` 之前生效）。适用于 `--name-only`、`--stat`、补丁等所有输出格式；与 `--skip-to` 互为最后出现者生效。当差异非空且 `<file>` 不在差异列表时以 `LBR-CLI-002` 拒绝（Git 退出 128 并输出 `fatal: No such path '<file>' in the diff`）。 |
 | 跳过前导文件 | | `--skip-to=<file>` | 丢弃仓库根相对路径 `<file>` 之前的差异文件，仅从 `<file>` 起输出后续差异（在 `-O` 之后、`--relative` 之前生效，并同步更新 `--stat`/`--shortstat`/JSON 统计总数）。适用于 `--name-only`、`--stat`、补丁等所有输出格式；与 `--rotate-to` 互为最后出现者生效。当差异非空且 `<file>` 不在差异列表时以 `LBR-CLI-002` 拒绝（Git 退出 128 并输出 `fatal: No such path '<file>' in the diff`）。 |
 | 相对路径 | | `--relative[=<path>]` | 将 diff 限定到某个目录并显示相对该目录的路径：带值时 `<path>` 相对当前目录解析，裸 `--relative` 用当前目录。该目录之外的文件被排除，显示路径剥离该前缀（`--stat`、JSON 以及传给 `GIT_EXTERNAL_DIFF` / `diff.external` 驱动的 `$1` 路径参数同样剥离该前缀）。 |
@@ -467,10 +468,10 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | 外部 diff 工具 | `diff.external` + `--ext-diff` / `--no-ext-diff`（GIT_EXTERNAL_DIFF 协议；仅 patch 输出） | `diff.external` + `--ext-diff` / `--no-ext-diff` | `--tool <name>` |
 | Quiet（仅退出码） | `--quiet` | `--quiet` | N/A |
 | JSON 输出 | `--json` | 不支持 | N/A |
-| 拆解完全重写 | `-B` / `--break-rewrites`（Git 默认阈值；显式 `-B<n>[/<m>]` 返回 `LBR-UNSUPPORTED-001`） | `-B[<n>][/<m>]` / `--break-rewrites[=<n>][/<m>]` | N/A |
+| 拆解完全重写 | `-B[<n>][/<m>]` / `--break-rewrites[=<n>][/<m>]`（二进制重写评分、`--summary` rewrite 行、`-B --raw` 工作树 OID） | `-B[<n>][/<m>]` / `--break-rewrites[=<n>][/<m>]` | N/A |
 | Rename 检测 | `-M[<n>]` / `--find-renames[=<n>]` 加 `-l <n>` 与 `diff.renames` / `diff.renameLimit`（默认 true；裸 `-M`/`--find-renames` 不吞后续修订/pathspec；`=>` 花括号压缩在 `/` 处提取公共前后缀；`-w`/`-b`/`--ignore-space-at-eol` 下仅空白差异重命名保留 `index` 行） | `-M` / `--find-renames`、`-l <n>`、`diff.renames` 默认 true | 自动 |
-| 输出排序 | `-O <orderfile>`、`--rotate-to=<file>`、`--skip-to=<file>`（`diff.orderFile` 暂未实现；rotate/skip 目标缺失返回 `LBR-CLI-002`） | `-O <orderfile>`、`diff.orderFile`、`--rotate-to=<file>`、`--skip-to=<file>` | N/A |
-| 移动行着色 | `--color-moved[=<mode>]` / `--no-color-moved`（plain 语义；块模式以 plain 近似） | `--color-moved[=<mode>]` | N/A |
+| 输出排序 | `-O <orderfile>`（含 FIFO 与 combined diff `-O`）、`--rotate-to=<file>`、`--skip-to=<file>`（`diff.orderFile` 暂未实现；rotate/skip 目标缺失返回 `LBR-CLI-002`） | `-O <orderfile>`、`diff.orderFile`、`--rotate-to=<file>`、`--skip-to=<file>` | N/A |
+| 移动行着色 | `--color-moved[=<mode>]` / `--no-color-moved`（`blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved`、`MIN_ALNUM_COUNT=20` 回退，在 `diff`/`log`/`show` 统一） | `--color-moved[=<mode>]` | N/A |
 | Textconv | `--textconv` / `--no-textconv`（默认开启；Git/Libra attributes 的 `diff=<driver>` + `diff.<driver>.textconv`） | `--textconv` / `--no-textconv` | N/A |
 | Copy 检测 | `-C[<n>]` / `--find-copies[=<n>]`、`-C -C` / `--find-copies-harder` 与 `diff.renames=copies\|copy`（`-l <n>` / `diff.renameLimit` 对 `-C -C` 降级为仅修改源或跳过穷举并输出 Git 警告）；路径按 `core.quotePath`（默认 `true`）执行 Git C 风格引号转义 | `-C` / `--find-copies` / `--find-copies-harder` | N/A |
 | Three-dot diff | `<A>...<B>`（从 merge base 起） | `<A>...<B>`（merge base） | N/A |
@@ -485,4 +486,13 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | 无法读取索引或对象存储 | `LBR-REPO-002` | 128 |
 | 无法读取文件 | `LBR-IO-001` | 128 |
 | 无法写入输出文件 | `LBR-IO-002` | 128 |
-| 已识别但未实现的选项（带显式阈值的 `-B<n>[/<m>]`/`--break-rewrites=<n>[/<m>]`、`--cc` 非 3+ 修订 raw 形态） | `LBR-UNSUPPORTED-001` | 128 |
+| 已识别但未实现的选项（`--cc` 非 3+ 修订 raw 形态） | `LBR-UNSUPPORTED-001` | 128 |
+
+## Wave AD 补充说明（`DFP-04`、`DFP-07`、`DFP-11`、`DFP-15`、`DFP-23`、`PLM-05`）
+
+- `-B<n>[/<m>]` / `--break-rewrites[=<n>][/<m>]` 支持显式重写阈值、二进制重写评分、`--summary` `rewrite` 行与 `-B --raw` 工作树 OID（`DFP-04`）。
+- 多树 `--cc --raw` 支持 4 树与 40 树比较（`t4038#7-#9`），并新增 `--combined-all-paths` 与 [`libra mktree`](mktree.md) 命令（`DFP-07`）。
+- `-O <orderfile>` 支持 FIFO 排序文件并覆盖 combined diff（`DFP-11`）。
+- `--color-moved` 支持 `blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved` 配置与 `MIN_ALNUM_COUNT=20` 回退语义，并在 `diff`/`log`/`show` 三处统一（`DFP-15`）。
+- `GIT_EXTERNAL_DIFF` 在工作树比较时直接传递实时工作树路径，完整处理类型变更并遵守 `--output`（`DFP-23`）。
+- 工作树 `diff` 遵守 `CE_VALID`（`update-index --assume-unchanged`）索引标记（`PLM-05`）。

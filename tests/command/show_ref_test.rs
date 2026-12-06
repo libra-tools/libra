@@ -248,7 +248,6 @@ async fn test_show_ref_lists_remote_tracking_refs() {
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
         .current_dir(temp.path())
         .arg("show-ref")
-        .arg("--heads")
         .output()
         .unwrap();
 
@@ -260,6 +259,19 @@ async fn test_show_ref_lists_remote_tracking_refs() {
     assert!(
         stdout.contains(&head_hash),
         "expected remote-tracking commit hash in output, got: {stdout}"
+    );
+
+    // Git parity: `--heads` restricts output strictly to `refs/heads/*`.
+    let heads_only = run_libra_command(&["show-ref", "--heads"], temp.path());
+    assert_cli_success(&heads_only, "show-ref --heads should succeed");
+    let heads_stdout = String::from_utf8_lossy(&heads_only.stdout);
+    assert!(
+        heads_stdout.contains("refs/heads/main"),
+        "expected local branch in --heads output, got: {heads_stdout}"
+    );
+    assert!(
+        !heads_stdout.contains("refs/remotes/"),
+        "--heads must not include remote-tracking refs, got: {heads_stdout}"
     );
 }
 
@@ -276,8 +288,8 @@ async fn test_show_ref_json_lists_remote_tracking_refs() {
         .await
         .unwrap();
 
-    let output = run_libra_command(&["show-ref", "--json", "--heads"], temp.path());
-    assert_cli_success(&output, "show-ref --json --heads should succeed");
+    let output = run_libra_command(&["show-ref", "--json"], temp.path());
+    assert_cli_success(&output, "show-ref --json should succeed");
 
     let json = parse_json_stdout(&output);
     let entries = json["data"]["entries"]
@@ -1159,4 +1171,117 @@ fn urm01_remote_head_select_failure() {
     });
     assert_eq!(refs_after, refs_before, "refs unchanged");
     assert_eq!(reflogs_after, reflogs_before, "reflog unchanged");
+}
+
+#[test]
+fn show_ref_scoped_symbolic_refs_and_cross_namespace_resolution() {
+    let origin = setup_issue1047_repo();
+    let op = origin.path();
+    fs::write(op.join("remote.txt"), "remote\n").expect("write remote.txt");
+    assert_cli_success(&run_libra_command(&["add", "remote.txt"], op), "add remote");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "remote commit", "--no-verify"], op),
+        "commit remote",
+    );
+    let remote_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], op).stdout)
+        .trim()
+        .to_string();
+
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    let main_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", op.to_str().unwrap()], p),
+        "remote add origin",
+    );
+    assert_cli_success(&run_libra_command(&["fetch", "origin"], p), "fetch origin");
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1", "-m", "annotated v1"], p),
+        "tag -a v1",
+    );
+    let tag_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/tags/v1"], p).stdout)
+            .trim()
+            .to_string();
+
+    // Chained, cross-namespace, dangling, cyclic, tag, and remote symrefs.
+    for (name, target) in [
+        ("refs/heads/b", "refs/heads/main"),
+        ("refs/heads/a", "refs/heads/b"),
+        ("refs/heads/to-remote", "refs/remotes/origin/main"),
+        ("refs/heads/dangling", "refs/heads/missing"),
+        ("refs/heads/cyc1", "refs/heads/cyc2"),
+        ("refs/heads/cyc2", "refs/heads/cyc1"),
+        ("refs/tags/tlink", "refs/tags/v1"),
+        ("refs/remotes/origin/rlink", "refs/remotes/origin/main"),
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["symbolic-ref", name, target], p),
+            &format!("symbolic-ref {name} -> {target}"),
+        );
+    }
+
+    // `show-ref --heads` includes chained & cross-namespace branch symrefs,
+    // omits dangling/cyclic symrefs, and NEVER outputs `refs/remotes/*`.
+    let heads = run_libra_command(&["show-ref", "--heads"], p);
+    assert_cli_success(&heads, "show-ref --heads");
+    let heads_lines: Vec<String> = String::from_utf8_lossy(&heads.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        heads_lines,
+        vec![
+            format!("{main_oid} refs/heads/a"),
+            format!("{main_oid} refs/heads/b"),
+            format!("{main_oid} refs/heads/main"),
+            format!("{remote_oid} refs/heads/to-remote"),
+        ]
+    );
+
+    // `show-ref --tags` includes tag symrefs.
+    let tags = run_libra_command(&["show-ref", "--tags"], p);
+    assert_cli_success(&tags, "show-ref --tags");
+    assert_eq!(
+        show_ref_stdout_refnames(&tags),
+        vec!["refs/tags/tlink", "refs/tags/v1"]
+    );
+
+    // `show-ref --tags -d` also dereferences symbolic refs targeting annotated tags.
+    let tags_d = run_libra_command(&["show-ref", "--tags", "-d"], p);
+    assert_cli_success(&tags_d, "show-ref --tags -d");
+    let tags_d_lines: Vec<String> = String::from_utf8_lossy(&tags_d.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        tags_d_lines,
+        vec![
+            format!("{tag_oid} refs/tags/tlink"),
+            format!("{main_oid} refs/tags/tlink^{{}}"),
+            format!("{tag_oid} refs/tags/v1"),
+            format!("{main_oid} refs/tags/v1^{{}}"),
+        ]
+    );
+
+    // Unscoped `show-ref` includes all resolved refs across namespaces and omits dangling/cyclic.
+    let all = run_libra_command(&["show-ref"], p);
+    assert_cli_success(&all, "show-ref");
+    assert_eq!(
+        show_ref_stdout_refnames(&all),
+        vec![
+            "refs/heads/a",
+            "refs/heads/b",
+            "refs/heads/main",
+            "refs/heads/to-remote",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/rlink",
+            "refs/tags/tlink",
+            "refs/tags/v1",
+        ]
+    );
 }

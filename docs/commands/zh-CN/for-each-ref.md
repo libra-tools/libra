@@ -7,7 +7,7 @@
 ## 概要
 
 ```sh
-libra for-each-ref [--heads] [--tags] [--remotes] [--all] [--format=<format>] [--sort=<key>] [--count=<n>] [--points-at=<object>] [--start-after=<marker>] [--shell | --perl | --python | --tcl] [<pattern>...]
+libra for-each-ref [--heads] [--tags] [--remotes] [--all] [--include-root-refs] [--format=<format>] [--sort=<key>] [--count=<n>] [--points-at=<object>] [--start-after=<marker>] [--shell | --perl | --python | --tcl] [<pattern>...]
 ```
 
 ## 说明
@@ -84,6 +84,7 @@ libra for-each-ref [--heads] [--tags] [--remotes] [--all] [--format=<format>] [-
 | `--tags` | 列出 `refs/tags/` 下的 tag refs。 |
 | `--remotes` | 列出 `refs/remotes/` 下的 remote-tracking refs。 |
 | `--all` | 列出所有支持的 ref namespaces。未给 namespace 标志时默认如此。 |
+| `--include-root-refs` | 在 `refs/*` 之外一并包含根级引用（`HEAD`、`ORIG_HEAD`/`CHERRY_PICK_HEAD` 等工作树伪引用，以及已解析的根级符号引用；悬空根级符号引用被忽略；`RBT-04` / `#556`）。 |
 | `--format=<format>` | 渲染简单 atoms。支持 atoms：`%(refname)`、`%(refname:short)`、`%(refname:lstrip=N)`、`%(refname:rstrip=N)`、`%(objectname)`、`%(objectname:short)`（7-char）、`%(objectname:short=N)`、`%(objecttype)`、`%(type)`、`%(objectsize)`、`%(*objectname)`、`%(*objectname:short)`、`%(*objecttype)`、`%(*objectsize)`、`%(HEAD)`、`%(ahead-behind:<committish>)`、`%(upstream)`、`%(upstream:short)`、`%(push)`、`%(push:short)`、`%(subject)`、`%(contents)`、`%(contents:subject)`、`%(body)`、`%(contents:body)`、`%(contents:lines=N)`、`%(authorname)`、`%(authoremail)`、`%(committername)`、`%(committeremail)`、`%(taggername)`、`%(taggeremail)`、`%(authordate)`、`%(committerdate)`、`%(taggerdate)`、`%(creatordate)`（这四个都接受 `:<format>` modifier，例如 `%(committerdate:iso)`）、`%(tree)`、`%(tree:short)`、`%(parent)`、`%(parent:short)`、`%(numparent)`、`%(color:<spec>)`、`%(raw)`、`%(raw:size)`、`%(describe[:<opts>])`（对每个 ref 运行 `git describe`；选项 `tags`/`abbrev=<n>`/`match=<glob>`/`exclude=<glob>`）、`%(symref)`、`%(symref:short)`、`%(symref:lstrip=N)`、`%(symref:rstrip=N)`（symbolic ref 例如 `refs/remotes/<remote>/HEAD` 指向的 target；普通 ref 为空）。 |
 | `--sort=<key>` | 按 `refname`、`objectname`、`version:refname`（别名 `v:refname`；嵌入数字按数值排序，因此 `v1.9` 在 `v1.10` 前）、日期键 — `committerdate`、`authordate` 或 `creatordate` — `objectsize`（ref 对象字节大小）、`type`（附注标签头目标类型，非 tag ref 为空，相等键按 `refname` 升序兜底），或解引用键 `*objectname` / `*objecttype` / `*objectsize`（annotated tag target object id / type / byte size — 非 tag refs 为空，因此排在前面）排序。日期键会把 annotated tags peel 到 commit；`creatordate` 使用 annotated tag 自身的 tagger date。任意 key 可加 `-` 前缀反转。 |
 | `--count=<n>` | 过滤和排序后最多输出 `n` 个 refs。 |

@@ -72,3 +72,8 @@
 am applies mail series to an unborn branch.
 
 - 2026-12-06（Wave AC `SAA-02`）：共享解析层接入 `encoding_rs` 通用 ICONV/WHATWG 字符集解码（含原始 8-bit 正文、RFC 2047 头部、精确 Latin-1 `U+0000..=U+00FF` 与未知字符集 fail-closed 拒绝），并在 NUL 诊断时保留会话状态以便 `am --abort`/`--skip` 干净清理（`t4254#3/#4`）。
+
+## Wave AD（2026-12-06，`SAA-01` / `SAA-10`）
+
+- `SAA-01`（`#547`）：补齐 `--quoted-cr={nowarn,warn,strip}`、共享 `apply` 全量 `WhitespaceMode`（`nowarn`/`warn`/`fix`/`strip`/`error`/`error-all`）以及 `--empty={stop,drop,keep}` / `--allow-empty`。
+- `SAA-10`（`#907`）：补齐 unborn 分支暂停后的 `--continue` / `--skip` 恢复路径，并接入 `ORIG_HEAD` 与 GC 集成（`t4150`）。

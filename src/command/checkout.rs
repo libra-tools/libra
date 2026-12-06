@@ -50,6 +50,91 @@ EXAMPLES:
     libra --json checkout main             Structured compatibility output
     libra checkout --quiet main            Switch without informational stdout";
 
+/// Hidden flag injected when the user wrote an explicit `--` separator in
+/// `checkout` arguments (e.g. `libra checkout <branch> --`), preserving Git's
+/// branch-only disambiguation even when zero pathspecs follow `--` (`CSR2-13` /
+/// `TC-0420`).
+pub(crate) const CHECKOUT_DOUBLE_DASH_FLAG: &str = "__libra-checkout-double-dash";
+
+/// Rewrite raw CLI argv for `checkout`: when an explicit `--` separator appears
+/// after the `checkout` subcommand, inject `--__libra-checkout-double-dash`
+/// immediately before `--` so `CheckoutArgs` can distinguish `checkout <branch> --`
+/// from `checkout <branch>` even when no pathspecs follow `--` (`CSR2-13` / `TC-0420`).
+pub(crate) fn rewrite_checkout_pathspec_separator_args(
+    args: Vec<std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let mut i = 1usize;
+    let mut checkout_index = None;
+    while i < args.len() {
+        let Some(token) = args[i].to_str() else {
+            break;
+        };
+        if token == "--" {
+            if args.get(i + 1).and_then(|s| s.to_str()) == Some("checkout") {
+                checkout_index = Some(i + 1);
+            }
+            break;
+        }
+        if matches!(
+            token,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--output"
+        ) {
+            i += 2;
+            continue;
+        }
+        if token.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if token == "checkout" {
+            checkout_index = Some(i);
+        }
+        break;
+    }
+
+    let Some(co_idx) = checkout_index else {
+        return args;
+    };
+
+    let mut sep_idx = None;
+    let mut j = co_idx + 1;
+    while j < args.len() {
+        let token = &args[j];
+        if token == "--" {
+            sep_idx = Some(j);
+            break;
+        }
+        if let Some(s) = token.to_str()
+            && matches!(
+                s,
+                "-b" | "-B"
+                    | "--orphan"
+                    | "--conflict"
+                    | "-U"
+                    | "--unified"
+                    | "--inter-hunk-context"
+                    | "--pathspec-from-file"
+            )
+        {
+            j += 2;
+            continue;
+        }
+        j += 1;
+    }
+
+    let Some(sep) = sep_idx else {
+        return args;
+    };
+
+    let mut out = Vec::with_capacity(args.len() + 1);
+    out.extend(args.iter().take(sep).cloned());
+    out.push(std::ffi::OsString::from(format!(
+        "--{CHECKOUT_DOUBLE_DASH_FLAG}"
+    )));
+    out.extend(args.iter().skip(sep).cloned());
+    out
+}
+
 #[derive(Parser, Debug)]
 #[command(after_help = CHECKOUT_EXAMPLES)]
 pub struct CheckoutArgs {
@@ -208,6 +293,12 @@ pub struct CheckoutArgs {
     /// when the token also names a branch (Git's separator contract).
     #[clap(last = true, value_name = "pathspec")]
     pathspec: Vec<String>,
+
+    /// Internal sentinel set when the user typed an explicit `--` separator
+    /// (`checkout <branch> --`), preventing pathspec fallback when no paths
+    /// follow `--`.
+    #[clap(long = CHECKOUT_DOUBLE_DASH_FLAG, hide = true)]
+    has_double_dash: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -603,6 +694,21 @@ async fn run_checkout(
                 args.detach = true;
             }
         }
+    }
+
+    // RBT-08 (#685 / TC-0391): expand `@{-N}` (and local `@{upstream}`/`@{push}`)
+    // branch-name shorthands BEFORE `is_ai_managed_branch` and
+    // `is_valid_git_branch_name` so `checkout -b @{-1}` resolves to the prior
+    // branch name (reporting `a branch named '<prior>' already exists` if it
+    // exists, or recreating it if it was deleted).
+    if let Some(raw) = args.new_branch.as_deref() {
+        args.new_branch = Some(resolve_checkout_new_branch_name(raw).await?);
+    }
+    if let Some(raw) = args.force_new_branch.as_deref() {
+        args.force_new_branch = Some(resolve_checkout_new_branch_name(raw).await?);
+    }
+    if let Some(raw) = args.orphan_branch.as_deref() {
+        args.orphan_branch = Some(resolve_checkout_new_branch_name(raw).await?);
     }
 
     if let Some(ref branch_name) = args.branch
@@ -1064,9 +1170,10 @@ async fn run_checkout(
     }
 
     let target_commit = if let Some(ref branch_name) = args.branch {
-        // PM-21a: a `refs/heads/<name>` symbolic ref resolves to its (one-level)
-        // target's commit; the entity-branch decision below stays unchanged, so
-        // such a name still checks out detached.
+        // PM-21a & RBT-04 (DEFER-SY-05 / TC-0347): resolve direct local branches,
+        // multi-hop `refs/heads/<name>` symbolic refs, full `refs/...` refs
+        // (including non-`refs/heads/*` refs like `refs/foo`), and shorthand
+        // `refs/<name>` refs without `refs/heads/` prefix.
         if let Some(branch) = Branch::find_branch_or_symref_result(branch_name, None)
             .await
             .map_err(|error| map_checkout_branch_store_error("resolve checkout target", error))?
@@ -1084,7 +1191,23 @@ async fn run_checkout(
                         &candidates,
                     )));
                 }
-                Err(_) => crate::internal::object_format::parse_repo_oid(branch_name).ok(),
+                Err(_) => {
+                    if let Ok(oid) = crate::internal::object_format::parse_repo_oid(branch_name) {
+                        Some(oid)
+                    } else if branch_name.starts_with("refs/") {
+                        Branch::resolve_full_ref_oid_result(branch_name)
+                            .await
+                            .map_err(|error| {
+                                map_checkout_branch_store_error("resolve checkout target", error)
+                            })?
+                    } else {
+                        Branch::resolve_full_ref_oid_result(&format!("refs/{branch_name}"))
+                            .await
+                            .map_err(|error| {
+                                map_checkout_branch_store_error("resolve checkout target", error)
+                            })?
+                    }
+                }
             }
         }
     } else {
@@ -1114,9 +1237,10 @@ async fn run_checkout(
             return Err(CheckoutError::CreatingBranchBlocked(branch_name.clone()));
         }
         let remote_display = format!("{}/{}", tracked_target.remote, tracked_target.remote_branch);
-        let planned_tracking = branch::plan_checkout_branch_tracking(
+        let planned_tracking = branch::plan_dwim_branch_tracking(
             branch_name,
-            Some(&remote_display),
+            &tracked_target.remote,
+            &tracked_target.remote_branch,
             args.track,
             args.no_track,
         )
@@ -1399,6 +1523,7 @@ async fn disambiguate_path_argument(
     output: &OutputConfig,
 ) -> Result<(), CheckoutError> {
     if !args.pathspec.is_empty()
+        || args.has_double_dash
         || (!args.patch && !args.trailing_paths.is_empty())
         || args.detach
         || args.new_branch.is_some()
@@ -1420,6 +1545,25 @@ async fn disambiguate_path_argument(
     {
         return Ok(());
     }
+    if Branch::find_branch_or_symref_result(&token, None)
+        .await
+        .map_err(|error| map_checkout_branch_store_error("resolve checkout target", error))?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let candidate_full_ref = if token.starts_with("refs/") {
+        token.clone()
+    } else {
+        format!("refs/{token}")
+    };
+    if Branch::resolve_full_ref_oid_result(&candidate_full_ref)
+        .await
+        .map_err(|error| map_checkout_branch_store_error("resolve checkout target", error))?
+        .is_some()
+    {
+        return Ok(());
+    }
     if args.patch {
         // CSR2-04 (#702 / TC-0408 / t2024#6): `checkout -p` never attempts
         // remote-tracking branch DWIM; any leading positional token that is
@@ -1430,14 +1574,28 @@ async fn disambiguate_path_argument(
         args.pathspec = combined;
         return Ok(());
     }
-    // CSR-17 (#721) / CSR-19 (#724): check remote-tracking DWIM BEFORE falling
-    // back to pathspec restoration so multi-remote ambiguity fails with
-    // `LBR-CONFLICT-002` rather than clobbering a tracked file of the same name.
+    // CSR-17 (#721) / CSR-19 (#724) / CSR2-13 (TC-0420): check remote-tracking
+    // DWIM BEFORE falling back to pathspec restoration so multi-remote
+    // ambiguity fails with `LBR-CONFLICT-002`, and when a unique tracking
+    // branch collides with an existing local path without `--`, fail with Git's
+    // disambiguation diagnostic rather than silently clobbering the file.
     if switch::resolve_checkout_dwim_remote(&token, output)
         .await
         .map_err(map_switch_error)?
         .is_some()
     {
+        let local_path_exists =
+            std::fs::symlink_metadata(&token).is_ok() || index_matches_path(&token).await?;
+        if local_path_exists {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "'{token}' could be both a local file and a tracking branch.\n\
+                     Please use -- (and optionally --no-guess) to disambiguate"
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+            ));
+        }
         return Ok(());
     }
     if !index_matches_path(&token).await? {
@@ -2620,14 +2778,16 @@ async fn current_branch_result() -> Result<Option<String>, CheckoutError> {
     }
 }
 
+async fn current_commit_resolved() -> Result<Option<ObjectHash>, CheckoutError> {
+    switch::resolve_current_head_commit_including_non_heads()
+        .await
+        .map_err(map_switch_error)
+}
+
 async fn current_commit_string() -> Result<Option<String>, CheckoutError> {
-    Head::current_commit_result()
+    current_commit_resolved()
         .await
         .map(|commit| commit.map(|hash| hash.to_string()))
-        .map_err(|error| CheckoutError::BranchStoreCorrupt {
-            context: "resolve HEAD commit".to_string(),
-            detail: error.to_string(),
-        })
 }
 
 pub async fn switch_branch(branch_name: &str) -> CliResult<()> {
@@ -5847,6 +6007,53 @@ async fn create_and_switch_new_branch_with_options(
     .await
 }
 
+/// Expand `@{-N}` (including a deleted prior branch) and local
+/// `@{push}`/`@{upstream}` shorthands in `checkout -b`/`-B`/`--orphan` target
+/// branch names BEFORE branch-name validation (`RBT-08` / `#685` / `TC-0391`).
+///
+/// Storage/corruption errors propagate cleanly; unresolvable `@{-99}` selectors
+/// return the raw token so `is_valid_git_branch_name` reports Git's
+/// `'<raw>' is not a valid branch name` diagnostic.
+async fn resolve_checkout_new_branch_name(raw: &str) -> Result<String, CheckoutError> {
+    if let Some(prior) = branch::resolve_prior_branch_name_even_if_deleted(raw)
+        .await
+        .map_err(CheckoutError::DelegatedCli)?
+    {
+        return Ok(prior);
+    }
+    match crate::utils::util::resolve_push_spec(raw).await {
+        Ok(Some(full_ref)) => {
+            if let Some(local) = full_ref.strip_prefix("refs/heads/") {
+                return Ok(local.to_string());
+            }
+            return Ok(raw.to_string());
+        }
+        Ok(None) => {}
+        Err(CommitBaseError::ReadFailure(detail)) => {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal(detail).with_stable_code(StableErrorCode::IoReadFailed),
+            ));
+        }
+        Err(CommitBaseError::CorruptReference(detail)) => {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal(detail).with_stable_code(StableErrorCode::RepoCorrupt),
+            ));
+        }
+        Err(_) => return Ok(raw.to_string()),
+    }
+    match crate::utils::util::resolve_upstream_spec(raw).await {
+        Ok(Some(crate::utils::util::UpstreamRef::Local(local))) => Ok(local),
+        Ok(Some(crate::utils::util::UpstreamRef::Remote { .. })) | Ok(None) => Ok(raw.to_string()),
+        Err(CommitBaseError::ReadFailure(detail)) => Err(CheckoutError::DelegatedCli(
+            CliError::fatal(detail).with_stable_code(StableErrorCode::IoReadFailed),
+        )),
+        Err(CommitBaseError::CorruptReference(detail)) => Err(CheckoutError::DelegatedCli(
+            CliError::fatal(detail).with_stable_code(StableErrorCode::RepoCorrupt),
+        )),
+        Err(_) => Ok(raw.to_string()),
+    }
+}
+
 async fn resolve_checkout_create_startpoint(
     start_point: Option<&str>,
 ) -> Result<ObjectHash, CheckoutError> {
@@ -5856,12 +6063,7 @@ async fn resolve_checkout_create_startpoint(
             .ok()
             .or_else(|| crate::internal::object_format::parse_repo_oid(spec).ok())
             .ok_or_else(|| CheckoutError::InvalidObjectName(spec.to_string()))?,
-        None => match Head::current_commit_result().await.map_err(|error| {
-            CheckoutError::BranchStoreCorrupt {
-                context: "resolve HEAD commit".to_string(),
-                detail: error.to_string(),
-            }
-        })? {
+        None => match current_commit_resolved().await? {
             Some(commit_id) => commit_id,
             None => {
                 let current = match Head::current().await {
@@ -10250,6 +10452,89 @@ mod tests {
         assert!(
             !workdir.join("sub").exists(),
             "empty parent dir must be pruned"
+        );
+    }
+
+    #[test]
+    fn csr2_13_rewrite_checkout_pathspec_separator_args_handles_double_dash() {
+        let to_os = |slice: &[&str]| -> Vec<std::ffi::OsString> {
+            slice.iter().map(std::ffi::OsString::from).collect()
+        };
+        let to_strs = |vec: Vec<std::ffi::OsString>| -> Vec<String> {
+            vec.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // `libra checkout spam --` injects sentinel right before `--`.
+        assert_eq!(
+            to_strs(rewrite_checkout_pathspec_separator_args(to_os(&[
+                "libra", "checkout", "spam", "--"
+            ]))),
+            vec![
+                "libra",
+                "checkout",
+                "spam",
+                "--__libra-checkout-double-dash",
+                "--"
+            ]
+        );
+
+        // Global `-C <dir>` prefix is skipped cleanly.
+        assert_eq!(
+            to_strs(rewrite_checkout_pathspec_separator_args(to_os(&[
+                "libra", "-C", "/tmp/r", "checkout", "spam", "--"
+            ]))),
+            vec![
+                "libra",
+                "-C",
+                "/tmp/r",
+                "checkout",
+                "spam",
+                "--__libra-checkout-double-dash",
+                "--"
+            ]
+        );
+
+        // Path-restore `libra checkout -- file` still injects sentinel and preserves pathspec.
+        let rewritten =
+            rewrite_checkout_pathspec_separator_args(to_os(&["libra", "checkout", "--", "file"]));
+        assert_eq!(
+            to_strs(rewritten.clone()),
+            vec![
+                "libra",
+                "checkout",
+                "--__libra-checkout-double-dash",
+                "--",
+                "file"
+            ]
+        );
+        let parsed = CheckoutArgs::try_parse_from(&rewritten[1..]).expect("parse checkout -- file");
+        assert!(parsed.has_double_dash);
+        assert_eq!(parsed.branch, None);
+        assert_eq!(parsed.pathspec, vec!["file"]);
+
+        // Parsed `checkout spam --` sets `branch = Some("spam")`, `has_double_dash = true`, `pathspec = []`.
+        let rewritten_branch =
+            rewrite_checkout_pathspec_separator_args(to_os(&["libra", "checkout", "spam", "--"]));
+        let parsed_branch =
+            CheckoutArgs::try_parse_from(&rewritten_branch[1..]).expect("parse checkout spam --");
+        assert!(parsed_branch.has_double_dash);
+        assert_eq!(parsed_branch.branch.as_deref(), Some("spam"));
+        assert!(parsed_branch.pathspec.is_empty());
+
+        // No `--` -> unchanged; other subcommands -> unchanged.
+        assert_eq!(
+            to_strs(rewrite_checkout_pathspec_separator_args(to_os(&[
+                "libra", "checkout", "spam"
+            ]))),
+            vec!["libra", "checkout", "spam"]
+        );
+        assert_eq!(
+            to_strs(rewrite_checkout_pathspec_separator_args(to_os(&[
+                "libra", "switch", "spam", "--"
+            ]))),
+            vec!["libra", "switch", "spam", "--"]
         );
     }
 }

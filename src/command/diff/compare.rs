@@ -125,6 +125,7 @@ async fn run_combined_diff(args: &DiffArgs) -> Result<DiffOutput, DiffError> {
                 mode: parent_entry.map(|(m, _)| m),
                 id: parent_entry.map(|(_, h)| h),
                 status: status_char,
+                old_path: None,
             });
         }
 
@@ -153,6 +154,7 @@ async fn run_combined_diff(args: &DiffArgs) -> Result<DiffOutput, DiffError> {
             raw_diff: String::new(),
             rename_from: None,
             similarity: None,
+            rewrite_dissimilarity: None,
             binary: None,
             check_trailing_blank_start: None,
             check_old_trailing_blank_start: None,
@@ -708,14 +710,14 @@ where
 
     // `-B`/`--break-rewrites` + `-M`/`--find-renames` + `-C`/`--find-copies`:
     // break complete rewrites into delete+create halves (Git defaults: 50% break,
-    // 60% merge, 400-byte minimum), fold matched delete+add (and broken) pairs
-    // into rename/copy entries, run copy detection when `-C`/`-C -C` is active,
-    // and render surviving broken rewrites above the merge threshold with
-    // `dissimilarity index N%`. Done here (after whitespace/context selection,
-    // before the post-passes) so rename/copy bodies honor `-U<n>`/`-w`/blank
-    // rules and post-passes leave rename/copy/rewrite entries alone.
-    let break_rewrites = args.break_rewrites.is_some();
-    if break_rewrites || config.rename_threshold.is_some() {
+    // 60% merge, 400-byte minimum, or explicit `-B<n>[/<m>]` thresholds), fold
+    // matched delete+add (and broken) pairs into rename/copy entries, run copy
+    // detection when `-C`/`-C -C` is active, and render surviving broken rewrites
+    // above the merge threshold with `dissimilarity index N%`. Done here (after
+    // whitespace/context selection, before the post-passes) so rename/copy bodies
+    // honor `-U<n>`/`-w`/blank rules and post-passes leave rename/copy/rewrite
+    // entries alone.
+    if config.break_rewrites.is_some() || config.rename_threshold.is_some() {
         // `--check` scans added lines for whitespace errors and ignores the
         // whitespace-ignore flags, so the rename body must stay unfiltered.
         let rename_skips = apply_break_and_rename_detection(
@@ -727,7 +729,7 @@ where
             &ext_worktree_entries,
             &pathspecs,
             relative_strip.as_deref(),
-            break_rewrites,
+            config.break_rewrites,
             config.rename_threshold,
             config.copy_mode,
             config.rename_limit,
@@ -1279,12 +1281,16 @@ pub(crate) fn populate_diff_metadata(
         }
         let old_path = PathBuf::from(file.rename_from.as_deref().unwrap_or(&file.path));
         let new_path = PathBuf::from(&file.path);
-        file.old_id = if old_side.is_worktree {
+        // When break-rewrites (`-B`) scored the pair, both sides were read and
+        // hashed (`diffcore-break` / `diff_populate_filespec`), so Git reports
+        // the computed worktree OID instead of all zeros in `--raw` output.
+        let oid_populated = file.rewrite_dissimilarity.is_some();
+        file.old_id = if old_side.is_worktree && !oid_populated {
             worktree_index_matching_oid(&old_path, old_side.blobs, old_side.modes, worktree_index)
         } else {
             old_side.blobs.get(&old_path).copied()
         };
-        file.new_id = if new_side.is_worktree {
+        file.new_id = if new_side.is_worktree && !oid_populated {
             worktree_index_matching_oid(&new_path, new_side.blobs, new_side.modes, worktree_index)
         } else {
             new_side.blobs.get(&new_path).copied()
@@ -1454,7 +1460,7 @@ pub(crate) fn get_worktree_diff_files(index: &Index) -> Result<Vec<PathBuf>, Dif
         if file
             .to_str()
             .and_then(|name| index.get(name, 0))
-            .is_some_and(|entry| entry.flags.skip_worktree)
+            .is_some_and(|entry| entry.flags.skip_worktree || entry.flags.assume_valid)
         {
             continue;
         }
@@ -1490,7 +1496,9 @@ pub(crate) fn get_index_side(
         // stale in the worktree and must not appear on the index side of a
         // WORKING-DIRECTORY diff. A staged diff (`--cached`) still shows the
         // index content, so the caller opts in explicitly.
-        .filter(|entry| !exclude_skip_worktree || !entry.flags.skip_worktree)
+        .filter(|entry| {
+            !exclude_skip_worktree || (!entry.flags.skip_worktree && !entry.flags.assume_valid)
+        })
         .filter(|entry| !ignore::should_ignore(&PathBuf::from(&entry.name), policy, index));
     let mut blobs = Vec::new();
     let mut modes = HashMap::new();
@@ -1752,16 +1760,22 @@ pub(crate) async fn diff_stat_between_commits(
     Ok(format_diff_stat_output(&output))
 }
 
-/// Git's `diffcore.h` default break-rewrites thresholds (`MAX_SCORE = 60000`).
+/// Git's `diffcore.h` break-rewrites scale (`MAX_SCORE = 60000`).
 const BREAK_MAX_SCORE: u32 = 60_000;
-const DEFAULT_BREAK_SCORE: u32 = 30_000; // 50%
-const DEFAULT_MERGE_SCORE: u32 = 36_000; // 60%
 const MINIMUM_BREAK_SIZE: u64 = 400;
+/// Per-blob read cap for `-B` break-rewrite scoring so oversized blobs cannot
+/// exhaust process memory.
+const MAX_BREAK_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Compute Git's `diffcore-break` dissimilarity score (`0..=60000`) with
-/// default thresholds (`DEFAULT_BREAK_SCORE = 50%`, `MINIMUM_BREAK_SIZE = 400`).
+/// Compute Git's `diffcore-break` dissimilarity score (`0..=60000`) under
+/// `cfg` (`-B[<n>][/<m>]`, defaulting to 50% break / 60% merge / 400-byte min).
+/// Works on both text and binary byte sequences via `rename_detect::spanhash_counts`.
 /// Returns `Some(dissimilarity_score)` when the filepair qualifies to be broken.
-fn compute_break_dissimilarity(old: &[u8], new: &[u8]) -> Option<u32> {
+fn compute_break_dissimilarity(
+    old: &[u8],
+    new: &[u8],
+    cfg: options::BreakRewritesConfig,
+) -> Option<u32> {
     let src_size = old.len() as u64;
     let dst_size = new.len() as u64;
     let max_size = src_size.max(dst_size);
@@ -1778,13 +1792,25 @@ fn compute_break_dissimilarity(old: &[u8], new: &[u8]) -> Option<u32> {
     }
     src_copied = src_copied.min(src_size);
     let src_removed = src_size.saturating_sub(src_copied);
-    let removed_score = (src_removed * u64::from(BREAK_MAX_SCORE)) / src_size;
-    if removed_score < u64::from(DEFAULT_BREAK_SCORE) {
+    let literal_added = dst_size.saturating_sub(src_copied);
+    // Match Git `diffcore-break.c:should_break`: discount net file growth so
+    // purely appending to an existing file does not trigger a rewrite break.
+    let mut delta_size = src_removed.saturating_add(literal_added);
+    if src_size < dst_size {
+        delta_size = delta_size.saturating_sub(dst_size - src_size);
+    }
+    if u128::from(max_size) * u128::from(cfg.break_score)
+        > u128::from(delta_size) * u128::from(BREAK_MAX_SCORE)
+    {
         return None;
     }
     let dissimilarity =
         ((max_size.saturating_sub(src_copied)) * u64::from(BREAK_MAX_SCORE)) / max_size;
-    Some((dissimilarity as u32).min(BREAK_MAX_SCORE))
+    let score = (dissimilarity as u32).min(BREAK_MAX_SCORE);
+    if score < cfg.merge_score {
+        return None;
+    }
+    Some(score)
 }
 
 struct BrokenRewriteCandidate {
@@ -1804,7 +1830,7 @@ pub(crate) fn apply_break_and_rename_detection(
     worktree_entries: &WorktreeContents,
     pathspecs: &PathspecSet,
     relative_strip: Option<&str>,
-    break_rewrites: bool,
+    break_rewrites: Option<options::BreakRewritesConfig>,
     rename_threshold: Option<u32>,
     copy_mode: options::CopyDetectMode,
     rename_limit: usize,
@@ -1817,7 +1843,7 @@ pub(crate) fn apply_break_and_rename_detection(
     inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
 ) -> Result<RenameDetectionSkips, DiffError> {
-    if !break_rewrites {
+    let Some(break_cfg) = break_rewrites else {
         if let Some(threshold) = rename_threshold {
             let mut skips = apply_rename_detection(
                 files,
@@ -1864,28 +1890,56 @@ pub(crate) fn apply_break_and_rename_detection(
             return Ok(skips);
         }
         return Ok(RenameDetectionSkips::default());
-    }
+    };
 
-    // Helper to load blob content for break analysis and rewrite rendering.
-    let load_side =
-        |path: &Path, map: &HashMap<PathBuf, ObjectHash>| -> Result<Option<Vec<u8>>, DiffError> {
-            let Some(hash) = map.get(path) else {
-                return Ok(None);
+    // Helper to load bounded blob content for break analysis and rewrite rendering.
+    let load_side = |path: &Path,
+                     map: &HashMap<PathBuf, ObjectHash>|
+     -> Result<Option<Vec<u8>>, DiffError> {
+        let Some(hash) = map.get(path) else {
+            return Ok(None);
+        };
+        if worktree_entries.get(path) == Some(hash) {
+            return match worktree_entries.read_bounded(path, hash, MAX_BREAK_BLOB_BYTES)? {
+                crate::utils::worktree_conversion::BoundedCleanBlobRead::Content {
+                    bytes, ..
+                } => Ok(Some(bytes)),
+                crate::utils::worktree_conversion::BoundedCleanBlobRead::ExceededBudget {
+                    ..
+                } => Ok(None),
             };
-            if worktree_entries.get(path) == Some(hash) {
-                return worktree_entries.read(path, hash).map(Some);
-            }
-            if let Ok(Some(content)) = preview_object::read(hash) {
+        }
+        match preview_object::read_bounded(hash, MAX_BREAK_BLOB_BYTES) {
+            Ok(Some(preview_object::BoundedPreviewRead::Content(content))) => {
                 return Ok(Some(content));
             }
-            Ok(load_repo_blob_content(hash).ok())
-        };
+            Ok(Some(
+                preview_object::BoundedPreviewRead::ExceededBudget { .. }
+                | preview_object::BoundedPreviewRead::ReadFailed { .. },
+            )) => return Ok(None),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(DiffError::ObjectLoad {
+                    kind: "blob",
+                    object_id: hash.to_string(),
+                    detail: error.to_string(),
+                });
+            }
+        }
+        if let Ok(size) = crate::command::object_size(hash)
+            && size > MAX_BREAK_BLOB_BYTES
+        {
+            return Ok(None);
+        }
+        load_repo_blob_content(hash).map(Some)
+    };
 
-    // Phase 1 (`diffcore-break`): identify modified regular files that exceed
-    // `DEFAULT_BREAK_SCORE` (50%) and `MINIMUM_BREAK_SIZE` (400 bytes).
+    // Phase 1 (`diffcore-break`): identify modified regular files (text or
+    // binary) that meet `break_cfg` (`break_score`, `merge_score`, and
+    // `MINIMUM_BREAK_SIZE` = 400 bytes).
     let mut broken: HashMap<usize, BrokenRewriteCandidate> = HashMap::new();
     for (idx, file) in files.iter().enumerate() {
-        if file.status != "modified" || file.binary.is_some() || file.is_unmerged() {
+        if file.status != "modified" || file.is_unmerged() {
             continue;
         }
         let pb = PathBuf::from(&file.path);
@@ -1900,10 +1954,7 @@ pub(crate) fn apply_break_and_rename_detection(
         let Some(new_bytes) = load_side(&pb, second_map)? else {
             continue;
         };
-        if old_bytes.contains(&0) || new_bytes.contains(&0) {
-            continue;
-        }
-        if let Some(score) = compute_break_dissimilarity(&old_bytes, &new_bytes) {
+        if let Some(score) = compute_break_dissimilarity(&old_bytes, &new_bytes, break_cfg) {
             broken.insert(
                 idx,
                 BrokenRewriteCandidate {
@@ -2128,13 +2179,13 @@ pub(crate) fn apply_break_and_rename_detection(
     }
 
     // Phase 3 (`diffcore-merge-broken`): render surviving broken rewrites that
-    // meet `DEFAULT_MERGE_SCORE` (60%) as complete rewrites with
-    // `dissimilarity index N%`; entries below 60% revert to normal diffs.
+    // meet `break_cfg.merge_score` (default 60%) as complete rewrites with
+    // `dissimilarity index N%`; entries below `merge_score` revert to normal diffs.
     for (idx, br) in broken {
         if replaced.contains_key(&idx) {
             continue;
         }
-        if br.dissimilarity_score >= DEFAULT_MERGE_SCORE {
+        if br.dissimilarity_score >= break_cfg.merge_score {
             let pb = PathBuf::from(&br.path);
             let entry = build_rewrite_entry(
                 &br.path,
@@ -3153,7 +3204,7 @@ fn populate_index_into_pairs(
         if entry.flags.intent_to_add {
             continue;
         }
-        if exclude_skip_worktree && entry.flags.skip_worktree {
+        if exclude_skip_worktree && (entry.flags.skip_worktree || entry.flags.assume_valid) {
             continue;
         }
         let path = PathBuf::from(&entry.name);
@@ -3181,7 +3232,7 @@ fn populate_worktree_into_pairs(
     let zero = ObjectHash::zero_for_kind(git_internal::hash::get_hash_kind());
 
     for entry in index.tracked_entries(0) {
-        if entry.flags.skip_worktree {
+        if entry.flags.skip_worktree || entry.flags.assume_valid {
             continue;
         }
         let path = PathBuf::from(&entry.name);
@@ -3251,6 +3302,7 @@ fn make_omitted_file_stat(
         raw_diff: String::new(),
         rename_from: None,
         similarity: None,
+        rewrite_dissimilarity: None,
         binary: None,
         check_trailing_blank_start: None,
         check_old_trailing_blank_start: None,
@@ -3560,6 +3612,7 @@ pub(crate) async fn run_diff_bounded(
                                 raw_diff,
                                 rename_from: None,
                                 similarity: None,
+                                rewrite_dissimilarity: None,
                                 binary: Some((old_bytes.len() as u64, new_bytes.len() as u64)),
                                 check_trailing_blank_start: None,
                                 check_old_trailing_blank_start: None,
@@ -3656,6 +3709,7 @@ pub(crate) async fn run_diff_bounded(
                                     raw_diff,
                                     rename_from: None,
                                     similarity: None,
+                                    rewrite_dissimilarity: None,
                                     binary: None,
                                     check_trailing_blank_start: None,
                                     check_old_trailing_blank_start: None,
@@ -4049,6 +4103,7 @@ pub(crate) async fn run_diff_bounded(
                                 raw_diff,
                                 rename_from: None,
                                 similarity: None,
+                                rewrite_dissimilarity: None,
                                 binary: Some((old_bytes.len() as u64, new_bytes.len() as u64)),
                                 check_trailing_blank_start: None,
                                 check_old_trailing_blank_start: None,
@@ -4157,6 +4212,7 @@ pub(crate) async fn run_diff_bounded(
                                     raw_diff,
                                     rename_from: None,
                                     similarity: None,
+                                    rewrite_dissimilarity: None,
                                     binary: None,
                                     check_trailing_blank_start: None,
                                     check_old_trailing_blank_start: None,

@@ -7,7 +7,7 @@ and uses the same parser as `libra am`.
 ## Synopsis
 
 ```text
-libra mailinfo [--quoted-cr=strip] <MSG> <PATCH> < mail
+libra mailinfo [--quoted-cr=<nowarn|warn|strip>] <MSG> <PATCH> < mail
 ```
 
 `MSG` and `PATCH` are output file paths. The mail is always read from standard
@@ -52,7 +52,7 @@ two separate filesystem paths cannot form one cross-file atomic transaction.
 
 | Option | Meaning |
 |---|---|
-| `--quoted-cr=strip` | Strip trailing CR from `quoted-printable`/`base64` transfer-decoded CRLF line endings while keeping LF and embedded standalone CR (overrides `mailinfo.quotedCr`; other explicit values fail closed; unset retains decoded CRLF without warning). |
+| `--quoted-cr=<action>` | Control handling of `quoted-printable`/`base64` transfer-decoded CRLF line endings: `nowarn` (retain silently), `warn` (retain with stderr warning), or `strip` (strip trailing CR while preserving LF and embedded standalone CR). Overrides `mailinfo.quotedCr`; invalid values fail closed (`SAA-01`). |
 | `--quiet` | Write `MSG` and `PATCH` without metadata on stdout. |
 | `--json` / `--machine` | Emit the parsed metadata, output paths, and byte counts in the standard JSON envelope. Files are still written. |
 

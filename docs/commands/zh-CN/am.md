@@ -7,7 +7,7 @@
 ```text
 libra am [-3 | --3way | --no-3way] [-p<n>] [-C<n>] [--directory=<dir>]
          [-q | --quiet | --no-quiet] [-s | --signoff | --no-signoff]
-         [--whitespace=fix] [--quoted-cr=strip] [<patch|mbox|->...]
+         [--whitespace=<action>] [--quoted-cr=<action>] [--empty=<stop|drop|keep> | --allow-empty] [<patch|mbox|->...]
 libra am [-q | --quiet | --no-quiet] [--signoff | --no-signoff] --continue
 libra am [-3 | --3way | --no-3way] [-q | --quiet | --no-quiet] [--signoff | --no-signoff] --retry
 libra am [-q | --quiet | --no-quiet] --skip
@@ -85,8 +85,10 @@ hooks 同一契约；`LIBRA_NO_HOOKS=1` 可旁路）：
 | `--no-quiet` | 覆盖更早出现的 `-q`/`--quiet` 并恢复 `Applying:` 输出（含 `--continue`/`--retry`/`--skip`）；不解除 `--machine` 模式的单行 NDJSON 输出。 |
 | `-s`, `--signoff` | 追加 committer 身份的 `Signed-off-by` 签名 trailer（尾部已有相同行时不重复）；配合 `--continue`/`--retry` 仅一次性覆盖当前邮件。 |
 | `--no-signoff` | 不追加 `Signed-off-by` trailer（覆盖更早的 `-s`/`--signoff`，或在 `--continue`/`--retry` 时仅对当前邮件禁用）。 |
-| `--whitespace=fix` | 通过共享 `apply` 管线修复新增行的尾随空白、缩进中 tab 前空格及 EOF 新增空行；其他值明确拒绝。 |
-| `--quoted-cr=strip` | 删除 `quoted-printable`/`base64` 解码后行尾 CRLF 中的 CR，保留 LF 与行内独立 CR（覆盖 `mailinfo.quotedCr`；其他显式值 fail-closed；未设置时原样保留且不告警）。 |
+| `--whitespace=<action>` | 通过共享 `apply` 管线控制新增行空白处理（`nowarn`、`warn`、`fix`、`strip`、`error` 或 `error-all`；Wave AD `SAA-01`）。 |
+| `--quoted-cr=<action>` | 控制 `quoted-printable`/`base64` 传输解码后行尾 CRLF 的处理（`nowarn`、`warn` 或 `strip`；覆盖 `mailinfo.quotedCr`；Wave AD `SAA-01`）。 |
+| `--empty=<stop\|drop\|keep>` | 控制空邮件或无补丁邮件的处理方式（`stop`、`drop` 或 `keep`；与 `--allow-empty` 末次生效；Wave AD `SAA-01`）。 |
+| `--allow-empty` | 将空邮件或无补丁邮件记录为空提交（启动时等价于 `--empty=keep`，恢复时记录已暂停的空邮件；Wave AD `SAA-01`）。 |
 | `--continue` | 提交完整 staged resolution 并继续。当前补丁仍有 unstaged 路径、无关 tracked 改动、unresolved index entry、空 resolution 或无关 staged 路径时会拒绝；pristine recovery state 会重试当前邮件。 |
 | `--retry` | 在无冲突暂停且索引/工作树洁净时安全重试当前补丁（与补丁参数、`--continue`、`--skip`、`--abort` 互斥）；支持一次性 `-3`/`--3way`/`--no-3way` 覆盖而不改动已保存配置。 |
 | `--skip` | reset 当前补丁并继续剩余邮件。 |
@@ -127,3 +129,8 @@ am applies mail series to an unborn branch.
 
 - `am` 通过 `encoding_rs` 支持通用 ICONV/WHATWG 字符集解码（覆盖原始 8-bit 正文与 RFC 2047 头部，保留精确 Latin-1 `U+0000..=U+00FF` 映射并对未知字符集 fail-closed 拒绝）。
 - 提交消息或头部含 NUL 字节时保留可恢复的 `am` 会话状态（`t4254#3/#4`），便于通过 `libra am --abort` 或 `libra am --skip` 干净清理或跳过。
+
+## Wave AD 补充说明（`SAA-01`、`SAA-10`）
+
+- 完整支持 `--whitespace={nowarn,warn,fix,strip,error,error-all}`、`--quoted-cr={nowarn,warn,strip}`（及 `mailinfo.quotedCr`）与 `--empty={stop,drop,keep}` / `--allow-empty`（`SAA-01`）。
+- 支持 unborn 分支暂停后的 `--continue` 与 `--skip`，并补齐 `ORIG_HEAD` 与 GC 集成（`t4150`；`SAA-10`）。

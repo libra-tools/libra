@@ -6955,6 +6955,70 @@ impl GitStore for RedbGitStore {
         .await
     }
 
+    async fn reflog_fence_summary(
+        &self,
+        ref_name: &str,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<(usize, Option<ReflogEntry>)> {
+        if ref_name.is_empty() || ref_name.contains('\0') {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "reflog ref_name must be non-empty".to_string(),
+            });
+        }
+        validate_worktree_filter(worktree_id)?;
+        if ref_name != REFLOG_HEAD_REF_NAME && worktree_id.is_some() {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "non-HEAD reflog queries must not specify a worktree_id".to_string(),
+            });
+        }
+        let ref_name_owned = ref_name.to_string();
+        let wt_scope = worktree_id.unwrap_or_default().to_string();
+
+        self.run_read(move |rtx| {
+            let idx_table = rtx
+                .open_table(REFLOG_BY_REF_INDEX)
+                .map_err(|err| map_redb_table_err(err, "open reflog_by_ref index"))?;
+            let reflog_table = rtx
+                .open_table(REFLOG_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reflog table"))?;
+
+            let range = idx_table
+                .range(
+                    (ref_name_owned.as_str(), wt_scope.as_str(), 0u64)
+                        ..=(ref_name_owned.as_str(), wt_scope.as_str(), u64::MAX),
+                )
+                .map_err(|err| map_redb_storage_err(err, "range scan reflog_by_ref index"))?;
+
+            let mut count: usize = 0;
+            let mut latest: Option<ReflogEntry> = None;
+            // Iterate newest-first (`id DESC`): decode ONLY the first/newest row
+            // from `REFLOG_TABLE` and count matching index keys in O(1) memory.
+            for entry in range.rev() {
+                let (k, _) = entry
+                    .map_err(|err| map_redb_storage_err(err, "read reflog_by_ref index entry"))?;
+                if latest.is_none() {
+                    let id = k.value().2;
+                    let row = reflog_table
+                        .get(id)
+                        .map_err(|err| map_redb_storage_err(err, "read reflog primary row"))?
+                        .ok_or_else(|| StorageBackendError::BackendInternal {
+                            detail: "reflog_by_ref index references missing reflog primary row"
+                                .to_string(),
+                        })?;
+                    latest = Some(decode_reflog_row(id, row.value())?);
+                }
+                count =
+                    count
+                        .checked_add(1)
+                        .ok_or_else(|| StorageBackendError::BackendInternal {
+                            detail: "reflog entry count overflowed usize".to_string(),
+                        })?;
+            }
+            Ok((count, latest))
+        })
+        .await
+    }
+
     async fn delete_reflog_entries(
         &self,
         ref_name: &str,
@@ -9248,7 +9312,12 @@ where
                         "local symbolic HEAD has empty branch name".to_string(),
                     ));
                 }
-                RedbInternalHop::Symbolic(format!("refs/heads/{branch}"))
+                let target_ref = if branch.starts_with("refs/") {
+                    branch
+                } else {
+                    format!("refs/heads/{branch}")
+                };
+                RedbInternalHop::Symbolic(target_ref)
             }
             RefTarget::Direct(_) => RedbInternalHop::DetachedHead,
         });
@@ -9277,7 +9346,12 @@ where
                         "symbolic remote HEAD for '{remote}' has empty branch name"
                     )));
                 }
-                RedbInternalHop::Symbolic(format!("refs/remotes/{remote}/{branch}"))
+                let target_ref = if branch.starts_with("refs/") {
+                    branch
+                } else {
+                    format!("refs/remotes/{remote}/{branch}")
+                };
+                RedbInternalHop::Symbolic(target_ref)
             }
             RefTarget::Direct(_) => RedbInternalHop::DetachedHead,
         });

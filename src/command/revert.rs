@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     command::{
         commit::{
-            CleanupMode, cleanup_commit_message, create_commit_signatures, parse_cleanup_mode,
+            CleanupMode, cleanup_commit_message_with_comment_char, create_commit_signatures,
+            parse_cleanup_mode,
         },
         editor, load_object,
         merge::{self, MergeFavor},
@@ -147,6 +148,12 @@ enum RevertError {
     InvalidCleanup(String),
 
     #[error("{0}")]
+    InvalidConfig(String),
+
+    #[error("{0}")]
+    ConfigRead(String),
+
+    #[error("{0}")]
     Editor(String),
 }
 
@@ -170,10 +177,73 @@ async fn edit_revert_message(initial: &str) -> Result<String, RevertError> {
     Ok(raw)
 }
 
+fn parse_comment_char(raw: Option<&str>) -> char {
+    let Some(value) = raw else {
+        return '#';
+    };
+    if value == "auto" {
+        return '#';
+    }
+    let mut chars = value.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) if ch != '\n' => ch,
+        _ => '#',
+    }
+}
+
+async fn resolve_comment_char_strict() -> Result<char, RevertError> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "core.commentChar",
+    )
+    .await
+    .map_err(|error| {
+        RevertError::ConfigRead(format!("failed to read config 'core.commentChar': {error}"))
+    })?;
+    Ok(parse_comment_char(raw.as_deref()))
+}
+
+async fn resolve_reference_abbrev_len(full_len: usize) -> Result<usize, RevertError> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "core.abbrev",
+    )
+    .await
+    .map_err(|error| {
+        RevertError::ConfigRead(format!("failed to read config 'core.abbrev': {error}"))
+    })?;
+    let Some(raw) = raw else {
+        return Ok(crate::utils::text::SHORT_HASH_LEN.min(full_len));
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return Ok(full_len);
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(crate::utils::text::SHORT_HASH_LEN.min(full_len));
+    }
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let parsed = trimmed.parse::<usize>().map_err(|_| {
+            RevertError::InvalidConfig(format!("bad config value '{raw}' for 'core.abbrev'"))
+        })?;
+        if parsed == 0 {
+            return Ok(full_len);
+        }
+        return Ok(parsed.min(full_len));
+    }
+    Err(RevertError::InvalidConfig(format!(
+        "bad config value '{raw}' for 'core.abbrev'"
+    )))
+}
+
 fn finalize_revert_message(
     message: &str,
     cleanup: Option<&str>,
     edited: bool,
+    comment_char: char,
 ) -> Result<String, RevertError> {
     let cleaned = match cleanup {
         Some(raw) => {
@@ -184,11 +254,11 @@ fn finalize_revert_message(
             } else {
                 mode
             };
-            cleanup_commit_message(message, mode)
+            cleanup_commit_message_with_comment_char(message, mode, comment_char)
         }
         None if edited => message
             .lines()
-            .filter(|line| !line.starts_with('#'))
+            .filter(|line| !line.starts_with(comment_char))
             .collect::<Vec<_>>()
             .join("\n")
             .trim()
@@ -227,7 +297,7 @@ impl RevertError {
             | Self::MainlineForNonMerge(_)
             | Self::InvalidMainline { .. } => StableErrorCode::CliInvalidArguments,
             Self::LoadObject(_) => StableErrorCode::IoReadFailed,
-            Self::MergeDriverConfigRead(_) | Self::ConflictStyleRead(_) => {
+            Self::MergeDriverConfigRead(_) | Self::ConflictStyleRead(_) | Self::ConfigRead(_) => {
                 StableErrorCode::IoReadFailed
             }
             Self::InvalidConflictStyle(_) => StableErrorCode::RepoStateInvalid,
@@ -244,9 +314,10 @@ impl RevertError {
             }
             Self::RevertInProgress | Self::NoRevertInProgress => StableErrorCode::RepoStateInvalid,
             Self::StateIo(_) => StableErrorCode::IoWriteFailed,
-            Self::EmptyMessage | Self::InvalidCleanup(_) | Self::Editor(_) => {
-                StableErrorCode::CliInvalidArguments
-            }
+            Self::EmptyMessage
+            | Self::InvalidCleanup(_)
+            | Self::InvalidConfig(_)
+            | Self::Editor(_) => StableErrorCode::CliInvalidArguments,
         }
     }
 }
@@ -331,16 +402,16 @@ pub struct RevertArgs {
     pub commit: Vec<String>,
 
     /// Continue an in-progress revert after resolving conflicts.
-    #[clap(long = "continue", conflicts_with_all = ["abort", "skip", "no_commit", "mainline"])]
+    #[clap(long = "continue", conflicts_with_all = ["abort", "skip", "no_commit", "mainline", "reference", "no_reference"])]
     pub continue_revert: bool,
 
     /// Abort an in-progress revert and restore the pre-revert state.
-    #[clap(long, conflicts_with_all = ["continue_revert", "skip", "no_commit", "mainline"])]
+    #[clap(long, conflicts_with_all = ["continue_revert", "skip", "no_commit", "mainline", "reference", "no_reference"])]
     pub abort: bool,
 
     /// Skip the current (conflicted) commit and continue the revert sequence
     /// with the remaining commits, discarding the current commit's changes.
-    #[clap(long, conflicts_with_all = ["continue_revert", "abort", "no_commit", "mainline"])]
+    #[clap(long, conflicts_with_all = ["continue_revert", "abort", "no_commit", "mainline", "reference", "no_reference"])]
     pub skip: bool,
 
     /// Don't automatically commit the revert, just stage the changes
@@ -356,6 +427,24 @@ pub struct RevertArgs {
     /// revert commit message.
     #[clap(short = 's', long)]
     pub signoff: bool,
+
+    /// Use the `reference` pretty format (`<abbrev> (<subject>, <date>)`) in
+    /// the generated revert commit message instead of the full commit hash.
+    #[clap(
+        long = "reference",
+        overrides_with_all = ["reference", "no_reference"],
+        conflicts_with_all = ["continue_revert", "abort", "skip"]
+    )]
+    pub reference: bool,
+
+    /// Use the default full-hash revert message format, overriding
+    /// `revert.reference` or an earlier `--reference`.
+    #[clap(
+        long = "no-reference",
+        overrides_with_all = ["reference", "no_reference"],
+        conflicts_with_all = ["continue_revert", "abort", "skip"]
+    )]
+    pub no_reference: bool,
 
     /// Open the editor on the auto-generated revert message before committing
     /// (`$GIT_EDITOR` / `core.editor` / `$VISUAL` / `$EDITOR`), like
@@ -419,6 +508,23 @@ pub async fn execute_safe(args: RevertArgs, output: &OutputConfig) -> CliResult<
             crate::internal::sequencer::SequenceKind::Revert,
         )
         .await?;
+    }
+    let mut args = args;
+    // SAA-05 (`DEFER-SA-10`): rewrite a leading `-` revision argument to
+    // `@{-1}` via `switch::resolve_previous_checkout_target`, mirroring Git and
+    // `cherry-pick -`.
+    if !(args.abort || args.continue_revert || args.skip)
+        && args.commit.first().is_some_and(|first| first == "-")
+    {
+        util::require_repo().map_err(|_| CliError::repo_not_found())?;
+        let target = crate::command::switch::resolve_previous_checkout_target()
+            .await
+            .map_err(CliError::from)?;
+        let commit = match target {
+            crate::command::switch::PreviousCheckoutTarget::Branch { commit, .. } => commit,
+            crate::command::switch::PreviousCheckoutTarget::Detached { commit } => commit,
+        };
+        args.commit[0] = commit.to_string();
     }
     let result = run_revert(args).await.map_err(CliError::from)?;
     render_revert_output(&result, output)
@@ -506,6 +612,33 @@ async fn run_revert(args: RevertArgs) -> Result<RevertOutput, RevertError> {
         }
     }
 
+    let reference = if args.reference {
+        true
+    } else if args.no_reference {
+        false
+    } else {
+        match crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            "revert.reference",
+        )
+        .await
+        {
+            Ok(Some(raw)) => {
+                crate::internal::config::parse_git_config_bool(&raw).ok_or_else(|| {
+                    RevertError::InvalidConfig(format!(
+                        "bad boolean config value '{raw}' for 'revert.reference'"
+                    ))
+                })?
+            }
+            Ok(None) => false,
+            Err(error) => {
+                return Err(RevertError::ConfigRead(format!(
+                    "failed to read config 'revert.reference': {error}"
+                )));
+            }
+        }
+    };
+
     // Revert each commit in order; each revert is applied relative to (and
     // committed onto) the HEAD produced by the previous one. A conflict stops the
     // sequence and records state (with the still-pending commit IDs) so
@@ -514,6 +647,7 @@ async fn run_revert(args: RevertArgs) -> Result<RevertOutput, RevertError> {
         mainline: args.mainline,
         no_commit: args.no_commit,
         signoff: args.signoff,
+        reference,
         edit: args.edit,
         cleanup: args.cleanup.clone(),
         strategy_option: args.strategy_option.last().copied(),
@@ -591,6 +725,7 @@ async fn revert_sequence(
                         orig_head,
                         reverted_commit: commit_id.to_string(),
                         signoff: params.signoff,
+                        reference: params.reference,
                         edit: params.edit,
                         cleanup: params.cleanup.clone(),
                         strategy_option: params.strategy_option,
@@ -599,6 +734,13 @@ async fn revert_sequence(
                         conflicted_paths: conflicted_paths.clone(),
                     }
                     .save()?;
+                    write_revert_merge_msg(
+                        commit_id,
+                        params.signoff,
+                        params.reference,
+                        &conflicted_paths,
+                    )
+                    .await?;
                 }
                 return Err(RevertError::Conflicts {
                     paths: conflicted_paths.join(", "),
@@ -632,6 +774,7 @@ async fn run_revert_continue() -> Result<RevertOutput, RevertError> {
         let remaining = parse_remaining_ids(&state.remaining)?;
         let params = RevertParams::for_sequence(
             state.signoff,
+            state.reference,
             state.edit,
             state.cleanup.clone(),
             state.strategy_option,
@@ -696,6 +839,7 @@ async fn run_revert_continue() -> Result<RevertOutput, RevertError> {
     let message = resolve_revert_message(
         &reverted_commit_id,
         state.signoff,
+        state.reference,
         state.edit,
         state.cleanup.as_deref(),
     )
@@ -712,6 +856,7 @@ async fn run_revert_continue() -> Result<RevertOutput, RevertError> {
     let remaining = parse_remaining_ids(&state.remaining)?;
     let params = RevertParams::for_sequence(
         state.signoff,
+        state.reference,
         state.edit,
         state.cleanup.clone(),
         state.strategy_option,
@@ -780,6 +925,7 @@ async fn run_revert_skip() -> Result<RevertOutput, RevertError> {
     let remaining = parse_remaining_ids(&state.remaining)?;
     let params = RevertParams::for_sequence(
         state.signoff,
+        state.reference,
         state.edit,
         state.cleanup.clone(),
         state.strategy_option,
@@ -962,6 +1108,10 @@ struct RevertState {
     reverted_commit: String,
     /// Whether `--signoff` was requested, so `--continue` reproduces the trailer.
     signoff: bool,
+    /// Whether `--reference` / `revert.reference` was requested, so `--continue`,
+    /// `--skip`, and conflict `commit -a` reproduce the reference message format.
+    #[serde(default)]
+    reference: bool,
     /// Whether `--edit` was requested, so `--continue` opens the editor too.
     #[serde(default)]
     edit: bool,
@@ -1045,11 +1195,80 @@ impl RevertState {
     /// [`Self::cleanup`] for a caller that already holds [`RevertStateLock`].
     fn cleanup_locked() -> Result<(), RevertError> {
         let path = Self::path();
+        let existed = path.exists();
         // Durable (§C.10): a resurrected revert-state replays a revert the
         // user already concluded.
         crate::utils::atomic_write::remove_durably(&path)
-            .map_err(|e| RevertError::StateIo(format!("{}: {e}", path.display())))
+            .map_err(|e| RevertError::StateIo(format!("{}: {e}", path.display())))?;
+        if existed {
+            remove_revert_merge_msg()?;
+        }
+        Ok(())
     }
+}
+
+fn revert_merge_msg_path() -> PathBuf {
+    util::request_worktree_gitdir_strict().join("MERGE_MSG")
+}
+
+async fn write_revert_merge_msg(
+    reverted_commit_id: &ObjectHash,
+    signoff: bool,
+    reference: bool,
+    conflicted_paths: &[String],
+) -> Result<(), RevertError> {
+    let comment_char = resolve_comment_char_strict().await?;
+    let mut message = build_revert_message(reverted_commit_id, signoff, reference).await?;
+    if !message.ends_with('\n') {
+        message.push('\n');
+    }
+    if !conflicted_paths.is_empty() {
+        message.push('\n');
+        message.push(comment_char);
+        message.push_str(" Conflicts:\n");
+        for path in conflicted_paths {
+            message.push(comment_char);
+            message.push('\t');
+            message.push_str(path);
+            message.push('\n');
+        }
+    }
+    let path = revert_merge_msg_path();
+    crate::utils::atomic_write::write_atomic(&path, message.as_bytes(), true)
+        .map_err(|e| RevertError::StateIo(format!("{}: {e}", path.display())))
+}
+
+fn remove_revert_merge_msg() -> Result<(), RevertError> {
+    let path = revert_merge_msg_path();
+    if path.exists() {
+        crate::utils::atomic_write::remove_durably(&path)
+            .map_err(|e| RevertError::StateIo(format!("{}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+/// Return the default revert commit message when this worktree holds an
+/// active, non-concluded stopped revert (`SAA-05` / `t7512#42` TC-2807), or
+/// `Ok(None)` when no revert stop is awaiting resolution.
+pub(crate) async fn active_revert_default_message() -> Result<Option<String>, String> {
+    refuse_ambiguous_common_state().map_err(|e| e.to_string())?;
+    let Some(state) = RevertState::load_optional().map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if state.stop_concluded {
+        return Ok(None);
+    }
+    let reverted_commit_id = crate::internal::object_format::parse_repo_oid(&state.reverted_commit)
+        .map_err(|e| {
+            format!(
+                "invalid reverted_commit '{}' in revert state: {e}",
+                state.reverted_commit
+            )
+        })?;
+    let msg = build_revert_message(&reverted_commit_id, state.signoff, state.reference)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Some(msg))
 }
 
 /// End the revert item a stopped sequence is sitting on, because a later
@@ -1150,6 +1369,7 @@ pub(crate) async fn conclude_stopped_revert(
     }
     .save_locked()
     .map_err(|e| e.to_string())?;
+    remove_revert_merge_msg().map_err(|e| e.to_string())?;
     Ok(ExternalConclusion::Marked)
 }
 
@@ -1321,6 +1541,7 @@ struct RevertParams {
     mainline: Option<usize>,
     no_commit: bool,
     signoff: bool,
+    reference: bool,
     edit: bool,
     cleanup: Option<String>,
     strategy_option: Option<MergeFavor>,
@@ -1328,9 +1549,10 @@ struct RevertParams {
 
 impl RevertParams {
     /// Knobs for draining a `--continue`/`--skip` sequence: always commit, never
-    /// a mainline, carrying the original `--signoff`/`--edit` choices.
+    /// a mainline, carrying the original `--signoff`/`--reference`/`--edit` choices.
     fn for_sequence(
         signoff: bool,
+        reference: bool,
         edit: bool,
         cleanup: Option<String>,
         strategy_option: Option<MergeFavor>,
@@ -1339,6 +1561,7 @@ impl RevertParams {
             mainline: None,
             no_commit: false,
             signoff,
+            reference,
             edit,
             cleanup,
             strategy_option,
@@ -1359,7 +1582,7 @@ async fn revert_single_commit(
     // The generated revert still records a single parent (the current HEAD).
     let parents = &reverted_commit.parent_commit_ids;
     let parent_commit_id = match (parents.len(), params.mainline) {
-        (0, None) => return revert_root_commit(params).await,
+        (0, None) => return revert_root_commit(commit_id, params).await,
         (0, Some(_)) | (1, Some(_)) => {
             return Err(RevertError::MainlineForNonMerge(commit_id.to_string()));
         }
@@ -1619,6 +1842,7 @@ async fn revert_single_commit(
             resolve_revert_message(
                 commit_id,
                 params.signoff,
+                params.reference,
                 params.edit,
                 params.cleanup.as_deref(),
             )
@@ -1713,7 +1937,10 @@ async fn build_tree_from_map(
     Ok(root_tree.id)
 }
 
-async fn revert_root_commit(params: &RevertParams) -> Result<SingleRevertOutcome, RevertError> {
+async fn revert_root_commit(
+    commit_id: &ObjectHash,
+    params: &RevertParams,
+) -> Result<SingleRevertOutcome, RevertError> {
     let new_index = Index::new();
     let current_index =
         Index::load(path::index()).map_err(|e| RevertError::IndexLoad(e.to_string()))?;
@@ -1727,9 +1954,14 @@ async fn revert_root_commit(params: &RevertParams) -> Result<SingleRevertOutcome
         let current_head = Head::current_commit()
             .await
             .ok_or_else(|| RevertError::LoadObject("failed to resolve current HEAD".into()))?;
-        let message =
-            resolve_root_revert_message(params.signoff, params.edit, params.cleanup.as_deref())
-                .await?;
+        let message = resolve_root_revert_message(
+            commit_id,
+            params.signoff,
+            params.reference,
+            params.edit,
+            params.cleanup.as_deref(),
+        )
+        .await?;
         Some((current_head, message))
     };
 
@@ -1893,21 +2125,34 @@ fn file_name_to_utf8(path: &Path) -> Result<String, RevertError> {
         })
 }
 
-/// Build the default `Revert "<subject>"` message for a commit, plus the
-/// `--signoff` trailer.
+/// Build the default `Revert "<subject>"` message for a commit (or Git's
+/// `--reference` format), plus the `--signoff` trailer.
 async fn build_revert_message(
     reverted_commit_id: &ObjectHash,
     signoff: bool,
+    reference: bool,
 ) -> Result<String, RevertError> {
     let reverted_commit: Commit =
         load_object(reverted_commit_id).map_err(|e| RevertError::LoadObject(e.to_string()))?;
     let (message, _) = parse_commit_msg(&reverted_commit.message);
     let subject = message.lines().next().unwrap_or("").trim();
+    let trailer = signoff_trailer(signoff).await?;
+    if reference {
+        let comment_char = resolve_comment_char_strict().await?;
+        let full_hash = reverted_commit_id.to_string();
+        let abbrev_len = resolve_reference_abbrev_len(full_hash.len()).await?;
+        let short_hash: String = full_hash.chars().take(abbrev_len).collect();
+        let date = crate::internal::log::formatter::format_timestamp_with(
+            reverted_commit.author.timestamp as i64,
+            "short",
+        );
+        return Ok(format!(
+            "{comment_char} *** SAY WHY WE ARE REVERTING ON THE TITLE LINE ***\n\nThis reverts commit {short_hash} ({subject}, {date}).{trailer}"
+        ));
+    }
     Ok(format!(
         "Revert \"{}\"\n\nThis reverts commit {}.{}",
-        subject,
-        reverted_commit_id,
-        signoff_trailer(signoff).await?
+        subject, reverted_commit_id, trailer
     ))
 }
 
@@ -1918,31 +2163,40 @@ async fn build_revert_message(
 async fn resolve_revert_message(
     reverted_commit_id: &ObjectHash,
     signoff: bool,
+    reference: bool,
     edit: bool,
     cleanup: Option<&str>,
 ) -> Result<String, RevertError> {
-    let mut message = build_revert_message(reverted_commit_id, signoff).await?;
+    let comment_char = resolve_comment_char_strict().await?;
+    let mut message = build_revert_message(reverted_commit_id, signoff, reference).await?;
     if edit {
         message = edit_revert_message(&message).await?;
     }
-    finalize_revert_message(&message, cleanup, edit)
+    finalize_revert_message(&message, cleanup, edit, comment_char)
 }
 
 /// Build, optionally edit, and clean the root-revert message before any tree
 /// mutation.
 async fn resolve_root_revert_message(
+    commit_id: &ObjectHash,
     signoff: bool,
+    reference: bool,
     edit: bool,
     cleanup: Option<&str>,
 ) -> Result<String, RevertError> {
-    let mut message = format!(
-        "Revert root commit\n\nThis reverts the initial commit.{}",
-        signoff_trailer(signoff).await?
-    );
+    let comment_char = resolve_comment_char_strict().await?;
+    let mut message = if reference {
+        build_revert_message(commit_id, signoff, true).await?
+    } else {
+        format!(
+            "Revert root commit\n\nThis reverts the initial commit.{}",
+            signoff_trailer(signoff).await?
+        )
+    };
     if edit {
         message = edit_revert_message(&message).await?;
     }
-    finalize_revert_message(&message, cleanup, edit)
+    finalize_revert_message(&message, cleanup, edit, comment_char)
 }
 
 async fn create_revert_commit(

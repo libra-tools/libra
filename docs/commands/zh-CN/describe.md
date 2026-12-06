@@ -249,3 +249,7 @@ Git 的 `describe` 使用更复杂的算法，考虑多个标签候选并选择�
 | `--exact-match` 目标没有精确标签（含 `--contains --exact-match` 仅命中相对名 `~N`） | `LBR-REPO-003` | 128 |
 | `--contains` 目标没有后代标签 | `LBR-REPO-003` | 128 |
 | 无法读取引用或对象 | `LBR-IO-001` / `LBR-REPO-002` | 128 |
+
+## Wave AD 补充说明（`LSD-02`）
+
+- `libra describe --all --match <pattern>` 使用 Git wildmatch 匹配候选引用，并排除非 tag/本地分支/远程跟踪分支引用（`TC-1035` / `TC-1040`；`LSD-02`）。

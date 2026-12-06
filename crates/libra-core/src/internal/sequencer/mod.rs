@@ -255,6 +255,9 @@ pub async fn load() -> Result<Option<SequenceState>, String> {
     let Some(stored) = load_stored().await? else {
         return Ok(None);
     };
+    if stored.kind == "am" {
+        return Ok(None);
+    }
     let kind = SequenceKind::from_token(&stored.kind)
         .ok_or_else(|| format!("unknown sequence kind '{}'", stored.kind))?;
     Ok(Some(SequenceState {
@@ -278,10 +281,37 @@ pub async fn load_for_scope(
     let Some(stored) = load_stored_in_scope(scope.storage_key()).await? else {
         return Ok(None);
     };
+    if stored.kind == "am" {
+        return Ok(None);
+    }
     let kind = SequenceKind::from_token(&stored.kind)
         .ok_or_else(|| format!("unknown sequence kind '{}'", stored.kind))?;
     Ok(Some(SequenceState {
         kind,
+        head_name: stored.head_name,
+        head_orig: stored.head_orig,
+        current_oid: stored.current_oid,
+        todo: stored.todo,
+        payload: stored.payload,
+    }))
+}
+
+/// Load the active `am` sequence row for an explicit worktree scope (`SAA-10`).
+/// Returns `Ok(None)` when no sequence is active or when the active row belongs
+/// to another recognized [`SequenceKind`].
+pub async fn load_am_for_scope(
+    scope: &crate::internal::worktree_scope::WorktreeScope,
+) -> Result<Option<AmSequenceState>, String> {
+    let Some(stored) = load_stored_in_scope(scope.storage_key()).await? else {
+        return Ok(None);
+    };
+    if stored.kind != "am" {
+        if SequenceKind::from_token(&stored.kind).is_none() {
+            return Err(format!("unknown sequence kind '{}'", stored.kind));
+        }
+        return Ok(None);
+    }
+    Ok(Some(AmSequenceState {
         head_name: stored.head_name,
         head_orig: stored.head_orig,
         current_oid: stored.current_oid,

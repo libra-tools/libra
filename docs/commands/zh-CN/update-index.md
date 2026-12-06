@@ -46,11 +46,14 @@ payload。
 | `--force-remove` | 无论工作树文件是否存在都删除给定路径的索引条目；索引中不存在的路径为无操作，未合并路径的 stage 1–3 全部删除。优先于 `--add`/`--remove`。 | `libra update-index --force-remove old.txt` |
 | `--skip-worktree` | 为已跟踪路径设置 skip-worktree 位（index v3）：status/diff 忽略其工作树副本且不再暂存。未跟踪路径报 128。 | `libra update-index --skip-worktree s.txt` |
 | `--no-skip-worktree` | 清除 skip-worktree 位；无扩展标志时 index 回到 v2。 | `libra update-index --no-skip-worktree s.txt` |
+| `--assume-unchanged` | 为已跟踪 stage-0 路径设置 assume-unchanged（`CE_VALID`）位，使 `status`/`diff`/`refresh`/工作树 `grep` 直接视作未变更（`PLM-05`）；未跟踪路径以 `Unable to mark file`（退出 128）失败。 | `libra update-index --assume-unchanged f.txt` |
+| `--no-assume-unchanged` | 清除已跟踪 stage-0 路径上的 assume-unchanged（`CE_VALID`）位（`PLM-05`）。 | `libra update-index --no-assume-unchanged f.txt` |
+| `--unresolve` | 从 resolve-undo 日志或活动合并/sequencer 状态恢复先前已解决路径的未合并冲突阶段（1/2/3；`PLM-05`）。 | `libra update-index --unresolve conflict.txt` |
 | `--add --remove` | 同时给出两项许可：存在的暂存、消失的移除。 | `libra update-index --add --remove a.txt gone.txt` |
 | `--cacheinfo <mode>,<object>,<path>` / `--cacheinfo <mode> <object> <path>` | 按对象 id 注册条目，支持逗号形式与旧式三参数形式（可重复；`--cacheinfo=<值>` 以 129 拒绝）。 | `libra update-index --add --cacheinfo 100644 <oid> dir/f.txt` |
 | `--again [<pathspec>...]` | 重新暂存与 `HEAD` 不同的 stage-0 索引条目（无 `HEAD` 时全部 stage-0）；消费其后全部参数作为 pathspec（无参数时默认当前目录）；`--again=<值>` 退出 129；`--remove` 仅删除缺失文件；不应用 `--chmod`；`HEAD` 仅本地读取并 fail-closed。 | `libra update-index --remove --again` |
-| `--refresh` | 对照工作树重新 stat index：仅 stat 漂移的条目静默刷新；内容已修改或文件缺失的条目输出 `<path>: needs update` 并退出 1；未合并条目输出 `<path>: needs merge`。`-q`（抑制输出与退出码）、`--ignore-missing`、`--unmerged` 必须位于 `--refresh` 之前。 | `libra update-index --refresh` |
-| `--really-refresh` | 与 `--refresh` 相同（Libra 无 assume-unchanged 位）。 | `libra update-index --really-refresh` |
+| `--refresh` | 对照工作树重新 stat index：仅 stat 漂移的条目静默刷新；带 `CE_VALID`（assume-unchanged）位的条目会被跳过且保留标志；内容已修改或文件缺失的条目输出 `<path>: needs update` 并退出 1；未合并条目输出 `<path>: needs merge`。`-q`（抑制输出与退出码）、`--ignore-missing`、`--unmerged` 必须位于 `--refresh` 之前。 | `libra update-index --refresh` |
+| `--really-refresh` | 与 `--refresh` 类似，但会对带 `CE_VALID`（assume-unchanged）位的条目重新核对工作树，存在差异时清除该位并报告 `needs update`（`PLM-05`）。 | `libra update-index --really-refresh` |
 | `--chmod=(+\|-)-x` | 对随后（直至被覆盖）的位置路径与 `--stdin` 路径翻转可执行位；不触碰工作树文件。 | `libra update-index --chmod=+x a.sh` |
 | `--info-only` | 记录对象 id，但暂存路径不写入 blob。 | `libra update-index --add --info-only new.txt` |
 | `--verbose` | 在 stdout 逐条报告动作：`add '<path>'`（含 `--cacheinfo` 条目，按命令行顺序仅作用于其后的操作）、`remove '<path>'`、`chmod +x '<path>'` / `chmod -x '<path>'`（`--json`、`--machine` 与 `-q` 下静默）。 | `libra update-index --add --verbose a.txt` |
@@ -129,9 +132,8 @@ libra update-index --index-file=scratch.idx --force-remove -- file
 | 重新暂存与 HEAD 不同的条目 | `libra update-index [--remove] --again [<pathspec>...]` | `git update-index [--remove] --again [<pathspec>...]` |
 
 不支持 / 未公开：
-- `--assume-unchanged`/`--no-assume-unchanged`：不支持（`DEFER-UX-01`；与 #637 之前的遗留 `CE_VALID` 位冲突且需跨 `status`/`diff`/`add`/`commit`/`grep`/`refresh` 统一生效语义）。
-- `--unresolve`：不支持（`DEFER-UX-02`；Libra 不持久化 Git resolve-undo 索引扩展）。
-- `-g`（`--again` 短名）：不支持（`DEFER-UX-03`；请使用 `--again`）。
+- `-g`（`--again` 短名）：不支持（请使用 `--again`）。
+- Wave AD（`PLM-05` / `#540`）已交付 `--assume-unchanged`/`--no-assume-unchanged`（`CE_VALID` 端到端贯通 `update-index`/`refresh`/`ls-files`/`grep`/`status`/`diff`）、`--really-refresh` 与 `--unresolve`（关闭 `DEFER-UX-03..09`）。
 
 与 Git 的已知差异：
 - 通过位置路径、`--stdin` 或 `--info-only` 重新暂存会清除 intent-to-add 位（与 Git 一致）；但 `--cacheinfo` 当前仍继承已有条目的扩展标志（`skip-worktree`、`intent-to-add`）并保留高阶段，而不像 Git 那样清除它们（延后项 `DEFER-UX-04`）。

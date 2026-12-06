@@ -7,7 +7,7 @@ patch 文本。这是 `git mailinfo` 的小型、可脚本化子集，并与 `li
 ## 用法
 
 ```text
-libra mailinfo [--quoted-cr=strip] <MSG> <PATCH> < mail
+libra mailinfo [--quoted-cr=<nowarn|warn|strip>] <MSG> <PATCH> < mail
 ```
 
 `MSG` 和 `PATCH` 是输出文件路径；邮件固定从 stdin 读取，因此命令可以在
@@ -46,7 +46,7 @@ Git 默认 `warn` 的有意兼容差异，见 `DEFER-AM-01`）。
 
 | 选项 | 含义 |
 |---|---|
-| `--quoted-cr=strip` | 删除 `quoted-printable`/`base64` 解码后行尾 CRLF 中的 CR，保留 LF 与行内独立 CR（覆盖 `mailinfo.quotedCr`；其他显式值 fail-closed；未设置时原样保留且不告警）。 |
+| `--quoted-cr=<action>` | 控制 `quoted-printable`/`base64` 解码后行尾 CRLF 的处理方式：`nowarn`（静默保留）、`warn`（保留并向 stderr 告警）或 `strip`（删除行尾 CR，保留 LF 与行内独立 CR）；覆盖 `mailinfo.quotedCr`，非法值 fail-closed（`SAA-01`）。 |
 | `--quiet` | 写入 `MSG`/`PATCH`，不在 stdout 输出 metadata。 |
 | `--json` / `--machine` | 在标准 JSON envelope 中输出 metadata、目标路径和字节数；仍会写文件。 |
 

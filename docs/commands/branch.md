@@ -367,3 +367,8 @@ listed in refname order; the current branch is marked but not moved
 > `gitdir: <dir>` pointer file (created by `libra clone --separate-git-dir`), this
 > command resolves the real metadata directory and reads `<dir>/libra.db` and
 > `<dir>/objects` instead of `<worktree>/.libra`.
+
+## Wave AD Notes (`RBT-08`, `RBT-11`)
+
+- `@{-1}` (previous branch shorthand) expands to the recorded previous branch name even after that branch has been deleted across `--edit-description`, branch creation, `-f`, `-m`, and `-c` (`RBT-08`).
+- `refs/heads/*` symbolic references are enumerated in branch listings, `--format`, `--sort`, `-v`, and `-vv` (`t3203#32/#33`; `RBT-11`).

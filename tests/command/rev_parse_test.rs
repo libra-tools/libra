@@ -5132,3 +5132,500 @@ fn push_detached_head() {
         "AC2 main@{{push}} on detached HEAD must resolve to origin/main"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PLM-10 (#947): `rev-parse --show-ref-format` (dual-backend) and
+// `--all`/`--exclude`/`--exclude-hidden`/`--branches`/`--tags`/`--remotes`/
+// `--glob`/`--not` (TC-3457, TC-3458).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plm10_show_ref_format_and_object_format_from_subdir_and_dash_c() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let sub = p.join("nested").join("dir");
+    std::fs::create_dir_all(&sub).expect("mkdir nested/dir");
+
+    let expected_ref_format = if cfg!(feature = "storage-redb") {
+        "redb"
+    } else {
+        "sqlite"
+    };
+
+    for flag in ["--show-ref-format", "--show-ref-storage-format"] {
+        // From repo root
+        let root_out = run_libra_command(&["rev-parse", flag], p);
+        assert_cli_success(&root_out, flag);
+        assert_eq!(
+            String::from_utf8_lossy(&root_out.stdout).trim(),
+            expected_ref_format,
+            "{flag} at repo root must report active backend"
+        );
+
+        // From nested subdir
+        let sub_out = run_libra_command(&["rev-parse", flag], &sub);
+        assert_cli_success(&sub_out, "subdir --show-ref-format");
+        assert_eq!(
+            String::from_utf8_lossy(&sub_out.stdout).trim(),
+            expected_ref_format
+        );
+
+        // Via `-C <repo>` from outside the repo
+        let outside = tempdir().expect("outside dir");
+        let dash_c = run_libra_command(
+            &["-C", p.to_str().unwrap(), "rev-parse", flag],
+            outside.path(),
+        );
+        assert_cli_success(&dash_c, "-C rev-parse --show-ref-format");
+        assert_eq!(
+            String::from_utf8_lossy(&dash_c.stdout).trim(),
+            expected_ref_format
+        );
+
+        // JSON mode
+        let json_out = run_libra_command(&["--json", "rev-parse", flag], p);
+        assert_cli_success(&json_out, "--json --show-ref-format");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&json_out.stdout).expect("valid JSON");
+        assert_eq!(parsed["data"]["ref_storage_format"], expected_ref_format);
+        assert_eq!(parsed["data"]["ref_format"], expected_ref_format);
+    }
+
+    // `--show-object-format` from subdir and via `-C`
+    let obj_sub = run_libra_command(&["rev-parse", "--show-object-format"], &sub);
+    assert_cli_success(&obj_sub, "subdir --show-object-format");
+    assert_eq!(String::from_utf8_lossy(&obj_sub.stdout).trim(), "sha1");
+
+    let outside = tempdir().expect("outside dir");
+    let obj_c = run_libra_command(
+        &[
+            "-C",
+            p.to_str().unwrap(),
+            "rev-parse",
+            "--show-object-format",
+        ],
+        outside.path(),
+    );
+    assert_cli_success(&obj_c, "-C --show-object-format");
+    assert_eq!(String::from_utf8_lossy(&obj_c.stdout).trim(), "sha1");
+}
+
+#[test]
+fn plm10_tc3457_tc3458_all_exclude_branches_tags_remotes_glob_and_not() {
+    let origin = create_committed_repo_via_cli();
+    let op = origin.path();
+    std::fs::write(op.join("remote.txt"), "remote\n").expect("write remote.txt");
+    assert_cli_success(&run_libra_command(&["add", "remote.txt"], op), "add remote");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "remote commit", "--no-verify"], op),
+        "commit remote",
+    );
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(&run_libra_command(&["branch", "feat"], p), "branch feat");
+    assert_cli_success(&run_libra_command(&["tag", "v1"], p), "tag v1");
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", op.to_str().unwrap()], p),
+        "remote add origin",
+    );
+    assert_cli_success(&run_libra_command(&["fetch", "origin"], p), "fetch origin");
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/notes/commits", &head_oid], p),
+        "update-ref refs/notes/commits",
+    );
+
+    let lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("rev-parse {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // `--symbolic-full-name --all` lists all `refs/*` (and never `HEAD`).
+    let all_refs = lines(&["rev-parse", "--symbolic-full-name", "--all"]);
+    assert_eq!(
+        all_refs,
+        vec![
+            "refs/heads/feat",
+            "refs/heads/main",
+            "refs/notes/commits",
+            "refs/remotes/origin/main",
+            "refs/tags/v1",
+        ]
+    );
+
+    // TC-3457/TC-3458: `--exclude=refs/remotes/* --all` drops remote refs only.
+    let no_remotes = lines(&[
+        "rev-parse",
+        "--symbolic-full-name",
+        "--exclude=refs/remotes/*",
+        "--all",
+    ]);
+    assert_eq!(
+        no_remotes,
+        vec![
+            "refs/heads/feat",
+            "refs/heads/main",
+            "refs/notes/commits",
+            "refs/tags/v1",
+        ]
+    );
+
+    // Positional scoping: `--exclude` applies ONLY to the immediately following
+    // `--all`, and resets before `--remotes`.
+    let scoped = lines(&[
+        "rev-parse",
+        "--symbolic-full-name",
+        "--exclude=refs/remotes/*",
+        "--all",
+        "--remotes",
+    ]);
+    assert_eq!(
+        scoped,
+        vec![
+            "refs/heads/feat",
+            "refs/heads/main",
+            "refs/notes/commits",
+            "refs/tags/v1",
+            "refs/remotes/origin/main",
+        ]
+    );
+
+    // `--exclude` matches short branch name under `--branches`.
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude=feat",
+            "--branches",
+        ]),
+        vec!["refs/heads/main"]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--branches=m*"]),
+        vec!["refs/heads/main"]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--tags"]),
+        vec!["refs/tags/v1"]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--glob=heads/*"]),
+        vec!["refs/heads/feat", "refs/heads/main"]
+    );
+
+    // `--not` toggles `^` prefix for subsequent entries.
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--not",
+            "--symbolic-full-name",
+            "--branches=m*"
+        ]),
+        vec!["^refs/heads/main"]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--branches=m*", "--not", "HEAD"]),
+        vec![head_oid.clone(), format!("^{head_oid}")]
+    );
+
+    // `--revs-only --exclude=refs/remotes/* --all` resolves all non-remote OIDs.
+    let revs_only = lines(&[
+        "rev-parse",
+        "--revs-only",
+        "--exclude=refs/remotes/*",
+        "--all",
+    ]);
+    assert_eq!(revs_only.len(), 4);
+    assert!(revs_only.iter().all(|oid| oid == &head_oid));
+
+    // Detached HEAD still does not appear in `--all`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &head_oid], p),
+        "detach HEAD",
+    );
+    let detached_all = lines(&["rev-parse", "--symbolic-full-name", "--all"]);
+    assert!(
+        !detached_all.iter().any(|r| r == "HEAD"),
+        "rev-parse --all must not include HEAD even when detached: {detached_all:?}"
+    );
+}
+
+#[test]
+fn plm10_exclude_hidden_sections_negation_and_validation() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "secret"], p),
+        "branch secret",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/notes/commits", &head_oid], p),
+        "update-ref refs/notes/commits",
+    );
+
+    // Configure cascaded transfer.hideRefs + section-specific hideRefs with negation.
+    assert_cli_success(
+        &run_libra_command(&["config", "--add", "transfer.hideRefs", "refs/notes"], p),
+        "set transfer.hideRefs",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--add", "fetch.hideRefs", "refs/heads/secret"],
+            p,
+        ),
+        "set fetch.hideRefs",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "--add",
+                "uploadpack.hideRefs",
+                "!refs/notes/commits",
+            ],
+            p,
+        ),
+        "set uploadpack.hideRefs negation",
+    );
+
+    let lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("rev-parse {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // fetch hides both refs/notes (from transfer) and refs/heads/secret (from fetch).
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude-hidden=fetch",
+            "--all",
+        ]),
+        vec!["refs/heads/main"]
+    );
+
+    // uploadpack inherits transfer.hideRefs=refs/notes, then unhides !refs/notes/commits.
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude-hidden=uploadpack",
+            "--all",
+        ]),
+        vec!["refs/heads/main", "refs/heads/secret", "refs/notes/commits"]
+    );
+
+    // receive inherits transfer.hideRefs=refs/notes.
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude-hidden=receive",
+            "--all",
+        ]),
+        vec!["refs/heads/main", "refs/heads/secret"]
+    );
+
+    // Invalid section fails with exit 128.
+    let bad = run_libra_command(&["rev-parse", "--exclude-hidden=bogus", "--all"], p);
+    assert_eq!(bad.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("unsupported section for hidden refs: bogus")
+    );
+
+    // Duplicate pending `--exclude-hidden=` fails with exit 128.
+    let dup = run_libra_command(
+        &[
+            "rev-parse",
+            "--exclude-hidden=fetch",
+            "--exclude-hidden=receive",
+            "--all",
+        ],
+        p,
+    );
+    assert_eq!(dup.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&dup.stderr).contains("--exclude-hidden= passed more than once")
+    );
+
+    // `--exclude-hidden` before `--branches` fails with exit 129.
+    let conflict = run_libra_command(&["rev-parse", "--exclude-hidden=fetch", "--branches"], p);
+    assert_eq!(conflict.status.code(), Some(129));
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr)
+            .contains("options '--exclude-hidden' and '--branches' cannot be used together")
+    );
+}
+
+#[test]
+fn plm10_symrefs_in_branches_tags_remotes_all_glob_and_exclude() {
+    let origin = create_committed_repo_via_cli();
+    let op = origin.path();
+    std::fs::write(op.join("remote.txt"), "remote\n").expect("write remote.txt");
+    assert_cli_success(&run_libra_command(&["add", "remote.txt"], op), "add remote");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "remote commit", "--no-verify"], op),
+        "commit remote",
+    );
+    let remote_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], op).stdout)
+        .trim()
+        .to_string();
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let main_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(&run_libra_command(&["tag", "v1"], p), "tag v1");
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", op.to_str().unwrap()], p),
+        "remote add origin",
+    );
+    assert_cli_success(&run_libra_command(&["fetch", "origin"], p), "fetch origin");
+
+    for (name, target) in [
+        ("refs/heads/b", "refs/heads/main"),
+        ("refs/heads/a", "refs/heads/b"),
+        ("refs/heads/to-remote", "refs/remotes/origin/main"),
+        ("refs/heads/dangling", "refs/heads/missing"),
+        ("refs/heads/cyc1", "refs/heads/cyc2"),
+        ("refs/heads/cyc2", "refs/heads/cyc1"),
+        ("refs/tags/tlink", "refs/tags/v1"),
+        ("refs/remotes/origin/rlink", "refs/remotes/origin/main"),
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["symbolic-ref", name, target], p),
+            &format!("symbolic-ref {name} -> {target}"),
+        );
+    }
+
+    let lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("rev-parse {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // `--branches` includes chained and cross-namespace symrefs, omitting dangling/cyclic.
+    assert_eq!(
+        lines(&["rev-parse", "--branches"]),
+        vec![
+            main_oid.clone(),
+            main_oid.clone(),
+            main_oid.clone(),
+            remote_oid.clone(),
+        ]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--branches"]),
+        vec![
+            "refs/heads/a",
+            "refs/heads/b",
+            "refs/heads/main",
+            "refs/heads/to-remote",
+        ]
+    );
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude=a",
+            "--branches"
+        ]),
+        vec!["refs/heads/b", "refs/heads/main", "refs/heads/to-remote"]
+    );
+
+    // `--tags` and `--remotes` include their scoped symbolic refs.
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--tags"]),
+        vec!["refs/tags/tlink", "refs/tags/v1"]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--remotes"]),
+        vec!["refs/remotes/origin/main", "refs/remotes/origin/rlink"]
+    );
+
+    // `--all` and `--glob=refs/heads/*` include resolved symrefs and honor `--exclude=refs/heads/a`.
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--all"]),
+        vec![
+            "refs/heads/a",
+            "refs/heads/b",
+            "refs/heads/main",
+            "refs/heads/to-remote",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/rlink",
+            "refs/tags/tlink",
+            "refs/tags/v1",
+        ]
+    );
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude=refs/heads/a",
+            "--all",
+        ]),
+        vec![
+            "refs/heads/b",
+            "refs/heads/main",
+            "refs/heads/to-remote",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/rlink",
+            "refs/tags/tlink",
+            "refs/tags/v1",
+        ]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--glob=refs/heads/*"]),
+        vec![
+            "refs/heads/a",
+            "refs/heads/b",
+            "refs/heads/main",
+            "refs/heads/to-remote",
+        ]
+    );
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude=refs/heads/a",
+            "--glob=refs/heads/*",
+        ]),
+        vec!["refs/heads/b", "refs/heads/main", "refs/heads/to-remote"]
+    );
+
+    // `--exclude-hidden` filters symbolic refs just like direct refs.
+    assert_cli_success(
+        &run_libra_command(&["config", "--add", "fetch.hideRefs", "refs/heads/a"], p),
+        "config fetch.hideRefs",
+    );
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude-hidden=fetch",
+            "--glob=refs/heads/*",
+        ]),
+        vec!["refs/heads/b", "refs/heads/main", "refs/heads/to-remote"]
+    );
+}

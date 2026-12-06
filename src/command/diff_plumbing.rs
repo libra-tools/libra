@@ -90,10 +90,18 @@ pub struct DiffTreeArgs {
     /// `--quiet`).
     #[clap(long)]
     pub quiet: bool,
-    /// Combined-diff spelling (accepted; combined merge rendering is
-    /// intentionally unsupported, see DEFER-DTR-01).
-    #[clap(short = 'c', long = "cc")]
+    /// Emit combined diff for merge commits (show changes relative to all parents).
+    #[clap(short = 'c')]
+    pub combined: bool,
+    /// Emit dense combined diff for merge commits (show changes relative to all parents).
+    #[clap(long = "cc")]
     pub cc: bool,
+    /// List original pathnames from all parents in combined raw output (requires `-c` or `--cc`).
+    #[clap(long = "combined-all-paths")]
+    pub combined_all_paths: bool,
+    /// Do not quote pathnames and use NUL bytes as record and field terminators.
+    #[clap(short = 'z', long = "null")]
+    pub null: bool,
     /// Write diff output to a specific file instead of stdout.
     #[clap(long, value_name = "FILENAME")]
     pub output: Option<String>,
@@ -119,6 +127,22 @@ pub struct DiffTreeArgs {
         allow_hyphen_values = false
     )]
     pub find_renames: Option<String>,
+    /// Detect copies as well as renames (`-C[<n>]` / `--find-copies[=<n>]`).
+    /// Repeatable: passing `-C` twice (`-C -C`) inspects unmodified files too.
+    #[clap(
+        short = 'C',
+        long = "find-copies",
+        value_name = "n",
+        num_args = 0..=1,
+        default_missing_value = "50",
+        allow_hyphen_values = false,
+        action = clap::ArgAction::Append
+    )]
+    pub find_copies: Vec<String>,
+    /// Inspect unmodified files as candidates for the source of a copy
+    /// (equivalent to passing `-C` twice).
+    #[clap(long = "find-copies-harder")]
+    pub find_copies_harder: bool,
     /// The "old" tree-ish, or the commit to diff against its first parent.
     #[clap(value_name = "TREE-A", required = false)]
     pub tree_a: Option<String>,
@@ -386,10 +410,44 @@ async fn run_via_diff(
     plumbing_quiet: bool,
     find_renames: Option<&str>,
 ) -> CliResult<()> {
+    run_via_diff_with_copies(
+        &mut argv,
+        output,
+        differences_exit_one,
+        stat_only,
+        plumbing_quiet,
+        find_renames,
+        &[],
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_via_diff_with_copies(
+    argv: &mut Vec<String>,
+    output: &OutputConfig,
+    differences_exit_one: bool,
+    stat_only: bool,
+    plumbing_quiet: bool,
+    find_renames: Option<&str>,
+    find_copies: &[String],
+    find_copies_harder: bool,
+) -> CliResult<()> {
     // `diff.renames` is porcelain-only in Git. Keep the shared engine's default
-    // rename detection out of plumbing unless `-M` / `--find-renames` was
-    // explicitly requested, and bypass invalid porcelain config.
-    if let Some(score) = find_renames {
+    // rename detection out of plumbing unless `-M` / `-C` / `--find-copies-harder`
+    // was explicitly requested, and bypass invalid porcelain config.
+    if find_copies_harder || !find_copies.is_empty() {
+        if find_copies_harder {
+            argv.insert(1, "--find-copies-harder".to_string());
+        }
+        for score in find_copies.iter().rev() {
+            argv.insert(1, format!("--find-copies={score}"));
+        }
+        if let Some(score) = find_renames {
+            argv.insert(1, format!("--find-renames={score}"));
+        }
+    } else if let Some(score) = find_renames {
         argv.insert(1, format!("--find-renames={score}"));
     } else {
         argv.insert(1, "--no-renames".to_string());
@@ -405,7 +463,7 @@ async fn run_via_diff(
     }
     // Invalid synthetic arguments are usage errors (`LBR-CLI-002`, exit 129).
     // Exit 128 stays reserved for "not inside a repository".
-    delegate_to_diff(argv, output, None).await
+    delegate_to_diff(std::mem::take(argv), output, None).await
 }
 
 /// Parse a synthetic diff argv and dispatch into the diff engine — the shared
@@ -549,20 +607,48 @@ pub async fn execute_tree_safe(mut args: DiffTreeArgs, output: &OutputConfig) ->
         Some(value) => Some(parse_diff_tree_header_format(value)?),
         None => None,
     };
+    if args.combined_all_paths && !(args.combined || args.cc) {
+        return Err(
+            CliError::fatal("--combined-all-paths makes no sense without -c or --cc")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
+        );
+    }
     if util::require_repo().is_err() {
         return Err(CliError::repo_not_found());
     }
     let tree_a = normalize_diff_tree_args(&mut args).await?;
+    let is_combined = args.combined || args.cc;
+    if args.tree_b.is_none() && is_combined {
+        let commit = resolve_commit(&tree_a).await?;
+        if commit.parent_commit_ids.len() >= 2 {
+            return execute_tree_combined_merge(args, commit, output, header_format.as_ref()).await;
+        }
+    }
+    let has_copies = !args.find_copies.is_empty() || args.find_copies_harder;
     let recursive = args.recurse || args.tree_entries || args.patch || args.stat;
-    if args.patch || args.stat || args.name_only || args.name_status {
-        return execute_tree_delegated(args, tree_a, recursive, output, header_format.as_ref())
-            .await;
+    if args.patch
+        || args.stat
+        || args.name_only
+        || args.name_status
+        || (!is_combined && recursive && !args.tree_entries && has_copies)
+    {
+        let force_raw = !(args.patch || args.stat || args.name_only || args.name_status);
+        return execute_tree_delegated(
+            args,
+            tree_a,
+            recursive,
+            force_raw,
+            output,
+            header_format.as_ref(),
+        )
+        .await;
     }
     execute_tree_raw(args, tree_a, recursive, output, header_format.as_ref()).await
 }
 
-/// Disambiguate bare `-M <tree-a> [<tree-b>]` from `-M<score> <tree-a> [<tree-b>]`
-/// and validate any explicit rename threshold before running the diff.
+/// Disambiguate bare `-M` / `-C` followed by `<tree-a> [<tree-b>]` from explicit
+/// `-M<score>` / `-C<score>` and validate any explicit rename/copy thresholds.
 async fn normalize_diff_tree_args(args: &mut DiffTreeArgs) -> CliResult<String> {
     if let Some(candidate) = args.find_renames.clone() {
         if args.tree_a.is_none() {
@@ -579,8 +665,29 @@ async fn normalize_diff_tree_args(args: &mut DiffTreeArgs) -> CliResult<String> 
             args.find_renames = Some("50".to_string());
         }
     }
+    if let Some(last_copy) = args.find_copies.last_mut() {
+        let candidate = last_copy.clone();
+        if args.tree_a.is_none() {
+            args.tree_a = Some(candidate);
+            *last_copy = "50".to_string();
+        } else if args.tree_b.is_none()
+            && !candidate.ends_with('%')
+            && (crate::command::diff::options::parse_rename_score(&candidate).is_err()
+                || resolve_tree_id(&candidate).await.is_ok())
+        {
+            let second = args.tree_a.take();
+            args.tree_a = Some(candidate);
+            args.tree_b = second;
+            *last_copy = "50".to_string();
+        }
+    }
     if let Some(raw) = args.find_renames.as_deref() {
         crate::command::diff::options::parse_rename_score(raw).map_err(CliError::from)?;
+    }
+    for raw in &args.find_copies {
+        crate::command::diff::options::parse_rename_score(raw)
+            .map_err(|_| crate::command::diff::DiffError::InvalidCopyScore(raw.clone()))
+            .map_err(CliError::from)?;
     }
     args.tree_a.clone().ok_or_else(|| {
         CliError::command_usage("the following required arguments were not provided:\n  <TREE-A>")
@@ -628,6 +735,7 @@ async fn execute_tree_delegated(
     args: DiffTreeArgs,
     tree_a: String,
     recursive: bool,
+    force_raw: bool,
     output: &OutputConfig,
     header_format: Option<&DiffTreeHeaderFormat>,
 ) -> CliResult<()> {
@@ -718,6 +826,12 @@ async fn execute_tree_delegated(
     if args.full_index {
         argv.push("--full-index".to_string());
     }
+    if args.null {
+        argv.push("-z".to_string());
+    }
+    if force_raw {
+        argv.push("--plumbing-raw".to_string());
+    }
 
     push_output_mode(
         &mut argv,
@@ -727,20 +841,22 @@ async fn execute_tree_delegated(
             stat: args.stat,
             no_patch: args.no_patch,
             quiet: args.quiet,
-            raw: args.raw,
+            raw: args.raw || force_raw,
             name_only: args.name_only,
             name_status: args.name_status,
             ..Default::default()
         },
     );
     push_paths(&mut argv, &args.paths);
-    run_via_diff(
-        argv,
+    run_via_diff_with_copies(
+        &mut argv,
         output,
         args.exit_code || args.quiet,
         false,
         args.quiet,
         args.find_renames.as_deref(),
+        &args.find_copies,
+        args.find_copies_harder,
     )
     .await
 }
@@ -847,6 +963,8 @@ fn raw_tree_record(
     path: &str,
     old: Option<(u32, git_internal::hash::ObjectHash)>,
     new: Option<(u32, git_internal::hash::ObjectHash)>,
+    null: bool,
+    quote_path: bool,
 ) -> Option<String> {
     use git_internal::hash::ObjectHash;
     let status = match (old, new) {
@@ -873,9 +991,16 @@ fn raw_tree_record(
         Some((mode, id)) => (format!("{mode:06o}"), id.to_string()),
         None => ("000000".to_string(), zero),
     };
-    Some(format!(
-        ":{old_mode} {new_mode} {old_id} {new_id} {status}\t{path}\n"
-    ))
+    if null {
+        Some(format!(
+            ":{old_mode} {new_mode} {old_id} {new_id} {status}\0{path}\0"
+        ))
+    } else {
+        let disp = crate::command::diff::render::quote_c_style_path(path, quote_path);
+        Some(format!(
+            ":{old_mode} {new_mode} {old_id} {new_id} {status}\t{disp}\n"
+        ))
+    }
 }
 
 fn raw_tree_rename_record(
@@ -884,11 +1009,1095 @@ fn raw_tree_rename_record(
     old: (u32, git_internal::hash::ObjectHash),
     new: (u32, git_internal::hash::ObjectHash),
     percent: u32,
+    null: bool,
+    quote_path: bool,
 ) -> String {
-    format!(
-        ":{:06o} {:06o} {} {} R{:03}\t{old_path}\t{new_path}\n",
-        old.0, new.0, old.1, new.1, percent
-    )
+    if null {
+        format!(
+            ":{:06o} {:06o} {} {} R{:03}\0{old_path}\0{new_path}\0",
+            old.0, new.0, old.1, new.1, percent
+        )
+    } else {
+        let old_disp = crate::command::diff::render::quote_c_style_path(old_path, quote_path);
+        let new_disp = crate::command::diff::render::quote_c_style_path(new_path, quote_path);
+        format!(
+            ":{:06o} {:06o} {} {} R{:03}\t{old_disp}\t{new_disp}\n",
+            old.0, new.0, old.1, new.1, percent
+        )
+    }
+}
+
+struct CombinedMergeParentEntry {
+    entry: Option<(u32, git_internal::hash::ObjectHash)>,
+    status: char,
+    old_path: Option<String>,
+}
+
+struct CombinedMergeItem {
+    path: String,
+    merged_entry: Option<(u32, git_internal::hash::ObjectHash)>,
+    parents: Vec<CombinedMergeParentEntry>,
+}
+
+fn render_combined_merge_raw_record(
+    merged_path: &str,
+    merged_entry: Option<(u32, git_internal::hash::ObjectHash)>,
+    parents: &[CombinedMergeParentEntry],
+    combined_all_paths: bool,
+    null: bool,
+    quote_path: bool,
+) -> String {
+    use std::fmt::Write as _;
+
+    use git_internal::hash::ObjectHash;
+
+    let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
+    let mut out = ":".repeat(parents.len());
+    for parent in parents {
+        match parent.entry {
+            Some((mode, _)) => {
+                let _ = write!(out, "{mode:06o} ");
+            }
+            None => out.push_str("000000 "),
+        }
+    }
+    match merged_entry {
+        Some((mode, _)) => {
+            let _ = write!(out, "{mode:06o} ");
+        }
+        None => out.push_str("000000 "),
+    }
+    for parent in parents {
+        match parent.entry {
+            Some((_, oid)) => {
+                let _ = write!(out, "{oid} ");
+            }
+            None => {
+                out.push_str(&zero);
+                out.push(' ');
+            }
+        }
+    }
+    match merged_entry {
+        Some((_, oid)) => {
+            let _ = write!(out, "{oid} ");
+        }
+        None => {
+            out.push_str(&zero);
+            out.push(' ');
+        }
+    }
+    for parent in parents {
+        out.push(parent.status);
+    }
+    if null {
+        out.push('\0');
+        if combined_all_paths {
+            for parent in parents {
+                out.push_str(parent.old_path.as_deref().unwrap_or(merged_path));
+                out.push('\0');
+            }
+        }
+        out.push_str(merged_path);
+        out.push('\0');
+    } else {
+        if combined_all_paths {
+            for parent in parents {
+                out.push('\t');
+                out.push_str(&crate::command::diff::render::quote_c_style_path(
+                    parent.old_path.as_deref().unwrap_or(merged_path),
+                    quote_path,
+                ));
+            }
+        }
+        out.push('\t');
+        out.push_str(&crate::command::diff::render::quote_c_style_path(
+            merged_path,
+            quote_path,
+        ));
+        out.push('\n');
+    }
+    out
+}
+
+fn render_combined_merge_name_only(
+    items: &[CombinedMergeItem],
+    null: bool,
+    quote_path: bool,
+) -> String {
+    let mut out = String::new();
+    for item in items {
+        if null {
+            out.push_str(&item.path);
+            out.push('\0');
+        } else {
+            out.push_str(&crate::command::diff::render::quote_c_style_path(
+                &item.path, quote_path,
+            ));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn render_combined_merge_name_status(
+    items: &[CombinedMergeItem],
+    combined_all_paths: bool,
+    null: bool,
+    quote_path: bool,
+) -> String {
+    let mut out = String::new();
+    for item in items {
+        for parent in &item.parents {
+            out.push(parent.status);
+        }
+        if null {
+            out.push('\0');
+            if combined_all_paths {
+                for parent in &item.parents {
+                    out.push_str(parent.old_path.as_deref().unwrap_or(&item.path));
+                    out.push('\0');
+                }
+            }
+            out.push_str(&item.path);
+            out.push('\0');
+        } else {
+            if combined_all_paths {
+                for parent in &item.parents {
+                    out.push('\t');
+                    out.push_str(&crate::command::diff::render::quote_c_style_path(
+                        parent.old_path.as_deref().unwrap_or(&item.path),
+                        quote_path,
+                    ));
+                }
+            }
+            out.push('\t');
+            out.push_str(&crate::command::diff::render::quote_c_style_path(
+                &item.path, quote_path,
+            ));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn load_entry_blob_bytes(
+    entry: Option<(u32, git_internal::hash::ObjectHash)>,
+) -> CliResult<Vec<u8>> {
+    let Some((mode, oid)) = entry else {
+        return Ok(Vec::new());
+    };
+    if mode == 0o160000 {
+        return Ok(format!("Subproject commit {oid}\n").into_bytes());
+    }
+    if mode == 0o040000 {
+        return Ok(Vec::new());
+    }
+    crate::command::diff::load_repo_blob_content(&oid)
+        .map_err(|err| CliError::from(err).with_exit_code(128))
+}
+
+fn compute_first_parent_diff_output(
+    old_entries: &std::collections::BTreeMap<String, (u32, git_internal::hash::ObjectHash)>,
+    new_entries: &std::collections::BTreeMap<String, (u32, git_internal::hash::ObjectHash)>,
+    renames: &RawTreeRenames,
+    path_specs: Option<&PathspecSet>,
+    old_ref: String,
+    new_ref: String,
+) -> CliResult<crate::command::diff::DiffOutput> {
+    use std::collections::BTreeSet;
+
+    use crate::command::diff::{
+        DiffAlgorithm, DiffFileStat, DiffOutput, compute_unified_hunks, count_body_changes,
+    };
+
+    let mut files = Vec::new();
+    let mut total_insertions = 0usize;
+    let mut total_deletions = 0usize;
+
+    let names: BTreeSet<&String> = old_entries.keys().chain(new_entries.keys()).collect();
+    for name in names {
+        if renames.consumed_old.contains(name) {
+            continue;
+        }
+        let (old_entry, new_entry, status, rename_from, similarity) =
+            if let Some((old_path, percent)) = renames.by_new.get(name) {
+                if let Some(specs) = path_specs
+                    && !specs.matches_path(name)
+                    && !specs.matches_path(old_path)
+                {
+                    continue;
+                }
+                (
+                    old_entries.get(old_path).copied(),
+                    new_entries.get(name).copied(),
+                    "renamed",
+                    Some(old_path.clone()),
+                    Some(*percent),
+                )
+            } else {
+                if let Some(specs) = path_specs
+                    && !specs.matches_path(name)
+                {
+                    continue;
+                }
+                let old_e = old_entries.get(name).copied();
+                let new_e = new_entries.get(name).copied();
+                if old_e == new_e {
+                    continue;
+                }
+                let st = match (old_e, new_e) {
+                    (None, Some(_)) => "added",
+                    (Some(_), None) => "deleted",
+                    _ => "modified",
+                };
+                (old_e, new_e, st, None, None)
+            };
+
+        // Subtree entries (`-t`) do not contribute to diffstat.
+        if old_entry.is_some_and(|(m, _)| m == 0o040000)
+            || new_entry.is_some_and(|(m, _)| m == 0o040000)
+        {
+            continue;
+        }
+
+        let old_bytes = load_entry_blob_bytes(old_entry)?;
+        let new_bytes = load_entry_blob_bytes(new_entry)?;
+        let is_binary_bytes = |b: &[u8]| b.contains(&0) || std::str::from_utf8(b).is_err();
+        let is_binary = is_binary_bytes(&old_bytes) || is_binary_bytes(&new_bytes);
+
+        let (insertions, deletions, binary_sizes) = if is_binary {
+            (0, 0, Some((old_bytes.len() as u64, new_bytes.len() as u64)))
+        } else if old_bytes != new_bytes {
+            let old_text = String::from_utf8_lossy(&old_bytes);
+            let new_text = String::from_utf8_lossy(&new_bytes);
+            let hunks = compute_unified_hunks(&old_text, &new_text, 3, &DiffAlgorithm::Myers);
+            let (ins, del) = count_body_changes(&hunks);
+            (ins, del, None)
+        } else {
+            (0, 0, None)
+        };
+
+        total_insertions += insertions;
+        total_deletions += deletions;
+        files.push(DiffFileStat::from_plumbing_pair(
+            name.clone(),
+            status.to_string(),
+            insertions,
+            deletions,
+            String::new(),
+            rename_from,
+            similarity,
+            None,
+            binary_sizes,
+            old_entry.map(|(_, h)| h),
+            new_entry.map(|(_, h)| h),
+            old_entry.map(|(m, _)| m),
+            new_entry.map(|(m, _)| m),
+            false,
+        ));
+    }
+
+    let files_changed = files.len();
+    Ok(DiffOutput {
+        old_ref,
+        new_ref,
+        files,
+        total_insertions,
+        total_deletions,
+        files_changed,
+        files_omitted: 0,
+        external_diff_applied: false,
+        binary_patch: false,
+    })
+}
+
+struct RenderedCombinedPatchFile {
+    patch: String,
+    insertions: usize,
+    deletions: usize,
+    binary: Option<(u64, u64)>,
+}
+
+/// Render one file's combined patch (`diff --combined` / `diff --cc`), returning
+/// `Ok(None)` when `--cc` dense filtering omits all hunks of the file.
+fn render_combined_merge_patch_file(
+    item: &CombinedMergeItem,
+    dense: bool,
+    full_index: bool,
+    combined_all_paths: bool,
+    quote_path: bool,
+) -> CliResult<Option<RenderedCombinedPatchFile>> {
+    use std::fmt::Write as _;
+
+    use git_internal::hash::ObjectHash;
+    use similar::{Algorithm, DiffOp, TextDiff};
+
+    use crate::command::diff::render::{quote_c_style_path, quote_c_style_prefixed_path};
+
+    // Subtree entries (`-t`) are raw-only metadata and do not render patches.
+    if item.merged_entry.is_some_and(|(m, _)| m == 0o040000)
+        || item
+            .parents
+            .iter()
+            .any(|p| p.entry.is_some_and(|(m, _)| m == 0o040000))
+    {
+        return Ok(None);
+    }
+
+    let num_parents = item.parents.len();
+    let merged_bytes = load_entry_blob_bytes(item.merged_entry)?;
+    let mut parent_bytes: Vec<Vec<u8>> = Vec::with_capacity(num_parents);
+    for parent in &item.parents {
+        parent_bytes.push(load_entry_blob_bytes(parent.entry)?);
+    }
+
+    let format_oid = |entry: Option<(u32, ObjectHash)>| -> String {
+        match entry {
+            Some((_, oid)) => {
+                let full = oid.to_string();
+                if full_index {
+                    full
+                } else {
+                    full.get(..7).unwrap_or(&full).to_string()
+                }
+            }
+            None => {
+                if full_index {
+                    ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string()
+                } else {
+                    "0000000".to_string()
+                }
+            }
+        }
+    };
+
+    let header_tag = if dense {
+        "diff --cc"
+    } else {
+        "diff --combined"
+    };
+    let q_path = quote_c_style_path(&item.path, quote_path);
+    let parent_oids_csv = item
+        .parents
+        .iter()
+        .map(|p| format_oid(p.entry))
+        .collect::<Vec<_>>()
+        .join(",");
+    let merged_oid_str = format_oid(item.merged_entry);
+
+    let all_parents_absent = item.parents.iter().all(|p| p.entry.is_none());
+    let merged_mode = item.merged_entry.map(|(m, _)| m);
+    let format_parent_modes = || -> String {
+        item.parents
+            .iter()
+            .map(|p| {
+                p.entry
+                    .map_or_else(|| "000000".to_string(), |(m, _)| format!("{m:06o}"))
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let (mode_line, has_mode_change) = match merged_mode {
+        Some(rm) if all_parents_absent => (Some(format!("new file mode {rm:06o}\n")), true),
+        None => (
+            Some(format!("deleted file mode {}\n", format_parent_modes())),
+            true,
+        ),
+        Some(rm)
+            if item
+                .parents
+                .iter()
+                .any(|p| p.entry.map(|(m, _)| m) != Some(rm)) =>
+        {
+            (
+                Some(format!("mode {}..{rm:06o}\n", format_parent_modes())),
+                true,
+            )
+        }
+        _ => (None, false),
+    };
+
+    let is_binary = merged_bytes.contains(&0) || parent_bytes.iter().any(|b| b.contains(&0));
+    if is_binary {
+        let mut patch =
+            format!("{header_tag} {q_path}\nindex {parent_oids_csv}..{merged_oid_str}\n");
+        if let Some(ml) = &mode_line {
+            patch.push_str(ml);
+        }
+        patch.push_str("Binary files differ\n");
+        let old_len = parent_bytes.first().map_or(0, |b| b.len() as u64);
+        return Ok(Some(RenderedCombinedPatchFile {
+            patch,
+            insertions: 0,
+            deletions: 0,
+            binary: Some((old_len, merged_bytes.len() as u64)),
+        }));
+    }
+
+    let merged_text = String::from_utf8_lossy(&merged_bytes);
+    let merged_lines: Vec<&str> = merged_text.lines().collect();
+    let parent_texts: Vec<std::borrow::Cow<'_, str>> = parent_bytes
+        .iter()
+        .map(|b| String::from_utf8_lossy(b))
+        .collect();
+    let parent_lines: Vec<Vec<&str>> = parent_texts.iter().map(|t| t.lines().collect()).collect();
+
+    let mut matched: Vec<Vec<bool>> = Vec::with_capacity(num_parents);
+    let mut pending: Vec<Vec<(usize, &str)>> = Vec::with_capacity(num_parents);
+    for p_lines in &parent_lines {
+        let diff = TextDiff::configure()
+            .algorithm(Algorithm::Myers)
+            .diff_slices(p_lines, &merged_lines);
+        let mut p_matched = vec![false; merged_lines.len()];
+        let mut p_pending: Vec<(usize, &str)> = Vec::new();
+        for op in diff.ops() {
+            match *op {
+                DiffOp::Equal { new_index, len, .. } => {
+                    for slot in p_matched.iter_mut().skip(new_index).take(len) {
+                        *slot = true;
+                    }
+                }
+                DiffOp::Delete {
+                    old_index,
+                    old_len,
+                    new_index,
+                }
+                | DiffOp::Replace {
+                    old_index,
+                    old_len,
+                    new_index,
+                    ..
+                } => {
+                    for line in p_lines.iter().skip(old_index).take(old_len) {
+                        p_pending.push((new_index, *line));
+                    }
+                }
+                DiffOp::Insert { .. } => {}
+            }
+        }
+        matched.push(p_matched);
+        pending.push(p_pending);
+    }
+
+    const CONTEXT: usize = 3;
+    let m_len_total = merged_lines.len();
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+    for m_idx in 0..m_len_total {
+        if matched.iter().any(|pm| !pm[m_idx]) {
+            intervals.push((
+                m_idx.saturating_sub(CONTEXT),
+                (m_idx + CONTEXT + 1).min(m_len_total),
+            ));
+        }
+    }
+    for p_pend in &pending {
+        for &(slot, _) in p_pend {
+            intervals.push((
+                slot.saturating_sub(CONTEXT),
+                (slot + CONTEXT).min(m_len_total),
+            ));
+        }
+    }
+    intervals.sort_unstable();
+    let mut regions: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in intervals {
+        match regions.last_mut() {
+            Some((_, prev_end)) if start <= *prev_end => {
+                *prev_end = (*prev_end).max(end);
+            }
+            _ => regions.push((start, end)),
+        }
+    }
+
+    let at_markers = "@".repeat(num_parents + 1);
+    let mut all_hunks = String::new();
+    let mut total_ins = 0usize;
+    let mut total_del = 0usize;
+
+    for (region_start, region_end) in regions {
+        let mut col_changed = vec![false; num_parents];
+        let mut hunk_body = String::new();
+        let mut hunk_ins = 0usize;
+        let mut hunk_del = 0usize;
+
+        let emit_slot_deletions = |slot: usize,
+                                   hunk_body: &mut String,
+                                   col_changed: &mut [bool],
+                                   hunk_del: &mut usize| {
+            let mut removed: Vec<(&str, Vec<usize>)> = Vec::new();
+            for (p_idx, p_pend) in pending.iter().enumerate() {
+                for &(s, line) in p_pend {
+                    if s == slot {
+                        if let Some((_, cols)) = removed
+                            .iter_mut()
+                            .find(|(text, cols)| *text == line && !cols.contains(&p_idx))
+                        {
+                            cols.push(p_idx);
+                        } else {
+                            removed.push((line, vec![p_idx]));
+                        }
+                    }
+                }
+            }
+            for (line, cols) in removed {
+                for (p_idx, changed_flag) in col_changed.iter_mut().enumerate() {
+                    if cols.contains(&p_idx) {
+                        hunk_body.push('-');
+                        *changed_flag = true;
+                    } else {
+                        hunk_body.push(' ');
+                    }
+                }
+                hunk_body.push_str(line);
+                hunk_body.push('\n');
+                *hunk_del += 1;
+            }
+        };
+
+        for (m_idx, &merged_line) in merged_lines
+            .iter()
+            .enumerate()
+            .take(region_end)
+            .skip(region_start)
+        {
+            emit_slot_deletions(m_idx, &mut hunk_body, &mut col_changed, &mut hunk_del);
+            let mut line_added = false;
+            for (p_idx, p_matched) in matched.iter().enumerate() {
+                if p_matched[m_idx] {
+                    hunk_body.push(' ');
+                } else {
+                    hunk_body.push('+');
+                    col_changed[p_idx] = true;
+                    line_added = true;
+                }
+            }
+            hunk_body.push_str(merged_line);
+            hunk_body.push('\n');
+            if line_added {
+                hunk_ins += 1;
+            }
+        }
+        if region_end == m_len_total {
+            emit_slot_deletions(m_len_total, &mut hunk_body, &mut col_changed, &mut hunk_del);
+        }
+
+        // Dense combined (`--cc`) suppresses any hunk where at least one parent
+        // matches the merge result verbatim (i.e. has zero +/- changes in its column).
+        if dense && !col_changed.iter().all(|&c| c) {
+            continue;
+        }
+
+        let mut ranges = String::new();
+        for p_idx in 0..num_parents {
+            let matched_before = matched[p_idx][..region_start]
+                .iter()
+                .filter(|&&v| v)
+                .count();
+            let pending_before = pending[p_idx]
+                .iter()
+                .filter(|&&(slot, _)| slot < region_start)
+                .count();
+            let matched_inside = matched[p_idx][region_start..region_end]
+                .iter()
+                .filter(|&&v| v)
+                .count();
+            let pending_inside = pending[p_idx]
+                .iter()
+                .filter(|&&(slot, _)| {
+                    (slot >= region_start && slot < region_end)
+                        || (region_end == m_len_total && slot == m_len_total)
+                })
+                .count();
+            let p_start = matched_before + pending_before + 1;
+            let p_len = matched_inside + pending_inside;
+            let _ = write!(ranges, "-{p_start},{p_len} ");
+        }
+        let m_len = region_end - region_start;
+        let m_start = if m_len == 0 { 1 } else { region_start + 1 };
+        let _ = writeln!(
+            all_hunks,
+            "{at_markers} {ranges}+{m_start},{m_len} {at_markers}"
+        );
+        all_hunks.push_str(&hunk_body);
+        total_ins += hunk_ins;
+        total_del += hunk_del;
+    }
+
+    if all_hunks.is_empty() && !has_mode_change {
+        if dense {
+            return Ok(None);
+        }
+        // Under `-c`, if blob contents had identical line text and no mode change,
+        // still avoid emitting an empty meaningless hunk unless blobs actually differ.
+        if parent_bytes.iter().all(|pb| *pb == merged_bytes) {
+            return Ok(None);
+        }
+    }
+
+    let mut patch = format!("{header_tag} {q_path}\nindex {parent_oids_csv}..{merged_oid_str}\n");
+    if let Some(ml) = &mode_line {
+        patch.push_str(ml);
+    }
+    let show_file_headers =
+        !all_hunks.is_empty() || (has_mode_change && !all_parents_absent && merged_mode.is_some());
+    if show_file_headers {
+        if combined_all_paths {
+            for parent in &item.parents {
+                if parent.entry.is_none() {
+                    patch.push_str("--- /dev/null\n");
+                } else {
+                    let src = parent.old_path.as_deref().unwrap_or(&item.path);
+                    let _ = writeln!(
+                        patch,
+                        "--- {}",
+                        quote_c_style_prefixed_path("a/", src, quote_path)
+                    );
+                }
+            }
+        } else if all_parents_absent {
+            patch.push_str("--- /dev/null\n");
+        } else {
+            let _ = writeln!(
+                patch,
+                "--- {}",
+                quote_c_style_prefixed_path("a/", &item.path, quote_path)
+            );
+        }
+        if item.merged_entry.is_none() {
+            patch.push_str("+++ /dev/null\n");
+        } else {
+            let _ = writeln!(
+                patch,
+                "+++ {}",
+                quote_c_style_prefixed_path("b/", &item.path, quote_path)
+            );
+        }
+    }
+    patch.push_str(&all_hunks);
+
+    Ok(Some(RenderedCombinedPatchFile {
+        patch,
+        insertions: total_ins,
+        deletions: total_del,
+        binary: None,
+    }))
+}
+
+/// Execute `diff-tree -c` / `--cc` on a multi-parent merge commit across all
+/// supported plumbing output modes (`--raw`, `-p`, `--stat`, `--name-only`,
+/// `--name-status`, `--no-patch`, `-z`, `--combined-all-paths`, `--full-index`,
+/// `--no-commit-id`, `--pretty`/`--format`, `--output`, `--exit-code`,
+/// `--quiet`, and `--json`).
+async fn execute_tree_combined_merge(
+    args: DiffTreeArgs,
+    commit: Commit,
+    output: &OutputConfig,
+    header_format: Option<&DiffTreeHeaderFormat>,
+) -> CliResult<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::command::diff::{CombinedParentMeta, DiffError, DiffFileStat, DiffOutput};
+
+    let path_specs = if args.paths.is_empty() {
+        None
+    } else {
+        let workdir = util::working_dir();
+        let current_dir = std::env::current_dir().map_err(|error| {
+            CliError::fatal(format!("failed to resolve current directory: {error}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        PathspecSet::from_workdir(&args.paths, &current_dir, &workdir)
+            .map(Some)
+            .map_err(|error| CliError::command_usage(format!("invalid pathspec: {error}")))?
+    };
+
+    let mut parent_trees = Vec::with_capacity(commit.parent_commit_ids.len());
+    let mut parent_refs = Vec::with_capacity(commit.parent_commit_ids.len());
+    for parent in &commit.parent_commit_ids {
+        let parent_commit = crate::command::load_object::<Commit>(parent).map_err(|error| {
+            CliError::from(DiffError::ObjectLoad {
+                kind: "commit",
+                object_id: parent.to_string(),
+                detail: error.to_string(),
+            })
+            .with_exit_code(128)
+        })?;
+        parent_trees.push(parent_commit.tree_id);
+        parent_refs.push(parent.to_string());
+    }
+
+    // Git's `diff-tree -c`/`--cc` always recurses into subtrees on merge commits.
+    let mut merged_entries: BTreeMap<String, (u32, git_internal::hash::ObjectHash)> =
+        BTreeMap::new();
+    collect_tree_entries(
+        commit.tree_id,
+        true,
+        args.tree_entries,
+        "",
+        &mut merged_entries,
+    )?;
+
+    let mut parent_entry_maps: Vec<BTreeMap<String, (u32, git_internal::hash::ObjectHash)>> =
+        Vec::with_capacity(parent_trees.len());
+    let mut parent_renames: Vec<RawTreeRenames> = Vec::with_capacity(parent_trees.len());
+    let rename_score = args
+        .find_renames
+        .as_deref()
+        .or_else(|| args.find_copies.last().map(String::as_str))
+        .or(args.find_copies_harder.then_some("50"));
+
+    for parent_tree in parent_trees {
+        let mut map = BTreeMap::new();
+        collect_tree_entries(parent_tree, true, args.tree_entries, "", &mut map)?;
+        let renames = if let Some(score) = rename_score {
+            detect_raw_tree_renames(&map, &merged_entries, score)?
+        } else {
+            RawTreeRenames {
+                consumed_old: BTreeSet::new(),
+                by_new: BTreeMap::new(),
+            }
+        };
+        parent_entry_maps.push(map);
+        parent_renames.push(renames);
+    }
+
+    let mut candidate_paths: BTreeSet<String> = merged_entries.keys().cloned().collect();
+    for p_map in &parent_entry_maps {
+        for key in p_map.keys() {
+            candidate_paths.insert(key.clone());
+        }
+    }
+
+    let mut combined_items: Vec<CombinedMergeItem> = Vec::new();
+    for path in candidate_paths {
+        let merged_entry = merged_entries.get(&path).copied();
+        let mut parents_info: Vec<CombinedMergeParentEntry> =
+            Vec::with_capacity(parent_entry_maps.len());
+        let mut differs_from_all = true;
+
+        for (p_idx, p_map) in parent_entry_maps.iter().enumerate() {
+            if let Some((old_path, _percent)) = parent_renames[p_idx].by_new.get(&path) {
+                let p_entry = p_map.get(old_path).copied();
+                parents_info.push(CombinedMergeParentEntry {
+                    entry: p_entry,
+                    status: 'R',
+                    old_path: Some(old_path.clone()),
+                });
+                continue;
+            }
+            if merged_entry.is_none() && parent_renames[p_idx].consumed_old.contains(&path) {
+                differs_from_all = false;
+                break;
+            }
+            let p_entry = p_map.get(&path).copied();
+            if p_entry == merged_entry {
+                differs_from_all = false;
+                break;
+            }
+            let status = match (p_entry, merged_entry) {
+                (None, Some(_)) => 'A',
+                (Some(_), None) => 'D',
+                (Some((pm, _)), Some((rm, _))) if (pm & 0o170000) != (rm & 0o170000) => 'T',
+                (Some(_), Some(_)) => 'M',
+                (None, None) => {
+                    differs_from_all = false;
+                    break;
+                }
+            };
+            parents_info.push(CombinedMergeParentEntry {
+                entry: p_entry,
+                status,
+                old_path: None,
+            });
+        }
+
+        if !differs_from_all {
+            continue;
+        }
+        if let Some(specs) = &path_specs {
+            let matches_any = specs.matches_path(&path)
+                || parents_info
+                    .iter()
+                    .filter_map(|parent| parent.old_path.as_deref())
+                    .any(|old_p| specs.matches_path(old_p));
+            if !matches_any {
+                continue;
+            }
+        }
+        combined_items.push(CombinedMergeItem {
+            path,
+            merged_entry,
+            parents: parents_info,
+        });
+    }
+
+    let quote_path = crate::command::diff::options::configured_core_quote_path()
+        .await
+        .map_err(CliError::from)?;
+
+    let show_name_only = !args.no_patch && args.name_only;
+    let show_name_status = !args.no_patch && !show_name_only && args.name_status;
+    let show_stat = !args.no_patch && !show_name_only && !show_name_status && args.stat;
+    let show_patch = !args.no_patch
+        && !show_name_only
+        && !show_name_status
+        && (args.patch || (args.cc && !args.raw && !args.stat));
+    let show_raw = !args.no_patch
+        && !show_name_only
+        && !show_name_status
+        && (args.raw || (!args.patch && !args.stat && !args.cc));
+
+    let stat_output = if show_stat {
+        Some(compute_first_parent_diff_output(
+            &parent_entry_maps[0],
+            &merged_entries,
+            &parent_renames[0],
+            path_specs.as_ref(),
+            parent_refs.first().cloned().unwrap_or_default(),
+            commit.id.to_string(),
+        )?)
+    } else {
+        None
+    };
+
+    let mut patch_sections: Vec<(usize, RenderedCombinedPatchFile)> = Vec::new();
+    if show_patch {
+        for (idx, item) in combined_items.iter().enumerate() {
+            if let Some(rendered) = render_combined_merge_patch_file(
+                item,
+                args.cc,
+                args.full_index,
+                args.combined_all_paths,
+                quote_path,
+            )? {
+                patch_sections.push((idx, rendered));
+            }
+        }
+    }
+
+    let stat_has_diffs = stat_output
+        .as_ref()
+        .is_some_and(|out| !out.files.is_empty());
+    let combined_has_diffs = if show_patch && args.cc && !show_raw && !show_stat {
+        !patch_sections.is_empty()
+    } else {
+        !combined_items.is_empty()
+    };
+    let differences = if show_stat && !show_raw && !show_patch {
+        stat_has_diffs
+    } else {
+        combined_has_diffs || stat_has_diffs
+    };
+
+    if output.is_json() {
+        if args.quiet {
+            if differences {
+                return Err(CliError::silent_exit(1));
+            }
+            return Ok(());
+        }
+        let json_output = if let Some(stat_out) = stat_output
+            && !show_patch
+            && !show_raw
+        {
+            stat_out
+        } else {
+            let mut files = Vec::new();
+            let mut total_insertions = 0usize;
+            let mut total_deletions = 0usize;
+            for (idx, item) in combined_items.iter().enumerate() {
+                let patch_entry = patch_sections
+                    .iter()
+                    .find(|(i, _)| *i == idx)
+                    .map(|(_, p)| p);
+                if show_patch && args.cc && !show_raw && patch_entry.is_none() {
+                    continue;
+                }
+                let status = if item.merged_entry.is_none() {
+                    "deleted"
+                } else if item.parents.iter().all(|p| p.entry.is_none()) {
+                    "added"
+                } else {
+                    "modified"
+                };
+                let (first_pmode, first_pid) = item
+                    .parents
+                    .first()
+                    .and_then(|p| p.entry)
+                    .map(|(m, h)| (Some(m), Some(h)))
+                    .unwrap_or((None, None));
+                let (ins, del, raw_diff, binary) = match patch_entry {
+                    Some(p) => (p.insertions, p.deletions, p.patch.clone(), p.binary),
+                    None => (0, 0, String::new(), None),
+                };
+                total_insertions += ins;
+                total_deletions += del;
+                let mut stat = DiffFileStat::from_plumbing_pair(
+                    item.path.clone(),
+                    status.to_string(),
+                    ins,
+                    del,
+                    raw_diff,
+                    None,
+                    None,
+                    None,
+                    binary,
+                    first_pid,
+                    item.merged_entry.map(|(_, h)| h),
+                    first_pmode,
+                    item.merged_entry.map(|(m, _)| m),
+                    false,
+                );
+                stat.combined_parents = Some(
+                    item.parents
+                        .iter()
+                        .map(|p| CombinedParentMeta {
+                            mode: p.entry.map(|(m, _)| m),
+                            id: p.entry.map(|(_, h)| h),
+                            status: p.status,
+                            old_path: p.old_path.clone(),
+                        })
+                        .collect(),
+                );
+                files.push(stat);
+            }
+            let files_changed = files.len();
+            DiffOutput {
+                old_ref: parent_refs.first().cloned().unwrap_or_default(),
+                new_ref: commit.id.to_string(),
+                files,
+                total_insertions,
+                total_deletions,
+                files_changed,
+                files_omitted: 0,
+                external_diff_applied: false,
+                binary_patch: false,
+            }
+        };
+        crate::utils::output::emit_json_data("diff", &json_output, output)?;
+        if args.exit_code && differences {
+            return Err(CliError::silent_exit(1));
+        }
+        return Ok(());
+    }
+
+    let header = if !args.no_commit_id && (!args.quiet || header_format.is_some()) {
+        Some(match header_format {
+            Some(format) => {
+                let rendered = render_diff_tree_header(format, &commit);
+                if args.null {
+                    format!("{}\0", rendered.trim_end_matches('\n'))
+                } else {
+                    rendered
+                }
+            }
+            None => {
+                if args.null {
+                    format!("{}\0", commit.id)
+                } else {
+                    format!("{}\n", commit.id)
+                }
+            }
+        })
+    } else {
+        None
+    };
+
+    let show_header = header.is_some() && differences;
+    if args.quiet {
+        if header_format.is_some()
+            && show_header
+            && let Some(header) = &header
+        {
+            if let Some(path) = &args.output {
+                crate::command::diff::render::write_diff_output_file(path, header.as_bytes())?;
+            } else {
+                let mut pager = crate::utils::pager::Pager::with_config(output)?;
+                pager.write_str(header)?;
+                pager.finish()?;
+            }
+        }
+        if differences {
+            return Err(CliError::silent_exit(1));
+        }
+        return Ok(());
+    }
+
+    let mut body = String::new();
+    if show_name_only {
+        body.push_str(&render_combined_merge_name_only(
+            &combined_items,
+            args.null,
+            quote_path,
+        ));
+    } else if show_name_status {
+        body.push_str(&render_combined_merge_name_status(
+            &combined_items,
+            args.combined_all_paths,
+            args.null,
+            quote_path,
+        ));
+    } else if !args.no_patch {
+        if let Some(stat_out) = &stat_output {
+            let stat_str = crate::command::diff::render::format_diff_stat_output(stat_out);
+            if !stat_str.is_empty() {
+                body.push_str(&stat_str);
+                body.push('\n');
+            }
+        }
+        if show_raw {
+            for item in &combined_items {
+                body.push_str(&render_combined_merge_raw_record(
+                    &item.path,
+                    item.merged_entry,
+                    &item.parents,
+                    args.combined_all_paths,
+                    args.null,
+                    quote_path,
+                ));
+            }
+        }
+        if show_patch && !patch_sections.is_empty() {
+            if !body.is_empty() {
+                if show_raw && args.null {
+                    body.push('\0');
+                } else {
+                    body.push('\n');
+                }
+            }
+            for (_, rendered) in &patch_sections {
+                body.push_str(&rendered.patch);
+            }
+        }
+    }
+
+    let mut rendered = String::new();
+    if show_header && let Some(header) = header {
+        rendered.push_str(&header);
+        let add_blank_line = !body.is_empty()
+            && !args.null
+            && header_format.is_some_and(|fmt| {
+                diff_tree_header_blank_line(fmt)
+                    || (matches!(fmt, DiffTreeHeaderFormat::Oneline) && (show_patch || show_stat))
+            });
+        if add_blank_line {
+            rendered.push('\n');
+        }
+    }
+    rendered.push_str(&body);
+
+    if let Some(path) = &args.output {
+        crate::command::diff::render::write_diff_output_file(path, rendered.as_bytes())?;
+    } else if !rendered.is_empty() {
+        let mut pager = crate::utils::pager::Pager::with_config(output)?;
+        pager.write_str(&rendered)?;
+        pager.finish()?;
+    }
+    if args.exit_code && differences {
+        return Err(CliError::silent_exit(1));
+    }
+    Ok(())
 }
 
 struct RawTreeRenames {
@@ -978,9 +2187,18 @@ fn detect_raw_tree_renames(
             let Some(&(_, oid)) = entries.get(key) else {
                 return ContentOutcome::Skipped(SkipReason::ObjectMissing);
             };
+            const MAX_RAW_TREE_RENAME_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+            if let Ok(size) = crate::command::object_size(&oid)
+                && size > MAX_RAW_TREE_RENAME_BLOB_BYTES
+            {
+                return ContentOutcome::Skipped(SkipReason::ObjectTooLarge);
+            }
             match crate::command::load_object::<Blob>(&oid) {
                 Ok(blob) => ContentOutcome::Content(Rc::new(blob.data)),
-                Err(_) => ContentOutcome::Skipped(SkipReason::ObjectMissing),
+                Err(git_internal::errors::GitError::ObjectNotFound(_)) => {
+                    ContentOutcome::Skipped(SkipReason::ObjectMissing)
+                }
+                Err(_) => ContentOutcome::Skipped(SkipReason::ObjectIoFailed),
             }
         }
     }
@@ -1022,6 +2240,73 @@ fn detect_raw_tree_renames(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_two_tree_raw_records(
+    old_entries: &std::collections::BTreeMap<String, (u32, git_internal::hash::ObjectHash)>,
+    new_entries: &std::collections::BTreeMap<String, (u32, git_internal::hash::ObjectHash)>,
+    find_renames: Option<&str>,
+    path_specs: Option<&PathspecSet>,
+    show_diff: bool,
+    null: bool,
+    quote_path: bool,
+    differences: &mut bool,
+    body: &mut String,
+) -> CliResult<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let raw_renames = if let Some(raw_score) = find_renames {
+        detect_raw_tree_renames(old_entries, new_entries, raw_score)?
+    } else {
+        RawTreeRenames {
+            consumed_old: BTreeSet::new(),
+            by_new: BTreeMap::new(),
+        }
+    };
+    let names: BTreeSet<&String> = old_entries.keys().chain(new_entries.keys()).collect();
+    for name in names {
+        if raw_renames.consumed_old.contains(name) {
+            continue;
+        }
+        if let Some((old_path, percent)) = raw_renames.by_new.get(name) {
+            if let Some(specs) = path_specs
+                && !specs.matches_path(name)
+                && !specs.matches_path(old_path)
+            {
+                continue;
+            }
+            if let (Some(&old_entry), Some(&new_entry)) =
+                (old_entries.get(old_path), new_entries.get(name))
+            {
+                *differences = true;
+                if show_diff {
+                    body.push_str(&raw_tree_rename_record(
+                        old_path, name, old_entry, new_entry, *percent, null, quote_path,
+                    ));
+                }
+            }
+            continue;
+        }
+        if let Some(specs) = path_specs
+            && !specs.matches_path(name)
+        {
+            continue;
+        }
+        if let Some(record) = raw_tree_record(
+            name,
+            old_entries.get(name).copied(),
+            new_entries.get(name).copied(),
+            null,
+            quote_path,
+        ) {
+            *differences = true;
+            if show_diff {
+                body.push_str(&record);
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn execute_tree_raw(
     args: DiffTreeArgs,
     tree_a: String,
@@ -1029,7 +2314,7 @@ async fn execute_tree_raw(
     output: &OutputConfig,
     header_format: Option<&DiffTreeHeaderFormat>,
 ) -> CliResult<()> {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use crate::command::diff::DiffError;
 
@@ -1077,8 +2362,21 @@ async fn execute_tree_raw(
             let commit = resolve_commit(&tree_a).await?;
             let header = if !args.no_commit_id && (!args.quiet || header_format.is_some()) {
                 Some(match header_format {
-                    Some(format) => render_diff_tree_header(format, &commit),
-                    None => format!("{}\n", commit.id),
+                    Some(format) => {
+                        let rendered = render_diff_tree_header(format, &commit);
+                        if args.null {
+                            format!("{}\0", rendered.trim_end_matches('\n'))
+                        } else {
+                            rendered
+                        }
+                    }
+                    None => {
+                        if args.null {
+                            format!("{}\0", commit.id)
+                        } else {
+                            format!("{}\n", commit.id)
+                        }
+                    }
                 })
             } else {
                 None
@@ -1200,82 +2498,65 @@ async fn execute_tree_raw(
         };
     }
 
-    let (old_tree, new_tree, header) = match source {
+    let quote_path = crate::command::diff::options::configured_core_quote_path()
+        .await
+        .map_err(CliError::from)?;
+    let show_diff = !args.no_patch;
+    let mut body = String::new();
+    let mut differences = false;
+
+    let header = match source {
         RawSource::Empty { new_ref } => return emit_empty_diff_tree(new_ref, &args, output),
         RawSource::TwoTrees {
             old_tree, new_tree, ..
-        } => (Some(old_tree), Some(new_tree), None),
+        } => {
+            let mut old_entries: BTreeMap<String, (u32, git_internal::hash::ObjectHash)> =
+                BTreeMap::new();
+            let mut new_entries: BTreeMap<String, (u32, git_internal::hash::ObjectHash)> =
+                BTreeMap::new();
+            collect_tree_entries(old_tree, recursive, args.tree_entries, "", &mut old_entries)?;
+            collect_tree_entries(new_tree, recursive, args.tree_entries, "", &mut new_entries)?;
+            emit_two_tree_raw_records(
+                &old_entries,
+                &new_entries,
+                args.find_renames.as_deref(),
+                path_specs.as_ref(),
+                show_diff,
+                args.null,
+                quote_path,
+                &mut differences,
+                &mut body,
+            )?;
+            None
+        }
         RawSource::SingleCommit {
             old_tree,
             new_tree,
             header,
             ..
-        } => (old_tree, Some(new_tree), header),
+        } => {
+            let mut old_entries: BTreeMap<String, (u32, git_internal::hash::ObjectHash)> =
+                BTreeMap::new();
+            let mut new_entries: BTreeMap<String, (u32, git_internal::hash::ObjectHash)> =
+                BTreeMap::new();
+            if let Some(tree) = old_tree {
+                collect_tree_entries(tree, recursive, args.tree_entries, "", &mut old_entries)?;
+            }
+            collect_tree_entries(new_tree, recursive, args.tree_entries, "", &mut new_entries)?;
+            emit_two_tree_raw_records(
+                &old_entries,
+                &new_entries,
+                args.find_renames.as_deref(),
+                path_specs.as_ref(),
+                show_diff,
+                args.null,
+                quote_path,
+                &mut differences,
+                &mut body,
+            )?;
+            header
+        }
     };
-
-    let show_diff = !args.no_patch;
-    let mut body = String::new();
-    let mut differences = false;
-    {
-        let mut old_entries: BTreeMap<String, (u32, git_internal::hash::ObjectHash)> =
-            BTreeMap::new();
-        let mut new_entries: BTreeMap<String, (u32, git_internal::hash::ObjectHash)> =
-            BTreeMap::new();
-        if let Some(tree) = old_tree {
-            collect_tree_entries(tree, recursive, args.tree_entries, "", &mut old_entries)?;
-        }
-        if let Some(tree) = new_tree {
-            collect_tree_entries(tree, recursive, args.tree_entries, "", &mut new_entries)?;
-        }
-        let raw_renames = if let Some(raw_score) = args.find_renames.as_deref() {
-            detect_raw_tree_renames(&old_entries, &new_entries, raw_score)?
-        } else {
-            RawTreeRenames {
-                consumed_old: BTreeSet::new(),
-                by_new: BTreeMap::new(),
-            }
-        };
-        let names: BTreeSet<&String> = old_entries.keys().chain(new_entries.keys()).collect();
-        for name in names {
-            if raw_renames.consumed_old.contains(name) {
-                continue;
-            }
-            if let Some((old_path, percent)) = raw_renames.by_new.get(name) {
-                if let Some(specs) = &path_specs
-                    && !specs.matches_path(name)
-                    && !specs.matches_path(old_path)
-                {
-                    continue;
-                }
-                if let (Some(&old_entry), Some(&new_entry)) =
-                    (old_entries.get(old_path), new_entries.get(name))
-                {
-                    differences = true;
-                    if show_diff {
-                        body.push_str(&raw_tree_rename_record(
-                            old_path, name, old_entry, new_entry, *percent,
-                        ));
-                    }
-                }
-                continue;
-            }
-            if let Some(specs) = &path_specs
-                && !specs.matches_path(name)
-            {
-                continue;
-            }
-            if let Some(record) = raw_tree_record(
-                name,
-                old_entries.get(name).copied(),
-                new_entries.get(name).copied(),
-            ) {
-                differences = true;
-                if show_diff {
-                    body.push_str(&record);
-                }
-            }
-        }
-    }
 
     // Git omits the commit header whenever the filtered diff has no records.
     let show_header = header.is_some() && differences;

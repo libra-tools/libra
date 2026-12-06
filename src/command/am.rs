@@ -42,7 +42,7 @@ use crate::{
         },
         commit::{append_trailers, create_commit_signatures},
         mailinfo::{
-            AmMailParseError, QuotedCrMode, invalid_mail, parse_mail_bytes_for_am,
+            AmMailParseError, QuotedCrMode, invalid_mail, parse_mail_bytes_for_am_with_options,
             resolve_quoted_cr, validate_author,
         },
         restore::RestoreArgs,
@@ -200,8 +200,8 @@ pub struct AmArgs {
     )]
     pub no_signoff: bool,
 
-    /// Control whitespace handling for added lines in patches (currently
-    /// supports `fix`).
+    /// Control whitespace handling for added lines in patches (`nowarn`,
+    /// `warn`, `fix`, `strip`, `error`, or `error-all`).
     #[clap(
         long = "whitespace",
         value_name = "ACTION",
@@ -210,13 +210,42 @@ pub struct AmArgs {
     pub whitespace: Option<String>,
 
     /// Control handling of quoted carriage returns decoded from base64 or
-    /// quoted-printable mail bodies (currently supports `strip`).
+    /// quoted-printable mail bodies (`nowarn`, `warn`, or `strip`).
     #[clap(
         long = "quoted-cr",
         value_name = "ACTION",
         conflicts_with_all = ["continue_am", "skip", "abort", "retry"]
     )]
     pub quoted_cr: Option<String>,
+
+    /// Control how empty or patchless mails are handled (`stop`, `drop`, or
+    /// `keep`).
+    #[clap(
+        long = "empty",
+        value_name = "HOW",
+        overrides_with_all = ["empty", "allow_empty"],
+        conflicts_with_all = ["continue_am", "skip", "abort", "retry"]
+    )]
+    pub empty: Option<String>,
+
+    /// Record an empty or patchless mail as an empty commit (aliases
+    /// `--empty=keep` when starting a series, or records a paused empty mail
+    /// when resuming).
+    #[clap(
+        long = "allow-empty",
+        overrides_with_all = ["empty", "allow_empty"],
+        conflicts_with_all = ["continue_am", "skip", "abort", "retry"]
+    )]
+    pub allow_empty: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AmEmptyMode {
+    #[default]
+    Stop,
+    Drop,
+    Keep,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -282,9 +311,12 @@ struct AmPayload {
     /// Whether the series appends a `Signed-off-by` trailer (`AM-09`).
     #[serde(default)]
     signoff: bool,
-    /// Whitespace handling mode for added lines (`AM-10`).
+    /// Whitespace handling mode for added lines (`AM-10` / `SAA-01`).
     #[serde(default)]
     whitespace: WhitespaceMode,
+    /// Policy for empty / patchless mails (`SAA-01`).
+    #[serde(default)]
+    empty_mode: AmEmptyMode,
 }
 
 #[derive(Clone, Debug)]
@@ -406,6 +438,14 @@ impl AmState {
                     "saved am state contains invalid mail metadata".to_string(),
                 ));
             }
+            if mail.patch.is_empty() {
+                if !mail.targets.is_empty() {
+                    return Err(am_state_error(
+                        "saved am empty patch must have an empty target list".to_string(),
+                    ));
+                }
+                continue;
+            }
             let targets = patch_targets_with_directory(
                 &mail.patch,
                 payload.strip,
@@ -457,12 +497,16 @@ struct AppliedMail {
     source: String,
     subject: String,
     commit: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    empty: bool,
 }
 
 #[derive(Debug, Serialize)]
 struct AmOutput {
     action: String,
     applied: Vec<AppliedMail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skipped: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     restored_head: Option<String>,
 }
@@ -484,6 +528,13 @@ pub async fn execute_safe(args: AmArgs, output: &OutputConfig) -> CliResult<()> 
         skip_am(output).await?
     } else if args.abort {
         abort_am(output).await?
+    } else if args.allow_empty && args.patches.is_empty() && args.empty.is_none() {
+        if AmState::load().await?.is_some() {
+            allow_empty_am(&args, output).await?
+        } else {
+            sequencer::ensure_none_for_am().await?;
+            start_am(&args, output).await?
+        }
     } else {
         sequencer::ensure_none_for_am().await?;
         if AmState::load().await?.is_some() {
@@ -519,9 +570,28 @@ async fn resolve_three_way(args: &AmArgs) -> CliResult<bool> {
 fn parse_whitespace_option(raw: Option<&str>) -> CliResult<WhitespaceMode> {
     match raw {
         None => Ok(WhitespaceMode::Default),
+        Some("nowarn") => Ok(WhitespaceMode::Nowarn),
+        Some("warn") => Ok(WhitespaceMode::Warn),
         Some("fix") => Ok(WhitespaceMode::Fix),
+        Some("strip") => Ok(WhitespaceMode::Strip),
+        Some("error") => Ok(WhitespaceMode::Error),
+        Some("error-all") => Ok(WhitespaceMode::ErrorAll),
         Some(other) => Err(CliError::command_usage(format!(
-            "unsupported --whitespace action '{other}' (only 'fix' is supported)"
+            "unsupported --whitespace action '{other}' (expected 'nowarn', 'warn', 'fix', 'strip', 'error', or 'error-all')"
+        ))),
+    }
+}
+
+fn resolve_empty_mode(args: &AmArgs) -> CliResult<AmEmptyMode> {
+    if args.allow_empty {
+        return Ok(AmEmptyMode::Keep);
+    }
+    match args.empty.as_deref() {
+        None | Some("stop") => Ok(AmEmptyMode::Stop),
+        Some("drop") => Ok(AmEmptyMode::Drop),
+        Some("keep") => Ok(AmEmptyMode::Keep),
+        Some(other) => Err(CliError::command_usage(format!(
+            "invalid value '{other}' for '--empty' (expected 'stop', 'drop', or 'keep')"
         ))),
     }
 }
@@ -563,6 +633,7 @@ async fn start_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
     let directory =
         normalize_optional_directory(args.directory.as_deref()).map_err(CliError::command_usage)?;
     let whitespace = parse_whitespace_option(args.whitespace.as_deref())?;
+    let empty_mode = resolve_empty_mode(args)?;
     let quoted_cr = resolve_quoted_cr(args.quoted_cr.as_deref(), true).await?;
     let signoff = args.signoff;
 
@@ -572,7 +643,7 @@ async fn start_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
     } else {
         &args.patches
     };
-    let patches = read_mail_patches(sources, strip, directory.as_deref(), quoted_cr)?;
+    let patches = read_mail_patches(sources, strip, directory.as_deref(), quoted_cr, output)?;
     ensure_clean_start(&patches).await?;
     let head_identity = current_head_identity().await?;
     let head_orig = Head::current_commit_result()
@@ -604,6 +675,7 @@ async fn start_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
             directory,
             signoff,
             whitespace,
+            empty_mode,
         },
     };
     // The first write of a STARTING series is a claim, not a replace (§C.4.4).
@@ -615,10 +687,69 @@ async fn start_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
         .with_hint("run 'libra am --continue' to resume the mail series")
         .with_hint("or run 'libra am --abort' to restore the original branch"));
     }
-    let applied = apply_remaining(&mut state, None, None, output).await?;
+    let (applied, skipped) = apply_remaining(&mut state, None, None, output).await?;
     Ok(AmOutput {
         action: "apply".to_string(),
         applied,
+        skipped,
+        restored_head: None,
+    })
+}
+
+async fn allow_empty_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
+    let mut state = load_state_or_error().await?;
+    ensure_state_head(&state).await?;
+    ensure_expected_head(&state).await?;
+    let one_shot_signoff = resume_signoff_override(args);
+    let mut mail = state.payload.patches[state.payload.current].clone();
+    if let Some(detail) = &mail.mailinfo_error {
+        return Err(invalid_mail(&mail.source, detail).with_hint(
+            "run 'libra am --skip' to skip this patch, or 'libra am --abort' to cancel",
+        ));
+    }
+    if state.payload.paused_in_conflict || !recovery_state_is_pristine(&mail.targets).await? {
+        return Err(CliError::conflict(
+            "cannot record empty commit: working tree or index has changes",
+        )
+        .with_hint(
+            "resolve and run 'libra am --continue', or discard with 'libra am --skip' or '--abort'",
+        ));
+    }
+    let effective_signoff = one_shot_signoff.unwrap_or(state.payload.signoff);
+    let hook_input_message = if effective_signoff {
+        let signoff_line = resolve_signoff_line().await?;
+        append_signoff(&mail.message, &signoff_line)
+    } else {
+        mail.message.clone()
+    };
+    let mut hook_mail = mail.clone();
+    hook_mail.message = hook_input_message.clone();
+    if let Some(edited) = run_applypatch_msg_hook(&hook_mail, output).await? {
+        if edited.trim().is_empty() {
+            return Err(am_hook_error(
+                RepoHook::ApplypatchMsg,
+                &mail,
+                "the hook emptied the commit message".to_string(),
+            ));
+        }
+        if edited != hook_input_message {
+            mail.message = edited.clone();
+            state.payload.patches[state.payload.current].message = edited;
+            state.save().await?;
+        }
+    }
+    run_pre_applypatch_hook(&mail, output).await?;
+    state.payload.paused_in_conflict = false;
+    let mut first = commit_current(&mut state, mail, effective_signoff).await?;
+    first.empty = true;
+    run_advisory_repo_hook(RepoHook::PostApplypatch, &[], None, output).await;
+    let (rest_applied, skipped) = apply_remaining(&mut state, None, None, output).await?;
+    let mut applied = vec![first];
+    applied.extend(rest_applied);
+    Ok(AmOutput {
+        action: "allow-empty".to_string(),
+        applied,
+        skipped,
         restored_head: None,
     })
 }
@@ -660,10 +791,12 @@ async fn retry_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
         None
     };
     let one_shot_signoff = resume_signoff_override(args);
-    let applied = apply_remaining(&mut state, one_shot_signoff, one_shot_three_way, output).await?;
+    let (applied, skipped) =
+        apply_remaining(&mut state, one_shot_signoff, one_shot_three_way, output).await?;
     Ok(AmOutput {
         action: "retry".to_string(),
         applied,
+        skipped,
         restored_head: None,
     })
 }
@@ -680,14 +813,20 @@ async fn continue_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput
         ));
     }
     if !state.payload.paused_in_conflict && recovery_state_is_pristine(&mail.targets).await? {
-        let applied = apply_remaining(&mut state, one_shot_signoff, None, output).await?;
+        let (applied, skipped) =
+            apply_remaining(&mut state, one_shot_signoff, None, output).await?;
         return Ok(AmOutput {
             action: "continue".to_string(),
             applied,
+            skipped,
             restored_head: None,
         });
     }
-    ensure_resolution_staged(&mail.targets).await?;
+    if mail.patch.is_empty() && mail.targets.is_empty() {
+        ensure_manual_empty_resolution_staged().await?;
+    } else {
+        ensure_resolution_staged(&mail.targets).await?;
+    }
 
     // PD-09 ⑤: the resolved-continue commit passes the same
     // `pre-applypatch` gate as a clean apply (Git's --resolved path);
@@ -699,10 +838,12 @@ async fn continue_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput
     let first = commit_current(&mut state, mail, effective_signoff).await?;
     run_advisory_repo_hook(RepoHook::PostApplypatch, &[], None, output).await;
     let mut applied = vec![first];
-    applied.extend(apply_remaining(&mut state, None, None, output).await?);
+    let (rest_applied, skipped) = apply_remaining(&mut state, None, None, output).await?;
+    applied.extend(rest_applied);
     Ok(AmOutput {
         action: "continue".to_string(),
         applied,
+        skipped,
         restored_head: None,
     })
 }
@@ -728,14 +869,16 @@ async fn skip_am(output: &OutputConfig) -> CliResult<AmOutput> {
         return Ok(AmOutput {
             action: "skip".to_string(),
             applied: Vec::new(),
+            skipped: Vec::new(),
             restored_head: None,
         });
     }
     state.save().await?;
-    let applied = apply_remaining(&mut state, None, None, output).await?;
+    let (applied, skipped) = apply_remaining(&mut state, None, None, output).await?;
     Ok(AmOutput {
         action: "skip".to_string(),
         applied,
+        skipped,
         restored_head: None,
     })
 }
@@ -1362,6 +1505,7 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
     Ok(AmOutput {
         action: "abort".to_string(),
         applied: Vec::new(),
+        skipped: Vec::new(),
         restored_head,
     })
 }
@@ -1371,8 +1515,9 @@ async fn apply_remaining(
     mut one_shot_signoff: Option<bool>,
     mut one_shot_three_way: Option<bool>,
     output: &OutputConfig,
-) -> CliResult<Vec<AppliedMail>> {
+) -> CliResult<(Vec<AppliedMail>, Vec<String>)> {
     let mut applied = Vec::new();
+    let mut skipped = Vec::new();
     while state.payload.current < state.payload.patches.len() {
         ensure_expected_head(state).await?;
         let mut mail = state.payload.patches[state.payload.current].clone();
@@ -1383,6 +1528,57 @@ async fn apply_remaining(
         }
         let effective_signoff = one_shot_signoff.take().unwrap_or(state.payload.signoff);
         let effective_three_way = one_shot_three_way.take().unwrap_or(state.payload.three_way);
+        if mail.patch.is_empty() {
+            match state.payload.empty_mode {
+                AmEmptyMode::Stop => {
+                    return Err(am_empty_stop());
+                }
+                AmEmptyMode::Drop => {
+                    skipped.push(mail_subject(&mail.message));
+                    state.payload.current += 1;
+                    state.payload.paused_in_conflict = false;
+                    if state.payload.current == state.payload.patches.len() {
+                        sequencer::clear_am().await.map_err(|error| {
+                            am_state_error(format!("failed to clear am state: {error}"))
+                        })?;
+                    } else {
+                        state.save().await?;
+                    }
+                    continue;
+                }
+                AmEmptyMode::Keep => {
+                    let hook_input_message = if effective_signoff {
+                        let signoff_line = resolve_signoff_line().await?;
+                        append_signoff(&mail.message, &signoff_line)
+                    } else {
+                        mail.message.clone()
+                    };
+                    let mut hook_mail = mail.clone();
+                    hook_mail.message = hook_input_message.clone();
+                    if let Some(edited) = run_applypatch_msg_hook(&hook_mail, output).await? {
+                        if edited.trim().is_empty() {
+                            return Err(am_hook_error(
+                                RepoHook::ApplypatchMsg,
+                                &mail,
+                                "the hook emptied the commit message".to_string(),
+                            ));
+                        }
+                        if edited != hook_input_message {
+                            mail.message = edited.clone();
+                            state.payload.patches[state.payload.current].message = edited;
+                            state.save().await?;
+                        }
+                    }
+                    run_pre_applypatch_hook(&mail, output).await?;
+                    state.payload.paused_in_conflict = false;
+                    let mut entry = commit_current(state, mail, effective_signoff).await?;
+                    entry.empty = true;
+                    applied.push(entry);
+                    run_advisory_repo_hook(RepoHook::PostApplypatch, &[], None, output).await;
+                    continue;
+                }
+            }
+        }
         // PD-09 ③ (#9): pre-resolve every `index` old-blob id through the
         // FULL object store (packs included, abbreviations expanded via
         // object search) so the three-way fallback also works in cloned /
@@ -1454,11 +1650,17 @@ async fn apply_remaining(
         let mode_overrides = prepared.mode_overrides();
         let conflicted = prepared.conflicted().to_vec();
         let conflict_side_map = prepared.conflict_sides().clone();
+        let whitespace_warnings = prepared.whitespace_warnings().to_vec();
         prepared.write().map_err(|detail| {
             am_state_error(format!("cannot apply '{}': {detail}", mail.source))
                 .with_hint("fix and stage the affected paths, then run 'libra am --continue'")
                 .with_hint("or run 'libra am --abort' to restore the original branch")
         })?;
+        if !whitespace_warnings.is_empty() && !output.is_json() && !output.quiet {
+            for warning in &whitespace_warnings {
+                eprintln!("{warning}");
+            }
+        }
         if !conflicted.is_empty() {
             // PD-09 ③ / AM-04: the three-way fallback left conflict markers
             // in the worktree. Stage cleanly applied/deleted paths and mode
@@ -1511,7 +1713,7 @@ async fn apply_remaining(
             .with_hint("or run 'libra am --abort' to restore the original branch"));
         }
     }
-    Ok(applied)
+    Ok((applied, skipped))
 }
 
 async fn commit_current(
@@ -1743,6 +1945,7 @@ async fn commit_current(
         source: mail.source,
         subject: mail_subject(&mail.message),
         commit: new_id,
+        empty: false,
     })
 }
 
@@ -1784,6 +1987,36 @@ async fn ensure_clean_start(patches: &[MailPatch]) -> CliResult<()> {
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+async fn ensure_manual_empty_resolution_staged() -> CliResult<()> {
+    let index = Index::load(path::index()).map_err(|error| {
+        am_state_error(format!(
+            "failed to load the index for am --continue: {error}"
+        ))
+    })?;
+    let unresolved = crate::command::merge::unresolved_conflicted_paths(&index, &[]);
+    if !unresolved.is_empty() {
+        return Err(am_resolution_error(
+            "the current am patch still has unresolved index entries",
+        ));
+    }
+    let unstaged = status::changes_to_be_staged().map_err(|error| {
+        am_state_error(format!("failed to inspect working tree changes: {error}"))
+    })?;
+    if !unstaged.modified.is_empty() || !unstaged.deleted.is_empty() || !unstaged.renamed.is_empty()
+    {
+        return Err(am_resolution_error(
+            "the current am patch has changes that are not staged",
+        ));
+    }
+    let staged = status::changes_to_be_committed_safe()
+        .await
+        .map_err(|error| am_state_error(format!("failed to inspect staged changes: {error}")))?;
+    if staged.is_empty() {
+        return Err(am_empty_stop());
     }
     Ok(())
 }
@@ -2192,6 +2425,7 @@ fn read_mail_patches(
     strip: u32,
     directory: Option<&str>,
     quoted_cr: QuotedCrMode,
+    output: &OutputConfig,
 ) -> CliResult<Vec<MailPatch>> {
     if paths.len() > MAX_MAILS {
         return Err(CliError::command_usage(format!(
@@ -2251,22 +2485,35 @@ fn read_mail_patches(
                     "am accepts at most {MAX_MAILS} mails per invocation"
                 )));
             }
-            match parse_mail_bytes_for_am(&label, message, quoted_cr) {
+            match parse_mail_bytes_for_am_with_options(&label, message, quoted_cr, true) {
                 Ok(parsed) => {
+                    if quoted_cr == QuotedCrMode::Warn
+                        && parsed.quoted_cr_detected
+                        && !output.is_json()
+                        && !output.quiet
+                    {
+                        eprintln!("warning: quoted CRLF detected");
+                    }
                     let author = parsed.author();
                     let commit_message = parsed.commit_message();
-                    let targets =
-                        patch_targets_with_directory(&parsed.apply_patch, strip, directory)
-                            .map_err(|detail| invalid_mail(&label, &detail))?;
-                    if targets.is_empty() {
-                        return Err(invalid_mail(&label, "mail patch contains no file changes"));
-                    }
+                    let (patch_text, targets) = if parsed.apply_patch.is_empty() {
+                        (String::new(), Vec::new())
+                    } else {
+                        let targets =
+                            patch_targets_with_directory(&parsed.apply_patch, strip, directory)
+                                .map_err(|detail| invalid_mail(&label, &detail))?;
+                        if targets.is_empty() {
+                            (String::new(), Vec::new())
+                        } else {
+                            (parsed.apply_patch, targets)
+                        }
+                    };
                     patches.push(MailPatch {
                         source: label,
                         author,
                         author_date: parsed.author_date,
                         message: commit_message,
-                        patch: parsed.apply_patch,
+                        patch: patch_text,
                         targets,
                         mailinfo_error: None,
                     });
@@ -2565,6 +2812,11 @@ async fn reset_hard(target: &str, output: &OutputConfig) -> CliResult<()> {
             recover: false,
             list: false,
             confirm: None,
+            intent_to_add: false,
+            unified: None,
+            inter_hunk_context: None,
+            recurse_submodules: false,
+            no_recurse_submodules: false,
         },
         &child,
     )
@@ -2592,13 +2844,35 @@ fn render_output(result: &AmOutput, output: &OutputConfig) -> CliResult<()> {
         }
         return Ok(());
     }
-    for applied in &result.applied {
-        println!("Applying: {}", applied.subject);
+    for subject in &result.skipped {
+        println!("Skipping: {subject}");
     }
-    if result.action == "skip" && result.applied.is_empty() {
+    for applied in &result.applied {
+        if applied.empty {
+            if result.action == "allow-empty" {
+                println!("Applying: {}", applied.subject);
+                println!("No changes - recorded it as an empty commit.");
+            } else {
+                println!("Creating an empty commit: {}", applied.subject);
+            }
+        } else {
+            println!("Applying: {}", applied.subject);
+        }
+    }
+    if result.action == "skip" && result.applied.is_empty() && result.skipped.is_empty() {
         println!("Skipped the current patch.");
     }
     Ok(())
+}
+
+fn am_empty_stop() -> CliError {
+    CliError::fatal("Patch is empty.")
+        .with_stable_code(StableErrorCode::ConflictUnresolved)
+        .with_exit_code(128)
+        .with_hint("When you have resolved this problem, run 'libra am --continue'.")
+        .with_hint("If you prefer to skip this patch, run 'libra am --skip' instead.")
+        .with_hint("To record the empty patch as an empty commit, run 'libra am --allow-empty'.")
+        .with_hint("To restore the original branch and stop patching, run 'libra am --abort'.")
 }
 
 fn am_state_error(message: String) -> CliError {
@@ -2721,6 +2995,7 @@ index abcdef01..0123456789abcdef0123456789abcdef01234567 100644
             directory: None,
             signoff: false,
             whitespace: WhitespaceMode::Default,
+            empty_mode: AmEmptyMode::Stop,
         };
         let unborn = AmState {
             head_name: "main".to_string(),

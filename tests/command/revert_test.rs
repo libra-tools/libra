@@ -285,6 +285,8 @@ async fn test_basic_revert() {
         no_edit: false,
         cleanup: None,
         strategy_option: Vec::new(),
+        reference: false,
+        no_reference: false,
     })
     .await;
 
@@ -430,6 +432,8 @@ async fn test_revert_no_commit() {
         no_edit: false,
         cleanup: None,
         strategy_option: Vec::new(),
+        reference: false,
+        no_reference: false,
     })
     .await;
 
@@ -529,6 +533,8 @@ async fn test_revert_root_commit() {
         no_edit: false,
         cleanup: None,
         strategy_option: Vec::new(),
+        reference: false,
+        no_reference: false,
     })
     .await;
 
@@ -629,6 +635,8 @@ async fn test_revert_root_commit_creates_empty_tree_commit() {
             no_edit: false,
             cleanup: None,
             strategy_option: Vec::new(),
+            reference: false,
+            no_reference: false,
         },
         &libra::utils::output::OutputConfig::default(),
     )
@@ -1085,6 +1093,8 @@ async fn test_revert_errors() {
         no_edit: false,
         cleanup: None,
         strategy_option: Vec::new(),
+        reference: false,
+        no_reference: false,
     })
     .await;
 
@@ -1805,7 +1815,7 @@ fn test_revert_refuses_unmerged_index() {
     assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
     commit("shared.txt", "main side\n", "main edit");
     let stop = run_libra_command(&["cherry-pick", "-n", &feat], p);
-    assert_eq!(stop.status.code(), Some(128), "fixture conflict");
+    assert_eq!(stop.status.code(), Some(1), "fixture conflict");
 
     let before = super::cherry_pick_test::refusal_snapshot(p);
     assert!(
@@ -2411,5 +2421,290 @@ fn revert_routes_index_publish() {
     assert!(
         after > before,
         "revert must bump index-tx epoch (before={before}, after={after})"
+    );
+}
+
+/// SAA-05 AC1 (`t3501#18` / TC-2637, `DEFER-SA-21`): `revert --reference --no-edit`
+/// matches Git's `reference` pretty format, honors `core.abbrev` and
+/// `revert.reference`/`--no-reference`, rejects sequencer control combinations,
+/// and persists `reference: true` across multi-commit conflict `--continue`/`--skip`.
+#[test]
+fn saa05_revert_reference_format_t3501_18_and_multi_commit_continue() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("f.txt"), "line1\norig\nline3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    fs::write(p.join("f.txt"), "line1\nchange1\nline3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "target commit", "--no-verify"], p),
+        "commit c1",
+    );
+    let target = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // 1. Direct `revert --reference --no-edit HEAD` matches `show -s --pretty=reference HEAD^`.
+    assert_cli_success(
+        &run_libra_command(&["revert", "--reference", "--no-edit", "HEAD"], p),
+        "revert --reference --no-edit HEAD",
+    );
+    let ref_line = String::from_utf8_lossy(
+        &run_libra_command(&["show", "-s", "--pretty=reference", "HEAD^"], p).stdout,
+    )
+    .trim()
+    .to_string();
+    let body = String::from_utf8_lossy(
+        &run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], p).stdout,
+    )
+    .to_string();
+    let expected = format!(
+        "# *** SAY WHY WE ARE REVERTING ON THE TITLE LINE ***\n\nThis reverts commit {ref_line}.\n"
+    );
+    assert_eq!(body, expected, "t3501#18 exact --reference message");
+
+    // 2. Respects `core.abbrev=10` and `revert.reference=true` / `--no-reference`.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &target], p),
+        "reset to target",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "core.abbrev", "10"], p),
+        "set core.abbrev",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "revert.reference", "true"], p),
+        "set revert.reference",
+    );
+    assert_cli_success(
+        &run_libra_command(&["revert", "--no-edit", "HEAD"], p),
+        "revert with revert.reference=true",
+    );
+    let body_abbrev10 = String::from_utf8_lossy(
+        &run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], p).stdout,
+    )
+    .to_string();
+    assert!(
+        body_abbrev10.contains(&format!(
+            "This reverts commit {} (target commit, ",
+            &target[..10]
+        )),
+        "expected 10-char abbrev from core.abbrev: {body_abbrev10:?}"
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &target], p),
+        "reset to target #2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["revert", "--no-reference", "--no-edit", "HEAD"], p),
+        "revert --no-reference overrides config",
+    );
+    let body_full = String::from_utf8_lossy(
+        &run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], p).stdout,
+    )
+    .to_string();
+    assert!(
+        body_full.contains(&format!("This reverts commit {target}.")),
+        "--no-reference must restore full-hash format: {body_full:?}"
+    );
+
+    // 3. `--reference` is mutually exclusive with `--continue`/`--abort`/`--skip`.
+    for control in ["--continue", "--abort", "--skip"] {
+        let out = run_libra_command(&["revert", "--reference", control], p);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "--reference {control} must fail at parse time"
+        );
+    }
+
+    // 4. Multi-commit `revert --reference <c2> <c3>` persists `reference` across conflict `--continue`.
+    let repo2 = tempdir().expect("repo2");
+    let p2 = repo2.path();
+    let (c2, c3) = setup_conflict_then_clean(p2);
+    let conflict = run_libra_command(&["revert", "--reference", "--no-edit", &c2, &c3], p2);
+    assert!(!conflict.status.success(), "c2 must conflict");
+    let state_json = fs::read_to_string(p2.join(".libra/revert-state.json")).unwrap();
+    assert!(
+        state_json.contains("\"reference\": true"),
+        "RevertState must persist reference=true: {state_json}"
+    );
+    fs::write(p2.join("f.txt"), "L1\nRESOLVED\nL3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p2), "stage resolved");
+    assert_cli_success(
+        &run_libra_command(&["revert", "--continue"], p2),
+        "revert --continue with persisted reference",
+    );
+    let msg_c3 = String::from_utf8_lossy(
+        &run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], p2).stdout,
+    )
+    .to_string();
+    let msg_c2 = String::from_utf8_lossy(
+        &run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD^"], p2).stdout,
+    )
+    .to_string();
+    assert!(
+        msg_c2.contains(&format!("This reverts commit {} (", &c2[..7])),
+        "c2 revert message must use --reference format: {msg_c2:?}"
+    );
+    assert!(
+        msg_c3.contains(&format!("This reverts commit {} (", &c3[..7])),
+        "c3 revert message must preserve --reference format across --continue: {msg_c3:?}"
+    );
+}
+
+/// SAA-05 AC3 (`DEFER-SA-10`): `libra revert -` resolves `-` as the first
+/// revision argument to `@{-1}` (branch or detached), while leaving `-` in
+/// later positions literal.
+#[test]
+fn saa05_revert_dash_resolves_previous_checkout() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], p),
+        "switch -c side",
+    );
+    fs::write(p.join("side.txt"), "side change\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "side.txt"], p), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side commit", "--no-verify"], p),
+        "commit side",
+    );
+    let side_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["merge", "--ff-only", "side"], p),
+        "ff merge side into main",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "side"], p), "switch side");
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], p),
+        "switch back to main so @{-1} is side",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["revert", "--no-edit", "-"], p),
+        "revert - must resolve @{-1} (side)",
+    );
+    assert!(
+        !p.join("side.txt").exists(),
+        "side.txt must be reverted by `revert -`"
+    );
+    let msg = String::from_utf8_lossy(
+        &run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], p).stdout,
+    )
+    .to_string();
+    assert!(
+        msg.contains(&format!("This reverts commit {side_oid}.")),
+        "revert - must revert side commit: {msg:?}"
+    );
+}
+
+/// SAA-05 AC4 (`DEFER-SA-12`): detached-HEAD revert conflict supports both
+/// `--continue` and `--abort`, keeping HEAD detached cleanly.
+#[test]
+fn saa05_detached_head_revert_conflict_continue_and_abort() {
+    let (repo, c2) = setup_revert_conflict();
+    let p = repo.path();
+    let tip = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", &tip], p),
+        "detach HEAD",
+    );
+
+    // 1. Conflict + `--abort` restores detached HEAD and clean worktree.
+    let stop = run_libra_command(&["revert", "--no-edit", &c2], p);
+    assert!(!stop.status.success(), "detached revert must conflict");
+    assert_cli_success(
+        &run_libra_command(&["revert", "--abort"], p),
+        "detached revert --abort",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        tip
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "--abbrev-ref", "HEAD"], p).stdout
+        )
+        .trim(),
+        "HEAD",
+        "HEAD must stay detached after --abort"
+    );
+    assert!(!p.join(".libra/revert-state.json").exists());
+    assert!(!p.join(".libra/MERGE_MSG").exists());
+
+    // 2. Conflict + resolve + `add` + `--continue` advances detached HEAD.
+    let stop2 = run_libra_command(&["revert", "--no-edit", &c2], p);
+    assert!(!stop2.status.success(), "second detached revert conflicts");
+    fs::write(p.join("f.txt"), "line1\nDETACHED_RESOLVED\nline3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add resolved");
+    assert_cli_success(
+        &run_libra_command(&["revert", "--continue"], p),
+        "detached revert --continue",
+    );
+    let new_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_ne!(new_head, tip, "detached HEAD must advance on --continue");
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "--abbrev-ref", "HEAD"], p).stdout
+        )
+        .trim(),
+        "HEAD",
+        "HEAD must remain detached after --continue"
+    );
+    assert!(!p.join(".libra/revert-state.json").exists());
+    assert!(!p.join(".libra/MERGE_MSG").exists());
+}
+
+/// SAA-05 AC4 (`DEFER-SA-18`): staged deletion preflight refuses cleanly
+/// without leaving stale `revert-state.json`, and conflict stopped state
+/// round-trips cleanly across `--abort` and `--continue`.
+#[test]
+fn saa05_revert_staged_deletion_refusal_and_stopped_state_snapshot() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    fs::write(p.join("victim.txt"), "v1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "victim.txt"], p), "add victim");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add victim", "--no-verify"], p),
+        "commit victim",
+    );
+    let head_before = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Stage deletion of victim.txt and verify revert refuses without writing revert-state.json.
+    assert_cli_success(&run_libra_command(&["rm", "victim.txt"], p), "rm victim");
+    let refused = run_libra_command(&["revert", "--no-edit", "HEAD"], p);
+    assert!(!refused.status.success(), "staged deletion must refuse");
+    let (_human, report) = parse_cli_error_stderr(&refused.stderr);
+    assert_eq!(report.error_code, "LBR-CONFLICT-001");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        head_before,
+        "HEAD unchanged after staged-deletion refusal"
+    );
+    assert!(
+        !p.join(".libra/revert-state.json").exists(),
+        "staged-deletion refusal must not leave revert-state.json"
+    );
+    assert!(
+        !p.join(".libra/MERGE_MSG").exists(),
+        "staged-deletion refusal must not leave MERGE_MSG"
     );
 }

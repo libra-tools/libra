@@ -39,11 +39,12 @@ Colons inside a ^{/pattern} search are not path separators.
 ## 选项
 
 Git describe 名称（`<ref>-<count>-g<hex>`）也可解析：在 tag、本地分支、远程分支的字面查找都未命中后，末尾的对象 ID 即目标提交（如 `v1-2-gabc1234`）；若存在恰为该名字的引用，则字面引用优先。此后缀按 Git 的 `GET_OID_COMMIT` 规则解析：缩写必须无歧义，除非候选中恰有一个提交（该提交胜出）；全长 OID 必须真实存在；含非十六进制字符或少于 4 位的后缀以 `LBR-CLI-003` 失败（不输出歧义候选列表）；后缀指向附注 tag 对象时返回该 tag 对象本身（不剥皮）；blob 与 tree 后缀同样返回该对象——根命名空间与 Git 一样接受全部对象类型；`tags/` 命名空间在本命名空间字面 tag 与「完整名字」的本地/远程跟踪分支查找之后才解析 describe 后缀，因此恰好同名的真实引用始终优先；`heads/` 与 `remotes/` 命名空间同样按「字面分支 → 完整名字的其它命名空间查找 → describe 后缀」顺序解析；`refs/` 限定形式（`refs/tags/`、`refs/heads/`、`refs/remotes/`）沿用同一顺序。
-### `--show-ref-storage-format`
+### `--show-ref-storage-format` / `--show-ref-format`
 
-输出仓库的引用存储后端。Libra 的引用存于 SQLite，因此始终输出 `sqlite`（Git 的 `files`/`reftable` 后端未实现，见 `COMPATIBILITY.md` 的 intentionally-different）。`--json` 返回 `{"ref_storage_format": "sqlite"}`。
+输出仓库当前的引用存储后端（双后端下报告 `sqlite` 或 `redb`；Wave AD `PLM-10` 同步接受 Git 的 `--show-ref-format` 别名）。`--json` 返回 `{"ref_storage_format": "<sqlite|redb>"}`。
 
 ```bash
+libra rev-parse --show-ref-format
 libra rev-parse --show-ref-storage-format
 ```
 
@@ -174,3 +175,8 @@ main
 rev-parse resolves MERGE_AUTOSTASH while held.
 
 对称差 `A...B`（省略一侧时取 `HEAD`）依次输出 `<B_oid>`、`<A_oid>`，再为每个最佳共同祖先输出 `^<merge-base>`；无共同祖先时只输出两个提交 id。
+
+## Wave AD 补充说明（`PLM-10`）
+
+- `--show-ref-format`（`--show-ref-storage-format` 别名）按当前双后端存储输出 `sqlite` 或 `redb`。
+- 新增引用选择伪选项：`--all`、`--branches[=<pattern>]`、`--tags[=<pattern>]`、`--remotes[=<pattern>]`、`--glob=<pattern>`、`--exclude=<glob>`、`--exclude-hidden=<section>` 以及 `--not`（切换后续输出修订的 `^` 取反前缀）。

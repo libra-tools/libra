@@ -75,6 +75,10 @@ Rebase 状态（剩余和已完成提交列表、原始 HEAD 和目标 base）�
 | | `--keep-empty` | 保留 start-empty（重放前就为空）的提交而非丢弃。为 Git 兼容性接受的 no-op：Libra 的 rebase 默认就保留空提交。与 `--no-keep-empty` 组成 toggle，last-wins。 |
 | | `--no-keep-empty` | 丢弃 start-empty 提交（其 tree 等于父 tree，未引入变更）而非重放。与 `--keep-empty` 组成 toggle。（此项控制*开始*就为空的提交；`--empty=<mode>` 控制 replay 后*变空*的提交。） |
 | | `--empty=<mode>` | 如何处理 replay 后*变空*的提交（其变更已在新 base 上）：`drop` 跳过它（HEAD 不前进，并打印 `dropping <sha> <subject> -- patch contents already upstream`），`keep` 保留这个空提交。省略时 Libra **保留**——有意与 Git 不同（Git 默认 drop）；需要 Git 行为请用 `--empty=drop`。该模式会跨冲突 round-trip 到 `--continue`/`--skip`。Git 的 `stop`/`ask`（停下交由你决定）不支持（Libra 非交互 rebase 无 halt-on-empty 续作流）；它们与任何未知值均为用法错误（`LBR-CLI-002`，退出 129）。 |
+| `-r` | `--rebase-merges[=<mode>]` | 重放期间保留合并提交拓扑（默认 `no-rebase-cousins`，可选 `rebase-cousins`），生成 `label`/`reset`/`merge` todo 指令（`SAA-08`）。 |
+| `-s` | `--strategy=<strategy>` | 选择 rebase 重放使用的合并策略（`ort` 或 `recursive`；`SAA-08`）。 |
+| `-X` | `--strategy-option=<option>` | 向合并引擎透传策略选项（`ours` 或 `theirs`；可重复，末次生效；`SAA-08`）。 |
+| | `--show-current-patch` | 显示已暂停 rebase 的当前提交/补丁（`REBASE_HEAD`；`SAA-08`）。 |
 
 ### 交互式 todo 指令
 
@@ -369,7 +373,7 @@ Rebase 状态存储在 `rebase_state` SQLite 表中，包含以下字段：
 
 `libra rebase -i` 生成 Git 形状的 `git-rebase-todo`，打开 sequence editor（`GIT_SEQUENCE_EDITOR` → `sequence.editor` → 普通编辑器链），并重放 `pick`/`reword`/`edit`/`squash`/`fixup [-C|-c]`/`exec`/`break`/`drop`。`--edit-todo` 只改写进行中交互 rebase 的剩余命令。
 
-`-i` 可与 `--autosquash`（以及 `rebase.autosquash=true`）、`--root`、`--exec`（每个生成的 pick 后插入 `exec <cmd>`）和 `--autostash` 组合。`-i --update-refs` 为用法错误（129）。`--rebase-merges` 仍拒绝（`LBR-UNSUPPORTED-001`，D16 / DEFER-02）。
+`-i` 可与 `--autosquash`（以及 `rebase.autosquash=true`）、`--root`、`--exec`（每个生成的 pick 后插入 `exec <cmd>`）、`--autostash` 与 `-r`/`--rebase-merges`（`SAA-08`，含 `label`/`reset`/`merge` todo 指令与完整 `DEFER-SA-08` 签名暂停恢复）组合。`-i --update-refs` 仍为用法错误（129，D16 / DEFER-02）。
 
 ### `--onto`
 
@@ -410,7 +414,7 @@ Libra 提供折中方案：带 conflict-stop 语义的线性 rebase（Git 用户
 | Update refs | 支持；排除已检出分支，并原子比较捕获 tip 后移动 | `--update-refs` / `--no-update-refs` | N/A |
 | Fork point | 支持 upstream reflog 选点与 merge-base 回退 | `--fork-point` / `--no-fork-point` | N/A |
 | Rerere 自动暂存 | 两个标志均覆盖回放暂存（last-wins）；省略时继承 `rerere.autoUpdate` | `--rerere-autoupdate` / `--no-rerere-autoupdate` | 选择跨 `--continue` 保持 |
-| Rebase merges | 不支持 | `--rebase-merges` | 默认行为 |
+| Rebase merges | `-r` / `--rebase-merges[=rebase-cousins\|no-rebase-cousins]`（`SAA-08`） | `--rebase-merges` | 默认行为 |
 | Keep empty | `--keep-empty`（no-op；默认已保留）/ `--no-keep-empty`（丢弃 start-empty 提交） | `--keep-empty` / `--no-keep-empty` | 默认保留空提交 |
 | Empty mode | `--empty=<drop\|keep>`（become-empty；默认 **keep**） | `--empty=<drop\|keep\|stop>`（默认 drop） | N/A |
 | Force rebase | 不支持 | `--force-rebase` | N/A |

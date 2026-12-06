@@ -28,12 +28,13 @@ use git_internal::{
     },
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use super::{
     PinnedRequestScope,
     facet::{FacetCaptureCtx, FacetError},
-    facets::registry_for_scope,
+    facets::registry_for_scope_with_max_index_bytes,
     view::{
         CapturePolicy, Completeness, HeadState, WORKSPACE_SNAPSHOT_SCHEMA_VERSION,
         WorkspaceSnapshotV2,
@@ -185,6 +186,10 @@ pub struct WorkspaceSnapshotter {
     persist_reads: AtomicUsize,
     /// Debug counters for G7/G8: content `put_blob` calls during persist.
     persist_put_blobs: AtomicUsize,
+    #[cfg(test)]
+    after_index_preload_hook: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    before_facet_capture_hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl WorkspaceSnapshotter {
@@ -202,7 +207,23 @@ impl WorkspaceSnapshotter {
             scan_hash_submissions: AtomicUsize::new(0),
             persist_reads: AtomicUsize::new(0),
             persist_put_blobs: AtomicUsize::new(0),
+            #[cfg(test)]
+            after_index_preload_hook: None,
+            #[cfg(test)]
+            before_facet_capture_hook: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_after_index_preload_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.after_index_preload_hook = Some(Box::new(hook));
+        self
+    }
+
+    #[cfg(test)]
+    fn with_before_facet_capture_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.before_facet_capture_hook = Some(Box::new(hook));
+        self
     }
 
     #[allow(dead_code)] // constructed by tests to pin WorktreeIo-backed snapshot writes
@@ -259,6 +280,15 @@ impl WorkspaceSnapshotter {
     }
 
     async fn scan_working_copy_until(&self, deadline: Instant) -> Result<ScanResult, ScanError> {
+        self.scan_working_copy_until_with_index(deadline, None)
+            .await
+    }
+
+    async fn scan_working_copy_until_with_index(
+        &self,
+        deadline: Instant,
+        preloaded_index: Option<Option<&OpenedIndex>>,
+    ) -> Result<ScanResult, ScanError> {
         if self.is_bare().await? {
             // Bare storage is not a working tree. In particular, its database,
             // object store and locks must never become untracked file blobs.
@@ -272,28 +302,34 @@ impl WorkspaceSnapshotter {
                 reused_index_oid: BTreeSet::new(),
             });
         }
-        let index_path = self.scope.gitdir.join("index");
-        let index_file_mtime = fs::metadata(&index_path)
-            .ok()
-            .and_then(|metadata| metadata.modified().ok());
-        let (index, index_valid) = match fs::symlink_metadata(&index_path) {
-            // Only an actually absent entry is a valid unborn index. A
-            // dangling link or inaccessible entry cannot establish boundaries.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (Index::new(), true),
-            Err(_) => (Index::new(), false),
-            Ok(_) => match fs::metadata(&index_path) {
-                Ok(metadata) if metadata.is_file() => {
-                    if metadata.len() > self.max_bytes {
-                        return Err(ScanError::Budget("raw index byte limit".to_string()));
+        let loaded_index;
+        let opened_index = if let Some(opened) = preloaded_index {
+            opened
+        } else {
+            let index_path = self.scope.gitdir.join("index");
+            loaded_index =
+                read_index_nofollow_bounded(&index_path, self.max_bytes).map_err(|error| {
+                    match error {
+                        IndexReadError::TooLarge { .. } => {
+                            ScanError::Budget("raw index byte limit".to_string())
+                        }
+                        other => ScanError::Index(other.to_string()),
                     }
-                    match Index::from_file(&index_path) {
-                        Ok(index) => (index, true),
-                        // Raw bytes are captured separately; the wrapped
-                        // command remains responsible for its typed error.
-                        Err(_) => (Index::new(), false),
-                    }
-                }
-                Ok(_) | Err(_) => (Index::new(), false),
+                })?;
+            loaded_index.as_ref()
+        };
+        let index_file_mtime = opened_index.and_then(|opened| opened.modified);
+        let index_len_mismatch = opened_index.is_some_and(OpenedIndex::has_length_mismatch);
+        let (index, index_valid) = match opened_index {
+            // Only an actually absent entry is a valid unborn index.
+            None => (Index::new(), true),
+            Some(opened) => match parse_index_from_bytes(&opened.bytes)
+                .map_err(|error| ScanError::Index(error.to_string()))?
+            {
+                Some(index) => (index, true),
+                // Raw bytes are captured separately; the wrapped
+                // command remains responsible for its typed error.
+                None => (Index::new(), false),
             },
         };
         let mut tracked_names = BTreeSet::new();
@@ -317,7 +353,8 @@ impl WorkspaceSnapshotter {
         for entry in index.tracked_entries(0) {
             tracked_names.insert(entry.name.clone());
         }
-        let mut complete = index_valid && listing_complete && Instant::now() <= deadline;
+        let mut complete =
+            index_valid && !index_len_mismatch && listing_complete && Instant::now() <= deadline;
         for relative in all_files {
             if Instant::now() > deadline {
                 complete = false;
@@ -537,63 +574,73 @@ impl WorkspaceSnapshotter {
         // Validate authoritative repository state before scanning or writing snapshot objects.
         let head = read_head(&self.scope).await?;
         let index_path = self.scope.gitdir.join("index");
-        let index_before = match fs::metadata(&index_path) {
-            Ok(metadata) => Some(metadata),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(SnapshotError::Index(error.to_string())),
-        };
-        let scan = self.scan_working_copy_until(deadline).await?;
+        let opened_before = read_index_nofollow_bounded(&index_path, self.max_bytes)
+            .map_err(|error| SnapshotError::Index(error.to_string()))?;
+        let before_fingerprint = index_fingerprint(opened_before.as_ref());
+        let before_len_mismatch = opened_before
+            .as_ref()
+            .is_some_and(OpenedIndex::has_length_mismatch);
+        #[cfg(test)]
+        if let Some(hook) = &self.after_index_preload_hook {
+            hook();
+        }
+        let scan = self
+            .scan_working_copy_until_with_index(deadline, Some(opened_before.as_ref()))
+            .await
+            .map_err(|error| match error {
+                ScanError::Index(message) => SnapshotError::Index(message),
+                ScanError::Budget(message) if message.contains("raw index") => {
+                    SnapshotError::Index(message)
+                }
+                other => SnapshotError::Scan(other),
+            })?;
         let storage = match self.storage.clone() {
             Some(storage) => storage,
             None => ClientStorage::try_init_local(self.scope.storage.join("objects"))?,
         };
-        let index_bytes = match fs::File::open(&index_path) {
-            Ok(file) => {
-                let mut bytes = Vec::new();
-                file.take(self.max_bytes.saturating_add(1))
-                    .read_to_end(&mut bytes)
-                    .map_err(|error| SnapshotError::Index(error.to_string()))?;
-                if bytes.len() as u64 > self.max_bytes {
-                    return Err(SnapshotError::Index("raw index byte limit".to_string()));
-                }
-                bytes
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(SnapshotError::Index(error.to_string())),
-        };
-        let index_after = match fs::metadata(&index_path) {
-            Ok(metadata) => Some(metadata),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(SnapshotError::Index(error.to_string())),
-        };
+        let opened_after = read_index_nofollow_bounded(&index_path, self.max_bytes)
+            .map_err(|error| SnapshotError::Index(error.to_string()))?;
+        let after_fingerprint = index_fingerprint(opened_after.as_ref());
+        let after_len_mismatch = opened_after
+            .as_ref()
+            .is_some_and(OpenedIndex::has_length_mismatch);
         let mut completeness = scan.completeness;
-        if index_before.as_ref().map(|metadata| metadata.len())
-            != index_after.as_ref().map(|metadata| metadata.len())
-            || index_before
-                .as_ref()
-                .and_then(|metadata| metadata.modified().ok())
-                != index_after
-                    .as_ref()
-                    .and_then(|metadata| metadata.modified().ok())
-        {
+        if !index_snapshots_consistent(
+            &before_fingerprint,
+            before_len_mismatch,
+            &after_fingerprint,
+            after_len_mismatch,
+        ) {
             completeness = Completeness::Partial;
         }
-        let raw_index_oid = put_blob(&storage, &index_bytes)?;
-        let index = if index_path.exists() {
-            match Index::load(&index_path) {
-                Ok(index) => index,
-                Err(_) => {
-                    // Preserve the raw bytes and publish a partial snapshot;
-                    // the wrapped command remains responsible for its typed
-                    // index-corruption error.
-                    completeness = Completeness::Partial;
-                    Index::new()
-                }
+        let (index_bytes, index) = match opened_before {
+            Some(opened) => {
+                let index = match parse_index_from_bytes(&opened.bytes)
+                    .map_err(|error| SnapshotError::Index(error.to_string()))?
+                {
+                    Some(index) => index,
+                    None => {
+                        // Preserve the raw bytes and publish a partial snapshot;
+                        // the wrapped command remains responsible for its typed
+                        // index-corruption error.
+                        completeness = Completeness::Partial;
+                        Index::new()
+                    }
+                };
+                (opened.bytes, index)
             }
-        } else {
-            Index::new()
+            None => (Vec::new(), Index::new()),
         };
-        let registry = registry_for_scope(self.scope.clone(), storage.clone())?;
+        let raw_index_oid = put_blob(&storage, &index_bytes)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.before_facet_capture_hook {
+            hook();
+        }
+        let registry = registry_for_scope_with_max_index_bytes(
+            self.scope.clone(),
+            storage.clone(),
+            self.max_bytes,
+        )?;
         let facet_ctx = FacetCaptureCtx {
             repo_id: None,
             workspace_id: Some(workspace_id(&self.scope)),
@@ -608,6 +655,16 @@ impl WorkspaceSnapshotter {
             .map(|name| registry.capture(name, &facet_ctx))
             .collect::<Result<Vec<_>, _>>()?;
         registry.validate_captures(&captures)?;
+        let index_facet_capture = captures
+            .iter()
+            .find(|capture| capture.facet.as_str() == "index");
+        if !index_facet_matches_captured_index(
+            index_facet_capture,
+            before_fingerprint.present,
+            raw_index_oid,
+        ) {
+            completeness = Completeness::Partial;
+        }
         let sparse_facet_oid = captures
             .iter()
             .find(|capture| capture.facet.as_str() == "sparse")
@@ -935,6 +992,277 @@ impl WorkspaceSnapshotter {
         }
         files.sort();
         Ok((files, complete))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum IndexReadError {
+    Symlink,
+    NotRegularFile,
+    TooLarge { limit: u64 },
+    Io(String),
+}
+
+impl std::fmt::Display for IndexReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Symlink => write!(f, "symbolic-link index file is not supported"),
+            Self::NotRegularFile => write!(f, "index path is not a regular file"),
+            Self::TooLarge { limit } => {
+                write!(f, "raw index byte limit ({limit} bytes)")
+            }
+            Self::Io(detail) => write!(f, "{detail}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexFingerprint {
+    present: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
+    content_sha256: [u8; 32],
+}
+
+#[derive(Debug)]
+pub(super) struct OpenedIndex {
+    pub(super) bytes: Vec<u8>,
+    pub(super) len: u64,
+    pub(super) modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    content_sha256: [u8; 32],
+}
+
+impl OpenedIndex {
+    fn has_length_mismatch(&self) -> bool {
+        self.bytes.len() as u64 != self.len
+    }
+
+    fn fingerprint(&self) -> IndexFingerprint {
+        IndexFingerprint {
+            present: true,
+            len: self.len,
+            modified: self.modified,
+            #[cfg(unix)]
+            dev_ino: Some((self.dev, self.ino)),
+            content_sha256: self.content_sha256,
+        }
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn index_fingerprint(opened: Option<&OpenedIndex>) -> IndexFingerprint {
+    match opened {
+        Some(opened) => opened.fingerprint(),
+        None => IndexFingerprint {
+            present: false,
+            len: 0,
+            modified: None,
+            #[cfg(unix)]
+            dev_ino: None,
+            content_sha256: sha256_bytes(&[]),
+        },
+    }
+}
+
+fn index_snapshots_consistent(
+    before: &IndexFingerprint,
+    before_len_mismatch: bool,
+    after: &IndexFingerprint,
+    after_len_mismatch: bool,
+) -> bool {
+    !before_len_mismatch && !after_len_mismatch && before == after
+}
+
+fn index_facet_matches_captured_index(
+    index_capture: Option<&super::FacetCapture>,
+    expected_present: bool,
+    expected_raw_index_oid: ObjectHash,
+) -> bool {
+    let Some(capture) = index_capture else {
+        return false;
+    };
+    let facet_present = capture
+        .meta
+        .get("present")
+        .and_then(serde_json::Value::as_bool);
+    match (expected_present, facet_present, capture.payload_oid) {
+        (true, Some(true), Some(oid)) => oid == expected_raw_index_oid,
+        (false, Some(false), Some(oid)) => oid == expected_raw_index_oid,
+        (false, Some(false), None) => true,
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn is_nofollow_symlink_error(err: &io::Error) -> bool {
+    match err.raw_os_error() {
+        Some(libc::ELOOP) => true,
+        #[cfg(target_os = "freebsd")]
+        Some(libc::EMLINK) => true,
+        #[cfg(target_os = "netbsd")]
+        Some(libc::EFTYPE) => true,
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn clear_nonblocking_flag(file: &fs::File) -> Result<(), IndexReadError> {
+    use std::os::fd::AsRawFd;
+
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid, verified regular-file descriptor owned by `file`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(IndexReadError::Io(io::Error::last_os_error().to_string()));
+    }
+    if (flags & libc::O_NONBLOCK) != 0 {
+        // SAFETY: `fd` remains owned by `file` and only descriptor status flags are updated.
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+        if rc < 0 {
+            return Err(IndexReadError::Io(io::Error::last_os_error().to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn open_index_file_nofollow(index_path: &Path) -> Result<Option<fs::File>, IndexReadError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(index_path)
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) if is_nofollow_symlink_error(&err) => Err(IndexReadError::Symlink),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EISDIR) | Some(libc::ENXIO)) => {
+                Err(IndexReadError::NotRegularFile)
+            }
+            Err(err) => Err(IndexReadError::Io(err.to_string())),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(index_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(IndexReadError::Io(err.to_string())),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|err| IndexReadError::Io(err.to_string()))?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(IndexReadError::Symlink);
+        }
+        Ok(Some(file))
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = index_path;
+        Err(IndexReadError::Io(
+            "safe no-follow index loading is unsupported on this platform".to_string(),
+        ))
+    }
+}
+
+/// Open `index_path` without following symlinks or reparse points and without
+/// blocking on FIFOs, validate that the open handle is a regular file within
+/// `max_bytes`, and read its raw bytes + stat metadata from that exact handle.
+pub(super) fn read_index_nofollow_bounded(
+    index_path: &Path,
+    max_bytes: u64,
+) -> Result<Option<OpenedIndex>, IndexReadError> {
+    let Some(file) = open_index_file_nofollow(index_path)? else {
+        return Ok(None);
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| IndexReadError::Io(err.to_string()))?;
+    if !meta.is_file() {
+        return Err(IndexReadError::NotRegularFile);
+    }
+    let len = meta.len();
+    if len > max_bytes {
+        return Err(IndexReadError::TooLarge { limit: max_bytes });
+    }
+    let modified = meta.modified().ok();
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(unix)]
+    clear_nonblocking_flag(&file)?;
+
+    let initial_cap = usize::try_from(len.min(1024 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| IndexReadError::Io(err.to_string()))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(IndexReadError::TooLarge { limit: max_bytes });
+    }
+    let content_sha256 = sha256_bytes(&bytes);
+    Ok(Some(OpenedIndex {
+        bytes,
+        len,
+        modified,
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+        content_sha256,
+    }))
+}
+
+/// Parse a Git index strictly from already-read raw bytes via a private
+/// temporary file so `.libra/index` is never reopened by path.
+///
+/// Returns `Ok(None)` when the bytes fail index decoding so callers can
+/// preserve raw bytes and downgrade completeness to `Completeness::Partial`.
+fn parse_index_from_bytes(bytes: &[u8]) -> Result<Option<Index>, IndexReadError> {
+    use std::io::Write as _;
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".libra-op-idx-")
+        .tempfile()
+        .map_err(|err| {
+            IndexReadError::Io(format!("failed to create temporary index file: {err}"))
+        })?;
+    tmp.write_all(bytes).map_err(|err| {
+        IndexReadError::Io(format!("failed to write temporary index file: {err}"))
+    })?;
+    tmp.flush().map_err(|err| {
+        IndexReadError::Io(format!("failed to flush temporary index file: {err}"))
+    })?;
+
+    match Index::from_file(tmp.path()) {
+        Ok(index) => Ok(Some(index)),
+        Err(_) => Ok(None),
     }
 }
 
@@ -1848,5 +2176,593 @@ mod tests {
             reused_index_oid: BTreeSet::new(),
         };
         assert_eq!(scan, expected);
+    }
+
+    async fn index_safety_snapshot_fixture()
+    -> (tempfile::TempDir, WorkspaceSnapshotter, ClientStorage) {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let dir = tempfile::tempdir().expect("create index-safety tempdir");
+        let root = dir.path().canonicalize().expect("canonical root");
+        let worktree = root.join("repo");
+        let storage_path = worktree.join(".libra");
+        fs::create_dir_all(storage_path.join("objects")).expect("create .libra/objects");
+
+        let db_path = storage_path.join(util::DATABASE);
+        let conn =
+            crate::internal::db::create_database(db_path.to_str().expect("UTF-8 database path"))
+                .await
+                .expect("create repository database");
+        crate::internal::model::reference::ActiveModel {
+            name: Set(Some("main".to_string())),
+            kind: Set(crate::internal::model::reference::ConfigKind::Head),
+            commit: Set(None),
+            remote: Set(None),
+            worktree_id: Set(None),
+            ..Default::default()
+        }
+        .insert(&conn)
+        .await
+        .expect("insert unborn HEAD");
+        conn.close().await.expect("close setup database");
+
+        let scope = PinnedRequestScope {
+            scope: crate::internal::worktree_scope::WorktreeScope::Main,
+            workdir: worktree.clone(),
+            worktree_root: worktree,
+            gitdir: storage_path.clone(),
+            storage: storage_path.clone(),
+        };
+        let storage = ClientStorage::try_init_local(storage_path.join("objects")).expect("storage");
+        let seed = ObjectHash::from_type_and_data(ObjectType::Blob, b"index-safety-seed");
+        let snapshotter =
+            WorkspaceSnapshotter::new(scope, WorkspaceStatePointer::new("index-safety", seed, 0))
+                .with_storage(storage.clone());
+        (dir, snapshotter, storage)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_and_index_facet_reject_symlink_index_without_storing_secret() {
+        use std::os::unix::fs::symlink;
+
+        use super::super::{RawIndexFacet, StateFacet};
+
+        let (_dir, mut snapshotter, storage) = index_safety_snapshot_fixture().await;
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let secret_path = outside.path().join("secret.txt");
+        let secret_bytes = b"EXTERNAL_SECRET_FILE_MUST_NEVER_BE_CAPTURED\n";
+        fs::write(&secret_path, secret_bytes).expect("write external secret");
+        let secret_oid = ObjectHash::from_type_and_data(ObjectType::Blob, secret_bytes);
+
+        let index_path = snapshotter.scope.gitdir.join("index");
+        symlink(&secret_path, &index_path).expect("symlink .libra/index -> secret");
+
+        let cap_err = snapshotter
+            .capture()
+            .await
+            .expect_err("snapshot capture must reject symlink .libra/index");
+        assert!(
+            matches!(cap_err, SnapshotError::Index(ref msg) if msg.contains("symbolic-link")),
+            "expected SnapshotError::Index mentioning symbolic-link, got: {cap_err:?}"
+        );
+
+        let scan_err = snapshotter
+            .scan_working_copy()
+            .await
+            .expect_err("working-copy scan must reject symlink .libra/index");
+        assert!(
+            matches!(scan_err, ScanError::Index(ref msg) if msg.contains("symbolic-link")),
+            "expected ScanError::Index mentioning symbolic-link, got: {scan_err:?}"
+        );
+
+        let facet = RawIndexFacet::new(snapshotter.scope.clone(), storage.clone());
+        let facet_err = facet
+            .capture(&FacetCaptureCtx::default())
+            .expect_err("index facet capture must reject symlink .libra/index");
+        assert!(
+            matches!(facet_err, FacetError::Capture(ref msg) if msg.contains("symbolic-link")),
+            "expected FacetError::Capture mentioning symbolic-link, got: {facet_err:?}"
+        );
+
+        assert!(
+            !storage.exist(&secret_oid),
+            "symlink target secret must never be stored as an object blob"
+        );
+
+        // Dangling symlink must also fail closed across capture, scan, and facet.
+        fs::remove_file(&index_path).expect("remove live symlink");
+        symlink(outside.path().join("missing-index"), &index_path)
+            .expect("dangling symlink .libra/index");
+
+        let dangling_cap_err = snapshotter
+            .capture()
+            .await
+            .expect_err("snapshot capture must reject dangling symlink .libra/index");
+        assert!(
+            matches!(dangling_cap_err, SnapshotError::Index(ref msg) if msg.contains("symbolic-link")),
+            "expected SnapshotError::Index on dangling symlink, got: {dangling_cap_err:?}"
+        );
+        let dangling_facet_err = facet
+            .capture(&FacetCaptureCtx::default())
+            .expect_err("index facet capture must reject dangling symlink .libra/index");
+        assert!(
+            matches!(dangling_facet_err, FacetError::Capture(ref msg) if msg.contains("symbolic-link")),
+            "expected FacetError::Capture on dangling symlink, got: {dangling_facet_err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_and_index_facet_reject_fifo_index_without_blocking() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+        use super::super::{RawIndexFacet, StateFacet};
+
+        let (_dir, mut snapshotter, storage) = index_safety_snapshot_fixture().await;
+        let index_path = snapshotter.scope.gitdir.join("index");
+        let c_index = CString::new(index_path.as_os_str().as_bytes()).expect("valid CString");
+        // SAFETY: `c_index` is a valid NUL-terminated path for creating a test FIFO.
+        let rc = unsafe { libc::mkfifo(c_index.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+        let cap_err = tokio::time::timeout(Duration::from_secs(5), snapshotter.capture())
+            .await
+            .expect("snapshot capture must not block on FIFO .libra/index")
+            .expect_err("snapshot capture must reject FIFO .libra/index");
+        assert!(
+            matches!(cap_err, SnapshotError::Index(ref msg) if msg.contains("not a regular file")),
+            "expected SnapshotError::Index mentioning not a regular file, got: {cap_err:?}"
+        );
+
+        let scan_err =
+            tokio::time::timeout(Duration::from_secs(5), snapshotter.scan_working_copy())
+                .await
+                .expect("working-copy scan must not block on FIFO .libra/index")
+                .expect_err("working-copy scan must reject FIFO .libra/index");
+        assert!(
+            matches!(scan_err, ScanError::Index(ref msg) if msg.contains("not a regular file")),
+            "expected ScanError::Index mentioning not a regular file, got: {scan_err:?}"
+        );
+
+        let facet = RawIndexFacet::new(snapshotter.scope.clone(), storage);
+        let facet_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || facet.capture(&FacetCaptureCtx::default())),
+        )
+        .await
+        .expect("index facet capture must not block on FIFO .libra/index")
+        .expect("join blocking facet capture")
+        .expect_err("index facet capture must reject FIFO .libra/index");
+        assert!(
+            matches!(facet_err, FacetError::Capture(ref msg) if msg.contains("not a regular file")),
+            "expected FacetError::Capture mentioning not a regular file, got: {facet_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_index_facet_reject_oversized_regular_index() {
+        use super::super::{RawIndexFacet, StateFacet};
+
+        let (_dir, snapshotter, storage) = index_safety_snapshot_fixture().await;
+        let mut snapshotter = snapshotter.with_limits(Duration::from_secs(10), 1000, 64);
+
+        let oversized_bytes = vec![b'X'; 128];
+        let oversized_oid = ObjectHash::from_type_and_data(ObjectType::Blob, &oversized_bytes);
+        fs::write(snapshotter.scope.gitdir.join("index"), &oversized_bytes)
+            .expect("write oversized index");
+
+        let cap_err = snapshotter
+            .capture()
+            .await
+            .expect_err("snapshot capture must reject oversized .libra/index");
+        assert!(
+            matches!(cap_err, SnapshotError::Index(ref msg) if msg.contains("byte limit")),
+            "expected SnapshotError::Index mentioning byte limit, got: {cap_err:?}"
+        );
+
+        let scan_err = snapshotter
+            .scan_working_copy()
+            .await
+            .expect_err("working-copy scan must reject oversized .libra/index");
+        assert!(
+            matches!(scan_err, ScanError::Budget(ref msg) if msg.contains("byte limit")),
+            "expected ScanError::Budget mentioning byte limit, got: {scan_err:?}"
+        );
+
+        let facet =
+            RawIndexFacet::new(snapshotter.scope.clone(), storage.clone()).with_max_bytes(64);
+        let facet_err = facet
+            .capture(&FacetCaptureCtx::default())
+            .expect_err("index facet capture must reject oversized .libra/index");
+        assert!(
+            matches!(facet_err, FacetError::Capture(ref msg) if msg.contains("byte limit")),
+            "expected FacetError::Capture mentioning byte limit, got: {facet_err:?}"
+        );
+
+        assert!(
+            !storage.exist(&oversized_oid),
+            "oversized index payload must not be stored as a blob"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_index_facet_capture_normal_and_missing_index_cleanly() {
+        use super::super::{RawIndexFacet, StateFacet};
+
+        // 1. Missing `.libra/index` (unborn repo) captures cleanly.
+        {
+            let (_dir, mut snapshotter, storage) = index_safety_snapshot_fixture().await;
+            let index_path = snapshotter.scope.gitdir.join("index");
+            assert!(!index_path.exists());
+            fs::write(snapshotter.scope.worktree_root.join("note.txt"), b"hello\n")
+                .expect("write untracked file");
+
+            let outcome = snapshotter
+                .capture()
+                .await
+                .expect("capture with missing index must succeed");
+            assert_eq!(outcome.snapshot.completeness, Completeness::Full);
+            assert_eq!(
+                storage
+                    .get(&outcome.snapshot.raw_index_blob_oid)
+                    .expect("empty raw index blob"),
+                Vec::<u8>::new()
+            );
+            assert!(
+                !index_path.exists(),
+                "capture must not fabricate .libra/index"
+            );
+
+            let facet = RawIndexFacet::new(snapshotter.scope.clone(), storage.clone());
+            let facet_cap = facet
+                .capture(&FacetCaptureCtx::default())
+                .expect("index facet capture with missing index");
+            assert_eq!(facet_cap.meta["present"], false);
+            assert_eq!(facet_cap.meta["length"], 0);
+        }
+
+        // 2. Normal regular `.libra/index` captures cleanly and preserves exact bytes.
+        {
+            let (_dir, mut snapshotter, storage) = index_safety_snapshot_fixture().await;
+            let worktree = snapshotter.scope.worktree_root.clone();
+            let tracked_bytes = b"tracked payload\n";
+            fs::write(worktree.join("tracked.txt"), tracked_bytes).expect("write tracked file");
+            let tracked_oid = ObjectHash::from_type_and_data(ObjectType::Blob, tracked_bytes);
+            let mut index = Index::new();
+            index.add(
+                IndexEntry::new_from_file(Path::new("tracked.txt"), tracked_oid, &worktree)
+                    .expect("index entry"),
+            );
+            let index_path = snapshotter.scope.gitdir.join("index");
+            index.save(&index_path).expect("save regular index");
+            let raw_bytes = fs::read(&index_path).expect("read saved index");
+
+            let outcome = snapshotter
+                .capture()
+                .await
+                .expect("capture with normal regular index must succeed");
+            assert_eq!(outcome.snapshot.completeness, Completeness::Full);
+            assert_eq!(
+                storage
+                    .get(&outcome.snapshot.raw_index_blob_oid)
+                    .expect("raw index blob"),
+                raw_bytes
+            );
+            assert!(storage.exist(&tracked_oid));
+
+            let facet = RawIndexFacet::new(snapshotter.scope.clone(), storage.clone());
+            let facet_cap = facet
+                .capture(&FacetCaptureCtx::default())
+                .expect("index facet capture with normal regular index");
+            assert_eq!(facet_cap.meta["present"], true);
+            assert_eq!(facet_cap.meta["length"], raw_bytes.len());
+            assert_eq!(
+                storage
+                    .get(&facet_cap.payload_oid.expect("payload oid"))
+                    .expect("facet blob"),
+                raw_bytes
+            );
+        }
+    }
+
+    fn build_single_entry_index_bytes(worktree: &Path, filename: &str, content: &[u8]) -> Vec<u8> {
+        let oid = ObjectHash::from_type_and_data(ObjectType::Blob, content);
+        let mut index = Index::new();
+        index.add(
+            IndexEntry::new_from_file(Path::new(filename), oid, worktree).expect("index entry"),
+        );
+        let tmp = tempfile::NamedTempFile::new().expect("temp index file");
+        index.save(tmp.path()).expect("save temp index");
+        fs::read(tmp.path()).expect("read temp index bytes")
+    }
+
+    #[tokio::test]
+    async fn capture_and_scan_reuse_single_preloaded_index_image() {
+        let (_dir, snapshotter, storage) = index_safety_snapshot_fixture().await;
+        let worktree = snapshotter.scope.worktree_root.clone();
+        let index_path = snapshotter.scope.gitdir.join("index");
+
+        fs::write(worktree.join("a.txt"), b"alpha\n").expect("write a.txt");
+        fs::write(worktree.join("b.txt"), b"bravo\n").expect("write b.txt");
+        let index_a_bytes = build_single_entry_index_bytes(&worktree, "a.txt", b"alpha\n");
+        let index_b_bytes = build_single_entry_index_bytes(&worktree, "b.txt", b"bravo\n");
+        assert_ne!(index_a_bytes, index_b_bytes);
+
+        // Direct check: scan_working_copy_until_with_index uses the preloaded
+        // index image instead of re-opening `.libra/index` from disk.
+        fs::write(&index_path, &index_a_bytes).expect("write index A");
+        let opened_a = read_index_nofollow_bounded(&index_path, snapshotter.max_bytes)
+            .expect("preload index A");
+        fs::write(&index_path, &index_b_bytes).expect("overwrite on-disk index with B");
+
+        let deadline = Instant::now() + snapshotter.timeout;
+        let scan_with_a = snapshotter
+            .scan_working_copy_until_with_index(deadline, Some(opened_a.as_ref()))
+            .await
+            .expect("scan with preloaded index A");
+        assert!(scan_with_a.tracked.contains_key("a.txt"));
+        assert!(!scan_with_a.tracked.contains_key("b.txt"));
+        assert!(scan_with_a.untracked.contains_key("b.txt"));
+        assert!(!scan_with_a.untracked.contains_key("a.txt"));
+
+        // Preloaded absent index (`Some(None)`) must also ignore a newly created
+        // on-disk `.libra/index`.
+        let scan_with_absent = snapshotter
+            .scan_working_copy_until_with_index(deadline, Some(None))
+            .await
+            .expect("scan with preloaded absent index");
+        assert!(scan_with_absent.tracked.is_empty());
+        assert!(scan_with_absent.untracked.contains_key("a.txt"));
+        assert!(scan_with_absent.untracked.contains_key("b.txt"));
+
+        // End-to-end capture check: mutating `.libra/index` after preload must
+        // keep scan, raw_index_blob_oid, and index_tree_oid bound to image A
+        // while downgrading completeness to Partial.
+        fs::write(&index_path, &index_a_bytes).expect("restore index A");
+        let hook_index_path = index_path.clone();
+        let hook_index_b = index_b_bytes.clone();
+        let mut snapshotter = snapshotter.with_after_index_preload_hook(move || {
+            fs::write(&hook_index_path, &hook_index_b).expect("mutate index to B after preload");
+        });
+
+        let outcome = snapshotter
+            .capture()
+            .await
+            .expect("capture after mid-scan index change");
+        let expected_raw_oid = ObjectHash::from_type_and_data(ObjectType::Blob, &index_a_bytes);
+        assert_eq!(outcome.snapshot.raw_index_blob_oid, expected_raw_oid);
+        assert_eq!(
+            storage
+                .get(&outcome.snapshot.raw_index_blob_oid)
+                .expect("stored raw index blob"),
+            index_a_bytes
+        );
+        let untracked_manifest: UntrackedManifest = serde_json::from_slice(
+            &storage
+                .get(&outcome.snapshot.untracked_manifest_oid)
+                .expect("stored untracked manifest"),
+        )
+        .expect("decode untracked manifest");
+        assert!(
+            untracked_manifest.files.contains_key("b.txt"),
+            "scan must have observed image A where b.txt is untracked"
+        );
+        assert!(
+            !untracked_manifest.files.contains_key("a.txt"),
+            "scan must have observed image A where a.txt is tracked"
+        );
+        assert_eq!(
+            outcome.snapshot.completeness,
+            Completeness::Partial,
+            "index drift between preload and post-scan check must downgrade completeness"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_length_same_mtime_index_rewrite_marks_snapshot_partial() {
+        use std::io::Write as _;
+
+        // 1. Unit check on fingerprint consistency helper: identical metadata
+        // (present, len, modified, Unix dev/ino) with different SHA-256 fails.
+        let fixed_time = Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let fp_a = IndexFingerprint {
+            present: true,
+            len: 128,
+            modified: fixed_time,
+            #[cfg(unix)]
+            dev_ino: Some((7, 42)),
+            content_sha256: sha256_bytes(b"index-image-aaaa"),
+        };
+        let fp_b = IndexFingerprint {
+            present: true,
+            len: 128,
+            modified: fixed_time,
+            #[cfg(unix)]
+            dev_ino: Some((7, 42)),
+            content_sha256: sha256_bytes(b"index-image-bbbb"),
+        };
+        assert!(index_snapshots_consistent(&fp_a, false, &fp_a, false));
+        assert!(
+            !index_snapshots_consistent(&fp_a, false, &fp_b, false),
+            "same-length, same-mtime, same-inode content rewrite must fail consistency check"
+        );
+        assert!(!index_snapshots_consistent(&fp_a, true, &fp_a, false));
+        assert!(!index_snapshots_consistent(&fp_a, false, &fp_a, true));
+
+        let fp_absent = index_fingerprint(None);
+        let fp_present_empty = IndexFingerprint {
+            present: true,
+            len: 0,
+            modified: None,
+            #[cfg(unix)]
+            dev_ino: None,
+            content_sha256: sha256_bytes(&[]),
+        };
+        assert!(
+            !index_snapshots_consistent(&fp_absent, false, &fp_present_empty, false),
+            "absent vs present empty index must fail consistency check"
+        );
+
+        // 2. End-to-end capture check with an in-place same-length, same-mtime
+        // rewrite of `.libra/index` during the scan window.
+        let (_dir, snapshotter, _storage) = index_safety_snapshot_fixture().await;
+        let worktree = snapshotter.scope.worktree_root.clone();
+        let index_path = snapshotter.scope.gitdir.join("index");
+
+        fs::write(worktree.join("a.txt"), b"alpha\n").expect("write a.txt");
+        fs::write(worktree.join("b.txt"), b"bravo\n").expect("write b.txt");
+        let index_a_bytes = build_single_entry_index_bytes(&worktree, "a.txt", b"alpha\n");
+        let index_b_bytes = build_single_entry_index_bytes(&worktree, "b.txt", b"bravo\n");
+        assert_eq!(
+            index_a_bytes.len(),
+            index_b_bytes.len(),
+            "single-entry indexes with equal path lengths must have equal byte lengths"
+        );
+        assert_ne!(index_a_bytes, index_b_bytes);
+
+        fs::write(&index_path, &index_a_bytes).expect("write initial index A");
+        let before = read_index_nofollow_bounded(&index_path, snapshotter.max_bytes)
+            .expect("read before index")
+            .expect("initial index must exist");
+        let original_mtime = before.modified.expect("index mtime");
+
+        let hook_index_path = index_path.clone();
+        let hook_index_b = index_b_bytes.clone();
+        let mut snapshotter = snapshotter.with_after_index_preload_hook(move || {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(&hook_index_path)
+                .expect("open index in place");
+            file.write_all(&hook_index_b)
+                .expect("overwrite index bytes in place");
+            file.flush().expect("flush overwritten index");
+            file.set_modified(original_mtime)
+                .expect("restore original index mtime");
+        });
+
+        let outcome = snapshotter
+            .capture()
+            .await
+            .expect("capture after same-length same-mtime rewrite");
+
+        let after = read_index_nofollow_bounded(&index_path, snapshotter.max_bytes)
+            .expect("read after index")
+            .expect("rewritten index must exist");
+        assert_eq!(before.len, after.len, "length must remain identical");
+        assert_eq!(
+            before.modified, after.modified,
+            "mtime must remain identical"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            (before.dev, before.ino),
+            (after.dev, after.ino),
+            "in-place rewrite must preserve dev/ino"
+        );
+        assert_ne!(
+            before.content_sha256, after.content_sha256,
+            "content SHA-256 must detect the rewrite"
+        );
+        assert_eq!(
+            outcome.snapshot.raw_index_blob_oid,
+            ObjectHash::from_type_and_data(ObjectType::Blob, &index_a_bytes)
+        );
+        assert_eq!(
+            outcome.snapshot.completeness,
+            Completeness::Partial,
+            "same-length same-mtime rewrite must downgrade snapshot completeness to Partial"
+        );
+    }
+
+    #[tokio::test]
+    async fn index_facet_disagreement_marks_snapshot_partial() {
+        let empty_oid = ObjectHash::from_type_and_data(ObjectType::Blob, &[]);
+        let other_oid = ObjectHash::from_type_and_data(ObjectType::Blob, b"different-index");
+
+        let make_capture =
+            |present: bool, payload_oid: Option<ObjectHash>| super::super::FacetCapture {
+                facet: super::super::FacetName::from("index"),
+                schema_version: 1,
+                payload_oid,
+                meta: serde_json::json!({"byte_exact": true, "length": 0, "present": present}),
+            };
+
+        assert!(index_facet_matches_captured_index(
+            Some(&make_capture(true, Some(other_oid))),
+            true,
+            other_oid
+        ));
+        assert!(!index_facet_matches_captured_index(
+            Some(&make_capture(true, Some(empty_oid))),
+            true,
+            other_oid
+        ));
+        assert!(!index_facet_matches_captured_index(
+            Some(&make_capture(false, Some(empty_oid))),
+            true,
+            empty_oid
+        ));
+        assert!(index_facet_matches_captured_index(
+            Some(&make_capture(false, Some(empty_oid))),
+            false,
+            empty_oid
+        ));
+        assert!(!index_facet_matches_captured_index(
+            Some(&make_capture(true, Some(empty_oid))),
+            false,
+            empty_oid
+        ));
+        assert!(!index_facet_matches_captured_index(None, false, empty_oid));
+
+        // End-to-end: `.libra/index` absent at before/after scan, then created
+        // as an empty file right before the `"index"` facet captures it.
+        let (_dir, snapshotter, _storage) = index_safety_snapshot_fixture().await;
+        let index_path = snapshotter.scope.gitdir.join("index");
+        assert!(!index_path.exists());
+        let hook_index_path = index_path.clone();
+        let mut snapshotter = snapshotter.with_before_facet_capture_hook(move || {
+            fs::write(&hook_index_path, b"").expect("create empty index before facet capture");
+        });
+
+        let outcome = snapshotter
+            .capture()
+            .await
+            .expect("capture with index created before facet capture");
+        assert_eq!(
+            outcome.snapshot.completeness,
+            Completeness::Partial,
+            "absent-to-present drift before index facet capture must mark snapshot Partial"
+        );
+
+        // End-to-end: present `.libra/index` unchanged across before/after scan,
+        // then rewritten right before the `"index"` facet captures it.
+        let (_dir2, snapshotter2, _storage2) = index_safety_snapshot_fixture().await;
+        let worktree2 = snapshotter2.scope.worktree_root.clone();
+        let index_path2 = snapshotter2.scope.gitdir.join("index");
+        fs::write(worktree2.join("a.txt"), b"alpha\n").expect("write a.txt");
+        fs::write(worktree2.join("b.txt"), b"bravo\n").expect("write b.txt");
+        let index_a_bytes = build_single_entry_index_bytes(&worktree2, "a.txt", b"alpha\n");
+        let index_b_bytes = build_single_entry_index_bytes(&worktree2, "b.txt", b"bravo\n");
+        fs::write(&index_path2, &index_a_bytes).expect("write initial index A");
+        let hook_path2 = index_path2.clone();
+        let hook_bytes2 = index_b_bytes.clone();
+        let mut snapshotter2 = snapshotter2.with_before_facet_capture_hook(move || {
+            fs::write(&hook_path2, &hook_bytes2).expect("rewrite index before facet capture");
+        });
+
+        let outcome2 = snapshotter2
+            .capture()
+            .await
+            .expect("capture with index rewritten before facet capture");
+        assert_eq!(
+            outcome2.snapshot.raw_index_blob_oid,
+            ObjectHash::from_type_and_data(ObjectType::Blob, &index_a_bytes)
+        );
+        assert_eq!(
+            outcome2.snapshot.completeness,
+            Completeness::Partial,
+            "present-to-modified drift before index facet capture must mark snapshot Partial"
+        );
     }
 }

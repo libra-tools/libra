@@ -4721,3 +4721,160 @@ fn rbt03_arbitrary_namespaces_unconfigured_remotes_symrefs_and_scoping() {
         "refs/remotes/unconf/HEAD\nrefs/remotes/unconf/main\n"
     );
 }
+
+#[test]
+fn rbt04_for_each_ref_include_root_refs_tc3295_tc3297_tc3298() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Seed worktree pseudo-refs, valid root symrefs, dangling/cyclic root
+    // symrefs, a non-root symref, and a remote HEAD.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "ORIG_HEAD", &head_oid], p),
+        "update-ref ORIG_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "CHERRY_PICK_HEAD", &head_oid], p),
+        "update-ref CHERRY_PICK_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "AUTO_MERGE", &head_oid], p),
+        "update-ref AUTO_MERGE",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "CUSTOM_HEAD", "refs/heads/main"], p),
+        "symbolic-ref CUSTOM_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "CHAIN_HEAD", "CUSTOM_HEAD"], p),
+        "symbolic-ref CHAIN_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "DANGLING_HEAD", "refs/heads/missing"], p),
+        "symbolic-ref DANGLING_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "CYC_A_HEAD", "CYC_B_HEAD"], p),
+        "symbolic-ref CYC_A_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "CYC_B_HEAD", "CYC_A_HEAD"], p),
+        "symbolic-ref CYC_B_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "NOT_ROOT", "refs/heads/main"], p),
+        "symbolic-ref NOT_ROOT",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", &head_oid], p),
+        "update-ref origin/main",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            p,
+        ),
+        "symbolic-ref origin/HEAD",
+    );
+
+    let fer_lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("for-each-ref {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // Without --include-root-refs, root refs are omitted.
+    let without = fer_lines(&["for-each-ref", "--format=%(refname)"]);
+    assert!(
+        !without.contains(&"HEAD".to_string()) && !without.contains(&"ORIG_HEAD".to_string()),
+        "without --include-root-refs must omit root refs: {without:?}"
+    );
+
+    // TC-3298 (t6302#5): --include-root-refs enumerates resolved root refs &
+    // pseudo-refs while omitting DANGLING_HEAD, cyclic symrefs, and non-root names.
+    let with_root = fer_lines(&[
+        "for-each-ref",
+        "--include-root-refs",
+        "--format=%(refname)|%(symref)|%(refname:short)",
+    ]);
+    assert_eq!(
+        with_root,
+        vec![
+            "AUTO_MERGE||AUTO_MERGE",
+            "CHAIN_HEAD|refs/heads/main|CHAIN_HEAD",
+            "CHERRY_PICK_HEAD||CHERRY_PICK_HEAD",
+            "CUSTOM_HEAD|refs/heads/main|CUSTOM_HEAD",
+            "HEAD|refs/heads/main|HEAD",
+            "ORIG_HEAD||ORIG_HEAD",
+            "refs/heads/main||main",
+            "refs/remotes/origin/HEAD|refs/remotes/origin/main|origin",
+            "refs/remotes/origin/main||origin/main",
+        ]
+    );
+
+    // TC-3295 / TC-3297: `*HEAD` matches only root *HEAD refs (not
+    // `refs/remotes/origin/HEAD`, not `DANGLING_HEAD`).
+    let star_head = fer_lines(&[
+        "for-each-ref",
+        "--include-root-refs",
+        "--format=%(refname)",
+        "*HEAD",
+    ]);
+    assert_eq!(
+        star_head,
+        vec![
+            "CHAIN_HEAD",
+            "CHERRY_PICK_HEAD",
+            "CUSTOM_HEAD",
+            "HEAD",
+            "ORIG_HEAD",
+        ]
+    );
+
+    // Exact `HEAD` pattern matches only `HEAD` (never `ORIG_HEAD` or `refs/remotes/origin/HEAD`).
+    assert_eq!(
+        fer_lines(&[
+            "for-each-ref",
+            "--include-root-refs",
+            "--format=%(refname)",
+            "HEAD",
+        ]),
+        vec!["HEAD"]
+    );
+
+    // Detached HEAD appears with empty %(symref).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", "HEAD"], p),
+        "detach HEAD",
+    );
+    let detached = fer_lines(&[
+        "for-each-ref",
+        "--include-root-refs",
+        "--format=%(refname)|%(symref)",
+        "HEAD",
+    ]);
+    assert_eq!(detached, vec!["HEAD|"]);
+
+    // Unborn HEAD is omitted from --include-root-refs.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "unborn-root-test"], p),
+        "checkout --orphan",
+    );
+    let unborn = fer_lines(&[
+        "for-each-ref",
+        "--include-root-refs",
+        "--format=%(refname)",
+        "HEAD",
+    ]);
+    assert!(unborn.is_empty(), "unborn HEAD must be omitted: {unborn:?}");
+}

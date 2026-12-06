@@ -110,8 +110,6 @@ For updates, `action` is `"set"`; for deletions, `action` is `"delete"`.
 - Historical sequencer/merge pseudo-refs (`ORIG_HEAD`, `MERGE_HEAD`,
   `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `REBASE_HEAD`, `FETCH_HEAD`) remain
   projected from sequencer state and are rejected as generic symbolic ref names.
-- `HEAD` update targets must be local branch refs under `refs/heads/` (unborn
-  branches are supported); `refs/remotes/<remote>/HEAD` targets must stay under
-  `refs/remotes/<remote>/`.
-- Overwriting an existing direct ref with a symbolic ref and cross-remote
-  `refs/remotes/<remote>/HEAD` targets remain intentionally refused.
+- `HEAD` update targets support local branch refs under `refs/heads/` (including unborn branches) as well as non-`refs/heads/*` refs (`RBT-04` / `TC-0347`); `refs/remotes/<remote>/HEAD` targets stay under `refs/remotes/<remote>/`.
+- Overwriting an existing direct ref with a symbolic ref is performed atomically across SQLite and Redb (`RBT-04` / `#556`); cross-remote `refs/remotes/<remote>/HEAD` targets remain intentionally refused.
+- Dual-backend `list_symbolic_refs` exposes symbolic refs consistently to [`libra for-each-ref --include-root-refs`](for-each-ref.md) and [`libra branch`](branch.md).

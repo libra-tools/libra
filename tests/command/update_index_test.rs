@@ -1028,9 +1028,11 @@ fn mark_all_assume_valid(repo: &std::path::Path) {
         .expect("save index");
 }
 
-/// issues/637: newly staged entries carry no `CE_VALID`, and `--refresh`
-/// clears the bit left by older releases from every stage-0 entry — clean,
-/// stat-refreshed and modified alike — so Git reading the index sees edits.
+/// PLM-05 / GAW-09: newly staged entries carry no `CE_VALID`, `--refresh`
+/// skips `assume_valid` entries while preserving the bit, and `--really-refresh`
+/// re-checks them against the working tree (preserving `CE_VALID` on clean/
+/// stat-only entries and clearing `CE_VALID` + reporting `needs update` on
+/// modified ones, matching Git 2.56).
 #[test]
 fn update_index_refresh_clears_legacy_assume_valid() {
     let repo = init_repo();
@@ -1047,7 +1049,7 @@ fn update_index_refresh_clears_legacy_assume_valid() {
     assert_eq!(
         assume_valid_paths(repo.path()),
         ["a.txt", "b.txt", "c.txt"],
-        "precondition: legacy index with CE_VALID on every entry"
+        "precondition: index with CE_VALID on every entry"
     );
 
     // a.txt: untouched; b.txt: stat-only drift; c.txt: modified content.
@@ -1055,20 +1057,43 @@ fn update_index_refresh_clears_legacy_assume_valid() {
     fs::write(repo.path().join("b.txt"), "b\n").expect("rewrite same content");
     fs::write(repo.path().join("c.txt"), "changed\n").expect("modify");
 
-    let output = run_libra_command(&["update-index", "--refresh"], repo.path());
+    // Plain `--refresh` trusts CE_VALID entries without reporting edits or clearing bits.
+    let refresh_out = run_libra_command(&["update-index", "--refresh"], repo.path());
     assert_eq!(
-        output.status.code(),
-        Some(1),
-        "modified c.txt must still be reported: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "c.txt: needs update"
+        refresh_out.status.code(),
+        Some(0),
+        "--refresh must skip CE_VALID entries: {}",
+        String::from_utf8_lossy(&refresh_out.stderr)
     );
     assert!(
-        assume_valid_paths(repo.path()).is_empty(),
-        "refresh must clear the legacy CE_VALID bit from every entry"
+        String::from_utf8_lossy(&refresh_out.stdout)
+            .trim()
+            .is_empty(),
+        "--refresh must not report modified CE_VALID entries"
+    );
+    assert_eq!(
+        assume_valid_paths(repo.path()),
+        ["a.txt", "b.txt", "c.txt"],
+        "--refresh must preserve CE_VALID on every entry"
+    );
+
+    // `--really-refresh` re-checks CE_VALID entries: clean & stat-only keep CE_VALID,
+    // modified `c.txt` clears CE_VALID and reports `needs update` (exit 1).
+    let really_out = run_libra_command(&["update-index", "--really-refresh"], repo.path());
+    assert_eq!(
+        really_out.status.code(),
+        Some(1),
+        "modified c.txt must be reported by --really-refresh: {}",
+        String::from_utf8_lossy(&really_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&really_out.stdout).trim(),
+        "c.txt: needs update"
+    );
+    assert_eq!(
+        assume_valid_paths(repo.path()),
+        ["a.txt", "b.txt"],
+        "--really-refresh must clear CE_VALID on modified c.txt while keeping clean a.txt/b.txt"
     );
 }
 
@@ -5162,7 +5187,8 @@ fn ux04_mixed_stage_entry_restaged() {
     let ls = run_libra_command(&["ls-files", "-s", "--", "mix"], repo.path());
     assert_eq!(
         stdout_trimmed(&ls),
-        format!("100644 {m2} 0\tmix\n100644 {h1} 2\tmix")
+        format!("100644 {m2} 0\tmix"),
+        "DEFER-UX-04: staging stage-0 resolves/removes higher stages matching Git"
     );
 }
 
@@ -5597,4 +5623,294 @@ fn cfg32_update_index_mode() {
             String::from_utf8_lossy(&stage_b.stdout)
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// PLM-05 (#540) + GAW-09 (#918): --assume-unchanged / --no-assume-unchanged,
+// distinct --really-refresh, --unresolve, and DEFER-UX-03..09 residuals
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plm05_assume_unchanged_mark_clear_status_and_errors() {
+    use super::{assert_cli_success, configure_identity_via_cli};
+
+    let repo = init_repo();
+    let root = repo.path();
+    configure_identity_via_cli(root);
+    write_and_commit(root, "a.txt", "original\n");
+    write_and_commit(root, "b.txt", "keep\n");
+    fs::write(root.join("untracked.txt"), "u\n").expect("write untracked");
+
+    // 1. Mark with `--assume-unchanged` (with `--verbose` line).
+    let mark = run_libra_command(
+        &["update-index", "--verbose", "--assume-unchanged", "a.txt"],
+        root,
+    );
+    assert_cli_success(&mark, "mark --assume-unchanged");
+    assert_eq!(
+        String::from_utf8_lossy(&mark.stdout).trim(),
+        "assume-unchanged 'a.txt'"
+    );
+    assert_eq!(assume_valid_paths(root), vec!["a.txt"]);
+
+    // 2. Worktree modifications & deletions on an assume-unchanged file are ignored by `status`
+    //    and plain `update-index` (while `--verbose a.txt` emits `add 'a.txt'`, DEFER-UX-08).
+    fs::write(root.join("a.txt"), "modified in worktree\n").expect("modify a.txt");
+    let st = run_libra_command(&["status", "--short"], root);
+    assert_cli_success(&st, "status --short with modified assume-unchanged");
+    let st_out = String::from_utf8_lossy(&st.stdout);
+    assert!(
+        !st_out.contains("a.txt"),
+        "status must treat modified assume-unchanged entry as clean, got:\n{st_out}"
+    );
+
+    let plain_upd = run_libra_command(&["update-index", "--verbose", "a.txt"], root);
+    assert_cli_success(
+        &plain_upd,
+        "plain update-index --verbose on assume-unchanged",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&plain_upd.stdout).trim(),
+        "add 'a.txt'"
+    );
+    // Index content must NOT have been restaged from worktree.
+    let diff_cached = run_libra_command(&["diff", "--cached"], root);
+    assert_cli_success(&diff_cached, "diff --cached");
+    assert!(
+        diff_cached.stdout.is_empty(),
+        "plain update-index must not restage assume-unchanged edits"
+    );
+
+    // 3. Clearing with `--no-assume-unchanged` makes worktree edits visible again.
+    let unmark = run_libra_command(
+        &[
+            "update-index",
+            "--verbose",
+            "--no-assume-unchanged",
+            "a.txt",
+        ],
+        root,
+    );
+    assert_cli_success(&unmark, "unmark --no-assume-unchanged");
+    assert_eq!(
+        String::from_utf8_lossy(&unmark.stdout).trim(),
+        "no-assume-unchanged 'a.txt'"
+    );
+    assert!(assume_valid_paths(root).is_empty());
+    let st_after = run_libra_command(&["status", "--short"], root);
+    assert_cli_success(&st_after, "status after unmark");
+    assert!(
+        String::from_utf8_lossy(&st_after.stdout).contains(" M a.txt"),
+        "expected modified a.txt after clearing CE_VALID, got:\n{}",
+        String::from_utf8_lossy(&st_after.stdout)
+    );
+
+    // 4. Untracked / missing paths fail closed with exit 128 and persist no earlier marks.
+    for flag in ["--assume-unchanged", "--no-assume-unchanged"] {
+        let out = run_libra_command(&["update-index", flag, "untracked.txt"], root);
+        assert_eq!(out.status.code(), Some(128), "{flag} untracked exits 128");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Unable to mark file untracked.txt"),
+            "stderr mismatch for {flag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let mixed = run_libra_command(
+        &[
+            "update-index",
+            "--assume-unchanged",
+            "b.txt",
+            "untracked.txt",
+        ],
+        root,
+    );
+    assert_eq!(mixed.status.code(), Some(128));
+    assert!(
+        assume_valid_paths(root).is_empty(),
+        "failed multi-path mark must not persist earlier marks"
+    );
+}
+
+#[test]
+fn plm05_unresolve_restores_conflict_stages_from_journal_and_merge_head() {
+    use super::{assert_cli_success, configure_identity_via_cli};
+
+    let repo = init_repo();
+    let root = repo.path();
+    configure_identity_via_cli(root);
+
+    write_and_commit(root, "f.txt", "base\n");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], root),
+        "switch -c side",
+    );
+    write_and_commit(root, "f.txt", "theirs\n");
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    write_and_commit(root, "f.txt", "ours\n");
+
+    let merge_out = run_libra_command(&["merge", "side"], root);
+    assert!(!merge_out.status.success(), "merge must conflict on f.txt");
+    let before_unmerged = stdout_trimmed(&run_libra_command(&["ls-files", "-u"], root));
+    assert_eq!(
+        before_unmerged.lines().count(),
+        3,
+        "expected 3 conflict stages before resolve:\n{before_unmerged}"
+    );
+
+    // Path 1: Resolve via `libra add` (writes resolve-undo journal) then `--unresolve`.
+    fs::write(root.join("f.txt"), "resolved\n").expect("write resolved");
+    assert_cli_success(
+        &run_libra_command(&["add", "f.txt"], root),
+        "resolve via add",
+    );
+    assert!(
+        stdout_trimmed(&run_libra_command(&["ls-files", "-u"], root)).is_empty(),
+        "conflict must be resolved after add"
+    );
+    let unres1 = run_libra_command(&["update-index", "--unresolve", "f.txt"], root);
+    assert_cli_success(&unres1, "update-index --unresolve via journal");
+    let after_unres1 = stdout_trimmed(&run_libra_command(&["ls-files", "-u"], root));
+    assert_eq!(
+        after_unres1, before_unmerged,
+        "--unresolve must restore exact stages 1/2/3"
+    );
+
+    // Path 2: Resolve via `update-index` (removing resolve-undo journal afterwards) to
+    // exercise MERGE_HEAD tree-reconstruction fallback.
+    assert_cli_success(
+        &run_libra_command(&["update-index", "f.txt"], root),
+        "DEFER-UX-04: positional update-index resolves unmerged without --add",
+    );
+    assert!(
+        stdout_trimmed(&run_libra_command(&["ls-files", "-u"], root)).is_empty(),
+        "positional update-index must clear stages 1..=3"
+    );
+    let journal = root.join(".libra/index.resolve-undo");
+    if journal.exists() {
+        fs::remove_file(&journal).expect("remove journal to test MERGE_HEAD fallback");
+    }
+    let unres2 = run_libra_command(&["update-index", "--unresolve", "f.txt"], root);
+    assert_cli_success(&unres2, "update-index --unresolve via MERGE_HEAD fallback");
+    let after_unres2 = stdout_trimmed(&run_libra_command(&["ls-files", "-u"], root));
+    assert_eq!(
+        after_unres2, before_unmerged,
+        "MERGE_HEAD fallback must restore exact stages 1/2/3"
+    );
+
+    // Path 3: When not merging and no resolve-undo exists, `--unresolve` fails cleanly (exit 128).
+    let clean_repo = init_repo();
+    configure_identity_via_cli(clean_repo.path());
+    write_and_commit(clean_repo.path(), "plain.txt", "p\n");
+    let fail = run_libra_command(
+        &["update-index", "--unresolve", "plain.txt"],
+        clean_repo.path(),
+    );
+    assert_eq!(
+        fail.status.code(),
+        Some(128),
+        "expected exit 128 when unresolve metadata unavailable, stderr:\n{}",
+        String::from_utf8_lossy(&fail.stderr)
+    );
+}
+
+#[test]
+fn plm05_defer_ux_03_to_09_residuals() {
+    use super::{assert_cli_success, configure_identity_via_cli, run_libra_command_with_env};
+
+    let repo = init_repo();
+    let root = repo.path();
+    configure_identity_via_cli(root);
+    fs::create_dir_all(root.join("sub")).expect("mkdir sub");
+    write_and_commit(root, "top.txt", "v1\n");
+    write_and_commit(root, "sub/child.txt", "c1\n");
+
+    // DEFER-UX-03: `-g` short alias for `--again`.
+    fs::write(root.join("top.txt"), "v2\n").expect("write v2");
+    assert_cli_success(&run_libra_command(&["add", "top.txt"], root), "stage v2");
+    fs::write(root.join("top.txt"), "v3\n").expect("write v3");
+    let short_g = run_libra_command(&["update-index", "--verbose", "-g"], root);
+    assert_cli_success(&short_g, "update-index -g");
+    assert_eq!(stdout_trimmed(&short_g), "add 'top.txt'");
+    assert_eq!(
+        ux_hash_object(root, "top.txt"),
+        stdout_trimmed(&run_libra_command(&["ls-files", "-s", "top.txt"], root))
+            .split_whitespace()
+            .nth(1)
+            .expect("oid")
+    );
+
+    // DEFER-UX-05: CWD-relative positional path inside subdirectory.
+    fs::write(root.join("sub/child.txt"), "c2\n").expect("modify sub/child.txt");
+    let sub_upd = run_libra_command(
+        &["update-index", "--verbose", "child.txt"],
+        &root.join("sub"),
+    );
+    assert_cli_success(&sub_upd, "cwd-relative update-index from sub/");
+    assert_eq!(stdout_trimmed(&sub_upd), "add 'sub/child.txt'");
+
+    // DEFER-UX-04: `--cacheinfo` clears skip-worktree & assume-unchanged and higher stages.
+    let oid = ux_hash_object(root, "top.txt");
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--skip-worktree", "top.txt"], root),
+        "mark skip-worktree",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--assume-unchanged", "top.txt"], root),
+        "mark assume-unchanged",
+    );
+    let ci_spec = format!("100644,{oid},top.txt");
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--cacheinfo", &ci_spec], root),
+        "--cacheinfo clears flags",
+    );
+    assert_eq!(
+        stdout_trimmed(&run_libra_command(&["ls-files", "-v", "top.txt"], root)),
+        "H top.txt",
+        "--cacheinfo must clear skip-worktree and assume-unchanged"
+    );
+
+    // DEFER-UX-06 & DEFER-UX-07: `--index-info` normalizes `100600`/`0644` modes and rejects `./` & `.git/`.
+    let ii_input = format!(
+        "100600 {oid}\tnorm600.txt\n0644 {oid}\tnorm644.txt\n100644 {oid}\t./bad.txt\n100644 {oid}\t.git/x\n"
+    );
+    let ii_out = run_libra_command_with_stdin(&["update-index", "--index-info"], root, &ii_input);
+    assert_cli_success(&ii_out, "--index-info mode norm & verify_path");
+    let ii_err = String::from_utf8_lossy(&ii_out.stderr);
+    assert!(
+        ii_err.contains("Ignoring path ./bad.txt"),
+        "stderr:\n{ii_err}"
+    );
+    assert!(ii_err.contains("Ignoring path .git/x"), "stderr:\n{ii_err}");
+    assert!(
+        stdout_trimmed(&run_libra_command(&["ls-files", "-s", "norm600.txt"], root))
+            .starts_with("100644 ")
+    );
+    assert!(
+        stdout_trimmed(&run_libra_command(&["ls-files", "-s", "norm644.txt"], root))
+            .starts_with("100644 ")
+    );
+
+    // DEFER-UX-08: `--verbose` on an already skip-worktree entry prints `add '<path>'`.
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--skip-worktree", "top.txt"], root),
+        "mark skip-worktree again",
+    );
+    let sw_verbose = run_libra_command(&["update-index", "--verbose", "top.txt"], root);
+    assert_cli_success(&sw_verbose, "--verbose on skip-worktree entry");
+    assert_eq!(stdout_trimmed(&sw_verbose), "add 'top.txt'");
+
+    // DEFER-UX-09: `GIT_ALLOW_NULL_SHA1=1` allows writing a null OID with warning on stderr.
+    let zero_oid = "0".repeat(oid.len());
+    let null_spec = format!("100644,{zero_oid},null_allowed.txt");
+    let allow_out = run_libra_command_with_env(
+        &["update-index", "--add", "--cacheinfo", &null_spec],
+        root,
+        &[("GIT_ALLOW_NULL_SHA1", "1")],
+    );
+    assert_cli_success(&allow_out, "GIT_ALLOW_NULL_SHA1=1");
+    assert!(
+        String::from_utf8_lossy(&allow_out.stderr).contains("warning: cache entry has null sha1"),
+        "expected warning on stderr, got:\n{}",
+        String::from_utf8_lossy(&allow_out.stderr)
+    );
 }

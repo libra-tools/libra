@@ -81,11 +81,22 @@ pub struct SwitchArgs {
 
     #[clap(
         short = 't',
-        long,
-        conflicts_with_all = ["create", "detach"],
-        help = "Set upstream tracking when switching to remote branch"
+        long = "track",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "direct",
+        value_name = "MODE",
+        value_parser = branch::parse_track_mode,
+        overrides_with = "no_track",
+        conflicts_with = "detach",
+        help = "Set upstream tracking when switching or creating a branch (direct or inherit)"
     )]
-    pub track: bool,
+    pub track: Option<branch::BranchTrackMode>,
+
+    /// Do not set up upstream tracking configuration even when creating from a
+    /// remote-tracking branch or with `branch.autoSetupMerge` configured.
+    #[clap(long = "no-track", overrides_with = "track", conflicts_with = "detach")]
+    pub no_track: bool,
 
     /// Proceed even with local changes, discarding them when switching to a
     /// different commit (untracked files that would be overwritten are still
@@ -566,7 +577,17 @@ pub(crate) async fn resolve_previous_checkout_target() -> Result<PreviousCheckou
 pub(crate) struct ResolvedTrackedRemoteTarget {
     pub(crate) remote: String,
     pub(crate) remote_branch: String,
+    #[allow(dead_code)]
+    pub(crate) tracking_ref: String,
     pub(crate) commit: ObjectHash,
+}
+
+/// Tracking options (`--track[=direct|inherit]` / `--no-track`) threaded into
+/// `run_switch_with_track_options` (`CSR2-13` / `#724` / `TC-2819`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SwitchTrackOptions {
+    pub(crate) track: Option<branch::BranchTrackMode>,
+    pub(crate) no_track: bool,
 }
 
 /// Outcome of resolving a plain `libra switch <branch>` argument.
@@ -786,10 +807,12 @@ async fn find_guess_target(
         )
     })?;
 
-    let mut matches: Vec<(String, ObjectHash)> = Vec::new();
+    let mut matches: Vec<(String, String, ObjectHash)> = Vec::new();
     for remote in &remotes {
-        if let Some(commit) = find_remote_tracking_commit(&remote.name, branch_name).await? {
-            matches.push((remote.name.clone(), commit));
+        if let Some((tracking_ref, commit)) =
+            find_remote_tracking_commit_and_ref(&remote.name, branch_name).await?
+        {
+            matches.push((remote.name.clone(), tracking_ref, commit));
         }
     }
 
@@ -797,10 +820,11 @@ async fn find_guess_target(
         return Ok(None);
     }
     if matches.len() == 1 {
-        let (remote, commit) = matches.swap_remove(0);
+        let (remote, tracking_ref, commit) = matches.swap_remove(0);
         return Ok(Some(ResolvedTrackedRemoteTarget {
             remote,
             remote_branch: branch_name.to_string(),
+            tracking_ref,
             commit,
         }));
     }
@@ -809,17 +833,18 @@ async fn find_guess_target(
     if let Some(default_remote) = read_checkout_default_remote().await?
         && let Some(position) = matches
             .iter()
-            .position(|(remote, _)| remote == &default_remote)
+            .position(|(remote, _, _)| remote == &default_remote)
     {
-        let (remote, commit) = matches.swap_remove(position);
+        let (remote, tracking_ref, commit) = matches.swap_remove(position);
         return Ok(Some(ResolvedTrackedRemoteTarget {
             remote,
             remote_branch: branch_name.to_string(),
+            tracking_ref,
             commit,
         }));
     }
 
-    let mut remotes: Vec<String> = matches.into_iter().map(|(remote, _)| remote).collect();
+    let mut remotes: Vec<String> = matches.into_iter().map(|(remote, _, _)| remote).collect();
     remotes.sort();
     let remote_list = remotes
         .iter()
@@ -899,18 +924,40 @@ fn parse_remote_switch_target(target: &str) -> Result<(String, String), SwitchEr
 async fn resolve_tracked_remote_target(
     target: &str,
 ) -> Result<ResolvedTrackedRemoteTarget, SwitchError> {
+    if let Some((remote_name, remote_branch_name, tracking_ref, commit)) =
+        resolve_custom_fetch_remote_tracking_spec_with_ref(target).await?
+    {
+        if is_internal_switch_target(&remote_branch_name) {
+            return Err(SwitchError::InternalBranchBlocked(remote_branch_name));
+        }
+        if Branch::find_branch_result(&remote_branch_name, None)
+            .await
+            .map_err(map_branch_store_error)?
+            .is_some()
+        {
+            return Err(SwitchError::BranchAlreadyExists(remote_branch_name));
+        }
+        return Ok(ResolvedTrackedRemoteTarget {
+            remote: remote_name,
+            remote_branch: remote_branch_name,
+            tracking_ref,
+            commit,
+        });
+    }
+
     let (remote_name, remote_branch_name) = parse_remote_switch_target(target)?;
 
     if is_internal_switch_target(&remote_branch_name) {
         return Err(SwitchError::InternalBranchBlocked(remote_branch_name));
     }
 
-    let commit = find_remote_tracking_commit(&remote_name, &remote_branch_name)
-        .await?
-        .ok_or_else(|| SwitchError::RemoteBranchNotFound {
-            remote: remote_name.clone(),
-            branch: remote_branch_name.clone(),
-        })?;
+    let (tracking_ref, commit) =
+        find_remote_tracking_commit_and_ref(&remote_name, &remote_branch_name)
+            .await?
+            .ok_or_else(|| SwitchError::RemoteBranchNotFound {
+                remote: remote_name.clone(),
+                branch: remote_branch_name.clone(),
+            })?;
     if Branch::find_branch_result(&remote_branch_name, None)
         .await
         .map_err(map_branch_store_error)?
@@ -921,38 +968,276 @@ async fn resolve_tracked_remote_target(
     Ok(ResolvedTrackedRemoteTarget {
         remote: remote_name,
         remote_branch: remote_branch_name,
+        tracking_ref,
         commit,
     })
 }
 
-/// Resolve the commit a `<remote>/<branch>` remote-tracking ref points at,
-/// trying the stored `refs/remotes/<remote>/<branch>` name (with and without a
-/// remote scope) and the bare short name under the remote. Returns `Ok(None)`
-/// when the remote has no such tracking branch.
-async fn find_remote_tracking_commit(
+fn match_refspec_pattern(pattern: &str, refname: &str) -> Option<String> {
+    if let Some((pre, suf)) = pattern.split_once('*') {
+        if suf.contains('*') {
+            return None;
+        }
+        if refname.starts_with(pre)
+            && refname.ends_with(suf)
+            && refname.len() >= pre.len() + suf.len()
+        {
+            return Some(refname[pre.len()..refname.len() - suf.len()].to_string());
+        }
+        None
+    } else if pattern == refname {
+        Some(String::new())
+    } else {
+        None
+    }
+}
+
+/// Map `refs/heads/<branch_name>` through a remote's `remote.<name>.fetch`
+/// refspecs (supporting custom destinations like
+/// `+refs/heads/*:refs/remotes/other_b/*`,
+/// `+refs/heads/*:refs/remotes/extra_dir/repo_c/extra_dir/*`,
+/// `+refs/heads/*:refs/repo_d/*`, and negative `^...` exclusions; `CSR2-13`).
+pub(crate) fn map_remote_head_through_fetch_refspecs(
+    remote_name: &str,
+    branch_name: &str,
+    raw_refspecs: &[String],
+) -> Vec<String> {
+    let src_ref = format!("refs/heads/{branch_name}");
+    if raw_refspecs.is_empty() {
+        return vec![format!("refs/remotes/{remote_name}/{branch_name}")];
+    }
+
+    for raw in raw_refspecs {
+        let trimmed = raw.trim();
+        if let Some(neg) = trimmed.strip_prefix('^')
+            && (match_refspec_pattern(neg, &src_ref).is_some() || neg == branch_name)
+        {
+            return Vec::new();
+        }
+    }
+
+    let mut mapped = Vec::new();
+    for raw in raw_refspecs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('^') {
+            continue;
+        }
+        let body = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let Some((src_pat, dst_pat)) = body.split_once(':') else {
+            continue;
+        };
+        if src_pat.is_empty() || dst_pat.is_empty() {
+            continue;
+        }
+        let dest = if src_pat.contains('*') && dst_pat.contains('*') {
+            match_refspec_pattern(src_pat, &src_ref)
+                .map(|captured| dst_pat.replacen('*', &captured, 1))
+        } else if src_pat == src_ref || src_pat == branch_name {
+            Some(dst_pat.to_string())
+        } else {
+            None
+        };
+        if let Some(dest_ref) = dest
+            && !mapped.contains(&dest_ref)
+        {
+            mapped.push(dest_ref);
+        }
+    }
+    mapped
+}
+
+/// Reverse-map a local tracking ref (e.g. `refs/remotes/other_b/baz` or
+/// `refs/repo_d/eggs`) back to the upstream short branch name (`baz` / `eggs`)
+/// using a remote's `remote.<name>.fetch` refspecs (`CSR2-13`).
+pub(crate) fn reverse_map_tracking_ref_through_fetch_refspecs(
+    tracking_ref: &str,
+    raw_refspecs: &[String],
+) -> Option<String> {
+    let negative_pats: Vec<&str> = raw_refspecs
+        .iter()
+        .filter_map(|raw| raw.trim().strip_prefix('^'))
+        .collect();
+
+    for raw in raw_refspecs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('^') {
+            continue;
+        }
+        let body = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let Some((src_pat, dst_pat)) = body.split_once(':') else {
+            continue;
+        };
+        if src_pat.is_empty() || dst_pat.is_empty() {
+            continue;
+        }
+        let src_ref = if src_pat.contains('*') && dst_pat.contains('*') {
+            match_refspec_pattern(dst_pat, tracking_ref)
+                .map(|captured| src_pat.replacen('*', &captured, 1))
+        } else if dst_pat == tracking_ref {
+            Some(src_pat.to_string())
+        } else {
+            None
+        };
+        let Some(src_ref) = src_ref else {
+            continue;
+        };
+        if negative_pats
+            .iter()
+            .any(|neg| match_refspec_pattern(neg, &src_ref).is_some())
+        {
+            continue;
+        }
+        if let Some(short) = src_ref.strip_prefix("refs/heads/")
+            && !short.is_empty()
+        {
+            return Some(short.to_string());
+        }
+    }
+    None
+}
+
+async fn read_remote_fetch_refspecs(remote_name: &str) -> Result<Vec<String>, SwitchError> {
+    let prefix = format!("remote.{remote_name}.");
+    let entries = ConfigKv::get_var_all_case_insensitive(&prefix, "fetch")
+        .await
+        .map_err(|err| {
+            SwitchError::DelegatedCli(
+                CliError::fatal(format!(
+                    "failed to read remote.{remote_name}.fetch configuration: {err}"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+            )
+        })?;
+    Ok(entries.into_iter().map(|entry| entry.value).collect())
+}
+
+async fn resolve_ref_oid_for_tracking(
+    remote_name: &str,
+    full_ref: &str,
+) -> Result<Option<ObjectHash>, SwitchError> {
+    if let Some(rest) = full_ref.strip_prefix("refs/remotes/") {
+        if let Some(branch) = Branch::find_branch_result(full_ref, Some(remote_name))
+            .await
+            .map_err(map_branch_store_error)?
+        {
+            return Ok(Some(branch.commit));
+        }
+        if let Some(branch) = Branch::find_branch_result(full_ref, None)
+            .await
+            .map_err(map_branch_store_error)?
+        {
+            return Ok(Some(branch.commit));
+        }
+        for (r_part, b_part) in crate::utils::util::remote_tracking_candidates(rest) {
+            if let Some(branch) = Branch::find_branch_result(b_part, Some(r_part))
+                .await
+                .map_err(map_branch_store_error)?
+            {
+                return Ok(Some(branch.commit));
+            }
+            if let Some(branch) = Branch::find_branch_result(full_ref, Some(r_part))
+                .await
+                .map_err(map_branch_store_error)?
+            {
+                return Ok(Some(branch.commit));
+            }
+        }
+    }
+    Branch::resolve_full_ref_oid_result(full_ref)
+        .await
+        .map_err(map_branch_store_error)
+}
+
+async fn find_remote_tracking_commit_and_ref(
     remote_name: &str,
     remote_branch_name: &str,
-) -> Result<Option<ObjectHash>, SwitchError> {
-    let remote_tracking_ref = format!("refs/remotes/{remote_name}/{remote_branch_name}");
-    if let Some(branch) = Branch::find_branch_result(&remote_tracking_ref, Some(remote_name))
-        .await
-        .map_err(map_branch_store_error)?
-    {
-        return Ok(Some(branch.commit));
+) -> Result<Option<(String, ObjectHash)>, SwitchError> {
+    let refspecs = read_remote_fetch_refspecs(remote_name).await?;
+    let candidates =
+        map_remote_head_through_fetch_refspecs(remote_name, remote_branch_name, &refspecs);
+    for dest_ref in candidates {
+        if let Some(commit) = resolve_ref_oid_for_tracking(remote_name, &dest_ref).await? {
+            return Ok(Some((dest_ref, commit)));
+        }
     }
-    if let Some(branch) = Branch::find_branch_result(&remote_tracking_ref, None)
-        .await
-        .map_err(map_branch_store_error)?
+    if refspecs.is_empty()
+        && let Some(branch) = Branch::find_branch_result(remote_branch_name, Some(remote_name))
+            .await
+            .map_err(map_branch_store_error)?
     {
-        return Ok(Some(branch.commit));
-    }
-    if let Some(branch) = Branch::find_branch_result(remote_branch_name, Some(remote_name))
-        .await
-        .map_err(map_branch_store_error)?
-    {
-        return Ok(Some(branch.commit));
+        return Ok(Some((
+            format!("refs/remotes/{remote_name}/{remote_branch_name}"),
+            branch.commit,
+        )));
     }
     Ok(None)
+}
+
+async fn resolve_custom_fetch_remote_tracking_spec_with_ref(
+    spec: &str,
+) -> Result<Option<(String, String, String, ObjectHash)>, SwitchError> {
+    let remotes = ConfigKv::all_remote_configs().await.map_err(|err| {
+        SwitchError::DelegatedCli(
+            CliError::fatal(format!("failed to read remote configuration: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+
+    for remote in &remotes {
+        if let Some(branch_part) = spec
+            .strip_prefix(&remote.name)
+            .and_then(|rest| rest.strip_prefix('/'))
+            && !branch_part.is_empty()
+            && let Some((tracking_ref, commit)) =
+                find_remote_tracking_commit_and_ref(&remote.name, branch_part).await?
+        {
+            return Ok(Some((
+                remote.name.clone(),
+                branch_part.to_string(),
+                tracking_ref,
+                commit,
+            )));
+        }
+    }
+
+    let mut candidate_full_refs = Vec::new();
+    if spec.starts_with("refs/") {
+        candidate_full_refs.push(spec.to_string());
+    } else {
+        candidate_full_refs.push(format!("refs/remotes/{spec}"));
+        candidate_full_refs.push(format!("refs/{spec}"));
+    }
+    for full_ref in candidate_full_refs {
+        for remote in &remotes {
+            let refspecs = read_remote_fetch_refspecs(&remote.name).await?;
+            if refspecs.is_empty() {
+                continue;
+            }
+            if let Some(upstream_branch) =
+                reverse_map_tracking_ref_through_fetch_refspecs(&full_ref, &refspecs)
+                && let Some(commit) = resolve_ref_oid_for_tracking(&remote.name, &full_ref).await?
+            {
+                return Ok(Some((
+                    remote.name.clone(),
+                    upstream_branch,
+                    full_ref,
+                    commit,
+                )));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Resolve a tracking spec (`<remote>/<branch>` or custom fetch-destination ref)
+/// through configured `remote.<name>.fetch` refspecs (`CSR2-13` / `#724`).
+pub(crate) async fn resolve_custom_fetch_remote_tracking_spec(
+    spec: &str,
+) -> Result<Option<(String, String, ObjectHash)>, SwitchError> {
+    Ok(resolve_custom_fetch_remote_tracking_spec_with_ref(spec)
+        .await?
+        .map(|(remote, branch, _, commit)| (remote, branch, commit)))
 }
 
 fn internal_switch_invariant(message: impl Into<String>) -> SwitchError {
@@ -1058,6 +1343,28 @@ fn ensure_index_has_no_unmerged_entries(index: &Index) -> Result<(), SwitchError
     Ok(())
 }
 
+/// Resolve the current HEAD commit including non-`refs/heads/*` symbolic HEAD
+/// targets (e.g. `HEAD -> refs/foo` or `HEAD -> refs/remotes/origin/branch1`,
+/// `RBT-04` / `DEFER-SY-05` / `TC-0347`) and `refs/heads/*` symref targets.
+pub(crate) async fn resolve_current_head_commit_including_non_heads()
+-> Result<Option<ObjectHash>, SwitchError> {
+    match Head::current_result()
+        .await
+        .map_err(map_branch_store_error)?
+    {
+        Head::Detached(oid) => Ok(Some(oid)),
+        Head::Branch(name) if name.starts_with("refs/") => {
+            Branch::resolve_full_ref_oid_result(&name)
+                .await
+                .map_err(map_branch_store_error)
+        }
+        Head::Branch(name) => Branch::find_branch_or_symref_result(&name, None)
+            .await
+            .map(|opt| opt.map(|b| b.commit))
+            .map_err(map_branch_store_error),
+    }
+}
+
 /// Analyze a non-force `HEAD -> target_commit` transition using Git's 2-way
 /// merge rules (`CSR-15a`, `CSR-18`, `CSR-20`):
 /// - Local staged/unstaged edits on paths unchanged between `HEAD` and
@@ -1078,9 +1385,10 @@ async fn plan_two_way_switch(
 
     let unstaged =
         status::changes_to_be_staged().map_err(|err| SwitchError::StatusCheck(err.to_string()))?;
-    let staged = status::changes_to_be_committed_safe()
-        .await
+    let head_tree_snapshot = status::load_head_tree_snapshot(&head_commit)
         .map_err(|err| SwitchError::StatusCheck(err.to_string()))?;
+    let staged =
+        status::changes_to_be_committed_with_head(&current_index, Some(&head_tree_snapshot));
 
     let head_tree = commit_tree_entry_map(&head_commit)?;
     let target_tree = commit_tree_entry_map(&target_commit)?;
@@ -1186,9 +1494,7 @@ pub(crate) async fn ensure_switch_clean_or_force_with_plan(
         ensure_no_untracked_overwrite_for_force(target_commit)?;
         SwitchTransitionPlan::default()
     } else {
-        let head_commit = Head::current_commit_result()
-            .await
-            .map_err(map_branch_store_error)?;
+        let head_commit = resolve_current_head_commit_including_non_heads().await?;
         match head_commit {
             Some(head_oid) => plan_two_way_switch(head_oid, target_commit).await?,
             None => {
@@ -1279,7 +1585,23 @@ pub async fn execute(args: SwitchArgs) {
 /// clean working-tree state before switching, creating, or detaching HEAD.
 /// No-op "already on" cases return before the cleanliness check.
 pub async fn execute_safe(args: SwitchArgs, output: &OutputConfig) -> CliResult<()> {
-    let result = run_switch(args, output).await.map_err(CliError::from)?;
+    let track_opts = SwitchTrackOptions {
+        track: args.track,
+        no_track: args.no_track,
+    };
+    execute_safe_with_track_options(args, track_opts, output).await
+}
+
+/// Entry point accepting full `SwitchTrackOptions` (`--track=direct|inherit` /
+/// `--no-track`, `CSR2-13` / `#724` / `TC-2819`).
+pub(crate) async fn execute_safe_with_track_options(
+    args: SwitchArgs,
+    track_opts: SwitchTrackOptions,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    let result = run_switch_with_track_options(args, track_opts, output)
+        .await
+        .map_err(CliError::from)?;
     if !result.already_on {
         let old = result.previous_commit.clone().unwrap_or_else(|| {
             ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string()
@@ -1299,7 +1621,11 @@ pub async fn execute_safe(args: SwitchArgs, output: &OutputConfig) -> CliResult<
     Ok(())
 }
 
-async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOutput, SwitchError> {
+async fn run_switch_with_track_options(
+    args: SwitchArgs,
+    track_opts: SwitchTrackOptions,
+    output: &OutputConfig,
+) -> Result<SwitchOutput, SwitchError> {
     let SwitchArgs {
         no_progress: _,
         branch,
@@ -1307,7 +1633,8 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
         force_create,
         orphan,
         detach,
-        track,
+        track: _,
+        no_track: _,
         force,
         ignore_other_worktrees,
         guess,
@@ -1315,33 +1642,16 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
     } = args;
     let (previous_branch, previous_commit) = current_switch_state().await?;
 
-    if track {
-        let target = branch.ok_or(SwitchError::MissingTrackTarget)?;
-        let tracked_target = resolve_tracked_remote_target(&target).await?;
-        let plan =
-            ensure_switch_clean_or_force_with_plan(force, tracked_target.commit, output).await?;
-
-        let tracked =
-            switch_to_tracked_remote_branch(tracked_target, output, force, &plan.preserve_paths)
-                .await?;
-        return Ok(SwitchOutput {
-            previous_branch,
-            previous_commit,
-            branch: Some(tracked.local_branch),
-            commit: tracked.commit.to_string(),
-            created: true,
-            detached: false,
-            unborn: false,
-            already_on: false,
-            tracking: Some(SwitchTrackingInfo {
-                remote: tracked.remote,
-                remote_branch: tracked.remote_branch,
-            }),
-        });
-    }
-
     if let Some(new_branch_name) = create {
         validate_new_branch_request(&new_branch_name, branch.as_deref(), false).await?;
+        let planned_tracking = branch::plan_checkout_branch_tracking(
+            &new_branch_name,
+            branch.as_deref(),
+            track_opts.track,
+            track_opts.no_track,
+        )
+        .await
+        .map_err(SwitchError::DelegatedCli)?;
         let plan = match resolve_create_switch_target(branch.as_deref()).await? {
             Some(target_commit) => {
                 ensure_switch_clean_or_force_with_plan(force, target_commit, output).await?
@@ -1364,6 +1674,21 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
             &plan.preserve_paths,
         )
         .await?;
+        let tracking = if let Some(planned) = planned_tracking.as_ref() {
+            let mut upstream_output = output.clone();
+            if output.is_json() {
+                upstream_output.quiet = true;
+            }
+            branch::apply_planned_branch_upstream(&new_branch_name, planned, &upstream_output)
+                .await
+                .map_err(SwitchError::DelegatedCli)?;
+            Some(SwitchTrackingInfo {
+                remote: planned.remote.clone(),
+                remote_branch: planned.merge.clone(),
+            })
+        } else {
+            None
+        };
         return Ok(SwitchOutput {
             previous_branch,
             previous_commit,
@@ -1373,7 +1698,7 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
             detached: false,
             unborn: false,
             already_on: false,
-            tracking: None,
+            tracking,
         });
     }
 
@@ -1393,6 +1718,14 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked),
             ));
         }
+        let planned_tracking = branch::plan_checkout_branch_tracking(
+            &new_branch_name,
+            branch.as_deref(),
+            track_opts.track,
+            track_opts.no_track,
+        )
+        .await
+        .map_err(SwitchError::DelegatedCli)?;
         let Some(target_commit) = resolve_create_switch_target(branch.as_deref()).await? else {
             // CSR-22 (#1030): `switch -C <branch>` on an unborn repository
             // with no explicit start-point retargets unborn HEAD to `<branch>`
@@ -1474,6 +1807,21 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
             &plan.preserve_paths,
         )
         .await?;
+        let tracking = if let Some(planned) = planned_tracking.as_ref() {
+            let mut upstream_output = output.clone();
+            if output.is_json() {
+                upstream_output.quiet = true;
+            }
+            branch::apply_planned_branch_upstream(&new_branch_name, planned, &upstream_output)
+                .await
+                .map_err(SwitchError::DelegatedCli)?;
+            Some(SwitchTrackingInfo {
+                remote: planned.remote.clone(),
+                remote_branch: planned.merge.clone(),
+            })
+        } else {
+            None
+        };
         return Ok(SwitchOutput {
             previous_branch,
             previous_commit,
@@ -1483,7 +1831,35 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
             detached: false,
             unborn: false,
             already_on: false,
-            tracking: None,
+            tracking,
+        });
+    }
+
+    if let Some(track_mode) = track_opts.track {
+        let target = branch.ok_or(SwitchError::MissingTrackTarget)?;
+        let tracked_target = resolve_tracked_remote_target(&target).await?;
+        let plan =
+            ensure_switch_clean_or_force_with_plan(force, tracked_target.commit, output).await?;
+
+        let tracked = switch_to_tracked_remote_branch(
+            tracked_target,
+            Some(track_mode),
+            track_opts.no_track,
+            output,
+            force,
+            &plan.preserve_paths,
+        )
+        .await?;
+        return Ok(SwitchOutput {
+            previous_branch,
+            previous_commit,
+            branch: Some(tracked.local_branch),
+            commit: tracked.commit.to_string(),
+            created: true,
+            detached: false,
+            unborn: false,
+            already_on: false,
+            tracking: tracked.tracking,
         });
     }
 
@@ -1643,6 +2019,8 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
                 .await?;
             let tracked = switch_to_tracked_remote_branch(
                 tracked_target,
+                track_opts.track,
+                track_opts.no_track,
                 output,
                 force,
                 &plan.preserve_paths,
@@ -1657,10 +2035,7 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
                 detached: false,
                 unborn: false,
                 already_on: false,
-                tracking: Some(SwitchTrackingInfo {
-                    remote: tracked.remote,
-                    remote_branch: tracked.remote_branch,
-                }),
+                tracking: tracked.tracking,
             })
         }
     }
@@ -1722,19 +2097,29 @@ async fn ensure_clean_status_internal(
 }
 
 struct TrackedSwitchResult {
-    remote: String,
-    remote_branch: String,
     local_branch: String,
     commit: ObjectHash,
+    tracking: Option<SwitchTrackingInfo>,
 }
 
 async fn switch_to_tracked_remote_branch(
     target: ResolvedTrackedRemoteTarget,
+    track_mode: Option<branch::BranchTrackMode>,
+    no_track: bool,
     output: &OutputConfig,
     force: bool,
     preserve_paths: &HashSet<PathBuf>,
 ) -> Result<TrackedSwitchResult, SwitchError> {
     let local_branch = target.remote_branch.clone();
+    let planned_tracking = branch::plan_dwim_branch_tracking(
+        &local_branch,
+        &target.remote,
+        &target.remote_branch,
+        track_mode,
+        no_track,
+    )
+    .await
+    .map_err(SwitchError::DelegatedCli)?;
 
     Branch::update_branch(&local_branch, &target.commit.to_string(), None)
         .await
@@ -1742,16 +2127,6 @@ async fn switch_to_tracked_remote_branch(
             branch: local_branch.clone(),
             detail: e.to_string(),
         })?;
-    let mut upstream_output = output.clone();
-    if output.is_json() {
-        upstream_output.quiet = true;
-    }
-    branch::set_upstream_safe_with_output(
-        &local_branch,
-        &format!("{}/{local_branch}", target.remote),
-        &upstream_output,
-    )
-    .await?;
     let commit = move_to_resolved_branch_with_options(
         ResolvedSwitchBranch {
             name: local_branch.clone(),
@@ -1765,11 +2140,25 @@ async fn switch_to_tracked_remote_branch(
         preserve_paths,
     )
     .await?;
+    let tracking = if let Some(planned) = planned_tracking.as_ref() {
+        let mut upstream_output = output.clone();
+        if output.is_json() {
+            upstream_output.quiet = true;
+        }
+        branch::apply_planned_branch_upstream(&local_branch, planned, &upstream_output)
+            .await
+            .map_err(SwitchError::DelegatedCli)?;
+        Some(SwitchTrackingInfo {
+            remote: planned.remote.clone(),
+            remote_branch: planned.merge.clone(),
+        })
+    } else {
+        None
+    };
     Ok(TrackedSwitchResult {
-        remote: target.remote,
-        remote_branch: target.remote_branch,
         local_branch,
         commit,
+        tracking,
     })
 }
 
@@ -7770,5 +8159,255 @@ mod tests {
             .expect_err("write past BoundedCountingWriter limit must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(sink, b"1234567890");
+    }
+
+    #[test]
+    fn csr2_13_custom_fetch_refspec_forward_and_reverse_mapping() {
+        // Default fallback when no fetch refspecs are configured.
+        assert_eq!(
+            map_remote_head_through_fetch_refspecs("origin", "main", &[]),
+            vec!["refs/remotes/origin/main".to_string()]
+        );
+
+        // Custom remote prefix (`+refs/heads/*:refs/remotes/other_b/*`, TC-0411).
+        let specs_b = vec!["+refs/heads/*:refs/remotes/other_b/*".to_string()];
+        assert_eq!(
+            map_remote_head_through_fetch_refspecs("repo_b", "baz", &specs_b),
+            vec!["refs/remotes/other_b/baz".to_string()]
+        );
+        assert_eq!(
+            reverse_map_tracking_ref_through_fetch_refspecs("refs/remotes/other_b/baz", &specs_b),
+            Some("baz".to_string())
+        );
+
+        // Nested custom remote prefix (`+refs/heads/*:refs/remotes/extra_dir/repo_c/extra_dir/*`, TC-0416).
+        let specs_c = vec!["+refs/heads/*:refs/remotes/extra_dir/repo_c/extra_dir/*".to_string()];
+        assert_eq!(
+            map_remote_head_through_fetch_refspecs("repo_c", "spam", &specs_c),
+            vec!["refs/remotes/extra_dir/repo_c/extra_dir/spam".to_string()]
+        );
+        assert_eq!(
+            reverse_map_tracking_ref_through_fetch_refspecs(
+                "refs/remotes/extra_dir/repo_c/extra_dir/spam",
+                &specs_c
+            ),
+            Some("spam".to_string())
+        );
+
+        // Non-`refs/remotes` custom namespace (`+refs/heads/*:refs/repo_d/*`, TC-0417).
+        let specs_d = vec!["+refs/heads/*:refs/repo_d/*".to_string()];
+        assert_eq!(
+            map_remote_head_through_fetch_refspecs("repo_d", "eggs", &specs_d),
+            vec!["refs/repo_d/eggs".to_string()]
+        );
+        assert_eq!(
+            reverse_map_tracking_ref_through_fetch_refspecs("refs/repo_d/eggs", &specs_d),
+            Some("eggs".to_string())
+        );
+
+        // Negative refspec (`^refs/heads/secret`) excludes matching branches in both directions.
+        let specs_neg = vec![
+            "+refs/heads/*:refs/remotes/other_b/*".to_string(),
+            "^refs/heads/secret".to_string(),
+        ];
+        assert!(map_remote_head_through_fetch_refspecs("repo_b", "secret", &specs_neg).is_empty());
+        assert_eq!(
+            reverse_map_tracking_ref_through_fetch_refspecs(
+                "refs/remotes/other_b/secret",
+                &specs_neg
+            ),
+            None
+        );
+        assert_eq!(
+            map_remote_head_through_fetch_refspecs("repo_b", "public", &specs_neg),
+            vec!["refs/remotes/other_b/public".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn csr2_13_switch_track_options_direct_inherit_and_no_track_tc2819() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _guard = crate::utils::test::ChangeDirGuard::new(tmp.path());
+        crate::command::init::init(crate::command::init::InitArgs::parse_from([
+            "init",
+            "-q",
+            "--initial-branch=main",
+        ]))
+        .await
+        .expect("init repo");
+
+        ConfigKv::set("user.name", "Test User", false)
+            .await
+            .expect("set user.name");
+        ConfigKv::set("user.email", "test@example.com", false)
+            .await
+            .expect("set user.email");
+
+        std::fs::write(tmp.path().join("a.txt"), "hello\n").expect("write a.txt");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::parse_from(["add", "a.txt"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("add a.txt");
+        crate::command::commit::execute_safe(
+            crate::command::commit::CommitArgs::try_parse_from([
+                "commit",
+                "-m",
+                "init",
+                "--no-verify",
+            ])
+            .expect("parse commit args"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("initial commit");
+
+        let head_oid = Head::current_commit().await.expect("HEAD commit");
+        ConfigKv::set("remote.origin.url", "/nonexistent", false)
+            .await
+            .expect("set remote url");
+        ConfigKv::set(
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+            false,
+        )
+        .await
+        .expect("set remote fetch");
+        Branch::update_branch("main", &head_oid.to_string(), Some("origin"))
+            .await
+            .expect("seed refs/remotes/origin/main");
+
+        // Configure `main` to track `origin/main`.
+        ConfigKv::set("branch.main.remote", "origin", false)
+            .await
+            .expect("set branch.main.remote");
+        ConfigKv::set("branch.main.merge", "refs/heads/main", false)
+            .await
+            .expect("set branch.main.merge");
+
+        let mk_args =
+            |create: Option<&str>, force_create: Option<&str>, branch: Option<&str>| SwitchArgs {
+                branch: branch.map(ToString::to_string),
+                create: create.map(ToString::to_string),
+                force_create: force_create.map(ToString::to_string),
+                orphan: None,
+                detach: false,
+                force: false,
+                track: None,
+                no_track: false,
+                guess: false,
+                no_guess: false,
+                no_progress: false,
+                ignore_other_worktrees: false,
+            };
+
+        // 1. `--track=inherit` on `switch -c child-inherit main` copies `origin` + `refs/heads/main`.
+        execute_safe_with_track_options(
+            mk_args(Some("child-inherit"), None, Some("main")),
+            SwitchTrackOptions {
+                track: Some(branch::BranchTrackMode::Inherit),
+                no_track: false,
+            },
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("switch -c --track=inherit");
+        assert_eq!(
+            ConfigKv::get("branch.child-inherit.remote")
+                .await
+                .expect("get remote")
+                .map(|e| e.value),
+            Some("origin".to_string())
+        );
+        assert_eq!(
+            ConfigKv::get("branch.child-inherit.merge")
+                .await
+                .expect("get merge")
+                .map(|e| e.value),
+            Some("refs/heads/main".to_string())
+        );
+
+        // 2. `--track=direct` on `switch -c child-direct main` sets `.` + `refs/heads/main`.
+        execute_safe_with_track_options(
+            mk_args(Some("child-direct"), None, Some("main")),
+            SwitchTrackOptions {
+                track: Some(branch::BranchTrackMode::Direct),
+                no_track: false,
+            },
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("switch -c --track=direct");
+        assert_eq!(
+            ConfigKv::get("branch.child-direct.remote")
+                .await
+                .expect("get direct remote")
+                .map(|e| e.value),
+            Some(".".to_string())
+        );
+        assert_eq!(
+            ConfigKv::get("branch.child-direct.merge")
+                .await
+                .expect("get direct merge")
+                .map(|e| e.value),
+            Some("refs/heads/main".to_string())
+        );
+
+        // 3. `--no-track` suppresses upstream even when `branch.autoSetupMerge=inherit`.
+        ConfigKv::set("branch.autoSetupMerge", "inherit", false)
+            .await
+            .expect("set autoSetupMerge=inherit");
+        execute_safe_with_track_options(
+            mk_args(Some("child-notrack"), None, Some("main")),
+            SwitchTrackOptions {
+                track: None,
+                no_track: true,
+            },
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("switch -c --no-track");
+        assert_eq!(
+            ConfigKv::get("branch.child-notrack.remote")
+                .await
+                .expect("get notrack remote"),
+            None
+        );
+
+        // 4. Switch back to `main`, then `switch -C child-notrack --track=inherit main`
+        //    resets `child-notrack` and inherits `origin` + `refs/heads/main`.
+        execute_safe_with_track_options(
+            mk_args(None, None, Some("main")),
+            SwitchTrackOptions::default(),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("switch back to main");
+        execute_safe_with_track_options(
+            mk_args(None, Some("child-notrack"), Some("main")),
+            SwitchTrackOptions {
+                track: Some(branch::BranchTrackMode::Inherit),
+                no_track: false,
+            },
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("switch -C --track=inherit");
+        assert_eq!(
+            ConfigKv::get("branch.child-notrack.remote")
+                .await
+                .expect("get reset remote")
+                .map(|e| e.value),
+            Some("origin".to_string())
+        );
+        assert_eq!(
+            ConfigKv::get("branch.child-notrack.merge")
+                .await
+                .expect("get reset merge")
+                .map(|e| e.value),
+            Some("refs/heads/main".to_string())
+        );
     }
 }

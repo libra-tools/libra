@@ -8634,9 +8634,9 @@ fn line_range_argument_diagnostics() {
         )
     };
 
-    // AC1: pathspec plus `-L` is a usage error.
+    // AC1: pathspec plus `-L` fails with Git's exit 128 pathspec diagnostic (LSD-16).
     let (code, stderr) = run(&["log", "-L", "1,1:f.txt", "--", "f.txt"]);
-    assert_eq!(code, Some(129), "AC1 exit: {stderr}");
+    assert_eq!(code, Some(128), "AC1 exit: {stderr}");
     assert!(stderr.contains("LBR-CLI-002"), "AC1 code: {stderr}");
     assert!(
         stderr.contains("-L<range>:<file> cannot be used with pathspec"),
@@ -8654,9 +8654,9 @@ fn line_range_argument_diagnostics() {
     let (code, stderr) = run(&["log", "-L", "foo"]);
     assert_eq!(code, Some(129), "AC3 exit: {stderr}");
     assert!(stderr.contains("LBR-CLI-002"), "AC3 code: {stderr}");
-    // AC4: a tracked file that does not exist is a target error.
+    // AC4: a tracked file that does not exist in the commit tree fails with exit 128 (LSD-16).
     let (code, stderr) = run(&["log", "-L", "1,1:nofile"]);
-    assert_eq!(code, Some(129), "AC4 exit: {stderr}");
+    assert_eq!(code, Some(128), "AC4 exit: {stderr}");
     assert!(stderr.contains("LBR-CLI-003"), "AC4 code: {stderr}");
     assert!(
         stderr.contains("There is no path nofile in the commit"),
@@ -9367,20 +9367,30 @@ fn color_moved_ws_modes_parse_and_clear() {
 fn color_moved_ws_allow_indentation_change() {
     use super::{assert_cli_success, run_libra_command};
 
-    // Fixture: `aaa` moves down and gains four spaces of indentation.
+    // Fixture: a 20+-alnum line moves down and gains four spaces of indentation
+    // (Git 2.56.0's default `--color-moved` is `zebra`, which requires >= 20 alnum
+    // chars per moved block).
     let work = tempfile::tempdir().expect("work dir");
     let repo = work.path().join("r");
     std::fs::create_dir_all(&repo).expect("mkdir repo");
     assert_cli_success(&run_libra_command(&["init"], &repo), "init");
     run_libra_command(&["config", "set", "user.name", "t"], &repo);
     run_libra_command(&["config", "set", "user.email", "t@t"], &repo);
-    std::fs::write(repo.join("f.txt"), "keep\naaa\nkeep2\nkeep3\n").expect("write base");
+    std::fs::write(
+        repo.join("f.txt"),
+        "keep\nmoved_line_for_indentation_test_0123456789\nkeep2\nkeep3\n",
+    )
+    .expect("write base");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add base");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
         "commit c1",
     );
-    std::fs::write(repo.join("f.txt"), "keep\nkeep2\nkeep3\n    aaa\n").expect("write move");
+    std::fs::write(
+        repo.join("f.txt"),
+        "keep\nkeep2\nkeep3\n    moved_line_for_indentation_test_0123456789\n",
+    )
+    .expect("write move");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add move");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
@@ -9444,20 +9454,29 @@ fn color_moved_ws_allow_indentation_change() {
 fn log_color_moved_reuses_diff_engine() {
     use super::{assert_cli_success, run_libra_command};
 
-    // Fixture: `aaa` moves from the top to the bottom unchanged.
+    // Fixture: a >=20-alnum line moves from the top to the bottom unchanged
+    // so Git 2.56.0's default `zebra` mode colors it as moved.
     let work = tempfile::tempdir().expect("work dir");
     let repo = work.path().join("r");
     std::fs::create_dir_all(&repo).expect("mkdir repo");
     assert_cli_success(&run_libra_command(&["init"], &repo), "init");
     run_libra_command(&["config", "set", "user.name", "t"], &repo);
     run_libra_command(&["config", "set", "user.email", "t@t"], &repo);
-    std::fs::write(repo.join("f.txt"), "aaa\nkeep\nkeep2\nkeep3\nkeep4\n").expect("write base");
+    std::fs::write(
+        repo.join("f.txt"),
+        "moved_line_for_zebra_parity_0123456789\nkeep\nkeep2\nkeep3\nkeep4\n",
+    )
+    .expect("write base");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add base");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
         "commit c1",
     );
-    std::fs::write(repo.join("f.txt"), "keep\nkeep2\nkeep3\nkeep4\naaa\n").expect("write move");
+    std::fs::write(
+        repo.join("f.txt"),
+        "keep\nkeep2\nkeep3\nkeep4\nmoved_line_for_zebra_parity_0123456789\n",
+    )
+    .expect("write move");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add move");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
@@ -9776,13 +9795,21 @@ fn show_color_moved_composes_with_word_diff() {
     assert_cli_success(&run_libra_command(&["init"], &repo), "init");
     run_libra_command(&["config", "set", "user.name", "t"], &repo);
     run_libra_command(&["config", "set", "user.email", "t@t"], &repo);
-    std::fs::write(repo.join("f.txt"), "aaa\nkeep\nkeep2\nkeep3\nkeep4\n").expect("write base");
+    std::fs::write(
+        repo.join("f.txt"),
+        "moved_line_for_show_word_diff_0123456789\nkeep\nkeep2\nkeep3\nkeep4\n",
+    )
+    .expect("write base");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add base");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
         "commit c1",
     );
-    std::fs::write(repo.join("f.txt"), "keep\nkeep2\nkeep3\nkeep4\naaa\n").expect("write move");
+    std::fs::write(
+        repo.join("f.txt"),
+        "keep\nkeep2\nkeep3\nkeep4\nmoved_line_for_show_word_diff_0123456789\n",
+    )
+    .expect("write move");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add move");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
@@ -12880,4 +12907,771 @@ fn log_show_signature_and_config_toggle() {
         "expected LBR-CLI-002: {}",
         String::from_utf8_lossy(&bad.stderr)
     );
+}
+
+/// LSD-10 (TC-1727 / TC-1728 / t4202#78,#79): hidden ref namespaces via
+/// `update-ref` (`refs/hidden/*`, `refs/rewritten/*`, `refs/prefetch/*`),
+/// `--clear-decorations` CLI ordering (clearing earlier `--decorate-refs` /
+/// `--decorate-refs-exclude` while keeping later filters), and fail-closed
+/// `log.initialDecorationSet` validation.
+#[test]
+fn log_clear_decorations_and_initial_decoration_set_tc1727_tc1728() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "test@example.com"], &repo),
+        "user.email",
+    );
+    std::fs::write(repo.join("a.txt"), "one\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(&run_libra_command(&["tag", "v1", &c1], &repo), "tag v1");
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", &c1], &repo),
+        "remote ref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/hidden/one", &c1], &repo),
+        "hidden ref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/rewritten/one", &c1], &repo),
+        "rewritten ref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/prefetch/one", &c1], &repo),
+        "prefetch ref",
+    );
+
+    let line = |args: &[&str]| {
+        let out = run_libra_command(args, &repo);
+        assert_cli_success(&out, &format!("libra {args:?}"));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Default hides refs/hidden/*, refs/rewritten/*, refs/prefetch/* (never
+    // misclassifying them as local branches).
+    assert_eq!(
+        line(&["log", "--decorate=short", "--pretty=tformat:%s%d"]),
+        "c1 (HEAD -> main, tag: v1, origin/main)"
+    );
+
+    // TC-1727: `--clear-decorations` exposes all hidden namespaces in Git's
+    // exact full-refname descending order.
+    let expected_all_short = "c1 (HEAD -> main, tag: v1, refs/rewritten/one, origin/main, refs/prefetch/one, refs/hidden/one)";
+    assert_eq!(
+        line(&[
+            "log",
+            "--decorate=short",
+            "--clear-decorations",
+            "--pretty=tformat:%s%d",
+        ]),
+        expected_all_short
+    );
+    assert_eq!(
+        line(&[
+            "log",
+            "--decorate=full",
+            "--clear-decorations",
+            "--pretty=tformat:%s%d",
+        ]),
+        "c1 (HEAD -> refs/heads/main, tag: refs/tags/v1, refs/rewritten/one, refs/remotes/origin/main, refs/prefetch/one, refs/hidden/one)"
+    );
+
+    // `-c log.initialDecorationSet=all` and `=default` match Git.
+    assert_eq!(
+        line(&[
+            "-c",
+            "log.initialDecorationSet=all",
+            "log",
+            "--decorate=short",
+            "--pretty=tformat:%s%d",
+        ]),
+        expected_all_short
+    );
+    assert_eq!(
+        line(&[
+            "-c",
+            "log.initialDecorationSet=default",
+            "log",
+            "--decorate=short",
+            "--pretty=tformat:%s%d",
+        ]),
+        "c1 (HEAD -> main, tag: v1, origin/main)"
+    );
+
+    // TC-1728: `--clear-decorations` clears earlier `--decorate-refs-exclude`
+    // and `--decorate-refs`, while keeping exclusions given AFTER it AND still
+    // relaxing the default namespace filter.
+    assert_eq!(
+        line(&[
+            "log",
+            "--decorate=short",
+            "--decorate-refs-exclude=refs/tags/*",
+            "--clear-decorations",
+            "--decorate-refs-exclude=refs/hidden/*",
+            "--pretty=tformat:%s%d",
+        ]),
+        "c1 (HEAD -> main, tag: v1, refs/rewritten/one, origin/main, refs/prefetch/one)"
+    );
+    assert_eq!(
+        line(&[
+            "log",
+            "--decorate=short",
+            "--decorate-refs=refs/tags/*",
+            "--clear-decorations",
+            "--pretty=tformat:%s%d",
+        ]),
+        expected_all_short
+    );
+    // Specifying `--decorate-refs-exclude` alone also disables the default
+    // namespace whitelist (matching Git's `set_default_decoration_filter`).
+    assert_eq!(
+        line(&[
+            "log",
+            "--decorate=short",
+            "--decorate-refs-exclude=refs/hidden/*",
+            "--pretty=tformat:%s%d",
+        ]),
+        "c1 (HEAD -> main, tag: v1, refs/rewritten/one, origin/main, refs/prefetch/one)"
+    );
+
+    // `log.excludeDecoration` persists under `--clear-decorations` unless
+    // overridden by a post-clear `--decorate-refs` (verified against Git 2.56.0).
+    assert_eq!(
+        line(&[
+            "-c",
+            "log.excludeDecoration=refs/tags/*",
+            "log",
+            "--decorate=short",
+            "--decorate-refs-exclude=refs/heads/*",
+            "--clear-decorations",
+            "--pretty=tformat:%s%d",
+        ]),
+        "c1 (HEAD -> main, refs/rewritten/one, origin/main, refs/prefetch/one, refs/hidden/one)"
+    );
+    assert_eq!(
+        line(&[
+            "-c",
+            "log.excludeDecoration=refs/tags/*",
+            "log",
+            "--decorate=short",
+            "--clear-decorations",
+            "--decorate-refs=refs/*",
+            "--pretty=tformat:%s%d",
+        ]),
+        "c1 (tag: v1, refs/rewritten/one, origin/main, refs/prefetch/one, refs/hidden/one, main)"
+    );
+
+    // Invalid `log.initialDecorationSet=garbage` fails closed (both `-c` and
+    // persisted repo config, AC3).
+    let bad_cli = run_libra_command(
+        &[
+            "-c",
+            "log.initialDecorationSet=garbage",
+            "log",
+            "--decorate=short",
+        ],
+        &repo,
+    );
+    assert!(
+        !bad_cli.status.success(),
+        "garbage initialDecorationSet must fail"
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_cli.stderr);
+    assert!(
+        bad_stderr.contains("invalid value for 'log.initialDecorationSet'"),
+        "expected invalid value message: {bad_stderr}"
+    );
+    assert!(
+        bad_stderr.contains("LBR-CLI-002"),
+        "expected LBR-CLI-002: {bad_stderr}"
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "log.initialDecorationSet", "garbage"],
+            &repo,
+        ),
+        "config set garbage",
+    );
+    let bad_cfg = run_libra_command(&["log", "--decorate=short"], &repo);
+    assert!(!bad_cfg.status.success(), "persisted garbage must fail");
+    assert!(
+        String::from_utf8_lossy(&bad_cfg.stderr)
+            .contains("invalid value for 'log.initialDecorationSet'"),
+        "persisted garbage stderr: {}",
+        String::from_utf8_lossy(&bad_cfg.stderr)
+    );
+}
+
+/// LSD-09 (TC-1724 / t4202#72): `--simplify-by-decoration` performs iterative
+/// parent rewriting (retaining undecorated merge commits connecting distinct
+/// decorated branches and collapsing redundant parents), runs BEFORE `-n` /
+/// `--skip`, integrates hidden ref namespaces, and shares behavior with `--json`.
+#[test]
+fn log_simplify_by_decoration_parent_rewriting_and_tc1724() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "test@example.com"], &repo),
+        "user.email",
+    );
+
+    let commit = |msg: &str, file: &str, content: &str| {
+        std::fs::write(repo.join(file), content).expect("write");
+        assert_cli_success(&run_libra_command(&["add", file], &repo), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", msg, "--no-verify"], &repo),
+            msg,
+        );
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+            .trim()
+            .to_string()
+    };
+
+    let root = commit("root", "a", "1\n");
+    let _m1 = commit("m1", "a", "2\n");
+    assert_cli_success(&run_libra_command(&["switch", "-c", "side"], &repo), "side");
+    let side1 = commit("side1", "s", "s1\n");
+    assert_cli_success(
+        &run_libra_command(&["tag", "side-tag", &side1], &repo),
+        "side-tag",
+    );
+    let side2 = commit("side2", "s", "s2\n");
+    assert_cli_success(&run_libra_command(&["switch", "main"], &repo), "main");
+    let m2 = commit("m2", "a", "3\n");
+    assert_cli_success(
+        &run_libra_command(&["tag", "main-tag", &m2], &repo),
+        "main-tag",
+    );
+    let _m3 = commit("m3", "a", "4\n");
+    assert_cli_success(
+        &run_libra_command(
+            &["merge", "--no-ff", "side", "-m", "merge-undecorated"],
+            &repo,
+        ),
+        "merge",
+    );
+    let merge = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "side"], &repo),
+        "del side",
+    );
+    let tip1 = commit("tip1", "a", "5\n");
+    let tip2 = commit("tip2", "a", "6\n");
+
+    // Seed hidden refs on undecorated commits `tip1` and `side2`.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/hidden/on-tip1", &tip1], &repo),
+        "hidden tip1",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/prefetch/octopus-side2", &side2],
+            &repo,
+        ),
+        "prefetch side2",
+    );
+
+    let run = |args: &[&str]| {
+        let out = run_libra_command(args, &repo);
+        assert_cli_success(&out, &format!("libra {args:?}"));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // Undecorated merge connecting two decorated branches (`main-tag` and
+    // `side-tag`) is retained with rewritten parents, and `--parents` / `%P`
+    // show the rewritten parent OIDs.
+    let full_simplified = run(&[
+        "log",
+        "--simplify-by-decoration",
+        "--decorate=short",
+        "--pretty=tformat:%H (%P) %f%d",
+    ]);
+    let expected_lines = [
+        format!("{tip2} ({merge}) tip2 (HEAD -> main)"),
+        format!("{merge} ({m2} {side1}) merge-undecorated"),
+        format!("{side1} ({root}) side1 (tag: side-tag)"),
+        format!("{m2} ({root}) m2 (tag: main-tag)"),
+        format!("{root} () root"),
+    ];
+    let actual_lines: Vec<String> = full_simplified.lines().map(str::to_string).collect();
+    assert_eq!(
+        actual_lines.len(),
+        5,
+        "simplified lines:\n{full_simplified}"
+    );
+    assert_eq!(actual_lines[0], expected_lines[0]);
+    assert_eq!(actual_lines[1], expected_lines[1]);
+    assert_eq!(actual_lines[4], expected_lines[4]);
+    assert!(actual_lines.contains(&expected_lines[2]));
+    assert!(actual_lines.contains(&expected_lines[3]));
+
+    // `-n` and `--skip` slice AFTER simplification (not raw commits!).
+    // There are 9 raw commits, 5 simplified commits; `-n5` must return all 5!
+    let limited = run(&[
+        "log",
+        "-n5",
+        "--simplify-by-decoration",
+        "--decorate=short",
+        "--pretty=tformat:%f%d",
+    ]);
+    assert_eq!(
+        limited.lines().count(),
+        5,
+        "-n5 must return all 5 simplified commits: {limited}"
+    );
+    let skipped = run(&[
+        "log",
+        "--skip=1",
+        "-n2",
+        "--simplify-by-decoration",
+        "--pretty=tformat:%H",
+    ]);
+    let skipped_ids: Vec<&str> = skipped.lines().collect();
+    assert_eq!(skipped_ids.len(), 2);
+    assert_eq!(skipped_ids[0], merge);
+
+    // Restricting decorations to HEAD/main/main-tag leaves only one decorated
+    // branch (`main-tag`), so `merge-undecorated` collapses to `[m2]`
+    // (redundant `root` pruned) and is omitted, rewriting `tip2`'s parent
+    // directly to `m2` (verified against Git 2.56.0).
+    let one_side = run(&[
+        "log",
+        "--simplify-by-decoration",
+        "--decorate=short",
+        "--decorate-refs=HEAD",
+        "--decorate-refs=refs/heads/*",
+        "--decorate-refs=refs/tags/main-tag",
+        "--pretty=tformat:%H (%P) %f%d",
+    ]);
+    assert_eq!(
+        one_side.lines().collect::<Vec<_>>(),
+        vec![
+            format!("{tip2} ({m2}) tip2 (HEAD -> main)"),
+            format!("{m2} ({root}) m2 (tag: main-tag)"),
+            format!("{root} () root"),
+        ]
+    );
+
+    // Passing `--decorate-refs-exclude` alone disables Git's default namespace
+    // whitelist, exposing `refs/hidden/on-tip1` and `refs/prefetch/octopus-side2`
+    // while excluding `side-tag` (verified against Git 2.56.0).
+    let exclude_side_tag = run(&[
+        "log",
+        "--simplify-by-decoration",
+        "--decorate=short",
+        "--decorate-refs-exclude=refs/tags/side-tag",
+        "--pretty=tformat:%H (%P) %f%d",
+    ]);
+    let exclude_lines: Vec<&str> = exclude_side_tag.lines().collect();
+    assert_eq!(
+        exclude_lines.len(),
+        6,
+        "exclude_side_tag:\n{exclude_side_tag}"
+    );
+    assert_eq!(
+        exclude_lines[0],
+        format!("{tip2} ({tip1}) tip2 (HEAD -> main)")
+    );
+    assert_eq!(
+        exclude_lines[1],
+        format!("{tip1} ({merge}) tip1 (refs/hidden/on-tip1)")
+    );
+    assert_eq!(
+        exclude_lines[2],
+        format!("{merge} ({m2} {side2}) merge-undecorated")
+    );
+    assert_eq!(exclude_lines[5], format!("{root} () root"));
+    let middle_two: std::collections::HashSet<&str> = exclude_lines[3..5].iter().copied().collect();
+    assert!(
+        middle_two.contains(format!("{m2} ({root}) m2 (tag: main-tag)").as_str())
+            && middle_two
+                .contains(format!("{side2} ({root}) side2 (refs/prefetch/octopus-side2)").as_str()),
+        "unexpected middle commits: {middle_two:?}"
+    );
+
+    // Hidden refs participate when exposed via `--clear-decorations` while
+    // `--decorate-refs-exclude=*octopus*` excludes `refs/prefetch/octopus-side2`
+    // (TC-1724 / t4202#72 composition).
+    let with_hidden = run(&[
+        "log",
+        "-n6",
+        "--decorate=short",
+        "--pretty=tformat:%f%d",
+        "--clear-decorations",
+        "--decorate-refs-exclude=*octopus*",
+        "--simplify-by-decoration",
+    ]);
+    assert_eq!(
+        with_hidden.lines().count(),
+        6,
+        "hidden tip1 adds 6th simplified commit:\n{with_hidden}"
+    );
+    assert!(
+        with_hidden.contains("tip1 (refs/hidden/on-tip1)"),
+        "expected hidden ref on tip1: {with_hidden}"
+    );
+    assert!(
+        !with_hidden.contains("octopus-side2"),
+        "octopus ref must be excluded: {with_hidden}"
+    );
+
+    // `--json` applies the exact same simplified commits and rewritten parents.
+    let json_out = run_libra_command(
+        &[
+            "--json",
+            "log",
+            "-n5",
+            "--simplify-by-decoration",
+            "--decorate-refs=HEAD",
+            "--decorate-refs=refs/heads/*",
+            "--decorate-refs=refs/tags/main-tag",
+        ],
+        &repo,
+    );
+    assert_cli_success(&json_out, "json simplify-by-decoration");
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("valid json");
+    let json_commits = json["data"]["commits"].as_array().expect("commits array");
+    assert_eq!(json_commits.len(), 3);
+    assert_eq!(json_commits[0]["hash"], tip2);
+    assert_eq!(json_commits[0]["parents"], serde_json::json!([m2]));
+    assert_eq!(json_commits[1]["hash"], m2);
+    assert_eq!(json_commits[1]["parents"], serde_json::json!([root]));
+    assert_eq!(json_commits[2]["hash"], root);
+    assert_eq!(json_commits[2]["parents"], serde_json::json!([]));
+}
+
+/// LSD-14 (TC-1734 / t4207#2): `color.decorate.stash`, `color.decorate.grafted`,
+/// `refs/stash` decoration + `--all` inclusion, `grafted` decoration on shallow
+/// boundary commits, and `replaced` colored with `color.decorate.grafted`.
+#[test]
+fn log_decorate_colors_stash_and_grafted_tc1734() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "test@example.com"], &repo),
+        "user.email",
+    );
+
+    std::fs::write(repo.join("a.txt"), "1\n").expect("write 1");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add 1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+        .trim()
+        .to_string();
+
+    std::fs::write(repo.join("a.txt"), "2\n").expect("write 2");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add 2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(&run_libra_command(&["tag", "v1", &c2], &repo), "tag v1");
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", &c2], &repo),
+        "remote ref",
+    );
+
+    // Create a stash entry (`refs/stash`) and mark `c1` as a shallow graft boundary.
+    std::fs::write(repo.join("a.txt"), "3\n").expect("modify for stash");
+    assert_cli_success(&run_libra_command(&["stash"], &repo), "stash push");
+    std::fs::write(repo.join(".libra/shallow"), format!("{c1}\n")).expect("write shallow");
+
+    // Default decoration colors: bold magenta (`1;35`) for `refs/stash`, bold
+    // blue (`1;34`) for `grafted`, and `--all` walks the stash commit.
+    let default_out = run_libra_command(
+        &[
+            "log",
+            "--first-parent",
+            "--no-abbrev",
+            "--decorate=short",
+            "--oneline",
+            "--color=always",
+            "--all",
+        ],
+        &repo,
+    );
+    assert_cli_success(&default_out, "default t4207 log");
+    let default_str = String::from_utf8_lossy(&default_out.stdout);
+    assert!(
+        default_str.contains("\x1b[1;35mrefs/stash\x1b[m"),
+        "default stash color must be 1;35: {default_str:?}"
+    );
+    assert!(
+        default_str.contains("\x1b[1;34mgrafted\x1b[m"),
+        "default grafted color must be 1;34: {default_str:?}"
+    );
+
+    // Custom `t/t4207-log-decoration-colors.sh#2` palette.
+    for (k, v) in [
+        ("diff.color.commit", "yellow"),
+        ("color.decorate.branch", "green"),
+        ("color.decorate.remoteBranch", "red"),
+        ("color.decorate.tag", "reverse bold yellow"),
+        ("color.decorate.stash", "magenta"),
+        ("color.decorate.grafted", "black"),
+        ("color.decorate.HEAD", "cyan"),
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["config", "set", k, v], &repo),
+            &format!("config {k}"),
+        );
+    }
+
+    let custom_out = run_libra_command(
+        &[
+            "log",
+            "--first-parent",
+            "--no-abbrev",
+            "--decorate=short",
+            "--oneline",
+            "--color=always",
+            "--all",
+        ],
+        &repo,
+    );
+    assert_cli_success(&custom_out, "custom t4207 log");
+    let custom_str = String::from_utf8_lossy(&custom_out.stdout);
+    let expected_c2_prefix = format!(
+        "\x1b[33m{c2}\x1b[0m\x1b[33m (\x1b[m\x1b[36mHEAD\x1b[m\x1b[33m -> \x1b[m\x1b[32mmain\x1b[m\x1b[33m, \x1b[m\x1b[1;7;33mtag: \x1b[m\x1b[1;7;33mv1\x1b[m\x1b[33m, \x1b[m\x1b[31morigin/main\x1b[m\x1b[33m)\x1b[m c2"
+    );
+    assert!(
+        custom_str.lines().any(|line| line == expected_c2_prefix),
+        "c2 line mismatch:\nexpected: {expected_c2_prefix:?}\nactual:\n{custom_str:?}"
+    );
+    assert!(
+        custom_str.contains("\x1b[33m (\x1b[m\x1b[35mrefs/stash\x1b[m\x1b[33m)\x1b[m"),
+        "custom stash color must be 35: {custom_str:?}"
+    );
+    let expected_c1 =
+        format!("\x1b[33m{c1}\x1b[0m\x1b[33m (\x1b[m\x1b[30mgrafted\x1b[m\x1b[33m)\x1b[m c1");
+    assert!(
+        custom_str.lines().any(|line| line == expected_c1),
+        "c1 grafted line mismatch:\nexpected: {expected_c1:?}\nactual:\n{custom_str:?}"
+    );
+
+    // Replaced marker also uses `color.decorate.grafted` (`30` = black).
+    assert_cli_success(
+        &run_libra_command(&["replace", &c1, &c2], &repo),
+        "replace c1",
+    );
+    let replaced_out = run_libra_command(
+        &[
+            "log",
+            "--no-abbrev",
+            "--decorate=short",
+            "--oneline",
+            "--color=always",
+        ],
+        &repo,
+    );
+    assert_cli_success(&replaced_out, "replaced color log");
+    let replaced_str = String::from_utf8_lossy(&replaced_out.stdout);
+    assert!(
+        replaced_str.contains("\x1b[30mreplaced\x1b[m"),
+        "replaced must use color.decorate.grafted (30): {replaced_str:?}"
+    );
+}
+
+/// LSD-16 (TC-1737 / TC-1792 / t4211#93): `-L<start>,+<count>:<file>`,
+/// `-L<start>,-<count>:<file>`, tree-based resolution (working when file is
+/// deleted from worktree or checked against an older commit), EOF / missing
+/// path / directory cannot-be-traced / function no-match exit-128 diagnostics,
+/// per-commit range remapping, and `-L ... --full-diff` pre-path guard (even on
+/// missing files or unborn HEAD).
+#[test]
+fn log_line_range_plus_count_eof_and_full_diff_guard_tc1737_tc1792() {
+    use super::{assert_cli_success, run_libra_command};
+
+    // TC-1792 on unborn HEAD: `-L ... --full-diff` fails BEFORE HEAD/path resolution.
+    let unborn = tempfile::tempdir().expect("unborn dir");
+    assert_cli_success(&run_libra_command(&["init"], unborn.path()), "init unborn");
+    for spec in ["1,2:nonexistent", "1,+2:nonexistent", ":fn:nonexistent"] {
+        let out = run_libra_command(&["log", &format!("-L{spec}"), "--full-diff"], unborn.path());
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "unborn -L{spec} --full-diff must exit 128: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("-L does not yet support the requested diff format"),
+            "unexpected stderr for unborn -L{spec} --full-diff: {stderr}"
+        );
+    }
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "test@example.com"], &repo),
+        "user.email",
+    );
+
+    std::fs::create_dir_all(repo.join("sub")).expect("mkdir sub");
+    std::fs::write(repo.join("sub/keep.txt"), "k\n").expect("write keep");
+    std::fs::write(repo.join("f.txt"), "l1\nl2\nl3\nl4\nl5\n").expect("write c1");
+    assert_cli_success(
+        &run_libra_command(&["add", "f.txt", "sub/keep.txt"], &repo),
+        "add c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+
+    // Edit line 2 only (`l2` -> `l2-mod`).
+    std::fs::write(repo.join("f.txt"), "l1\nl2-mod\nl3\nl4\nl5\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
+        "commit c2",
+    );
+
+    // `-L1,+3:f.txt` covers lines 1..=3 (matches c2 and c1 with exact narrowed hunks).
+    let plus = run_libra_command(&["log", "--format=%s", "-L1,+3:f.txt"], &repo);
+    assert_cli_success(&plus, "-L1,+3:f.txt");
+    let plus_str = String::from_utf8_lossy(&plus.stdout);
+    assert!(
+        plus_str.contains("@@ -1,3 +1,3 @@\n l1\n-l2\n+l2-mod\n l3\n"),
+        "plus edit hunk:\n{plus_str}"
+    );
+    assert!(
+        plus_str.contains("@@ -0,0 +1,3 @@\n+l1\n+l2\n+l3\n"),
+        "plus root hunk:\n{plus_str}"
+    );
+
+    // `-L3,-2:f.txt` covers lines 2..=3.
+    let minus = run_libra_command(&["log", "--format=%s", "-L3,-2:f.txt"], &repo);
+    assert_cli_success(&minus, "-L3,-2:f.txt");
+    let minus_str = String::from_utf8_lossy(&minus.stdout);
+    assert!(
+        minus_str.contains("@@ -2,2 +2,2 @@\n-l2\n+l2-mod\n l3\n"),
+        "minus edit hunk:\n{minus_str}"
+    );
+    assert!(
+        minus_str.contains("@@ -0,0 +2,2 @@\n+l2\n+l3\n"),
+        "minus root hunk:\n{minus_str}"
+    );
+
+    // `-L3,+1:f.txt` covers only line 3 -> c2 did NOT touch line 3, only c1 matches!
+    let single = run_libra_command(&["log", "--format=%s", "-L3,+1:f.txt"], &repo);
+    assert_cli_success(&single, "-L3,+1:f.txt");
+    let single_str = String::from_utf8_lossy(&single.stdout);
+    assert!(
+        !single_str.contains("c2"),
+        "c2 must not match line 3: {single_str}"
+    );
+    assert!(
+        single_str.contains("@@ -0,0 +3,1 @@\n+l3\n"),
+        "c1 line 3 hunk:\n{single_str}"
+    );
+
+    // EOF out-of-range fails with exit 128 (`file f.txt has only 5 lines`).
+    let eof = run_libra_command(&["log", "-L10,+1:f.txt"], &repo);
+    assert_eq!(eof.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&eof.stderr).contains("file f.txt has only 5 lines"),
+        "expected EOF diagnostic: {}",
+        String::from_utf8_lossy(&eof.stderr)
+    );
+
+    // Directory cannot be traced -> exit 128 (`cannot be traced`).
+    let dir_err = run_libra_command(&["log", "-L1,1:sub"], &repo);
+    assert_eq!(dir_err.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&dir_err.stderr).contains("cannot be traced"),
+        "expected cannot be traced diagnostic: {}",
+        String::from_utf8_lossy(&dir_err.stderr)
+    );
+
+    // TC-1792 on populated repo with missing file: `--full-diff` rejected BEFORE path lookup.
+    for spec in ["1,2:missing.txt", "1,+2:missing.txt", ":fn:missing.txt"] {
+        let out = run_libra_command(&["log", &format!("-L{spec}"), "--full-diff"], &repo);
+        assert_eq!(out.status.code(), Some(128));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("-L does not yet support the requested diff format"),
+            "expected -L --full-diff guard before path lookup: {stderr}"
+        );
+    }
+
+    // Tree-based resolution: removing `f.txt` from worktree (still committed in
+    // HEAD) must NOT fail `-L`!
+    std::fs::remove_file(repo.join("f.txt")).expect("remove worktree f.txt");
+    let deleted_wt = run_libra_command(&["log", "--format=%s", "-L1,+2:f.txt"], &repo);
+    assert_cli_success(&deleted_wt, "tree-based -L with deleted worktree file");
+    let deleted_wt_str = String::from_utf8_lossy(&deleted_wt.stdout);
+    assert!(deleted_wt_str.contains("c2") && deleted_wt_str.contains("c1"));
+
+    // Committing deletion of `f.txt`: HEAD lacks `f.txt` (exit 128), while
+    // `HEAD~1` still traces `f.txt` cleanly from `HEAD~1`'s tree!
+    assert_cli_success(
+        &run_libra_command(&["rm", "-f", "f.txt"], &repo),
+        "rm -f f.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3-rm", "--no-verify"], &repo),
+        "commit c3",
+    );
+    let head_missing = run_libra_command(&["log", "-L1,2:f.txt", "HEAD"], &repo);
+    assert_eq!(head_missing.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&head_missing.stderr)
+            .contains("There is no path f.txt in the commit"),
+        "missing in HEAD tree: {}",
+        String::from_utf8_lossy(&head_missing.stderr)
+    );
+    let prev_ok = run_libra_command(&["log", "--format=%s", "-L1,2:f.txt", "HEAD~1"], &repo);
+    assert_cli_success(&prev_ok, "-L1,2:f.txt HEAD~1");
+    let prev_str = String::from_utf8_lossy(&prev_ok.stdout);
+    assert!(prev_str.contains("c2") && prev_str.contains("c1"));
 }

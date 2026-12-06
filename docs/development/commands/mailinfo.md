@@ -73,3 +73,5 @@ body-only message 和从 `---` 开始的 patch，供 shell script 与 `am` 共�
 - 2026-12-05（issues/547 `AM-11`）：`mailinfo::execute_safe` 改为 `async` 并在 `src/cli.rs` 以 `.await?` 调度；新增 `--quoted-cr=strip` 与 `mailinfo.quotedCr=strip` 严格配置级联（仓内 `local → global → system`，仓外 `global → system`，CLI 优先，所有校验在暂存或写入 `<msg>`/`<patch>` 之前执行以保证非法配置零写入）；在 `quoted-printable` 与 `base64` 解码后仅删除行尾 CRLF 的 CR 并保留 LF 与行内独立 CR，同时将 `parse_mail_with_options` 改为按 LF 切行以确保未设置时原样保留解码后的 CRLF 且无额外警告（与 Git 默认 `warn` 的有意差异，见 `DEFER-AM-01`）。回归：`compat_mailinfo_basic::am11_*`（15 项）与 `compat_mail_am_basic::am11_*`（5 项）。
 
 - 2026-12-06（Wave AC `SAA-02`）：接入 `encoding_rs` 通用 ICONV/WHATWG 字符集解码（支持原始 8-bit 正文与 RFC 2047 头部、精确 Latin-1 `U+0000..=U+00FF` 映射、未知字符集 fail-closed 拒绝），并同步支持 `am` 的 session-backed NUL 诊断（`t4254#3/#4`）。
+
+- 2026-12-06（Wave AD `SAA-01` / `#547`）：完整支持 `--quoted-cr={nowarn,warn,strip}` 与 `mailinfo.quotedCr={nowarn,warn,strip}`。

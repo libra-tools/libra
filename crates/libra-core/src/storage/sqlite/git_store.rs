@@ -1393,11 +1393,16 @@ async fn sqlite_upsert_symbolic_ref_in_conn<C: ConnectionTrait>(
     ))
     .await
     .map_err(|err| {
-        map_sqlite_db_err(
-            DatabaseRole::Repository,
-            "insert symbolic_reference row",
-            err,
-        )
+        let msg = err.to_string();
+        if msg.contains("SY-14 guard:") {
+            StorageBackendError::BackendInternal { detail: msg }
+        } else {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "insert symbolic_reference row",
+                err,
+            )
+        }
     })?;
     Ok(())
 }
@@ -4394,6 +4399,140 @@ impl GitStore for SqliteGitStore {
                 worktree_id: row.worktree_id,
             })
             .collect())
+    }
+
+    async fn reflog_fence_summary(
+        &self,
+        ref_name: &str,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<(usize, Option<ReflogEntry>)> {
+        if ref_name.is_empty() || ref_name.contains('\0') {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "reflog ref_name must be non-empty".to_string(),
+            });
+        }
+        validate_worktree_filter(worktree_id)?;
+        if ref_name != REFLOG_HEAD_REF_NAME && worktree_id.is_some() {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "non-HEAD reflog queries must not specify a worktree_id".to_string(),
+            });
+        }
+
+        let backend = self.conn.get_database_backend();
+        let stmt = match worktree_id {
+            Some(wt) => Statement::from_sql_and_values(
+                backend,
+                "SELECT \
+                    (SELECT COUNT(*) FROM reflog WHERE ref_name = ? AND worktree_id = ?) AS total_count, \
+                    r.id, r.ref_name, r.old_oid, r.new_oid, r.timestamp, \
+                    r.committer_name, r.committer_email, r.action, r.message, r.worktree_id \
+                 FROM (SELECT 1) AS _dummy \
+                 LEFT JOIN ( \
+                    SELECT id, ref_name, old_oid, new_oid, timestamp, \
+                           committer_name, committer_email, action, message, worktree_id \
+                    FROM reflog \
+                    WHERE ref_name = ? AND worktree_id = ? \
+                    ORDER BY id DESC \
+                    LIMIT 1 \
+                 ) AS r ON 1 = 1",
+                [ref_name.into(), wt.into(), ref_name.into(), wt.into()],
+            ),
+            None => Statement::from_sql_and_values(
+                backend,
+                "SELECT \
+                    (SELECT COUNT(*) FROM reflog WHERE ref_name = ? AND worktree_id IS NULL) AS total_count, \
+                    r.id, r.ref_name, r.old_oid, r.new_oid, r.timestamp, \
+                    r.committer_name, r.committer_email, r.action, r.message, r.worktree_id \
+                 FROM (SELECT 1) AS _dummy \
+                 LEFT JOIN ( \
+                    SELECT id, ref_name, old_oid, new_oid, timestamp, \
+                           committer_name, committer_email, action, message, worktree_id \
+                    FROM reflog \
+                    WHERE ref_name = ? AND worktree_id IS NULL \
+                    ORDER BY id DESC \
+                    LIMIT 1 \
+                 ) AS r ON 1 = 1",
+                [ref_name.into(), ref_name.into()],
+            ),
+        };
+        let row = self
+            .conn
+            .query_one_raw(stmt)
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "query reflog fence summary", err)
+            })?
+            .ok_or_else(|| StorageBackendError::BackendInternal {
+                detail: "reflog fence summary query returned zero rows".to_string(),
+            })?;
+        let raw_count: i64 = row.try_get_by_index(0).map_err(|err| {
+            map_sqlite_db_err(DatabaseRole::Repository, "decode reflog fence count", err)
+        })?;
+        let count =
+            usize::try_from(raw_count).map_err(|_| StorageBackendError::BackendInternal {
+                detail: format!("reflog fence count out of range: {raw_count}"),
+            })?;
+        let latest_id: Option<i64> = row.try_get_by_index(1).map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "decode reflog fence latest id",
+                err,
+            )
+        })?;
+        let latest = match latest_id {
+            Some(id) => Some(ReflogEntry {
+                id,
+                ref_name: row.try_get_by_index(2).map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "decode reflog fence ref_name",
+                        err,
+                    )
+                })?,
+                old_oid: row.try_get_by_index(3).map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "decode reflog fence old_oid", err)
+                })?,
+                new_oid: row.try_get_by_index(4).map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "decode reflog fence new_oid", err)
+                })?,
+                timestamp: row.try_get_by_index(5).map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "decode reflog fence timestamp",
+                        err,
+                    )
+                })?,
+                committer_name: row.try_get_by_index(6).map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "decode reflog fence committer_name",
+                        err,
+                    )
+                })?,
+                committer_email: row.try_get_by_index(7).map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "decode reflog fence committer_email",
+                        err,
+                    )
+                })?,
+                action: row.try_get_by_index(8).map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "decode reflog fence action", err)
+                })?,
+                message: row.try_get_by_index(9).map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "decode reflog fence message", err)
+                })?,
+                worktree_id: row.try_get_by_index(10).map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "decode reflog fence worktree_id",
+                        err,
+                    )
+                })?,
+            }),
+            None => None,
+        };
+        Ok((count, latest))
     }
 
     async fn delete_reflog_entries(

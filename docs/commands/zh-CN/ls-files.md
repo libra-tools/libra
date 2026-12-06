@@ -190,3 +190,7 @@ tracked-dir/alpha.txt\0tracked-dir/bravo.txt\0
 | 状态标签 | `-t` / `-v`（H/R/C/?/M/S） | `-t` / `-v`（H/S/M/R/C/K/?） | 模型不同（`-v` 的小写 assume-unchanged 不支持；`K`/`U` 不支持） |
 | 未合并条目 | `-u` / `--unmerged` | `-u` / `--unmerged` | 模型不同 |
 | 路径基 | 默认 cwd 相对；`--full-name` 按需 | `--full-name` | 一致 |
+
+## Wave AD 补充说明（`PLM-05`）
+
+- 端到端支持经 [`libra update-index --assume-unchanged`](update-index.md) 标记的 `CE_VALID` 索引条目，并在 `-v` 模式下对齐 Git 以小写状态字母展示（`PLM-05` / `#540`）。

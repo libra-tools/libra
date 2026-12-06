@@ -1,7 +1,9 @@
 //! Reset command covering soft/mixed/hard/merge/keep behaviors to move HEAD and align the index or working tree to a chosen commit.
 
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, OnceLock};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs, io,
     io::{BufRead, Read, Write},
     path::{Component, Path, PathBuf},
@@ -23,7 +25,7 @@ use serde::Serialize;
 
 use crate::{
     command::{
-        diff::{DiffAlgorithm, compute_unified_hunks},
+        diff::{DiffAlgorithm, compute_unified_hunks_with_inter_hunk_context},
         load_object, symlink_target_blob_bytes,
     },
     common_utils::parse_commit_msg,
@@ -32,7 +34,7 @@ use crate::{
         db::get_db_conn_instance,
         head::Head,
         patch_mode::{
-            FileDiff, HunkUse, PatchApplyMode, PatchSessionKind, SessionOptions,
+            AppliedIndexBlob, FileDiff, HunkUse, PatchApplyMode, PatchSessionKind, SessionOptions,
             apply_selected_hunks_to_blob, parse_unified_diff, run_session_with,
         },
         reflog::{ReflogAction, ReflogContext, with_reflog},
@@ -152,6 +154,32 @@ pub struct ResetArgs {
     /// named `--recover <UUID>` manifest.
     #[clap(long = "confirm", value_name = "PATH")]
     pub confirm: Option<String>,
+
+    /// Record removed paths in mixed reset as intent-to-add index entries.
+    #[clap(short = 'N', long = "intent-to-add")]
+    pub intent_to_add: bool,
+
+    /// Generate patch-mode hunks with `<n>` lines of context (requires `-p`).
+    #[clap(short = 'U', long = "unified", value_name = "N")]
+    pub unified: Option<usize>,
+
+    /// Show context between patch-mode hunks up to `<n>` lines (requires `-p`).
+    #[clap(long = "inter-hunk-context", value_name = "N")]
+    pub inter_hunk_context: Option<usize>,
+
+    /// Recursively update active submodules on reset (last one wins).
+    #[clap(
+        long = "recurse-submodules",
+        overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
+    )]
+    pub recurse_submodules: bool,
+
+    /// Do not recursively update submodules on reset (last one wins).
+    #[clap(
+        long = "no-recurse-submodules",
+        overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
+    )]
+    pub no_recurse_submodules: bool,
 }
 
 impl ResetArgs {
@@ -219,6 +247,24 @@ pub async fn execute(args: ResetArgs) {
     }
 }
 
+/// Extended `reset` options (`GAW-02` / `DEFER-RS-05`) kept in a companion
+/// options struct so `ResetArgs`'s public struct layout stays compatible with
+/// external struct-literal callers until wired into `ResetArgs`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResetExtraOptions {
+    /// `-N` / `--intent-to-add`: record removed paths in mixed reset as
+    /// stage-0 empty-blob intent-to-add index entries.
+    pub intent_to_add: bool,
+    /// `-U<n>` / `--unified=<n>`: context lines for `reset -p`.
+    pub unified: Option<usize>,
+    /// `--inter-hunk-context=<n>`: inter-hunk context lines for `reset -p`.
+    pub inter_hunk_context: Option<usize>,
+    /// Explicit `--recurse-submodules` (`Some(true)`) or
+    /// `--no-recurse-submodules` (`Some(false)`). `None` defers to
+    /// `submodule.recurse` config.
+    pub recurse_submodules: Option<bool>,
+}
+
 /// Safe entry point that returns structured [`CliResult`] instead of printing
 /// errors and exiting.
 ///
@@ -233,7 +279,30 @@ pub async fn execute(args: ResetArgs) {
 /// pathspecs cannot be resolved, object reads fail, or HEAD/index/worktree
 /// updates fail.
 pub async fn execute_safe(args: ResetArgs, output: &OutputConfig) -> CliResult<()> {
-    execute_safe_inner(args, output, true).await
+    let extra = ResetExtraOptions {
+        intent_to_add: args.intent_to_add,
+        unified: args.unified,
+        inter_hunk_context: args.inter_hunk_context,
+        recurse_submodules: if args.recurse_submodules {
+            Some(true)
+        } else if args.no_recurse_submodules {
+            Some(false)
+        } else {
+            None
+        },
+    };
+    execute_safe_inner(args, extra, output, true).await
+}
+
+/// Safe entry point accepting extended `GAW-02` (`-N`, `-U`,
+/// `--inter-hunk-context`, `--[no-]recurse-submodules`) options.
+#[allow(dead_code)]
+pub(crate) async fn execute_safe_with_extra_options(
+    args: ResetArgs,
+    extra: ResetExtraOptions,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    execute_safe_inner(args, extra, output, true).await
 }
 
 /// `reset` as an INTERNAL step of another sequencer command (cherry-pick's
@@ -243,11 +312,12 @@ pub async fn execute_safe(args: ResetArgs, output: &OutputConfig) -> CliResult<(
 /// external-conclusion rule (ADR-HF-03 item 1) must not fire underneath them —
 /// it is the user's own `libra reset` that concludes a stopped item.
 pub(crate) async fn execute_safe_internal(args: ResetArgs, output: &OutputConfig) -> CliResult<()> {
-    execute_safe_inner(args, output, false).await
+    execute_safe_inner(args, ResetExtraOptions::default(), output, false).await
 }
 
 async fn execute_safe_inner(
     args: ResetArgs,
+    extra: ResetExtraOptions,
     output: &OutputConfig,
     conclude_sequences: bool,
 ) -> CliResult<()> {
@@ -272,6 +342,23 @@ async fn execute_safe_inner(
                 .with_exit_code(128)
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         );
+    }
+    if extra.unified.is_some() && !args.patch {
+        return Err(CliError::fatal("the option '--unified' requires '--patch'")
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if extra.inter_hunk_context.is_some() && !args.patch {
+        return Err(
+            CliError::fatal("the option '--inter-hunk-context' requires '--patch'")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+    if extra.intent_to_add && (args.soft || args.hard || args.merge || args.keep) {
+        return Err(CliError::fatal("the option '-N' requires '--mixed'")
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
     if args.pathspec_from_file.is_some() && args.patch {
         return Err(CliError::fatal(
@@ -299,9 +386,14 @@ async fn execute_safe_inner(
             )
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
-        return run_reset_patch(&args).await;
+        return run_reset_patch(
+            &args,
+            extra.unified.unwrap_or(3),
+            extra.inter_hunk_context.unwrap_or(0),
+        )
+        .await;
     }
-    let result = run_reset(args, conclude_sequences)
+    let result = run_reset(args, extra, conclude_sequences)
         .await
         .map_err(CliError::from)?;
     render_reset_output(&result.output, output)?;
@@ -316,7 +408,11 @@ struct ResetPatchCandidate {
     old_bytes: Vec<u8>,
 }
 
-async fn run_reset_patch(args: &ResetArgs) -> CliResult<()> {
+async fn run_reset_patch(
+    args: &ResetArgs,
+    unified: usize,
+    inter_hunk_context: usize,
+) -> CliResult<()> {
     util::require_repo().map_err(|_| ResetError::NotInRepo)?;
     let request = normalize_reset_request(args).await?;
     let target_tree = util::resolve_tree_ish_typed(&request.target)
@@ -350,11 +446,16 @@ async fn run_reset_patch(args: &ResetArgs) -> CliResult<()> {
         })?;
 
     let index_path = path::index();
-    let mut index =
-        Index::load(&index_path).map_err(|error| ResetError::IndexLoad(error.to_string()))?;
+    let (mut index, baseline_index_sha256) = load_index_and_baseline_sha256_nofollow(&index_path)?;
     let target_index = index_for_tree(&target_tree)?;
-    let mut candidates =
-        collect_reset_patch_candidates(&index, &target_index, &pathspecs, unstage)?;
+    let mut candidates = collect_reset_patch_candidates(
+        &index,
+        &target_index,
+        &pathspecs,
+        unstage,
+        unified,
+        inter_hunk_context,
+    )?;
     candidates.sort_by(|a, b| a.file.path.as_bytes().cmp(b.file.path.as_bytes()));
 
     let mut session_files: Vec<FileDiff> = candidates.iter().map(|c| c.file.clone()).collect();
@@ -410,6 +511,37 @@ async fn run_reset_patch(args: &ResetArgs) -> CliResult<()> {
     if pending.is_empty() {
         return Ok(());
     }
+    apply_reset_patch_pending_under_lock(&index_path, baseline_index_sha256, &mut index, pending)
+        .await?;
+    Ok(())
+}
+
+/// Apply selected patch-mode index edits under `branch-attach.lock ->
+/// IndexTxLock -> GitIndexLockGuard`, failing closed if the on-disk index
+/// changed while the interactive prompt was open (Codex R9 P1).
+async fn apply_reset_patch_pending_under_lock(
+    index_path: &Path,
+    baseline_index_sha256: Option<[u8; 32]>,
+    index: &mut Index,
+    pending: Vec<(String, AppliedIndexBlob)>,
+) -> Result<(), ResetError> {
+    let branch_attach_lock = acquire_reset_branch_attach_lock().await?;
+    let tx_lock = crate::utils::index_tx::acquire_lock(index_path)
+        .map_err(|source| ResetError::IndexSave(source.to_string()))?;
+    let git_lock = crate::utils::index_tx::acquire_git_index_lock(index_path)
+        .map_err(|source| ResetError::IndexSave(source.to_string()))?;
+
+    let current_index_sha256 = hash_index_nofollow(index_path)?;
+    if current_index_sha256 != baseline_index_sha256 {
+        drop(git_lock);
+        drop(tx_lock);
+        drop(branch_attach_lock);
+        return Err(ResetError::IndexSave(
+            "concurrent modification: index changed while interactive patch selection was open; aborting without overwriting staged changes"
+                .to_string(),
+        ));
+    }
+
     for (path, applied) in pending {
         match applied.bytes {
             None => {
@@ -431,9 +563,120 @@ async fn run_reset_patch(args: &ResetArgs) -> CliResult<()> {
             }
         }
     }
-    crate::utils::index_tx::publish(&index, &index_path)
-        .map_err(|source| ResetError::IndexSave(source.to_string()))?;
-    Ok(())
+
+    let publish_res = crate::utils::index_tx::publish_with_git_lock_locked_detailed(
+        &tx_lock,
+        &git_lock,
+        index,
+        index_path,
+        &[],
+    )
+    .map(|_| ())
+    .map_err(|source| ResetError::IndexSave(source.into_inner().to_string()));
+    drop(git_lock);
+    drop(tx_lock);
+    drop(branch_attach_lock);
+    publish_res
+}
+
+/// Open `index_file` once (no-follow, non-blocking, size-bounded), returning
+/// both the parsed [`Index`] and the SHA-256 digest of the exact file bytes
+/// loaded (`None` only when `index_file` does not exist).
+fn load_index_and_baseline_sha256_nofollow(
+    index_file: &Path,
+) -> Result<(Index, Option<[u8; 32]>), ResetError> {
+    use sha2::Digest as _;
+
+    let Some(mut file) = open_index_file_nofollow(index_file)? else {
+        return Ok((Index::new(), None));
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| ResetError::IndexLoad(err.to_string()))?;
+    if !meta.is_file() {
+        return Err(ResetError::IndexLoad(
+            "index path is not a regular file".to_string(),
+        ));
+    }
+    if meta.len() > crate::utils::index_tx::MAX_INDEX_LOAD_BYTES {
+        return Err(ResetError::IndexLoad(format!(
+            "index file exceeds maximum size limit ({} bytes)",
+            crate::utils::index_tx::MAX_INDEX_LOAD_BYTES
+        )));
+    }
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".libra-idx-patch-")
+        .tempfile()
+        .map_err(|err| ResetError::IndexLoad(err.to_string()))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|err| ResetError::IndexLoad(err.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > crate::utils::index_tx::MAX_INDEX_LOAD_BYTES {
+            return Err(ResetError::IndexLoad(format!(
+                "index file exceeds maximum size limit ({} bytes)",
+                crate::utils::index_tx::MAX_INDEX_LOAD_BYTES
+            )));
+        }
+        hasher.update(&buf[..n]);
+        tmp.write_all(&buf[..n])
+            .map_err(|err| ResetError::IndexLoad(err.to_string()))?;
+    }
+    tmp.flush()
+        .map_err(|err| ResetError::IndexLoad(err.to_string()))?;
+    let index = Index::load(tmp.path()).map_err(|err| ResetError::IndexLoad(err.to_string()))?;
+    Ok((index, Some(hasher.finalize().into())))
+}
+
+/// Stream-hash `index_file` (no-follow, non-blocking, size-bounded) in O(1)
+/// memory, returning `Ok(None)` only when `index_file` does not exist.
+fn hash_index_nofollow(index_file: &Path) -> Result<Option<[u8; 32]>, ResetError> {
+    use sha2::Digest as _;
+
+    let Some(mut file) = open_index_file_nofollow(index_file)? else {
+        return Ok(None);
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| ResetError::IndexLoad(err.to_string()))?;
+    if !meta.is_file() {
+        return Err(ResetError::IndexLoad(
+            "index path is not a regular file".to_string(),
+        ));
+    }
+    if meta.len() > crate::utils::index_tx::MAX_INDEX_LOAD_BYTES {
+        return Err(ResetError::IndexLoad(format!(
+            "index file exceeds maximum size limit ({} bytes)",
+            crate::utils::index_tx::MAX_INDEX_LOAD_BYTES
+        )));
+    }
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|err| ResetError::IndexLoad(err.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > crate::utils::index_tx::MAX_INDEX_LOAD_BYTES {
+            return Err(ResetError::IndexLoad(format!(
+                "index file exceeds maximum size limit ({} bytes)",
+                crate::utils::index_tx::MAX_INDEX_LOAD_BYTES
+            )));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some(hasher.finalize().into()))
 }
 
 fn index_for_tree(tree_id: &ObjectHash) -> Result<Index, ResetError> {
@@ -449,6 +692,8 @@ fn collect_reset_patch_candidates(
     target_index: &Index,
     pathspecs: &PathspecSet,
     unstage: bool,
+    unified: usize,
+    inter_hunk_context: usize,
 ) -> Result<Vec<ResetPatchCandidate>, ResetError> {
     let mut names: BTreeSet<String> = BTreeSet::new();
     for path in index.tracked_files() {
@@ -479,9 +724,14 @@ fn collect_reset_patch_candidates(
             (None, None) => continue,
             _ => {}
         }
-        if let Some(candidate) =
-            build_reset_patch_candidate(&path, index_entry, target_entry, unstage)?
-        {
+        if let Some(candidate) = build_reset_patch_candidate(
+            &path,
+            index_entry,
+            target_entry,
+            unstage,
+            unified,
+            inter_hunk_context,
+        )? {
             out.push(candidate);
         }
     }
@@ -493,6 +743,8 @@ fn build_reset_patch_candidate(
     index_entry: Option<&IndexEntry>,
     target_entry: Option<&IndexEntry>,
     unstage: bool,
+    unified: usize,
+    inter_hunk_context: usize,
 ) -> Result<Option<ResetPatchCandidate>, ResetError> {
     let index_bytes = match index_entry {
         Some(entry) => load_blob_bytes(&entry.hash, path)?,
@@ -584,7 +836,13 @@ fn build_reset_patch_candidate(
     let hunk_body = if old_text == new_text {
         String::new()
     } else {
-        compute_unified_hunks(&old_text, &new_text, 3, &DiffAlgorithm::Myers)
+        compute_unified_hunks_with_inter_hunk_context(
+            &old_text,
+            &new_text,
+            unified,
+            inter_hunk_context,
+            &DiffAlgorithm::Myers,
+        )
     };
     if hunk_body.is_empty() && old_mode == new_mode {
         return Ok(None);
@@ -821,6 +1079,12 @@ enum ResetError {
     #[error("{0}")]
     Config(CliError),
 
+    #[error("failed to recurse into submodule '{path}': {detail}")]
+    Submodule { path: String, detail: String },
+
+    #[error("cannot recurse into Git-only submodule '{0}': repository has '.git' without '.libra'")]
+    UnsupportedGitOnlySubmodule(String),
+
     #[error("{primary}; rollback failed: {rollback}")]
     Rollback {
         primary: Box<ResetError>,
@@ -872,6 +1136,8 @@ impl ResetError {
             Self::ExternalRefConflict(_) => StableErrorCode::ConflictOperationBlocked,
             Self::RecoveryCorrupt(_) => StableErrorCode::RepoCorrupt,
             Self::Config(err) => err.stable_code(),
+            Self::Submodule { .. } => StableErrorCode::RepoStateInvalid,
+            Self::UnsupportedGitOnlySubmodule(_) => StableErrorCode::Unsupported,
             Self::Rollback { primary, .. } => primary.stable_code(),
         }
     }
@@ -928,6 +1194,9 @@ impl ResetError {
             Self::RevisionCorrupt(_) => {
                 Some("the referenced branch, tag, or object metadata may be corrupted.")
             }
+            Self::UnsupportedGitOnlySubmodule(_) => Some(
+                "initialize or convert the submodule as a Libra repository, or rerun with --no-recurse-submodules.",
+            ),
             Self::IndexSave(_)
             | Self::HeadUpdate(_)
             | Self::WorktreeRead(_)
@@ -944,6 +1213,7 @@ impl ResetError {
             | Self::UnsupportedAtomicNoReplace(_)
             | Self::ExternalRefConflict(_)
             | Self::RecoveryCorrupt(_)
+            | Self::Submodule { .. }
             | Self::Config(_) => None,
             Self::Rollback { primary, .. } => primary.hint(),
         }
@@ -959,11 +1229,16 @@ impl ResetError {
 
     fn explicit_exit_code(&self) -> Option<i32> {
         match self {
-            Self::PathspecWithSoft
+            Self::InvalidRevision(_)
+            | Self::EmptyPathspec
+            | Self::InvalidCoreBare(_)
+            | Self::PathspecWithSoft
             | Self::PathspecWithHard
             | Self::PathspecWithPreservingMode(_)
             | Self::PathspecSourceConflict
-            | Self::PathspecFileNulRequiresFromFile => Some(128),
+            | Self::PathspecFileNulRequiresFromFile
+            | Self::Submodule { .. }
+            | Self::UnsupportedGitOnlySubmodule(_) => Some(128),
             Self::Rollback { primary, .. } => primary.explicit_exit_code(),
             _ => None,
         }
@@ -1040,38 +1315,183 @@ async fn reject_reset_on_ai_managed_current_branch() -> Result<(), ResetError> {
     }
 }
 
+/// RAII guard for the repository-wide `branch-attach.lock` shared across
+/// `checkout`, `switch`, `cherry-pick`, `worktree`, and `reset` mutations.
+enum ResetBranchAttachLock {
+    Repo(#[allow(dead_code)] util::BranchAttachLockGuard),
+    Scoped(fs::File),
+}
+
+impl Drop for ResetBranchAttachLock {
+    fn drop(&mut self) {
+        if let Self::Scoped(file) = self {
+            let _ = file.unlock();
+        }
+    }
+}
+
+async fn acquire_branch_attach_lock_in_storage(
+    storage: PathBuf,
+) -> Result<ResetBranchAttachLock, ResetError> {
+    tokio::task::spawn_blocking(move || {
+        let path = storage.join("branch-attach.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        file.lock()?;
+        Ok::<ResetBranchAttachLock, io::Error>(ResetBranchAttachLock::Scoped(file))
+    })
+    .await
+    .map_err(|err| {
+        ResetError::HeadUpdate(format!("failed to join branch-attach lock worker: {err}"))
+    })?
+    .map_err(|err| ResetError::HeadUpdate(format!("failed to acquire branch-attach lock: {err}")))
+}
+
+async fn acquire_reset_branch_attach_lock() -> Result<ResetBranchAttachLock, ResetError> {
+    if let Some(pinned) = crate::internal::worktree_scope::WorktreeScope::request_scope() {
+        return acquire_branch_attach_lock_in_storage(pinned.storage.clone()).await;
+    }
+    util::try_get_storage_path(None).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            ResetError::NotInRepo
+        } else {
+            ResetError::HeadUpdate(format!("failed to locate repository storage: {source}"))
+        }
+    })?;
+    tokio::task::spawn_blocking(|| {
+        crate::utils::util::acquire_branch_attach_lock().map(ResetBranchAttachLock::Repo)
+    })
+    .await
+    .map_err(|err| {
+        ResetError::HeadUpdate(format!("failed to join branch-attach lock worker: {err}"))
+    })?
+    .map_err(|err| ResetError::HeadUpdate(format!("failed to acquire branch-attach lock: {err}")))
+}
+
+/// Fail closed before mutating the worktree or recovery manifests when an
+/// external Git `<index>.lock` already exists, strictly preserving the
+/// `IndexTxLock -> GitIndexLockGuard` lock hierarchy.
+fn preflight_git_index_lock(index_path: &Path) -> Result<(), ResetError> {
+    let index_lock = crate::utils::index_tx::acquire_lock(index_path)
+        .map_err(|err| ResetError::IndexSave(err.to_string()))?;
+    let git_lock = crate::utils::index_tx::acquire_git_index_lock(index_path)
+        .map_err(|err| ResetError::IndexSave(err.to_string()))?;
+    drop(git_lock);
+    drop(index_lock);
+    Ok(())
+}
+
+/// Publish `index` to `index_path` under `IndexTxLock -> GitIndexLockGuard`,
+/// updating `*index_written` ONLY if `index_path` was replaced on disk so a
+/// pre-replace failure (such as a pre-existing `<index>.lock`) never triggers
+/// a doomed index rollback write.
+fn publish_index_tracking_replace(
+    index: &Index,
+    index_path: &Path,
+    index_written: &mut bool,
+) -> Result<(), ResetError> {
+    let lock = crate::utils::index_tx::acquire_lock(index_path)
+        .map_err(|err| ResetError::IndexSave(err.to_string()))?;
+    match crate::utils::index_tx::publish_with_resolve_undo_locked_detailed(
+        &lock,
+        index,
+        index_path,
+        &[],
+    ) {
+        Ok(_) => {
+            *index_written = true;
+            Ok(())
+        }
+        Err(crate::utils::index_tx::LockedPublishError::BeforeReplace(err)) => {
+            Err(ResetError::IndexSave(err.to_string()))
+        }
+        Err(crate::utils::index_tx::LockedPublishError::AfterReplace(err)) => {
+            *index_written = true;
+            Err(ResetError::IndexSave(err.to_string()))
+        }
+    }
+}
+
 /// Pre-operation-boundary `core.bare` validation for `libra reset` (RS-02 /
 /// ADR-RS-03). Wired into `src/cli.rs` before the Operation v2 middleware so
 /// an unparseable `core.bare` reports `LBR-CLI-002` (exit 129) instead of
 /// tripping Operation v2's `snapshot.rs` working-copy scan (`LBR-INTERNAL-001`).
 pub(crate) async fn validate_core_bare_preflight(args: &ResetArgs) -> CliResult<()> {
-    if args.soft || args.patch || args.recover {
+    if args.recover {
         return Ok(());
     }
     if util::try_get_storage_path(None).is_err() {
         return Ok(());
     }
-    is_bare_repository()
-        .await
-        .map(|_| ())
-        .map_err(CliError::from)?;
-
-    // I670-01 / ADR-I670-02: if an implicit unborn mixed/hard reset sees a
-    // symlinked index, fail closed with `LBR-CLI-003` before Operation v2's
-    // pre-command snapshot tries to parse the symlink target as an index.
-    if !args.merge
-        && !args.keep
-        && args.target.is_none()
-        && !args.pathspec_separator
-        && args.pathspecs.is_empty()
-        && args.pathspec_from_file.is_none()
-        && matches!(Head::current_commit_result().await, Ok(None))
-        && fs::symlink_metadata(path::index()).is_ok_and(|meta| meta.file_type().is_symlink())
-    {
-        return Err(CliError::from(ResetError::SymlinkIndexUnsupported));
+    if !(args.soft || args.patch) {
+        is_bare_repository()
+            .await
+            .map(|_| ())
+            .map_err(CliError::from)?;
     }
 
+    // I670-01 / ADR-I670-02 / GAW-02: fail closed on symlink, non-regular
+    // (e.g. FIFO/directory), or oversized `.libra/index` before Operation v2's
+    // pre-command snapshot can follow a symlink or block opening a FIFO.
+    validate_index_path_is_regular_or_missing(&path::index()).map_err(CliError::from)?;
+
     Ok(())
+}
+
+async fn get_request_scoped_config(key: &str) -> Result<Option<String>, String> {
+    if let Some(entry) = crate::internal::config::current_cli_config_override_last(key) {
+        return Ok(Some(entry.value));
+    }
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|err| err.to_string())? {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::worktree_scope::request_db()
+                .await
+                .map_err(|err| err.to_string())?;
+            crate::internal::config::ConfigKv::get_with_conn(&db, key)
+                .await
+                .map(|opt| opt.map(|entry| entry.value))
+                .map_err(|err| err.to_string())
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                .await
+                .map_err(|err| err.to_string())?;
+            crate::internal::config::ConfigKv::get_with_store(store.as_ref(), key)
+                .await
+                .map(|opt| opt.map(|entry| entry.value))
+                .map_err(|err| err.to_string())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn current_head_commit_for_request_scope()
+-> Result<Option<ObjectHash>, crate::internal::branch::BranchStoreError> {
+    let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|err| crate::internal::branch::BranchStoreError::Query(err.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::worktree_scope::request_db()
+                .await
+                .map_err(|err| crate::internal::branch::BranchStoreError::Query(err.to_string()))?;
+            match Head::current_for_scope_result_with_conn(&db, &scope).await? {
+                Head::Branch(name) => Ok(Branch::find_branch_result_with_conn(&db, &name, None)
+                    .await?
+                    .map(|branch| branch.commit)),
+                Head::Detached(commit_hash) => Ok(Some(commit_hash)),
+            }
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|err| crate::internal::branch::BranchStoreError::Query(err.to_string()))?;
+            Head::current_commit_for_scope_result_with_store(store.as_ref(), &scope).await
+        }
+    }
 }
 
 async fn is_bare_repository() -> Result<bool, ResetError> {
@@ -1084,11 +1504,11 @@ async fn is_bare_repository() -> Result<bool, ResetError> {
         ));
     }
 
-    match crate::internal::config::ConfigKv::get("core.bare").await {
-        Ok(Some(entry)) => crate::internal::config::parse_git_bool(&entry.value)
-            .ok_or(ResetError::InvalidCoreBare(entry.value)),
+    match get_request_scoped_config("core.bare").await {
+        Ok(Some(value)) => crate::internal::config::parse_git_bool(&value)
+            .ok_or(ResetError::InvalidCoreBare(value)),
         Ok(None) => Ok(false),
-        Err(error) => Err(ResetError::CoreBareRead(error.to_string())),
+        Err(error) => Err(ResetError::CoreBareRead(error)),
     }
 }
 
@@ -1112,11 +1532,36 @@ struct ResetRequest {
     pathspecs: Vec<String>,
 }
 
+async fn resolve_recurse_submodules(explicit: Option<bool>) -> Result<bool, ResetError> {
+    if let Some(flag) = explicit {
+        return Ok(flag);
+    }
+    match crate::internal::config::ConfigKv::get("submodule.recurse").await {
+        Ok(Some(entry)) => crate::internal::config::parse_git_bool(&entry.value).ok_or_else(|| {
+            ResetError::Config(
+                CliError::fatal(format!(
+                    "bad boolean config value '{}' for 'submodule.recurse'",
+                    entry.value
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+            )
+        }),
+        Ok(None) => Ok(false),
+        Err(error) => Err(ResetError::Config(
+            CliError::fatal(format!("failed to read submodule.recurse: {error}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )),
+    }
+}
+
 async fn run_reset(
     args: ResetArgs,
+    extra: ResetExtraOptions,
     conclude_sequences: bool,
 ) -> Result<ResetExecution, ResetError> {
     util::require_repo().map_err(|_| ResetError::NotInRepo)?;
+    let recurse_submodules = resolve_recurse_submodules(extra.recurse_submodules).await?;
     let request = normalize_reset_request(&args).await?;
 
     // Refuse to reset onto a Libra-managed AI branch (`intent`, `traces`,
@@ -1139,7 +1584,6 @@ async fn run_reset(
     } else {
         ResetMode::Mixed
     };
-    let previous_commit = Head::current_commit().await.map(|hash| hash.to_string());
 
     if !request.pathspecs.is_empty() {
         if matches!(mode, ResetMode::Soft) {
@@ -1152,9 +1596,11 @@ async fn run_reset(
             return Err(ResetError::PathspecWithPreservingMode(mode.as_str()));
         }
 
+        let _branch_attach_lock = acquire_reset_branch_attach_lock().await?;
         let target = resolve_pathspec_target(&request.target).await?;
         reject_bare_repository_for_mode(mode).await?;
-        let changed_paths = reset_pathspecs(&request.pathspecs, &target, refresh).await?;
+        let changed_paths =
+            reset_pathspecs(&request.pathspecs, &target, refresh, extra.intent_to_add).await?;
         let (target_kind, commit, subject) = match target {
             PathspecTarget::Commit(commit_id) => (
                 "commit",
@@ -1185,6 +1631,13 @@ async fn run_reset(
         });
     }
 
+    // Codex R8 P2 #3: serialize whole-tree reset mutations under the shared
+    // repository-wide `branch-attach.lock`, held continuously across HEAD/ref
+    // checks, index/worktree mutations, HEAD/branch ref updates, and submodule
+    // recursion (strictly preserving `branch-attach.lock -> IndexTxLock ->
+    // GitIndexLockGuard -> DB txn`), then released before sequencer conclusion.
+    let branch_attach_lock = acquire_reset_branch_attach_lock().await?;
+
     reject_reset_on_ai_managed_current_branch().await?;
 
     // I670-01 (ADR-I670-01 / ADR-I670-02 / ADR-I670-03): when HEAD is unborn
@@ -1199,7 +1652,9 @@ async fn run_reset(
             .map_err(map_reset_head_commit_error)?;
         if head_commit.is_none() {
             reject_bare_repository_for_mode(mode).await?;
-            let files_unstaged = clear_index_for_unborn_head()?;
+            let files_unstaged = clear_index_for_unborn_head(
+                extra.intent_to_add && matches!(mode, ResetMode::Mixed),
+            )?;
             return Ok(ResetExecution {
                 output: ResetOutput {
                     mode: mode.as_str().to_string(),
@@ -1217,6 +1672,7 @@ async fn run_reset(
         }
     }
 
+    let previous_commit = Head::current_commit().await.map(|hash| hash.to_string());
     let target_commit_id = resolve_commit(&request.target).await?;
     reject_bare_repository_for_mode(mode).await?;
     reject_middle_of_merge_for_mode(mode)?;
@@ -1236,7 +1692,16 @@ async fn run_reset(
     } else {
         Ok(None)
     };
-    let mut reset_stats = perform_reset(target_commit_id, mode, &request.target, refresh).await?;
+    let mut reset_stats = perform_reset(
+        target_commit_id,
+        mode,
+        &request.target,
+        refresh,
+        extra.intent_to_add,
+        recurse_submodules,
+    )
+    .await?;
+    drop(branch_attach_lock);
 
     // The reset itself is already durable, so a bookkeeping failure only adds a
     // warning (exit 0) naming the command that finishes the leftover state.
@@ -1278,7 +1743,7 @@ async fn run_reset(
         // unmerged stages. Keep recovery metadata until the conflict is gone.
         // This check follows a durable reset: a read failure must warn without
         // turning the already-completed ref/worktree change into a failure.
-        match Index::load(path::index()) {
+        match load_existing_index_or_empty(&path::index()) {
             Ok(index) if unmerged_paths(&index).is_empty() => {
                 started_after_reset_seam().await?;
                 reset_stats
@@ -1427,7 +1892,7 @@ async fn pathspec_matches_known_path(pathspec: &str) -> Result<bool, ResetError>
         .to_str()
         .ok_or_else(|| ResetError::InvalidPathspecEncoding(relative_path.display().to_string()))?;
 
-    let index = Index::load(path::index()).map_err(|e| ResetError::IndexLoad(e.to_string()))?;
+    let index = load_existing_index_or_empty(&path::index())?;
     let all_paths = all_index_paths(&index);
     let dir_prefix = format!("{path_str}/");
     if all_paths
@@ -1462,25 +1927,49 @@ fn all_index_paths(index: &Index) -> BTreeSet<String> {
         .collect()
 }
 
-fn clear_index_for_unborn_head() -> Result<usize, ResetError> {
+fn make_intent_to_add_entry(path: String, mode: u32) -> IndexEntry {
+    let mut entry = IndexEntry::new_from_blob(path, Blob::from_content_bytes(Vec::new()).id, 0);
+    entry.mode = if mode == 0 { 0o100644 } else { mode };
+    entry.flags.intent_to_add = true;
+    entry.flags.extended = entry.flags.extended_word().is_some();
+    entry
+}
+
+fn has_index_df_conflict(index: &Index, path_str: &str) -> bool {
+    let mut prefix_end = 0;
+    while let Some(slash_offset) = path_str[prefix_end..].find('/') {
+        let ancestor = &path_str[..prefix_end + slash_offset];
+        if index.get(ancestor, 0).is_some() {
+            return true;
+        }
+        prefix_end += slash_offset + 1;
+    }
+    let child_prefix = format!("{path_str}/");
+    index
+        .tracked_entries(0)
+        .into_iter()
+        .any(|entry| entry.name.starts_with(&child_prefix))
+}
+
+fn preserve_removed_entries_as_intent_to_add(previous: &Index, rebuilt: &mut Index) {
+    let mut prev_entries: std::collections::BTreeMap<String, u32> =
+        std::collections::BTreeMap::new();
+    for stage in 0..=3 {
+        for entry in previous.tracked_entries(stage) {
+            prev_entries.entry(entry.name.clone()).or_insert(entry.mode);
+        }
+    }
+    for (name, mode) in prev_entries {
+        if rebuilt.get(&name, 0).is_none() && !has_index_df_conflict(rebuilt, &name) {
+            rebuilt.add(make_intent_to_add_entry(name, mode));
+        }
+    }
+}
+
+fn clear_index_for_unborn_head(intent_to_add: bool) -> Result<usize, ResetError> {
     let index_path = path::index();
-    let existing_entries = match fs::symlink_metadata(&index_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(ResetError::SymlinkIndexUnsupported);
-            }
-            let existing =
-                Index::load(&index_path).map_err(|e| ResetError::IndexLoad(e.to_string()))?;
-            all_index_paths(&existing).len()
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
-        Err(err) => {
-            return Err(ResetError::IndexSave(format!(
-                "failed to inspect index '{}': {err}",
-                index_path.display()
-            )));
-        }
-    };
+    let existing = load_existing_index_or_empty(&index_path)?;
+    let existing_entries = all_index_paths(&existing).len();
 
     let parent = index_path.parent().ok_or_else(|| {
         ResetError::IndexSave(format!(
@@ -1488,8 +1977,11 @@ fn clear_index_for_unborn_head() -> Result<usize, ResetError> {
             index_path.display()
         ))
     })?;
-    let empty = Index::new();
-    crate::utils::index_tx::publish(&empty, &index_path)
+    let mut new_index = Index::new();
+    if intent_to_add && existing_entries > 0 {
+        preserve_removed_entries_as_intent_to_add(&existing, &mut new_index);
+    }
+    crate::utils::index_tx::publish(&new_index, &index_path)
         .map_err(|err| ResetError::IndexSave(err.to_string()))?;
 
     #[cfg(debug_assertions)]
@@ -1513,6 +2005,7 @@ async fn reset_pathspecs(
     pathspecs: &[String],
     target: &PathspecTarget,
     refresh: bool,
+    intent_to_add: bool,
 ) -> Result<Vec<String>, ResetError> {
     // Rebuild the target index before applying pathspecs. Besides providing
     // the exact target entries, this validates every traversed subtree. A
@@ -1525,27 +2018,20 @@ async fn reset_pathspecs(
     };
 
     let index_file = path::index();
-    let index_file_mtime = fs::metadata(&index_file)
-        .ok()
-        .and_then(|meta| meta.modified().ok());
-    let mut index = Index::load(&index_file).map_err(|e| ResetError::IndexLoad(e.to_string()))?;
+    let mut index = load_existing_index_or_empty(&index_file)?;
+    let index_file_mtime = index_file_mtime_nofollow(&index_file);
 
-    // Containment and parsing (RS-11 / ADR-RS-13): compile the whole pathspec
-    // list against the current working directory and repository worktree so
-    // plain names match files and directory prefixes (including `.`, `./`, and
-    // subdir-relative paths), wildcards/` :(magic)` keep their shared-engine
-    // semantics, and escaping paths (`..`) fail closed with `LBR-CLI-002`.
+    // Containment and parsing (RS-11 / ADR-RS-13 / GAW-02): compile the whole
+    // pathspec list against the current working directory and repository
+    // worktree so plain names match files and directory prefixes (including
+    // `.`, `./`, and subdir-relative paths), wildcards/`:(magic)` keep their
+    // shared-engine semantics, and escaping paths (`..`) fail closed with
+    // `LBR-CLI-002`. Matching Git (`builtin/reset.c` / TC-2605 / t7107#9),
+    // positive pathspecs that match no entry succeed as a no-op (exit 0).
     let set = reset_pathspec_set(pathspecs)?;
 
     let mut all_candidates = all_index_paths(&target_index);
     all_candidates.extend(all_index_paths(&index));
-    let candidates_pb: Vec<PathBuf> = all_candidates.iter().map(PathBuf::from).collect();
-
-    if !(all_candidates.is_empty() && set.is_full_tree_match())
-        && let Some(spec) = set.unmatched_positive_specs(&candidates_pb).first()
-    {
-        return Err(ResetError::PathspecNotMatched((*spec).to_string()));
-    }
 
     let selected_paths: Vec<String> = all_candidates
         .into_iter()
@@ -1559,8 +2045,12 @@ async fn reset_pathspecs(
         // ADR-RS-13: remove all stages (0..=3) for every selected path before
         // installing the target stage-0 entry (if present in target).
         let mut had_any_stage = false;
+        let mut prev_mode: Option<u32> = None;
         for stage in 0..=3 {
-            if index.remove(path_str, stage).is_some() {
+            if let Some(removed) = index.remove(path_str, stage) {
+                if prev_mode.is_none() {
+                    prev_mode = Some(removed.mode);
+                }
                 had_any_stage = true;
             }
         }
@@ -1601,13 +2091,19 @@ async fn reset_pathspecs(
             changed = true;
             changed_paths.push(path_str.clone());
         } else if had_any_stage {
+            if intent_to_add && !has_index_df_conflict(&index, path_str) {
+                index.add(make_intent_to_add_entry(
+                    path_str.clone(),
+                    prev_mode.unwrap_or(0o100644),
+                ));
+            }
             changed = true;
             changed_paths.push(path_str.clone());
         }
     }
 
     let mut index_dirty = changed;
-    if refresh {
+    if !selected_paths.is_empty() && refresh {
         let file_mode = crate::internal::config::core_file_mode()
             .await
             .map_err(ResetError::Config)?;
@@ -1672,6 +2168,9 @@ fn resolve_effective_pathspecs(args: &ResetArgs) -> Result<Vec<String>, ResetErr
         None => {
             if args.pathspec_file_nul {
                 return Err(ResetError::PathspecFileNulRequiresFromFile);
+            }
+            if args.pathspecs.iter().any(|p| p.is_empty()) {
+                return Err(ResetError::EmptyPathspec);
             }
             Ok(args.pathspecs.clone())
         }
@@ -1822,8 +2321,7 @@ fn reject_middle_of_merge_for_mode(mode: ResetMode) -> Result<(), ResetError> {
     if in_merge {
         return Err(ResetError::MiddleOfMerge(mode.as_str()));
     }
-    let index =
-        Index::load(path::index()).map_err(|error| ResetError::IndexLoad(error.to_string()))?;
+    let index = load_existing_index_or_empty(&path::index())?;
     if !unmerged_paths(&index).is_empty() {
         return Err(ResetError::MiddleOfMerge(mode.as_str()));
     }
@@ -1910,7 +2408,7 @@ fn blocking_worktree_ancestor_rel(
 /// Return the first existing non-directory or symlink ancestor without ever
 /// following it. A missing ancestor is safe: guarded writes may create it.
 fn blocking_worktree_ancestor(relative_path: &Path) -> Result<Option<PathBuf>, ResetError> {
-    let workdir = util::working_dir();
+    let workdir = util::request_working_dir();
     Ok(blocking_worktree_ancestor_rel(&workdir, relative_path)?.map(|rel| workdir.join(rel)))
 }
 
@@ -1997,7 +2495,7 @@ fn worktree_matches_value(
     if blocking_worktree_ancestor(relative_path)?.is_some() {
         return Ok(value.is_none());
     }
-    let full_path = util::working_dir().join(relative_path);
+    let full_path = util::request_working_dir().join(relative_path);
     let Some(value) = value else {
         return match fs::symlink_metadata(&full_path) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
@@ -2034,11 +2532,22 @@ fn unmerged_paths(index: &Index) -> HashSet<PathBuf> {
         .collect()
 }
 
+#[allow(dead_code)]
 fn build_guarded_reset_plan(
     mode: ResetMode,
     current_index: &Index,
     head_index: &Index,
     target_index: Index,
+) -> Result<GuardedResetPlan, ResetError> {
+    build_guarded_reset_plan_with_recurse(mode, current_index, head_index, target_index, false)
+}
+
+fn build_guarded_reset_plan_with_recurse(
+    mode: ResetMode,
+    current_index: &Index,
+    head_index: &Index,
+    target_index: Index,
+    recurse_submodules: bool,
 ) -> Result<GuardedResetPlan, ResetError> {
     let current = stage_zero_values(current_index)?;
     let head = stage_zero_values(head_index)?;
@@ -2062,6 +2571,15 @@ fn build_guarded_reset_plan(
         if matches!(mode, ResetMode::Merge) && unmerged.contains(&path) {
             let target_value = target.get(&path).copied();
             if let Some(value) = target_value {
+                if (value.mode & 0o170000) == 0o160000 {
+                    if recurse_submodules {
+                        continue;
+                    }
+                    return Err(ResetError::WorktreeRead(format!(
+                        "submodule worktree entry '{}' is not supported by reset --merge/--keep",
+                        path.display()
+                    )));
+                }
                 let _: git_internal::internal::object::blob::Blob = load_object(&value.hash)
                     .map_err(|error| {
                         object_load_error("blob", value.hash.to_string(), error.to_string())
@@ -2070,13 +2588,42 @@ fn build_guarded_reset_plan(
             worktree_updates.push((path, target_value));
             continue;
         }
+        let current_value = current.get(&path).copied();
+        let head_value = head.get(&path).copied();
+        let target_value = target.get(&path).copied();
+        let is_gitlink =
+            |value: Option<ResetIndexValue>| value.is_some_and(|v| (v.mode & 0o170000) == 0o160000);
+        if recurse_submodules
+            && (is_gitlink(current_value) || is_gitlink(head_value) || is_gitlink(target_value))
+        {
+            let any_non_gitlink = [current_value, head_value, target_value]
+                .into_iter()
+                .flatten()
+                .any(|v| (v.mode & 0o170000) != 0o160000);
+            if any_non_gitlink {
+                return Err(ResetError::Submodule {
+                    path: path.display().to_string(),
+                    detail: format!(
+                        "cannot switch between file and submodule at '{}' during reset --{}",
+                        path.display(),
+                        mode.as_str()
+                    ),
+                });
+            }
+            // Gitlink entries are validated and updated by the submodule
+            // recursion pass rather than treated as parent blob files.
+            continue;
+        }
         if let Some(blocker) = blocking_worktree_ancestor(&path)? {
-            let blocker_path = blocker.strip_prefix(util::working_dir()).map_err(|error| {
-                ResetError::WorktreeRead(format!(
-                    "failed to normalize blocking ancestor {}: {error}",
-                    blocker.display()
-                ))
-            })?;
+            let blocker_path =
+                blocker
+                    .strip_prefix(util::request_working_dir())
+                    .map_err(|error| {
+                        ResetError::WorktreeRead(format!(
+                            "failed to normalize blocking ancestor {}: {error}",
+                            blocker.display()
+                        ))
+                    })?;
             let blocker_current = current.get(blocker_path).copied();
             let tracked_blocker_is_safely_removed = blocker_current.is_some()
                 && !target.contains_key(blocker_path)
@@ -2088,9 +2635,6 @@ fn build_guarded_reset_plan(
                 });
             }
         }
-        let current_value = current.get(&path).copied();
-        let head_value = head.get(&path).copied();
-        let target_value = target.get(&path).copied();
         let worktree_matches_index = worktree_matches_value(&path, current_value)?;
         let target_changes_head = target_value != head_value;
         let should_update = match mode {
@@ -2143,18 +2687,7 @@ fn build_guarded_reset_plan(
 }
 
 fn capture_index_snapshot() -> Result<IndexSnapshot, ResetError> {
-    let index_path = path::index();
-    match fs::read(&index_path) {
-        Ok(bytes) => Ok(IndexSnapshot {
-            existed: true,
-            bytes,
-        }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(IndexSnapshot {
-            existed: false,
-            bytes: Vec::new(),
-        }),
-        Err(error) => Err(ResetError::IndexLoad(error.to_string())),
-    }
+    capture_index_snapshot_at(&path::index())
 }
 
 #[cfg(test)]
@@ -2206,7 +2739,7 @@ fn capture_worktree_snapshot(
 }
 
 fn remove_worktree_path(relative_path: &Path) -> Result<(), ResetError> {
-    let full_path = util::working_dir().join(relative_path);
+    let full_path = util::request_working_dir().join(relative_path);
     match fs::symlink_metadata(&full_path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
         Ok(_) => fs::remove_file(&full_path).map_err(|error| {
@@ -2234,7 +2767,7 @@ fn write_guarded_worktree_value(
             blocker.display()
         )));
     }
-    let full_path = util::working_dir().join(relative_path);
+    let full_path = util::request_working_dir().join(relative_path);
     let blob: git_internal::internal::object::blob::Blob = load_object(&value.hash)
         .map_err(|error| object_load_error("blob", value.hash.to_string(), error.to_string()))?;
     if let Some(parent) = full_path.parent() {
@@ -2308,7 +2841,7 @@ fn remove_empty_parents_after_guarded_delete(
     paths: &[&PathBuf],
     mut snapshot: Option<&mut HardWorktreeSnapshot>,
 ) -> Vec<String> {
-    let workdir = util::working_dir();
+    let workdir = util::request_working_dir();
     let mut parents: Vec<PathBuf> = paths
         .iter()
         .filter_map(|path| workdir.join(path).parent().map(Path::to_path_buf))
@@ -2541,6 +3074,7 @@ fn rollback_guarded_side_effects(
     worktree_rollback.and(index_rollback)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn perform_merge_reset_with_hook<F>(
     target_commit_id: ObjectHash,
     old_oid: ObjectHash,
@@ -2551,21 +3085,47 @@ async fn perform_merge_reset_with_hook<F>(
 where
     F: FnOnce() -> Result<(), ResetError>,
 {
-    let current_index =
-        Index::load(path::index()).map_err(|error| ResetError::IndexLoad(error.to_string()))?;
+    perform_merge_reset_with_hook_and_recurse(
+        target_commit_id,
+        old_oid,
+        current_head_state,
+        target_ref_str,
+        false,
+        post_worktree_check,
+    )
+    .await
+}
+
+async fn perform_merge_reset_with_hook_and_recurse<F>(
+    target_commit_id: ObjectHash,
+    old_oid: ObjectHash,
+    current_head_state: Option<Head>,
+    target_ref_str: &str,
+    recurse_submodules: bool,
+    post_worktree_check: F,
+) -> Result<ResetStats, ResetError>
+where
+    F: FnOnce() -> Result<(), ResetError>,
+{
+    let current_index = load_existing_index_or_empty(&path::index())?;
     let head_index = index_for_commit(&old_oid)?;
     let target_index = index_for_commit(&target_commit_id)?;
-    let mut plan =
-        build_guarded_reset_plan(ResetMode::Merge, &current_index, &head_index, target_index)?;
+    let mut plan = build_guarded_reset_plan_with_recurse(
+        ResetMode::Merge,
+        &current_index,
+        &head_index,
+        target_index,
+        recurse_submodules,
+    )?;
     let index_snapshot = capture_index_snapshot()?;
-    let index_file_mtime = fs::metadata(path::index())
-        .ok()
-        .and_then(|meta| meta.modified().ok());
+    let index_file_mtime = index_file_mtime_nofollow(&path::index());
     let file_mode = crate::internal::config::core_file_mode()
         .await
         .map_err(ResetError::Config)?;
     let mut worktree_snapshot =
         HardWorktreeSnapshot::capture_guarded_updates(&plan.worktree_updates)?;
+    let index_path = path::index();
+    preflight_git_index_lock(&index_path)?;
 
     let mut index_written = false;
     let apply_result = (|| {
@@ -2581,9 +3141,7 @@ where
         )?;
         maybe_inject_after_guarded_worktree_failure(stats.files_restored)?;
         post_worktree_check()?;
-        index_written = true;
-        crate::utils::index_tx::publish(&plan.target_index, &path::index())
-            .map_err(|error| ResetError::IndexSave(error.to_string()))?;
+        publish_index_tracking_replace(&plan.target_index, &index_path, &mut index_written)?;
         Ok(stats)
     })();
     let stats = match apply_result {
@@ -2619,6 +3177,7 @@ where
     Ok(stats)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn perform_keep_reset_with_hook<F>(
     target_commit_id: ObjectHash,
     old_oid: ObjectHash,
@@ -2629,21 +3188,47 @@ async fn perform_keep_reset_with_hook<F>(
 where
     F: FnOnce() -> Result<(), ResetError>,
 {
-    let current_index =
-        Index::load(path::index()).map_err(|error| ResetError::IndexLoad(error.to_string()))?;
+    perform_keep_reset_with_hook_and_recurse(
+        target_commit_id,
+        old_oid,
+        current_head_state,
+        target_ref_str,
+        false,
+        post_worktree_check,
+    )
+    .await
+}
+
+async fn perform_keep_reset_with_hook_and_recurse<F>(
+    target_commit_id: ObjectHash,
+    old_oid: ObjectHash,
+    current_head_state: Option<Head>,
+    target_ref_str: &str,
+    recurse_submodules: bool,
+    post_worktree_check: F,
+) -> Result<ResetStats, ResetError>
+where
+    F: FnOnce() -> Result<(), ResetError>,
+{
+    let current_index = load_existing_index_or_empty(&path::index())?;
     let head_index = index_for_commit(&old_oid)?;
     let target_index = index_for_commit(&target_commit_id)?;
-    let mut plan =
-        build_guarded_reset_plan(ResetMode::Keep, &current_index, &head_index, target_index)?;
+    let mut plan = build_guarded_reset_plan_with_recurse(
+        ResetMode::Keep,
+        &current_index,
+        &head_index,
+        target_index,
+        recurse_submodules,
+    )?;
     let index_snapshot = capture_index_snapshot()?;
-    let index_file_mtime = fs::metadata(path::index())
-        .ok()
-        .and_then(|meta| meta.modified().ok());
+    let index_file_mtime = index_file_mtime_nofollow(&path::index());
     let file_mode = crate::internal::config::core_file_mode()
         .await
         .map_err(ResetError::Config)?;
     let mut worktree_snapshot =
         HardWorktreeSnapshot::capture_guarded_updates(&plan.worktree_updates)?;
+    let index_path = path::index();
+    preflight_git_index_lock(&index_path)?;
 
     let mut index_written = false;
     let apply_result = (|| {
@@ -2658,9 +3243,7 @@ where
             index_file_mtime,
         )?;
         post_worktree_check()?;
-        index_written = true;
-        crate::utils::index_tx::publish(&plan.target_index, &path::index())
-            .map_err(|error| ResetError::IndexSave(error.to_string()))?;
+        publish_index_tracking_replace(&plan.target_index, &index_path, &mut index_written)?;
         Ok(stats)
     })();
     let stats = match apply_result {
@@ -2696,6 +3279,7 @@ where
     Ok(stats)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn perform_guarded_reset(
     target_commit_id: ObjectHash,
     old_oid: ObjectHash,
@@ -2703,21 +3287,42 @@ async fn perform_guarded_reset(
     mode: ResetMode,
     target_ref_str: &str,
 ) -> Result<ResetStats, ResetError> {
+    perform_guarded_reset_with_recurse(
+        target_commit_id,
+        old_oid,
+        current_head_state,
+        mode,
+        target_ref_str,
+        false,
+    )
+    .await
+}
+
+async fn perform_guarded_reset_with_recurse(
+    target_commit_id: ObjectHash,
+    old_oid: ObjectHash,
+    current_head_state: Option<Head>,
+    mode: ResetMode,
+    target_ref_str: &str,
+    recurse_submodules: bool,
+) -> Result<ResetStats, ResetError> {
     if matches!(mode, ResetMode::Merge) {
-        return perform_merge_reset_with_hook(
+        return perform_merge_reset_with_hook_and_recurse(
             target_commit_id,
             old_oid,
             current_head_state,
             target_ref_str,
+            recurse_submodules,
             maybe_inject_merge_apply_failure,
         )
         .await;
     }
-    perform_keep_reset_with_hook(
+    perform_keep_reset_with_hook_and_recurse(
         target_commit_id,
         old_oid,
         current_head_state,
         target_ref_str,
+        recurse_submodules,
         maybe_inject_keep_apply_failure,
     )
     .await
@@ -2945,7 +3550,7 @@ struct HardWorktreeSnapshot {
 
 impl HardWorktreeSnapshot {
     fn new_temp_dir() -> Result<tempfile::TempDir, ResetError> {
-        let storage_path = util::try_get_storage_path(None).map_err(|source| {
+        let storage_path = util::try_request_storage_path().map_err(|source| {
             if source.kind() == io::ErrorKind::NotFound {
                 ResetError::NotInRepo
             } else {
@@ -3026,11 +3631,11 @@ impl HardWorktreeSnapshot {
         mut snapshot_paths: BTreeSet<PathBuf>,
         target_path_set: &HashSet<PathBuf>,
     ) -> Result<Self, ResetError> {
-        let workdir = util::working_dir();
+        let workdir = util::request_working_dir();
         let workdir_fd = crate::utils::beneath::open_root(&workdir).map_err(|error| {
             ResetError::WorktreeRead(format!("failed to open working directory: {error}"))
         })?;
-        let current_index = Index::load(path::index()).ok();
+        let current_index = load_existing_index_or_empty(&path::index()).ok();
         let storage =
             crate::utils::client_storage::ClientStorage::init_local_existing(path::objects());
         let quota_max_bytes = snapshot_quota_max_bytes();
@@ -3246,7 +3851,7 @@ impl HardWorktreeSnapshot {
     }
 
     fn restore(&self) -> Result<(), ResetError> {
-        let workdir = util::working_dir();
+        let workdir = util::request_working_dir();
         let removed_dir_set: HashSet<&Path> = self
             .removed_empty_dirs
             .iter()
@@ -3992,11 +4597,1857 @@ fn restore_snapshot_symlink(
     )))
 }
 
+const MAX_SUBMODULE_RECURSION_DEPTH: usize = 32;
+
+#[cfg(target_os = "linux")]
+fn submodule_cwd_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DirIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(target_os = "linux")]
+type HeldStorageIdentities = HashSet<DirIdentity>;
+#[cfg(not(target_os = "linux"))]
+type HeldStorageIdentities = ();
+
+#[cfg(unix)]
+struct PinnedWorkdir {
+    path: PathBuf,
+    fd: std::os::fd::OwnedFd,
+    identity: DirIdentity,
+    parent_identity: DirIdentity,
+}
+
+#[cfg(target_os = "linux")]
+struct PinnedSubmoduleDir {
+    path: PathBuf,
+    fd: std::os::fd::OwnedFd,
+    identity: DirIdentity,
+    parent_identity: DirIdentity,
+    libra_fd: std::os::fd::OwnedFd,
+    libra_identity: DirIdentity,
+    parent_storage_identity: DirIdentity,
+    scope_storage: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PinnedSubmoduleDir {
+    fn drop(&mut self) {
+        // Evict process-wide caches keyed by `/proc/self/fd/<N>` BEFORE `self.libra_fd`
+        // closes, so a later kernel fd reuse can never observe stale storage or shared-mode
+        // entries belonging to this submodule.
+        let pinned_libra = self.pinned_libra_path();
+        util::reset_objects_storage_cache_for_path(&pinned_libra.join("objects"));
+        crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(&pinned_libra));
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PinnedSubmoduleDir {
+    fn pinned_libra_path(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", self.libra_fd.as_raw_fd()))
+    }
+
+    async fn evict_db_conn_cache(&self) {
+        let pinned_db = self.pinned_libra_path().join(util::DATABASE);
+        crate::internal::db::reset_db_conn_instance_for_path(&pinned_db).await;
+    }
+
+    fn open_index_file_nofollow(&self) -> Result<Option<fs::File>, ResetError> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        // SAFETY: `self.libra_fd` is a live open directory descriptor and `c"index"` is a
+        // NUL-terminated single filename component; `openat` reads no mode without `O_CREAT`.
+        let fd = unsafe {
+            libc::openat(
+                self.libra_fd.as_raw_fd(),
+                c"index".as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(ResetError::SymlinkIndexUnsupported);
+            }
+            return Err(ResetError::IndexLoad(err.to_string()));
+        }
+        // SAFETY: `fd` was freshly returned by `openat` and ownership transfers here.
+        Ok(Some(unsafe { fs::File::from_raw_fd(fd) }))
+    }
+
+    fn load_index_or_empty(&self) -> Result<Index, ResetError> {
+        let Some(mut file) = self.open_index_file_nofollow()? else {
+            return Ok(Index::new());
+        };
+        crate::utils::index_tx::load_index_from_open_file_bounded(&mut file)
+            .map_err(map_safe_index_load_error)
+    }
+
+    fn capture_index_snapshot(&self) -> Result<IndexSnapshot, ResetError> {
+        let Some(file) = self.open_index_file_nofollow()? else {
+            return Ok(IndexSnapshot {
+                existed: false,
+                bytes: Vec::new(),
+            });
+        };
+        capture_index_snapshot_from_file(file)
+    }
+
+    fn index_mtime(&self) -> Option<std::time::SystemTime> {
+        self.open_index_file_nofollow()
+            .ok()
+            .flatten()
+            .and_then(|file| file.metadata().ok())
+            .and_then(|meta| meta.modified().ok())
+    }
+
+    fn verify_pinned_libra_unchanged(&self, display_rel: &Path) -> Result<(), ResetError> {
+        use std::{ffi::OsStr, os::fd::AsRawFd};
+
+        let fd_identity =
+            fstat_dir_identity(self.fd.as_raw_fd()).map_err(|err| ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!("failed to inspect pinned submodule directory: {err}"),
+            })?;
+        if fd_identity != self.identity || fd_identity == self.parent_identity {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: "pinned submodule directory identity changed or matches parent root"
+                    .to_string(),
+            });
+        }
+
+        let reopened_libra_fd =
+            match open_dir_at_nofollow(self.fd.as_raw_fd(), OsStr::new(util::ROOT_DIR)) {
+                Ok(fd) => fd,
+                Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(ResetError::Submodule {
+                        path: display_rel.display().to_string(),
+                        detail: format!(
+                            "refusing to traverse symlink '{}' in submodule",
+                            self.path.join(util::ROOT_DIR).display()
+                        ),
+                    });
+                }
+                Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
+                    if is_symlink_at(self.fd.as_raw_fd(), OsStr::new(util::ROOT_DIR)) {
+                        return Err(ResetError::Submodule {
+                            path: display_rel.display().to_string(),
+                            detail: format!(
+                                "refusing to traverse symlink '{}' in submodule",
+                                self.path.join(util::ROOT_DIR).display()
+                            ),
+                        });
+                    }
+                    return Err(ResetError::Submodule {
+                        path: display_rel.display().to_string(),
+                        detail: "submodule '.libra' is no longer a directory".to_string(),
+                    });
+                }
+                Err(err) => {
+                    return Err(ResetError::Submodule {
+                        path: display_rel.display().to_string(),
+                        detail: format!("failed to re-open pinned submodule '.libra': {err}"),
+                    });
+                }
+            };
+
+        let reopened_identity =
+            fstat_dir_identity(reopened_libra_fd.as_raw_fd()).map_err(|err| {
+                ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!("failed to stat re-opened submodule '.libra': {err}"),
+                }
+            })?;
+        let held_libra_identity =
+            fstat_dir_identity(self.libra_fd.as_raw_fd()).map_err(|err| ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!("failed to stat held submodule '.libra' descriptor: {err}"),
+            })?;
+        // `self.scope_storage` is `/proc/self/fd/<libra_fd>`, a procfs magic link pointing
+        // directly to the kernel-pinned directory inode held by `self.libra_fd`.
+        let scope_storage_identity =
+            stat_dir_identity(&self.scope_storage, false).map_err(|err| ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!(
+                    "failed to verify pinned submodule storage '{}': {err}",
+                    self.scope_storage.display()
+                ),
+            })?;
+
+        if reopened_identity != self.libra_identity
+            || reopened_identity == self.parent_storage_identity
+            || held_libra_identity != self.libra_identity
+            || scope_storage_identity != self.libra_identity
+            || scope_storage_identity == self.parent_storage_identity
+        {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: "submodule '.libra' identity changed or aliases parent storage".to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Acquire the submodule's own `branch-attach.lock` directly inside the
+    /// kernel-pinned `libra_fd` directory (`O_NOFOLLOW`), after verifying the
+    /// submodule's `(st_dev, st_ino)` does not alias any already-held ancestor
+    /// repository storage so recursive reset can never deadlock on itself.
+    async fn acquire_branch_attach_lock(
+        &self,
+        display_rel: &Path,
+        held_storage_identities: &HashSet<DirIdentity>,
+    ) -> Result<(ResetBranchAttachLock, DirIdentity), ResetError> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        self.verify_pinned_libra_unchanged(display_rel)?;
+        let libra_identity =
+            fstat_dir_identity(self.libra_fd.as_raw_fd()).map_err(|err| ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!("failed to stat pinned submodule '.libra': {err}"),
+            })?;
+        if libra_identity != self.libra_identity
+            || libra_identity == self.parent_storage_identity
+            || held_storage_identities.contains(&libra_identity)
+        {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: "submodule '.libra' aliases an ancestor repository storage directory (self-recursion refused)"
+                    .to_string(),
+            });
+        }
+
+        // SAFETY: `self.libra_fd` is a live open directory descriptor and
+        // `c"branch-attach.lock"` is a NUL-terminated single filename component.
+        let fd = unsafe {
+            libc::openat(
+                self.libra_fd.as_raw_fd(),
+                c"branch-attach.lock".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o666 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!("failed to acquire branch-attach lock: {err}"),
+            });
+        }
+        // SAFETY: `fd` was freshly returned by `openat` and ownership transfers here.
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let locked_file = tokio::task::spawn_blocking(move || {
+            file.lock()?;
+            Ok::<fs::File, io::Error>(file)
+        })
+        .await
+        .map_err(|err| ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: format!("failed to join branch-attach lock worker: {err}"),
+        })?
+        .map_err(|err| ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: format!("failed to acquire branch-attach lock: {err}"),
+        })?;
+
+        Ok((ResetBranchAttachLock::Scoped(locked_file), libra_identity))
+    }
+}
+
+#[cfg(unix)]
+fn fstat_dir_identity(fd: std::os::fd::RawFd) -> io::Result<DirIdentity> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is an open directory descriptor and `stat` is valid writable storage.
+    let rc = unsafe { libc::fstat(fd, stat.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` succeeded and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    // Cross-platform Unix `st_dev`/`st_ino` widths differ (u64 on Linux x86_64, i32/u64 on macOS).
+    #[allow(clippy::unnecessary_cast)]
+    Ok(DirIdentity {
+        dev: stat.st_dev as u64,
+        ino: stat.st_ino as u64,
+    })
+}
+
+#[cfg(unix)]
+fn open_dir_fd(path: &Path, nofollow: bool) -> io::Result<std::os::fd::OwnedFd> {
+    use std::{
+        ffi::CString,
+        os::{
+            fd::{FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+    };
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "interior NUL in directory path",
+        )
+    })?;
+    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    // SAFETY: `c_path` is a valid NUL-terminated string and `open` reads no mode without `O_CREAT`.
+    let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly opened valid descriptor owned exclusively here.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn stat_dir_identity(path: &Path, nofollow: bool) -> io::Result<DirIdentity> {
+    use std::os::fd::AsRawFd;
+    let fd = open_dir_fd(path, nofollow)?;
+    fstat_dir_identity(fd.as_raw_fd())
+}
+
+#[cfg(unix)]
+fn open_dir_at_nofollow(
+    parent_fd: std::os::fd::RawFd,
+    name: &std::ffi::OsStr,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use std::{
+        ffi::CString,
+        os::{
+            fd::{FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+    };
+    let c_name = CString::new(name.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "interior NUL in path component",
+        )
+    })?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `parent_fd` is a valid open directory fd, `c_name` is a NUL-terminated component,
+    // and `openat` reads no mode without `O_CREAT`.
+    let fd = unsafe { libc::openat(parent_fd, c_name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly opened valid descriptor owned exclusively here.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn is_symlink_at(parent_fd: std::os::fd::RawFd, name: &std::ffi::OsStr) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let Ok(c_name) = CString::new(name.as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `parent_fd` is a valid directory fd, `c_name` is NUL-terminated, and `stat` is valid.
+    let rc = unsafe {
+        libc::fstatat(
+            parent_fd,
+            c_name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    // SAFETY: `fstatat` succeeded and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK
+}
+
+#[cfg(unix)]
+fn fstatat_exists_nofollow(
+    parent_fd: std::os::fd::RawFd,
+    name: &std::ffi::OsStr,
+) -> io::Result<bool> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let c_name = CString::new(name.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "interior NUL in path component",
+        )
+    })?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `parent_fd` is a valid directory fd, `c_name` is NUL-terminated, and `stat` is valid.
+    let rc = unsafe {
+        libc::fstatat(
+            parent_fd,
+            c_name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::NotFound {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SubmoduleDirGuard {
+    orig_dir_fd: std::os::fd::OwnedFd,
+    _pinned: Arc<PinnedSubmoduleDir>,
+    fallback_dir: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl SubmoduleDirGuard {
+    fn enter_pinned(
+        pinned: Arc<PinnedSubmoduleDir>,
+        fallback_dir: &Path,
+        display_rel: &Path,
+    ) -> Result<Self, ResetError> {
+        use std::os::fd::AsRawFd;
+
+        let orig_dir_fd = open_dir_fd(Path::new("."), false)
+            .or_else(|_| open_dir_fd(fallback_dir, false))
+            .map_err(|error| ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!("failed to capture original working directory descriptor: {error}"),
+            })?;
+
+        pinned.verify_pinned_libra_unchanged(display_rel)?;
+
+        // SAFETY: `pinned.fd` is a live open directory descriptor verified above.
+        let rc = unsafe { libc::fchdir(pinned.fd.as_raw_fd()) };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!(
+                    "failed to enter pinned submodule directory '{}': {error}",
+                    pinned.path.display()
+                ),
+            });
+        }
+
+        let expected_identity = pinned.identity;
+        let parent_identity = pinned.parent_identity;
+        let guard = Self {
+            orig_dir_fd,
+            _pinned: pinned,
+            fallback_dir: fallback_dir.to_path_buf(),
+        };
+
+        let cwd_identity =
+            stat_dir_identity(Path::new("."), false).map_err(|error| ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!("failed to verify entered submodule directory: {error}"),
+            })?;
+        if cwd_identity != expected_identity || cwd_identity == parent_identity {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: "entered submodule working directory identity mismatch".to_string(),
+            });
+        }
+
+        guard._pinned.verify_pinned_libra_unchanged(display_rel)?;
+        Ok(guard)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SubmoduleDirGuard {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `self.orig_dir_fd` is a live open directory descriptor owned by `self`.
+        let rc = unsafe { libc::fchdir(self.orig_dir_fd.as_raw_fd()) };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if let Err(fallback_err) = std::env::set_current_dir(&self.fallback_dir) {
+                tracing::error!(
+                    fallback_dir = %self.fallback_dir.display(),
+                    error = %error,
+                    fallback_error = %fallback_err,
+                    "failed to restore working directory after submodule reset"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SubmoduleHashKindGuard {
+    previous: git_internal::hash::HashKind,
+}
+
+#[cfg(target_os = "linux")]
+impl SubmoduleHashKindGuard {
+    fn switch_to(kind: git_internal::hash::HashKind) -> Self {
+        let previous = git_internal::hash::get_hash_kind();
+        git_internal::hash::set_hash_kind(kind);
+        Self { previous }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SubmoduleHashKindGuard {
+    fn drop(&mut self) {
+        git_internal::hash::set_hash_kind(self.previous);
+    }
+}
+
+enum SubmoduleKind {
+    Uninitialized,
+    GitOnly,
+    #[cfg(target_os = "linux")]
+    ActiveLibra {
+        workdir: PathBuf,
+        scope: Box<crate::internal::worktree_scope::RequestScope>,
+        pinned: Arc<PinnedSubmoduleDir>,
+    },
+}
+
+#[cfg(target_os = "linux")]
+struct PreparedActiveSubmodule {
+    display_rel: PathBuf,
+    target_hex: String,
+    scope: Box<crate::internal::worktree_scope::RequestScope>,
+    pinned: Arc<PinnedSubmoduleDir>,
+    nested_plan: Option<PreparedSubmoduleResetPlan>,
+}
+
+struct PreparedSubmoduleResetPlan {
+    parent_workdir: PathBuf,
+    #[cfg(target_os = "linux")]
+    active: Vec<PreparedActiveSubmodule>,
+    removed_gitlinks: Vec<(PathBuf, PathBuf)>,
+}
+
+fn collect_tree_gitlinks(
+    commit_id: &ObjectHash,
+) -> Result<BTreeMap<PathBuf, ObjectHash>, ResetError> {
+    let commit: Commit = load_object(commit_id)
+        .map_err(|e| object_load_error("commit", commit_id.to_string(), e.to_string()))?;
+    let tree: Tree = load_object(&commit.tree_id)
+        .map_err(|e| object_load_error("tree", commit.tree_id.to_string(), e.to_string()))?;
+    let mut gitlinks = BTreeMap::new();
+    for (rel_path, oid, mode) in tree.get_plain_items_with_mode()? {
+        if mode == TreeItemMode::Commit {
+            gitlinks.insert(rel_path, oid);
+        }
+    }
+    Ok(gitlinks)
+}
+
+fn format_submodule_display_path(prefix: Option<&Path>, rel_path: &Path) -> PathBuf {
+    match prefix {
+        Some(base) => base.join(rel_path),
+        None => rel_path.to_path_buf(),
+    }
+}
+
+#[cfg(unix)]
+fn open_submodule_dir_pinned(
+    parent_workdir: &Path,
+    rel_path: &Path,
+    display_rel: &Path,
+) -> Result<Option<PinnedWorkdir>, ResetError> {
+    use std::os::fd::AsRawFd;
+
+    validate_guarded_relative_path(rel_path)?;
+    let parent_fd = open_dir_fd(parent_workdir, true).map_err(|err| ResetError::Submodule {
+        path: display_rel.display().to_string(),
+        detail: format!(
+            "failed to open parent worktree '{}': {err}",
+            parent_workdir.display()
+        ),
+    })?;
+    let parent_identity =
+        fstat_dir_identity(parent_fd.as_raw_fd()).map_err(|err| ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: format!("failed to stat parent worktree: {err}"),
+        })?;
+
+    let mut current_fd = parent_fd;
+    let mut cursor = parent_workdir.to_path_buf();
+    let mut rel_cursor = PathBuf::new();
+    for component in rel_path.components() {
+        let name = component.as_os_str();
+        rel_cursor.push(name);
+        cursor.push(name);
+        match open_dir_at_nofollow(current_fd.as_raw_fd(), name) {
+            Ok(next_fd) => current_fd = next_fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!(
+                        "refusing to traverse symlink '{}' while recursing into submodule",
+                        rel_cursor.display()
+                    ),
+                });
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
+                if is_symlink_at(current_fd.as_raw_fd(), name) {
+                    return Err(ResetError::Submodule {
+                        path: display_rel.display().to_string(),
+                        detail: format!(
+                            "refusing to traverse symlink '{}' while recursing into submodule",
+                            rel_cursor.display()
+                        ),
+                    });
+                }
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!("path '{}' is not a directory", rel_cursor.display()),
+                });
+            }
+            Err(err) => {
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!("failed to inspect '{}': {err}", rel_cursor.display()),
+                });
+            }
+        }
+    }
+
+    let identity =
+        fstat_dir_identity(current_fd.as_raw_fd()).map_err(|err| ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: format!("failed to stat submodule directory: {err}"),
+        })?;
+    if identity == parent_identity {
+        return Err(ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: "submodule directory resolves to parent worktree root".to_string(),
+        });
+    }
+
+    Ok(Some(PinnedWorkdir {
+        path: cursor,
+        fd: current_fd,
+        identity,
+        parent_identity,
+    }))
+}
+
+#[cfg(unix)]
+fn remove_empty_submodule_dir_pinned(
+    parent_workdir: &Path,
+    rel_path: &Path,
+    display_rel: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<(), ResetError> {
+    use std::{
+        ffi::CString,
+        os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    };
+
+    validate_guarded_relative_path(rel_path)?;
+    let components: Vec<&std::ffi::OsStr> = rel_path.components().map(|c| c.as_os_str()).collect();
+    let Some((leaf, ancestors)) = components.split_last() else {
+        return Ok(());
+    };
+
+    let parent_fd = open_dir_fd(parent_workdir, true).map_err(|err| ResetError::Submodule {
+        path: display_rel.display().to_string(),
+        detail: format!(
+            "failed to open parent worktree '{}': {err}",
+            parent_workdir.display()
+        ),
+    })?;
+    let parent_identity =
+        fstat_dir_identity(parent_fd.as_raw_fd()).map_err(|err| ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: format!("failed to stat parent worktree: {err}"),
+        })?;
+
+    let mut current_fd = parent_fd;
+    let mut rel_cursor = PathBuf::new();
+    for name in ancestors {
+        rel_cursor.push(name);
+        match open_dir_at_nofollow(current_fd.as_raw_fd(), name) {
+            Ok(next_fd) => current_fd = next_fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!(
+                        "refusing to traverse symlink '{}' while recursing into submodule",
+                        rel_cursor.display()
+                    ),
+                });
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
+                if is_symlink_at(current_fd.as_raw_fd(), name) {
+                    return Err(ResetError::Submodule {
+                        path: display_rel.display().to_string(),
+                        detail: format!(
+                            "refusing to traverse symlink '{}' while recursing into submodule",
+                            rel_cursor.display()
+                        ),
+                    });
+                }
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!("path '{}' is not a directory", rel_cursor.display()),
+                });
+            }
+            Err(err) => {
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!("failed to inspect '{}': {err}", rel_cursor.display()),
+                });
+            }
+        }
+    }
+
+    rel_cursor.push(leaf);
+    let leaf_fd = match open_dir_at_nofollow(current_fd.as_raw_fd(), leaf) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!(
+                    "refusing to traverse symlink '{}' while recursing into submodule",
+                    rel_cursor.display()
+                ),
+            });
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
+            if is_symlink_at(current_fd.as_raw_fd(), leaf) {
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!(
+                        "refusing to traverse symlink '{}' while recursing into submodule",
+                        rel_cursor.display()
+                    ),
+                });
+            }
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!("path '{}' is not a directory", rel_cursor.display()),
+            });
+        }
+        Err(err) => {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!("failed to inspect '{}': {err}", rel_cursor.display()),
+            });
+        }
+    };
+    let leaf_identity =
+        fstat_dir_identity(leaf_fd.as_raw_fd()).map_err(|err| ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: format!("failed to stat submodule directory: {err}"),
+        })?;
+    drop(leaf_fd);
+    if leaf_identity == parent_identity {
+        return Err(ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: "submodule directory resolves to parent worktree root".to_string(),
+        });
+    }
+
+    let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| ResetError::Submodule {
+        path: display_rel.display().to_string(),
+        detail: "interior NUL in submodule path component".to_string(),
+    })?;
+    // SAFETY: `current_fd` is a verified pinned parent directory fd, `c_leaf` is NUL-terminated,
+    // and `AT_REMOVEDIR` removes only an empty directory without following symlinks.
+    let rc = unsafe { libc::unlinkat(current_fd.as_raw_fd(), c_leaf.as_ptr(), libc::AT_REMOVEDIR) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            // Already removed concurrently.
+        } else if err.kind() == io::ErrorKind::DirectoryNotEmpty
+            || err.raw_os_error() == Some(libc::ENOTEMPTY)
+            || err.raw_os_error() == Some(libc::EEXIST)
+        {
+            warnings.push(format!(
+                "unable to rmdir '{}': directory is not empty",
+                display_rel.display()
+            ));
+        } else {
+            warnings.push(format!(
+                "unable to rmdir '{}': {err}",
+                display_rel.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_submodule_path_no_symlink(
+    parent_workdir: &Path,
+    rel_path: &Path,
+    display_rel: &Path,
+) -> Result<Option<PathBuf>, ResetError> {
+    validate_guarded_relative_path(rel_path)?;
+    let mut cursor = parent_workdir.to_path_buf();
+    let mut rel_cursor = PathBuf::new();
+    for component in rel_path.components() {
+        rel_cursor.push(component.as_os_str());
+        cursor.push(component.as_os_str());
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!(
+                        "refusing to traverse symlink '{}' while recursing into submodule",
+                        rel_cursor.display()
+                    ),
+                });
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!("path '{}' is not a directory", rel_cursor.display()),
+                });
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!("failed to inspect '{}': {err}", rel_cursor.display()),
+                });
+            }
+        }
+    }
+    Ok(Some(cursor))
+}
+
+#[cfg(target_os = "linux")]
+fn classify_submodule_dir(
+    parent_workdir: &Path,
+    parent_storage: &Path,
+    rel_path: &Path,
+    display_rel: &Path,
+) -> Result<SubmoduleKind, ResetError> {
+    use std::{ffi::OsStr, os::fd::AsRawFd};
+
+    let Some(pinned_dir) = open_submodule_dir_pinned(parent_workdir, rel_path, display_rel)? else {
+        return Ok(SubmoduleKind::Uninitialized);
+    };
+    let sub_dir = pinned_dir.path.clone();
+
+    match open_dir_at_nofollow(pinned_dir.fd.as_raw_fd(), OsStr::new(util::ROOT_DIR)) {
+        Ok(libra_fd) => {
+            let libra_identity =
+                fstat_dir_identity(libra_fd.as_raw_fd()).map_err(|err| ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!("failed to stat submodule '.libra': {err}"),
+                })?;
+            let parent_storage_identity =
+                stat_dir_identity(parent_storage, false).map_err(|err| ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!("failed to stat parent storage directory: {err}"),
+                })?;
+            if libra_identity == parent_storage_identity {
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: "submodule '.libra' aliases parent storage directory".to_string(),
+                });
+            }
+
+            // Linked worktrees carry `commondir`/`detached_from_registry`/`worktree_id`
+            // pointers and are not isolated standalone submodule repositories.
+            for marker in ["commondir", "detached_from_registry", "worktree_id"] {
+                if fstatat_exists_nofollow(libra_fd.as_raw_fd(), OsStr::new(marker)).map_err(
+                    |err| ResetError::Submodule {
+                        path: display_rel.display().to_string(),
+                        detail: format!("failed to inspect submodule '.libra/{marker}': {err}"),
+                    },
+                )? {
+                    return Err(ResetError::Submodule {
+                        path: display_rel.display().to_string(),
+                        detail:
+                            "submodule '.libra' does not resolve to an isolated repository root"
+                                .to_string(),
+                    });
+                }
+            }
+
+            // Anchor BOTH `scope.gitdir` and `scope.storage` directly on the kernel-pinned
+            // directory descriptor (`/proc/self/fd/<libra_fd>`) so every subsequent index,
+            // object, config, SQLite, and Redb operation resolves exclusively against the
+            // verified directory inode even if `<sub_dir>/.libra` is swapped concurrently.
+            let pinned_libra_path =
+                PathBuf::from(format!("/proc/self/fd/{}", libra_fd.as_raw_fd()));
+            util::reset_objects_storage_cache_for_path(&pinned_libra_path.join("objects"));
+            crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(&pinned_libra_path));
+
+            if util::is_global_libra_home(&pinned_libra_path) {
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: "submodule '.libra' is not a valid Libra repository".to_string(),
+                });
+            }
+
+            match crate::storage::manifest::detect_storage_authority(&pinned_libra_path) {
+                Ok(
+                    crate::storage::manifest::StorageAuthority::Manifest(_)
+                    | crate::storage::manifest::StorageAuthority::LegacySqlite { .. },
+                ) => {}
+                Ok(crate::storage::manifest::StorageAuthority::FreshEmpty) => {
+                    return Err(ResetError::Submodule {
+                        path: display_rel.display().to_string(),
+                        detail: "submodule '.libra' is not a valid Libra repository".to_string(),
+                    });
+                }
+                Err(err) => {
+                    return Err(ResetError::Submodule {
+                        path: display_rel.display().to_string(),
+                        detail: format!("failed to resolve submodule repository: {err}"),
+                    });
+                }
+            }
+
+            let scope = crate::internal::worktree_scope::RequestScope {
+                scope: crate::internal::worktree_scope::WorktreeScope::Main,
+                workdir: sub_dir.clone(),
+                gitdir: pinned_libra_path.clone(),
+                storage: pinned_libra_path.clone(),
+                worktree_root: sub_dir.clone(),
+            };
+
+            let pinned = Arc::new(PinnedSubmoduleDir {
+                path: pinned_dir.path,
+                fd: pinned_dir.fd,
+                identity: pinned_dir.identity,
+                parent_identity: pinned_dir.parent_identity,
+                libra_fd,
+                libra_identity,
+                parent_storage_identity,
+                scope_storage: pinned_libra_path,
+            });
+            pinned.verify_pinned_libra_unchanged(display_rel)?;
+
+            return Ok(SubmoduleKind::ActiveLibra {
+                workdir: sub_dir,
+                scope: Box::new(scope),
+                pinned,
+            });
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!(
+                    "refusing to traverse symlink '{}' in submodule",
+                    sub_dir.join(util::ROOT_DIR).display()
+                ),
+            });
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
+            if is_symlink_at(pinned_dir.fd.as_raw_fd(), OsStr::new(util::ROOT_DIR)) {
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!(
+                        "refusing to traverse symlink '{}' in submodule",
+                        sub_dir.join(util::ROOT_DIR).display()
+                    ),
+                });
+            }
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: "submodule '.libra' is not a directory".to_string(),
+            });
+        }
+        Err(err) => {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!("failed to inspect submodule '.libra': {err}"),
+            });
+        }
+    }
+
+    match fstatat_exists_nofollow(pinned_dir.fd.as_raw_fd(), OsStr::new(".git")) {
+        Ok(true) => Ok(SubmoduleKind::GitOnly),
+        Ok(false) => Ok(SubmoduleKind::Uninitialized),
+        Err(err) => Err(ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: format!("failed to inspect submodule '.git': {err}"),
+        }),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn classify_submodule_dir(
+    parent_workdir: &Path,
+    _parent_storage: &Path,
+    rel_path: &Path,
+    display_rel: &Path,
+) -> Result<SubmoduleKind, ResetError> {
+    use std::{ffi::OsStr, os::fd::AsRawFd};
+
+    let Some(pinned_dir) = open_submodule_dir_pinned(parent_workdir, rel_path, display_rel)? else {
+        return Ok(SubmoduleKind::Uninitialized);
+    };
+    let sub_dir = pinned_dir.path.clone();
+
+    match open_dir_at_nofollow(pinned_dir.fd.as_raw_fd(), OsStr::new(util::ROOT_DIR)) {
+        Ok(_libra_fd) => {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail:
+                    "handle-anchored submodule storage recursion is not supported on this platform"
+                        .to_string(),
+            });
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!(
+                    "refusing to traverse symlink '{}' in submodule",
+                    sub_dir.join(util::ROOT_DIR).display()
+                ),
+            });
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
+            if is_symlink_at(pinned_dir.fd.as_raw_fd(), OsStr::new(util::ROOT_DIR)) {
+                return Err(ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!(
+                        "refusing to traverse symlink '{}' in submodule",
+                        sub_dir.join(util::ROOT_DIR).display()
+                    ),
+                });
+            }
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: "submodule '.libra' is not a directory".to_string(),
+            });
+        }
+        Err(err) => {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!("failed to inspect submodule '.libra': {err}"),
+            });
+        }
+    }
+
+    match fstatat_exists_nofollow(pinned_dir.fd.as_raw_fd(), OsStr::new(".git")) {
+        Ok(true) => Ok(SubmoduleKind::GitOnly),
+        Ok(false) => Ok(SubmoduleKind::Uninitialized),
+        Err(err) => Err(ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: format!("failed to inspect submodule '.git': {err}"),
+        }),
+    }
+}
+
+#[cfg(not(unix))]
+fn classify_submodule_dir(
+    parent_workdir: &Path,
+    _parent_storage: &Path,
+    rel_path: &Path,
+    display_rel: &Path,
+) -> Result<SubmoduleKind, ResetError> {
+    let Some(sub_dir) = validate_submodule_path_no_symlink(parent_workdir, rel_path, display_rel)?
+    else {
+        return Ok(SubmoduleKind::Uninitialized);
+    };
+
+    let libra_marker = sub_dir.join(util::ROOT_DIR);
+    match fs::symlink_metadata(&libra_marker) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!(
+                    "refusing to traverse symlink '{}' in submodule",
+                    libra_marker.display()
+                ),
+            });
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: "submodule '.libra' is not a directory".to_string(),
+            });
+        }
+        Ok(_) => {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail:
+                    "handle-anchored submodule storage recursion is not supported on this platform"
+                        .to_string(),
+            });
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(ResetError::Submodule {
+                path: display_rel.display().to_string(),
+                detail: format!("failed to inspect submodule '.libra': {err}"),
+            });
+        }
+    }
+
+    let git_marker = sub_dir.join(".git");
+    match fs::symlink_metadata(&git_marker) {
+        Ok(_) => Ok(SubmoduleKind::GitOnly),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(SubmoduleKind::Uninitialized),
+        Err(err) => Err(ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: format!("failed to inspect submodule '.git': {err}"),
+        }),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn detect_current_repo_hash_kind(
+    display_rel: &Path,
+) -> Result<git_internal::hash::HashKind, ResetError> {
+    match get_request_scoped_config("core.objectformat").await {
+        Ok(Some(value)) => {
+            crate::internal::object_format::parse_config_value(&value).map_err(|err| {
+                ResetError::Submodule {
+                    path: display_rel.display().to_string(),
+                    detail: format!("invalid core.objectformat '{value}': {err}"),
+                }
+            })
+        }
+        Ok(None) => Ok(git_internal::hash::HashKind::Sha1),
+        Err(err) => Err(ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: format!("failed to read core.objectformat: {err}"),
+        }),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn detach_submodule_head_with_reflog(
+    old_oid: Option<ObjectHash>,
+    target_commit_id: ObjectHash,
+) -> Result<(), ResetError> {
+    let old_oid_str = old_oid
+        .map(|h| h.to_string())
+        .unwrap_or_else(|| ObjectHash::zero_str(git_internal::hash::get_hash_kind()));
+    let context = ReflogContext {
+        old_oid: old_oid_str,
+        new_oid: target_commit_id.to_string(),
+        action: ReflogAction::Reset {
+            target: target_commit_id.to_string(),
+        },
+    };
+
+    let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
+    let backend = crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+            let config_store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                .await
+                .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+            let head_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                &*config_store,
+                &context,
+                crate::internal::reflog::HEAD,
+            )
+            .await
+            .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+            drop(config_store);
+            let worktree_id = scope.worktree_id().map(ToOwned::to_owned);
+            let key = crate::storage::git_store::RefKey::LocalHead { worktree_id };
+            let existing = git_store
+                .get_ref(&key)
+                .await
+                .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+            let new_target =
+                crate::storage::git_store::RefTarget::Direct(target_commit_id.to_string());
+            let outcome = git_store
+                .update_ref_cas(&key, existing.as_ref(), Some(&new_target), &[head_reflog])
+                .await
+                .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+            if !matches!(
+                outcome,
+                crate::storage::git_store::RefCasOutcome::Applied { .. }
+            ) {
+                return Err(ResetError::HeadUpdate(
+                    "concurrent ref update while detaching submodule HEAD".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::worktree_scope::request_db()
+                .await
+                .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+            let txn = crate::internal::db::begin_write_transaction(&db)
+                .await
+                .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+            let result: Result<(), ResetError> = async {
+                Head::update_for_scope_result_with_conn(
+                    &txn,
+                    Head::Detached(target_commit_id),
+                    None,
+                    &scope,
+                )
+                .await
+                .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+                crate::internal::reflog::Reflog::insert_single_entry_for_scope(
+                    &txn,
+                    &context,
+                    crate::internal::reflog::HEAD,
+                    &scope,
+                )
+                .await
+                .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => txn
+                    .commit()
+                    .await
+                    .map_err(|error| ResetError::HeadUpdate(error.to_string())),
+                Err(error) => {
+                    let _ = txn.rollback().await;
+                    Err(error)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn map_submodule_inner_error(display_rel: &Path, err: ResetError) -> ResetError {
+    match err {
+        ResetError::Submodule { .. } | ResetError::UnsupportedGitOnlySubmodule(_) => err,
+        ResetError::LocalChangesWouldBeOverwritten { mode, path } => {
+            ResetError::LocalChangesWouldBeOverwritten {
+                mode,
+                path: format!("{}/{path}", display_rel.display()),
+            }
+        }
+        other => ResetError::Submodule {
+            path: display_rel.display().to_string(),
+            detail: other.to_string(),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preflight_submodules_for_reset<'a>(
+    parent_workdir: &'a Path,
+    parent_storage: &'a Path,
+    old_gitlinks: &'a BTreeMap<PathBuf, ObjectHash>,
+    target_gitlinks: &'a BTreeMap<PathBuf, ObjectHash>,
+    mode: ResetMode,
+    prefix: Option<&'a Path>,
+    depth: usize,
+    held_storage_identities: &'a HeldStorageIdentities,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<PreparedSubmoduleResetPlan, ResetError>>
+            + Send
+            + 'a,
+    >,
+> {
+    Box::pin(async move {
+        if depth > MAX_SUBMODULE_RECURSION_DEPTH {
+            return Err(ResetError::Submodule {
+                path: prefix
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| ".".to_string()),
+                detail: format!(
+                    "submodule recursion depth exceeded maximum ({MAX_SUBMODULE_RECURSION_DEPTH})"
+                ),
+            });
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        let _ = held_storage_identities;
+
+        #[cfg(target_os = "linux")]
+        let _cwd_lock = if depth == 0 {
+            Some(submodule_cwd_lock().lock().await)
+        } else {
+            None
+        };
+
+        #[cfg(target_os = "linux")]
+        let mut active = Vec::new();
+        for (rel_path, target_oid) in target_gitlinks {
+            if matches!(mode, ResetMode::Keep) && old_gitlinks.get(rel_path) == Some(target_oid) {
+                continue;
+            }
+            let display_rel = format_submodule_display_path(prefix, rel_path);
+            match classify_submodule_dir(parent_workdir, parent_storage, rel_path, &display_rel)? {
+                SubmoduleKind::Uninitialized => continue,
+                SubmoduleKind::GitOnly => {
+                    return Err(ResetError::UnsupportedGitOnlySubmodule(
+                        display_rel.display().to_string(),
+                    ));
+                }
+                #[cfg(target_os = "linux")]
+                SubmoduleKind::ActiveLibra {
+                    workdir,
+                    scope,
+                    pinned,
+                } => {
+                    if held_storage_identities.contains(&pinned.libra_identity) {
+                        return Err(ResetError::Submodule {
+                            path: display_rel.display().to_string(),
+                            detail: "submodule '.libra' aliases an ancestor repository storage directory (self-recursion refused)"
+                                .to_string(),
+                        });
+                    }
+                    let mut child_held_identities = held_storage_identities.clone();
+                    child_held_identities.insert(pinned.libra_identity);
+
+                    let target_hex = target_oid.to_string();
+                    let _dir_guard = SubmoduleDirGuard::enter_pinned(
+                        Arc::clone(&pinned),
+                        parent_workdir,
+                        &display_rel,
+                    )?;
+                    pinned.evict_db_conn_cache().await;
+                    let sub_storage = scope.storage.clone();
+                    let display_rel_inner = display_rel.clone();
+                    let sub_workdir_inner = workdir.clone();
+                    let target_hex_inner = target_hex.clone();
+                    let pinned_inner = Arc::clone(&pinned);
+                    let nested_plan_res = crate::internal::worktree_scope::with_request_scope(
+                        Some((*scope).clone()),
+                        async move {
+                            pinned_inner.verify_pinned_libra_unchanged(&display_rel_inner)?;
+
+                            let sub_hash_kind =
+                                detect_current_repo_hash_kind(&display_rel_inner).await?;
+                            let _hash_guard = SubmoduleHashKindGuard::switch_to(sub_hash_kind);
+
+                            let current_index = pinned_inner
+                                .load_index_or_empty()
+                                .map_err(|err| {
+                                    map_submodule_inner_error(&display_rel_inner, err)
+                                })?;
+
+                            reject_bare_repository_for_mode(mode)
+                                .await
+                                .map_err(|err| map_submodule_inner_error(&display_rel_inner, err))?;
+
+                            let sub_target_oid =
+                                crate::internal::object_format::parse_hex_for_kind(
+                                    sub_hash_kind,
+                                    &target_hex_inner,
+                                )
+                                .map_err(|err| ResetError::Submodule {
+                                    path: display_rel_inner.display().to_string(),
+                                    detail: format!(
+                                        "incompatible gitlink object id '{target_hex_inner}': {err}"
+                                    ),
+                                })?;
+
+                            let sub_commit: Commit = load_object(&sub_target_oid).map_err(|err| {
+                                ResetError::Submodule {
+                                    path: display_rel_inner.display().to_string(),
+                                    detail: format!(
+                                        "submodule does not contain target commit '{sub_target_oid}': {err}"
+                                    ),
+                                }
+                            })?;
+                            let _: Tree = load_object(&sub_commit.tree_id).map_err(|err| {
+                                ResetError::Submodule {
+                                    path: display_rel_inner.display().to_string(),
+                                    detail: format!(
+                                        "failed to load tree '{}' for commit '{sub_target_oid}': {err}",
+                                        sub_commit.tree_id
+                                    ),
+                                }
+                            })?;
+
+                            let sub_old_oid = current_head_commit_for_request_scope()
+                                .await
+                                .map_err(|err| {
+                                    map_submodule_inner_error(
+                                        &display_rel_inner,
+                                        map_reset_head_commit_error(err),
+                                    )
+                                })?;
+
+                            if matches!(mode, ResetMode::Merge | ResetMode::Keep) {
+                                let head_index = match sub_old_oid {
+                                    Some(oid) => index_for_commit(&oid).map_err(|err| {
+                                        map_submodule_inner_error(&display_rel_inner, err)
+                                    })?,
+                                    None => Index::new(),
+                                };
+                                let target_index =
+                                    index_for_commit(&sub_target_oid).map_err(|err| {
+                                        map_submodule_inner_error(&display_rel_inner, err)
+                                    })?;
+                                let _ = build_guarded_reset_plan_with_recurse(
+                                    mode,
+                                    &current_index,
+                                    &head_index,
+                                    target_index,
+                                    true,
+                                )
+                                .map_err(|err| map_submodule_inner_error(&display_rel_inner, err))?;
+                            }
+
+                            let nested_old = match sub_old_oid {
+                                Some(oid) => collect_tree_gitlinks(&oid).map_err(|err| {
+                                    map_submodule_inner_error(&display_rel_inner, err)
+                                })?,
+                                None => BTreeMap::new(),
+                            };
+                            let nested_target =
+                                collect_tree_gitlinks(&sub_target_oid).map_err(|err| {
+                                    map_submodule_inner_error(&display_rel_inner, err)
+                                })?;
+                            let nested_plan =
+                                if !nested_old.is_empty() || !nested_target.is_empty() {
+                                    Some(
+                                        preflight_submodules_for_reset(
+                                            &sub_workdir_inner,
+                                            &sub_storage,
+                                            &nested_old,
+                                            &nested_target,
+                                            mode,
+                                            Some(&display_rel_inner),
+                                            depth + 1,
+                                            &child_held_identities,
+                                        )
+                                        .await?,
+                                    )
+                                } else {
+                                    None
+                                };
+                            Ok::<Option<PreparedSubmoduleResetPlan>, ResetError>(nested_plan)
+                        },
+                    )
+                    .await;
+                    pinned.evict_db_conn_cache().await;
+                    drop(_dir_guard);
+                    let nested_plan = nested_plan_res?;
+                    active.push(PreparedActiveSubmodule {
+                        display_rel,
+                        target_hex,
+                        scope,
+                        pinned,
+                        nested_plan,
+                    });
+                }
+            }
+        }
+
+        // Also validate path safety on removed gitlinks (never follow symlinks).
+        let mut removed_gitlinks = Vec::new();
+        for rel_path in old_gitlinks.keys() {
+            if target_gitlinks.contains_key(rel_path) {
+                continue;
+            }
+            let display_rel = format_submodule_display_path(prefix, rel_path);
+            #[cfg(unix)]
+            let _ = open_submodule_dir_pinned(parent_workdir, rel_path, &display_rel)?;
+            #[cfg(not(unix))]
+            let _ = validate_submodule_path_no_symlink(parent_workdir, rel_path, &display_rel)?;
+            removed_gitlinks.push((rel_path.clone(), display_rel));
+        }
+
+        Ok(PreparedSubmoduleResetPlan {
+            parent_workdir: parent_workdir.to_path_buf(),
+            #[cfg(target_os = "linux")]
+            active,
+            removed_gitlinks,
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn apply_active_submodule_reset(
+    sub_target_oid: ObjectHash,
+    sub_old_oid: Option<ObjectHash>,
+    mode: ResetMode,
+    display_rel: &Path,
+    pinned: &PinnedSubmoduleDir,
+) -> Result<Vec<String>, ResetError> {
+    pinned.verify_pinned_libra_unchanged(display_rel)?;
+    match mode {
+        ResetMode::Hard => {
+            let initial_index = pinned
+                .load_index_or_empty()
+                .map_err(|err| map_submodule_inner_error(display_rel, err))?;
+            let mut previously_tracked_paths = tracked_paths_from_loaded_index(&initial_index);
+            if let Some(old) = sub_old_oid {
+                previously_tracked_paths.extend(
+                    tracked_paths_from_commit(&old)
+                        .map_err(|err| map_submodule_inner_error(display_rel, err))?,
+                );
+            }
+            let index_snapshot = pinned
+                .capture_index_snapshot()
+                .map_err(|err| map_submodule_inner_error(display_rel, err))?;
+            let mut hard_snapshot =
+                HardWorktreeSnapshot::capture(&sub_target_oid, &previously_tracked_paths)
+                    .map_err(|err| map_submodule_inner_error(display_rel, err))?;
+            let index_path = path::index();
+            preflight_git_index_lock(&index_path)
+                .map_err(|err| map_submodule_inner_error(display_rel, err))?;
+
+            let mut index_written = false;
+            let apply_res: Result<Vec<String>, ResetError> = async {
+                pinned.verify_pinned_libra_unchanged(display_rel)?;
+                let worktree_stats = reset_working_directory_to_commit(
+                    &sub_target_oid,
+                    &previously_tracked_paths,
+                    Some(&mut hard_snapshot),
+                )
+                .await?;
+                pinned.verify_pinned_libra_unchanged(display_rel)?;
+                let previous_index = pinned.load_index_or_empty()?;
+                let mut new_index = index_for_commit(&sub_target_oid)?;
+                crate::utils::index_ext::preserve_skip_worktree_from(
+                    &previous_index,
+                    &mut new_index,
+                );
+                let index_file_mtime = pinned.index_mtime();
+                let file_mode = crate::internal::config::core_file_mode()
+                    .await
+                    .map_err(ResetError::Config)?;
+                refresh_reset_index_stat(
+                    &mut new_index,
+                    &util::request_working_dir(),
+                    file_mode,
+                    index_file_mtime,
+                )?;
+                pinned.verify_pinned_libra_unchanged(display_rel)?;
+                publish_index_tracking_replace(&new_index, &index_path, &mut index_written)?;
+                Ok(worktree_stats.warnings)
+            }
+            .await;
+
+            let warnings = match apply_res {
+                Ok(warnings) => warnings,
+                Err(error) => {
+                    let rollback = rollback_reset_side_effects(
+                        ResetMode::Hard,
+                        Some(&index_snapshot),
+                        Some(&hard_snapshot),
+                        index_written,
+                    );
+                    return Err(map_submodule_inner_error(
+                        display_rel,
+                        merge_reset_failure(error, rollback),
+                    ));
+                }
+            };
+
+            if let Err(error) = pinned.verify_pinned_libra_unchanged(display_rel) {
+                let rollback = rollback_reset_side_effects(
+                    ResetMode::Hard,
+                    Some(&index_snapshot),
+                    Some(&hard_snapshot),
+                    true,
+                );
+                return Err(map_submodule_inner_error(
+                    display_rel,
+                    merge_reset_failure(error, rollback),
+                ));
+            }
+            if let Err(error) = detach_submodule_head_with_reflog(sub_old_oid, sub_target_oid).await
+            {
+                let rollback = rollback_reset_side_effects(
+                    ResetMode::Hard,
+                    Some(&index_snapshot),
+                    Some(&hard_snapshot),
+                    true,
+                );
+                return Err(map_submodule_inner_error(
+                    display_rel,
+                    merge_reset_failure(error, rollback),
+                ));
+            }
+
+            Ok(warnings)
+        }
+        ResetMode::Merge | ResetMode::Keep => {
+            let current_index = pinned
+                .load_index_or_empty()
+                .map_err(|err| map_submodule_inner_error(display_rel, err))?;
+            let head_index = match sub_old_oid {
+                Some(oid) => index_for_commit(&oid)
+                    .map_err(|err| map_submodule_inner_error(display_rel, err))?,
+                None => Index::new(),
+            };
+            let target_index = index_for_commit(&sub_target_oid)
+                .map_err(|err| map_submodule_inner_error(display_rel, err))?;
+            let mut plan = build_guarded_reset_plan_with_recurse(
+                mode,
+                &current_index,
+                &head_index,
+                target_index,
+                true,
+            )
+            .map_err(|err| map_submodule_inner_error(display_rel, err))?;
+            let index_snapshot = pinned
+                .capture_index_snapshot()
+                .map_err(|err| map_submodule_inner_error(display_rel, err))?;
+            let index_file_mtime = pinned.index_mtime();
+            let file_mode = crate::internal::config::core_file_mode()
+                .await
+                .map_err(|err| map_submodule_inner_error(display_rel, ResetError::Config(err)))?;
+            let mut worktree_snapshot =
+                HardWorktreeSnapshot::capture_guarded_updates(&plan.worktree_updates)
+                    .map_err(|err| map_submodule_inner_error(display_rel, err))?;
+            let index_path = path::index();
+            preflight_git_index_lock(&index_path)
+                .map_err(|err| map_submodule_inner_error(display_rel, err))?;
+
+            let mut index_written = false;
+            let apply_res: Result<ResetStats, ResetError> = (|| {
+                pinned.verify_pinned_libra_unchanged(display_rel)?;
+                let stats = apply_guarded_worktree_updates_with_snapshot(
+                    &plan.worktree_updates,
+                    Some(&mut worktree_snapshot),
+                )?;
+                refresh_reset_index_stat(
+                    &mut plan.target_index,
+                    &util::request_working_dir(),
+                    file_mode,
+                    index_file_mtime,
+                )?;
+                pinned.verify_pinned_libra_unchanged(display_rel)?;
+                publish_index_tracking_replace(
+                    &plan.target_index,
+                    &index_path,
+                    &mut index_written,
+                )?;
+                Ok(stats)
+            })();
+            let stats = match apply_res {
+                Ok(stats) => stats,
+                Err(error) => {
+                    let rollback = rollback_guarded_side_effects(
+                        mode,
+                        &worktree_snapshot,
+                        &index_snapshot,
+                        index_written,
+                    );
+                    return Err(map_submodule_inner_error(
+                        display_rel,
+                        merge_reset_failure(error, rollback),
+                    ));
+                }
+            };
+
+            if let Err(error) = pinned.verify_pinned_libra_unchanged(display_rel) {
+                let rollback =
+                    rollback_guarded_side_effects(mode, &worktree_snapshot, &index_snapshot, true);
+                return Err(map_submodule_inner_error(
+                    display_rel,
+                    merge_reset_failure(error, rollback),
+                ));
+            }
+            if let Err(error) = detach_submodule_head_with_reflog(sub_old_oid, sub_target_oid).await
+            {
+                let rollback =
+                    rollback_guarded_side_effects(mode, &worktree_snapshot, &index_snapshot, true);
+                return Err(map_submodule_inner_error(
+                    display_rel,
+                    merge_reset_failure(error, rollback),
+                ));
+            }
+
+            Ok(stats.warnings)
+        }
+        ResetMode::Soft | ResetMode::Mixed => Ok(Vec::new()),
+    }
+}
+
+fn update_submodules_after_reset(
+    plan: PreparedSubmoduleResetPlan,
+    mode: ResetMode,
+    depth: usize,
+    held_storage_identities: HeldStorageIdentities,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<String>, ResetError>> + Send>> {
+    Box::pin(async move {
+        if depth > MAX_SUBMODULE_RECURSION_DEPTH {
+            return Err(ResetError::Submodule {
+                path: ".".to_string(),
+                detail: format!(
+                    "submodule recursion depth exceeded maximum ({MAX_SUBMODULE_RECURSION_DEPTH})"
+                ),
+            });
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        let _ = (mode, held_storage_identities);
+
+        #[cfg(target_os = "linux")]
+        let _cwd_lock = if depth == 0 {
+            Some(submodule_cwd_lock().lock().await)
+        } else {
+            None
+        };
+
+        let mut warnings = Vec::new();
+        let PreparedSubmoduleResetPlan {
+            parent_workdir,
+            #[cfg(target_os = "linux")]
+            active,
+            removed_gitlinks,
+        } = plan;
+
+        #[cfg(target_os = "linux")]
+        for sub in active {
+            let PreparedActiveSubmodule {
+                display_rel,
+                target_hex,
+                scope,
+                pinned,
+                nested_plan,
+            } = sub;
+            let _dir_guard = SubmoduleDirGuard::enter_pinned(
+                Arc::clone(&pinned),
+                &parent_workdir,
+                &display_rel,
+            )?;
+            pinned.evict_db_conn_cache().await;
+            let display_rel_inner = display_rel.clone();
+            let pinned_inner = Arc::clone(&pinned);
+            let held_identities_inner = held_storage_identities.clone();
+            let sub_res =
+                crate::internal::worktree_scope::with_request_scope(Some(*scope), async move {
+                    // Codex R8 P2 #3: acquire the submodule's own `branch-attach.lock`
+                    // under its pinned `libra_fd` after checking `(st_dev, st_ino)`
+                    // against all held ancestor storage identities to prevent deadlock.
+                    let (_sub_attach_lock, sub_libra_identity) = pinned_inner
+                        .acquire_branch_attach_lock(&display_rel_inner, &held_identities_inner)
+                        .await?;
+                    let mut child_held_identities = held_identities_inner;
+                    child_held_identities.insert(sub_libra_identity);
+
+                    let sub_hash_kind = detect_current_repo_hash_kind(&display_rel_inner).await?;
+                    let _hash_guard = SubmoduleHashKindGuard::switch_to(sub_hash_kind);
+
+                    let sub_target_oid = crate::internal::object_format::parse_hex_for_kind(
+                        sub_hash_kind,
+                        &target_hex,
+                    )
+                    .map_err(|err| ResetError::Submodule {
+                        path: display_rel_inner.display().to_string(),
+                        detail: format!("incompatible gitlink object id '{target_hex}': {err}"),
+                    })?;
+
+                    pinned_inner.verify_pinned_libra_unchanged(&display_rel_inner)?;
+                    let sub_old_oid =
+                        current_head_commit_for_request_scope()
+                            .await
+                            .map_err(|err| {
+                                map_submodule_inner_error(
+                                    &display_rel_inner,
+                                    map_reset_head_commit_error(err),
+                                )
+                            })?;
+
+                    let mut local_warnings = apply_active_submodule_reset(
+                        sub_target_oid,
+                        sub_old_oid,
+                        mode,
+                        &display_rel_inner,
+                        &pinned_inner,
+                    )
+                    .await?;
+
+                    if let Some(nested_plan) = nested_plan {
+                        pinned_inner.verify_pinned_libra_unchanged(&display_rel_inner)?;
+                        let nested_warnings = update_submodules_after_reset(
+                            nested_plan,
+                            mode,
+                            depth + 1,
+                            child_held_identities,
+                        )
+                        .await?;
+                        local_warnings.extend(nested_warnings);
+                    }
+
+                    Ok::<Vec<String>, ResetError>(local_warnings)
+                })
+                .await;
+            pinned.evict_db_conn_cache().await;
+            drop(_dir_guard);
+            warnings.extend(sub_res?);
+        }
+
+        // For gitlinks present in old tree but removed in target tree: remove
+        // empty uninitialized directories, and leave non-empty standalone
+        // submodule repositories intact with a warning (matching Git).
+        for (rel_path, display_rel) in removed_gitlinks {
+            #[cfg(unix)]
+            remove_empty_submodule_dir_pinned(
+                &parent_workdir,
+                &rel_path,
+                &display_rel,
+                &mut warnings,
+            )?;
+            #[cfg(not(unix))]
+            {
+                let Some(sub_dir) =
+                    validate_submodule_path_no_symlink(&parent_workdir, &rel_path, &display_rel)?
+                else {
+                    continue;
+                };
+                match fs::remove_dir(&sub_dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                        warnings.push(format!(
+                            "unable to rmdir '{}': directory is not empty",
+                            display_rel.display()
+                        ));
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "unable to rmdir '{}': {err}",
+                            display_rel.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(warnings)
+    })
+}
+
 async fn perform_reset(
     target_commit_id: ObjectHash,
     mode: ResetMode,
     target_ref_str: &str, // e.g, "HEAD~2"
     refresh: bool,
+    intent_to_add: bool,
+    recurse_submodules: bool,
 ) -> Result<ResetStats, ResetError> {
     // avoids holding the transaction open while doing read-only preparations.
     let need_head_state = matches!(mode, ResetMode::Hard);
@@ -4037,21 +6488,83 @@ async fn perform_reset(
             (old_oid, current_head_state)
         }
     };
+
+    let submodule_plan = if recurse_submodules
+        && matches!(mode, ResetMode::Hard | ResetMode::Merge | ResetMode::Keep)
+    {
+        let old_gitlinks = collect_tree_gitlinks(&old_oid)?;
+        let target_gitlinks = collect_tree_gitlinks(&target_commit_id)?;
+        if !old_gitlinks.is_empty() || !target_gitlinks.is_empty() {
+            let parent_workdir = util::request_working_dir();
+            let parent_storage = util::try_request_storage_path().map_err(|source| {
+                if source.kind() == io::ErrorKind::NotFound {
+                    ResetError::NotInRepo
+                } else {
+                    ResetError::WorktreeRead(format!(
+                        "failed to locate repository storage: {source}"
+                    ))
+                }
+            })?;
+            #[cfg(target_os = "linux")]
+            let held_storage_identities: HeldStorageIdentities = {
+                let parent_storage_identity =
+                    stat_dir_identity(&parent_storage, false).map_err(|err| {
+                        ResetError::WorktreeRead(format!(
+                            "failed to stat repository storage: {err}"
+                        ))
+                    })?;
+                HashSet::from([parent_storage_identity])
+            };
+            #[cfg(not(target_os = "linux"))]
+            let held_storage_identities: HeldStorageIdentities = ();
+            let plan = preflight_submodules_for_reset(
+                &parent_workdir,
+                &parent_storage,
+                &old_gitlinks,
+                &target_gitlinks,
+                mode,
+                None,
+                0,
+                &held_storage_identities,
+            )
+            .await?;
+            Some((plan, held_storage_identities))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if matches!(mode, ResetMode::Merge | ResetMode::Keep) {
-        return perform_guarded_reset(
+        let mut stats = perform_guarded_reset_with_recurse(
             target_commit_id,
             old_oid,
             current_head_state,
             mode,
             target_ref_str,
+            recurse_submodules,
         )
-        .await;
+        .await?;
+        if let Some((plan, held_storage_identities)) = submodule_plan {
+            let sub_warnings =
+                update_submodules_after_reset(plan, mode, 0, held_storage_identities).await?;
+            stats.warnings.extend(sub_warnings);
+        }
+        return Ok(stats);
     }
     if matches!(mode, ResetMode::Hard) {
         let head_state = current_head_state
             .ok_or_else(|| ResetError::HeadUpdate("missing HEAD state for reset --hard".into()))?;
-        return perform_hard_reset_durable(target_commit_id, old_oid, head_state, target_ref_str)
-            .await;
+        let mut stats =
+            perform_hard_reset_durable(target_commit_id, old_oid, head_state, target_ref_str)
+                .await?;
+        if let Some((plan, held_storage_identities)) = submodule_plan {
+            let sub_warnings =
+                update_submodules_after_reset(plan, mode, 0, held_storage_identities).await?;
+            stats.warnings.extend(sub_warnings);
+        }
+        return Ok(stats);
     }
     let index_snapshot = if matches!(mode, ResetMode::Mixed | ResetMode::Hard) {
         Some(capture_index_snapshot()?)
@@ -4068,19 +6581,26 @@ async fn perform_reset(
     // INVARIANT: apply index/worktree changes before moving HEAD. If a
     // filesystem write fails, rollback restores the pre-mutation index/worktree
     // snapshot while refs continue to point at the previous commit.
+    let mut index_written = false;
     let stats = match apply_reset_side_effects(
         mode,
         &target_commit_id,
         &previously_tracked_paths,
         hard_snapshot.as_mut(),
         refresh,
+        intent_to_add,
+        &mut index_written,
     )
     .await
     {
         Ok(stats) => stats,
         Err(error) => {
-            let rollback =
-                rollback_reset_side_effects(mode, index_snapshot.as_ref(), hard_snapshot.as_ref());
+            let rollback = rollback_reset_side_effects(
+                mode,
+                index_snapshot.as_ref(),
+                hard_snapshot.as_ref(),
+                index_written,
+            );
             return Err(merge_reset_failure(error, rollback));
         }
     };
@@ -4097,8 +6617,12 @@ async fn perform_reset(
         // INVARIANT: if the final ref move fails after side effects, restore the
         // pre-mutation index/worktree snapshot so the visible checkout does not
         // diverge from HEAD.
-        let rollback =
-            rollback_reset_side_effects(mode, index_snapshot.as_ref(), hard_snapshot.as_ref());
+        let rollback = rollback_reset_side_effects(
+            mode,
+            index_snapshot.as_ref(),
+            hard_snapshot.as_ref(),
+            index_written,
+        );
         return Err(merge_reset_failure(error, rollback));
     }
 
@@ -4111,6 +6635,8 @@ async fn apply_reset_side_effects(
     previously_tracked_paths: &HashSet<PathBuf>,
     hard_snapshot: Option<&mut HardWorktreeSnapshot>,
     refresh: bool,
+    intent_to_add: bool,
+    index_written: &mut bool,
 ) -> Result<ResetStats, ResetError> {
     let mut stats = ResetStats::default();
     match mode {
@@ -4125,10 +6651,15 @@ async fn apply_reset_side_effects(
             } else {
                 None
             };
-            reset_index_to_commit_and_refresh_typed(target_commit_id, file_mode)?;
+            reset_index_to_commit_and_refresh_typed(
+                target_commit_id,
+                file_mode,
+                intent_to_add,
+                index_written,
+            )?;
         }
         ResetMode::Hard => {
-            reset_index_to_commit_typed(target_commit_id)?;
+            reset_index_to_commit_typed(target_commit_id, index_written)?;
             let worktree_stats = reset_working_directory_to_commit(
                 target_commit_id,
                 previously_tracked_paths,
@@ -4151,10 +6682,14 @@ fn rollback_reset_side_effects(
     mode: ResetMode,
     index_snapshot: Option<&IndexSnapshot>,
     hard_snapshot: Option<&HardWorktreeSnapshot>,
+    index_written: bool,
 ) -> Result<(), ResetError> {
     match mode {
         ResetMode::Soft => Ok(()),
         ResetMode::Mixed => {
+            if !index_written {
+                return Ok(());
+            }
             let snapshot = index_snapshot.ok_or_else(|| {
                 ResetError::IndexSave("missing pre-mutation index snapshot for rollback".into())
             })?;
@@ -4167,11 +6702,15 @@ fn rollback_reset_side_effects(
                     "missing pre-mutation worktree snapshot for rollback".into(),
                 )),
             };
-            let index_rollback = match index_snapshot {
-                Some(snapshot) => restore_index_snapshot(snapshot),
-                None => Err(ResetError::IndexSave(
-                    "missing pre-mutation index snapshot for rollback".into(),
-                )),
+            let index_rollback = if !index_written {
+                Ok(())
+            } else {
+                match index_snapshot {
+                    Some(snapshot) => restore_index_snapshot(snapshot),
+                    None => Err(ResetError::IndexSave(
+                        "missing pre-mutation index snapshot for rollback".into(),
+                    )),
+                }
             };
             worktree_rollback.and(index_rollback)
         }
@@ -4623,7 +7162,8 @@ fn rollback_hard_reset_from_manifest(
     use crate::internal::worktree_io::recovery::{self, ResetRecoveryPhase};
 
     // Restore index from backup if it was modified by us (without clobbering
-    // external edits).
+    // external edits), routing through `index_tx` so `IndexTxLock`, Git's
+    // `<index>.lock`, and resolve-undo epochs stay synchronized (Codex R8 P1).
     let index_path = gitdir.join("index");
     if let Some(backup_rel) = manifest.index_backup.backup_rel_path.as_deref() {
         let current_idx = recovery::capture_file_identity(&index_path)
@@ -4634,8 +7174,13 @@ fn rollback_hard_reset_from_manifest(
         if should_restore_idx {
             match recovery::read_backup_file_nofollow(gitdir, &manifest.op_uuid, backup_rel) {
                 Ok(bytes) => {
-                    recovery::write_file_atomic_fsync(&index_path, &bytes)
+                    crate::utils::index_tx::publish_raw_bytes(&bytes, &index_path)
                         .map_err(|e| ResetError::IndexSave(format!("restore index backup: {e}")))?;
+                    if let Some(parent) = index_path.parent() {
+                        recovery::fsync_dir(parent).map_err(|e| {
+                            ResetError::IndexSave(format!("fsync index dir after restore: {e}"))
+                        })?;
+                    }
                 }
                 Err(recovery::ResetRecoveryError::NotFound(_)) => {}
                 Err(e) => {
@@ -4643,6 +7188,18 @@ fn rollback_hard_reset_from_manifest(
                         "read index backup {backup_rel}: {e}"
                     )));
                 }
+            }
+        }
+    } else if !manifest.index_backup.existed && manifest.index_backup.post_identity.is_some() {
+        let current_idx = recovery::capture_file_identity(&index_path)
+            .map_err(|e| ResetError::IndexLoad(e.to_string()))?;
+        if current_idx == manifest.index_backup.post_identity {
+            crate::utils::index_tx::remove_index(&index_path)
+                .map_err(|e| ResetError::IndexSave(format!("remove index during rollback: {e}")))?;
+            if let Some(parent) = index_path.parent() {
+                recovery::fsync_dir(parent).map_err(|e| {
+                    ResetError::IndexSave(format!("fsync index dir after remove: {e}"))
+                })?;
             }
         }
     }
@@ -5105,9 +7662,7 @@ async fn perform_hard_reset_durable(
     }
 
     let previously_tracked = tracked_paths_for_hard_reset(&old_oid)?;
-    let unmerged_set = Index::load(path::index())
-        .map(|idx| unmerged_paths(&idx))
-        .unwrap_or_default();
+    let unmerged_set = unmerged_paths(&load_existing_index_or_empty(&path::index())?);
 
     // Determine exact set of worktree paths that need removal or re-materialization.
     let mut candidate_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -5183,6 +7738,12 @@ async fn perform_hard_reset_durable(
     let index_path = path::index();
     let pre_index_identity = recovery::capture_file_identity(&index_path)
         .map_err(|e| ResetError::IndexLoad(e.to_string()))?;
+    // Preflight Git `<index>.lock` (Codex R8 P1): fail closed before writing
+    // recovery manifests or touching the worktree if another git/libra process
+    // already holds `.libra/index.lock`. `save_index_atomic_fsync` still
+    // acquires `IndexTxLock -> GitIndexLockGuard` around the actual publish so
+    // any concurrent lock created mid-reset is also caught cleanly.
+    preflight_git_index_lock(&index_path)?;
     let op_uuid = uuid::Uuid::new_v4().to_string();
     let outer_op_id = crate::internal::operation::current_operation_id();
     let (ref_kind, branch_name) = match &current_head_state {
@@ -5457,12 +8018,16 @@ async fn perform_hard_reset_durable(
     // Stage & atomically fsync the new index, preserving skip-worktree bits
     // across the rebuild (matching Git's `unpack_trees(reset)`) and refreshing
     // unchanged entries' stat metadata to exact Git index encoding (I660-04).
-    let previous_index = Index::load(&index_path).unwrap_or_else(|_| Index::new());
+    let previous_index = match load_existing_index_or_empty(&index_path) {
+        Ok(idx) => idx,
+        Err(err) => {
+            let rollback = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
+            return Err(merge_reset_failure(err, rollback));
+        }
+    };
     let mut new_index = index_for_commit(&target_commit_id)?;
     crate::utils::index_ext::preserve_skip_worktree_from(&previous_index, &mut new_index);
-    let index_file_mtime = fs::metadata(&index_path)
-        .ok()
-        .and_then(|meta| meta.modified().ok());
+    let index_file_mtime = index_file_mtime_nofollow(&index_path);
     let file_mode = match crate::internal::config::core_file_mode().await {
         Ok(file_mode) => file_mode,
         Err(err) => {
@@ -5833,6 +8398,13 @@ pub async fn recover_reset_hard_operation(
                 CliError::fatal(e.to_string())
                     .with_stable_code(StableErrorCode::ConflictOperationBlocked)
             })?;
+        // Codex R8 P2 #3: serialize recovery index/worktree reconciliation and
+        // rollback under `branch-attach.lock`, strictly after `ScopeLease` and
+        // before `IndexTxLock -> GitIndexLockGuard -> DB txn`.
+        let _branch_attach_lock =
+            acquire_branch_attach_lock_in_storage(scope_clone.storage.clone())
+                .await
+                .map_err(CliError::from)?;
 
         if !recovery::validate_op_uuid(&op_uuid_owned) {
             return Err(CliError::fatal(format!(
@@ -5918,14 +8490,32 @@ pub async fn recover_reset_hard_operation(
                         .with_stable_code(StableErrorCode::RepoCorrupt)
                 })?;
             let index_path = gitdir.join("index");
-            let previous_idx = Index::load(&index_path).unwrap_or_else(|_| Index::new());
-            let mut target_idx = index_for_commit(&target_oid).map_err(CliError::from)?;
-            crate::utils::index_ext::preserve_skip_worktree_from(&previous_idx, &mut target_idx);
             let current_idx = recovery::capture_file_identity(&index_path).map_err(|e| {
-                CliError::fatal(format!("failed to inspect index '{}': {e}", index_path.display()))
-                    .with_stable_code(StableErrorCode::IoReadFailed)
+                CliError::fatal(format!(
+                    "failed to inspect index '{}': {e}",
+                    index_path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
             })?;
-            if current_idx != manifest.index_backup.post_identity {
+            let mut unreconciled_paths = Vec::new();
+            if manifest.index_backup.post_identity.is_some()
+                && current_idx == manifest.index_backup.post_identity
+            {
+                // Index already matches the committed reset target; leave untouched.
+            } else if current_idx.is_none()
+                || (manifest.index_backup.pre_identity.is_some()
+                    && current_idx == manifest.index_backup.pre_identity)
+            {
+                // Crash occurred before index install or index is missing; rebuild
+                // the committed target index fail-closed without discarding
+                // skip-worktree metadata from an existing readable index.
+                let previous_idx =
+                    load_existing_index_or_empty(&index_path).map_err(CliError::from)?;
+                let mut target_idx = index_for_commit(&target_oid).map_err(CliError::from)?;
+                crate::utils::index_ext::preserve_skip_worktree_from(
+                    &previous_idx,
+                    &mut target_idx,
+                );
                 save_index_atomic_fsync(&target_idx, &index_path).map_err(CliError::from)?;
                 manifest.index_backup.post_identity =
                     recovery::capture_file_identity(&index_path).map_err(|e| {
@@ -5935,8 +8525,12 @@ pub async fn recover_reset_hard_operation(
                         ))
                         .with_stable_code(StableErrorCode::IoReadFailed)
                     })?;
+            } else {
+                // Index exists and matches neither pre_identity nor post_identity:
+                // the user staged or edited the index after the reset committed.
+                // Preserve it untouched and report it in `unreconciled_paths`.
+                unreconciled_paths.push(".libra/index".to_string());
             }
-            let mut unreconciled_paths = Vec::new();
             for res in &mut manifest.resources {
                 if matches!(res.outcome, ResourceRecoveryOutcome::Unreconciled) {
                     unreconciled_paths.push(res.path.clone());
@@ -6085,7 +8679,8 @@ pub async fn confirm_reset_hard_backup(
 /// Reset the index to match the specified commit's tree.
 /// Clears the current index and rebuilds it from the commit's tree structure.
 pub(crate) fn reset_index_to_commit(commit_id: &ObjectHash) -> Result<(), String> {
-    reset_index_to_commit_typed(commit_id).map_err(|e| e.to_string())
+    let mut index_written = false;
+    reset_index_to_commit_typed(commit_id, &mut index_written).map_err(|e| e.to_string())
 }
 
 /// Reset the working directory to match the specified commit.
@@ -6102,7 +8697,7 @@ async fn reset_working_directory_to_commit(
     let tree: Tree = load_object(&commit.tree_id)
         .map_err(|e| object_load_error("tree", commit.tree_id.to_string(), e.to_string()))?;
 
-    let workdir = util::working_dir();
+    let workdir = util::request_working_dir();
     // `get_plain_items` omits `160000` gitlinks, so the target set must be
     // taken with modes: otherwise a submodule the target tree still declares
     // would look "removed" and the loop below would try to `remove_file` the
@@ -6270,9 +8865,145 @@ fn preserve_unreplaced_entries_from(previous: &Index, rebuilt: &mut Index) {
     }
 }
 
+fn map_safe_index_load_error(err: crate::utils::index_tx::SafeIndexLoadError) -> ResetError {
+    match err {
+        crate::utils::index_tx::SafeIndexLoadError::Symlink => ResetError::SymlinkIndexUnsupported,
+        other => ResetError::IndexLoad(other.to_string()),
+    }
+}
+
+fn open_index_file_nofollow(index_file: &Path) -> Result<Option<fs::File>, ResetError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(index_file)
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                Err(ResetError::SymlinkIndexUnsupported)
+            }
+            Err(err) => Err(ResetError::IndexLoad(err.to_string())),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(index_file)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(ResetError::IndexLoad(err.to_string())),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|err| ResetError::IndexLoad(err.to_string()))?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(ResetError::SymlinkIndexUnsupported);
+        }
+        Ok(Some(file))
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = index_file;
+        Err(ResetError::IndexLoad(
+            "safe no-follow index loading is unsupported on this platform".to_string(),
+        ))
+    }
+}
+
+fn validate_index_path_is_regular_or_missing(index_file: &Path) -> Result<(), ResetError> {
+    let Some(file) = open_index_file_nofollow(index_file)? else {
+        return Ok(());
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| ResetError::IndexLoad(err.to_string()))?;
+    if !meta.is_file() {
+        return Err(ResetError::IndexLoad(
+            "index path is not a regular file".to_string(),
+        ));
+    }
+    if meta.len() > crate::utils::index_tx::MAX_INDEX_LOAD_BYTES {
+        return Err(ResetError::IndexLoad(format!(
+            "index file exceeds maximum size limit ({} bytes)",
+            crate::utils::index_tx::MAX_INDEX_LOAD_BYTES
+        )));
+    }
+    Ok(())
+}
+
+fn capture_index_snapshot_from_file(file: fs::File) -> Result<IndexSnapshot, ResetError> {
+    let meta = file
+        .metadata()
+        .map_err(|err| ResetError::IndexLoad(err.to_string()))?;
+    if !meta.is_file() {
+        return Err(ResetError::IndexLoad(
+            "index path is not a regular file".to_string(),
+        ));
+    }
+    if meta.len() > crate::utils::index_tx::MAX_INDEX_LOAD_BYTES {
+        return Err(ResetError::IndexLoad(format!(
+            "index file exceeds maximum size limit ({} bytes)",
+            crate::utils::index_tx::MAX_INDEX_LOAD_BYTES
+        )));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(crate::utils::index_tx::MAX_INDEX_LOAD_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| ResetError::IndexLoad(err.to_string()))?;
+    if bytes.len() as u64 > crate::utils::index_tx::MAX_INDEX_LOAD_BYTES {
+        return Err(ResetError::IndexLoad(format!(
+            "index file exceeds maximum size limit ({} bytes)",
+            crate::utils::index_tx::MAX_INDEX_LOAD_BYTES
+        )));
+    }
+    Ok(IndexSnapshot {
+        existed: true,
+        bytes,
+    })
+}
+
+fn capture_index_snapshot_at(index_file: &Path) -> Result<IndexSnapshot, ResetError> {
+    let Some(file) = open_index_file_nofollow(index_file)? else {
+        return Ok(IndexSnapshot {
+            existed: false,
+            bytes: Vec::new(),
+        });
+    };
+    capture_index_snapshot_from_file(file)
+}
+
+fn index_file_mtime_nofollow(index_file: &Path) -> Option<std::time::SystemTime> {
+    fs::symlink_metadata(index_file)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .and_then(|meta| meta.modified().ok())
+}
+
+fn load_existing_index_or_empty(index_file: &Path) -> Result<Index, ResetError> {
+    crate::utils::index_tx::load_index_nofollow_bounded(index_file)
+        .map_err(map_safe_index_load_error)
+}
+
 fn reset_index_to_commit_and_refresh_typed(
     commit_id: &ObjectHash,
     refresh_file_mode: Option<bool>,
+    intent_to_add: bool,
+    index_written: &mut bool,
 ) -> Result<(), ResetError> {
     let commit: Commit = load_object(commit_id)
         .map_err(|e| object_load_error("commit", commit_id.to_string(), e.to_string()))?;
@@ -6281,15 +9012,16 @@ fn reset_index_to_commit_and_refresh_typed(
         .map_err(|e| object_load_error("tree", commit.tree_id.to_string(), e.to_string()))?;
 
     let index_file = path::index();
-    let previous = Index::load(&index_file).unwrap_or_else(|_| Index::new());
-    let index_file_mtime = fs::metadata(&index_file)
-        .ok()
-        .and_then(|meta| meta.modified().ok());
+    let previous = load_existing_index_or_empty(&index_file)?;
+    let index_file_mtime = index_file_mtime_nofollow(&index_file);
     let mut index = Index::new();
 
     rebuild_index_from_tree_typed(&tree, &mut index, "")?;
     crate::utils::index_ext::preserve_skip_worktree_from(&previous, &mut index);
     preserve_unreplaced_entries_from(&previous, &mut index);
+    if intent_to_add {
+        preserve_removed_entries_as_intent_to_add(&previous, &mut index);
+    }
     if let Some(file_mode) = refresh_file_mode {
         let _ = refresh_reset_index_stat(
             &mut index,
@@ -6299,13 +9031,15 @@ fn reset_index_to_commit_and_refresh_typed(
         )?;
     }
 
-    crate::utils::index_tx::publish(&index, &index_file)
-        .map_err(|e| ResetError::IndexSave(e.to_string()))?;
+    publish_index_tracking_replace(&index, &index_file, index_written)?;
 
     Ok(())
 }
 
-fn reset_index_to_commit_typed(commit_id: &ObjectHash) -> Result<(), ResetError> {
+fn reset_index_to_commit_typed(
+    commit_id: &ObjectHash,
+    index_written: &mut bool,
+) -> Result<(), ResetError> {
     let commit: Commit = load_object(commit_id)
         .map_err(|e| object_load_error("commit", commit_id.to_string(), e.to_string()))?;
 
@@ -6313,7 +9047,7 @@ fn reset_index_to_commit_typed(commit_id: &ObjectHash) -> Result<(), ResetError>
         .map_err(|e| object_load_error("tree", commit.tree_id.to_string(), e.to_string()))?;
 
     let index_file = path::index();
-    let previous = Index::load(&index_file).unwrap_or_else(|_| Index::new());
+    let previous = load_existing_index_or_empty(&index_file)?;
     let mut index = Index::new();
 
     rebuild_index_from_tree_typed(&tree, &mut index, "")?;
@@ -6321,8 +9055,7 @@ fn reset_index_to_commit_typed(commit_id: &ObjectHash) -> Result<(), ResetError>
     // (intent-to-add is not preserved: the path now has tree content).
     crate::utils::index_ext::preserve_skip_worktree_from(&previous, &mut index);
 
-    crate::utils::index_tx::publish(&index, &index_file)
-        .map_err(|e| ResetError::IndexSave(e.to_string()))?;
+    publish_index_tracking_replace(&index, &index_file, index_written)?;
 
     Ok(())
 }
@@ -6859,8 +9592,7 @@ fn get_commit_summary(commit_id: &ObjectHash) -> Result<String, ResetError> {
     Ok(first_line)
 }
 
-fn tracked_paths_from_index() -> Result<HashSet<PathBuf>, ResetError> {
-    let index = Index::load(path::index()).map_err(|e| ResetError::IndexLoad(e.to_string()))?;
+fn tracked_paths_from_loaded_index(index: &Index) -> HashSet<PathBuf> {
     // `160000` gitlinks are excluded on purpose. Libra never materializes a
     // submodule working tree (ADR-MG-01), so whatever sits at that path was not
     // written by Libra and is not Libra's to remove — deleting it would destroy
@@ -6870,11 +9602,16 @@ fn tracked_paths_from_index() -> Result<HashSet<PathBuf>, ResetError> {
     // Include stages 0..=3 so unmerged paths (stage 1/2/3, e.g. modify/delete
     // conflicts) are removed from the working tree when absent from the target
     // commit (#1012).
-    Ok((0..=3)
+    (0..=3)
         .flat_map(|stage| index.tracked_entries(stage))
         .filter(|entry| entry.mode & 0o170000 != 0o160000)
         .map(|entry| PathBuf::from(&entry.name))
-        .collect())
+        .collect()
+}
+
+fn tracked_paths_from_index() -> Result<HashSet<PathBuf>, ResetError> {
+    let index = load_existing_index_or_empty(&path::index())?;
+    Ok(tracked_paths_from_loaded_index(&index))
 }
 
 fn tracked_paths_from_commit(commit_id: &ObjectHash) -> Result<HashSet<PathBuf>, ResetError> {
@@ -8130,7 +10867,7 @@ mod tests {
         // Valid default repo passes preflight.
         assert!(validate_core_bare_preflight(&hard_args).await.is_ok());
 
-        // Invalid core.bare fails closed with LBR-CLI-002 (exit 129) and exact ADR-RS-03 message.
+        // Invalid core.bare fails closed with LBR-CLI-002 (exit 128) and exact ADR-RS-03 message.
         crate::internal::config::ConfigKv::set("core.bare", "maybe", false)
             .await
             .expect("set core.bare=maybe");
@@ -8138,7 +10875,7 @@ mod tests {
             .await
             .expect_err("invalid core.bare must fail preflight");
         assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
-        assert_eq!(err.exit_code(), 129);
+        assert_eq!(err.exit_code(), 128);
         assert_eq!(
             err.message(),
             "invalid core.bare value 'maybe': expected true/false/yes/no/on/off/1/0"
@@ -9283,6 +12020,1878 @@ mod tests {
         assert!(
             !workdir.join("fresh/sub").exists() && !workdir.join("fresh").exists(),
             "newly created parent directories fresh/sub and fresh must be pruned on rollback"
+        );
+    }
+
+    /// GAW-02 (#536 / DEFER-RS-05): verify `-N` / `--intent-to-add` across
+    /// mixed whole-tree reset, pathspec reset, unborn-HEAD reset, and mode
+    /// rejection (`--soft`/`--hard`/`--merge`/`--keep` -> exit 128).
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn gaw02_intent_to_add_mixed_pathspec_unborn_and_mode_rejection() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = crate::utils::test::ChangeDirGuard::new(temp.path());
+        crate::command::init::init(crate::command::init::InitArgs::parse_from([
+            "init",
+            "-q",
+            "--initial-branch=main",
+        ]))
+        .await
+        .expect("init repo");
+        crate::internal::config::ConfigKv::set("user.name", "Test", false)
+            .await
+            .expect("set user.name");
+        crate::internal::config::ConfigKv::set("user.email", "test@example.com", false)
+            .await
+            .expect("set user.email");
+
+        let empty_blob_id = Blob::from_content_bytes(Vec::new()).id;
+
+        // 1. Unborn HEAD + staged file: `reset -N` keeps stage-0 empty-blob intent_to_add entry.
+        fs::write(temp.path().join("unborn.txt"), "u\n").expect("write unborn.txt");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::parse_from(["add", "unborn.txt"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("add unborn.txt");
+        execute_safe_with_extra_options(
+            ResetArgs::parse_from(["reset"]),
+            ResetExtraOptions {
+                intent_to_add: true,
+                ..ResetExtraOptions::default()
+            },
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("unborn reset -N");
+        let idx = Index::load(path::index()).expect("load unborn index");
+        let u_entry = idx.get("unborn.txt", 0).expect("unborn.txt ITA entry");
+        assert!(u_entry.flags.intent_to_add, "unborn.txt must be ITA");
+        assert_eq!(u_entry.hash, empty_blob_id);
+
+        // Create initial commit with `base.txt`.
+        fs::write(temp.path().join("base.txt"), "base\n").expect("write base.txt");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::parse_from(["add", "base.txt"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("add base.txt");
+        crate::command::commit::execute_safe(
+            crate::command::commit::CommitArgs::try_parse_from([
+                "commit",
+                "-m",
+                "base",
+                "--no-verify",
+            ])
+            .expect("parse commit args"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("commit base");
+
+        // 2. Mode rejections: `-N` with `--soft`, `--hard`, `--merge`, `--keep` -> exit 128.
+        for flag in ["--soft", "--hard", "--merge", "--keep"] {
+            let err = execute_safe_with_extra_options(
+                ResetArgs::parse_from(["reset", flag, "HEAD"]),
+                ResetExtraOptions {
+                    intent_to_add: true,
+                    ..ResetExtraOptions::default()
+                },
+                &OutputConfig::default(),
+            )
+            .await
+            .expect_err("reset -N with non-mixed mode must fail");
+            assert_eq!(err.exit_code(), 128, "flag {flag} must exit 128");
+            assert!(
+                err.message().contains("the option '-N' requires '--mixed'"),
+                "unexpected message for {flag}: {}",
+                err.message()
+            );
+        }
+
+        // 3. Mixed whole-tree `reset -N HEAD` records newly staged file as intent_to_add.
+        fs::write(temp.path().join("added.txt"), "new content\n").expect("write added.txt");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::parse_from(["add", "added.txt"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("add added.txt");
+        execute_safe_with_extra_options(
+            ResetArgs::parse_from(["reset", "HEAD"]),
+            ResetExtraOptions {
+                intent_to_add: true,
+                ..ResetExtraOptions::default()
+            },
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("reset -N HEAD");
+        let idx = Index::load(path::index()).expect("load index after mixed reset -N");
+        let a_entry = idx.get("added.txt", 0).expect("added.txt ITA entry");
+        assert!(a_entry.flags.intent_to_add);
+        assert_eq!(a_entry.hash, empty_blob_id);
+        let b_entry = idx.get("base.txt", 0).expect("base.txt preserved");
+        assert!(!b_entry.flags.intent_to_add);
+
+        // 4. Pathspec `reset -N HEAD -- added2.txt` records removed path as intent_to_add.
+        fs::write(temp.path().join("added2.txt"), "second\n").expect("write added2.txt");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::parse_from(["add", "added2.txt"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("add added2.txt");
+        execute_safe_with_extra_options(
+            ResetArgs::parse_from([
+                "reset",
+                "HEAD",
+                "--__libra-reset-pathspec-separator",
+                "--",
+                "added2.txt",
+            ]),
+            ResetExtraOptions {
+                intent_to_add: true,
+                ..ResetExtraOptions::default()
+            },
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("pathspec reset -N");
+        let idx = Index::load(path::index()).expect("load index after pathspec reset -N");
+        let a2_entry = idx.get("added2.txt", 0).expect("added2.txt ITA entry");
+        assert!(a2_entry.flags.intent_to_add);
+        assert_eq!(a2_entry.hash, empty_blob_id);
+    }
+
+    /// GAW-02 (#536 / DEFER-RS-05): verify `-U`/`--unified` &
+    /// `--inter-hunk-context` reject non-`-p` invocations with exit 128 and
+    /// forward context/inter-hunk settings into patch hunk generation.
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn gaw02_patch_unified_and_inter_hunk_context_forwarding_and_validation() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = crate::utils::test::ChangeDirGuard::new(temp.path());
+        crate::command::init::init(crate::command::init::InitArgs::parse_from([
+            "init",
+            "-q",
+            "--initial-branch=main",
+        ]))
+        .await
+        .expect("init repo");
+
+        // 1. `--unified` and `--inter-hunk-context` require `--patch` (exit 128).
+        let u_err = execute_safe_with_extra_options(
+            ResetArgs::parse_from(["reset", "HEAD"]),
+            ResetExtraOptions {
+                unified: Some(1),
+                ..ResetExtraOptions::default()
+            },
+            &OutputConfig::default(),
+        )
+        .await
+        .expect_err("-U without -p must fail");
+        assert_eq!(u_err.exit_code(), 128);
+        assert!(
+            u_err
+                .message()
+                .contains("the option '--unified' requires '--patch'"),
+            "unexpected -U error: {}",
+            u_err.message()
+        );
+
+        let ihc_err = execute_safe_with_extra_options(
+            ResetArgs::parse_from(["reset", "HEAD"]),
+            ResetExtraOptions {
+                inter_hunk_context: Some(2),
+                ..ResetExtraOptions::default()
+            },
+            &OutputConfig::default(),
+        )
+        .await
+        .expect_err("--inter-hunk-context without -p must fail");
+        assert_eq!(ihc_err.exit_code(), 128);
+        assert!(
+            ihc_err
+                .message()
+                .contains("the option '--inter-hunk-context' requires '--patch'"),
+            "unexpected --inter-hunk-context error: {}",
+            ihc_err.message()
+        );
+
+        // 2. Verify hunk generation forwards both `unified` and `inter_hunk_context`.
+        let old_blob = Blob::from_content("L1\nL2\nL3\nL4\nL5\nL6\nL7\n");
+        let new_blob = Blob::from_content("L1-mod\nL2\nL3\nL4\nL5\nL6\nL7-mod\n");
+        old_blob.try_save().expect("save old_blob");
+        new_blob.try_save().expect("save new_blob");
+        let old_entry =
+            IndexEntry::new_from_blob("f.txt".to_string(), old_blob.id, old_blob.data.len() as u32);
+        let new_entry =
+            IndexEntry::new_from_blob("f.txt".to_string(), new_blob.id, new_blob.data.len() as u32);
+
+        // With -U1 and inter_hunk_context=0: two separate hunks (5 untouched lines between L1 and L7).
+        let split =
+            build_reset_patch_candidate("f.txt", Some(&new_entry), Some(&old_entry), true, 1, 0)
+                .expect("build split candidate")
+                .expect("split candidate present");
+        assert_eq!(
+            split.file.hunks.len(),
+            2,
+            "expected 2 hunks with -U1 --inter-hunk-context=0"
+        );
+
+        // With -U1 and inter_hunk_context=3: merged into 1 single hunk.
+        let merged =
+            build_reset_patch_candidate("f.txt", Some(&new_entry), Some(&old_entry), true, 1, 3)
+                .expect("build merged candidate")
+                .expect("merged candidate present");
+        assert_eq!(
+            merged.file.hunks.len(),
+            1,
+            "expected 1 merged hunk with -U1 --inter-hunk-context=3"
+        );
+    }
+
+    /// GAW-02 (#536 / DEFER-RS-05): verify `--[no-]recurse-submodules` and
+    /// `submodule.recurse` config resolution across SQLite & Redb.
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn gaw02_recurse_submodules_option_and_config_validation() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = crate::utils::test::ChangeDirGuard::new(temp.path());
+        crate::command::init::init(crate::command::init::InitArgs::parse_from([
+            "init",
+            "-q",
+            "--initial-branch=main",
+        ]))
+        .await
+        .expect("init repo");
+        crate::internal::config::ConfigKv::set("user.name", "Test", false)
+            .await
+            .expect("set user.name");
+        crate::internal::config::ConfigKv::set("user.email", "test@example.com", false)
+            .await
+            .expect("set user.email");
+        fs::write(temp.path().join("a.txt"), "a\n").expect("write a.txt");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::parse_from(["add", "a.txt"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("add a.txt");
+        crate::command::commit::execute_safe(
+            crate::command::commit::CommitArgs::try_parse_from([
+                "commit",
+                "-m",
+                "init",
+                "--no-verify",
+            ])
+            .expect("parse commit args"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("commit init");
+
+        // Explicit --recurse-submodules and --no-recurse-submodules succeed cleanly.
+        for val in [Some(true), Some(false)] {
+            execute_safe_with_extra_options(
+                ResetArgs::parse_from(["reset", "--hard", "HEAD"]),
+                ResetExtraOptions {
+                    recurse_submodules: val,
+                    ..ResetExtraOptions::default()
+                },
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("reset with recurse_submodules flag");
+        }
+
+        // Invalid `submodule.recurse` config fails cleanly with exit 128 when flag is unset,
+        // while explicit `--no-recurse-submodules` overrides config.
+        crate::internal::config::ConfigKv::set("submodule.recurse", "notabool", false)
+            .await
+            .expect("set invalid submodule.recurse");
+        let cfg_err = execute_safe_with_extra_options(
+            ResetArgs::parse_from(["reset", "HEAD"]),
+            ResetExtraOptions::default(),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect_err("invalid submodule.recurse must fail");
+        assert_eq!(cfg_err.exit_code(), 128);
+        execute_safe_with_extra_options(
+            ResetArgs::parse_from(["reset", "HEAD"]),
+            ResetExtraOptions {
+                recurse_submodules: Some(false),
+                ..ResetExtraOptions::default()
+            },
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("explicit --no-recurse-submodules overrides invalid config");
+    }
+
+    /// GAW-02 (#536): verify in-process active Libra submodule recursion on
+    /// `reset --hard --recurse-submodules` (works on both SQLite and pure Redb).
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn gaw02_recurse_submodules_updates_active_libra_submodule_both_backends() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent_dir = temp.path().to_path_buf();
+        let sub_dir = parent_dir.join("sub");
+
+        // Initialize parent repo with an initial commit.
+        let _guard = crate::utils::test::ChangeDirGuard::new(&parent_dir);
+        crate::command::init::init(crate::command::init::InitArgs::parse_from([
+            "init",
+            "-q",
+            "--initial-branch=main",
+        ]))
+        .await
+        .expect("init parent");
+        crate::internal::config::ConfigKv::set("user.name", "Test", false)
+            .await
+            .expect("parent user.name");
+        crate::internal::config::ConfigKv::set("user.email", "test@example.com", false)
+            .await
+            .expect("parent user.email");
+        fs::write(parent_dir.join("root.txt"), "root\n").expect("write root.txt");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::parse_from(["add", "root.txt"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("add root.txt");
+        crate::command::commit::execute_safe(
+            crate::command::commit::CommitArgs::try_parse_from([
+                "commit",
+                "-m",
+                "base",
+                "--no-verify",
+            ])
+            .expect("parse commit"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("commit base");
+
+        // Initialize active Libra submodule in `sub/` with commits C1 and C2.
+        fs::create_dir_all(&sub_dir).expect("create sub dir");
+        let (c1, c2) = {
+            let _sub_guard = crate::utils::test::ChangeDirGuard::new(&sub_dir);
+            crate::command::init::init(crate::command::init::InitArgs::parse_from([
+                "init",
+                "-q",
+                "--initial-branch=main",
+            ]))
+            .await
+            .expect("init sub");
+            crate::internal::config::ConfigKv::set("user.name", "Sub", false)
+                .await
+                .expect("sub user.name");
+            crate::internal::config::ConfigKv::set("user.email", "sub@example.com", false)
+                .await
+                .expect("sub user.email");
+            fs::write(sub_dir.join("s.txt"), "v1\n").expect("write v1");
+            crate::command::add::execute_safe(
+                crate::command::add::AddArgs::parse_from(["add", "s.txt"]),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("add v1");
+            crate::command::commit::execute_safe(
+                crate::command::commit::CommitArgs::try_parse_from([
+                    "commit",
+                    "-m",
+                    "c1",
+                    "--no-verify",
+                ])
+                .expect("parse c1"),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("commit c1");
+            let c1 = Head::current_commit().await.expect("c1 head");
+
+            fs::write(sub_dir.join("s.txt"), "v2\n").expect("write v2");
+            crate::command::add::execute_safe(
+                crate::command::add::AddArgs::parse_from(["add", "s.txt"]),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("add v2");
+            crate::command::commit::execute_safe(
+                crate::command::commit::CommitArgs::try_parse_from([
+                    "commit",
+                    "-m",
+                    "c2",
+                    "--no-verify",
+                ])
+                .expect("parse c2"),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("commit c2");
+            let c2 = Head::current_commit().await.expect("c2 head");
+            (c1, c2)
+        };
+
+        // Stage gitlink C1 -> commit P1; stage gitlink C2 -> commit P2.
+        let stage_gitlink = |oid: ObjectHash| {
+            let index_path = path::index();
+            let mut idx = Index::load(&index_path).expect("load parent index");
+            let mut entry = IndexEntry::new_from_blob("sub".to_string(), oid, 0);
+            entry.mode = 0o160000;
+            idx.add(entry);
+            idx.save(&index_path).expect("save parent index");
+        };
+        stage_gitlink(c1);
+        crate::command::commit::execute_safe(
+            crate::command::commit::CommitArgs::try_parse_from([
+                "commit",
+                "-m",
+                "P1",
+                "--no-verify",
+            ])
+            .expect("parse P1"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("commit P1");
+        let p1 = Head::current_commit().await.expect("P1 head");
+
+        stage_gitlink(c2);
+        crate::command::commit::execute_safe(
+            crate::command::commit::CommitArgs::try_parse_from([
+                "commit",
+                "-m",
+                "P2",
+                "--no-verify",
+            ])
+            .expect("parse P2"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("commit P2");
+        let p2 = Head::current_commit().await.expect("P2 head");
+
+        // `reset --hard --recurse-submodules P1` resets both parent and active submodule on Linux,
+        // and fails closed on non-Linux platforms where handle-anchored storage recursion is unsupported.
+        #[cfg(target_os = "linux")]
+        {
+            execute_safe_with_extra_options(
+                ResetArgs::parse_from(["reset", "--hard", &p1.to_string()]),
+                ResetExtraOptions {
+                    recurse_submodules: Some(true),
+                    ..ResetExtraOptions::default()
+                },
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("reset --hard --recurse-submodules P1");
+            assert_eq!(Head::current_commit().await, Some(p1));
+            assert_eq!(
+                fs::read_to_string(sub_dir.join("s.txt")).expect("read sub s.txt"),
+                "v1\n"
+            );
+            {
+                let _sub_guard = crate::utils::test::ChangeDirGuard::new(&sub_dir);
+                assert!(matches!(Head::current().await, Head::Detached(oid) if oid == c1));
+                let sub_main = Branch::find_branch_result("main", None)
+                    .await
+                    .expect("find sub main")
+                    .expect("sub main exists");
+                assert_eq!(sub_main.commit, c2);
+            }
+
+            // `reset --hard --no-recurse-submodules P2` moves parent only, leaving sub at C1.
+            execute_safe_with_extra_options(
+                ResetArgs::parse_from(["reset", "--hard", &p2.to_string()]),
+                ResetExtraOptions {
+                    recurse_submodules: Some(false),
+                    ..ResetExtraOptions::default()
+                },
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("reset --hard --no-recurse-submodules P2");
+            assert_eq!(Head::current_commit().await, Some(p2));
+            assert_eq!(
+                fs::read_to_string(sub_dir.join("s.txt")).expect("read sub s.txt"),
+                "v1\n"
+            );
+            {
+                let _sub_guard = crate::utils::test::ChangeDirGuard::new(&sub_dir);
+                assert!(matches!(Head::current().await, Head::Detached(oid) if oid == c1));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let err = execute_safe_with_extra_options(
+                ResetArgs::parse_from(["reset", "--hard", &p1.to_string()]),
+                ResetExtraOptions {
+                    recurse_submodules: Some(true),
+                    ..ResetExtraOptions::default()
+                },
+                &OutputConfig::default(),
+            )
+            .await
+            .expect_err("non-Linux active submodule recursion must fail closed");
+            assert!(
+                err.to_string()
+                    .contains("handle-anchored submodule storage recursion is not supported"),
+                "unexpected non-Linux error: {err}"
+            );
+            assert_eq!(Head::current_commit().await, Some(p2));
+            let _ = (c1, c2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gaw02_pinned_submodule_opener_rejects_symlinks_and_pins_inode() {
+        use std::os::fd::AsRawFd;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent_dir = temp.path().join("parent");
+        let parent_storage = parent_dir.join(util::ROOT_DIR);
+        let outside_dir = temp.path().join("outside");
+        let outside_libra = temp.path().join("outside_libra");
+        fs::create_dir_all(parent_dir.join("nested/sub")).expect("create nested/sub");
+        fs::create_dir_all(&parent_storage).expect("create parent .libra");
+        fs::create_dir_all(outside_dir.join("child")).expect("create outside/child");
+        fs::create_dir_all(&outside_libra).expect("create outside_libra");
+
+        // 1. Pinned opener resolves genuine nested directories and keeps the
+        //    descriptor pinned to the original inode even if the path is swapped
+        //    to a symlink afterward (preventing TOCTOU symlink redirection).
+        let pinned = open_submodule_dir_pinned(
+            &parent_dir,
+            Path::new("nested/sub"),
+            Path::new("nested/sub"),
+        )
+        .expect("open genuine nested submodule")
+        .expect("nested/sub exists");
+        let outside_identity = stat_dir_identity(&outside_dir, false).expect("stat outside");
+        assert_ne!(pinned.identity, pinned.parent_identity);
+        assert_ne!(pinned.identity, outside_identity);
+
+        fs::rename(parent_dir.join("nested/sub"), parent_dir.join("moved_sub"))
+            .expect("move real sub");
+        std::os::unix::fs::symlink(&outside_dir, parent_dir.join("nested/sub"))
+            .expect("swap sub with symlink");
+        let pinned_after_swap =
+            fstat_dir_identity(pinned.fd.as_raw_fd()).expect("fstat pinned fd after swap");
+        assert_eq!(
+            pinned_after_swap, pinned.identity,
+            "pinned fd must remain bound to the verified inode after path swap"
+        );
+        assert_ne!(
+            pinned_after_swap, outside_identity,
+            "pinned fd must never follow the swapped symlink target"
+        );
+        drop(pinned);
+
+        // 2. Final component symlink is rejected.
+        let final_link_err = open_submodule_dir_pinned(
+            &parent_dir,
+            Path::new("nested/sub"),
+            Path::new("nested/sub"),
+        )
+        .err()
+        .expect("symlink final component must fail");
+        assert!(
+            matches!(
+                &final_link_err,
+                ResetError::Submodule { detail, .. } if detail.contains("symlink")
+            ),
+            "expected symlink refusal for final component, got {final_link_err:?}"
+        );
+
+        // 3. Intermediate symlink component along the submodule path is rejected.
+        std::os::unix::fs::symlink(&outside_dir, parent_dir.join("link_parent"))
+            .expect("create intermediate symlink");
+        let mid_link_err = open_submodule_dir_pinned(
+            &parent_dir,
+            Path::new("link_parent/child"),
+            Path::new("link_parent/child"),
+        )
+        .err()
+        .expect("symlink intermediate component must fail");
+        assert!(
+            matches!(
+                &mid_link_err,
+                ResetError::Submodule { detail, .. } if detail.contains("symlink")
+            ),
+            "expected symlink refusal for intermediate component, got {mid_link_err:?}"
+        );
+
+        // 4. Symlinked `.libra` inside a real submodule directory is rejected.
+        let sym_libra_sub = parent_dir.join("sym_libra_sub");
+        fs::create_dir_all(&sym_libra_sub).expect("create sym_libra_sub");
+        std::os::unix::fs::symlink(&outside_libra, sym_libra_sub.join(util::ROOT_DIR))
+            .expect("symlink .libra");
+        let libra_link_err = classify_submodule_dir(
+            &parent_dir,
+            &parent_storage,
+            Path::new("sym_libra_sub"),
+            Path::new("sym_libra_sub"),
+        )
+        .err()
+        .expect("symlinked .libra must fail");
+        assert!(
+            matches!(
+                &libra_link_err,
+                ResetError::Submodule { detail, .. } if detail.contains("symlink")
+            ),
+            "expected symlink refusal for .libra, got {libra_link_err:?}"
+        );
+
+        // 5. Non-directory component is rejected.
+        fs::write(parent_dir.join("not_a_dir"), b"file\n").expect("write regular file");
+        let file_err =
+            open_submodule_dir_pinned(&parent_dir, Path::new("not_a_dir"), Path::new("not_a_dir"))
+                .err()
+                .expect("regular file component must fail");
+        assert!(
+            matches!(
+                &file_err,
+                ResetError::Submodule { detail, .. } if detail.contains("not a directory")
+            ),
+            "expected not-a-directory refusal, got {file_err:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gaw02_verify_pinned_libra_unchanged_rejects_replaced_or_symlinked_libra() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent_dir = temp.path().join("parent");
+        let parent_storage = parent_dir.join(util::ROOT_DIR);
+        let sub_dir = parent_dir.join("sub");
+        let sub_libra = sub_dir.join(util::ROOT_DIR);
+        let outside_libra = temp.path().join("outside_libra");
+        let moved_libra = temp.path().join("moved_libra");
+
+        fs::create_dir_all(&parent_storage).expect("create parent .libra");
+        fs::create_dir_all(&sub_libra).expect("create sub .libra");
+        fs::create_dir_all(&outside_libra).expect("create outside .libra");
+        fs::write(parent_storage.join(util::DATABASE), b"").expect("parent db marker");
+        fs::write(sub_libra.join(util::DATABASE), b"").expect("sub db marker");
+        fs::write(outside_libra.join(util::DATABASE), b"").expect("outside db marker");
+
+        let (scope, pinned) = match classify_submodule_dir(
+            &parent_dir,
+            &parent_storage,
+            Path::new("sub"),
+            Path::new("sub"),
+        )
+        .expect("classify genuine active submodule")
+        {
+            SubmoduleKind::ActiveLibra { scope, pinned, .. } => (scope, pinned),
+            _ => panic!("expected SubmoduleKind::ActiveLibra"),
+        };
+        let expected_procfs = pinned.pinned_libra_path();
+        assert_eq!(scope.gitdir, expected_procfs);
+        assert_eq!(scope.storage, expected_procfs);
+
+        // 1. Intact pinned `.libra` passes verification.
+        pinned
+            .verify_pinned_libra_unchanged(Path::new("sub"))
+            .expect("unchanged pinned .libra must verify");
+
+        // 2. Replacing `.libra` with a symlink to outside storage fails closed.
+        fs::rename(&sub_libra, &moved_libra).expect("move original .libra");
+        std::os::unix::fs::symlink(&outside_libra, &sub_libra).expect("symlink .libra -> outside");
+        let sym_err = pinned
+            .verify_pinned_libra_unchanged(Path::new("sub"))
+            .expect_err("symlinked .libra after pinning must fail closed");
+        assert!(
+            matches!(
+                &sym_err,
+                ResetError::Submodule { detail, .. } if detail.contains("symlink")
+            ),
+            "expected symlink refusal, got {sym_err:?}"
+        );
+
+        // 3. Replacing `.libra` with a symlink pointing at parent storage fails closed.
+        fs::remove_file(&sub_libra).expect("remove outside symlink");
+        std::os::unix::fs::symlink(&parent_storage, &sub_libra).expect("symlink .libra -> parent");
+        let parent_sym_err = pinned
+            .verify_pinned_libra_unchanged(Path::new("sub"))
+            .expect_err("symlinked .libra -> parent storage must fail closed");
+        assert!(
+            matches!(
+                &parent_sym_err,
+                ResetError::Submodule { detail, .. } if detail.contains("symlink")
+            ),
+            "expected symlink refusal for parent storage alias, got {parent_sym_err:?}"
+        );
+
+        // 4. Replacing `.libra` with a brand-new directory fails closed (inode cannot be
+        //    recycled while `pinned.libra_fd` stays open).
+        fs::remove_file(&sub_libra).expect("remove parent symlink");
+        fs::create_dir_all(&sub_libra).expect("create replacement .libra dir");
+        fs::write(sub_libra.join(util::DATABASE), b"").expect("replacement db marker");
+        let dir_swap_err = pinned
+            .verify_pinned_libra_unchanged(Path::new("sub"))
+            .expect_err("swapped .libra directory must fail closed");
+        assert!(
+            matches!(
+                &dir_swap_err,
+                ResetError::Submodule { detail, .. } if detail.contains("identity changed")
+            ),
+            "expected identity-changed refusal, got {dir_swap_err:?}"
+        );
+
+        // 5. Restoring the exact original `.libra` inode passes again.
+        fs::remove_dir_all(&sub_libra).expect("remove replacement .libra");
+        fs::rename(&moved_libra, &sub_libra).expect("restore original .libra");
+        pinned
+            .verify_pinned_libra_unchanged(Path::new("sub"))
+            .expect("restored original .libra inode must verify");
+    }
+
+    /// GAW-02 (#1): verify on Linux (for both SQLite and pure-Redb) that once a
+    /// submodule `.libra` is pinned via `libra_fd`, `/proc/self/fd/<libra_fd>` +
+    /// `openat(libra_fd, "index")` remain strictly bound to the original inode
+    /// even if `<sub_dir>/.libra` is renamed aside and replaced with a symlink
+    /// to another repository's `.libra`, while `verify_pinned_libra_unchanged`
+    /// still fails closed on the swap.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn gaw02_pinned_submodule_procfs_fd_isolation_after_libra_swap() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent_dir = temp.path().join("parent");
+        let sub_dir = parent_dir.join("sub");
+        let outside_dir = temp.path().join("outside");
+        let moved_libra = temp.path().join("moved_sub_libra");
+        fs::create_dir_all(&parent_dir).expect("create parent dir");
+        fs::create_dir_all(&sub_dir).expect("create sub dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+        // Initialize parent repo.
+        let _parent_guard = crate::utils::test::ChangeDirGuard::new(&parent_dir);
+        crate::command::init::init(crate::command::init::InitArgs::parse_from([
+            "init",
+            "-q",
+            "--initial-branch=main",
+        ]))
+        .await
+        .expect("init parent");
+
+        // Initialize submodule repo with commits C1 and C2.
+        let (c1, c2) = {
+            let _sub_guard = crate::utils::test::ChangeDirGuard::new(&sub_dir);
+            crate::command::init::init(crate::command::init::InitArgs::parse_from([
+                "init",
+                "-q",
+                "--initial-branch=main",
+            ]))
+            .await
+            .expect("init sub");
+            crate::internal::config::ConfigKv::set("user.name", "Sub", false)
+                .await
+                .expect("sub user.name");
+            crate::internal::config::ConfigKv::set("user.email", "sub@example.com", false)
+                .await
+                .expect("sub user.email");
+            fs::write(sub_dir.join("s.txt"), "sub-v1\n").expect("write sub v1");
+            crate::command::add::execute_safe(
+                crate::command::add::AddArgs::parse_from(["add", "s.txt"]),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("add sub v1");
+            crate::command::commit::execute_safe(
+                crate::command::commit::CommitArgs::try_parse_from([
+                    "commit",
+                    "-m",
+                    "c1",
+                    "--no-verify",
+                ])
+                .expect("parse c1"),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("commit c1");
+            let c1 = Head::current_commit().await.expect("c1 head");
+
+            fs::write(sub_dir.join("s.txt"), "sub-v2\n").expect("write sub v2");
+            crate::command::add::execute_safe(
+                crate::command::add::AddArgs::parse_from(["add", "s.txt"]),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("add sub v2");
+            crate::command::commit::execute_safe(
+                crate::command::commit::CommitArgs::try_parse_from([
+                    "commit",
+                    "-m",
+                    "c2",
+                    "--no-verify",
+                ])
+                .expect("parse c2"),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("commit c2");
+            let c2 = Head::current_commit().await.expect("c2 head");
+            (c1, c2)
+        };
+
+        // Initialize an unrelated outside repo whose `.libra` an attacker attempts
+        // to redirect submodule I/O into via a concurrent symlink swap.
+        let outside_head = {
+            let _out_guard = crate::utils::test::ChangeDirGuard::new(&outside_dir);
+            crate::command::init::init(crate::command::init::InitArgs::parse_from([
+                "init",
+                "-q",
+                "--initial-branch=main",
+            ]))
+            .await
+            .expect("init outside");
+            crate::internal::config::ConfigKv::set("user.name", "Out", false)
+                .await
+                .expect("outside user.name");
+            crate::internal::config::ConfigKv::set("user.email", "out@example.com", false)
+                .await
+                .expect("outside user.email");
+            fs::write(outside_dir.join("outside.txt"), "do-not-touch\n")
+                .expect("write outside.txt");
+            crate::command::add::execute_safe(
+                crate::command::add::AddArgs::parse_from(["add", "outside.txt"]),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("add outside.txt");
+            crate::command::commit::execute_safe(
+                crate::command::commit::CommitArgs::try_parse_from([
+                    "commit",
+                    "-m",
+                    "outside",
+                    "--no-verify",
+                ])
+                .expect("parse outside commit"),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("commit outside");
+            Head::current_commit().await.expect("outside head")
+        };
+
+        let outside_libra = outside_dir.join(util::ROOT_DIR);
+        let outside_index_before =
+            fs::read(outside_libra.join("index")).expect("read outside index before");
+
+        // Pin `sub/` before the attacker swaps `sub/.libra`.
+        let parent_storage = parent_dir.join(util::ROOT_DIR);
+        let (scope, pinned) = match classify_submodule_dir(
+            &parent_dir,
+            &parent_storage,
+            Path::new("sub"),
+            Path::new("sub"),
+        )
+        .expect("classify active submodule")
+        {
+            SubmoduleKind::ActiveLibra { scope, pinned, .. } => (scope, pinned),
+            _ => panic!("expected SubmoduleKind::ActiveLibra"),
+        };
+        let procfs_libra = pinned.pinned_libra_path();
+        assert_eq!(scope.gitdir, procfs_libra);
+        assert_eq!(scope.storage, procfs_libra);
+
+        // Simulate concurrent attacker swap: move real `sub/.libra` aside and replace
+        // it with a symlink pointing to `outside/.libra`.
+        let sub_libra = sub_dir.join(util::ROOT_DIR);
+        fs::rename(&sub_libra, &moved_libra).expect("move real sub .libra");
+        std::os::unix::fs::symlink(&outside_libra, &sub_libra)
+            .expect("symlink sub .libra -> outside .libra");
+
+        // 1. Explicit verification catches the swap fail-closed.
+        let verify_err = pinned
+            .verify_pinned_libra_unchanged(Path::new("sub"))
+            .expect_err("verify_pinned_libra_unchanged must fail closed on swapped .libra");
+        assert!(
+            matches!(
+                &verify_err,
+                ResetError::Submodule { detail, .. } if detail.contains("symlink")
+            ),
+            "expected symlink refusal, got {verify_err:?}"
+        );
+        let guard_err =
+            SubmoduleDirGuard::enter_pinned(Arc::clone(&pinned), &parent_dir, Path::new("sub"))
+                .err()
+                .expect("SubmoduleDirGuard::enter_pinned must fail closed on swapped .libra");
+        assert!(
+            matches!(
+                &guard_err,
+                ResetError::Submodule { detail, .. } if detail.contains("symlink")
+            ),
+            "expected guard symlink refusal, got {guard_err:?}"
+        );
+
+        // 2. Even across an unobservable race window (without calling verify),
+        //    `openat(libra_fd, "index")` and `/proc/self/fd/<libra_fd>` keep every
+        //    index read/write, object read, and SQLite/Redb ref read/write strictly
+        //    bound to the original pinned directory inode (`moved_libra`), NEVER
+        //    touching the swapped `outside/.libra`.
+        pinned.evict_db_conn_cache().await;
+        let pinned_inner = Arc::clone(&pinned);
+        let published_blob = Blob::from_content("pinned-only-entry\n");
+        let published_blob_id = published_blob.id;
+        let published_blob_len = published_blob.data.len() as u32;
+        crate::internal::worktree_scope::with_request_scope(Some((*scope).clone()), async move {
+            let loaded_index = pinned_inner
+                .load_index_or_empty()
+                .expect("openat index read must stay on original pinned .libra");
+            assert!(
+                loaded_index.get("s.txt", 0).is_some(),
+                "pinned openat index read must see original submodule index"
+            );
+            assert!(
+                loaded_index.get("outside.txt", 0).is_none(),
+                "pinned openat index read must never observe swapped outside index"
+            );
+
+            let head_before = current_head_commit_for_request_scope()
+                .await
+                .expect("read pinned HEAD commit");
+            assert_eq!(
+                head_before,
+                Some(c2),
+                "pinned storage HEAD read must see original submodule HEAD c2, not outside HEAD"
+            );
+
+            let mut replacement_index = Index::new();
+            replacement_index.add(IndexEntry::new_from_blob(
+                "pinned_only.txt".to_string(),
+                published_blob_id,
+                published_blob_len,
+            ));
+            let index_path = path::index();
+            assert_eq!(index_path, pinned_inner.pinned_libra_path().join("index"));
+            crate::utils::index_tx::publish(&replacement_index, &index_path)
+                .expect("index_tx::publish via /proc/self/fd/<libra_fd> must succeed");
+
+            detach_submodule_head_with_reflog(head_before, c1)
+                .await
+                .expect("detach HEAD via /proc/self/fd/<libra_fd> must succeed");
+
+            let head_after = current_head_commit_for_request_scope()
+                .await
+                .expect("re-read pinned HEAD after detach");
+            assert_eq!(head_after, Some(c1));
+        })
+        .await;
+        pinned.evict_db_conn_cache().await;
+        drop(pinned);
+
+        // Verify swapped `outside/.libra` was NEVER touched (index bytes + HEAD unchanged).
+        let outside_index_after =
+            fs::read(outside_libra.join("index")).expect("read outside index after");
+        assert_eq!(
+            outside_index_after, outside_index_before,
+            "swapped outside/.libra/index must remain byte-for-byte untouched"
+        );
+        {
+            let _out_guard = crate::utils::test::ChangeDirGuard::new(&outside_dir);
+            assert_eq!(
+                Head::current_commit().await,
+                Some(outside_head),
+                "swapped outside repository HEAD must remain untouched"
+            );
+        }
+
+        // Restore `moved_libra` back into `sub/.libra` and confirm the writes landed
+        // exclusively in the original pinned submodule storage.
+        fs::remove_file(&sub_libra).expect("remove attacker symlink");
+        fs::rename(&moved_libra, &sub_libra).expect("restore original sub .libra");
+        let restored_index =
+            load_existing_index_or_empty(&sub_libra.join("index")).expect("load restored index");
+        assert!(
+            restored_index.get("pinned_only.txt", 0).is_some(),
+            "published index entry must have landed in the original pinned .libra"
+        );
+        {
+            let _sub_guard = crate::utils::test::ChangeDirGuard::new(&sub_dir);
+            assert!(
+                matches!(Head::current().await, Head::Detached(oid) if oid == c1),
+                "detached HEAD update must have landed in the original pinned .libra"
+            );
+        }
+    }
+
+    #[test]
+    fn gaw02_load_existing_index_or_empty_handles_missing_symlink_dir_and_regular_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // (a) Missing index file -> empty Index.
+        let missing = temp.path().join("missing-index");
+        let empty = load_existing_index_or_empty(&missing).expect("missing index returns empty");
+        assert_eq!(empty.size(), 0);
+
+        // (d) Valid regular index file -> loads entries accurately.
+        let regular = temp.path().join("regular-index");
+        let blob = Blob::from_content("hello index\n");
+        let mut expected = Index::new();
+        expected.add(IndexEntry::new_from_blob(
+            "hello.txt".to_string(),
+            blob.id,
+            blob.data.len() as u32,
+        ));
+        expected.save(&regular).expect("save regular index");
+        let loaded = load_existing_index_or_empty(&regular).expect("load regular index");
+        assert_eq!(loaded.size(), 1);
+        let entry = loaded.get("hello.txt", 0).expect("hello.txt entry");
+        assert_eq!(entry.hash, blob.id);
+
+        // (b) Symlink -> SymlinkIndexUnsupported.
+        #[cfg(unix)]
+        {
+            let symlink_path = temp.path().join("symlink-index");
+            std::os::unix::fs::symlink(&regular, &symlink_path).expect("create index symlink");
+            let sym_err = load_existing_index_or_empty(&symlink_path)
+                .err()
+                .expect("symlink index must be rejected");
+            assert!(
+                matches!(sym_err, ResetError::SymlinkIndexUnsupported),
+                "expected SymlinkIndexUnsupported, got {sym_err:?}"
+            );
+        }
+
+        // (c) Directory -> IndexLoad.
+        let dir_path = temp.path().join("dir-index");
+        fs::create_dir_all(&dir_path).expect("create dir index");
+        let dir_err = load_existing_index_or_empty(&dir_path)
+            .err()
+            .expect("directory index must be rejected");
+        assert!(
+            matches!(
+                &dir_err,
+                ResetError::IndexLoad(detail) if detail.contains("not a regular file")
+            ),
+            "expected IndexLoad(not a regular file), got {dir_err:?}"
+        );
+    }
+
+    #[test]
+    fn gaw02_safe_index_helpers_reject_symlink_and_fifo_without_blocking() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        let missing = temp.path().join("missing-index");
+        assert!(validate_index_path_is_regular_or_missing(&missing).is_ok());
+        let missing_snap = capture_index_snapshot_at(&missing).expect("missing snapshot");
+        assert!(!missing_snap.existed);
+        assert!(missing_snap.bytes.is_empty());
+
+        let regular = temp.path().join("regular-index");
+        let blob = Blob::from_content("safe helper index\n");
+        let mut expected = Index::new();
+        expected.add(IndexEntry::new_from_blob(
+            "a.txt".to_string(),
+            blob.id,
+            blob.data.len() as u32,
+        ));
+        expected.save(&regular).expect("save regular index");
+        let expected_bytes = fs::read(&regular).expect("read regular index");
+        assert!(validate_index_path_is_regular_or_missing(&regular).is_ok());
+        let reg_snap = capture_index_snapshot_at(&regular).expect("regular snapshot");
+        assert!(reg_snap.existed);
+        assert_eq!(reg_snap.bytes, expected_bytes);
+
+        let dir_path = temp.path().join("dir-index");
+        fs::create_dir_all(&dir_path).expect("create dir");
+        for err in [
+            validate_index_path_is_regular_or_missing(&dir_path).expect_err("dir validate"),
+            capture_index_snapshot_at(&dir_path).expect_err("dir snapshot"),
+            load_existing_index_or_empty(&dir_path)
+                .err()
+                .expect("dir load"),
+        ] {
+            assert!(
+                matches!(&err, ResetError::IndexLoad(detail) if detail.contains("not a regular file")),
+                "expected IndexLoad(not a regular file) for dir, got {err:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+            let symlink_valid = temp.path().join("symlink-valid");
+            std::os::unix::fs::symlink(&regular, &symlink_valid).expect("create valid symlink");
+            let symlink_dangling = temp.path().join("symlink-dangling");
+            std::os::unix::fs::symlink(temp.path().join("nonexistent-target"), &symlink_dangling)
+                .expect("create dangling symlink");
+            for sym in [&symlink_valid, &symlink_dangling] {
+                for err in [
+                    validate_index_path_is_regular_or_missing(sym).expect_err("symlink validate"),
+                    capture_index_snapshot_at(sym).expect_err("symlink snapshot"),
+                    load_existing_index_or_empty(sym)
+                        .err()
+                        .expect("symlink load"),
+                ] {
+                    assert!(
+                        matches!(err, ResetError::SymlinkIndexUnsupported),
+                        "expected SymlinkIndexUnsupported for {}, got {err:?}",
+                        sym.display()
+                    );
+                }
+            }
+
+            let fifo_path = temp.path().join("fifo-index");
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("valid CString");
+            // SAFETY: `c_fifo` is NUL-terminated and `mkfifo` creates a FIFO node at that path.
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+            for err in [
+                validate_index_path_is_regular_or_missing(&fifo_path).expect_err("fifo validate"),
+                capture_index_snapshot_at(&fifo_path).expect_err("fifo snapshot"),
+                load_existing_index_or_empty(&fifo_path)
+                    .err()
+                    .expect("fifo load"),
+            ] {
+                assert!(
+                    matches!(&err, ResetError::IndexLoad(detail) if detail.contains("not a regular file")),
+                    "expected IndexLoad(not a regular file) for FIFO, got {err:?}"
+                );
+            }
+        }
+    }
+
+    /// Codex R5 #5: directly invoke `run_reset` (bypassing CLI preflight) across
+    /// mixed, `--hard`, `--merge`, `--keep`, `--soft`, and pathspec reset
+    /// (`reset HEAD -- a.txt`) with symlinked and FIFO `.libra/index` files to
+    /// prove every internal reset index loader fails closed without following
+    /// symlinks or hanging on a FIFO.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn gaw02_run_reset_rejects_symlink_and_fifo_index_across_modes_directly() {
+        use std::{
+            ffi::CString,
+            os::unix::{ffi::OsStrExt, fs::FileTypeExt},
+            time::Duration,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("a.txt", b"v1\n").expect("write a.txt v1");
+        let _commit1 = commit_all_for_reset_test("commit 1").await;
+
+        fs::write("a.txt", b"v2\n").expect("write a.txt v2");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        let index_path = path::index();
+        let original_index_bytes = fs::read(&index_path).expect("read original index");
+
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let external_index = outside.path().join("external.index");
+        fs::write(&external_index, &original_index_bytes).expect("write external index");
+
+        let make_mode_cases = || -> Vec<(&'static str, ResetArgs)> {
+            let mut pathspec_args = ResetArgs::parse_from(["reset", "HEAD"]);
+            pathspec_args.pathspec_separator = true;
+            pathspec_args.pathspecs = vec!["a.txt".to_string()];
+            vec![
+                ("mixed", ResetArgs::parse_from(["reset", "HEAD~1"])),
+                ("hard", ResetArgs::parse_from(["reset", "--hard", "HEAD~1"])),
+                (
+                    "merge",
+                    ResetArgs::parse_from(["reset", "--merge", "HEAD~1"]),
+                ),
+                ("keep", ResetArgs::parse_from(["reset", "--keep", "HEAD~1"])),
+                ("soft", ResetArgs::parse_from(["reset", "--soft", "HEAD~1"])),
+                ("pathspec", pathspec_args),
+            ]
+        };
+
+        // 1. Symlink `.libra/index` -> external valid index.
+        fs::remove_file(&index_path).expect("remove original index");
+        std::os::unix::fs::symlink(&external_index, &index_path).expect("symlink index");
+
+        for (label, args) in make_mode_cases() {
+            let res = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_reset(args, ResetExtraOptions::default(), true),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("mode {label} timed out on symlink index"));
+            let err = res
+                .err()
+                .unwrap_or_else(|| panic!("mode {label} must reject symlink index"));
+            assert!(
+                matches!(err, ResetError::SymlinkIndexUnsupported),
+                "mode {label}: expected SymlinkIndexUnsupported, got {err:?}"
+            );
+            assert_eq!(
+                Head::current_commit().await,
+                Some(commit2),
+                "mode {label}: HEAD must remain unchanged"
+            );
+            assert_eq!(
+                fs::read("a.txt").expect("read a.txt"),
+                b"v2\n",
+                "mode {label}: worktree file must remain unchanged"
+            );
+            assert_eq!(
+                fs::read(&external_index).expect("read external index"),
+                original_index_bytes,
+                "mode {label}: external symlink target must remain untouched"
+            );
+            assert!(
+                fs::symlink_metadata(&index_path)
+                    .expect("index symlink metadata")
+                    .file_type()
+                    .is_symlink(),
+                "mode {label}: symlink .libra/index must not be replaced"
+            );
+        }
+
+        // 2. Dangling symlink `.libra/index`.
+        fs::remove_file(&index_path).expect("remove valid symlink");
+        std::os::unix::fs::symlink(outside.path().join("missing.index"), &index_path)
+            .expect("dangling symlink index");
+        for (label, args) in make_mode_cases() {
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_reset(args, ResetExtraOptions::default(), true),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("mode {label} timed out on dangling symlink"))
+            .err()
+            .unwrap_or_else(|| panic!("mode {label} must reject dangling symlink"));
+            assert!(
+                matches!(err, ResetError::SymlinkIndexUnsupported),
+                "mode {label} (dangling): expected SymlinkIndexUnsupported, got {err:?}"
+            );
+            assert_eq!(Head::current_commit().await, Some(commit2));
+        }
+
+        // 3. FIFO at `.libra/index` -> fails closed immediately without hanging.
+        fs::remove_file(&index_path).expect("remove dangling symlink");
+        let c_index = CString::new(index_path.as_os_str().as_bytes()).expect("valid CString");
+        // SAFETY: `c_index` is NUL-terminated and creates a FIFO at `.libra/index`.
+        let rc = unsafe { libc::mkfifo(c_index.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+        for (label, args) in make_mode_cases() {
+            let res = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_reset(args, ResetExtraOptions::default(), true),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("mode {label} hung on FIFO index"));
+            let err = res
+                .err()
+                .unwrap_or_else(|| panic!("mode {label} must reject FIFO index"));
+            assert!(
+                matches!(&err, ResetError::IndexLoad(detail) if detail.contains("not a regular file")),
+                "mode {label}: expected IndexLoad(not a regular file) for FIFO, got {err:?}"
+            );
+            assert_eq!(
+                Head::current_commit().await,
+                Some(commit2),
+                "mode {label}: HEAD must remain unchanged on FIFO rejection"
+            );
+            assert_eq!(
+                fs::read("a.txt").expect("read a.txt"),
+                b"v2\n",
+                "mode {label}: worktree file must remain unchanged on FIFO rejection"
+            );
+            assert!(
+                fs::symlink_metadata(&index_path)
+                    .expect("fifo metadata")
+                    .file_type()
+                    .is_fifo(),
+                "mode {label}: FIFO .libra/index must remain intact"
+            );
+        }
+    }
+
+    /// Codex R8 P1: a pre-existing `.libra/index.lock` must cause `reset --hard`,
+    /// `reset --mixed`, `reset --merge`, `reset --keep`, and pathspec resets to
+    /// fail closed cleanly without modifying `.libra/index`, `HEAD`, the
+    /// worktree, or deleting the external `.libra/index.lock`. Once removed,
+    /// `reset --hard` must succeed and leave no stale `.libra/index.lock`.
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn codex_r8_p1_reset_respects_git_index_lock_across_modes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("a.txt", b"v1\n").expect("write a.txt v1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+
+        fs::write("a.txt", b"v2\n").expect("write a.txt v2");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        let index_path = path::index();
+        let lock_path = crate::utils::index_tx::git_lock_path(&index_path);
+        let sentinel = b"external-git-index-lock-holder\n";
+
+        let index_before_modes = fs::read(&index_path).expect("read pre-lock index");
+        fs::write(&lock_path, sentinel).expect("create external .libra/index.lock");
+
+        let whole_tree_cases = vec![
+            ("hard", ResetArgs::parse_from(["reset", "--hard", "HEAD~1"])),
+            (
+                "mixed",
+                ResetArgs::parse_from(["reset", "--mixed", "HEAD~1"]),
+            ),
+            (
+                "merge",
+                ResetArgs::parse_from(["reset", "--merge", "HEAD~1"]),
+            ),
+            ("keep", ResetArgs::parse_from(["reset", "--keep", "HEAD~1"])),
+        ];
+
+        for (label, args) in whole_tree_cases {
+            let err = run_reset(args, ResetExtraOptions::default(), true)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("mode {label} must fail closed on existing index.lock"));
+            assert!(
+                matches!(&err, ResetError::IndexSave(msg) if msg.contains("index.lock")),
+                "mode {label}: expected clean IndexSave mentioning index.lock, got {err:?}"
+            );
+            assert_eq!(
+                fs::read(&index_path).expect("read index after lock refusal"),
+                index_before_modes,
+                "mode {label}: .libra/index must remain byte-for-byte unchanged"
+            );
+            assert_eq!(
+                fs::read(&lock_path).expect("read external index.lock"),
+                sentinel,
+                "mode {label}: pre-existing .libra/index.lock must remain intact"
+            );
+            assert_eq!(
+                Head::current_commit().await,
+                Some(commit2),
+                "mode {label}: HEAD must remain unchanged"
+            );
+            assert_eq!(
+                fs::read("a.txt").expect("read a.txt"),
+                b"v2\n",
+                "mode {label}: worktree must remain unchanged"
+            );
+        }
+
+        // Also check pathspec reset (`reset HEAD -- a.txt`) with a staged diff.
+        fs::remove_file(&lock_path).expect("temporarily remove lock to stage a.txt");
+        fs::write("a.txt", b"staged-v3\n").expect("write staged-v3");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::parse_from(["add", "a.txt"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("stage a.txt");
+        let staged_index_bytes = fs::read(&index_path).expect("read staged index");
+        fs::write(&lock_path, sentinel).expect("recreate external .libra/index.lock");
+
+        let mut pathspec_args = ResetArgs::parse_from(["reset", "HEAD"]);
+        pathspec_args.pathspec_separator = true;
+        pathspec_args.pathspecs = vec!["a.txt".to_string()];
+        let pathspec_err = run_reset(pathspec_args, ResetExtraOptions::default(), true)
+            .await
+            .expect_err("pathspec reset must fail closed on existing index.lock");
+        assert!(
+            matches!(&pathspec_err, ResetError::IndexSave(msg) if msg.contains("index.lock")),
+            "pathspec: expected clean IndexSave mentioning index.lock, got {pathspec_err:?}"
+        );
+        assert_eq!(
+            fs::read(&index_path).expect("read staged index after pathspec refusal"),
+            staged_index_bytes,
+            "pathspec: .libra/index must remain byte-for-byte unchanged"
+        );
+        assert_eq!(
+            fs::read(&lock_path).expect("read external index.lock after pathspec"),
+            sentinel,
+            "pathspec: pre-existing .libra/index.lock must remain intact"
+        );
+
+        // Once `.libra/index.lock` is removed, `reset --hard HEAD~1` succeeds
+        // and leaves NO stale `.libra/index.lock` behind.
+        fs::remove_file(&lock_path).expect("remove external .libra/index.lock");
+        execute_safe(
+            ResetArgs::parse_from(["reset", "--hard", "HEAD~1"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("reset --hard HEAD~1 must succeed once index.lock is removed");
+        assert_eq!(Head::current_commit().await, Some(commit1));
+        assert_eq!(fs::read("a.txt").expect("read a.txt after reset"), b"v1\n");
+        assert!(
+            !lock_path.exists(),
+            "successful reset --hard must not leave a stale .libra/index.lock behind"
+        );
+    }
+
+    /// Codex R8 P2 #3:
+    /// (a) While another holder holds `branch-attach.lock`, `reset --hard HEAD`
+    ///     must block until the lock is released rather than racing ahead to
+    ///     mutate the index, worktree, or HEAD.
+    /// (b) If `branch-attach.lock` cannot be acquired (e.g. replaced with a
+    ///     directory), `reset --hard HEAD` must fail closed without mutating
+    ///     the index, worktree, or HEAD.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(cwd, env)]
+    async fn codex_r8_p2_reset_hard_serializes_and_fails_closed_on_branch_attach_lock() {
+        use std::time::Duration;
+
+        struct LockDirCleanup(PathBuf);
+        impl Drop for LockDirCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("a.txt", b"v1\n").expect("write a.txt v1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+
+        // Stage a change and dirty the worktree so `reset --hard HEAD` must
+        // mutate both index and worktree once it acquires the lock.
+        fs::write("a.txt", b"staged-change\n").expect("write staged change");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::parse_from(["add", "a.txt"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("stage a.txt");
+        fs::write("a.txt", b"dirty-worktree\n").expect("write dirty worktree");
+
+        let index_path = path::index();
+        let pre_index_bytes = fs::read(&index_path).expect("read pre-reset index");
+
+        // (a) Deterministic serialization proof: hold `branch-attach.lock`,
+        //     launch `reset --hard HEAD`, confirm it blocks without mutating
+        //     index/worktree/HEAD, then release and verify completion.
+        let held_lock =
+            crate::utils::util::acquire_branch_attach_lock().expect("acquire branch-attach.lock");
+        let reset_task = tokio::spawn(async move {
+            execute_safe(
+                ResetArgs::parse_from(["reset", "--hard", "HEAD"]),
+                &OutputConfig::default(),
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !reset_task.is_finished(),
+            "reset --hard HEAD must block on branch-attach.lock rather than racing ahead"
+        );
+        assert_eq!(
+            fs::read("a.txt").expect("read a.txt while lock held"),
+            b"dirty-worktree\n",
+            "worktree must remain untouched while branch-attach.lock is held"
+        );
+        assert_eq!(
+            fs::read(&index_path).expect("read index while lock held"),
+            pre_index_bytes,
+            "index must remain untouched while branch-attach.lock is held"
+        );
+        assert_eq!(
+            Head::current_commit().await,
+            Some(commit1),
+            "HEAD must remain untouched while branch-attach.lock is held"
+        );
+
+        drop(held_lock);
+        tokio::time::timeout(Duration::from_secs(10), reset_task)
+            .await
+            .expect("reset task timed out after branch-attach.lock release")
+            .expect("join reset task")
+            .expect("reset --hard HEAD must succeed once branch-attach.lock is released");
+
+        assert_eq!(
+            fs::read("a.txt").expect("read a.txt after reset"),
+            b"v1\n",
+            "worktree must be restored to HEAD after lock release"
+        );
+        assert_ne!(
+            fs::read(&index_path).expect("read index after reset"),
+            pre_index_bytes,
+            "index must be reset back to HEAD after lock release"
+        );
+        assert_eq!(Head::current_commit().await, Some(commit1));
+
+        // (b) Fail-closed proof: replace `branch-attach.lock` with a directory
+        //     so acquiring the lock fails, and verify `reset --hard HEAD` fails
+        //     closed without mutating index, worktree, or HEAD.
+        fs::write("a.txt", b"staged-before-lock-dir\n").expect("write staged change #2");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::parse_from(["add", "a.txt"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("stage a.txt #2");
+        fs::write("a.txt", b"dirty-before-lock-dir\n").expect("write dirty worktree #2");
+        let pre_fail_index_bytes = fs::read(&index_path).expect("read pre-fail index");
+
+        let lock_path = util::storage_path().join("branch-attach.lock");
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir_all(&lock_path).expect("replace branch-attach.lock with directory");
+        let _cleanup = LockDirCleanup(lock_path);
+
+        let err = execute_safe(
+            ResetArgs::parse_from(["reset", "--hard", "HEAD"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect_err(
+            "reset --hard HEAD must fail closed when branch-attach.lock cannot be acquired",
+        );
+        assert!(
+            err.message().contains("branch-attach lock"),
+            "expected error mentioning branch-attach lock, got: {}",
+            err.message()
+        );
+        assert_eq!(
+            fs::read("a.txt").expect("read a.txt after lock failure"),
+            b"dirty-before-lock-dir\n",
+            "worktree must remain untouched when branch-attach.lock fails"
+        );
+        assert_eq!(
+            fs::read(&index_path).expect("read index after lock failure"),
+            pre_fail_index_bytes,
+            "index must remain untouched when branch-attach.lock fails"
+        );
+        assert_eq!(
+            Head::current_commit().await,
+            Some(commit1),
+            "HEAD must remain untouched when branch-attach.lock fails"
+        );
+    }
+
+    /// Codex R8 P1 + P2 #3 (Linux pinned submodule):
+    /// 1. Publishing to `/proc/self/fd/<libra_fd>/index` acquires
+    ///    `/proc/self/fd/<libra_fd>/index.lock`, fails closed on a pre-existing
+    ///    submodule `index.lock` without clobbering the index or deleting the
+    ///    lock, and leaves no stale lock on success.
+    /// 2. `PinnedSubmoduleDir::acquire_branch_attach_lock` refuses same-repo
+    ///    `(st_dev, st_ino)` self-recursion immediately without deadlocking.
+    /// 3. `reset --hard --recurse-submodules` blocks on the submodule's own
+    ///    `branch-attach.lock` until released, then completes cleanly.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(cwd, env)]
+    async fn codex_r8_pinned_submodule_index_lock_and_branch_attach_lock_coordination() {
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent_dir = temp.path().to_path_buf();
+        let sub_dir = parent_dir.join("sub");
+
+        let _guard = crate::utils::test::ChangeDirGuard::new(&parent_dir);
+        crate::command::init::init(crate::command::init::InitArgs::parse_from([
+            "init",
+            "-q",
+            "--initial-branch=main",
+        ]))
+        .await
+        .expect("init parent");
+        crate::internal::config::ConfigKv::set("user.name", "Test", false)
+            .await
+            .expect("parent user.name");
+        crate::internal::config::ConfigKv::set("user.email", "test@example.com", false)
+            .await
+            .expect("parent user.email");
+        fs::write(parent_dir.join("root.txt"), "root\n").expect("write root.txt");
+        let _base = commit_all_for_reset_test("base").await;
+
+        fs::create_dir_all(&sub_dir).expect("create sub dir");
+        let (c1, c2) = {
+            let _sub_guard = crate::utils::test::ChangeDirGuard::new(&sub_dir);
+            crate::command::init::init(crate::command::init::InitArgs::parse_from([
+                "init",
+                "-q",
+                "--initial-branch=main",
+            ]))
+            .await
+            .expect("init sub");
+            crate::internal::config::ConfigKv::set("user.name", "Sub", false)
+                .await
+                .expect("sub user.name");
+            crate::internal::config::ConfigKv::set("user.email", "sub@example.com", false)
+                .await
+                .expect("sub user.email");
+            fs::write(sub_dir.join("s.txt"), "v1\n").expect("write s.txt v1");
+            let c1 = commit_all_for_reset_test("c1").await;
+            fs::write(sub_dir.join("s.txt"), "v2\n").expect("write s.txt v2");
+            let c2 = commit_all_for_reset_test("c2").await;
+            (c1, c2)
+        };
+
+        let stage_gitlink = |oid: ObjectHash| {
+            let index_path = path::index();
+            let mut idx = Index::load(&index_path).expect("load parent index");
+            let mut entry = IndexEntry::new_from_blob("sub".to_string(), oid, 0);
+            entry.mode = 0o160000;
+            idx.add(entry);
+            crate::utils::index_tx::publish(&idx, &index_path).expect("publish parent index");
+        };
+        stage_gitlink(c1);
+        crate::command::commit::execute_safe(
+            crate::command::commit::CommitArgs::try_parse_from([
+                "commit",
+                "-m",
+                "P1",
+                "--no-verify",
+            ])
+            .expect("parse P1"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("commit P1");
+        let p1 = Head::current_commit().await.expect("p1");
+
+        stage_gitlink(c2);
+        crate::command::commit::execute_safe(
+            crate::command::commit::CommitArgs::try_parse_from([
+                "commit",
+                "-m",
+                "P2",
+                "--no-verify",
+            ])
+            .expect("parse P2"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("commit P2");
+        let p2 = Head::current_commit().await.expect("p2");
+
+        // 1. Pinned `/proc/self/fd/<libra_fd>/index` respects `<sub_dir>/.libra/index.lock`
+        //    and rejects same-repo `(st_dev, st_ino)` self-recursion without deadlocking.
+        let sub_libra = sub_dir.join(".libra");
+        let sub_index_path = sub_libra.join("index");
+        let sub_index_lock = sub_libra.join("index.lock");
+        let sub_sentinel = b"external-sub-git-lock\n";
+        let sub_index_before = fs::read(&sub_index_path).expect("read sub index before");
+        fs::write(&sub_index_lock, sub_sentinel).expect("create sub index.lock");
+
+        let parent_storage = util::storage_path();
+        let (scope, pinned) = match classify_submodule_dir(
+            &parent_dir,
+            &parent_storage,
+            Path::new("sub"),
+            Path::new("sub"),
+        )
+        .expect("classify submodule")
+        {
+            SubmoduleKind::ActiveLibra { scope, pinned, .. } => (scope, pinned),
+            _ => panic!("expected ActiveLibra submodule"),
+        };
+
+        // Self-recursion guard: passing `pinned.libra_identity` in held set must
+        // refuse immediately instead of attempting to re-lock.
+        let self_held = HashSet::from([pinned.libra_identity]);
+        let self_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            pinned.acquire_branch_attach_lock(Path::new("sub"), &self_held),
+        )
+        .await
+        .expect("self-recursion check must not deadlock")
+        .err()
+        .expect("self-recursion must be rejected");
+        assert!(
+            matches!(&self_err, ResetError::Submodule { detail, .. } if detail.contains("self-recursion")),
+            "expected self-recursion refusal, got {self_err:?}"
+        );
+
+        let pinned_inner = Arc::clone(&pinned);
+        crate::internal::worktree_scope::with_request_scope(Some((*scope).clone()), async move {
+            let pinned_index = path::index();
+            assert_eq!(pinned_index, pinned_inner.pinned_libra_path().join("index"));
+            let err = crate::utils::index_tx::publish(&Index::new(), &pinned_index)
+                .expect_err("pinned index_tx::publish must fail on existing submodule index.lock");
+            assert!(
+                err.to_string().contains("index.lock"),
+                "expected index.lock error, got {err}"
+            );
+        })
+        .await;
+        assert_eq!(
+            fs::read(&sub_index_path).expect("read sub index after refusal"),
+            sub_index_before,
+            "submodule index must remain unchanged when index.lock exists"
+        );
+        assert_eq!(
+            fs::read(&sub_index_lock).expect("read sub index.lock"),
+            sub_sentinel,
+            "external submodule index.lock must remain intact"
+        );
+        drop(pinned);
+        fs::remove_file(&sub_index_lock).expect("remove sub index.lock");
+
+        // 2. While another holder holds `<sub_dir>/.libra/branch-attach.lock`,
+        //    `reset --hard --recurse-submodules P1` must block on the submodule's
+        //    lock before updating `sub/`, and complete cleanly once released.
+        let sub_attach_lock_path = sub_libra.join("branch-attach.lock");
+        let sub_attach_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&sub_attach_lock_path)
+            .expect("open submodule branch-attach.lock");
+        sub_attach_file
+            .lock()
+            .expect("lock submodule branch-attach.lock");
+
+        let p1_str = p1.to_string();
+        let reset_task = tokio::spawn(async move {
+            execute_safe_with_extra_options(
+                ResetArgs::parse_from(["reset", "--hard", &p1_str]),
+                ResetExtraOptions {
+                    recurse_submodules: Some(true),
+                    ..Default::default()
+                },
+                &OutputConfig::default(),
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !reset_task.is_finished(),
+            "recursive reset must wait for submodule branch-attach.lock"
+        );
+        assert_eq!(
+            fs::read_to_string(sub_dir.join("s.txt")).expect("read s.txt while sub locked"),
+            "v2\n",
+            "submodule worktree must not be mutated while submodule branch-attach.lock is held"
+        );
+
+        sub_attach_file
+            .unlock()
+            .expect("unlock submodule branch-attach.lock");
+        drop(sub_attach_file);
+
+        tokio::time::timeout(Duration::from_secs(10), reset_task)
+            .await
+            .expect("recursive reset timed out after submodule lock release")
+            .expect("join recursive reset task")
+            .expect("recursive reset must succeed once submodule branch-attach.lock is released");
+
+        assert_eq!(Head::current_commit().await, Some(p1));
+        assert_ne!(p1, p2);
+        assert_eq!(
+            fs::read_to_string(sub_dir.join("s.txt")).expect("read s.txt after recursive reset"),
+            "v1\n"
+        );
+        assert!(
+            !sub_index_lock.exists(),
+            "successful submodule reset must leave no stale submodule index.lock"
+        );
+        assert!(
+            !parent_storage.join("index.lock").exists(),
+            "successful parent reset must leave no stale parent index.lock"
+        );
+    }
+
+    /// Codex R9 P1: `reset -p` snapshots the index baseline before interactive
+    /// selection and must fail closed under `branch-attach.lock -> IndexTxLock ->
+    /// GitIndexLockGuard` if a concurrent `add` changed the index while the
+    /// prompt was open, preserving the concurrent staged changes.
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn codex_r9_p1_reset_patch_rejects_concurrent_index_change_during_prompt() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("a.txt", b"v1\n").expect("write a.txt v1");
+        let _c1 = commit_all_for_reset_test("commit 1").await;
+
+        fs::write("a.txt", b"v2\n").expect("write a.txt v2");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::parse_from(["add", "a.txt"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("stage a.txt v2");
+
+        let index_path = path::index();
+        let lock_path = crate::utils::index_tx::git_lock_path(&index_path);
+
+        // 1. Capture pre-prompt baseline index + SHA-256.
+        let (mut snapshot_index, baseline_sha) =
+            load_index_and_baseline_sha256_nofollow(&index_path).expect("load patch baseline");
+        assert!(baseline_sha.is_some(), "index must exist");
+
+        // 2. Simulate a concurrent `add` while the interactive patch prompt is open.
+        fs::write("concurrent.txt", b"staged-during-prompt\n").expect("write concurrent.txt");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::parse_from(["add", "concurrent.txt"]),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("concurrent add during prompt");
+        let concurrent_index_bytes = fs::read(&index_path).expect("read concurrent index bytes");
+
+        // 3. Attempting to publish the stale patch snapshot must fail closed and
+        //    preserve the concurrent staged index byte-for-byte.
+        let err = apply_reset_patch_pending_under_lock(
+            &index_path,
+            baseline_sha,
+            &mut snapshot_index,
+            vec![(
+                "a.txt".to_string(),
+                AppliedIndexBlob {
+                    bytes: Some(b"v1\n".to_vec()),
+                    mode: None,
+                },
+            )],
+        )
+        .await
+        .expect_err("stale patch snapshot must be rejected when index changed during prompt");
+        assert!(
+            matches!(&err, ResetError::IndexSave(msg) if msg.contains("concurrent modification")),
+            "expected concurrent modification IndexSave error, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&index_path).expect("read index after refusal"),
+            concurrent_index_bytes,
+            "concurrent staged changes must remain byte-for-byte intact"
+        );
+        assert!(
+            !lock_path.exists(),
+            "refusal must not leave stale .libra/index.lock"
+        );
+
+        // 4. With a fresh matching baseline, patch publication succeeds and cleans up index.lock.
+        let (mut fresh_index, fresh_sha) =
+            load_index_and_baseline_sha256_nofollow(&index_path).expect("load fresh baseline");
+        apply_reset_patch_pending_under_lock(
+            &index_path,
+            fresh_sha,
+            &mut fresh_index,
+            vec![(
+                "a.txt".to_string(),
+                AppliedIndexBlob {
+                    bytes: Some(b"v1\n".to_vec()),
+                    mode: None,
+                },
+            )],
+        )
+        .await
+        .expect("fresh matching baseline must succeed");
+        assert!(
+            !lock_path.exists(),
+            "successful patch apply must leave no stale .libra/index.lock"
+        );
+        let reloaded = load_existing_index_or_empty(&index_path).expect("reload updated index");
+        assert!(
+            reloaded.get("concurrent.txt", 0).is_some(),
+            "concurrent.txt remains staged in fresh apply"
         );
     }
 }

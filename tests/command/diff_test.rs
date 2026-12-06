@@ -6502,7 +6502,8 @@ fn break_rewrites_b_flag() {
         "AC3 stdout must match Git byte-for-byte"
     );
 
-    // AC5, AC6, AC7: explicit thresholds remain LBR-UNSUPPORTED-001
+    // DFP-04 AC1: explicit thresholds (-B50%, -B/70%, --break-rewrites=50%/70%)
+    // are accepted and match Git byte-for-byte; malformed thresholds exit 129.
     for (label, argv) in [
         ("AC5 -B50%", vec!["diff", "-B50%", "--", "a.txt"]),
         ("AC6 -B/70%", vec!["diff", "-B/70%", "--", "a.txt"]),
@@ -6511,18 +6512,21 @@ fn break_rewrites_b_flag() {
             vec!["diff", "--break-rewrites=50%/70%", "--", "a.txt"],
         ),
     ] {
-        let out = diff_p5_run_clean_env(&argv, lp);
-        assert!(
-            out.stdout.is_empty(),
-            "{label} stdout must be empty, got: {}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("LBR-UNSUPPORTED-001"),
-            "{label} stderr must contain LBR-UNSUPPORTED-001, got: {stderr}"
+        let l_out = diff_p5_run_clean_env(&argv, lp);
+        assert_cli_success(&l_out, label);
+        assert!(l_out.stderr.is_empty(), "{label} stderr must be empty");
+        let g_out = diff08_git(gp, &argv);
+        assert!(g_out.status.success(), "git {label}");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "{label} stdout must match Git byte-for-byte"
         );
     }
+
+    let bad_b = diff_p5_run_clean_env(&["diff", "-Babc", "--", "a.txt"], lp);
+    assert_eq!(bad_b.status.code(), Some(129));
+    assert!(bad_b.stdout.is_empty());
 
     assert_eq!(
         diff_p5_readonly_snapshot(lp),
@@ -10541,6 +10545,26 @@ fn diff_p7_git(root: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> std::p
     cmd.output().expect("spawn git")
 }
 
+fn diff_p7_init_pair(lp: &Path, gp: &Path) {
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    assert!(
+        diff_p7_git(gp, &["init", "-q", "-b", "main"], &[])
+            .status
+            .success()
+    );
+    assert!(
+        diff_p7_git(gp, &["config", "user.name", "Tester"], &[])
+            .status
+            .success()
+    );
+    assert!(
+        diff_p7_git(gp, &["config", "user.email", "tester@example.com"], &[])
+            .status
+            .success()
+    );
+}
+
 fn diff_p7_commit_pair(lp: &Path, gp: &Path, msg: &str) {
     assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add");
     assert_cli_success(
@@ -14487,4 +14511,711 @@ fn ws_error_highlight_incomplete_line_t4015() {
         String::from_utf8_lossy(&g_on_chk.stdout),
         "DFP-14 old+new incomplete --check must match Git"
     );
+}
+
+/// DFP-04 AC1-AC4 (TC-1083 / TC-1135 / TC-1185; `t4031-diff-rewrite-binary.sh#4/#5/#6`):
+/// `-B` binary rewrite emits `dissimilarity index` + `GIT binary patch` (`--binary`),
+/// `-\t-\t<file>` + ` rewrite <file>` (`--numstat --summary`), and `Bin` +
+/// `0 insertions(+), 0 deletions(-)` + ` rewrite <file>` (`--stat --summary`),
+/// plus explicit `-B<n>[/<m>]` thresholds.
+#[test]
+fn break_rewrites_binary_and_summary_t4031() {
+    let libra_repo = tempdir().expect("libra t4031");
+    let git_repo = tempdir().expect("git t4031");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    diff_p7_init_pair(lp, gp);
+
+    let old_bin: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+    let new_bin: Vec<u8> = (0u8..=255).rev().cycle().take(1024).collect();
+
+    for root in [lp, gp] {
+        fs::write(root.join("file"), &old_bin).expect("write old bin");
+    }
+    diff_p7_commit_pair(lp, gp, "init bin");
+    for root in [lp, gp] {
+        fs::write(root.join("file"), &new_bin).expect("write new bin");
+    }
+
+    // AC2 (t4031#4 / TC-1185): `diff -B --binary` emits BOTH `dissimilarity index` and `GIT binary patch`.
+    let l_bin = diff_p7_run_libra(&["diff", "-B", "--binary"], lp, &[]);
+    assert_cli_success(&l_bin, "diff -B --binary");
+    let l_bin_s = String::from_utf8_lossy(&l_bin.stdout);
+    assert!(
+        l_bin_s.contains("dissimilarity index 100%\n"),
+        "DFP-04 AC2 missing dissimilarity index:\n{l_bin_s}"
+    );
+    assert!(
+        l_bin_s.contains("GIT binary patch\n"),
+        "DFP-04 AC2 missing GIT binary patch:\n{l_bin_s}"
+    );
+
+    // AC3 (t4031#5 / TC-1083): `diff -B --numstat --summary` matches Git byte-for-byte.
+    let l_num = diff_p7_run_libra(&["diff", "-B", "--numstat", "--summary"], lp, &[]);
+    let g_num = diff_p7_git(gp, &["diff", "-B", "--numstat", "--summary"], &[]);
+    assert_cli_success(&l_num, "diff -B --numstat --summary");
+    assert!(g_num.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_num.stdout),
+        String::from_utf8_lossy(&g_num.stdout),
+        "DFP-04 AC3 --numstat --summary must match Git"
+    );
+
+    // AC4 (t4031#6 / TC-1135): `diff -B --stat --summary` matches Git byte-for-byte.
+    let l_stat = diff_p7_run_libra(&["diff", "-B", "--stat", "--summary"], lp, &[]);
+    let g_stat = diff_p7_git(gp, &["diff", "-B", "--stat", "--summary"], &[]);
+    assert_cli_success(&l_stat, "diff -B --stat --summary");
+    assert!(g_stat.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_stat.stdout),
+        String::from_utf8_lossy(&g_stat.stdout),
+        "DFP-04 AC4 --stat --summary must match Git"
+    );
+
+    // AC1: partial binary rewrite controlled by explicit `-B/40%` vs `-B/60%` and `--raw`.
+    let mut partial_bin = old_bin[..512].to_vec();
+    partial_bin.extend_from_slice(&new_bin[..512]);
+    for root in [lp, gp] {
+        fs::write(root.join("file"), &partial_bin).expect("write partial bin");
+    }
+    for argv in [
+        &["diff", "-B/40%", "--stat", "--summary"][..],
+        &["diff", "-B/60%", "--stat", "--summary"][..],
+        &["diff", "-B40%/40%", "--raw"][..],
+    ] {
+        let l_out = diff_p7_run_libra(argv, lp, &[]);
+        let g_out = diff_p7_git(gp, argv, &[]);
+        assert_cli_success(&l_out, &format!("{argv:?}"));
+        assert!(g_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "DFP-04 AC1 {argv:?} must match Git"
+        );
+    }
+}
+
+/// DFP-07 AC2 & AC3 (TC-1072 / TC-1073; `t4038-diff-combined.sh#7-#9`):
+/// Build 40 trees with `libra mktree` and verify 4-tree (`^::::[^:]`) and
+/// 40-tree (`^:{40}[^:]`) `libra diff --cc --raw` match Git byte-for-byte.
+#[test]
+fn combined_raw_four_and_forty_trees_with_mktree_t4038() {
+    use std::{io::Write as _, process::Stdio};
+
+    let run_stdin = |bin: &str, args: &[&str], cwd: &Path, input: &[u8]| -> std::process::Output {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if bin == "/usr/bin/git" {
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null");
+        } else {
+            cmd.env("LIBRA_TEST", "1")
+                .env_remove("LIBRA_ERROR_JSON")
+                .env_remove("LIBRA_FINE_EXIT_CODES");
+        }
+        let mut child = cmd.spawn().expect("spawn");
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input).expect("write stdin");
+        }
+        child.wait_with_output().expect("wait")
+    };
+
+    let libra_repo = tempdir().expect("libra t4038");
+    let git_repo = tempdir().expect("git t4038");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    diff_p7_init_pair(lp, gp);
+
+    let bin = env!("CARGO_BIN_EXE_libra");
+    let make_blob = |dir: &Path, use_git: bool, content: &str| -> String {
+        let out = run_stdin(
+            if use_git { "/usr/bin/git" } else { bin },
+            &["hash-object", "-w", "--stdin"],
+            dir,
+            content.as_bytes(),
+        );
+        assert!(out.status.success(), "hash-object failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let make_tree = |dir: &Path, use_git: bool, blob: &str| -> String {
+        let spec = format!("100644 blob {blob}\tshared.txt\n");
+        let out = run_stdin(
+            if use_git { "/usr/bin/git" } else { bin },
+            &["mktree"],
+            dir,
+            spec.as_bytes(),
+        );
+        assert!(
+            out.status.success(),
+            "mktree failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let base_blob_l = make_blob(lp, false, "merged-result\n");
+    let base_blob_g = make_blob(gp, true, "merged-result\n");
+    assert_eq!(base_blob_l, base_blob_g);
+    let base_tree_l = make_tree(lp, false, &base_blob_l);
+    let base_tree_g = make_tree(gp, true, &base_blob_g);
+    assert_eq!(base_tree_l, base_tree_g);
+
+    let mut parent_trees = Vec::with_capacity(40);
+    for i in 1..=40 {
+        let content = format!("parent-{i:02}\n");
+        let bl = make_blob(lp, false, &content);
+        let bg = make_blob(gp, true, &content);
+        assert_eq!(bl, bg);
+        let tl = make_tree(lp, false, &bl);
+        let tg = make_tree(gp, true, &bg);
+        assert_eq!(tl, tg);
+        parent_trees.push(tl);
+    }
+
+    // 4-parent combined diff (`^::::[^:]`, TC-1072 / t4038#8).
+    let mut args4 = vec!["diff", "--cc", "--raw", base_tree_l.as_str()];
+    for t in &parent_trees[..4] {
+        args4.push(t.as_str());
+    }
+    let l4 = diff_p7_run_libra(&args4, lp, &[]);
+    let g4 = diff_p7_git(gp, &args4, &[]);
+    assert_cli_success(&l4, "4-tree diff --cc --raw");
+    assert!(g4.status.success());
+    let l4_s = String::from_utf8_lossy(&l4.stdout);
+    assert!(
+        l4_s.starts_with("::::100644"),
+        "expected 4 colons, got: {l4_s}"
+    );
+    assert!(!l4_s.starts_with(":::::"), "must not have 5 colons: {l4_s}");
+    assert_eq!(l4_s, String::from_utf8_lossy(&g4.stdout));
+
+    // 40-parent combined diff (`^:{40}[^:]`, TC-1073 / t4038#9).
+    let mut args40 = vec!["diff", "--cc", "--raw", base_tree_l.as_str()];
+    for t in &parent_trees {
+        args40.push(t.as_str());
+    }
+    let l40 = diff_p7_run_libra(&args40, lp, &[]);
+    let g40 = diff_p7_git(gp, &args40, &[]);
+    assert_cli_success(&l40, "40-tree diff --cc --raw");
+    assert!(g40.status.success());
+    let l40_s = String::from_utf8_lossy(&l40.stdout);
+    let colons40 = ":".repeat(40);
+    assert!(
+        l40_s.starts_with(&format!("{colons40}100644")),
+        "expected 40 colons, got: {l40_s}"
+    );
+    assert_eq!(l40_s, String::from_utf8_lossy(&g40.stdout));
+}
+
+/// DFP-11 AC1-AC3 (TC-1143 / TC-1145; `t4056-diff-order.sh#7/#11/#16/#17`):
+/// `-O <fifo>` reads orderfile patterns from a Unix named pipe without rejecting
+/// it, rejects directories cleanly, and applies `-O` to 3-revision combine-diff
+/// `HEAD HEAD^ HEAD^2` (`--name-only` and `--raw`).
+#[test]
+fn orderfile_fifo_and_combine_diff_t4056() {
+    let libra_repo = tempdir().expect("libra t4056");
+    let git_repo = tempdir().expect("git t4056");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    diff_p7_init_pair(lp, gp);
+
+    // Base commit with a, b, c, d.
+    for root in [lp, gp] {
+        for f in ["a", "b", "c", "d"] {
+            fs::write(root.join(f), "base\n").expect("write base");
+        }
+    }
+    diff_p7_commit_pair(lp, gp, "base");
+
+    // Side branch modifying all 4 files.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], lp),
+        "libra switch side",
+    );
+    assert!(
+        diff_p7_git(gp, &["checkout", "-q", "-b", "side"], &[])
+            .status
+            .success()
+    );
+    for root in [lp, gp] {
+        for f in ["a", "b", "c", "d"] {
+            fs::write(root.join(f), "side\n").expect("write side");
+        }
+    }
+    diff_p7_commit_pair(lp, gp, "side");
+
+    // Main branch modifying all 4 files differently.
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], lp),
+        "libra switch main",
+    );
+    assert!(
+        diff_p7_git(gp, &["checkout", "-q", "main"], &[])
+            .status
+            .success()
+    );
+    for root in [lp, gp] {
+        for f in ["a", "b", "c", "d"] {
+            fs::write(root.join(f), "main\n").expect("write main");
+        }
+    }
+    diff_p7_commit_pair(lp, gp, "main2");
+
+    // Merge commit modifying all 4 files relative to BOTH parents.
+    let p1_l = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], lp).stdout)
+        .trim()
+        .to_string();
+    let p2_l = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "side"], lp).stdout)
+        .trim()
+        .to_string();
+    let p1_g = String::from_utf8_lossy(&diff_p7_git(gp, &["rev-parse", "main"], &[]).stdout)
+        .trim()
+        .to_string();
+    let p2_g = String::from_utf8_lossy(&diff_p7_git(gp, &["rev-parse", "side"], &[]).stdout)
+        .trim()
+        .to_string();
+
+    for root in [lp, gp] {
+        for f in ["a", "b", "c", "d"] {
+            fs::write(root.join(f), "merged\n").expect("write merged");
+        }
+    }
+    assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add merge");
+    let tree_l = String::from_utf8_lossy(&run_libra_command(&["write-tree"], lp).stdout)
+        .trim()
+        .to_string();
+    let merge_l = String::from_utf8_lossy(
+        &run_libra_command(
+            &[
+                "commit-tree",
+                &tree_l,
+                "-p",
+                &p1_l,
+                "-p",
+                &p2_l,
+                "-m",
+                "merge",
+            ],
+            lp,
+        )
+        .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/heads/main", &merge_l], lp),
+        "update-ref merge",
+    );
+
+    assert!(diff_p7_git(gp, &["add", "-A"], &[]).status.success());
+    let tree_g = String::from_utf8_lossy(&diff_p7_git(gp, &["write-tree"], &[]).stdout)
+        .trim()
+        .to_string();
+    let merge_g = String::from_utf8_lossy(
+        &diff_p7_git(
+            gp,
+            &[
+                "commit-tree",
+                &tree_g,
+                "-p",
+                &p1_g,
+                "-p",
+                &p2_g,
+                "-m",
+                "merge",
+            ],
+            &[],
+        )
+        .stdout,
+    )
+    .trim()
+    .to_string();
+    assert!(
+        diff_p7_git(gp, &["update-ref", "refs/heads/main", &merge_g], &[])
+            .status
+            .success()
+    );
+
+    let order_content = "d\nb\nc\na\n";
+    fs::write(lp.join("order_file"), order_content).expect("write order_file");
+    fs::write(gp.join("order_file"), order_content).expect("write git order_file");
+
+    // AC2 (TC-1145 / t4056#16/#17): combine-diff `-Oorder_file` on `HEAD HEAD^ HEAD^2`.
+    for fmt in ["--name-only", "--raw"] {
+        let l_comb = diff_p7_run_libra(
+            &["diff", "-Oorder_file", fmt, "HEAD", "HEAD^", "HEAD^2"],
+            lp,
+            &[],
+        );
+        let g_comb = diff_p7_git(
+            gp,
+            &["diff", "-Oorder_file", fmt, "HEAD", "HEAD^", "HEAD^2"],
+            &[],
+        );
+        assert_cli_success(&l_comb, &format!("combine-diff -O {fmt}"));
+        assert!(g_comb.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l_comb.stdout),
+            String::from_utf8_lossy(&g_comb.stdout),
+            "DFP-11 AC2 combine-diff -O {fmt} must match Git"
+        );
+    }
+
+    // AC1 directory control: passing a directory to `-O` fails closed.
+    let order_dir = lp.join("order_dir");
+    fs::create_dir(&order_dir).expect("mkdir order_dir");
+    let dir_out = diff_p7_run_libra(
+        &["diff", "-O", "order_dir", "--name-only", "HEAD^..HEAD"],
+        lp,
+        &[],
+    );
+    assert!(!dir_out.status.success(), "directory orderfile must fail");
+
+    // AC1 (TC-1143 / t4056#7/#11): Unix FIFO orderfile with concurrent writer.
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+
+        let fifo_path = lp.join("order_fifo");
+        let c_path =
+            std::ffi::CString::new(fifo_path.to_string_lossy().as_bytes()).expect("cstring");
+        // SAFETY: valid NUL-terminated path with mode 0600.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo should succeed");
+
+        let writer_path = fifo_path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .open(&writer_path)
+                .expect("open fifo for write");
+            f.write_all(order_content.as_bytes()).expect("write fifo");
+        });
+        let l_fifo = diff_p7_run_libra(
+            &["diff", "-O", "order_fifo", "--name-only", "HEAD^..HEAD"],
+            lp,
+            &[],
+        );
+        writer.join().expect("fifo writer thread");
+        assert_cli_success(&l_fifo, "diff -O order_fifo");
+        assert_eq!(String::from_utf8_lossy(&l_fifo.stdout), "d\nb\nc\na\n");
+    }
+}
+
+/// DFP-15 AC1-AC4 (TC-1194 / TC-1195 / TC-1198 / TC-1202..1205; `t4015#113/#114/#117/#125-#128`):
+/// `--color-moved=blocks`, `--color-moved=dimmed-zebra` + custom `*MovedDimmed*`
+/// slots, `diff.colorMoved` config + bare `--color-moved`, and `MIN_ALNUM_COUNT`
+/// independent adjacent blocks + rewind + empty-file `bar` header parity.
+#[test]
+fn color_moved_blocks_dimmed_zebra_config_and_rewind_t4015() {
+    // Part 1: blocks (#113), dimmed-zebra (#114), diff.colorMoved config (#117).
+    let libra_repo = tempdir().expect("libra t4015 p1");
+    let git_repo = tempdir().expect("git t4015 p1");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    diff_p7_init_pair(lp, gp);
+
+    let before = "\
+blk1_line1_aaaaaaaaaaaaaaaa
+blk1_line2_aaaaaaaaaaaaaaaa
+blk1_line3_aaaaaaaaaaaaaaaa
+blk2_line1_bbbbbbbbbbbbbbbb
+blk3_line1_cccccccccccccccc
+blk3_line2_cccccccccccccccc
+blk3_line3_cccccccccccccccc
+ctx1
+ctx2
+ctx3
+ctx4
+ctx5
+";
+    let after = "\
+ctx1
+ctx2
+ctx3
+ctx4
+ctx5
+blk3_line1_cccccccccccccccc
+blk3_line2_cccccccccccccccc
+blk3_line3_cccccccccccccccc
+blk2_line1_bbbbbbbbbbbbbbbb
+blk1_line1_aaaaaaaaaaaaaaaa
+blk1_line2_aaaaaaaaaaaaaaaa
+blk1_line3_aaaaaaaaaaaaaaaa
+";
+    for root in [lp, gp] {
+        fs::write(root.join("text.txt"), before).expect("write before");
+    }
+    diff_p7_commit_pair(lp, gp, "init");
+    for root in [lp, gp] {
+        fs::write(root.join("text.txt"), after).expect("write after");
+    }
+
+    for argv in [
+        &["diff", "--color-moved=blocks", "--color=always"][..],
+        &["diff", "--color-moved=zebra", "--color=always"][..],
+        &["diff", "--color-moved=dimmed-zebra", "--color=always"][..],
+        &[
+            "-c",
+            "color.diff.oldMoved=red",
+            "-c",
+            "color.diff.oldMovedDimmed=yellow",
+            "-c",
+            "color.diff.oldMovedAlternative=blue",
+            "-c",
+            "color.diff.oldMovedAlternativeDimmed=cyan",
+            "-c",
+            "color.diff.newMoved=green",
+            "-c",
+            "color.diff.newMovedDimmed=magenta",
+            "-c",
+            "color.diff.newMovedAlternative=white",
+            "-c",
+            "color.diff.newMovedAlternativeDimmed=bold red",
+            "diff",
+            "--color-moved=dimmed-zebra",
+            "--color=always",
+        ][..],
+        &["-c", "diff.colorMoved=blocks", "diff", "--color=always"][..],
+        &[
+            "-c",
+            "diff.colorMoved=blocks",
+            "diff",
+            "--color-moved",
+            "--color=always",
+        ][..],
+        &[
+            "-c",
+            "diff.colorMoved=zebra",
+            "diff",
+            "--color-moved",
+            "--color=always",
+        ][..],
+        &[
+            "-c",
+            "diff.colorMoved=blocks",
+            "diff",
+            "--no-color-moved",
+            "--color=always",
+        ][..],
+        &[
+            "-c",
+            "diff.colorMoved=no",
+            "diff",
+            "--color-moved",
+            "--color=always",
+        ][..],
+    ] {
+        let l_out = diff_p7_run_libra(argv, lp, &[]);
+        let g_out = diff_p7_git(gp, argv, &[]);
+        assert_cli_success(&l_out, &format!("libra {argv:?}"));
+        assert!(g_out.status.success(), "git {argv:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "DFP-15 {argv:?} ANSI output must match Git byte-for-byte"
+        );
+    }
+
+    // Part 2: `t4015#125-#128` — empty tracked `bar` (`--- a/bar`, `@@ -0,0 +1 @@`),
+    // adjacent blocks counted separately for `MIN_ALNUM_COUNT`, and rewind.
+    let libra_r2 = tempdir().expect("libra t4015 p2");
+    let git_r2 = tempdir().expect("git t4015 p2");
+    let lp2 = libra_r2.path();
+    let gp2 = git_r2.path();
+    diff_p7_init_pair(lp2, gp2);
+
+    // #125 / #126: tracked empty file `bar` gaining a single moved line.
+    for root in [lp2, gp2] {
+        fs::write(root.join("foo"), "long line with twenty alnums!\nshort\n").expect("write foo");
+        fs::write(root.join("bar"), "").expect("write empty bar");
+    }
+    diff_p7_commit_pair(lp2, gp2, "init empty bar");
+    for root in [lp2, gp2] {
+        fs::write(root.join("foo"), "short\n").expect("edit foo");
+        fs::write(root.join("bar"), "long line with twenty alnums!\n").expect("edit bar");
+    }
+    let l_125 = diff_p7_run_libra(&["diff", "--color-moved", "--color=always"], lp2, &[]);
+    let g_125 = diff_p7_git(gp2, &["diff", "--color-moved", "--color=always"], &[]);
+    assert_cli_success(&l_125, "t4015#125");
+    assert!(g_125.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_125.stdout),
+        String::from_utf8_lossy(&g_125.stdout),
+        "DFP-15 t4015#125 empty tracked bar must match Git byte-for-byte"
+    );
+
+    // #127: adjacent blocks counted separately for `MIN_ALNUM_COUNT` (10 + 12 = 22 >= 20
+    // combined, but each individual block < 20 -> NEITHER colored moved).
+    for root in [lp2, gp2] {
+        fs::write(
+            root.join("foo"),
+            "tenalnums1\nctx1\nctx2\nctx3\nctx4\nctx5\ntwelvealnum2\n",
+        )
+        .expect("write foo 127");
+        fs::write(root.join("bar"), "").expect("write bar 127");
+    }
+    diff_p7_commit_pair(lp2, gp2, "init 127");
+    for root in [lp2, gp2] {
+        fs::write(root.join("foo"), "ctx1\nctx2\nctx3\nctx4\nctx5\n").expect("edit foo 127");
+        fs::write(root.join("bar"), "tenalnums1\ntwelvealnum2\n").expect("edit bar 127");
+    }
+    let l_127 = diff_p7_run_libra(&["diff", "--color-moved=zebra", "--color=always"], lp2, &[]);
+    let g_127 = diff_p7_git(gp2, &["diff", "--color-moved=zebra", "--color=always"], &[]);
+    assert_cli_success(&l_127, "t4015#127");
+    assert!(g_127.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_127.stdout),
+        String::from_utf8_lossy(&g_127.stdout),
+        "DFP-15 t4015#127 adjacent short blocks must match Git byte-for-byte"
+    );
+
+    // #128: rewind on `MIN_ALNUM_COUNT` failure (`short1, short2` < 20 rewinds to
+    // `short2` which matches `[short2, long_line]` >= 20!).
+    for root in [lp2, gp2] {
+        fs::write(
+            root.join("foo"),
+            "short1\nshort2\nctx1\nctx2\nctx3\nctx4\nctx5\nshort2\nlong line with more than twenty alphanumeric chars\n",
+        )
+        .expect("write foo 128");
+        fs::write(root.join("bar"), "").expect("write bar 128");
+    }
+    diff_p7_commit_pair(lp2, gp2, "init 128");
+    for root in [lp2, gp2] {
+        fs::write(root.join("foo"), "ctx1\nctx2\nctx3\nctx4\nctx5\n").expect("edit foo 128");
+        fs::write(
+            root.join("bar"),
+            "short1\nshort2\nlong line with more than twenty alphanumeric chars\n",
+        )
+        .expect("edit bar 128");
+    }
+    let l_128 = diff_p7_run_libra(&["diff", "--color-moved=zebra", "--color=always"], lp2, &[]);
+    let g_128 = diff_p7_git(gp2, &["diff", "--color-moved=zebra", "--color=always"], &[]);
+    assert_cli_success(&l_128, "t4015#128");
+    assert!(g_128.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_128.stdout),
+        String::from_utf8_lossy(&g_128.stdout),
+        "DFP-15 t4015#128 MIN_ALNUM_COUNT rewind must match Git byte-for-byte"
+    );
+}
+
+/// DFP-23 AC1-AC3 (TC-1331 / TC-1336; `t4020-diff-external.sh#5/#6`):
+/// `GIT_EXTERNAL_DIFF=echo` receives the live worktree path (`file`) as `$5`,
+/// writes verbatim to `--output=out` with empty stdout, handles `100644 -> 120000`
+/// symlink typechanges accurately, and is bypassed cleanly by `--no-ext-diff`.
+#[test]
+fn external_diff_live_worktree_output_and_typechange_t4020() {
+    let libra_repo = tempdir().expect("libra t4020");
+    let git_repo = tempdir().expect("git t4020");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    diff_p7_init_pair(lp, gp);
+
+    for root in [lp, gp] {
+        fs::write(root.join("file"), "hello\n").expect("write file");
+    }
+    diff_p7_commit_pair(lp, gp, "init file");
+    for root in [lp, gp] {
+        fs::write(root.join("file"), "world\n").expect("edit file");
+    }
+
+    // AC1 (TC-1336 / t4020#5): `GIT_EXTERNAL_DIFF=echo libra diff --output=out`
+    // writes empty stdout and passes live worktree path `file` as `$5`.
+    let l_out = diff_p7_run_libra(
+        &["diff", "--output=out"],
+        lp,
+        &[("GIT_EXTERNAL_DIFF", "echo")],
+    );
+    let g_out = diff_p7_git(
+        gp,
+        &["diff", "--output=out"],
+        &[("GIT_EXTERNAL_DIFF", "echo")],
+    );
+    assert_cli_success(&l_out, "ext-diff --output=out");
+    assert!(g_out.status.success());
+    assert!(l_out.stdout.is_empty(), "--output must leave stdout empty");
+    assert!(g_out.stdout.is_empty());
+
+    let cut_f1_f3_plus = |text: &str| -> Vec<String> {
+        text.lines()
+            .map(|line| {
+                let fields: Vec<&str> = line.split(' ').collect();
+                assert_eq!(fields.len(), 7, "expected 7 echo fields: {line}");
+                let mut kept = vec![fields[0]];
+                kept.extend_from_slice(&fields[2..]);
+                kept.join(" ")
+            })
+            .collect()
+    };
+    let l_file = fs::read_to_string(lp.join("out")).expect("read libra out");
+    let g_file = fs::read_to_string(gp.join("out")).expect("read git out");
+    assert_eq!(
+        cut_f1_f3_plus(&l_file),
+        cut_f1_f3_plus(&g_file),
+        "DFP-23 AC1 $1,$3..$7 (including live worktree $5='file') must match Git"
+    );
+    assert_eq!(
+        l_file.trim().split(' ').nth(4),
+        Some("file"),
+        "$5 must be live worktree path 'file', got: {l_file}"
+    );
+
+    // AC2 (TC-1331 / t4020#6): typechange `100644 -> 120000` symlink.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        for root in [lp, gp] {
+            fs::remove_file(root.join("file")).expect("rm file");
+            symlink("target_link", root.join("file")).expect("symlink file");
+        }
+        let l_tc = diff_p7_run_libra(
+            &["diff", "--", "file"],
+            lp,
+            &[("GIT_EXTERNAL_DIFF", "echo")],
+        );
+        let g_tc = diff_p7_git(
+            gp,
+            &["diff", "--", "file"],
+            &[("GIT_EXTERNAL_DIFF", "echo")],
+        );
+        assert_cli_success(&l_tc, "ext-diff typechange");
+        assert!(g_tc.status.success());
+        let cut_modes = |text: &str| -> Vec<String> {
+            text.lines()
+                .map(|line| {
+                    let fields: Vec<&str> = line.split(' ').collect();
+                    assert_eq!(fields.len(), 7, "expected 7 fields for typechange: {line}");
+                    format!(
+                        "{} {} {} {} {}",
+                        fields[0], fields[2], fields[3], fields[5], fields[6]
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            cut_modes(&String::from_utf8_lossy(&l_tc.stdout)),
+            cut_modes(&String::from_utf8_lossy(&g_tc.stdout)),
+            "DFP-23 AC2 typechange external-diff args ($1,$3,$4,$6,$7) must match Git"
+        );
+
+        let l_no_ext = diff_p7_run_libra(
+            &["diff", "--no-ext-diff", "--", "file"],
+            lp,
+            &[("GIT_EXTERNAL_DIFF", "echo")],
+        );
+        let l_plain = diff_p7_run_libra(&["diff", "--", "file"], lp, &[]);
+        assert_cli_success(&l_no_ext, "diff --no-ext-diff typechange");
+        assert_cli_success(&l_plain, "plain diff typechange");
+        assert_eq!(
+            String::from_utf8_lossy(&l_no_ext.stdout),
+            String::from_utf8_lossy(&l_plain.stdout),
+            "DFP-23 AC2 --no-ext-diff must bypass GIT_EXTERNAL_DIFF and match plain diff"
+        );
+    }
 }

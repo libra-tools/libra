@@ -400,3 +400,8 @@ but I expected it" bugs in agent tooling.
 
 - `--show-signature` / `--no-show-signature` (last-one-wins) and cascaded `log.showSignature` verify OpenPGP/SSH commit signatures (sharing the same engine as [`libra verify-commit`](verify-commit.md)); `--json` includes a structured `signature` object when signature display is active (`CSN-10`).
 - Interactive paging follows Git precedence `GIT_PAGER` > `core.pager` > `PAGER` > default `less`, injecting `LESS=FRX` and `LV=-c` when unset and bypassing paging when the resolved pager is `""` or `"cat"` (`LSD-11`).
+
+## Wave AD Notes (`DFP-15`, `LSD-06`)
+
+- Supports unified `--color-moved` (`blocks`/`dimmed-zebra`/`zebra`/`plain`, `diff.colorMoved`, and Git's `MIN_ALNUM_COUNT=20` rewind semantics) shared with `diff` and `log` (`DFP-15`).
+- Supports `--textconv` / `--no-textconv` on raw binary `<rev>:<path>` blob inspection (`TC-1332` / `TC-1333`; `LSD-06`).

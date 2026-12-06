@@ -887,7 +887,7 @@ async fn merge_verify_signatures_with_gpg_program() {
     );
     assert_eq!(head_commit(root), main_oid);
 
-    // AC3: untrusted tip fails with LBR-REPO-003 + SNAP-EQ.
+    // AC3: untrusted tip fails with LBR-REPO-003 + untrusted diagnostic + SNAP-EQ.
     #[cfg(feature = "storage-sqlite")]
     let snap_ac3 = merge_capture_snap_if_sqlite(root).await;
     let ac3 = run_libra_command_with_env(
@@ -896,16 +896,39 @@ async fn merge_verify_signatures_with_gpg_program() {
         &[("GNUPGHOME", &gnupg_str), ("LIBRA_ERROR_JSON", "1")],
     );
     assert!(!ac3.status.success(), "AC3 untrusted merge must fail");
+    assert_eq!(ac3.status.code(), Some(128));
     let (stderr_ac3, report_ac3) = parse_cli_error_stderr(&ac3.stderr);
     assert_eq!(
         report_ac3.error_code, "LBR-REPO-003",
         "AC3 expected LBR-REPO-003:\n{stderr_ac3}"
     );
+    assert!(
+        stderr_ac3.contains("has an untrusted GPG signature, allegedly by"),
+        "AC3 untrusted must emit untrusted diagnostic:\n{stderr_ac3}"
+    );
+    assert!(
+        !stderr_ac3.contains("has a bad GPG signature"),
+        "AC3 untrusted must not be collapsed into bad signature:\n{stderr_ac3}"
+    );
     assert_eq!(head_commit(root), main_oid);
     #[cfg(feature = "storage-sqlite")]
     merge_assert_snap_eq_if_sqlite(root, snap_ac3.as_ref()).await;
 
-    // AC4: tampered tip fails with LBR-REPO-003 + SNAP-EQ.
+    // Also verify `--ff-only --verify-signatures` rejects untrusted BEFORE `--ff-only` refusal.
+    let ac3_ff = run_libra_command_with_env(
+        &["merge", "--ff-only", "--verify-signatures", "untrusted"],
+        root,
+        &[("GNUPGHOME", &gnupg_str)],
+    );
+    assert_eq!(ac3_ff.status.code(), Some(128));
+    let stderr_ac3_ff = String::from_utf8_lossy(&ac3_ff.stderr);
+    assert!(
+        stderr_ac3_ff.contains("has an untrusted GPG signature, allegedly by"),
+        "signature verification must precede --ff-only check:\n{stderr_ac3_ff}"
+    );
+    assert_eq!(head_commit(root), main_oid);
+
+    // AC4: tampered tip fails with LBR-REPO-003 + bad diagnostic + SNAP-EQ.
     #[cfg(feature = "storage-sqlite")]
     let snap_ac4 = merge_capture_snap_if_sqlite(root).await;
     let ac4 = run_libra_command_with_env(
@@ -914,22 +937,36 @@ async fn merge_verify_signatures_with_gpg_program() {
         &[("GNUPGHOME", &gnupg_str), ("LIBRA_ERROR_JSON", "1")],
     );
     assert!(!ac4.status.success(), "AC4 tampered merge must fail");
+    assert_eq!(ac4.status.code(), Some(128));
     let (stderr_ac4, report_ac4) = parse_cli_error_stderr(&ac4.stderr);
     assert_eq!(
         report_ac4.error_code, "LBR-REPO-003",
         "AC4 expected LBR-REPO-003:\n{stderr_ac4}"
     );
+    assert!(
+        stderr_ac4.contains("has a bad GPG signature"),
+        "AC4 tampered must emit bad GPG signature diagnostic:\n{stderr_ac4}"
+    );
+    assert!(
+        !stderr_ac4.contains("has an untrusted GPG signature"),
+        "AC4 tampered must not be mislabeled as untrusted:\n{stderr_ac4}"
+    );
     assert_eq!(head_commit(root), main_oid);
     #[cfg(feature = "storage-sqlite")]
     merge_assert_snap_eq_if_sqlite(root, snap_ac4.as_ref()).await;
 
-    // AC1: ultimate tip merges cleanly.
+    // AC1: ultimate tip merges cleanly and announces good GPG signature.
     let ac1 = run_libra_command_with_env(
         &["merge", "--verify-signatures", "ok"],
         root,
         &[("GNUPGHOME", &gnupg_str)],
     );
     assert_cli_success(&ac1, "AC1 merge --verify-signatures ok");
+    assert!(
+        String::from_utf8_lossy(&ac1.stdout).contains("has a good GPG signature by"),
+        "AC1 stdout:\n{}",
+        String::from_utf8_lossy(&ac1.stdout)
+    );
     assert_head_is_merge_commit(root, "AC1 ok");
 
     // AC2: marginal tip merges cleanly.
@@ -939,6 +976,11 @@ async fn merge_verify_signatures_with_gpg_program() {
         &[("GNUPGHOME", &gnupg_str)],
     );
     assert_cli_success(&ac2, "AC2 merge --verify-signatures marginal");
+    assert!(
+        String::from_utf8_lossy(&ac2.stdout).contains("has a good GPG signature by"),
+        "AC2 stdout:\n{}",
+        String::from_utf8_lossy(&ac2.stdout)
+    );
     assert_head_is_merge_commit(root, "AC2 marginal");
 
     // AC5: Libra-signed external gpg commit merges cleanly.
@@ -948,6 +990,11 @@ async fn merge_verify_signatures_with_gpg_program() {
         &[("GNUPGHOME", &gnupg_str)],
     );
     assert_cli_success(&ac5, "AC5 merge --verify-signatures ext");
+    assert!(
+        String::from_utf8_lossy(&ac5.stdout).contains("has a good GPG signature by"),
+        "AC5 stdout:\n{}",
+        String::from_utf8_lossy(&ac5.stdout)
+    );
     assert_head_is_merge_commit(root, "AC5 ext");
 }
 
@@ -1042,6 +1089,10 @@ async fn merge_verify_signatures_min_trust_level() {
         report_ac3.error_code, "LBR-REPO-003",
         "AC3 expected LBR-REPO-003:\n{stderr_ac3}"
     );
+    assert!(
+        stderr_ac3.contains("has an untrusted GPG signature, allegedly by"),
+        "AC3 untrusted under undefined must emit untrusted diagnostic:\n{stderr_ac3}"
+    );
     assert_eq!(head_commit(root), main_oid);
     #[cfg(feature = "storage-sqlite")]
     merge_assert_snap_eq_if_sqlite(root, snap_ac3.as_ref()).await;
@@ -1064,6 +1115,10 @@ async fn merge_verify_signatures_min_trust_level() {
         report_ac2.error_code, "LBR-REPO-003",
         "AC2 expected LBR-REPO-003:\n{stderr_ac2}"
     );
+    assert!(
+        stderr_ac2.contains("has an untrusted GPG signature, allegedly by"),
+        "AC2 marginal under Fully must emit untrusted diagnostic:\n{stderr_ac2}"
+    );
     assert_eq!(head_commit(root), main_oid);
     #[cfg(feature = "storage-sqlite")]
     merge_assert_snap_eq_if_sqlite(root, snap_ac2.as_ref()).await;
@@ -1075,6 +1130,11 @@ async fn merge_verify_signatures_min_trust_level() {
         &[("GNUPGHOME", &gnupg_str)],
     );
     assert_cli_success(&ac1, "AC1 merge --verify-signatures ok under Fully");
+    assert!(
+        String::from_utf8_lossy(&ac1.stdout).contains("has a good GPG signature by"),
+        "AC1 stdout:\n{}",
+        String::from_utf8_lossy(&ac1.stdout)
+    );
     assert_head_is_merge_commit(root, "AC1 ok under Fully");
 }
 

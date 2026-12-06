@@ -7,8 +7,10 @@ rename defaults.
 ## Synopsis
 
 ```
-libra diff-tree [-r] [-t] [-p] [--stat] [--full-index] [-M[<n>] | --find-renames[=<n>]] [-s] [--raw]
-                [--name-only] [--name-status] [--exit-code] [--quiet] [-c] [--output=<file>]
+libra diff-tree [-r] [-t] [-p] [--stat] [--full-index] [-M[<n>] | --find-renames[=<n>]]
+                [-C[<n>] | --find-copies[=<n>]] [--find-copies-harder] [-s] [--raw]
+                [--name-only] [--name-status] [--exit-code] [--quiet] [-c | --cc]
+                [--combined-all-paths] [-z | --null] [--output=<file>]
                 [--root] [--no-commit-id] [--format=<fmt> | --pretty=<fmt>] <tree-a> [<tree-b>] [-- <path>...]
 ```
 
@@ -53,18 +55,22 @@ recursion).
 | `--stat` | Generate a diffstat (implies recursion). Combined with `-p`, emits diffstat, a blank line, and then the patch from a single diff pass. | `libra diff-tree --no-commit-id --stat -p HEAD` |
 | `--full-index` | Show full pre- and post-image blob object names on patch `index` lines instead of abbreviated hashes (patch output only; raw, `--json`, and `--machine` output are unchanged; upstream `t4103` setup status is tracked by DTR-05). | `libra diff-tree --full-index -p HEAD` |
 | `-M[<n>]`, `--find-renames[=<n>]` | Detect renames at or above the similarity threshold (default `50%`). Plumbing disables rename detection by default even when `diff.renames=true`. | `libra diff-tree -M -r a b` |
+| `-C[<n>]`, `--find-copies[=<n>]` | Detect copies as well as renames (default `50%`). Repeatable: passing `-C -C` inspects unmodified files as copy sources too. | `libra diff-tree -C -C -r a b` |
+| `--find-copies-harder` | Inspect unmodified files as candidates for the source of a copy (equivalent to `-C -C`). | `libra diff-tree --find-copies-harder -r a b` |
 | `--raw` | Force raw records (the default). | `libra diff-tree --raw a b` |
 | `--name-only` | Print changed path names only. | `libra diff-tree --name-only a b` |
 | `--name-status` | Print path names with status letters. | `libra diff-tree --name-status a b` |
 | `--exit-code` | Exit 1 when there are differences instead of the default 0. | `libra diff-tree --exit-code a b` |
 | `--quiet` | Print nothing and exit 1 when there are differences; an explicit `--format` header is still printed. | `libra diff-tree --quiet a b` |
 | `-s`, `--no-patch` | Suppress the diff body entirely (retains the commit id header in single-commit form when there are differences). | `libra diff-tree -s HEAD` |
-| `-c`, `--cc` | Accepted spelling; combined merge rendering is intentionally unsupported (see DEFER-DTR-01). | `libra diff-tree -c a b` |
+| `-c`, `--cc` | Emit combined (`-c`) or dense combined (`--cc`) diff output for merge commits across all parents (including `--raw` / `-z`, and paired with [`libra diff-pairs`](diff-pairs.md)). | `libra diff-tree -c --raw HEAD` |
+| `--combined-all-paths` | List original pathnames from all parents in combined raw output (requires `-c` or `--cc`). | `libra diff-tree -c --combined-all-paths --raw HEAD` |
+| `-z`, `--null` | Do not quote pathnames and use NUL bytes as record and field terminators (pipes cleanly into [`libra diff-pairs -z`](diff-pairs.md)). | `libra diff-tree -r -z HEAD~1 HEAD` |
 | `--output=<file>` | Write human-readable diff output to `<file>` instead of stdout (ignored under `--json`/`--machine`; fails closed with `LBR-IO-002` / exit 128 on write error). | `libra diff-tree --output out.diff HEAD` |
 | `-- <path>...` | Limit the diff to paths. | `libra diff-tree a b -- src/` |
 | `--json` / `--machine` | Structured diff output using the shared `"diff"` command envelope (pretty JSON / single-line NDJSON; no text commit id header). | `libra --json diff-tree a b` |
 
-Intentionally unsupported (DEFER-DTR-01, owner: coordinator; revisit when full multi-parent combined-diff and plumbing stdin pipelines are scheduled): `--combined-all-paths`, `-c --raw` (including `-z` and special filenames), full combined (`-c`/`--cc`) merge rendering, `--stdin`, and `-m`.
+Remaining deferred plumbing flags: `--stdin` and `-m` (combined `-c`/`--cc`, `--combined-all-paths`, `-z`, and `-C`/`-C -C`/`--find-copies-harder` landed in Wave AD `DFP-08` alongside [`libra diff-pairs`](diff-pairs.md)).
 
 ## Exit codes
 
@@ -108,7 +114,4 @@ libra diff-tree --name-only HEAD~1 HEAD
 | Recurse with `-r` | `libra diff-tree -r a b` | `git diff-tree -r a b` |
 | Patch form | `libra diff-tree -p a b` | `git diff-tree -p a b` |
 
-Intentionally unsupported / deferred: `--stdin`, `-m`, `--combined-all-paths`,
-`-c --raw` (including `-z` and special filenames), full combined (`-c`/`--cc`)
-merge rendering (DEFER-DTR-01), named presets other than `oneline`, and
-`tformat:` terminator semantics. Use `libra diff` for richer options.
+Intentionally unsupported / deferred: `--stdin`, `-m`, named presets other than `oneline`, and `tformat:` terminator semantics. Use [`libra diff-pairs`](diff-pairs.md) for pre-computed NUL raw pair pipelines or [`libra diff`](diff.md) for richer porcelain options.

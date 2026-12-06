@@ -71,5 +71,6 @@ libra --json symbolic-ref refs/heads/alias
 
 - 支持 `HEAD`、`refs/remotes/<remote>/HEAD`、共享 `refs/*` 符号引用与 worktree 隔离的大写根级符号引用（如 `DANGLING_HEAD`）。
 - 六个历史 sequencer/merge 伪引用（`ORIG_HEAD`、`MERGE_HEAD`、`CHERRY_PICK_HEAD`、`REVERT_HEAD`、`REBASE_HEAD`、`FETCH_HEAD`）仍由 sequencer 状态投影，不能作为通用符号引用写入。
-- `HEAD` 目标须位于 `refs/heads/`（支持未出生分支）；远端 `HEAD` 目标须位于同一远端 `refs/remotes/<remote>/`。
-- 以符号引用覆盖现有直接引用与跨远端 `refs/remotes/<remote>/HEAD` 目标保持有意拒绝。
+- `HEAD` 目标支持 `refs/heads/` 下的本地分支（含未出生分支）以及非 `refs/heads/*` 引用（`RBT-04` / `TC-0347`）；远端 `HEAD` 目标须位于同一远端 `refs/remotes/<remote>/`。
+- 以符号引用覆盖现有直接引用在 SQLite 与 Redb 双后端均原子完成（`RBT-04` / `#556`）；跨远端 `refs/remotes/<remote>/HEAD` 目标保持有意拒绝。
+- 双后端 `list_symbolic_refs` 为 [`libra for-each-ref --include-root-refs`](for-each-ref.md) 与 [`libra branch`](branch.md) 提供一致的符号引用枚举。

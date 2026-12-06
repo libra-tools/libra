@@ -9,7 +9,7 @@ and `Date:` metadata while using the current Libra identity as committer.
 ```text
 libra am [-3 | --3way | --no-3way] [-p<n>] [-C<n>] [--directory=<dir>]
          [-q | --quiet | --no-quiet] [-s | --signoff | --no-signoff]
-         [--whitespace=fix] [--quoted-cr=strip] [<patch|mbox|->...]
+         [--whitespace=<action>] [--quoted-cr=<action>] [--empty=<stop|drop|keep> | --allow-empty] [<patch|mbox|->...]
 libra am [-q | --quiet | --no-quiet] [--signoff | --no-signoff] --continue
 libra am [-3 | --3way | --no-3way] [-q | --quiet | --no-quiet] [--signoff | --no-signoff] --retry
 libra am [-q | --quiet | --no-quiet] --skip
@@ -171,8 +171,10 @@ The clean-worktree preflight honors explicit `text`/`eol` rules, so an equivalen
 | `--no-quiet` | Restore `Applying:` progress messages when `-q`/`--quiet` appeared earlier (including on `--continue`/`--retry`/`--skip`). Does not override `--machine` (NDJSON stays single-line). |
 | `-s`, `--signoff` | Append a committer `Signed-off-by` sign-off trailer (deduplicating an identical trailing line). On `--continue`/`--retry`, applies as a one-shot override to the current mail only. |
 | `--no-signoff` | Do not append a `Signed-off-by` sign-off trailer (overrides earlier `-s`/`--signoff`, or disables sign-off for the current mail on `--continue`/`--retry`). |
-| `--whitespace=fix` | Fix trailing whitespace, space-before-tab indentation, and newly added blank lines at EOF in added lines through the shared `apply` pipeline. Other `--whitespace` actions are rejected fail-closed. |
-| `--quoted-cr=strip` | Strip trailing CR from transfer-decoded (`quoted-printable`/`base64`) CRLF line endings while preserving LF and embedded standalone CR (overrides `mailinfo.quotedCr`; other explicit values fail closed; unset retains decoded CRLF without warning). |
+| `--whitespace=<action>` | Control whitespace handling for added lines through the shared `apply` pipeline (`nowarn`, `warn`, `fix`, `strip`, `error`, or `error-all`; Wave AD `SAA-01`). |
+| `--quoted-cr=<action>` | Control handling of transfer-decoded (`quoted-printable`/`base64`) CRLF line endings (`nowarn`, `warn`, or `strip`; overrides `mailinfo.quotedCr`; Wave AD `SAA-01`). |
+| `--empty=<stop\|drop\|keep>` | Control how empty or patchless mails are handled (`stop`, `drop`, or `keep`; last wins with `--allow-empty`; Wave AD `SAA-01`). |
+| `--allow-empty` | Record an empty or patchless mail as an empty commit (aliases `--empty=keep` on start, or records a paused empty mail on resume; Wave AD `SAA-01`). |
 | `--continue` | Commit the fully staged resolution and continue. Unstaged current-patch paths, unrelated tracked changes, unresolved index entries, an empty resolution, or staged unrelated paths are rejected. A pristine recovery state retries the current mail. |
 | `--retry` | Safely retry the current patch when paused without conflicts and the index/working tree are pristine (mutually exclusive with patch arguments, `--continue`, `--skip`, `--abort`). Accepts one-shot `-3`/`--3way`/`--no-3way` without altering persisted series config. |
 | `--skip` | Reset the current patch and continue with the remaining mails. |
@@ -219,3 +221,8 @@ am applies mail series to an unborn branch.
 
 - `am` decodes general ICONV/WHATWG charsets via `encoding_rs` for raw 8-bit bodies and RFC 2047 headers (preserving exact Latin-1 `U+0000..=U+00FF` mapping and failing closed on unknown charsets).
 - NUL-byte rejections in commit messages or headers preserve an active `am` session (`t4254#3/#4`) so `libra am --abort` and `libra am --skip` clean up cleanly.
+
+## Wave AD Notes (`SAA-01`, `SAA-10`)
+
+- Supports full `--whitespace={nowarn,warn,fix,strip,error,error-all}` via the shared `apply` engine, full `--quoted-cr={nowarn,warn,strip}` (and `mailinfo.quotedCr`), and `--empty={stop,drop,keep}` / `--allow-empty` (`SAA-01`).
+- Supports `--continue` and `--skip` after a pause on an unborn branch, plus `ORIG_HEAD` tracking and GC integration (`t4150`; `SAA-10`).

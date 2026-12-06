@@ -52,7 +52,8 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | `-f` | `--force` / `--discard-changes` | | Proceed even if the index or worktree differs from `HEAD`, discarding local tracked changes, unlinking blocking regular files or leading directory symbolic links (without modifying symlink targets), and replacing non-empty non-submodule directories (such as `destdir/`). Never follows a leading symbolic link when removing paths. |
 | | `--orphan` | `<name>` | Create a new unborn orphan branch with no parents and switch to it |
 | `-d` | `--detach` | | Detach HEAD at the given commit, tag, or branch. With no target, detach at the current HEAD (unborn HEAD is refused: `You are on a branch yet to be born`, `LBR-REPO-003`, exit 128) |
-| | `--track` | | Create a local branch tracking the given remote branch and switch to it |
+| | `--track[=direct\|inherit]` | | Set up upstream tracking configuration (`direct` or `inherit`, default `direct`) when creating a local branch; honors `branch.autoSetupMerge=inherit` and custom `remote.<name>.fetch` DWIM refspecs (`CSR2-13`) |
+| | `--no-track` | | Do not set up upstream tracking configuration even when creating from a remote-tracking branch or with `branch.autoSetupMerge` configured (overrides `--track`; `CSR2-13`) |
 | | `--guess` | | Auto-create a tracking branch when `<branch>` uniquely matches one remote (default; DWIM) |
 | | `--no-guess` | | Disable the remote-tracking guess; require a local branch or explicit `--track` |
 | | `--ignore-other-worktrees` | | Accepted for CLI compatibility, but **does NOT** bypass Libra's other-worktree safety guard (intentionally-different from Git): Libra never allows the same shared branch checked out in two worktrees. It is a silent no-op in a single-worktree repo; against a real collision the switch is still refused, and the refusal points at `libra worktree doctor` / `libra worktree repair --confirm` for settling a stale recorded owner. |

@@ -592,3 +592,8 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 
 - 仓库钩子按沙箱化 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 优先级解析（空 `core.hooksPath` 禁用钩子不回退），导出 `GIT_EDITOR`，原子暂存 `$1`，并将 `--no-verify` 对齐 Git（跳过 `pre-commit` 与 `commit-msg`，仍运行 `prepare-commit-msg`；跳过全部钩子请使用 `LIBRA_NO_HOOKS=1`）。详见[仓库 hooks](repository-hooks.md)。
 - 已签名提交可通过 [`libra verify-commit`](verify-commit.md) 直接验签，或通过 [`libra log --show-signature`](log.md) / [`libra show --show-signature`](show.md) 展示验签结果。
+
+## Wave AD 补充说明（`DFP-04`、`SAA-05`）
+
+- 提交后的摘要输出不再包含 `rewrite` 汇总行，对齐 Git（`t7524`；`DFP-04`）。
+- 在冲突 [`libra revert`](revert.md) 后执行 `libra commit -a`（未指定 `-m`/`-F`）时，自动使用 `MERGE_MSG` 中的默认 revert 提交消息（`SAA-05`）。

@@ -87,6 +87,11 @@ libra reset --recover <uuid> [--confirm <path>]
 | | `--recover` | 可选 `<uuid>` | 检查或恢复被中断的 `reset --hard` 操作（配合 `--list` 或 `<uuid> [--confirm <path>]`） |
 | | `--list` | | 配合 `--recover` 列出恢复清单、状态与剩余备份路径 |
 | | `--confirm` | `<path>` | 配合 `--recover <uuid>` 删除单个显式指定的隔离备份文件 |
+| `-N` | `--intent-to-add` | | 在 mixed reset 中把被移除的路径记录为 intent-to-add 索引条目（`GAW-02`） |
+| `-U` | `--unified` | `<N>` | 为 `-p`/`--patch` 生成含 `<N>` 行上下文的 hunk（要求 `-p`；`GAW-02`） |
+| | `--inter-hunk-context` | `<N>` | 显示 `-p`/`--patch` 相邻 hunk 之间最多 `<N>` 行上下文（要求 `-p`；`GAW-02`） |
+| | `--recurse-submodules` | | reset 时递归更新活动子模块（与 `--no-recurse-submodules` 末次生效；`GAW-02`） |
+| | `--no-recurse-submodules` | | reset 时不递归更新子模块（与 `--recurse-submodules` 末次生效；`GAW-02`） |
 
 ### 标志示例
 
@@ -276,7 +281,7 @@ Mixed 模式是最安全的通用 reset：它取消暂存更改但不丢弃工�
 | `--hard` 与 pathspec 组合（`fatal: Cannot do hard reset with paths.`） | `LBR-CLI-002` | "--hard updates the working tree; omit pathspecs or use --mixed for specific paths."（退出码 128） |
 | `--merge`/`--keep` 与 pathspec 组合（`fatal: Cannot do <merge\|keep> reset with paths.`） | `LBR-CLI-002` | "--merge/--keep operate on the whole tree; omit pathspecs or use --mixed for specific paths."（退出码 128） |
 | `--merge`/`--keep` 会覆盖本地变更 | `LBR-CONFLICT-002` | "commit or stash the local changes, then retry the reset." |
-| Pathspec 不匹配（有意差异：Git 退出 0，见 ADR-RS-12） | `LBR-CLI-003` | "check the path and try again."（退出码 129） |
+| Pathspec 不匹配（对齐 Git 退出 0；Wave AD `GAW-02` 已废止 `ADR-RS-12`） | — | 退出码 `0`（无操作） |
 | `--pathspec-from-file` 与 `--patch` 组合（`fatal: options '--pathspec-from-file' and '--patch' cannot be used together`） | `LBR-CLI-002` | --（退出码 128） |
 | `--pathspec-file-nul` 缺少 `--pathspec-from-file`（`fatal: the option '--pathspec-file-nul' requires '--pathspec-from-file'`） | `LBR-CLI-002` | --（退出码 128） |
 | `--pathspec-from-file` 与命令行 pathspec 组合（`fatal: '--pathspec-from-file' and pathspec arguments cannot be used together`） | `LBR-CLI-002` | "provide pathspecs either on the command line or via --pathspec-from-file, not both."（退出码 128） |

@@ -6,7 +6,8 @@ Combine repository objects into a single pack.
 
 ```
 libra repack [-a|--all] [-A] [-d|--delete] [-l|--local] [-q|--quiet]
-             [--window <N>] [--depth <N>]
+             [--window <N>] [--depth <N>] [--cruft] [--cruft-expiration <APPROXIDATE>]
+             [-b|--write-bitmap-index]
 ```
 
 ## Description
@@ -45,6 +46,9 @@ dependency, ER-MX-03), so any accepted depth value yields a valid pack.
 | `-q`, `--quiet` | Suppress the informational summary. |
 | `--window <N>` | Delta-compression window size (default: `pack.window`, then 10; `0` disables deltas). |
 | `--depth <N>` | Maximum delta-chain depth (default: `pack.depth`, then 50). |
+| `--cruft` | Pack unreachable objects into a separate cruft pack with a paired `.mtimes` v1 sidecar file instead of loosening or dropping them (`PLM-08`). |
+| `--cruft-expiration <APPROXIDATE>` | Expire unreachable objects older than `<APPROXIDATE>` when writing a cruft pack (`--cruft`; `PLM-08`). |
+| `-b`, `--write-bitmap-index` | Write a Git v1 reachability bitmap index (`.bitmap`) alongside the new pack (requires `-a`, `-A`, or `--cruft`; `PLM-08`). |
 
 With `--json` / `--machine` the command emits an envelope whose `data` object
 carries `pack` (the new pack's name), `objects_packed`, `loose_removed`,
@@ -62,8 +66,10 @@ carries `pack` (the new pack's name), `objects_packed`, `loose_removed`,
 This is a focused subset of Git's `git repack`. Libra writes one new pack per
 run via its shared writer, with `--window`/`--depth` delta tuning (and
 fully-covered old packs are removed by `-a -d`, while `-A -d` loosens
-unreachable objects before removing old packs and `.keep` packs are retained);
-geometric repacking (`--geometric`) and bitmap generation are not implemented. See
+unreachable objects before removing old packs and `.keep` packs are retained;
+`--cruft` / `--cruft-expiration` write `.mtimes` v1 cruft packs and
+`-b`/`--write-bitmap-index` writes `.bitmap` v1 indexes as of Wave AD `PLM-08`);
+geometric repacking (`--geometric`) is not implemented. See
 [`COMPATIBILITY.md`](../../COMPATIBILITY.md).
 
 ## Examples

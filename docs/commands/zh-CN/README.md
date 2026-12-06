@@ -79,9 +79,10 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra shortlog` | `slog` | 按作者汇总可达提交 | [shortlog.md](shortlog.md) |
 | `libra show` | | 显示提交、标签、树、blob 或 `REV:path` 内容 | [show.md](show.md) |
 | `libra diff` | | 比较 HEAD、索引、工作树或两个 revisions 之间的差异 | [diff.md](diff.md) |
-| `libra diff-tree` | | 比较两个 trees（git diff-tree） | [diff-tree.md](diff-tree.md) |
+| `libra diff-tree` | | 比较两个 trees 或合并提交（`-c`/`--cc`、`--combined-all-paths`、`-z`、`-C`） | [diff-tree.md](diff-tree.md) |
 | `libra diff-index` | | 比较一个 tree 与工作树（git diff-index） | [diff-index.md](diff-index.md) |
 | `libra diff-files` | | 比较 index 与工作树（git diff-files） | [diff-files.md](diff-files.md) |
+| `libra diff-pairs` | | 从 stdin 读取 NUL 分隔原始 diff 文件对并生成 diff 输出（git diff-pairs） | [diff-pairs.md](diff-pairs.md) |
 | `libra fast-export` | | 把多 ref/range 历史、tag 与 notes 导出为 Git fast-import 流 | [fast-export.md](fast-export.md) |
 | `libra fast-import` | | 原子发布 refs 地导入 quoted/inline/tag/notes fast-import 流 | [fast-import.md](fast-import.md) |
 | `libra blame` | | 将文件每一行追溯到引入它的提交 | [blame.md](blame.md) |
@@ -166,6 +167,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra fsck` | | 校验 Libra 仓库中 objects、refs 和 index 的完整性 | [fsck.md](fsck.md) |
 | `libra hash-object` | | 从文件或标准输入计算 Git-compatible blob object IDs | [hash-object.md](hash-object.md) |
 | `libra write-tree` | | 把当前 index 写成一个 tree object | [write-tree.md](write-tree.md) |
+| `libra mktree` | | 从 stdin 读取 `ls-tree` 格式条目构建树对象（`-z`、`--missing`、`--batch`） | [mktree.md](mktree.md) |
 | `libra read-tree` | | 把一个 tree object 读入 index（仅 index） | [read-tree.md](read-tree.md) |
 | `libra update-index` | | 直接修改 index（add/remove/cacheinfo） | [update-index.md](update-index.md) |
 | `libra update-ref` | | 安全地更新、创建或删除引用、worktree 作用域伪引用及符号引用（支持 `--stdin`） | [update-ref.md](update-ref.md) |

@@ -527,3 +527,11 @@ rename/rename 的目标与另一侧目录冲突时，落盘为 `one~HEAD` / `two
 ## 仓库 Hooks（Wave AC `CSN-06`）
 
 - 合并提交按沙箱化 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 优先级解析钩子（空 `core.hooksPath` 禁用不回退），导出 `GIT_EDITOR`，在合并编辑器之前于 `MERGE_MSG` 上以原子 `$1` 暂存运行 `prepare-commit-msg`，且 `--no-verify` 对齐 Git（跳过 `pre-merge-commit` 与 `commit-msg`，仍运行 `prepare-commit-msg`；`LIBRA_NO_HOOKS=1` 跳过全部钩子）。详见[仓库 hooks](repository-hooks.md)。
+
+## Wave AD 补充说明（`MP2-04`、`MP2-11`、`MP2-12`、`MP2-15`、`MP2-17`、`MP2-18`）
+
+- 对齐 Git 输出 `CONFLICT (add/add)`、`Auto-merging <path>` 及冲突 `--squash` 提示（`MP2-04`）。
+- 无参 `libra merge` 在 unborn 与 born 分支上均默认合并上游分支（`MP2-11`）。
+- `--verify-signatures` 将 `UntrustedMergeSignature` 与 `BadMergeSignature` 明确区分（`MP2-12`）。
+- 完善重命名/目录碰撞的干净与冲突处理（含 `newfile~HEAD`；`MP2-15`），以及传递性与双目录重命名 `CONFLICT (file location)` 与三路冲突保留（`MP2-17`）。
+- 多头合并显式指定仅限双头策略时返回退出码 `2` 并支持多 `-s` 策略回退链（`MP2-18`）。

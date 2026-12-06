@@ -362,3 +362,7 @@ new commits do not depend on or inject a `change-id` header.
 - `--empty=<stop|drop|keep>` rejects combinations with sequencer control flags (`--continue`/`--skip`/`--abort`/`--quit`), supports explicit `--empty=stop`, and preserves multi-commit empty-stop recovery (`SAA-03`).
 - Revision ranges follow `rev-list --reverse` non-linear order and support `..B`, `A..`, `A...B`, and `^A B`, alongside Git >= 2.21 `-m` / `--mainline` semantics (`SAA-04`).
 - `--rerere-autoupdate` / `--no-rerere-autoupdate` enforce mutual exclusion and persist across multi-conflict `--continue` cycles; general unborn `HEAD` cherry-picks are supported with `ORIG_HEAD` suppression on unborn `HEAD` and `--ff` staged-entry protection (`SAA-06`).
+
+## Wave AD Notes (`MP2-21`)
+
+- A conflicted `libra cherry-pick` or `libra cherry-pick -n` / `--no-commit` now returns Git-aligned exit code `1` (`MP2-21` / `#1028`).

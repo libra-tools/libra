@@ -1220,3 +1220,8 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
 
 - Repository hooks resolve in sandboxed `core.hooksPath` -> `.libra/hooks` -> `.git/hooks` precedence (empty `core.hooksPath` disables hooks without fallback), export `GIT_EDITOR`, stage `$1` atomically, and align `--no-verify` with Git (skipping `pre-commit` and `commit-msg` while still running `prepare-commit-msg`; use `LIBRA_NO_HOOKS=1` to skip all hooks). See [Repository hooks](repository-hooks.md).
 - Signed commits can be verified directly with [`libra verify-commit`](verify-commit.md) or displayed with [`libra log --show-signature`](log.md) / [`libra show --show-signature`](show.md).
+
+## Wave AD Notes (`DFP-04`, `SAA-05`)
+
+- Post-commit summary output excludes rewrite summary lines, matching Git (`t7524`; `DFP-04`).
+- When concluding a conflicted [`libra revert`](revert.md) via `libra commit -a` (without `-m`/`-F`), `commit` uses the seeded `MERGE_MSG` default revert message (`SAA-05`).

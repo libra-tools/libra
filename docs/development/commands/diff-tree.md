@@ -32,7 +32,11 @@
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 明确不支持（`DEFER-DTR-01`） | `--stdin`、`-m`、`--combined-all-paths`、`-c --raw`（含 `-z` 与特殊文件名）、完整 combined（`-c`/`--cc`）合并渲染 | 已在用户文档与 `COMPATIBILITY.md` 分类登记；默认非递归 raw、`-r`、`-t`、单提交、`--root`、`--output`、`--stat`、`-M`、`--format` 均已公开。 |
+| 明确不支持（`DEFER-DTR-01` 剩余） | `--stdin`、`-m` | `-c`/`--cc`、`--combined-all-paths`、`-z` 与 `-C`/`-C -C`/`--find-copies-harder` 已于 Wave AD `DFP-08` 随新命令 [`diff-pairs`](diff-pairs.md) 落地。 |
+
+## Wave AD（2026-12-06，`DFP-08` / `#810`）
+
+- 在 `DiffTreeArgs` 新增并实现 `-c` / `--cc` 合并提交多父 combined diff、`--combined-all-paths`（列出全部父提交原路径）、`-z` / `--null` NUL 终止输出（与新命令 `libra diff-pairs -z` 组成完整 plumbing 管线）以及 `-C[<n>]` / `-C -C` / `--find-copies` / `--find-copies-harder` 拷贝检测。
 
 ## 维护要求
 
