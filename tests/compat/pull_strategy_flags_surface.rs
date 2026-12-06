@@ -43,7 +43,7 @@ fn run(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn pull_help_exposes_ff_only_and_rebase() {
+fn pull_help_pins_strategy_flags() {
     let output = run(&["pull", "--help"]);
     assert!(
         output.status.success(),
@@ -51,6 +51,7 @@ fn pull_help_exposes_ff_only_and_rebase() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
+
     assert!(
         stdout.contains("--ff-only"),
         "pull --help must expose `--ff-only`; stdout: {stdout}"
@@ -63,34 +64,14 @@ fn pull_help_exposes_ff_only_and_rebase() {
         stdout.contains("-r"),
         "pull --help must expose the `-r` short alias for `--rebase`; stdout: {stdout}"
     );
-}
 
-#[test]
-fn pull_help_exposes_recovered_ff_and_depth_flags() {
-    let output = run(&["pull", "--help"]);
-    assert!(
-        output.status.success(),
-        "pull --help should succeed; stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
     for flag in ["--ff", "--no-ff", "--depth"] {
         assert!(
             stdout.contains(flag),
             "pull --help must expose the recovered `{flag}` flag; stdout: {stdout}"
         );
     }
-}
 
-#[test]
-fn pull_help_exposes_squash_and_no_commit() {
-    let output = run(&["pull", "--help"]);
-    assert!(
-        output.status.success(),
-        "pull --help should succeed; stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
     for flag in [
         "--squash",
         "--no-commit",
@@ -109,17 +90,7 @@ fn pull_help_exposes_squash_and_no_commit() {
             "pull --help must expose the implemented `{flag}` flag; stdout: {stdout}"
         );
     }
-}
 
-#[test]
-fn pull_help_omits_genuinely_deferred_flags() {
-    let output = run(&["pull", "--help"]);
-    assert!(
-        output.status.success(),
-        "pull --help should succeed; stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
     // These depend on merge-engine machinery (force-commit override, the
     // autostash state machine, fetch unshallow) that the current build lacks,
     // so they are deferred (not faked) and must not appear.

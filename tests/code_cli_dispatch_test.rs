@@ -71,19 +71,12 @@ fn code_control_command_removed() {
     assert_unknown_code(&output, "libra code-control");
 }
 
-/// Aggregate RC-13 / leftover W5 surface: `code` is gone, `code-control`
-/// stays gone, top-level `graph` is gone, `agent graph` keeps the W5-08
-/// interactive refusal.
+/// Aggregate RC-13 / leftover W5 surface: root help advertises neither
+/// `code` nor `code-control`, top-level `graph` is gone, and `agent graph`
+/// keeps the W5-08 interactive refusal. The standalone tests above pin the
+/// individual unknown-command diagnostics.
 #[test]
 fn breaking_code_surface_migration() {
-    let code = run(&["code"]);
-    assert_unknown_code(&code, "aggregate libra code");
-    let code_diag = diag_of(&code);
-    assert!(
-        code_diag.contains("libra agent") || code_diag.contains("not a libra command"),
-        "aggregate code refusal should mention libra agent: {code_diag}"
-    );
-
     let help = run(&["--help"]);
     assert!(help.status.success(), "root --help should succeed");
     let help_diag = diag_of(&help);
