@@ -834,7 +834,7 @@ fn short_oid(oid: &str) -> String {
     oid.chars().take(8).collect()
 }
 
-fn folder_label(path: &str) -> String {
+pub(super) fn folder_label(path: &str) -> String {
     std::path::Path::new(path)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

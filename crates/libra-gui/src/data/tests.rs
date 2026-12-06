@@ -3995,6 +3995,7 @@ fn uid07_context_and_sources() {
         head: "9d1e4c7".into(),
         object_format: "sha1".into(),
         head_oid: Some("9d1e4c7".into()),
+        branches: Vec::new(),
     };
     let snapshot = snapshot_with_context(SourceState::Available, Some(context));
     let availability = super::availability(Some(&snapshot));
