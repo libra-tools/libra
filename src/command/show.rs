@@ -1351,21 +1351,24 @@ fn display_commit_info(
             notes,
         };
         output.push_str(&formatter.format(commit, &ctx));
-        // ADR-I979-02 / SA-06: `Terminator::None` (`format:`) and
-        // `FormatType::Separator` use separator semantics — they only end with
-        // a newline when a patch/stat block follows; with `--no-patch` (or
-        // quiet header-only mode) the formatted output is the whole payload, so
-        // no extra newline is appended. `Terminator::Newline` (`tformat:` and
-        // bare templates) and presets keep their terminating newline.
-        let append_newline = match &format_type {
-            FormatType::Silent => false,
-            FormatType::Separator
-            | FormatType::Custom {
-                terminator: Terminator::None,
-                ..
-            } => !(args.no_patch || suppress_patch),
-            _ => true,
-        };
+        // ADR-I979-02 / SA-06 / SAA-07: `Terminator::None` (`format:`) and
+        // `FormatType::Separator` never append their own trailing newline —
+        // when a non-empty diff/stat block follows, `show_commit` emits the
+        // single separator newline before that block; when `--no-patch`,
+        // quiet header-only mode, or an empty commit produces no diff/stat
+        // block, no spurious trailing newline is appended. `Terminator::Newline`
+        // (`tformat:` and bare templates) and presets keep their terminating
+        // newline.
+        let _ = suppress_patch;
+        let append_newline = !matches!(
+            &format_type,
+            FormatType::Silent
+                | FormatType::Separator
+                | FormatType::Custom {
+                    terminator: Terminator::None,
+                    ..
+                }
+        );
         if append_newline {
             output.push('\n');
         }

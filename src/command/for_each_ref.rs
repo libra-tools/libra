@@ -75,10 +75,10 @@ pub struct ForEachRefArgs {
     pub format: Option<String>,
 
     /// Sort output by key: `refname`, `objectname`, `version:refname`
-    /// (alias `v:refname`), `objectsize`, the dereference keys `*objectname` /
-    /// `*objecttype` / `*objectsize` (an annotated tag's target), or the date
-    /// keys `committerdate` / `authordate` / `creatordate`; prefix with `-` to
-    /// reverse.
+    /// (alias `v:refname`), `objectsize`, `type` (tag-header target type), the
+    /// dereference keys `*objectname` / `*objecttype` / `*objectsize` (an
+    /// annotated tag's target), or the date keys `committerdate` / `authordate`
+    /// / `creatordate`; prefix with `-` to reverse.
     #[clap(long, value_name = "KEY")]
     pub sort: Option<String>,
 
@@ -486,6 +486,8 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
         sort_entries_by_deref_objectname(&mut entries, reverse)?;
     } else if let Some(reverse) = sort.and_then(parse_deref_objecttype_sort_key) {
         sort_entries_by_deref_objecttype(&mut entries, reverse)?;
+    } else if let Some(reverse) = sort.and_then(parse_tag_header_type_sort_key) {
+        sort_entries_by_tag_header_type(&mut entries, reverse)?;
     } else if let Some(reverse) = sort.and_then(parse_deref_objectsize_sort_key) {
         sort_entries_by_deref_objectsize(&mut entries, reverse)?;
     } else {
@@ -866,6 +868,15 @@ fn parse_deref_objecttype_sort_key(sort: &str) -> Option<bool> {
     }
 }
 
+/// Recognise the `type` (tag-header target type) sort key.
+fn parse_tag_header_type_sort_key(sort: &str) -> Option<bool> {
+    match sort.strip_prefix('-') {
+        Some("type") => Some(true),
+        _ if sort == "type" => Some(false),
+        _ => None,
+    }
+}
+
 /// Recognise the `*objectsize` (dereferenced object size) sort key.
 fn parse_deref_objectsize_sort_key(sort: &str) -> Option<bool> {
     match sort.strip_prefix('-') {
@@ -873,6 +884,24 @@ fn parse_deref_objectsize_sort_key(sort: &str) -> Option<bool> {
         _ if sort == "*objectsize" => Some(false),
         _ => None,
     }
+}
+
+/// Sort entries by `type` (a tag object's recorded `type` header value, empty
+/// for non-tag objects); ties break by refname ascending even when reversed.
+fn sort_entries_by_tag_header_type(entries: &mut [RefEntry], reverse: bool) -> CliResult<()> {
+    let mut types: Vec<&'static str> = Vec::with_capacity(entries.len());
+    for entry in entries.iter() {
+        types.push(ref_tag_header_type(entry)?);
+    }
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        let primary = types[a].cmp(types[b]);
+        let primary = if reverse { primary.reverse() } else { primary };
+        primary.then_with(|| entries[a].refname.cmp(&entries[b].refname))
+    });
+    let reordered: Vec<RefEntry> = order.into_iter().map(|i| entries[i].clone()).collect();
+    entries.clone_from_slice(&reordered);
+    Ok(())
 }
 
 /// Sort entries by `*objecttype` (the type of the object an annotated tag
@@ -1024,6 +1053,31 @@ fn ref_deref_objectname(entry: &RefEntry) -> CliResult<String> {
     Ok(ref_deref_target(entry)?
         .map(|(hash, _)| hash.to_string())
         .unwrap_or_default())
+}
+
+/// Git's `%(type)`: for an annotated tag object, the value of its `type` header
+/// (`"commit"`, `"tree"`, `"blob"`, or `"tag"` for nested tags); empty for
+/// non-tag objects (commits, trees, blobs).
+fn ref_tag_header_type(entry: &RefEntry) -> CliResult<&'static str> {
+    if entry.objecttype != "tag" {
+        return Ok("");
+    }
+    let hash =
+        crate::internal::object_format::parse_repo_oid(&entry.objectname).map_err(|source| {
+            CliError::fatal(format!(
+                "ref '{}' has an invalid object id '{}': {source}",
+                entry.refname, entry.objectname
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+    let tag = load_object::<GitTag>(&hash).map_err(|source| {
+        CliError::fatal(format!(
+            "failed to read tag object {hash} for ref '{}': {source}",
+            entry.refname
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    Ok(object_type_name(tag.object_type))
 }
 
 /// Git's `%(*objecttype)`: the type of the object an annotated tag dereferences
@@ -1528,7 +1582,7 @@ fn render_output(
 pub(crate) fn validate_ref_format(format: &str) -> CliResult<()> {
     validate_contents_lines_atoms(format)?;
     let dummy_entry = direct_ref_entry("refs/tags/dummy".to_string(), "0".repeat(40), "commit");
-    const DUMMY_ATOMS: [(&str, &str); 37] = [
+    const DUMMY_ATOMS: [(&str, &str); 38] = [
         ("worktreepath", ""),
         ("raw:size", ""),
         ("raw", ""),
@@ -1542,6 +1596,7 @@ pub(crate) fn validate_ref_format(format: &str) -> CliResult<()> {
         ("*objectname", ""),
         ("*objecttype", ""),
         ("*objectsize", ""),
+        ("type", ""),
         ("HEAD", ""),
         ("upstream:short", ""),
         ("upstream", ""),
@@ -1717,6 +1772,12 @@ fn render_format(
         String::new()
     };
     let deref_objectname_short: String = deref_objectname.chars().take(7).collect();
+    // `%(type)`: tag-header target type (`""` for non-tag objects); computed lazily.
+    let tag_header_type = if format.contains("%(type)") {
+        ref_tag_header_type(entry)?
+    } else {
+        ""
+    };
     // `%(*objecttype)` / `%(*objectsize)`: the type / byte size of the object an
     // annotated tag dereferences to (empty for non-tag refs); computed lazily.
     let deref_objecttype = if format.contains("%(*objecttype)") {
@@ -1810,7 +1871,7 @@ fn render_format(
     // Atom name (inside `%(...)`) -> value. Single-pass substitution below
     // writes each value literally, so a value containing `%(` is never
     // re-parsed as an atom and never trips the unknown-atom check.
-    let atoms: [(&str, &str); 37] = [
+    let atoms: [(&str, &str); 38] = [
         ("worktreepath", worktreepath.as_str()),
         ("raw:size", raw_size.as_str()),
         ("raw", raw.as_str()),
@@ -1824,6 +1885,7 @@ fn render_format(
         ("*objectname", deref_objectname.as_str()),
         ("*objecttype", deref_objecttype.as_str()),
         ("*objectsize", deref_objectsize.as_str()),
+        ("type", tag_header_type),
         ("HEAD", head_marker),
         ("upstream:short", upstream_short),
         ("upstream", upstream),

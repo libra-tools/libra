@@ -188,3 +188,9 @@ log --graph keeps topological order across interleaved dates
 回归：`log_test::log_issue1040_graph_{interleaved_dates,multi_tip_lifo,skip,limit}`（4 门）。
 
 - 2026-12-04（#545 AR-06 / ADR-AR-06-date）：共享 `crates/libra-core/src/internal/log/date_parser.rs::parse_date` 在保留既有日期格式与 RFC 3339 解析分支不变的前提下新增 `%Y-%m-%dT%H:%M:%S%z` 分支，使 `log --since`/`--until` 与 `archive --mtime` 共同支持 ISO 8601 basic 数字偏移（`YYYY-MM-DDTHH:MM:SS±HHMM`）并继续拒绝非法偏移（如 `-2500`）。回归：`internal::log::date_parser::tests::ar06_date_parser_*`（4 门）与 `ar06_log_since_t_basic_offset`。
+- 2026-12-05（Wave AB：`LSD-12` #956、`LSD-13` #957、`LSD-17` #962、`LSD-18` #963、`LSD-20` #965）：
+  - `LSD-12`（#956）：新增 `--do-walk` 与 `--no-tags`，分别与 `--no-walk`/`--tags` 构成后出现优先（last-one-wins，覆盖人类与 `--json` 输出）。
+  - `LSD-13`（#957）：补全 `%ah`/`%ch` 与 `--date=human` 的完整 Git human/relative 日期分支（关闭 `issues/957.md` 的 `DEFER-957-01/02`）。
+  - `LSD-17`（#962）：`--follow` 与 `--no-follow` 改为后出现优先（不再 clap 冲突），并将 `--follow` 路径数不为 1 的校验失败统一为退出码 `128`。
+  - `LSD-18`（#963）：`log -q/--quiet --output=<file>` 抑制前置 diff 标志（如 `-p`/`--stat`），仍将提交头写入 `<file>` 且保持 stdout 为空。
+  - `LSD-20`（#965）：`--since`/`--after` 与 `--until`/`--before` 改为后出现优先，且日期解析新增 RFC 2822、原始 `<ts> <tz>` 与 `@<ts>` 支持。

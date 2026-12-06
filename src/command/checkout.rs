@@ -645,7 +645,7 @@ async fn run_checkout(
                 detail: format!("invalid HEAD commit '{commit}'"),
             }
         })?;
-        switch::detach_head_in_place(commit_id, switch::NavigationCommand::Checkout)
+        switch::detach_head_in_place(commit_id, switch::NavigationCommand::Checkout, None)
             .await
             .map_err(map_switch_error)?;
         return Ok(CheckoutOutput {
@@ -7577,10 +7577,14 @@ async fn checkout_merge_to_target(
         .await
         .map_err(map_switch_error)
     } else {
-        switch::detach_head_in_place(target_commit, switch::NavigationCommand::Checkout)
-            .await
-            .map(|_| ())
-            .map_err(map_switch_error)
+        switch::detach_head_in_place(
+            target_commit,
+            switch::NavigationCommand::Checkout,
+            Some(target_name.as_str()),
+        )
+        .await
+        .map(|_| ())
+        .map_err(map_switch_error)
     };
     if let Err(err) = head_result {
         let wt_conflicts = snapshot.rollback();
@@ -7724,7 +7728,7 @@ async fn check_and_switch_branch_with_options(
 }
 
 async fn checkout_detached_with_options(
-    _target: String,
+    target: String,
     commit_id: ObjectHash,
     previous_branch: Option<String>,
     previous_commit: Option<String>,
@@ -7735,10 +7739,15 @@ async fn checkout_detached_with_options(
     let previous_head = Head::current_result()
         .await
         .map_err(|error| map_checkout_branch_store_error("resolve HEAD", error))?;
-    if let Err(err) =
-        switch::checkout_to_commit_with_options(commit_id, output, force, preserve_paths)
-            .await
-            .map_err(map_switch_error)
+    if let Err(err) = switch::checkout_to_commit_with_options(
+        commit_id,
+        output,
+        force,
+        preserve_paths,
+        Some(target.as_str()),
+    )
+    .await
+    .map_err(map_switch_error)
     {
         let rollback = rollback_head_to_previous(&previous_head, &commit_id.to_string()).await;
         return Err(attach_rollback_conflict(err, rollback));

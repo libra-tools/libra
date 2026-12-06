@@ -37,7 +37,7 @@ When stdout is a terminal, output is sent through a pager. In JSON mode, structu
 When stdout is piped and the downstream command exits early, `libra grep` exits quietly without
 printing panic/backtrace or `Broken pipe` diagnostics.
 
-Exit codes follow Git's grep contract: matches exit 0, no selected matches exit 1 without an error diagnostic, grep command errors (for example invalid regexes, missing pattern files, or invalid `--tree` revisions) exit 2, and Git-aligned 128 refusal paths (`-O` outside worktree, `--no-index`/`--untracked` with revs or missing/outside-tree paths, and invalid `color.grep.<slot>` values) exit 128. Repository preflight errors such as running repository mode outside a Libra repository keep the standard Libra fatal exit code.
+Exit codes follow Git's grep contract: matches exit 0, no selected matches exit 1 without an error diagnostic, grep command errors (for example invalid regexes, missing pattern files, or invalid `--tree` revisions) exit 2, and Git-aligned 128 refusal paths (`-O` outside worktree, `--no-index`/`--untracked` with revs or missing/outside-tree paths, boolean pattern expression syntax errors, and invalid `color.grep.<slot>` values) exit 128. Repository preflight errors such as running repository mode outside a Libra repository keep the standard Libra fatal exit code.
 
 ### Pattern expressions
 
@@ -46,7 +46,7 @@ Patterns from `-e`, `-f` (each non-empty line in order), and the positional patt
 - **Precedence:** `--not` (repeatable, e.g. `--not --not`) > `--and` > `--or`. Adjacent operands without an explicit operator are an implicit `--or`; leading or trailing `--or` is ignored, and a lone `--or` without other effective tokens leaves the first positional argument as the pattern.
 - **Line negation (`-v`):** Negates the entire evaluated expression for each line.
 - **File-level `--all-match`:** Collects requirements along the right spine of the top-level right-associative OR tree; every requirement must match at least one line in the file for any line from that file to be emitted. A parenthesized group on the left is one requirement, whereas a sole or rightmost group expands onto the right spine (matching Git).
-- **Syntax errors:** Dangling or misplaced operators (`--and not preceded by pattern expression`, `--and not followed by pattern expression`, `--not not followed by pattern expression`, `--not followed by non pattern expression`, `unmatched ( for expression group`, `incomplete pattern expression group: )`, or an operator after a positional argument `option '<op>' must come before non-option arguments`) fail before searching with `LBR-CLI-002` and exit code 2 (Git: 128).
+- **Syntax errors:** Dangling or misplaced operators (`--and not preceded by pattern expression`, `--and not followed by pattern expression`, `--not not followed by pattern expression`, `--not followed by non pattern expression`, `unmatched ( for expression group`, `incomplete pattern expression group: )`, or an operator after a positional argument `option '<op>' must come before non-option arguments`) fail before searching with `LBR-CLI-002` and exit code `128` (matching Git 2.56.0).
 
 ## Options
 
@@ -484,14 +484,14 @@ jj does not have a built-in grep command. Users are expected to use external too
 | Full name | `--full-name` | `--full-name` | N/A |
 | Max depth | `--max-depth <DEPTH>`, `--recursive`, `--no-recursive` | `--max-depth <DEPTH>`, `--recursive`, `--no-recursive` | Equivalent: `--recursive` (`-1`), `--no-recursive` (`0`), and `--max-depth` are last-one-wins, and active wildcard pathspecs ignore `--max-depth` for files they match. With no pathspec, both measure from the current directory (Libra scopes a no-pathspec repository search to the current directory) — pass `:/` to search the whole tree. |
 | Threads | Not supported | `--threads` | N/A |
-| Color | `--color` / `--no-color`, `color.grep`, `color.ui`, `color.grep.<slot>` | `--color` | Explicit `--color=auto` cannot override `color.grep=always` because `--color` defaults to `auto` |
+| Color | `--color` / `--no-color`, `color.grep`, `color.ui`, `color.grep.<slot>` | `--color` | Explicit `--color=auto`/`--no-color` overrides `color.grep`/`color.ui`; `color.grep.match*` follows Git declaration order |
 | JSON output | Built-in JSON structure | Not supported | N/A |
 
 Note: jj does not have a built-in grep command. Users rely on external tools like `grep`, `rg`, or `ag` for text search.
 
 ## Color Output
 
-`libra grep` follows Git color precedence: CLI `--color` / `--no-color` (and `NO_COLOR` / `--machine`) > `color.grep` > `color.ui` > terminal detection. JSON output (`--json` / `--machine`) is never colorized.
+`libra grep` follows Git color precedence: explicit CLI `--color[=<when>]` / `--no-color` (including explicit `--color=auto`, overriding `color.grep=always` and `color.ui=always`) > `color.grep` > `color.ui` > terminal detection. JSON output (`--json` / `--machine`) is never colorized.
 
 - `color.grep` and `color.ui` accept `always`, `never`, `auto`, and Git boolean/numeric values (`true`/`yes`/`on`/non-zero integer behave as `auto`; `false`/`no`/`off`/`0`/empty behave as `never`). Invalid values fail before searching with `LBR-CLI-002` (exit 2).
 - Supported `color.grep.<slot>` keys and defaults:
@@ -502,11 +502,11 @@ Note: jj does not have a built-in grep command. Users rely on external tools lik
   - `color.grep.context` (default: none)
   - `color.grep.selected` (default: none)
   - `color.grep.function` (default: none)
-  - `color.grep.match` (alias setting both `color.grep.matchSelected` and `color.grep.matchContext`)
+  - `color.grep.match` (alias setting both `color.grep.matchSelected` and `color.grep.matchContext`; applied in Git cascade and declaration order across system/global/local/`-c` scopes relative to `matchSelected` and `matchContext`)
   - `color.grep.matchSelected` (default: bold red `\e[1;31m`)
   - `color.grep.matchContext` (default: bold red `\e[1;31m`)
 - Color values follow Git's color grammar: attributes (`bold`, `dim`, `italic`, `ul`, `blink`, `reverse`, `strike`, `no-*`) plus optional foreground/background color names, 0–255 ANSI codes, `#rrggbb` / `#rgb`, or `normal`. Escape sequences terminate with `\e[m`. Invalid `color.grep.<slot>` values fail before searching with `LBR-CLI-002` and exit `128`, even when `--color=never` is passed.
-- Known differences (`DEFER-GR-05`): (1) because the global `--color` option defaults to `auto`, passing explicit `--color=auto` does not override `color.grep=always`; (2) `NO_COLOR` / `TERM=dumb` force `auto` color to `never` per Libra's global output policy; (3) when both `color.grep.match` and `color.grep.matchSelected`/`color.grep.matchContext` are configured, the more specific slot (`matchSelected`/`matchContext`) overrides `match` regardless of config insertion order.
+- Known difference: `NO_COLOR` / `TERM=dumb` force `auto` color to `never` per Libra's global output policy.
 
 ## Error Handling
 
@@ -520,7 +520,7 @@ Note: jj does not have a built-in grep command. Users rely on external tools lik
 | `--no-index` / `--untracked` with revs before `--` (`--no-index or --untracked cannot be used with revs`) | `LBR-CLI-002` (CliInvalidArguments) | 128 |
 | `--no-index` / `--untracked` missing unseparated path (`<path>: no such path in the working tree.`) | `LBR-CLI-002` (CliInvalidArguments) | 128 |
 | `--no-index` path outside search tree (`'<path>' is outside the directory tree`) | `LBR-CLI-002` (CliInvalidArguments) | 128 |
-| Pattern expression syntax error (`--and not preceded by pattern expression`, `--and not followed by pattern expression`, `--not not followed by pattern expression`, `--not followed by non pattern expression`, `unmatched ( for expression group`, `incomplete pattern expression group: )`, `option '<op>' must come before non-option arguments`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
+| Pattern expression syntax error (`--and not preceded by pattern expression`, `--and not followed by pattern expression`, `--not not followed by pattern expression`, `--not followed by non pattern expression`, `unmatched ( for expression group`, `incomplete pattern expression group: )`, `option '<op>' must come before non-option arguments`) | `LBR-CLI-002` (CliInvalidArguments) | 128 |
 | Repository read failure during revision resolution | `LBR-REPO-002` (RepoCorrupt) | 2 (Git: 128) |
 | No matches found | Status-only signal | 1 |
 | `--[no-]exclude-standard` on tracked contents (default / `--cached` / `--tree`) | `LBR-CLI-002` (CliInvalidArguments) | 2 |

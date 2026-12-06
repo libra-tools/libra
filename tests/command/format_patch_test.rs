@@ -2757,12 +2757,18 @@ fn stat_block_matches_libra_diff_stat() {
     let parent = run_libra_command(&["rev-parse", "HEAD~1"], repo.path());
     let head_id = String::from_utf8_lossy(&head.stdout).trim().to_string();
     let parent_id = String::from_utf8_lossy(&parent.stdout).trim().to_string();
-    let diff_stat = run_libra_command(&["diff", "--stat", &parent_id, &head_id], repo.path());
-    assert_cli_success(&diff_stat, "diff --stat");
+    let diff_stat = run_libra_command(
+        &["diff", "--stat", "--summary", &parent_id, &head_id],
+        repo.path(),
+    );
+    assert_cli_success(&diff_stat, "diff --stat --summary");
     let expected = String::from_utf8_lossy(&diff_stat.stdout)
         .trim_end_matches('\n')
         .to_string();
-    assert_eq!(stat_block, expected, "stat block vs libra diff --stat");
+    assert_eq!(
+        stat_block, expected,
+        "stat block vs libra diff --stat --summary"
+    );
 }
 
 #[test]
@@ -7445,7 +7451,7 @@ fn cover_from_description() {
         "AC6 byte boundary"
     );
 
-    // AC8: an invalid mode is rejected even without a cover letter.
+    // AC8: an invalid mode is rejected with exit 128 even without a cover letter.
     let invalid = run_libra_command(
         &[
             "format-patch",
@@ -7456,11 +7462,11 @@ fn cover_from_description() {
         ],
         lp,
     );
-    assert!(!invalid.status.success(), "AC8");
+    assert_eq!(invalid.status.code(), Some(128), "AC8 exit code 128");
     let stderr = String::from_utf8_lossy(&invalid.stderr);
     assert!(stderr.lines().any(|line| line == "Error-Code: LBR-CLI-002"));
     assert!(
-        stderr.contains("invalid cover from description mode"),
+        stderr.contains("fatal: garbage: invalid cover from description mode"),
         "{stderr}"
     );
     assert!(invalid.stdout.is_empty());
@@ -7585,11 +7591,11 @@ fn format_cover_from_description_config() {
         "garbage config",
     );
     let invalid = run_libra_command(&["format-patch", "-1", "--stdout"], p);
-    assert!(!invalid.status.success(), "AC6");
+    assert_eq!(invalid.status.code(), Some(128), "AC6 exit code 128");
     let stderr = String::from_utf8_lossy(&invalid.stderr);
     assert!(stderr.lines().any(|line| line == "Error-Code: LBR-CLI-003"));
     assert!(
-        stderr.contains("invalid cover from description mode"),
+        stderr.contains("fatal: garbage: invalid cover from description mode"),
         "{stderr}"
     );
     assert!(invalid.stdout.is_empty());
@@ -7604,11 +7610,11 @@ fn format_cover_from_description_config() {
         ],
         p,
     );
-    assert!(!invalid.status.success(), "AC8");
+    assert_eq!(invalid.status.code(), Some(128), "AC8 exit code 128");
     let stderr = String::from_utf8_lossy(&invalid.stderr);
     assert!(stderr.lines().any(|line| line == "Error-Code: LBR-CLI-003"));
     assert!(
-        stderr.contains("invalid cover from description mode"),
+        stderr.contains("fatal: garbage: invalid cover from description mode"),
         "{stderr}"
     );
     assert!(invalid.stdout.is_empty());
@@ -14814,5 +14820,686 @@ fn t4036_signer_mime_cases() {
     assert_eq!(
         mime_version_count, 1,
         "AC4 --attach -s must emit exactly one MIME-Version header:\n{ac4_text}"
+    );
+}
+
+/// DFP-24 (#886; TC-1469 / `t4014-format-patch.sh`): long `From:` headers fold at
+/// 78 display columns on word boundaries with single-space continuation indents
+/// under `--no-encode-email-headers` (and for long ASCII author names), matching
+/// Git's `[77, 76, 34]` line lengths verbatim on the 22x `Foö Bar` repro, while
+/// keeping short headers single-line and RFC 2047 encoded headers cleanly folded.
+#[test]
+fn from_header_folding_no_encode_and_ascii() {
+    use std::process::Command;
+
+    use unicode_width::UnicodeWidthStr;
+
+    let libra_repo = create_committed_repo_via_cli();
+    let lp = libra_repo.path();
+
+    let git_repo = tempdir().expect("git tempdir");
+    let gp = git_repo.path();
+    let run_git = |args: &[&str], envs: &[(&str, &str)]| -> std::process::Output {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(gp)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn git")
+    };
+    assert!(run_git(&["init", "-q"], &[]).status.success());
+    assert!(
+        run_git(&["config", "user.name", "Test"], &[])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&["config", "user.email", "t@e"], &[])
+            .status
+            .success()
+    );
+    fs::write(gp.join("f.txt"), "0\n").expect("git init file");
+    assert!(run_git(&["add", "f.txt"], &[]).status.success());
+    assert!(
+        run_git(&["commit", "-q", "-m", "init"], &[])
+            .status
+            .success()
+    );
+
+    let commit_pair = |idx: usize, author_name: &str, author_email: &str, msg: &str| {
+        fs::write(lp.join("f.txt"), format!("{idx}\n")).expect("write libra f.txt");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "libra add");
+        let l_commit = base_libra_command(&["commit", "-m", msg, "--no-verify"], lp)
+            .env("GIT_AUTHOR_NAME", author_name)
+            .env("GIT_AUTHOR_EMAIL", author_email)
+            .output()
+            .expect("libra commit");
+        assert_cli_success(&l_commit, "libra commit");
+
+        fs::write(gp.join("f.txt"), format!("{idx}\n")).expect("write git f.txt");
+        assert!(run_git(&["add", "f.txt"], &[]).status.success());
+        assert!(
+            run_git(
+                &["commit", "-q", "-m", msg],
+                &[
+                    ("GIT_AUTHOR_NAME", author_name),
+                    ("GIT_AUTHOR_EMAIL", author_email),
+                ],
+            )
+            .status
+            .success()
+        );
+    };
+
+    // AC1 (TC-1469 / t4014): 22x "Foö Bar" + <a@b> under --no-encode-email-headers
+    // folds into exact line widths [77, 76, 34] matching Git verbatim.
+    let long_nonascii = std::iter::repeat_n("Foö Bar", 22)
+        .collect::<Vec<_>>()
+        .join(" ");
+    commit_pair(1, &long_nonascii, "a@b", "long non-ascii author");
+    {
+        let l_out = run_libra_command(
+            &[
+                "format-patch",
+                "-1",
+                "--stdout",
+                "--no-encode-email-headers",
+                "HEAD",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_out, "AC1 libra");
+        let g_out = run_git(
+            &[
+                "format-patch",
+                "-1",
+                "--stdout",
+                "--no-encode-email-headers",
+                "HEAD",
+            ],
+            &[],
+        );
+        assert!(g_out.status.success(), "AC1 git");
+        let l_patch = String::from_utf8(l_out.stdout).expect("utf8");
+        let g_patch = String::from_utf8(g_out.stdout).expect("utf8");
+        let l_from = extract_folded_header(&l_patch, "From");
+        let g_from = extract_folded_header(&g_patch, "From");
+        let widths: Vec<usize> = l_from.lines().map(UnicodeWidthStr::width).collect();
+        assert_eq!(
+            widths,
+            vec![77, 76, 34],
+            "AC1 line display widths:\n{l_from}"
+        );
+        assert_eq!(l_from, g_from, "AC1 folded From must match Git verbatim");
+
+        // Cover letter `--from` also folds identically under `--no-encode-email-headers`.
+        let from_arg = format!("--from={long_nonascii} <a@b>");
+        let l_cover = run_libra_command(
+            &[
+                "format-patch",
+                "-1",
+                "--cover-letter",
+                "--stdout",
+                "--no-encode-email-headers",
+                &from_arg,
+                "HEAD",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_cover, "AC1 cover libra");
+        let g_cover = run_git(
+            &[
+                "format-patch",
+                "-1",
+                "--cover-letter",
+                "--stdout",
+                "--no-encode-email-headers",
+                &from_arg,
+                "HEAD",
+            ],
+            &[],
+        );
+        assert!(g_cover.status.success(), "AC1 cover git");
+        let l_cover_from =
+            extract_folded_header(&String::from_utf8(l_cover.stdout).expect("utf8"), "From");
+        let g_cover_from =
+            extract_folded_header(&String::from_utf8(g_cover.stdout).expect("utf8"), "From");
+        assert_eq!(
+            l_cover_from, g_cover_from,
+            "AC1 cover-letter From must match Git verbatim"
+        );
+
+        // AC2 control: with default `--encode-email-headers`, RFC 2047 folding stays intact.
+        let l_enc = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], lp);
+        assert_cli_success(&l_enc, "AC2 encoded libra");
+        let g_enc = run_git(&["format-patch", "-1", "--stdout", "HEAD"], &[]);
+        assert!(g_enc.status.success(), "AC2 encoded git");
+        let l_enc_from =
+            extract_folded_header(&String::from_utf8(l_enc.stdout).expect("utf8"), "From");
+        let g_enc_from =
+            extract_folded_header(&String::from_utf8(g_enc.stdout).expect("utf8"), "From");
+        assert_eq!(
+            l_enc_from, g_enc_from,
+            "AC2 RFC 2047 From must match Git verbatim"
+        );
+    }
+
+    // Long pure-ASCII author folds identically with default and `--no-encode-email-headers`.
+    let long_ascii = std::iter::repeat_n("Foo Bar", 22)
+        .collect::<Vec<_>>()
+        .join(" ");
+    commit_pair(2, &long_ascii, "a@b", "long ascii author");
+    {
+        let l_out = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], lp);
+        assert_cli_success(&l_out, "long ascii libra");
+        let g_out = run_git(&["format-patch", "-1", "--stdout", "HEAD"], &[]);
+        assert!(g_out.status.success(), "long ascii git");
+        let l_from = extract_folded_header(&String::from_utf8(l_out.stdout).expect("utf8"), "From");
+        let g_from = extract_folded_header(&String::from_utf8(g_out.stdout).expect("utf8"), "From");
+        let widths: Vec<usize> = l_from.lines().map(UnicodeWidthStr::width).collect();
+        assert_eq!(widths, vec![77, 76, 34]);
+        assert_eq!(l_from, g_from, "long ASCII From must match Git verbatim");
+    }
+
+    // Short author control stays single-line, and multiple `--to`/`--cc` fold cleanly.
+    commit_pair(3, "Alice", "alice@example.com", "short author");
+    {
+        let l_out = run_libra_command(
+            &[
+                "format-patch",
+                "-1",
+                "--stdout",
+                "--no-encode-email-headers",
+                "--to=one@example.com",
+                "--to=two@example.com",
+                "--cc=cc1@example.com",
+                "--cc=cc2@example.com",
+                "HEAD",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_out, "short author libra");
+        let patch = String::from_utf8(l_out.stdout).expect("utf8");
+        let from = extract_folded_header(&patch, "From");
+        assert_eq!(from, "From: Alice <alice@example.com>");
+        assert_eq!(
+            extract_folded_header(&patch, "To"),
+            "To: one@example.com,\n    two@example.com"
+        );
+        assert_eq!(
+            extract_folded_header(&patch, "Cc"),
+            "Cc: cc1@example.com,\n    cc2@example.com"
+        );
+    }
+}
+
+/// DFP-26 (#905; TC-1541 / `t4014` "cover-letter inherits diff options"): cover
+/// letters and individual patches emit `--summary` lines (`rename`, `create mode`,
+/// `delete mode`, `mode change`) below the diffstat matching Git, while `-p`/
+/// `--no-stat` suppresses patch stat+summary and `--numstat` avoids spurious
+/// summary duplication.
+#[test]
+fn cover_letter_and_patch_emit_diffstat_summary_lines() {
+    use std::process::Command;
+
+    let libra_repo = tempdir().expect("libra repo");
+    let git_repo = tempdir().expect("git repo");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    let run_git = |args: &[&str]| -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(gp)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git")
+    };
+
+    assert_cli_success(&run_libra_command(&["init", "."], lp), "libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], lp),
+        "libra name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@e"], lp),
+        "libra email",
+    );
+    assert!(run_git(&["init", "-q", "-b", "main", "."]).status.success());
+    assert!(run_git(&["config", "user.name", "T"]).status.success());
+    assert!(run_git(&["config", "user.email", "t@e"]).status.success());
+
+    // Commit 1 (root): initial files.
+    for root in [lp, gp] {
+        fs::write(root.join("file"), "hello\nworld\n").expect("write file");
+        fs::write(root.join("delme"), "bye\n").expect("write delme");
+        fs::write(root.join("chmodme"), "#!/bin/sh\necho hi\n").expect("write chmodme");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add 1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], lp),
+        "libra commit 1",
+    );
+    assert!(run_git(&["add", "."]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "initial"]).status.success());
+
+    // Root commit patch emits `create mode` summary lines.
+    {
+        let root_out = run_libra_command(
+            &[
+                "format-patch",
+                "--root",
+                "-1",
+                "--stdout",
+                "--no-thread",
+                "--no-signature",
+            ],
+            lp,
+        );
+        assert_cli_success(&root_out, "root format-patch");
+        let root_text = String::from_utf8(root_out.stdout).expect("utf8");
+        assert!(
+            root_text.contains(" create mode 100644 chmodme\n")
+                && root_text.contains(" create mode 100644 delme\n")
+                && root_text.contains(" create mode 100644 file\n"),
+            "root commit patch must emit create mode summary lines:\n{root_text}"
+        );
+    }
+
+    // Commit 2: rename `file` -> `foo` (Issue #905 repro).
+    assert_cli_success(&run_libra_command(&["mv", "file", "foo"], lp), "libra mv");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "rename file to foo", "--no-verify"], lp),
+        "libra commit rename",
+    );
+    assert!(run_git(&["mv", "file", "foo"]).status.success());
+    assert!(
+        run_git(&["commit", "-q", "-m", "rename file to foo"])
+            .status
+            .success()
+    );
+
+    // AC1: `--cover-letter -o p1 -1` emits rename diffstat + summary line before `-- `.
+    {
+        let l_dir = run_libra_command(&["format-patch", "--cover-letter", "-o", "p1", "-1"], lp);
+        assert_cli_success(&l_dir, "AC1 libra -o p1");
+        let cover = fs::read_to_string(lp.join("p1").join("0000-cover-letter.patch"))
+            .expect("read cover letter");
+        let patch = fs::read_to_string(lp.join("p1").join("0001-rename-file-to-foo.patch"))
+            .expect("read patch 1");
+        for (label, text) in [("cover", &cover), ("patch", &patch)] {
+            assert!(
+                text.contains(" file => foo | 0\n"),
+                "AC1 {label} missing stat line:\n{text}"
+            );
+            assert!(
+                text.contains(" 1 file changed, 0 insertions(+), 0 deletions(-)\n"),
+                "AC1 {label} missing stat summary:\n{text}"
+            );
+            assert!(
+                text.contains(" rename file => foo (100%)\n"),
+                "AC1 {label} missing rename summary line:\n{text}"
+            );
+        }
+        let rename_pos = cover
+            .find(" rename file => foo (100%)")
+            .expect("rename pos");
+        let sig_pos = cover.find("\n-- \n").expect("signature pos");
+        assert!(
+            rename_pos < sig_pos,
+            "AC1 rename summary must precede `-- ` signature:\n{cover}"
+        );
+
+        // Compare cover letter body byte-for-byte against Git.
+        let extract_body = |text: &str| -> String {
+            let start = text.find("*** BLURB HERE ***").expect("blurb");
+            let end = text[start..]
+                .find("\n-- \n")
+                .map(|i| start + i)
+                .unwrap_or(text.len());
+            text[start..end].to_string()
+        };
+        let g_dir = run_git(&["format-patch", "--cover-letter", "-o", "p1", "-1"]);
+        assert!(g_dir.status.success(), "AC1 git -o p1");
+        let g_cover = fs::read_to_string(gp.join("p1").join("0000-cover-letter.patch"))
+            .expect("read git cover");
+        assert_eq!(
+            extract_body(&cover),
+            extract_body(&g_cover),
+            "AC1 cover body must match Git verbatim"
+        );
+    }
+
+    // AC3: `-p` and `--no-stat` suppress both diffstat and summary lines on patches,
+    // and `--numstat` emits numstat without summary duplication.
+    {
+        for flag in ["-p", "--no-stat"] {
+            let out = run_libra_command(
+                &[
+                    "format-patch",
+                    flag,
+                    "-1",
+                    "--stdout",
+                    "--no-thread",
+                    "--no-signature",
+                ],
+                lp,
+            );
+            assert_cli_success(&out, flag);
+            let text = String::from_utf8(out.stdout).expect("utf8");
+            assert!(
+                !text.contains(" file => foo | 0"),
+                "AC3 {flag} must suppress diffstat:\n{text}"
+            );
+            assert!(
+                !text.contains(" rename file => foo (100%)"),
+                "AC3 {flag} must suppress summary line:\n{text}"
+            );
+            assert!(
+                text.contains("diff --git a/file b/foo"),
+                "AC3 {flag} must keep unified patch:\n{text}"
+            );
+        }
+
+        let numstat = run_libra_command(
+            &[
+                "format-patch",
+                "--numstat",
+                "-1",
+                "--stdout",
+                "--no-thread",
+                "--no-signature",
+            ],
+            lp,
+        );
+        assert_cli_success(&numstat, "--numstat");
+        let text = String::from_utf8(numstat.stdout).expect("utf8");
+        assert!(
+            text.contains("0\t0\tfile => foo\n"),
+            "AC3 --numstat must emit numstat:\n{text}"
+        );
+        assert!(
+            !text.contains(" rename file => foo (100%)"),
+            "AC3 --numstat must not duplicate summary:\n{text}"
+        );
+    }
+
+    // AC2: create, delete, and mode change emit summary lines matching Git in both
+    // the cover letter and the individual patch.
+    for root in [lp, gp] {
+        fs::write(root.join("created.txt"), "new file\n").expect("write created");
+        fs::remove_file(root.join("delme")).expect("remove delme");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(root.join("chmodme"))
+                .expect("meta")
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(root.join("chmodme"), perms).expect("chmod");
+        }
+    }
+    assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add cdm");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "create delete mode", "--no-verify"], lp),
+        "libra commit cdm",
+    );
+    assert!(run_git(&["add", "-A"]).status.success());
+    assert!(
+        run_git(&["commit", "-q", "-m", "create delete mode"])
+            .status
+            .success()
+    );
+
+    {
+        let l_out = run_libra_command(
+            &[
+                "format-patch",
+                "--cover-letter",
+                "-2",
+                "--stdout",
+                "--no-thread",
+                "--no-signature",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_out, "AC2 libra -2");
+        let g_out = run_git(&[
+            "format-patch",
+            "--cover-letter",
+            "-2",
+            "--stdout",
+            "--no-thread",
+            "--no-signature",
+        ]);
+        assert!(g_out.status.success(), "AC2 git -2");
+        let l_text = String::from_utf8(l_out.stdout).expect("utf8");
+        let g_text = String::from_utf8(g_out.stdout).expect("utf8");
+
+        let cover_body = |text: &str| -> String {
+            let start = text.find("*** BLURB HERE ***").expect("blurb");
+            let end = text[start..]
+                .find("\nFrom ")
+                .map(|i| start + i)
+                .unwrap_or(text.len());
+            text[start..end].trim_end().to_string()
+        };
+        let l_cover = cover_body(&l_text);
+        let g_cover = cover_body(&g_text);
+        assert!(
+            l_cover.contains(" create mode 100644 created.txt"),
+            "AC2 create mode missing:\n{l_cover}"
+        );
+        assert!(
+            l_cover.contains(" delete mode 100644 delme"),
+            "AC2 delete mode missing:\n{l_cover}"
+        );
+        assert!(
+            l_cover.contains(" rename file => foo (100%)"),
+            "AC2 rename summary missing:\n{l_cover}"
+        );
+        #[cfg(unix)]
+        assert!(
+            l_cover.contains(" mode change 100644 => 100755 chmodme"),
+            "AC2 mode change missing:\n{l_cover}"
+        );
+        assert_eq!(l_cover, g_cover, "AC2 cover body must match Git verbatim");
+    }
+}
+
+/// DFP-27 (#906; TC-1544 / `t4014`): invalid `format.coverFromDescription` and
+/// `--cover-from-description` both exit 128 with Git's diagnostic and write zero
+/// patch files, while all valid modes work via config and CLI.
+#[test]
+fn invalid_cover_from_description_exits_128_with_no_writes() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    fs::write(p.join("a.txt"), "a\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "commit",
+    );
+
+    // AC2: invalid CLI `--cover-from-description garbage` exits 128 and writes 0 files.
+    let cli_out_dir = tempdir().expect("cli out dir");
+    let cli_bad = run_libra_command(
+        &[
+            "format-patch",
+            "--cover-letter",
+            "--cover-from-description",
+            "garbage",
+            "-o",
+            cli_out_dir.path().to_str().expect("utf8"),
+            "-1",
+        ],
+        p,
+    );
+    assert_eq!(cli_bad.status.code(), Some(128), "AC2 CLI must exit 128");
+    let cli_err = String::from_utf8_lossy(&cli_bad.stderr);
+    assert!(
+        cli_err.contains("fatal: garbage: invalid cover from description mode"),
+        "AC2 CLI diagnostic mismatch: {cli_err}"
+    );
+    assert!(cli_bad.stdout.is_empty(), "AC2 CLI stdout must be empty");
+    assert_eq!(
+        fs::read_dir(cli_out_dir.path()).expect("read dir").count(),
+        0,
+        "AC2 CLI must write zero patch files"
+    );
+
+    // AC1: invalid config `format.coverFromDescription garbage` exits 128 and writes 0 files.
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "format.coverFromDescription", "garbage"],
+            p,
+        ),
+        "set garbage config",
+    );
+    let cfg_out_dir = tempdir().expect("cfg out dir");
+    let cfg_bad = run_libra_command(
+        &[
+            "format-patch",
+            "--cover-letter",
+            "-o",
+            cfg_out_dir.path().to_str().expect("utf8"),
+            "-1",
+        ],
+        p,
+    );
+    assert_eq!(cfg_bad.status.code(), Some(128), "AC1 config must exit 128");
+    let cfg_err = String::from_utf8_lossy(&cfg_bad.stderr);
+    assert!(
+        cfg_err.contains("fatal: garbage: invalid cover from description mode"),
+        "AC1 config diagnostic mismatch: {cfg_err}"
+    );
+    assert!(cfg_bad.stdout.is_empty(), "AC1 config stdout must be empty");
+    assert_eq!(
+        fs::read_dir(cfg_out_dir.path()).expect("read dir").count(),
+        0,
+        "AC1 config must write zero patch files"
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "format.coverFromDescription"], p),
+        "unset garbage config",
+    );
+
+    // AC3: all 5 valid modes succeed via both config and CLI.
+    for mode in ["default", "auto", "none", "message", "subject"] {
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "format.coverFromDescription", mode], p),
+            "set valid mode",
+        );
+        let ok_cfg = run_libra_command(&["format-patch", "--cover-letter", "--stdout", "-1"], p);
+        assert_cli_success(&ok_cfg, &format!("AC3 config {mode}"));
+        let ok_cli = run_libra_command(
+            &[
+                "format-patch",
+                "--cover-letter",
+                "--cover-from-description",
+                mode,
+                "--stdout",
+                "-1",
+            ],
+            p,
+        );
+        assert_cli_success(&ok_cli, &format!("AC3 cli {mode}"));
+    }
+}
+
+/// Wave AB Codex Round 1 P2: root-commit `--relative=<dir>` diffstat and
+/// summary lines must enforce a path-component boundary (so `foo` strips
+/// `foo/a.txt` to `a.txt`, never `/a.txt`, and never includes `foobar/b.txt`).
+#[test]
+fn root_commit_relative_prefix_enforces_directory_boundary() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Rel Author"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "rel@example.com"], p),
+        "user.email",
+    );
+    fs::create_dir_all(p.join("foo")).expect("mkdir foo");
+    fs::create_dir_all(p.join("foobar")).expect("mkdir foobar");
+    fs::write(p.join("foo/a.txt"), "inside foo\n").expect("write foo/a.txt");
+    fs::write(p.join("foobar/b.txt"), "inside foobar\n").expect("write foobar/b.txt");
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root commit", "--no-verify"], p),
+        "commit root",
+    );
+
+    let out = run_libra_command(&["format-patch", "--root", "--relative=foo", "--stdout"], p);
+    assert_cli_success(&out, "format-patch --root --relative=foo");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let stat_section = text.split("\ndiff --git ").next().unwrap_or(&text);
+    assert!(
+        stat_section
+            .lines()
+            .any(|line| line.starts_with(" a.txt |") && line.trim_end().ends_with("1 +")),
+        "expected component-stripped diffstat for a.txt:\n{text}"
+    );
+    assert!(
+        stat_section.contains(" create mode 100644 a.txt\n"),
+        "expected component-stripped summary for a.txt:\n{text}"
+    );
+    assert!(
+        !stat_section.contains("/a.txt"),
+        "stripped relative path must not retain a leading slash in diffstat/summary:\n{stat_section}"
+    );
+    assert!(
+        !text.contains("bar/b.txt") && !text.contains("foobar"),
+        "sibling directory foobar/ must not leak into --relative=foo:\n{text}"
+    );
+}
+
+/// Wave AB Codex Round 3 P1: root-commit `format-patch` must propagate tree
+/// read errors instead of silently omitting `create mode` summary lines.
+#[test]
+fn root_format_patch_propagates_corrupt_tree_read_error() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Tree Author"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tree@example.com"], p),
+        "user.email",
+    );
+    fs::write(p.join("a.txt"), "root body\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root commit", "--no-verify"], p),
+        "commit root",
+    );
+
+    let tree_out = run_libra_command(&["rev-parse", "HEAD^{tree}"], p);
+    assert_cli_success(&tree_out, "rev-parse HEAD^{tree}");
+    let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+    let loose_tree = p
+        .join(".libra/objects")
+        .join(&tree_oid[..2])
+        .join(&tree_oid[2..]);
+    fs::remove_file(&loose_tree).expect("remove loose root tree object");
+
+    let out = run_libra_command(&["format-patch", "--root", "--stdout"], p);
+    assert!(
+        !out.status.success(),
+        "format-patch --root must fail when its root tree cannot be read"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed to read tree object") && stderr.contains(&tree_oid),
+        "expected contextual tree read error, got:\n{stderr}"
     );
 }

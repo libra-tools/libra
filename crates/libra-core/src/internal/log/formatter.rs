@@ -190,10 +190,16 @@ impl CommitFormatter {
             commit.author.name.trim(),
             commit.author.email.trim()
         ));
-        out.push_str(&format!(
-            "Date:   {}\n\n",
+        let formatted_date = if self.date_mode == "human" {
+            format_timestamp_with_timezone(
+                commit.committer.timestamp as i64,
+                &commit.committer.timezone,
+                &self.date_mode,
+            )
+        } else {
             format_timestamp_with(commit.committer.timestamp as i64, &self.date_mode)
-        ));
+        };
+        out.push_str(&format!("Date:   {formatted_date}\n\n"));
 
         if let Some(selected_keys) = &self.only_trailers {
             let body = self.only_trailers_body(commit, selected_keys);
@@ -231,19 +237,31 @@ impl CommitFormatter {
                         out.push_str(&format!("Commit: {committer}\n\n"));
                     }
                     LogPreset::Fuller => {
-                        out.push_str(&format!("Author:     {author}\n"));
-                        out.push_str(&format!(
-                            "AuthorDate: {}\n",
+                        let author_date = if self.date_mode == "human" {
+                            format_timestamp_with_timezone(
+                                commit.author.timestamp as i64,
+                                &commit.author.timezone,
+                                &self.date_mode,
+                            )
+                        } else {
                             format_timestamp_with(commit.author.timestamp as i64, &self.date_mode)
-                        ));
-                        out.push_str(&format!("Commit:     {committer}\n"));
-                        out.push_str(&format!(
-                            "CommitDate: {}\n\n",
+                        };
+                        let committer_date = if self.date_mode == "human" {
+                            format_timestamp_with_timezone(
+                                commit.committer.timestamp as i64,
+                                &commit.committer.timezone,
+                                &self.date_mode,
+                            )
+                        } else {
                             format_timestamp_with(
                                 commit.committer.timestamp as i64,
-                                &self.date_mode
+                                &self.date_mode,
                             )
-                        ));
+                        };
+                        out.push_str(&format!("Author:     {author}\n"));
+                        out.push_str(&format!("AuthorDate: {author_date}\n"));
+                        out.push_str(&format!("Commit:     {committer}\n"));
+                        out.push_str(&format!("CommitDate: {committer_date}\n\n"));
                     }
                     _ => unreachable!("only short/full/fuller reach this arm"),
                 }
@@ -682,6 +700,39 @@ fn format_strict_iso_with_timezone(timestamp: i64, timezone: &str) -> String {
         .to_string()
 }
 
+/// Pure Git `date.c:show_date_human` / `show_date_normal` formatting used by
+/// `%ah`, `%ch`, and `--date=human` (single source of truth).
+///
+/// Compares the commit's wall-clock date in its signature timezone (`offset`)
+/// against the caller's local clock (`now`), matching Git 2.56.0:
+/// - Same year and same calendar day (`days == 0`): Git relative wording via
+///   `relative_date_at` (including `"in the future"` for future timestamps).
+/// - Same year and 1..=4 days ago: `"%a %H:%M"` when `offset` matches
+///   `now.offset()`, otherwise `"%a %H:%M %z"`.
+/// - Same year otherwise (5+ days ago or future day in the same year):
+///   `"%a %b %-d %H:%M"` (no year, no timezone, no day padding).
+/// - Different year (past or future): `"%b %-d %Y"` (no weekday, time, or tz).
+fn format_human_date(timestamp: i64, offset: FixedOffset, now: DateTime<FixedOffset>) -> String {
+    let Some(utc) = DateTime::<Utc>::from_timestamp(timestamp, 0) else {
+        return timestamp.to_string();
+    };
+    let local = utc.with_timezone(&offset);
+    if local.year() == now.year() {
+        let days = i64::from(now.ordinal()) - i64::from(local.ordinal());
+        if days == 0 {
+            return crate::utils::text::relative_date_at(now.timestamp(), timestamp);
+        }
+        if (1..5).contains(&days) {
+            if offset.local_minus_utc() == now.offset().local_minus_utc() {
+                return local.format("%a %H:%M").to_string();
+            }
+            return local.format("%a %H:%M %z").to_string();
+        }
+        return local.format("%a %b %-d %H:%M").to_string();
+    }
+    local.format("%b %-d %Y").to_string()
+}
+
 /// Fixed date format for `%as`/`%ai`/`%ah`/`%cs`/`%ci`/`%ch` (Git's
 /// `show_date` with the signature's own timezone, independent of `--date`).
 fn format_fixed_signature_date(timestamp: i64, timezone: &str, mode: &str) -> String {
@@ -694,7 +745,7 @@ fn format_fixed_signature_date(timestamp: i64, timezone: &str, mode: &str) -> St
             .format(match mode {
                 "short" => "%Y-%m-%d",
                 "iso" => "%Y-%m-%d %H:%M:%S %z",
-                _ => "%a %b %e %H:%M:%S %Y %z",
+                _ => "%a %b %-d %H:%M:%S %Y %z",
             })
             .to_string();
     };
@@ -702,18 +753,7 @@ fn format_fixed_signature_date(timestamp: i64, timezone: &str, mode: &str) -> St
     match mode {
         "short" => local.format("%Y-%m-%d").to_string(),
         "iso" => local.format("%Y-%m-%d %H:%M:%S %z").to_string(),
-        // Git's `--date=human`: same day -> `Tue 10:00 +0000`; same year ->
-        // `Tue Nov 10 10:00`; older -> `Nov 24 2025`.
-        _ => {
-            let now = Utc::now().with_timezone(&offset);
-            if local.format("%Y-%m-%d").to_string() == now.format("%Y-%m-%d").to_string() {
-                local.format("%a %H:%M %z").to_string()
-            } else if local.year() == now.year() {
-                local.format("%a %b %e %H:%M").to_string()
-            } else {
-                local.format("%b %e %Y").to_string()
-            }
-        }
+        _ => format_human_date(timestamp, offset, chrono::Local::now().fixed_offset()),
     }
 }
 
@@ -768,16 +808,7 @@ fn format_timestamp_with_timezone(timestamp: i64, timezone: &str, mode: &str) ->
         "rfc" | "rfc2822" => local.format("%a, %d %b %Y %H:%M:%S %z").to_string(),
         "unix" => timestamp.to_string(),
         "raw" => format!("{timestamp} {timezone}"),
-        "human" => {
-            let now = Utc::now().with_timezone(&offset);
-            if local.format("%Y-%m-%d").to_string() == now.format("%Y-%m-%d").to_string() {
-                local.format("%a %H:%M %z").to_string()
-            } else if local.year() == now.year() {
-                local.format("%a %b %e %H:%M").to_string()
-            } else {
-                local.format("%b %e %Y").to_string()
-            }
-        }
+        "human" => format_human_date(timestamp, offset, chrono::Local::now().fixed_offset()),
         _ => format_timestamp_with(timestamp, mode),
     }
 }
@@ -797,33 +828,6 @@ fn parse_timezone_offset(timezone: &str) -> Option<i32> {
     }
     let seconds = hours * 3600 + minutes * 60;
     Some(if bytes[0] == b'-' { -seconds } else { seconds })
-}
-
-/// Human-relative form used by `--date=relative` (Git-style coarse units).
-fn relative_date(timestamp: i64) -> String {
-    let now = chrono::Utc::now().timestamp();
-    let delta = now - timestamp;
-    let future = delta < 0;
-    let seconds = delta.unsigned_abs();
-    let (value, unit) = if seconds < 60 {
-        (seconds, "second")
-    } else if seconds < 3_600 {
-        (seconds / 60, "minute")
-    } else if seconds < 86_400 {
-        (seconds / 3_600, "hour")
-    } else if seconds < 2_592_000 {
-        (seconds / 86_400, "day")
-    } else if seconds < 31_536_000 {
-        (seconds / 2_592_000, "month")
-    } else {
-        (seconds / 31_536_000, "year")
-    };
-    let plural = if value == 1 { "" } else { "s" };
-    if future {
-        format!("in {value} {unit}{plural}")
-    } else {
-        format!("{value} {unit}{plural} ago")
-    }
 }
 
 pub fn format_timestamp(timestamp: i64) -> String {
@@ -860,7 +864,10 @@ pub fn format_timestamp_with(timestamp: i64, mode: &str) -> String {
             .with_timezone(&chrono::Local)
             .format("%Y-%m-%d %H:%M:%S %z")
             .to_string(),
-        "relative" => relative_date(timestamp),
+        "relative" => crate::utils::text::relative_date(timestamp),
+        "human" => FixedOffset::east_opt(0)
+            .map(|utc| format_human_date(timestamp, utc, chrono::Local::now().fixed_offset()))
+            .unwrap_or_else(|| timestamp.to_string()),
         // Git's default date form does not zero-pad the day of month
         // (`Fri Jan 2 00:00:00 2026 +0000`), so `%d` would be wrong here.
         _ => dt.format("%a %b %-d %H:%M:%S %Y %z").to_string(),
@@ -1257,5 +1264,137 @@ mod fixed_date_tests {
         assert_eq!(render("%ad", "format:%Y/%m/%d"), "2020/09/13");
         assert_eq!(render("%cd", "format:%Y/%m/%d"), "2023/11/14");
         assert_eq!(render("%q", ""), "%q");
+    }
+
+    #[test]
+    fn format_human_date_all_git_boundaries() {
+        let utc = FixedOffset::east_opt(0).unwrap();
+        let plus_0500 = FixedOffset::east_opt(5 * 3600).unwrap();
+        let minus_0500 = FixedOffset::west_opt(5 * 3600).unwrap();
+        let plus_0800 = FixedOffset::east_opt(8 * 3600).unwrap();
+
+        // Fixed reference clock: 2026-12-05 20:50:00 +0000.
+        let now_utc = DateTime::parse_from_rfc3339("2026-12-05T20:50:00+00:00").unwrap();
+        let now_ts = now_utc.timestamp();
+
+        // Same day, past: exact Git show_date_relative thresholds.
+        assert_eq!(format_human_date(now_ts, utc, now_utc), "0 seconds ago");
+        assert_eq!(format_human_date(now_ts - 1, utc, now_utc), "1 second ago");
+        assert_eq!(
+            format_human_date(now_ts - 89, utc, now_utc),
+            "89 seconds ago"
+        );
+        assert_eq!(
+            format_human_date(now_ts - 90, utc, now_utc),
+            "2 minutes ago"
+        );
+        assert_eq!(
+            format_human_date(now_ts - 13 * 60, utc, now_utc),
+            "13 minutes ago"
+        );
+        assert_eq!(
+            format_human_date(now_ts - 89 * 60, utc, now_utc),
+            "89 minutes ago"
+        );
+        assert_eq!(
+            format_human_date(now_ts - 90 * 60, utc, now_utc),
+            "2 hours ago"
+        );
+        assert_eq!(
+            format_human_date(now_ts - 20 * 3600 - 48 * 60, utc, now_utc),
+            "21 hours ago"
+        );
+
+        // Same day, future: "in the future".
+        assert_eq!(
+            format_human_date(now_ts + 10, utc, now_utc),
+            "in the future"
+        );
+        assert_eq!(
+            format_human_date(now_ts + 3 * 3600, utc, now_utc),
+            "in the future"
+        );
+
+        // 1..=4 days ago: "<Wday> HH:MM" when tz matches local, else "<Wday> HH:MM +ZZZZ".
+        let yesterday_ts = DateTime::parse_from_rfc3339("2026-12-04T23:54:00+00:00")
+            .unwrap()
+            .timestamp();
+        assert_eq!(format_human_date(yesterday_ts, utc, now_utc), "Fri 23:54");
+
+        let four_days_ts = DateTime::parse_from_rfc3339("2026-12-01T00:00:00+00:00")
+            .unwrap()
+            .timestamp();
+        assert_eq!(format_human_date(four_days_ts, utc, now_utc), "Tue 00:00");
+
+        let four_days_minus5 = DateTime::parse_from_rfc3339("2026-12-01T00:00:00-05:00")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            format_human_date(four_days_minus5, minus_0500, now_utc),
+            "Tue 00:00 -0500"
+        );
+
+        // 5-day boundary: switches to "<Wday> <Mon> <D> HH:MM" (no tz, no day padding).
+        let five_days_ts = DateTime::parse_from_rfc3339("2026-11-30T23:59:00+00:00")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            format_human_date(five_days_ts, utc, now_utc),
+            "Mon Nov 30 23:59"
+        );
+        let five_days_plus5 = DateTime::parse_from_rfc3339("2026-11-30T23:59:00+05:00")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            format_human_date(five_days_plus5, plus_0500, now_utc),
+            "Mon Nov 30 23:59"
+        );
+
+        // Same year, > 180 days ago and single-digit day: no space-padding on day.
+        let jan1_ts = DateTime::parse_from_rfc3339("2026-01-01T00:00:00+00:00")
+            .unwrap()
+            .timestamp();
+        assert_eq!(format_human_date(jan1_ts, utc, now_utc), "Thu Jan 1 00:00");
+
+        // Same year, future calendar day: "<Wday> <Mon> <D> HH:MM".
+        let next_day_ts = DateTime::parse_from_rfc3339("2026-12-06T00:49:00+00:00")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            format_human_date(next_day_ts, utc, now_utc),
+            "Sun Dec 6 00:49"
+        );
+
+        // Different year (past and future) with single-digit day: "<Mon> <D> <YYYY>".
+        let old_ts = DateTime::parse_from_rfc3339("2020-09-03T12:00:00+02:00")
+            .unwrap()
+            .timestamp();
+        let plus_0200 = FixedOffset::east_opt(2 * 3600).unwrap();
+        assert_eq!(format_human_date(old_ts, plus_0200, now_utc), "Sep 3 2020");
+
+        let next_year_ts = DateTime::parse_from_rfc3339("2027-01-01T12:00:00+00:00")
+            .unwrap()
+            .timestamp();
+        assert_eq!(format_human_date(next_year_ts, utc, now_utc), "Jan 1 2027");
+
+        // Non-UTC local timezone: 2h ago on same local calendar day vs yesterday in UTC.
+        let now_plus8 = DateTime::parse_from_rfc3339("2026-12-06T04:50:00+08:00").unwrap();
+        let two_hours_ago = now_plus8.timestamp() - 2 * 3600;
+        assert_eq!(
+            format_human_date(two_hours_ago, plus_0800, now_plus8),
+            "2 hours ago"
+        );
+        // Same instant in +0000 is Dec 5 18:50 (+0000), 1 day before local Dec 6 (+0800).
+        assert_eq!(
+            format_human_date(two_hours_ago, utc, now_plus8),
+            "Sat 18:50 +0000"
+        );
+
+        // Leap year edge: 2024-03-01 vs 2024-02-29 is 1 day ago (within 1..5 days).
+        let leap_now = DateTime::parse_from_rfc3339("2024-03-01T10:00:00+00:00").unwrap();
+        let leap_day = DateTime::parse_from_rfc3339("2024-02-29T09:15:00+00:00")
+            .unwrap()
+            .timestamp();
+        assert_eq!(format_human_date(leap_day, utc, leap_now), "Thu 09:15");
     }
 }

@@ -9924,3 +9924,80 @@ fn tg15_redb_multi_tag_delete_removes_refs_and_reflogs_atomically() {
         );
     }
 }
+
+/// GIC-12 AC2 / Comment #1 (`TC-2987`, `t7004-tag.sh#94`): `tag -s -F sigmsgfile file-signed-tag`
+/// survives transient storage-type lock contention (2s) and, when lock contention exceeds the
+/// busy budget (6.5s), NEVER misreports `failed to read storage configuration for LIBRA_STORAGE_TYPE`
+/// (instead naming the busy repository database / pending object-index repair queue).
+#[test]
+fn tc2987_signed_tag_under_storage_busy_never_reports_storage_type() {
+    // Part 1: 2s busy lock is waited out and `tag -s -F` succeeds.
+    let repo1 = create_committed_repo_via_cli();
+    let sigmsg1 = repo1.path().join("sigmsgfile");
+    fs::write(&sigmsg1, "Signed tag message from file\n").expect("write sigmsgfile");
+    let ok_out = run_libra_command_with_env(
+        &[
+            "tag",
+            "-s",
+            "-F",
+            sigmsg1.to_str().expect("utf8 path"),
+            "file-signed-tag",
+        ],
+        repo1.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_STORAGE_TYPE_READ_LOCK_MS", "2000"),
+        ],
+    );
+    let ok_stderr = String::from_utf8_lossy(&ok_out.stderr);
+    assert!(
+        ok_stderr.contains("failpoint: storage-type-read-lock engaged"),
+        "expected failpoint engagement during tag -s:\n{ok_stderr}"
+    );
+    assert_cli_success(&ok_out, "TC-2987 tag -s must survive 2s storage busy lock");
+    assert_cli_success(
+        &run_libra_command(
+            &["rev-parse", "--verify", "refs/tags/file-signed-tag"],
+            repo1.path(),
+        ),
+        "file-signed-tag ref exists",
+    );
+
+    // Part 2: 6.5s busy lock exceeds the 5s busy budget -> fails closed naming the busy
+    // repository database / pending object-index repair queue and NEVER LIBRA_STORAGE_TYPE.
+    let repo2 = create_committed_repo_via_cli();
+    let sigmsg2 = repo2.path().join("sigmsgfile");
+    fs::write(&sigmsg2, "Signed tag message from file\n").expect("write sigmsgfile");
+    let fail_out = run_libra_command_with_env(
+        &[
+            "tag",
+            "-s",
+            "-F",
+            sigmsg2.to_str().expect("utf8 path"),
+            "file-signed-tag",
+        ],
+        repo2.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_STORAGE_TYPE_READ_LOCK_MS", "6500"),
+        ],
+    );
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        !fail_out.status.success(),
+        "tag -s held past busy budget must fail closed; stderr:\n{fail_stderr}"
+    );
+    assert!(
+        fail_stderr.contains("failpoint: storage-type-read-lock engaged"),
+        "expected failpoint engagement during past-budget tag -s:\n{fail_stderr}"
+    );
+    assert!(
+        !fail_stderr.contains("LIBRA_STORAGE_TYPE"),
+        "TC-2987 tag -s must never misreport LIBRA_STORAGE_TYPE:\n{fail_stderr}"
+    );
+    assert!(
+        fail_stderr.contains("repository database is busy")
+            && fail_stderr.contains("object-index repair"),
+        "TC-2987 tag -s busy failure must name busy repository database and repair queue:\n{fail_stderr}"
+    );
+}

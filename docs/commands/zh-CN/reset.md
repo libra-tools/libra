@@ -307,4 +307,4 @@ revert 当前把文本冲突保存为 stage-0 blob。整树 reset 收尾前也�
 
 reset and restore accept the main branch.
 
-operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。
+operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。`reset --hard` 在工作树存在互指符号链接环时安全处理前导符号链接、不触发 `ELOOP`，且 `reset --hard main` 可干净清理冲突的合并/变基状态（已验证 `t6415#15` 与 `t7512`）。

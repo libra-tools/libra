@@ -205,3 +205,189 @@ fn merge_signoff_appends_after_the_generated_shortlog() {
         "the complete shortlog must remain before the signoff: {message}"
     );
 }
+
+#[test]
+fn merge_no_signoff_omits_trailer_and_last_option_wins() {
+    // --help lists --no-signoff alongside --signoff.
+    let help_repo = divergent_merge_repo();
+    let help = run_libra_command(&["merge", "--help"], help_repo.path());
+    assert_cli_success(&help, "merge --help");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--signoff"), "{help_text}");
+    assert!(help_text.contains("--no-signoff"), "{help_text}");
+
+    // Plain --no-signoff creates merge commit without Signed-off-by.
+    let repo = divergent_merge_repo();
+    assert_cli_success(
+        &run_libra_command(
+            &["merge", "--no-edit", "--no-signoff", "feature"],
+            repo.path(),
+        ),
+        "merge --no-signoff",
+    );
+    let msg = head_message(repo.path());
+    assert!(
+        !msg.contains("Signed-off-by:"),
+        "--no-signoff must omit signoff trailer: {msg}"
+    );
+
+    // TC-1846 / t7614#4: --signoff --no-signoff -> last option wins (no trailer).
+    let repo = divergent_merge_repo();
+    assert_cli_success(
+        &run_libra_command(
+            &["merge", "feature", "--no-edit", "--signoff", "--no-signoff"],
+            repo.path(),
+        ),
+        "merge --no-edit --signoff --no-signoff",
+    );
+    let msg = head_message(repo.path());
+    assert!(
+        !msg.contains("Signed-off-by:"),
+        "TC-1846 --signoff --no-signoff must omit signoff trailer: {msg}"
+    );
+
+    // --no-signoff --signoff -> last option wins (appends exactly one trailer).
+    let repo = divergent_merge_repo();
+    assert_cli_success(
+        &run_libra_command(
+            &["merge", "--no-edit", "--no-signoff", "--signoff", "feature"],
+            repo.path(),
+        ),
+        "merge --no-signoff --signoff",
+    );
+    assert_one_final_signoff(repo.path(), "--no-signoff --signoff");
+}
+
+#[test]
+fn merge_signoff_config_and_merge_options_overridden_by_no_signoff() {
+    // merge.signoff=true appends trailer by default.
+    let repo = divergent_merge_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "merge.signoff", "true"], p),
+        "set merge.signoff=true",
+    );
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-edit", "feature"], p),
+        "merge with merge.signoff=true",
+    );
+    assert_one_final_signoff(p, "merge.signoff=true");
+
+    // --no-signoff overrides merge.signoff=true (persisted and -c).
+    let repo = divergent_merge_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "merge.signoff", "true"], p),
+        "set merge.signoff=true",
+    );
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-edit", "--no-signoff", "feature"], p),
+        "merge --no-signoff overrides merge.signoff=true",
+    );
+    let msg = head_message(p);
+    assert!(
+        !msg.contains("Signed-off-by:"),
+        "--no-signoff must inhibit merge.signoff=true: {msg}"
+    );
+
+    let repo = divergent_merge_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "-c",
+                "merge.signoff=true",
+                "merge",
+                "--no-signoff",
+                "feature",
+            ],
+            p,
+        ),
+        "-c merge.signoff=true overridden by --no-signoff",
+    );
+    let msg = head_message(p);
+    assert!(
+        !msg.contains("Signed-off-by:"),
+        "--no-signoff must inhibit -c merge.signoff=true: {msg}"
+    );
+
+    // branch.main.mergeOptions=--signoff overridden by CLI --no-signoff.
+    let repo = divergent_merge_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "branch.main.mergeOptions", "--", "--signoff"],
+            p,
+        ),
+        "set branch.main.mergeOptions=--signoff",
+    );
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-edit", "--no-signoff", "feature"], p),
+        "merge --no-signoff overrides mergeOptions=--signoff",
+    );
+    let msg = head_message(p);
+    assert!(
+        !msg.contains("Signed-off-by:"),
+        "--no-signoff must override branch.main.mergeOptions=--signoff: {msg}"
+    );
+
+    // branch.main.mergeOptions=--no-signoff overrides merge.signoff=true, and
+    // CLI --signoff overrides branch.main.mergeOptions=--no-signoff.
+    let repo = divergent_merge_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "merge.signoff", "true"], p),
+        "set merge.signoff=true",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "branch.main.mergeOptions", "--", "--no-signoff"],
+            p,
+        ),
+        "set branch.main.mergeOptions=--no-signoff",
+    );
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-edit", "feature"], p),
+        "mergeOptions=--no-signoff inhibits merge.signoff=true",
+    );
+    let msg = head_message(p);
+    assert!(
+        !msg.contains("Signed-off-by:"),
+        "mergeOptions=--no-signoff must inhibit merge.signoff=true: {msg}"
+    );
+
+    // Invalid merge.signoff boolean fails closed.
+    let repo = divergent_merge_repo();
+    let p = repo.path();
+    let bad = run_libra_command(&["-c", "merge.signoff=maybe", "merge", "feature"], p);
+    assert!(
+        !bad.status.success(),
+        "invalid merge.signoff must fail closed"
+    );
+}
+
+#[test]
+fn merge_continue_no_signoff_overrides_saved_signoff() {
+    let repo = conflicted_merge_repo();
+    let path = repo.path();
+    let conflict = run_libra_command(&["merge", "--signoff", "feature"], path);
+    assert_eq!(
+        conflict.status.code(),
+        Some(1),
+        "merge must stop on conflict"
+    );
+    std::fs::write(path.join("shared.txt"), "resolved\n").expect("write conflict resolution");
+    assert_cli_success(
+        &run_libra_command(&["add", "shared.txt"], path),
+        "stage conflict resolution",
+    );
+    assert_cli_success(
+        &run_libra_command(&["merge", "--continue", "--no-signoff"], path),
+        "continue merge with --no-signoff override",
+    );
+    let msg = head_message(path);
+    assert!(
+        !msg.contains("Signed-off-by:"),
+        "--continue --no-signoff must override saved state.signoff: {msg}"
+    );
+}

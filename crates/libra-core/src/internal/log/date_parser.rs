@@ -9,10 +9,11 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 
 /// Parse date strings used by `log` filters and `archive --mtime`.
 /// Supports absolute dates (`YYYY-MM-DD`), full timestamps with timezone
-/// (`YYYY-MM-DD HH:MM:SS ±HHMM`, RFC 3339, and ISO 8601 basic numeric offsets
-/// `YYYY-MM-DDTHH:MM:SS±HHMM`), unix timestamps, and relative forms like
-/// `1 week ago`, `3 days ago`, `2 hours ago`, `15 minutes ago`, `2 months ago`,
-/// or `1 year ago`.
+/// (`YYYY-MM-DD HH:MM:SS ±HHMM`, RFC 3339, RFC 2822, and ISO 8601 basic
+/// numeric offsets `YYYY-MM-DDTHH:MM:SS±HHMM`), raw `<timestamp> <±HHMM>`,
+/// `@<timestamp>`, bare unix timestamps, and relative forms like
+/// `1 week ago`, `3 days ago`, `2 hours ago`, `15 minutes ago`, `30 seconds ago`,
+/// `2 months ago`, or `1 year ago`.
 pub fn parse_date(input: &str) -> Result<i64> {
     let trimmed = input.trim();
 
@@ -23,7 +24,7 @@ pub fn parse_date(input: &str) -> Result<i64> {
     if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
         let datetime = date
             .and_hms_opt(0, 0, 0)
-            .ok_or_else(|| anyhow!("invalid date: {trimmed}"))?
+            .ok_or_else(|| anyhow!("invalid date format: {input}"))?
             .and_utc();
         return Ok(datetime.timestamp());
     }
@@ -36,6 +37,10 @@ pub fn parse_date(input: &str) -> Result<i64> {
         return Ok(datetime.timestamp());
     }
 
+    if let Ok(datetime) = DateTime::parse_from_rfc2822(trimmed) {
+        return Ok(datetime.timestamp());
+    }
+
     // ADR-AR-06-date: accept ISO 8601 `T`-separated basic numeric offsets
     // (`YYYY-MM-DDTHH:MM:SS±HHMM`) without altering existing space-separated or
     // RFC 3339 colon-offset parsing.
@@ -43,11 +48,44 @@ pub fn parse_date(input: &str) -> Result<i64> {
         return Ok(datetime.timestamp());
     }
 
+    if let Some(ts) = parse_raw_timestamp_with_tz(trimmed) {
+        return Ok(ts);
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('@')
+        && let Ok(timestamp) = rest.parse::<i64>()
+    {
+        return Ok(timestamp);
+    }
+
     if let Ok(timestamp) = trimmed.parse::<i64>() {
         return Ok(timestamp);
     }
 
     Err(anyhow!("invalid date format: {input}"))
+}
+
+fn parse_raw_timestamp_with_tz(input: &str) -> Option<i64> {
+    let mut parts = input.split_whitespace();
+    let ts_part = parts.next()?;
+    let tz_part = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let timestamp = ts_part.parse::<i64>().ok()?;
+    let bytes = tz_part.as_bytes();
+    if bytes.len() != 5 || !matches!(bytes[0], b'+' | b'-') {
+        return None;
+    }
+    if !bytes[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let hours = (bytes[1] - b'0') * 10 + (bytes[2] - b'0');
+    let minutes = (bytes[3] - b'0') * 10 + (bytes[4] - b'0');
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(timestamp)
 }
 
 fn parse_relative_date(input: &str) -> Option<i64> {
@@ -59,12 +97,16 @@ fn parse_relative_date(input: &str) -> Option<i64> {
     let mut parts = lower.split_whitespace();
     let value: i64 = parts.next()?.parse().ok()?;
     let unit = parts.next().unwrap_or_default();
+    if parts.next() != Some("ago") || parts.next().is_some() {
+        return None;
+    }
 
     let delta = match unit {
         u if u.starts_with("week") => Duration::try_weeks(value)?,
         u if u.starts_with("day") => Duration::try_days(value)?,
         u if u.starts_with("hour") => Duration::try_hours(value)?,
         u if u.starts_with("min") => Duration::try_minutes(value)?,
+        u if u.starts_with("sec") => Duration::try_seconds(value)?,
         u if u.starts_with("month") => Duration::try_days(value.checked_mul(30)?)?,
         u if u.starts_with("year") => Duration::try_days(value.checked_mul(365)?)?,
         _ => return None,
@@ -169,6 +211,34 @@ mod tests {
             assert!(
                 parse_date(overflow).is_err(),
                 "out-of-range relative date '{overflow}' must return Err instead of panicking"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rfc2822_raw_at_and_seconds_ago() {
+        assert_eq!(
+            parse_date("Thu, 07 Apr 2005 22:13:13 +0200").unwrap(),
+            1_112_904_793
+        );
+        assert_eq!(parse_date("1700003600 +0500").unwrap(), 1_700_003_600);
+        assert_eq!(parse_date("1700003600 -0700").unwrap(), 1_700_003_600);
+        assert_eq!(parse_date("@1700003600").unwrap(), 1_700_003_600);
+        let now = Utc::now().timestamp();
+        let thirty_secs = parse_date("30 seconds ago").unwrap();
+        assert!(thirty_secs <= now && thirty_secs >= now - 35);
+
+        for invalid in [
+            "1700003600 +2500",
+            "1700003600 +0060",
+            "1700003600 extra token",
+            "1 day ago extra",
+            "not-a-date",
+        ] {
+            let err = parse_date(invalid).unwrap_err().to_string();
+            assert!(
+                err.contains("invalid date format"),
+                "expected 'invalid date format' for '{invalid}', got: {err}"
             );
         }
     }

@@ -3476,9 +3476,9 @@ fn gp01_nested_tag_rev() {
 // ── GP-02: Pattern expressions ───────────────────────────────────────
 
 grep_refusal_gates!(
-    U gp02_and_not_preceded__msg, gp02_and_not_preceded__code, gp02_and_not_preceded__exit,
-      gp02_and_not_preceded__stdout, gp02_and_not_preceded__json, gp02_and_not_preceded__machine_lines,
-      gp02_and_not_preceded__machine_json;
+    U128 gp02_and_not_preceded__msg, gp02_and_not_preceded__code, gp02_and_not_preceded__exit,
+         gp02_and_not_preceded__stdout, gp02_and_not_preceded__json, gp02_and_not_preceded__machine_lines,
+         gp02_and_not_preceded__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "--and not preceded by pattern expression",
     argv = &["grep", "--and", "-e", "bar", "and.txt"],
@@ -3487,9 +3487,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp02_and_not_followed__msg, gp02_and_not_followed__code, gp02_and_not_followed__exit,
-      gp02_and_not_followed__stdout, gp02_and_not_followed__json, gp02_and_not_followed__machine_lines,
-      gp02_and_not_followed__machine_json;
+    U128 gp02_and_not_followed__msg, gp02_and_not_followed__code, gp02_and_not_followed__exit,
+         gp02_and_not_followed__stdout, gp02_and_not_followed__json, gp02_and_not_followed__machine_lines,
+         gp02_and_not_followed__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "--and not followed by pattern expression",
     argv = &["grep", "-e", "foo", "--and", "and.txt"],
@@ -3498,9 +3498,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp02_not_not_followed__msg, gp02_not_not_followed__code, gp02_not_not_followed__exit,
-      gp02_not_not_followed__stdout, gp02_not_not_followed__json, gp02_not_not_followed__machine_lines,
-      gp02_not_not_followed__machine_json;
+    U128 gp02_not_not_followed__msg, gp02_not_not_followed__code, gp02_not_not_followed__exit,
+         gp02_not_not_followed__stdout, gp02_not_not_followed__json, gp02_not_not_followed__machine_lines,
+         gp02_not_not_followed__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "--not not followed by pattern expression",
     argv = &["grep", "--not", "and.txt"],
@@ -3509,9 +3509,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp02_not_non_pattern__msg, gp02_not_non_pattern__code, gp02_not_non_pattern__exit,
-      gp02_not_non_pattern__stdout, gp02_not_non_pattern__json, gp02_not_non_pattern__machine_lines,
-      gp02_not_non_pattern__machine_json;
+    U128 gp02_not_non_pattern__msg, gp02_not_non_pattern__code, gp02_not_non_pattern__exit,
+         gp02_not_non_pattern__stdout, gp02_not_non_pattern__json, gp02_not_non_pattern__machine_lines,
+         gp02_not_non_pattern__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "--not followed by non pattern expression",
     argv = &["grep", "--not", "--and", "-e", "foo", "and.txt"],
@@ -3520,9 +3520,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp02_unmatched_open__msg, gp02_unmatched_open__code, gp02_unmatched_open__exit,
-      gp02_unmatched_open__stdout, gp02_unmatched_open__json, gp02_unmatched_open__machine_lines,
-      gp02_unmatched_open__machine_json;
+    U128 gp02_unmatched_open__msg, gp02_unmatched_open__code, gp02_unmatched_open__exit,
+         gp02_unmatched_open__stdout, gp02_unmatched_open__json, gp02_unmatched_open__machine_lines,
+         gp02_unmatched_open__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "unmatched ( for expression group",
     argv = &["grep", "(", "-e", "foo", "and.txt"],
@@ -3531,9 +3531,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp02_stray_close__msg, gp02_stray_close__code, gp02_stray_close__exit,
-      gp02_stray_close__stdout, gp02_stray_close__json, gp02_stray_close__machine_lines,
-      gp02_stray_close__machine_json;
+    U128 gp02_stray_close__msg, gp02_stray_close__code, gp02_stray_close__exit,
+         gp02_stray_close__stdout, gp02_stray_close__json, gp02_stray_close__machine_lines,
+         gp02_stray_close__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "incomplete pattern expression group: )",
     argv = &["grep", "-e", "foo", ")", "and.txt"],
@@ -7694,6 +7694,15 @@ fn no_index_untracked_reject_revs() {
         "GR-05 AC2 stderr: {stderr}"
     );
 
+    // GAW-10 (#922): `libra grep --untracked o main --` (valid rev before `--`) -> exit 128, `cannot be used with revs`.
+    let out = run_libra_command(&["grep", "--untracked", "o", "main", "--"], &repo);
+    assert_eq!(out.status.code(), Some(128), "GAW-10 untracked main --");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot be used with revs"),
+        "GAW-10 untracked main -- stderr: {stderr}"
+    );
+
     // AC3 & AC4: `libra grep --untracked o zzz --` -> exit 128, `cannot be used with revs`.
     let out = run_libra_command(&["grep", "--untracked", "o", "zzz", "--"], &repo);
     assert_eq!(out.status.code(), Some(128), "GR-05 AC3");
@@ -7703,20 +7712,52 @@ fn no_index_untracked_reject_revs() {
         "GR-05 AC4 stderr: {stderr}"
     );
 
-    // AC5: worktree file `main` searched as path without `--`.
+    // GAW-10 (#922): `libra grep --no-index o zzz --` -> exit 128, `cannot be used with revs`.
+    let out = run_libra_command(&["grep", "--no-index", "o", "zzz", "--"], &repo);
+    assert_eq!(out.status.code(), Some(128), "GAW-10 no-index zzz --");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot be used with revs"),
+        "GAW-10 no-index zzz -- stderr: {stderr}"
+    );
+
+    // AC5 & GAW-10: worktree file `main` searched as path without `--` under both `--no-index`
+    // and `--untracked` even when branch `main` also exists (matches Git 2.56.0).
     fs::write(repo.join("main"), "o in main file\n").expect("write main");
     let out = run_libra_command(&["grep", "--no-index", "o", "main"], &repo);
     assert_cli_success(&out, "GR-05 AC5");
     assert_eq!(out.stdout, b"main:o in main file\n");
 
-    // AC6 & AC7: missing `main` without `--` exits 128 with `no such path in the working tree`.
+    let out = run_libra_command(&["grep", "--untracked", "o", "main"], &repo);
+    assert_cli_success(&out, "GAW-10 untracked main file+branch");
+    assert_eq!(out.stdout, b"main:o in main file\n");
+
+    // AC6 & AC7 (GAW-10): missing file `main` without `--` exits 128 with
+    // `no such path in the working tree` under both `--untracked` and `--no-index`
+    // (matches Git 2.56.0).
     fs::remove_file(repo.join("main")).expect("remove main");
     let out = run_libra_command(&["grep", "--untracked", "o", "main"], &repo);
     assert_eq!(out.status.code(), Some(128), "GR-05 AC6");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("no such path in the working tree"),
+        stderr.contains("main: no such path in the working tree"),
         "GR-05 AC7 stderr: {stderr}"
+    );
+
+    let out = run_libra_command(&["grep", "--no-index", "o", "main"], &repo);
+    assert_eq!(out.status.code(), Some(128), "GAW-10 no-index missing main");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("main: no such path in the working tree"),
+        "GAW-10 no-index missing main stderr: {stderr}"
+    );
+
+    let out = run_libra_command(&["grep", "--untracked", "o", "zzz"], &repo);
+    assert_eq!(out.status.code(), Some(128), "GAW-10 untracked missing zzz");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("zzz: no such path in the working tree"),
+        "GAW-10 untracked missing zzz stderr: {stderr}"
     );
 
     // AC8: `libra grep --no-index o -- f.txt` searches `f.txt`.
@@ -8071,17 +8112,54 @@ fn and_with_e_patterns() {
     assert_cli_success(&out, "GR-08 AC5");
     assert_eq!(out.stdout, b"1:foo bar baz\n");
 
-    // AC6: leading `--and` rejected with LBR-CLI-002, non-zero exit, empty stdout.
+    // AC6 (GAW-11 / #924): leading `--and` rejected with Git 2.56.0 exit code 128,
+    // `--and not preceded by pattern expression`, LBR-CLI-002, and empty stdout.
     let out = gr_run_with_isolated_env(
         &["grep", "--no-index", "--and", "-e", "bar", "and.txt"],
         &non_repo,
         &home,
         &[],
     );
-    assert!(!out.status.success(), "GR-08 AC6 expected non-zero exit");
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "GR-08 AC6 expected exit 128, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(out.stdout.is_empty(), "GR-08 AC6 stdout must be empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--and not preceded by pattern expression"),
+        "GR-08 AC6 stderr: {stderr}"
+    );
     assert!(stderr.contains("LBR-CLI-002"), "GR-08 AC6 stderr: {stderr}");
+
+    // GAW-11 step 2: positional leading `--and` also exits 128 like Git 2.56.0.
+    let out = gr_run_with_isolated_env(
+        &["grep", "--no-index", "--and", "bar", "and.txt"],
+        &non_repo,
+        &home,
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "GAW-11 positional --and expected exit 128, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "GAW-11 positional --and stdout must be empty"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--and not preceded by pattern expression"),
+        "GAW-11 positional --and stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("LBR-CLI-002"),
+        "GAW-11 positional --and stderr: {stderr}"
+    );
 
     // AC7: `libra grep --no-index -p -C3 -e int --and -e Hello hello.c`
     let out = gr_run_with_isolated_env(
@@ -9441,6 +9519,266 @@ fn color_grep_extended_slots() {
         .as_bytes()
     );
     clear_all(&repo);
+}
+
+#[test]
+fn color_grep_explicit_auto_overrides_config() {
+    // GAW-12 (#934): explicit `--color=auto` overrides `color.grep=always` and `color.ui=always`
+    // in a non-TTY pipe, while omitted `--color` still honors config.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    let home = root.path().join("iso-home");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("b.txt"), "foo 3\n").expect("write b.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add GAW-12");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit GAW-12",
+    );
+
+    let colored = b"\x1b[35mb.txt\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo\x1b[m 3\n";
+    let plain = b"b.txt:foo 3\n";
+
+    // `color.grep=always` + piped explicit `--color=auto` -> plain output (zero ANSI escapes).
+    assert_cli_success(
+        &gr_run_with_isolated_env(
+            &["config", "set", "color.grep", "always"],
+            &repo,
+            &home,
+            &[],
+        ),
+        "set color.grep=always",
+    );
+    let out =
+        gr_run_with_isolated_env(&["grep", "--color=auto", "foo", "b.txt"], &repo, &home, &[]);
+    assert_cli_success(&out, "GAW-12 AC1 grep --color=auto over color.grep=always");
+    assert_eq!(out.stdout, plain);
+
+    // Leading global `--color=auto` before subcommand behaves identically.
+    let out =
+        gr_run_with_isolated_env(&["--color=auto", "grep", "foo", "b.txt"], &repo, &home, &[]);
+    assert_cli_success(
+        &out,
+        "GAW-12 AC1 leading --color=auto over color.grep=always",
+    );
+    assert_eq!(out.stdout, plain);
+
+    // Omitted `--color` still honors `color.grep=always`.
+    let out = gr_run_with_isolated_env(&["grep", "foo", "b.txt"], &repo, &home, &[]);
+    assert_cli_success(&out, "GAW-12 AC2 omitted --color honors color.grep=always");
+    assert_eq!(out.stdout, colored);
+
+    // `color.ui=always` + piped explicit `--color=auto` -> plain output.
+    assert_cli_success(
+        &gr_run_with_isolated_env(&["config", "unset", "color.grep"], &repo, &home, &[]),
+        "unset color.grep",
+    );
+    assert_cli_success(
+        &gr_run_with_isolated_env(&["config", "set", "color.ui", "always"], &repo, &home, &[]),
+        "set color.ui=always",
+    );
+    let out =
+        gr_run_with_isolated_env(&["grep", "--color=auto", "foo", "b.txt"], &repo, &home, &[]);
+    assert_cli_success(&out, "GAW-12 AC1 grep --color=auto over color.ui=always");
+    assert_eq!(out.stdout, plain);
+
+    // Omitted `--color` still honors `color.ui=always`.
+    let out = gr_run_with_isolated_env(&["grep", "foo", "b.txt"], &repo, &home, &[]);
+    assert_cli_success(&out, "GAW-12 AC2 omitted --color honors color.ui=always");
+    assert_eq!(out.stdout, colored);
+}
+
+#[test]
+fn color_grep_match_slot_declaration_order() {
+    // GAW-12 (#934 AC3): `color.grep.match`, `color.grep.matchSelected`, and
+    // `color.grep.matchContext` follow Git's declaration/cascade order across
+    // local config and `-c` overrides on both SQLite and Redb.
+    let setup_repo = |root: &Path, name: &str| -> (PathBuf, PathBuf) {
+        let repo = root.join(name);
+        let home = root.join(format!("{name}-home"));
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        super::init_repo_via_cli(&repo);
+        super::configure_identity_via_cli(&repo);
+        fs::write(repo.join("ctx.txt"), "hit one\nplain two\n").expect("write ctx.txt");
+        assert_cli_success(&run_libra_command(&["add", "."], &repo), "add ctx.txt");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+            "commit ctx.txt",
+        );
+        for key in ["color.grep.filename", "color.grep.separator"] {
+            assert_cli_success(
+                &gr_run_with_isolated_env(&["config", "set", key, "normal"], &repo, &home, &[]),
+                key,
+            );
+        }
+        (repo, home)
+    };
+
+    let root = tempdir().expect("tempdir");
+
+    // Case 1: `matchSelected=blue` declared BEFORE `match=green` -> `match` wins.
+    let (repo1, home1) = setup_repo(root.path(), "r1");
+    assert_cli_success(
+        &gr_run_with_isolated_env(
+            &["config", "set", "color.grep.matchSelected", "blue"],
+            &repo1,
+            &home1,
+            &[],
+        ),
+        "set matchSelected blue",
+    );
+    assert_cli_success(
+        &gr_run_with_isolated_env(
+            &["config", "set", "color.grep.match", "green"],
+            &repo1,
+            &home1,
+            &[],
+        ),
+        "set match green",
+    );
+    let out = gr_run_with_isolated_env(
+        &["grep", "--color=always", "hit", "ctx.txt"],
+        &repo1,
+        &home1,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 match after matchSelected");
+    assert_eq!(out.stdout, b"ctx.txt:\x1b[32mhit\x1b[m one\n");
+
+    // Case 2: `match=green` declared BEFORE `matchSelected=blue` -> `matchSelected` wins on
+    // selected lines while `matchContext` keeps `green`.
+    let (repo2, home2) = setup_repo(root.path(), "r2");
+    assert_cli_success(
+        &gr_run_with_isolated_env(
+            &["config", "set", "color.grep.match", "green"],
+            &repo2,
+            &home2,
+            &[],
+        ),
+        "set match green",
+    );
+    assert_cli_success(
+        &gr_run_with_isolated_env(
+            &["config", "set", "color.grep.matchSelected", "blue"],
+            &repo2,
+            &home2,
+            &[],
+        ),
+        "set matchSelected blue",
+    );
+    let out = gr_run_with_isolated_env(
+        &["grep", "--color=always", "hit", "ctx.txt"],
+        &repo2,
+        &home2,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 matchSelected after match");
+    assert_eq!(out.stdout, b"ctx.txt:\x1b[34mhit\x1b[m one\n");
+
+    // Case 3: `-c color.grep.match=yellow` overrides local `color.grep.matchSelected=blue`.
+    let out = gr_run_with_isolated_env(
+        &[
+            "-c",
+            "color.grep.match=yellow",
+            "grep",
+            "--color=always",
+            "hit",
+            "ctx.txt",
+        ],
+        &repo2,
+        &home2,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 -c match overrides local matchSelected");
+    assert_eq!(out.stdout, b"ctx.txt:\x1b[33mhit\x1b[m one\n");
+
+    // Case 4: Multiple `-c` overrides follow declaration order in both directions.
+    let (repo3, home3) = setup_repo(root.path(), "r3");
+    let out = gr_run_with_isolated_env(
+        &[
+            "-c",
+            "color.grep.matchSelected=blue",
+            "-c",
+            "color.grep.match=green",
+            "grep",
+            "--color=always",
+            "hit",
+            "ctx.txt",
+        ],
+        &repo3,
+        &home3,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 -c match after -c matchSelected");
+    assert_eq!(out.stdout, b"ctx.txt:\x1b[32mhit\x1b[m one\n");
+
+    let out = gr_run_with_isolated_env(
+        &[
+            "-c",
+            "color.grep.match=green",
+            "-c",
+            "color.grep.matchSelected=blue",
+            "grep",
+            "--color=always",
+            "hit",
+            "ctx.txt",
+        ],
+        &repo3,
+        &home3,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 -c matchSelected after -c match");
+    assert_eq!(out.stdout, b"ctx.txt:\x1b[34mhit\x1b[m one\n");
+
+    // Case 5: `-v -C1` verifies `matchContext` follows `match` vs `matchContext` declaration order.
+    let out = gr_run_with_isolated_env(
+        &[
+            "-c",
+            "color.grep.matchContext=cyan",
+            "-c",
+            "color.grep.match=green",
+            "grep",
+            "--color=always",
+            "-v",
+            "-C1",
+            "hit",
+            "ctx.txt",
+        ],
+        &repo3,
+        &home3,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 -c match overrides -c matchContext");
+    assert_eq!(
+        out.stdout,
+        b"ctx.txt-\x1b[32mhit\x1b[m one\nctx.txt:plain two\n"
+    );
+
+    let out = gr_run_with_isolated_env(
+        &[
+            "-c",
+            "color.grep.match=green",
+            "-c",
+            "color.grep.matchContext=cyan",
+            "grep",
+            "--color=always",
+            "-v",
+            "-C1",
+            "hit",
+            "ctx.txt",
+        ],
+        &repo3,
+        &home3,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 -c matchContext overrides -c match");
+    assert_eq!(
+        out.stdout,
+        b"ctx.txt-\x1b[36mhit\x1b[m one\nctx.txt:plain two\n"
+    );
 }
 
 #[test]

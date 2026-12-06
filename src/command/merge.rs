@@ -313,7 +313,7 @@ pub struct MergeArgs {
         "no_verify", "autostash", "no_autostash", "no_edit", "stat", "no_stat",
         "no_progress", "verify_signatures",
         "no_verify_signatures", "rerere_autoupdate", "no_rerere_autoupdate", "gpg_sign", "no_gpg_sign",
-        "signoff", "dry_run",
+        "signoff", "no_signoff", "dry_run",
     ])]
     pub quit: bool,
 
@@ -458,7 +458,7 @@ pub struct MergeArgs {
     /// pre-merge HEAD vs the new commit). Git shows this by default; Libra
     /// defaults to no diffstat, so `--stat` opts in. Toggle pair with
     /// `--no-stat`/`-n`; the last one wins.
-    #[arg(long = "stat", overrides_with = "no_stat")]
+    #[arg(long = "stat", overrides_with_all = ["stat", "no_stat"])]
     pub stat: bool,
 
     /// Be verbose: print the merge's diffstat. Git passes `-v` through to the
@@ -470,7 +470,7 @@ pub struct MergeArgs {
 
     /// Do not show a diffstat at the end of the merge (Libra's default).
     /// Accepted for Git parity. Toggle pair with `--stat`; the last one wins.
-    #[arg(short = 'n', long = "no-stat", overrides_with = "stat")]
+    #[arg(short = 'n', long = "no-stat", overrides_with_all = ["stat", "no_stat"])]
     pub no_stat: bool,
 
     /// Do not show a progress meter. Accepted for Git parity and is a no-op:
@@ -517,8 +517,22 @@ pub struct MergeArgs {
     /// Append a `Signed-off-by` trailer, using the resolved committer identity.
     /// Git reserves `-s` for selecting a merge strategy, so merge exposes no
     /// short spelling for this option.
-    #[arg(long, conflicts_with_all = ["abort", "restart", "squash", "no_squash", "dry_run"])]
+    #[arg(
+        long,
+        overrides_with_all = ["signoff", "no_signoff"],
+        conflicts_with_all = ["abort", "restart", "squash", "no_squash", "dry_run"]
+    )]
     pub signoff: bool,
+
+    /// Do not append a `Signed-off-by` trailer, overriding `--signoff`,
+    /// `merge.signoff`, and `branch.<name>.mergeOptions`. Last one wins with
+    /// `--signoff`.
+    #[arg(
+        long = "no-signoff",
+        overrides_with_all = ["signoff", "no_signoff"],
+        conflicts_with_all = ["abort", "restart", "squash", "no_squash", "dry_run"]
+    )]
+    pub no_signoff: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -776,6 +790,9 @@ pub(crate) struct PullMergeOptions {
     /// Append a `Signed-off-by` trailer to the merge commit after the final
     /// message-processing hooks have run. `pull` always leaves this false.
     pub signoff: bool,
+    /// Resolved diffstat printing choice (`--stat` / `-n` / `branch.<name>.mergeOptions`
+    /// / `merge.stat`), persisted in `MergeState` for `--continue` and `--restart`.
+    pub show_stat: Option<bool>,
     /// Per-invocation rerere staging policy. `None` inherits
     /// `rerere.autoUpdate`; explicit values are persisted for conflict recovery.
     pub rerere_autoupdate: Option<bool>,
@@ -1266,10 +1283,7 @@ pub async fn execute_safe(args: MergeArgs, output: &OutputConfig) -> CliResult<(
         crate::internal::sequencer::SequenceKind::Merge,
     )
     .await?;
-    // `args` is moved into `run_merge`; capture the diffstat opt-in first.
-    // `-v` implies the diffstat, but `--no-stat` (Git) still suppresses it.
-    let show_stat = args.stat || (args.verbose && !args.no_stat);
-    let result = run_merge(args, output).await.map_err(merge_error_to_cli)?;
+    let (result, show_stat) = run_merge(args, output).await.map_err(merge_error_to_cli)?;
     render_merge_output(&result, output)?;
     maybe_print_merge_stat(show_stat, &result, output).await;
     // `--dry-run` that would conflict: the summary (human or JSON) has been
@@ -1291,6 +1305,11 @@ pub(crate) async fn preflight_before_operation_boundary(
     args: &MergeArgs,
     _output: &OutputConfig,
 ) -> CliResult<()> {
+    if let Some(into_name) = args.into_name.as_deref()
+        && let Err(message) = crate::command::merge_message::validate_into_name(into_name)
+    {
+        return Err(CliError::from(PullMergeError::InvalidOptions(message)));
+    }
     if crate::cli::external_strategy_pending() {
         return Ok(());
     }
@@ -1365,7 +1384,36 @@ async fn maybe_print_merge_stat(show_stat: bool, result: &MergeOutput, output: &
     }
 }
 
-async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOutput, MergeError> {
+async fn resolve_merge_show_stat(args: &MergeArgs) -> Result<bool, MergeError> {
+    if args.stat {
+        Ok(true)
+    } else if args.no_stat {
+        Ok(false)
+    } else if args.verbose {
+        Ok(true)
+    } else {
+        Ok(crate::command::history_config::merge_stat()
+            .await?
+            .unwrap_or(false))
+    }
+}
+
+async fn resolve_merge_signoff(args: &MergeArgs) -> Result<bool, MergeError> {
+    if args.signoff {
+        Ok(true)
+    } else if args.no_signoff {
+        Ok(false)
+    } else {
+        Ok(crate::command::history_config::merge_signoff()
+            .await?
+            .unwrap_or(false))
+    }
+}
+
+async fn run_merge(
+    mut args: MergeArgs,
+    output: &OutputConfig,
+) -> Result<(MergeOutput, bool), MergeError> {
     // `--restart` operates on the saved merge state alone; clap guarantees no
     // branch positional or option flags accompany it (conflicts_with_all).
     if args.restart {
@@ -1375,7 +1423,7 @@ async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOu
     // does not call the abort/reset path, because its contract is to retain
     // the current index stages and conflict-marked working tree.
     if args.quit {
-        return run_merge_quit(output).await;
+        return Ok((run_merge_quit(output).await?, false));
     }
     if let Some(cleanup) = &args.cleanup
         && parse_cleanup_mode(cleanup).is_none()
@@ -1413,6 +1461,8 @@ async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOu
             } else {
                 validate_effective_merge_args(&args)?;
             }
+            let show_stat = resolve_merge_show_stat(&args).await?;
+            let signoff = resolve_merge_signoff(&args).await?;
             if let Some(name) = crate::cli::take_external_strategy() {
                 let explicit_signing_policy = match explicit_signing_policy {
                     Some(policy) => Some(policy),
@@ -1421,14 +1471,17 @@ async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOu
                     ),
                     None => None,
                 };
-                return run_external_merge_strategy(
+                let summary = run_external_merge_strategy(
                     &name,
                     branches,
                     &args,
                     explicit_signing_policy,
+                    signoff,
+                    show_stat,
                     output,
                 )
-                .await;
+                .await?;
+                return Ok((summary, show_stat));
             }
             if let Some(cleanup) = &args.cleanup
                 && parse_cleanup_mode(cleanup).is_none()
@@ -1509,7 +1562,8 @@ async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOu
                 verify_signatures,
                 merge_log,
                 dry_run: args.dry_run,
-                signoff: args.signoff,
+                signoff,
+                show_stat: Some(show_stat),
                 rerere_autoupdate: rerere_autoupdate_override(
                     args.rerere_autoupdate,
                     args.no_rerere_autoupdate,
@@ -1528,7 +1582,7 @@ async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOu
                 preserve_held_autostash: false,
                 strategy_evaluation: None,
             };
-            if let [branch] = branches {
+            let summary = if let [branch] = branches {
                 if requested_strategies.len() > 1 {
                     run_merge_with_strategy_fallback(
                         branch,
@@ -1537,41 +1591,65 @@ async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOu
                         options,
                         &requested_strategies,
                     )
-                    .await
+                    .await?
                 } else {
                     let selected = requested_strategies
                         .first()
                         .copied()
                         .unwrap_or(MergeStrategy::Ort);
-                    run_merge_for_pull_with_options(branch, branch, output, options)
-                        .await
-                        .map(|summary| attach_selected_strategy(summary, selected.name()))
+                    let summary =
+                        run_merge_for_pull_with_options(branch, branch, output, options).await?;
+                    attach_selected_strategy(summary, selected.name())
                 }
             } else {
                 match requested_strategies.as_slice() {
-                    [] => run_octopus_merge(branches, output, options)
-                        .await
-                        .map(|summary| attach_selected_strategy(summary, "octopus")),
-                    [MergeStrategy::Ours] => run_octopus_merge(branches, output, options)
-                        .await
-                        .map(|summary| attach_selected_strategy(summary, "ours")),
-                    [MergeStrategy::Octopus] => run_octopus_merge(branches, output, options)
-                        .await
-                        .map(|summary| attach_selected_strategy(summary, "octopus")),
-                    [strategy] => Err(PullMergeError::OctopusStrategyUnsupported {
-                        strategy: strategy.name().to_string(),
-                    }),
-                    _ => Err(PullMergeError::OctopusStrategyUnsupported {
-                        strategy: requested_strategies
-                            .iter()
-                            .map(|strategy| strategy.name())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    }),
+                    [] => {
+                        let summary = run_octopus_merge(branches, output, options).await?;
+                        attach_selected_strategy(summary, "octopus")
+                    }
+                    [MergeStrategy::Ours] => {
+                        let summary = run_octopus_merge(branches, output, options).await?;
+                        attach_selected_strategy(summary, "ours")
+                    }
+                    [MergeStrategy::Octopus] => {
+                        let summary = run_octopus_merge(branches, output, options).await?;
+                        attach_selected_strategy(summary, "octopus")
+                    }
+                    [strategy] => {
+                        return Err(PullMergeError::OctopusStrategyUnsupported {
+                            strategy: strategy.name().to_string(),
+                        });
+                    }
+                    _ => {
+                        return Err(PullMergeError::OctopusStrategyUnsupported {
+                            strategy: requested_strategies
+                                .iter()
+                                .map(|strategy| strategy.name())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        });
+                    }
                 }
-            }
+            };
+            Ok((summary, show_stat))
         }
         ([], true, false) => {
+            let show_stat_override = if args.stat {
+                Some(true)
+            } else if args.no_stat {
+                Some(false)
+            } else if args.verbose {
+                Some(true)
+            } else {
+                None
+            };
+            let signoff_override = if args.signoff {
+                Some(true)
+            } else if args.no_signoff {
+                Some(false)
+            } else {
+                None
+            };
             run_merge_continue(
                 output,
                 args.no_verify,
@@ -1579,11 +1657,12 @@ async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOu
                 args.cleanup,
                 args.edit,
                 explicit_signing_policy,
-                args.signoff,
+                signoff_override,
+                show_stat_override,
             )
             .await
         }
-        ([], false, true) => run_merge_abort(output).await,
+        ([], false, true) => Ok((run_merge_abort(output).await?, false)),
         ([], false, false) => Err(MergeError::MissingAction),
         _ => Err(MergeError::ConflictingAction),
     }
@@ -1594,6 +1673,8 @@ async fn run_external_merge_strategy(
     branches: &[String],
     args: &MergeArgs,
     signing_policy: Option<crate::command::history_config::CommitSigningPolicy>,
+    signoff: bool,
+    show_stat: bool,
     output: &OutputConfig,
 ) -> Result<MergeOutput, MergeError> {
     let target_ref = branches.first().ok_or(MergeError::MissingAction)?;
@@ -1686,7 +1767,8 @@ async fn run_external_merge_strategy(
                 allow_unrelated_histories: false,
                 skip_hooks: args.no_verify,
                 signing_policy,
-                signoff: args.signoff,
+                signoff,
+                show_stat: Some(show_stat),
                 rerere_autoupdate: rerere_autoupdate_override(
                     args.rerere_autoupdate,
                     args.no_rerere_autoupdate,
@@ -1729,7 +1811,7 @@ async fn run_external_merge_strategy(
         vec![current_id, target_id],
         &message,
         policy,
-        args.signoff,
+        signoff,
     )
     .await?;
     save_object(&merge_commit, &merge_commit.id)
@@ -1786,6 +1868,10 @@ async fn merge_comment_char() -> Result<char, MergeError> {
 }
 
 fn validate_effective_merge_args(args: &MergeArgs) -> Result<(), MergeError> {
+    if let Some(into_name) = args.into_name.as_deref() {
+        crate::command::merge_message::validate_into_name(into_name)
+            .map_err(MergeError::InvalidOptions)?;
+    }
     if args.squash && args.no_commit {
         return Err(MergeError::InvalidOptions(
             "options '--squash' and '--no-commit' cannot be used together".to_string(),
@@ -1815,6 +1901,11 @@ fn validate_effective_merge_args(args: &MergeArgs) -> Result<(), MergeError> {
     if args.squash && args.signoff {
         return Err(MergeError::InvalidOptions(
             "options '--squash' and '--signoff' cannot be used together".to_string(),
+        ));
+    }
+    if args.squash && args.no_signoff {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--no-signoff' cannot be used together".to_string(),
         ));
     }
     if args.edit && args.dry_run {
@@ -1873,6 +1964,10 @@ fn merge_branch_options_into_args(args: &mut MergeArgs, cfg: MergeArgs) -> Resul
         args.gpg_sign = cfg.gpg_sign;
         args.no_gpg_sign = cfg.no_gpg_sign;
     }
+    if !args.signoff && !args.no_signoff {
+        args.signoff = cfg.signoff;
+        args.no_signoff = cfg.no_signoff;
+    }
     if args.strategy.is_empty() {
         args.strategy = cfg.strategy;
     }
@@ -1895,7 +1990,6 @@ fn merge_branch_options_into_args(args: &mut MergeArgs, cfg: MergeArgs) -> Resul
     args.no_verify |= cfg.no_verify;
     args.verbose |= cfg.verbose;
     args.no_progress |= cfg.no_progress;
-    args.signoff |= cfg.signoff;
     args.dry_run |= cfg.dry_run;
 
     validate_effective_merge_args(args)
@@ -2580,6 +2674,7 @@ async fn run_octopus_merge(
                 skip_hooks: options.skip_hooks,
                 signing_policy: options.signing_policy,
                 signoff: options.signoff,
+                show_stat: options.show_stat,
                 rerere_autoupdate: options.rerere_autoupdate,
                 conflicted_paths: Vec::new(),
                 message: Some(resolved_message),
@@ -2822,6 +2917,7 @@ async fn prepare_octopus_tree(
         skip_hooks: options.skip_hooks,
         signing_policy: signing_policy_from_options(options)?,
         signoff: false,
+        show_stat: options.show_stat,
         rerere_autoupdate: options.rerere_autoupdate,
         // Every blob remains in `VirtualBlobs` until all heads are clean.
         dry_run: true,
@@ -3550,6 +3646,7 @@ async fn run_merge_for_pull_inner(
         skip_hooks: options.skip_hooks,
         signing_policy: signing_policy_from_options(&options)?,
         signoff: options.signoff,
+        show_stat: options.show_stat,
         rerere_autoupdate: options.rerere_autoupdate,
         dry_run: options.dry_run,
         strategy: options.strategy,
@@ -3623,6 +3720,7 @@ struct ThreeWayMergeOptions<'a> {
     skip_hooks: bool,
     signing_policy: crate::command::history_config::CommitSigningPolicy,
     signoff: bool,
+    show_stat: Option<bool>,
     rerere_autoupdate: Option<bool>,
     /// Preview only: compute the outcome, write nothing (lore.md §1.3).
     dry_run: bool,
@@ -3701,6 +3799,7 @@ pub(crate) async fn merge_rebase_trees(
         skip_hooks: false,
         signing_policy: crate::command::history_config::CommitSigningPolicy::Disable,
         signoff: false,
+        show_stat: None,
         rerere_autoupdate: None,
         dry_run: false,
         strategy: None,
@@ -3835,6 +3934,7 @@ pub(crate) async fn merge_rebase_trees(
             skip_hooks: false,
             signing_policy: crate::command::history_config::CommitSigningPolicy::Disable,
             signoff: false,
+            show_stat: None,
             rerere_autoupdate: None,
             strategy: None,
             ours: ours.id,
@@ -3960,47 +4060,16 @@ async fn merge_should_suppress_destination(
     into_name: Option<&str>,
 ) -> Result<bool, PullMergeError> {
     let destination = into_name.unwrap_or(head_name);
-    let entries = crate::internal::config::ConfigKv::get_all("merge.suppressDest")
+    crate::command::merge_message::should_suppress_destination(destination)
         .await
-        .map_err(|error| {
+        .map_err(|detail| {
             PullMergeError::HistoryConfig(
                 crate::command::history_config::HistoryConfigError::Read {
                     key: "merge.suppressDest".to_string(),
-                    detail: format!("{error:#}"),
+                    detail,
                 },
             )
-        })?;
-    if entries.is_empty() {
-        // Git fmt-merge-msg default `merge.suppressDest`: suppress `"main"` /
-        // `"master"` (both as default current branch and via `--into-name`);
-        // other destination names and detached `HEAD` append ` into <dest>`.
-        return Ok(matches!(destination, "main" | "master"));
-    }
-    let mut patterns: Vec<String> = Vec::new();
-    for entry in entries {
-        if entry.value.is_empty() {
-            patterns.clear();
-        } else {
-            patterns.push(entry.value);
-        }
-    }
-    Ok(patterns
-        .iter()
-        .any(|pattern| glob_matches(pattern, destination)))
-}
-
-fn glob_matches(pattern: &str, value: &str) -> bool {
-    fn matches(pattern: &[u8], value: &[u8]) -> bool {
-        match pattern.split_first() {
-            None => value.is_empty(),
-            Some((b'*', rest)) => {
-                matches(rest, value) || (!value.is_empty() && matches(pattern, &value[1..]))
-            }
-            Some((b'?', rest)) => !value.is_empty() && matches(rest, &value[1..]),
-            Some((byte, rest)) => value.first() == Some(byte) && matches(rest, &value[1..]),
-        }
-    }
-    matches(pattern.as_bytes(), value.as_bytes())
+        })
 }
 
 /// Git's `ours` merge strategy records the target as a second parent while
@@ -4093,6 +4162,7 @@ async fn perform_ours_merge(
             skip_hooks: options.skip_hooks,
             signing_policy: Some(options.signing_policy),
             signoff: options.signoff,
+            show_stat: options.show_stat,
             rerere_autoupdate: options.rerere_autoupdate,
             conflicted_paths: Vec::new(),
             message: Some(resolved_message),
@@ -4499,6 +4569,7 @@ async fn perform_three_way_merge(
                     skip_hooks: options.skip_hooks,
                     signing_policy: Some(options.signing_policy),
                     signoff: options.signoff,
+                    show_stat: options.show_stat,
                     rerere_autoupdate: options.rerere_autoupdate,
                     conflicted_paths: Vec::new(),
                     message: Some(fallback),
@@ -4533,6 +4604,7 @@ async fn perform_three_way_merge(
             skip_hooks: options.skip_hooks,
             signing_policy: options.signing_policy,
             signoff: options.signoff,
+            show_stat: options.show_stat,
             rerere_autoupdate: options.rerere_autoupdate,
             strategy: options.strategy,
             ours: current_commit.id,
@@ -4669,6 +4741,7 @@ async fn perform_three_way_merge(
             skip_hooks: options.skip_hooks,
             signing_policy: Some(options.signing_policy),
             signoff: options.signoff,
+            show_stat: options.show_stat,
             rerere_autoupdate: options.rerere_autoupdate,
             conflicted_paths: Vec::new(),
             message: Some(resolved_message.clone()),
@@ -4911,6 +4984,7 @@ struct MergeConflictInput {
     skip_hooks: bool,
     signing_policy: crate::command::history_config::CommitSigningPolicy,
     signoff: bool,
+    show_stat: Option<bool>,
     rerere_autoupdate: Option<bool>,
     /// Explicit backend selected for this conflict. `None` retains the
     /// historical implicit-ort state schema.
@@ -5161,6 +5235,7 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
         skip_hooks: input.skip_hooks,
         signing_policy: Some(input.signing_policy),
         signoff: input.signoff,
+        show_stat: input.show_stat,
         rerere_autoupdate: input.rerere_autoupdate,
         conflicted_paths: conflict_paths
             .iter()
@@ -5346,6 +5421,7 @@ async fn count_changes_following_renames(
     Ok(raw.saturating_sub(detected.matches.len()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_merge_continue(
     output: &OutputConfig,
     skip_hooks_for_continue: bool,
@@ -5353,8 +5429,9 @@ async fn run_merge_continue(
     cleanup: Option<String>,
     edit: bool,
     signing_policy_override: Option<crate::command::history_config::CommitSigningPolicy>,
-    signoff_for_continue: bool,
-) -> Result<MergeOutput, MergeError> {
+    signoff_override: Option<bool>,
+    show_stat_override: Option<bool>,
+) -> Result<(MergeOutput, bool), MergeError> {
     refuse_ambiguous_common_merge_state()?;
     let held_autostash = preflight_held_autostash()?;
     let state = MergeState::load_required()?;
@@ -5362,7 +5439,18 @@ async fn run_merge_continue(
         Some(policy) => policy,
         None => signing::resolve_signing_policy(false, false).await?,
     };
-    let signoff = state.signoff || signoff_for_continue;
+    let signoff = signoff_override.unwrap_or(state.signoff);
+    let show_stat = match show_stat_override.or(state.show_stat) {
+        Some(show) => show,
+        None => {
+            let mut fallback = MergeArgs::try_parse_from(["merge"])
+                .map_err(|err| MergeError::InvalidOptions(err.to_string()))?;
+            if !state.head_name.is_empty() && state.head_name != "HEAD" {
+                apply_branch_merge_options(&mut fallback, &state.head_name).await?;
+            }
+            resolve_merge_show_stat(&fallback).await?
+        }
+    };
     ensure_no_unstaged_changes_for_continue()?;
     let skip_hooks = state.skip_hooks || skip_hooks_for_continue;
     let index =
@@ -5512,7 +5600,7 @@ async fn run_merge_continue(
     if !skip_hooks {
         run_advisory_repo_hook(RepoHook::PostMerge, &["0".to_string()], None, output).await;
     }
-    Ok(summary)
+    Ok((summary, show_stat))
 }
 
 fn ensure_no_unstaged_changes_for_continue() -> Result<(), PullMergeError> {
@@ -5581,7 +5669,7 @@ async fn restore_pre_merge_state(
 /// permission are persisted and replayed. Other original options such as
 /// `-m`/`--no-ff`/`--squash`/`--no-commit` are not persisted in [`MergeState`]
 /// and are not replayed (documented limitation).
-async fn run_merge_restart(output: &OutputConfig) -> Result<MergeOutput, MergeError> {
+async fn run_merge_restart(output: &OutputConfig) -> Result<(MergeOutput, bool), MergeError> {
     refuse_ambiguous_common_merge_state()?;
     let _held_autostash = preflight_held_autostash()?;
     let state = MergeState::load_required()?;
@@ -5591,6 +5679,17 @@ async fn run_merge_restart(output: &OutputConfig) -> Result<MergeOutput, MergeEr
     if state.conflicted_paths.is_empty() {
         return Err(MergeError::RestartWithoutConflicts);
     }
+    let show_stat = match state.show_stat {
+        Some(persisted) => persisted,
+        None => {
+            let mut fallback = MergeArgs::try_parse_from(["merge"])
+                .map_err(|err| MergeError::InvalidOptions(err.to_string()))?;
+            if !state.head_name.is_empty() && state.head_name != "HEAD" {
+                apply_branch_merge_options(&mut fallback, &state.head_name).await?;
+            }
+            resolve_merge_show_stat(&fallback).await?
+        }
+    };
     let target = state.target.clone();
     let target_ref = state.target_ref.clone();
     let persisted_strategy = state.strategy;
@@ -5610,12 +5709,14 @@ async fn run_merge_restart(output: &OutputConfig) -> Result<MergeOutput, MergeEr
         skip_hooks: state.skip_hooks,
         signing_policy: state.signing_policy,
         signoff: state.signoff,
+        show_stat: Some(show_stat),
         rerere_autoupdate: state.rerere_autoupdate,
         ..PullMergeOptions::default()
     };
-    run_merge_for_pull_with_options(&target, &target_ref, output, options)
+    let summary = run_merge_for_pull_with_options(&target, &target_ref, output, options)
         .await
-        .map(|summary| attach_selected_strategy(summary, selected_strategy.name()))
+        .map(|summary| attach_selected_strategy(summary, selected_strategy.name()))?;
+    Ok((summary, show_stat))
 }
 
 /// Refuse a control action on a COMMON-storage merge sidecar whose owner cannot
@@ -5799,54 +5900,38 @@ async fn resolve_tag_target(tag_name: &str) -> Result<Option<MergeTarget>, PullM
                 detail: error.to_string(),
             }
         })?;
-    let storage = util::try_objects_storage().map_err(|error| PullMergeError::ObjectLoad {
-        object_id: format!("tag '{tag_name}' ({raw_oid})"),
-        detail: error.to_string(),
-    })?;
-    let mut current_oid = raw_oid;
-    let mut tag_message: Option<String> = None;
-    for _ in 0..16 {
-        let obj_type =
-            storage
-                .get_object_type(&current_oid)
-                .map_err(|error| PullMergeError::ObjectLoad {
-                    object_id: format!("tag '{tag_name}' ({current_oid})"),
-                    detail: error.to_string(),
-                })?;
-        match obj_type {
-            git_internal::internal::object::types::ObjectType::Commit => {
-                return Ok(Some(MergeTarget {
-                    kind: MergeTargetKind::Tag,
-                    name: tag_name.to_string(),
-                    literal: tag_name.to_string(),
-                    oid: current_oid,
-                    tag_message,
-                }));
-            }
-            git_internal::internal::object::types::ObjectType::Tag => {
-                let tag_obj: git_internal::internal::object::tag::Tag =
-                    load_object_raw(&current_oid).map_err(|error| PullMergeError::ObjectLoad {
-                        object_id: format!("tag '{tag_name}' ({current_oid})"),
-                        detail: error.to_string(),
-                    })?;
-                if tag_message.is_none() {
-                    let (body, _) = parse_commit_msg(&tag_obj.message);
-                    let trimmed = body.trim();
-                    if !trimmed.is_empty() {
-                        tag_message = Some(trimmed.to_string());
-                    }
+    let peeled = crate::command::merge_message::peel_to_commit_with_tag_message(raw_oid).map_err(
+        |error| match error {
+            crate::command::merge_message::PeelTagError::Storage(detail) => {
+                PullMergeError::ObjectLoad {
+                    object_id: format!("tag '{tag_name}' ({raw_oid})"),
+                    detail,
                 }
-                current_oid = tag_obj.object_hash;
             }
-            _ => {
-                return Err(PullMergeError::InvalidTarget(tag_name.to_string()));
+            crate::command::merge_message::PeelTagError::ObjectLoad { oid, detail } => {
+                PullMergeError::ObjectLoad {
+                    object_id: format!("tag '{tag_name}' ({oid})"),
+                    detail,
+                }
             }
-        }
-    }
-    Err(PullMergeError::ObjectLoad {
-        object_id: format!("tag '{tag_name}' ({raw_oid})"),
-        detail: "annotated tag nesting exceeded depth limit".to_string(),
-    })
+            crate::command::merge_message::PeelTagError::NonCommitTarget { .. } => {
+                PullMergeError::InvalidTarget(tag_name.to_string())
+            }
+            crate::command::merge_message::PeelTagError::DepthLimitExceeded { .. } => {
+                PullMergeError::ObjectLoad {
+                    object_id: format!("tag '{tag_name}' ({raw_oid})"),
+                    detail: "annotated tag nesting exceeded depth limit".to_string(),
+                }
+            }
+        },
+    )?;
+    Ok(Some(MergeTarget {
+        kind: MergeTargetKind::Tag,
+        name: tag_name.to_string(),
+        literal: tag_name.to_string(),
+        oid: peeled.commit_oid,
+        tag_message: peeled.tag_message,
+    }))
 }
 
 async fn resolve_merge_target(target_ref: &str) -> Result<MergeTarget, PullMergeError> {
@@ -11128,6 +11213,7 @@ async fn perform_incremental_three_way_merge(
                     skip_hooks: options.skip_hooks,
                     signing_policy: Some(options.signing_policy),
                     signoff: options.signoff,
+                    show_stat: options.show_stat,
                     rerere_autoupdate: options.rerere_autoupdate,
                     conflicted_paths: Vec::new(),
                     message: Some(fallback),
@@ -11224,6 +11310,7 @@ async fn perform_incremental_three_way_merge(
             skip_hooks: options.skip_hooks,
             signing_policy: options.signing_policy,
             signoff: options.signoff,
+            show_stat: options.show_stat,
             rerere_autoupdate: options.rerere_autoupdate,
             strategy: options.strategy,
             ours: current_commit.id,
@@ -11346,6 +11433,7 @@ async fn perform_incremental_three_way_merge(
             skip_hooks: options.skip_hooks,
             signing_policy: Some(options.signing_policy),
             signoff: options.signoff,
+            show_stat: options.show_stat,
             rerere_autoupdate: options.rerere_autoupdate,
             conflicted_paths: Vec::new(),
             message: Some(resolved_message.clone()),
@@ -12786,6 +12874,7 @@ mod tests {
             skip_hooks: false,
             signing_policy: None,
             signoff: false,
+            show_stat: None,
             rerere_autoupdate: None,
             conflicted_paths: vec!["shared.txt".into()],
             message: Some(message.clone()),
@@ -12954,6 +13043,7 @@ mod tests {
             skip_hooks: false,
             signing_policy: None,
             signoff: false,
+            show_stat: None,
             rerere_autoupdate: Some(false),
             conflicted_paths: Vec::new(),
             message: None,
@@ -13971,6 +14061,80 @@ mod tests {
     #[test]
     fn no_squash_conflicts_with_signoff() {
         assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--signoff", "left"]).is_err());
+    }
+
+    #[test]
+    fn no_signoff_last_option_wins_and_conflicts_match_signoff() {
+        let off_last = MergeArgs::try_parse_from(["merge", "--signoff", "--no-signoff", "left"])
+            .expect("parse --signoff --no-signoff");
+        assert!(!off_last.signoff);
+        assert!(off_last.no_signoff);
+
+        let on_last = MergeArgs::try_parse_from(["merge", "--no-signoff", "--signoff", "left"])
+            .expect("parse --no-signoff --signoff");
+        assert!(on_last.signoff);
+        assert!(!on_last.no_signoff);
+
+        let with_continue = MergeArgs::try_parse_from(["merge", "--continue", "--no-signoff"])
+            .expect("parse --continue --no-signoff");
+        assert!(with_continue.continue_merge);
+        assert!(with_continue.no_signoff);
+
+        for invalid in [
+            vec!["merge", "--no-signoff", "--abort"],
+            vec!["merge", "--no-signoff", "--restart"],
+            vec!["merge", "--no-signoff", "--squash", "left"],
+            vec!["merge", "--no-signoff", "--no-squash", "left"],
+            vec!["merge", "--no-signoff", "--dry-run", "left"],
+            vec!["merge", "--no-signoff", "--quit"],
+        ] {
+            assert!(
+                MergeArgs::try_parse_from(invalid.clone()).is_err(),
+                "expected clap conflict for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_branch_options_signoff_and_stat_cli_precedence() {
+        // CLI --no-signoff overrides configured --signoff.
+        let mut args =
+            MergeArgs::try_parse_from(["merge", "--no-signoff", "left"]).expect("cli args");
+        let cfg = MergeArgs::try_parse_from(["merge", "--signoff"]).expect("cfg args");
+        merge_branch_options_into_args(&mut args, cfg).expect("merge options");
+        assert!(!args.signoff);
+        assert!(args.no_signoff);
+
+        // Configured --signoff applies when CLI specifies neither.
+        let mut args = MergeArgs::try_parse_from(["merge", "left"]).expect("cli args");
+        let cfg = MergeArgs::try_parse_from(["merge", "--signoff"]).expect("cfg args");
+        merge_branch_options_into_args(&mut args, cfg).expect("merge options");
+        assert!(args.signoff);
+        assert!(!args.no_signoff);
+
+        // CLI -n overrides configured --stat and -v.
+        let mut args = MergeArgs::try_parse_from(["merge", "-n", "left"]).expect("cli args");
+        let cfg = MergeArgs::try_parse_from(["merge", "--stat", "-v"]).expect("cfg args");
+        merge_branch_options_into_args(&mut args, cfg).expect("merge options");
+        assert!(!args.stat);
+        assert!(args.no_stat);
+
+        // CLI --stat overrides configured -n.
+        let mut args = MergeArgs::try_parse_from(["merge", "--stat", "left"]).expect("cli args");
+        let cfg = MergeArgs::try_parse_from(["merge", "-n"]).expect("cfg args");
+        merge_branch_options_into_args(&mut args, cfg).expect("merge options");
+        assert!(args.stat);
+        assert!(!args.no_stat);
+    }
+
+    #[test]
+    fn validate_effective_merge_args_rejects_invalid_into_name() {
+        for bad in ["", "   ", "bad\nname", "bad\rname", "bad\0name"] {
+            let args = MergeArgs::try_parse_from(["merge", "--into-name", bad, "left"])
+                .expect("clap accepts raw string");
+            let err = validate_effective_merge_args(&args).expect_err("must reject invalid name");
+            assert!(matches!(err, MergeError::InvalidOptions(_)), "{err}");
+        }
     }
 
     /// CS-03d AC8 (#783): `verify_merge_commit_signature` rejects a commit

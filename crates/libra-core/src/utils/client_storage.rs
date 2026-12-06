@@ -197,6 +197,61 @@ fn test_object_index_faults(db_path: &Path) -> ObjectIndexTestFaults {
         .unwrap_or_default()
 }
 
+#[cfg(any(test, feature = "test-support"))]
+static TEST_OBJECT_INDEX_PAGE_CAPS: Lazy<std::sync::Mutex<BTreeMap<PathBuf, usize>>> =
+    Lazy::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+#[cfg(any(test, feature = "test-support"))]
+pub struct ObjectIndexPageCapGuard {
+    db_path: PathBuf,
+    previous: Option<usize>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ObjectIndexPageCapGuard {
+    fn drop(&mut self) {
+        let mut caps = TEST_OBJECT_INDEX_PAGE_CAPS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = self.previous {
+            caps.insert(self.db_path.clone(), previous);
+        } else {
+            caps.remove(&self.db_path);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_test_object_index_page_cap(
+    db_path: &Path,
+    page_cap: usize,
+) -> ObjectIndexPageCapGuard {
+    let db_path = test_object_index_fault_key(db_path);
+    let previous = TEST_OBJECT_INDEX_PAGE_CAPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(db_path.clone(), page_cap);
+    ObjectIndexPageCapGuard { db_path, previous }
+}
+
+fn effective_index_repair_page_cap(db_path: &Path) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let key = test_object_index_fault_key(db_path);
+        if let Some(cap) = TEST_OBJECT_INDEX_PAGE_CAPS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .copied()
+        {
+            return cap;
+        }
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = db_path;
+    INDEX_REPAIR_MARKER_PAGE_CAP
+}
+
 const INDEX_REPAIR_MARKER_DIR: &str = "object-index-repair";
 const INDEX_REPAIR_MARKER_STAGING_DIR: &str = "object-index-repair-tmp";
 const INDEX_REPAIR_LOCK_DIR: &str = "object-index-repair-locks";
@@ -1560,13 +1615,13 @@ pub enum ObjectReadFailure {
 #[derive(Clone)]
 enum HeldStorage {
     Ready(Arc<dyn Storage>),
-    Rejected(&'static str),
+    Rejected(StorageConfigFailure),
 }
 
 /// Wraps a `dyn Storage` (local, remote, or tiered) and adapts every operation to a
 /// blocking call by routing through the dedicated `RUNTIME`. Cheap to clone —
 /// internally it is an `Arc` plus a `PathBuf`. A rejected configuration keeps only
-/// the setting name.
+/// the setting name or a redacted repository-busy failure classification.
 #[derive(Clone)]
 pub struct ClientStorage {
     held: HeldStorage,
@@ -1578,26 +1633,26 @@ thread_local! {
     static STORAGE_TYPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+static STORAGE_TYPE_DB_READ_ATTEMPTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn read_storage_type() -> Result<Option<String>, StorageConfigResolutionError> {
     #[cfg(any(test, feature = "test-support"))]
     STORAGE_TYPE_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
     resolve_env_sync_typed("LIBRA_STORAGE_TYPE")
 }
 
-fn storage_config_git_error(variable: &'static str) -> GitError {
-    GitError::CustomError(format!(
-        "failed to read storage configuration for {variable}"
-    ))
+fn storage_config_git_error(failure: StorageConfigFailure) -> GitError {
+    GitError::CustomError(failure.to_string())
 }
 
-fn storage_config_io_error(variable: &'static str) -> std::io::Error {
-    std::io::Error::other(format!(
-        "failed to read storage configuration for {variable}"
-    ))
+fn storage_config_io_error(failure: StorageConfigFailure) -> std::io::Error {
+    std::io::Error::other(failure.to_string())
 }
 
-fn refuse_rejected_presence(variable: &'static str) -> ! {
-    eprintln!("failed to read storage configuration for {variable}");
+fn refuse_rejected_presence(failure: StorageConfigFailure) -> ! {
+    eprintln!("{failure}");
     std::process::exit(1);
 }
 
@@ -1785,6 +1840,12 @@ enum StorageConfigResolutionError {
     /// cannot be decrypted is `Other` and stays fail-closed. The command's own
     /// config read still fails.
     GlobalStoreUnreadable(String),
+    /// The local repository store remained locked past the storage-config busy
+    /// wait budget (for example due to another writer or pending object-index
+    /// repair queue replay). Distinct from missing/invalid `LIBRA_STORAGE_TYPE`.
+    RepositoryBusy {
+        pending_repair_markers: usize,
+    },
     Other(String),
 }
 
@@ -1792,43 +1853,109 @@ impl std::fmt::Display for StorageConfigResolutionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::GlobalSchemaFuture(future) => future.fmt(f),
+            Self::RepositoryBusy {
+                pending_repair_markers,
+            } => StorageConfigFailure::repository_busy(*pending_repair_markers).fmt(f),
             Self::GlobalStoreUnreadable(message) | Self::Other(message) => f.write_str(message),
         }
     }
 }
 
-/// Confirmed object-storage configuration failure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StorageConfigFailureKind {
+    ConfigVariable(&'static str),
+    RepositoryBusy { pending_repair_markers: usize },
+}
+
+/// Confirmed object-storage configuration failure or repository-store busy
+/// timeout.
 ///
-/// Only the variable name is retained. `Debug`, `Display`, and
-/// [`std::error::Error::source`] cannot reveal the configured value or the
-/// underlying database error.
+/// Only the setting name or a redacted repository-busy classification is
+/// retained. `Debug`, `Display`, and [`std::error::Error::source`] cannot
+/// reveal the configured value or the underlying database error.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct StorageConfigFailure {
-    variable: &'static str,
+    kind: StorageConfigFailureKind,
 }
 
 impl StorageConfigFailure {
-    /// Variable whose value could not be used. This is a name, not a value.
+    pub(crate) const fn config(variable: &'static str) -> Self {
+        Self {
+            kind: StorageConfigFailureKind::ConfigVariable(variable),
+        }
+    }
+
+    pub(crate) const fn repository_busy(pending_repair_markers: usize) -> Self {
+        Self {
+            kind: StorageConfigFailureKind::RepositoryBusy {
+                pending_repair_markers,
+            },
+        }
+    }
+
+    /// Variable whose value could not be used, or `"repository_store"` when
+    /// repository database lock contention exceeded the wait budget.
     pub fn variable(self) -> &'static str {
-        self.variable
+        match self.kind {
+            StorageConfigFailureKind::ConfigVariable(variable) => variable,
+            StorageConfigFailureKind::RepositoryBusy { .. } => "repository_store",
+        }
+    }
+
+    /// Returns `true` when this failure came from repository database busy
+    /// contention rather than a missing/invalid storage configuration value.
+    pub fn is_repository_busy(self) -> bool {
+        matches!(self.kind, StorageConfigFailureKind::RepositoryBusy { .. })
+    }
+
+    /// Number of pending durable object-index repair markers observed when the
+    /// repository database busy budget was exhausted.
+    pub fn pending_repair_markers(self) -> usize {
+        match self.kind {
+            StorageConfigFailureKind::ConfigVariable(_) => 0,
+            StorageConfigFailureKind::RepositoryBusy {
+                pending_repair_markers,
+            } => pending_repair_markers,
+        }
     }
 }
 
 impl std::fmt::Debug for StorageConfigFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StorageConfigFailure")
-            .field("variable", &self.variable)
-            .finish()
+        match self.kind {
+            StorageConfigFailureKind::ConfigVariable(variable) => f
+                .debug_struct("StorageConfigFailure")
+                .field("variable", &variable)
+                .finish(),
+            StorageConfigFailureKind::RepositoryBusy {
+                pending_repair_markers,
+            } => f
+                .debug_struct("StorageConfigFailure")
+                .field("repository_busy", &true)
+                .field("pending_repair_markers", &pending_repair_markers)
+                .finish(),
+        }
     }
 }
 
 impl std::fmt::Display for StorageConfigFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "failed to read storage configuration for {}",
-            self.variable
-        )
+        match self.kind {
+            StorageConfigFailureKind::ConfigVariable(variable) => {
+                write!(f, "failed to read storage configuration for {variable}")
+            }
+            StorageConfigFailureKind::RepositoryBusy {
+                pending_repair_markers: 0,
+            } => f.write_str(
+                "repository database is busy (exceeded storage wait budget; check for an active writer or pending object-index repair queue)",
+            ),
+            StorageConfigFailureKind::RepositoryBusy {
+                pending_repair_markers,
+            } => write!(
+                f,
+                "repository database is busy with {pending_repair_markers} pending object-index repair marker(s); retry after the active writer or pending object-index repair queue completes"
+            ),
+        }
     }
 }
 
@@ -1840,6 +1967,7 @@ impl std::error::Error for StorageConfigFailure {
 
 enum StorageOpenError {
     Config(StorageConfigFailure),
+    RepositoryBusy { pending_repair_markers: usize },
     Io(io::Error),
 }
 
@@ -1855,10 +1983,15 @@ impl From<io::Error> for StorageOpenError {
     }
 }
 
-fn require_storage_setting(name: &'static str) -> Result<Option<String>, StorageConfigFailure> {
+fn require_storage_setting(name: &'static str) -> Result<Option<String>, StorageOpenError> {
     match resolve_env_sync_typed(name) {
         Ok(value) => Ok(value),
-        Err(_) => Err(StorageConfigFailure { variable: name }),
+        Err(StorageConfigResolutionError::RepositoryBusy {
+            pending_repair_markers,
+        }) => Err(StorageOpenError::RepositoryBusy {
+            pending_repair_markers,
+        }),
+        Err(_) => Err(StorageOpenError::Config(StorageConfigFailure::config(name))),
     }
 }
 
@@ -2017,24 +2150,28 @@ impl ClientStorage {
         }
     }
 
-    fn rejected(base_path: PathBuf, variable: &'static str) -> Self {
+    fn rejected(base_path: PathBuf, failure: StorageConfigFailure) -> Self {
         Self {
-            held: HeldStorage::Rejected(variable),
+            held: HeldStorage::Rejected(failure),
             base_path,
         }
     }
 
-    pub fn configuration_variable(&self) -> Option<&'static str> {
+    fn rejected_failure(&self) -> Option<StorageConfigFailure> {
         match self.held {
-            HeldStorage::Rejected(variable) => Some(variable),
+            HeldStorage::Rejected(failure) => Some(failure),
             HeldStorage::Ready(_) => None,
         }
+    }
+
+    pub fn configuration_variable(&self) -> Option<&'static str> {
+        self.rejected_failure().map(StorageConfigFailure::variable)
     }
 
     fn ready_storage(&self) -> Result<Arc<dyn Storage>, GitError> {
         match &self.held {
             HeldStorage::Ready(storage) => Ok(Arc::clone(storage)),
-            HeldStorage::Rejected(variable) => Err(storage_config_git_error(variable)),
+            HeldStorage::Rejected(failure) => Err(storage_config_git_error(*failure)),
         }
     }
 
@@ -2066,9 +2203,13 @@ impl ClientStorage {
     pub fn try_init(base_path: PathBuf) -> io::Result<ClientStorage> {
         match Self::open_init_storage_inner(base_path.clone()) {
             Ok(storage) => Ok(storage),
-            Err(StorageOpenError::Config(failure)) => {
-                Ok(Self::rejected(base_path, failure.variable()))
-            }
+            Err(StorageOpenError::Config(failure)) => Ok(Self::rejected(base_path, failure)),
+            Err(StorageOpenError::RepositoryBusy {
+                pending_repair_markers,
+            }) => Ok(Self::rejected(
+                base_path,
+                StorageConfigFailure::repository_busy(pending_repair_markers),
+            )),
             Err(StorageOpenError::Io(error)) => Err(error),
         }
     }
@@ -2161,9 +2302,12 @@ impl ClientStorage {
         match Self::open_after_type_read(base_path, read_storage_type()) {
             Ok(storage) => Ok(storage),
             Err(StorageOpenError::Config(failure)) => Err(failure),
-            Err(StorageOpenError::Io(_)) => Err(StorageConfigFailure {
-                variable: "objects",
-            }),
+            Err(StorageOpenError::RepositoryBusy {
+                pending_repair_markers,
+            }) => Err(StorageConfigFailure::repository_busy(
+                pending_repair_markers,
+            )),
+            Err(StorageOpenError::Io(_)) => Err(StorageConfigFailure::config("objects")),
         }
     }
 
@@ -2176,9 +2320,12 @@ impl ClientStorage {
         match Self::open_init_storage_inner(base_path) {
             Ok(storage) => Ok(storage),
             Err(StorageOpenError::Config(failure)) => Err(failure),
-            Err(StorageOpenError::Io(_)) => Err(StorageConfigFailure {
-                variable: "objects",
-            }),
+            Err(StorageOpenError::RepositoryBusy {
+                pending_repair_markers,
+            }) => Err(StorageConfigFailure::repository_busy(
+                pending_repair_markers,
+            )),
+            Err(StorageOpenError::Io(_)) => Err(StorageConfigFailure::config("objects")),
         }
     }
 
@@ -2201,6 +2348,13 @@ impl ClientStorage {
             Ok(None) => {
                 return Self::local_configured_client(base_path).map_err(StorageOpenError::Io);
             }
+            Err(StorageConfigResolutionError::RepositoryBusy {
+                pending_repair_markers,
+            }) => {
+                return Err(StorageOpenError::RepositoryBusy {
+                    pending_repair_markers,
+                });
+            }
             Err(error) => {
                 if matches!(
                     error,
@@ -2217,23 +2371,23 @@ impl ClientStorage {
                 // A repository database that cannot be read, or a resolver that
                 // does not return, cannot tell local from remote. Do not build a
                 // writable backend or keep the underlying error text.
-                return Err(StorageOpenError::Config(StorageConfigFailure {
-                    variable: "LIBRA_STORAGE_TYPE",
-                }));
+                return Err(StorageOpenError::Config(StorageConfigFailure::config(
+                    "LIBRA_STORAGE_TYPE",
+                )));
             }
         };
         if storage_type != "s3" && storage_type != "r2" {
-            return Err(StorageOpenError::Config(StorageConfigFailure {
-                variable: "LIBRA_STORAGE_TYPE",
-            }));
+            return Err(StorageOpenError::Config(StorageConfigFailure::config(
+                "LIBRA_STORAGE_TYPE",
+            )));
         }
 
         let bucket = match require_storage_setting("LIBRA_STORAGE_BUCKET")? {
             Some(bucket) if !bucket.is_empty() => bucket,
             Some(_) => {
-                return Err(StorageOpenError::Config(StorageConfigFailure {
-                    variable: "LIBRA_STORAGE_BUCKET",
-                }));
+                return Err(StorageOpenError::Config(StorageConfigFailure::config(
+                    "LIBRA_STORAGE_BUCKET",
+                )));
             }
             None => "libra".to_string(),
         };
@@ -2241,26 +2395,26 @@ impl ClientStorage {
         if let Some(endpoint) = endpoint.as_deref()
             && url::Url::parse(endpoint).is_err()
         {
-            return Err(StorageOpenError::Config(StorageConfigFailure {
-                variable: "LIBRA_STORAGE_ENDPOINT",
-            }));
+            return Err(StorageOpenError::Config(StorageConfigFailure::config(
+                "LIBRA_STORAGE_ENDPOINT",
+            )));
         }
         let region = require_storage_setting("LIBRA_STORAGE_REGION")?;
         let key = require_storage_setting("LIBRA_STORAGE_ACCESS_KEY")?;
         if let Some(key) = key.as_deref()
             && key.is_empty()
         {
-            return Err(StorageOpenError::Config(StorageConfigFailure {
-                variable: "LIBRA_STORAGE_ACCESS_KEY",
-            }));
+            return Err(StorageOpenError::Config(StorageConfigFailure::config(
+                "LIBRA_STORAGE_ACCESS_KEY",
+            )));
         }
         let secret = require_storage_setting("LIBRA_STORAGE_SECRET_KEY")?;
         if let Some(secret) = secret.as_deref()
             && secret.is_empty()
         {
-            return Err(StorageOpenError::Config(StorageConfigFailure {
-                variable: "LIBRA_STORAGE_SECRET_KEY",
-            }));
+            return Err(StorageOpenError::Config(StorageConfigFailure::config(
+                "LIBRA_STORAGE_SECRET_KEY",
+            )));
         }
         let allow_http = require_storage_setting("LIBRA_STORAGE_ALLOW_HTTP")?;
         let threshold = match require_storage_setting("LIBRA_STORAGE_THRESHOLD")? {
@@ -2300,9 +2454,9 @@ impl ClientStorage {
         let object_store: Arc<dyn object_store::ObjectStore> = match builder.build() {
             Ok(store) => Arc::new(store),
             Err(_) => {
-                return Err(StorageOpenError::Config(StorageConfigFailure {
-                    variable: "LIBRA_STORAGE_TYPE",
-                }));
+                return Err(StorageOpenError::Config(StorageConfigFailure::config(
+                    "LIBRA_STORAGE_TYPE",
+                )));
             }
         };
         let prefix = repo_id_prefix_for_configured_remote()?;
@@ -2463,8 +2617,8 @@ impl ClientStorage {
     /// Close the innermost publication batch; at depth 0 everything
     /// accumulated is published and enqueued (ADR-OI-04 item 1).
     pub fn end_object_index_batch(&self) -> io::Result<()> {
-        if let Some(variable) = self.configuration_variable() {
-            return Err(storage_config_io_error(variable));
+        if let Some(failure) = self.rejected_failure() {
+            return Err(storage_config_io_error(failure));
         }
         if let Some(key) = Self::index_db_path_from_base(&self.base_path) {
             let done = with_object_index_batch_state(&key, |state| {
@@ -2500,8 +2654,8 @@ impl ClientStorage {
     /// before an index write so durable markers never lag behind index
     /// content (ADR-OI-04 item 3).
     pub fn flush_object_index_batch(&self) -> io::Result<()> {
-        if let Some(variable) = self.configuration_variable() {
-            return Err(storage_config_io_error(variable));
+        if let Some(failure) = self.rejected_failure() {
+            return Err(storage_config_io_error(failure));
         }
         if let Some(key) = Self::index_db_path_from_base(&self.base_path) {
             return flush_pending_object_index_batch(&key);
@@ -2512,8 +2666,8 @@ impl ClientStorage {
     /// Persist the pending batch's durable markers and replay them immediately
     /// in bounded pages, without enqueueing one background message per object.
     pub async fn flush_object_index_batch_replayed(&self) -> io::Result<usize> {
-        if let Some(variable) = self.configuration_variable() {
-            return Err(storage_config_io_error(variable));
+        if let Some(failure) = self.rejected_failure() {
+            return Err(storage_config_io_error(failure));
         }
         let Some(key) = Self::index_db_path_from_base(&self.base_path) else {
             return Ok(0);
@@ -3077,7 +3231,7 @@ impl ClientStorage {
     ) -> Result<String, io::Error> {
         let storage = match &self.held {
             HeldStorage::Ready(storage) => Arc::clone(storage),
-            HeldStorage::Rejected(variable) => return Err(storage_config_io_error(variable)),
+            HeldStorage::Rejected(failure) => return Err(storage_config_io_error(*failure)),
         };
         let hash = *obj_id;
         let data = content.to_vec();
@@ -3108,8 +3262,8 @@ impl ClientStorage {
         content_len: usize,
         obj_type: ObjectType,
     ) -> io::Result<()> {
-        if let Some(variable) = self.configuration_variable() {
-            return Err(storage_config_io_error(variable));
+        if let Some(failure) = self.rejected_failure() {
+            return Err(storage_config_io_error(failure));
         }
         match self.exist_checked(obj_id) {
             Ok(true) => {}
@@ -3196,7 +3350,7 @@ impl ClientStorage {
     pub fn exist(&self, obj_id: &ObjectHash) -> bool {
         let storage = match &self.held {
             HeldStorage::Ready(storage) => Arc::clone(storage),
-            HeldStorage::Rejected(variable) => refuse_rejected_presence(variable),
+            HeldStorage::Rejected(failure) => refuse_rejected_presence(*failure),
         };
         let hash = *obj_id;
         self.block_on_storage(async move { storage.exist(&hash).await })
@@ -3294,8 +3448,8 @@ impl ClientStorage {
     /// because callers typically use this in match arms where missing-or-wrong-type
     /// have the same effect.
     pub fn is_object_type(&self, obj_id: &ObjectHash, obj_type: ObjectType) -> bool {
-        if let Some(variable) = self.configuration_variable() {
-            refuse_rejected_presence(variable);
+        if let Some(failure) = self.rejected_failure() {
+            refuse_rejected_presence(failure);
         }
         match self.get_object_type(obj_id) {
             Ok(t) => t == obj_type,
@@ -3322,8 +3476,8 @@ impl ClientStorage {
     /// - On any error, returns an empty vector and logs an `error!`. Use
     ///   [`Self::search_result`] when the caller needs to react to the error.
     pub async fn search(&self, obj_id: &str) -> Vec<ObjectHash> {
-        if let Some(variable) = self.configuration_variable() {
-            refuse_rejected_presence(variable);
+        if let Some(failure) = self.rejected_failure() {
+            refuse_rejected_presence(failure);
         }
         match self.search_result(obj_id).await {
             Ok(matches) => matches,
@@ -3933,8 +4087,8 @@ impl Storage for ClientStorage {
         data: &[u8],
         obj_type: ObjectType,
     ) -> Result<String, GitError> {
-        if let Some(variable) = self.configuration_variable() {
-            return Err(storage_config_git_error(variable));
+        if let Some(failure) = self.rejected_failure() {
+            return Err(storage_config_git_error(failure));
         }
         ClientStorage::put(self, hash, data, obj_type).map_err(GitError::IOError)
     }
@@ -3979,8 +4133,8 @@ impl Storage for ClientStorage {
     }
 
     async fn exist_checked(&self, hash: &ObjectHash) -> Result<bool, GitError> {
-        if let Some(variable) = self.configuration_variable() {
-            return Err(storage_config_git_error(variable));
+        if let Some(failure) = self.rejected_failure() {
+            return Err(storage_config_git_error(failure));
         }
         Ok(ClientStorage::exist(self, hash))
     }
@@ -3989,8 +4143,8 @@ impl Storage for ClientStorage {
         &self,
         hashes: &[ObjectHash],
     ) -> Result<HashMap<ObjectHash, bool>, GitError> {
-        if let Some(variable) = self.configuration_variable() {
-            return Err(storage_config_git_error(variable));
+        if let Some(failure) = self.rejected_failure() {
+            return Err(storage_config_git_error(failure));
         }
         let max_in_flight = crate::utils::resource_limits::max_connections().min(16);
         let unique: HashSet<ObjectHash> = hashes.iter().copied().collect();
@@ -4007,8 +4161,8 @@ impl Storage for ClientStorage {
     }
 
     async fn exist_batch(&self, hashes: &[ObjectHash]) -> Vec<bool> {
-        if let Some(variable) = self.configuration_variable() {
-            refuse_rejected_presence(variable);
+        if let Some(failure) = self.rejected_failure() {
+            refuse_rejected_presence(failure);
         }
         let mut results = Vec::with_capacity(hashes.len());
         for hash in hashes {
@@ -4018,16 +4172,16 @@ impl Storage for ClientStorage {
     }
 
     async fn heal(&self, hash: &ObjectHash) -> Result<bool, GitError> {
-        if let Some(variable) = self.configuration_variable() {
-            return Err(storage_config_git_error(variable));
+        if let Some(failure) = self.rejected_failure() {
+            return Err(storage_config_git_error(failure));
         }
         let _ = hash;
         Ok(false)
     }
 
     async fn delete_payload(&self, hash: &ObjectHash) -> Result<(), GitError> {
-        if let Some(variable) = self.configuration_variable() {
-            return Err(storage_config_git_error(variable));
+        if let Some(failure) = self.rejected_failure() {
+            return Err(storage_config_git_error(failure));
         }
         let _ = hash;
         Ok(())
@@ -4037,8 +4191,8 @@ impl Storage for ClientStorage {
         &self,
         request: crate::utils::storage::EvictRequest,
     ) -> Result<Option<crate::utils::storage::EvictReport>, GitError> {
-        if let Some(variable) = self.configuration_variable() {
-            return Err(storage_config_git_error(variable));
+        if let Some(failure) = self.rejected_failure() {
+            return Err(storage_config_git_error(failure));
         }
         let _ = request;
         Ok(None)
@@ -4134,19 +4288,38 @@ async fn resolve_env_for_storage_init_typed(
         {
             Ok(Some(value)) => return Ok(Some(value)),
             Ok(None) => {}
-            Err(message) => {
+            Err(failure) => {
                 // A stored value that cannot be decrypted is not an unreadable
                 // store. Keep that fail-closed. Connection and query errors
                 // leave object reads on the historical local backend.
-                if message.starts_with("failed to decrypt ") {
-                    return Err(StorageConfigResolutionError::Other(message));
+                if failure.message.starts_with("failed to decrypt ") {
+                    return Err(StorageConfigResolutionError::Other(failure.message));
                 }
-                return Err(StorageConfigResolutionError::GlobalStoreUnreadable(message));
+                return Err(StorageConfigResolutionError::GlobalStoreUnreadable(
+                    failure.message,
+                ));
             }
         }
     }
 
     Ok(None)
+}
+
+fn count_pending_object_index_repair_markers(storage_path: &Path) -> usize {
+    let marker_dir = storage_path.join(INDEX_REPAIR_MARKER_DIR);
+    let Ok(entries) = fs::read_dir(&marker_dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext == "json")
+        })
+        .count()
 }
 
 async fn resolve_env_for_storage_init_without_global(
@@ -4160,14 +4333,25 @@ async fn resolve_env_for_storage_init_without_global(
 
     if let Ok(storage_path) = try_get_storage_path(None) {
         let local_db_path = storage_path.join(DATABASE);
-        if (local_db_path.exists()
-            || crate::storage::runtime::has_redb_storage_markers(&storage_path))
-            && let Some(value) =
-                read_config_env_value(name, &vault_key, &local_db_path, DatabaseRole::Repository)
-                    .await
-                    .map_err(StorageConfigResolutionError::Other)?
+        if local_db_path.exists()
+            || crate::storage::runtime::has_redb_storage_markers(&storage_path)
         {
-            return Ok(Some(value));
+            match read_config_env_value(name, &vault_key, &local_db_path, DatabaseRole::Repository)
+                .await
+            {
+                Ok(Some(value)) => return Ok(Some(value)),
+                Ok(None) => {}
+                Err(failure) if failure.busy => {
+                    let pending_repair_markers =
+                        count_pending_object_index_repair_markers(&storage_path);
+                    return Err(StorageConfigResolutionError::RepositoryBusy {
+                        pending_repair_markers,
+                    });
+                }
+                Err(failure) => {
+                    return Err(StorageConfigResolutionError::Other(failure.message));
+                }
+            }
         }
     }
 
@@ -4358,12 +4542,95 @@ fn spend_storage_config_busy_budget(spent: Duration) {
 ///   or migration. Local repository reads retain their existing upgrade path.
 /// - Returns `Err` when decryption fails — the user sees the raw vault error, not a
 ///   silent fall-back to plaintext.
+#[cfg(debug_assertions)]
+static TEST_STORAGE_TYPE_LOCK_ENGAGED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(debug_assertions)]
+static TEST_STORAGE_TYPE_REDB_BUSY_UNTIL: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+#[cfg(debug_assertions)]
+fn maybe_engage_test_storage_type_read_lock(env_name: &str, db_path: &Path, role: DatabaseRole) {
+    if env_name != "LIBRA_STORAGE_TYPE" || role != DatabaseRole::Repository {
+        return;
+    }
+    if std::env::var("LIBRA_TEST").as_deref() != Ok("1") {
+        return;
+    }
+    let Ok(raw_ms) = std::env::var("LIBRA_TEST_STORAGE_TYPE_READ_LOCK_MS") else {
+        return;
+    };
+    let Ok(lock_ms) = raw_ms.trim().parse::<u64>() else {
+        return;
+    };
+    if lock_ms == 0 {
+        return;
+    }
+    if TEST_STORAGE_TYPE_LOCK_ENGAGED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    eprintln!("failpoint: storage-type-read-lock engaged");
+    match detect_config_backend_for_path(db_path, role) {
+        #[cfg(feature = "storage-sqlite")]
+        crate::storage::StorageBackendKind::Sqlite => {
+            use sea_orm::ConnectionTrait;
+
+            let Some(db_str) = db_path.to_str().map(str::to_owned) else {
+                return;
+            };
+            let (held_tx, held_rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = held_tx.send(());
+                    return;
+                };
+                runtime.block_on(async move {
+                    let Ok(locker) = db::open_connection_without_schema_management(
+                        &db_str,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    else {
+                        let _ = held_tx.send(());
+                        return;
+                    };
+                    let _ = locker
+                        .execute_unprepared("PRAGMA journal_mode = DELETE")
+                        .await;
+                    let _ = locker.execute_unprepared("BEGIN EXCLUSIVE").await;
+                    let _ = held_tx.send(());
+                    tokio::time::sleep(Duration::from_millis(lock_ms)).await;
+                    let _ = locker.execute_unprepared("ROLLBACK").await;
+                });
+            });
+            let _ = held_rx.recv_timeout(Duration::from_secs(5));
+        }
+        #[cfg(not(feature = "storage-sqlite"))]
+        crate::storage::StorageBackendKind::Sqlite => {
+            let _ = TEST_STORAGE_TYPE_REDB_BUSY_UNTIL
+                .set(Instant::now() + Duration::from_millis(lock_ms));
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let _ = TEST_STORAGE_TYPE_REDB_BUSY_UNTIL
+                .set(Instant::now() + Duration::from_millis(lock_ms));
+        }
+    }
+}
+
 async fn read_config_env_value(
     env_name: &str,
     vault_key: &str,
     db_path: &Path,
     role: DatabaseRole,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, ConfigReadFailure> {
+    #[cfg(debug_assertions)]
+    maybe_engage_test_storage_type_read_lock(env_name, db_path, role);
+
     let mut attempt: u32 = 0;
     loop {
         let started = Instant::now();
@@ -4373,7 +4640,7 @@ async fn read_config_env_value(
         };
         let left = storage_config_busy_budget_left();
         if !failure.busy || left.is_zero() {
-            return Err(failure.message);
+            return Err(failure);
         }
         attempt = attempt.saturating_add(1);
         let pause = STORAGE_CONFIG_BUSY_BACKOFF_STEP
@@ -4391,6 +4658,27 @@ async fn read_config_env_value_once(
     db_path: &Path,
     role: DatabaseRole,
 ) -> Result<Option<String>, ConfigReadFailure> {
+    #[cfg(test)]
+    if env_name == "LIBRA_STORAGE_TYPE" && role == DatabaseRole::Repository {
+        STORAGE_TYPE_DB_READ_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(debug_assertions)]
+    if env_name == "LIBRA_STORAGE_TYPE"
+        && role == DatabaseRole::Repository
+        && let Some(until) = TEST_STORAGE_TYPE_REDB_BUSY_UNTIL.get()
+    {
+        let now = Instant::now();
+        if now < *until {
+            let step = Duration::from_millis(200).min(until.saturating_duration_since(now));
+            tokio::time::sleep(step).await;
+            return Err(ConfigReadFailure {
+                busy: true,
+                message: "simulated busy repository store (failpoint)".to_string(),
+            });
+        }
+    }
+
     let scope = match role {
         DatabaseRole::GlobalConfig => "global",
         DatabaseRole::Repository => "local",
@@ -4414,11 +4702,15 @@ async fn read_config_env_value_once(
                 DatabaseRole::Repository => {
                     crate::storage::runtime::open_repo_config_store_read_only(parent)
                         .await
-                        .map_err(|error| {
-                            format!(
+                        .map_err(|error| ConfigReadFailure {
+                            busy: matches!(
+                                error,
+                                crate::storage::error::StorageBackendError::WriteLockBusy { .. }
+                            ),
+                            message: format!(
                                 "failed to connect to local config '{}': {error}",
                                 db_path.display()
-                            )
+                            ),
                         })?
                 }
                 DatabaseRole::GlobalConfig => {
@@ -4444,10 +4736,10 @@ async fn read_config_env_value_once(
             };
             ConfigKv::get_with_store(store.as_ref(), vault_key)
                 .await
-                .map_err(|err| {
-                    ConfigReadFailure::from(format!(
-                        "failed to read '{env_name}' from {scope} config: {err}"
-                    ))
+                .map_err(|err| ConfigReadFailure {
+                    busy: role == DatabaseRole::Repository
+                        && err.to_string().contains("write lock remained busy"),
+                    message: format!("failed to read '{env_name}' from {scope} config: {err}"),
                 })?
         }
         crate::storage::StorageBackendKind::Sqlite => {
@@ -4547,22 +4839,17 @@ fn storage_global_config_path() -> Option<PathBuf> {
 /// read, write, or reply is [`StorageConfigFailure`] and does not publish a
 /// new id.
 fn repo_id_prefix_for_configured_remote() -> Result<Option<String>, StorageConfigFailure> {
-    let storage_path = try_get_storage_path(None).map_err(|_| StorageConfigFailure {
-        variable: "libra.repoid",
-    })?;
+    let storage_path =
+        try_get_storage_path(None).map_err(|_| StorageConfigFailure::config("libra.repoid"))?;
     let db_path = storage_path.join(DATABASE);
     if !crate::storage::runtime::has_redb_storage_markers(&storage_path) {
         match fs::symlink_metadata(&db_path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => {
-                return Err(StorageConfigFailure {
-                    variable: "libra.repoid",
-                });
+                return Err(StorageConfigFailure::config("libra.repoid"));
             }
             Ok(metadata) if !metadata.is_file() => {
-                return Err(StorageConfigFailure {
-                    variable: "libra.repoid",
-                });
+                return Err(StorageConfigFailure::config("libra.repoid"));
             }
             Ok(_) => {}
         }
@@ -4573,9 +4860,8 @@ fn repo_id_prefix_for_configured_remote() -> Result<Option<String>, StorageConfi
         let result = read_or_create_configured_repo_id(db_path).await;
         let _ = tx.send(result);
     });
-    rx.recv().unwrap_or(Err(StorageConfigFailure {
-        variable: "libra.repoid",
-    }))
+    rx.recv()
+        .unwrap_or(Err(StorageConfigFailure::config("libra.repoid")))
 }
 
 async fn read_or_create_configured_repo_id(
@@ -4583,29 +4869,22 @@ async fn read_or_create_configured_repo_id(
 ) -> Result<Option<String>, StorageConfigFailure> {
     let backend = match db_path.parent() {
         Some(storage_dir) if crate::storage::runtime::has_redb_storage_markers(storage_dir) => {
-            crate::storage::runtime::detect_repo_backend(storage_dir).map_err(|_| {
-                StorageConfigFailure {
-                    variable: "libra.repoid",
-                }
-            })?
+            crate::storage::runtime::detect_repo_backend(storage_dir)
+                .map_err(|_| StorageConfigFailure::config("libra.repoid"))?
         }
         _ => crate::storage::StorageBackendKind::Sqlite,
     };
     match backend {
         crate::storage::StorageBackendKind::Redb => {
-            let storage_dir = db_path.parent().ok_or(StorageConfigFailure {
-                variable: "libra.repoid",
-            })?;
+            let storage_dir = db_path
+                .parent()
+                .ok_or(StorageConfigFailure::config("libra.repoid"))?;
             let store = crate::storage::runtime::open_repo_config_store_read_only(storage_dir)
                 .await
-                .map_err(|_| StorageConfigFailure {
-                    variable: "libra.repoid",
-                })?;
+                .map_err(|_| StorageConfigFailure::config("libra.repoid"))?;
             let current = ConfigKv::get_with_store(store.as_ref(), "libra.repoid")
                 .await
-                .map_err(|_| StorageConfigFailure {
-                    variable: "libra.repoid",
-                })?
+                .map_err(|_| StorageConfigFailure::config("libra.repoid"))?
                 .map(|entry| entry.value);
             let needs_init = current
                 .as_deref()
@@ -4617,28 +4896,20 @@ async fn read_or_create_configured_repo_id(
             drop(store);
             let rw_store = crate::storage::runtime::open_repo_config_store_read_write(storage_dir)
                 .await
-                .map_err(|_| StorageConfigFailure {
-                    variable: "libra.repoid",
-                })?;
+                .map_err(|_| StorageConfigFailure::config("libra.repoid"))?;
             let new_id = Uuid::new_v4().to_string();
             ConfigKv::set_with_store(rw_store.as_ref(), "libra.repoid", &new_id, false)
                 .await
-                .map_err(|_| StorageConfigFailure {
-                    variable: "libra.repoid",
-                })?;
+                .map_err(|_| StorageConfigFailure::config("libra.repoid"))?;
             Ok(Some(new_id))
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db = db::get_db_conn_instance_for_path(&db_path)
                 .await
-                .map_err(|_| StorageConfigFailure {
-                    variable: "libra.repoid",
-                })?;
+                .map_err(|_| StorageConfigFailure::config("libra.repoid"))?;
             let current = ConfigKv::get_with_conn(&db, "libra.repoid")
                 .await
-                .map_err(|_| StorageConfigFailure {
-                    variable: "libra.repoid",
-                })?
+                .map_err(|_| StorageConfigFailure::config("libra.repoid"))?
                 .map(|entry| entry.value);
             let needs_init = current
                 .as_deref()
@@ -4650,9 +4921,7 @@ async fn read_or_create_configured_repo_id(
             let new_id = Uuid::new_v4().to_string();
             ConfigKv::set_with_conn(&db, "libra.repoid", &new_id, false)
                 .await
-                .map_err(|_| StorageConfigFailure {
-                    variable: "libra.repoid",
-                })?;
+                .map_err(|_| StorageConfigFailure::config("libra.repoid"))?;
             Ok(Some(new_id))
         }
     }
@@ -4759,19 +5028,21 @@ fn load_pending_object_index_updates(
     let mut marker_paths = Vec::new();
     let mut held_locks: HashMap<String, Arc<ObjectIndexRepairLock>> = HashMap::new();
     let mut has_more = false;
+    let page_cap = effective_index_repair_page_cap(db_path);
+    let batch_size = INDEX_REPAIR_BATCH_SIZE.min(page_cap);
     for (scanned_entries, entry) in entries.enumerate() {
         let entry = entry?;
         // A replay invocation owns at most one SQLite batch. This releases all
         // OID-shard locks after each batch instead of blocking foreground
         // writers for the lifetime of a potentially 100,000-marker page.
-        if marker_paths.len() >= INDEX_REPAIR_BATCH_SIZE {
+        if marker_paths.len() >= batch_size {
             has_more = true;
             break;
         }
         // Bound raw directory enumeration, not just retained markers. The
         // extra entry is only a sentinel: validating it would turn a bounded
         // page into another full-directory scan under a very large outage.
-        if scanned_entries >= INDEX_REPAIR_MARKER_PAGE_CAP {
+        if scanned_entries >= page_cap {
             has_more = true;
             break;
         }
@@ -9429,8 +9700,11 @@ mod tests {
     /// Runs `storage_config_busy_probe` as its own process in `repo`, so the
     /// held repository, the process-wide wait budget and the cwd stay out of
     /// every other test in this binary.
-    #[cfg(feature = "storage-sqlite")]
-    fn spawn_busy_probe(repo: &std::path::Path, mode: &str) -> std::process::Output {
+    fn spawn_busy_probe_with_env(
+        repo: &std::path::Path,
+        mode: &str,
+        extra_env: &[(&str, &str)],
+    ) -> std::process::Output {
         let home = repo.join("probe-home");
         fs::create_dir_all(&home).expect("probe home");
         let mut command = std::process::Command::new(std::env::current_exe().expect("test bin"));
@@ -9450,10 +9724,17 @@ mod tests {
                 "--nocapture",
                 "--test-threads=1",
             ]);
+        for (k, v) in extra_env {
+            command.env(k, v);
+        }
         command.output().expect("spawn the busy probe")
     }
 
     #[cfg(feature = "storage-sqlite")]
+    fn spawn_busy_probe(repo: &std::path::Path, mode: &str) -> std::process::Output {
+        spawn_busy_probe_with_env(repo, mode, &[])
+    }
+
     fn assert_busy_probe_passed(output: &std::process::Output) {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -9463,29 +9744,50 @@ mod tests {
         );
     }
 
-    /// Child side of the FIX-LTR-08 busy-lock cases; does nothing in a normal run.
-    #[cfg(feature = "storage-sqlite")]
+    /// Child side of the FIX-LTR-08 / GII-15 busy-lock cases; does nothing in a normal run.
     #[test]
     #[ignore]
     fn storage_config_busy_probe() {
         let Ok(mode) = std::env::var("STORAGE_CONFIG_BUSY_PROBE") else {
             return;
         };
+        assert!(
+            std::env::var_os("LIBRA_STORAGE_TYPE").is_none(),
+            "probe must not inherit LIBRA_STORAGE_TYPE"
+        );
+        assert!(
+            std::env::var_os("LIBRA_STORAGE_BUCKET").is_none(),
+            "probe must not inherit LIBRA_STORAGE_BUCKET"
+        );
         let dir = PathBuf::from(
             std::env::var("STORAGE_CONFIG_BUSY_DIR").expect("probe marker directory"),
         );
         let _hash = set_hash_kind_for_test(HashKind::Sha1);
+        super::STORAGE_TYPE_DB_READ_ATTEMPTS.store(0, Ordering::SeqCst);
         fs::write(dir.join("started"), b"").expect("write the started marker");
         let started = Instant::now();
         match mode.as_str() {
-            "waited_out" => {
+            "waited_out" | "waited_out_2s" => {
+                let min_wait = if mode == "waited_out_2s" {
+                    Duration::from_millis(1500)
+                } else {
+                    Duration::from_millis(500)
+                };
                 let storage = must_ok(
                     ClientStorage::resolve_configured_storage(dir.join("objects")),
                     "a briefly held repository database is waited out",
                 );
                 let waited = started.elapsed();
                 assert!(
-                    waited >= Duration::from_millis(500),
+                    super::STORAGE_TYPE_DB_READ_ATTEMPTS.load(Ordering::SeqCst) >= 1,
+                    "storage type read must query the repository database"
+                );
+                assert!(
+                    storage.configuration_variable().is_none(),
+                    "waited-out local storage must have no rejected variable"
+                );
+                assert!(
+                    waited >= min_wait,
                     "the read waited for the writer: {waited:?}"
                 );
                 let blob = Blob::from_content("busy-waited-out");
@@ -9494,6 +9796,32 @@ mod tests {
                     .expect("put after the wait");
                 assert_eq!(storage.get(&blob.id).expect("read back"), blob.data);
             }
+            "after_lock_uses_repo_config" => {
+                let side = dir.join("side-objects");
+                let error = must_err(
+                    ClientStorage::resolve_configured_storage(side.clone()),
+                    "s3 config with empty bucket must fail on LIBRA_STORAGE_BUCKET after lock release",
+                );
+                let waited = started.elapsed();
+                assert!(
+                    super::STORAGE_TYPE_DB_READ_ATTEMPTS.load(Ordering::SeqCst) >= 1,
+                    "storage type read must query the repository database"
+                );
+                assert!(
+                    waited >= Duration::from_millis(1500),
+                    "expected read to wait out the 2s repository lock, waited {waited:?}"
+                );
+                assert!(
+                    !error.is_repository_busy(),
+                    "after lock release, error must reflect repository config rather than busy: {error}"
+                );
+                assert_eq!(
+                    error.variable(),
+                    "LIBRA_STORAGE_BUCKET",
+                    "expected s3 empty bucket failure after lock release, got: {error}"
+                );
+                assert!(!side.exists());
+            }
             "past_budget" => {
                 let side = dir.join("side-objects");
                 let error = must_err(
@@ -9501,10 +9829,20 @@ mod tests {
                     "a database held past the budget is not local",
                 );
                 let waited = started.elapsed();
-                assert_eq!(error.variable(), "LIBRA_STORAGE_TYPE");
-                assert_eq!(
-                    error.to_string(),
-                    "failed to read storage configuration for LIBRA_STORAGE_TYPE"
+                assert!(
+                    error.is_repository_busy(),
+                    "past-budget busy error must classify as repository_busy: {error}"
+                );
+                assert_eq!(error.variable(), "repository_store");
+                let rendered = error.to_string();
+                assert!(
+                    !rendered.contains("LIBRA_STORAGE_TYPE"),
+                    "past-budget busy error must never misreport LIBRA_STORAGE_TYPE: {rendered}"
+                );
+                assert!(
+                    rendered.contains("repository database is busy")
+                        && rendered.contains("object-index repair"),
+                    "past-budget busy error must name busy DB and repair queue: {rendered}"
                 );
                 assert!(!side.exists());
                 assert!(
@@ -9519,7 +9857,7 @@ mod tests {
                 let again = Instant::now();
                 let spent = crate::utils::util::objects_storage().expect("storage");
                 let waited = again.elapsed();
-                assert_eq!(spent.configuration_variable(), Some("LIBRA_STORAGE_TYPE"));
+                assert_eq!(spent.configuration_variable(), Some("repository_store"));
                 assert!(!crate::utils::util::objects_storage_cache_contains(
                     &crate::utils::path::objects()
                 ));
@@ -9544,6 +9882,196 @@ mod tests {
             }
             other => panic!("unknown busy probe mode {other}"),
         }
+    }
+
+    #[test]
+    fn open_after_type_read_repository_busy_never_misreports_storage_type() {
+        let dir = tempdir().expect("tempdir");
+        let objects = dir.path().join("objects");
+
+        for pending in [0usize, 3usize] {
+            let err = match ClientStorage::open_after_type_read(
+                objects.clone(),
+                Err(super::StorageConfigResolutionError::RepositoryBusy {
+                    pending_repair_markers: pending,
+                }),
+            ) {
+                Ok(_) => panic!("expected RepositoryBusy error"),
+                Err(err) => err,
+            };
+            match err {
+                super::StorageOpenError::RepositoryBusy {
+                    pending_repair_markers,
+                } => assert_eq!(pending_repair_markers, pending),
+                super::StorageOpenError::Config(f) => {
+                    panic!("expected RepositoryBusy, got Config({f})")
+                }
+                super::StorageOpenError::Io(e) => panic!("expected RepositoryBusy, got Io({e})"),
+            }
+
+            let failure = StorageConfigFailure::repository_busy(pending);
+            assert!(failure.is_repository_busy());
+            assert_eq!(failure.pending_repair_markers(), pending);
+            assert_eq!(failure.variable(), "repository_store");
+            let msg = failure.to_string();
+            assert!(
+                !msg.contains("LIBRA_STORAGE_TYPE"),
+                "busy diagnostic must not mention LIBRA_STORAGE_TYPE: {msg}"
+            );
+            assert!(
+                msg.contains("repository database is busy"),
+                "busy diagnostic must name busy repository database: {msg}"
+            );
+            assert!(
+                msg.contains("object-index repair"),
+                "busy diagnostic must mention pending object-index repair queue: {msg}"
+            );
+            if pending > 0 {
+                assert!(
+                    msg.contains(&format!("{pending} pending object-index repair marker(s)")),
+                    "busy diagnostic must include pending marker count: {msg}"
+                );
+            }
+
+            let rejected = ClientStorage::rejected(objects.clone(), failure);
+            assert_eq!(rejected.configuration_variable(), Some("repository_store"));
+            let put_err = rejected
+                .put(
+                    &ObjectHash::from_type_and_data(ObjectType::Blob, b"tag"),
+                    b"tag",
+                    ObjectType::Blob,
+                )
+                .expect_err("rejected busy storage must fail put");
+            assert!(
+                !put_err.to_string().contains("LIBRA_STORAGE_TYPE"),
+                "put error must not misreport LIBRA_STORAGE_TYPE: {put_err}"
+            );
+            assert!(
+                put_err.to_string().contains("repository database is busy"),
+                "put error must name busy repository database: {put_err}"
+            );
+        }
+    }
+
+    async fn create_isolated_repo_for_busy_probe(
+        repo: &std::path::Path,
+        config_entries: &[(&str, &str)],
+    ) {
+        let storage_dir = repo.join(".libra");
+        fs::create_dir_all(storage_dir.join("objects")).expect("create objects");
+        fs::create_dir_all(repo.join("busy-probe")).expect("create busy-probe");
+
+        #[cfg(feature = "storage-sqlite")]
+        {
+            let db_path = storage_dir.join(crate::utils::util::DATABASE);
+            let conn = db::create_database(db_path.to_str().expect("utf8 db path"))
+                .await
+                .expect("create sqlite repo db");
+            for (k, v) in config_entries {
+                ConfigKv::set_with_conn(&conn, k, v, false)
+                    .await
+                    .expect("seed sqlite config");
+            }
+            conn.close().await.expect("close sqlite seed db");
+        }
+        #[cfg(not(feature = "storage-sqlite"))]
+        {
+            crate::storage::runtime::init_redb_repository_storage(&storage_dir)
+                .await
+                .expect("init redb repo storage");
+            let store = crate::storage::runtime::open_repo_config_store_read_write(&storage_dir)
+                .await
+                .expect("open redb repo config store");
+            for (k, v) in config_entries {
+                ConfigKv::set_with_store(store.as_ref(), k, v, false)
+                    .await
+                    .expect("seed redb config");
+            }
+            drop(store);
+        }
+    }
+
+    /// GII-15 AC1 / GIC-12: `ClientStorage::resolve_configured_storage` waits out a
+    /// 2-second busy repository DB lock and resolves local storage cleanly.
+    #[tokio::test]
+    async fn storage_type_read_waits_out_busy_repository_db() {
+        let repo = tempdir().expect("tempdir");
+        create_isolated_repo_for_busy_probe(repo.path(), &[]).await;
+
+        #[cfg(feature = "storage-sqlite")]
+        let output = {
+            let started = repo.path().join("busy-probe").join("started");
+            let probe_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done = Arc::clone(&probe_done);
+            let mut seen: Option<Instant> = None;
+            let locker = hold_repository_write_lock(repo.path(), move || {
+                if seen.is_none() && started.exists() {
+                    seen = Some(Instant::now());
+                }
+                done.load(Ordering::SeqCst)
+                    || seen.is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+            });
+            let out = spawn_busy_probe_with_env(repo.path(), "waited_out_2s", &[]);
+            probe_done.store(true, Ordering::SeqCst);
+            locker.join().expect("locker thread");
+            out
+        };
+        #[cfg(not(feature = "storage-sqlite"))]
+        let output = spawn_busy_probe_with_env(
+            repo.path(),
+            "waited_out_2s",
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_STORAGE_TYPE_READ_LOCK_MS", "2000"),
+            ],
+        );
+        assert_busy_probe_passed(&output);
+    }
+
+    /// GII-15 AC6 / GIC-12: after waiting out a 2-second repository DB lock,
+    /// `ClientStorage::resolve_configured_storage` uses the repository's stored
+    /// `vault.env.LIBRA_STORAGE_TYPE=s3` + empty bucket (failing on `LIBRA_STORAGE_BUCKET`,
+    /// not `LIBRA_STORAGE_TYPE` and not silently falling back to local).
+    #[tokio::test]
+    async fn storage_type_read_after_lock_uses_repository_config() {
+        let repo = tempdir().expect("tempdir");
+        create_isolated_repo_for_busy_probe(
+            repo.path(),
+            &[
+                ("vault.env.LIBRA_STORAGE_TYPE", "s3"),
+                ("vault.env.LIBRA_STORAGE_BUCKET", ""),
+            ],
+        )
+        .await;
+
+        #[cfg(feature = "storage-sqlite")]
+        let output = {
+            let started = repo.path().join("busy-probe").join("started");
+            let probe_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done = Arc::clone(&probe_done);
+            let mut seen: Option<Instant> = None;
+            let locker = hold_repository_write_lock(repo.path(), move || {
+                if seen.is_none() && started.exists() {
+                    seen = Some(Instant::now());
+                }
+                done.load(Ordering::SeqCst)
+                    || seen.is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+            });
+            let out = spawn_busy_probe_with_env(repo.path(), "after_lock_uses_repo_config", &[]);
+            probe_done.store(true, Ordering::SeqCst);
+            locker.join().expect("locker thread");
+            out
+        };
+        #[cfg(not(feature = "storage-sqlite"))]
+        let output = spawn_busy_probe_with_env(
+            repo.path(),
+            "after_lock_uses_repo_config",
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_STORAGE_TYPE_READ_LOCK_MS", "2000"),
+            ],
+        );
+        assert_busy_probe_passed(&output);
     }
 
     /// FIX-LTR-08: another process holding the repository database briefly is

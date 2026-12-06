@@ -347,4 +347,4 @@ remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`
 
 reset and restore accept the main branch.
 
-Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes. `reset --hard` over mutually-referential symlink loops handles leading symlinks without triggering `ELOOP`, and `reset --hard main` cleanly unwinds conflicting merge/rebase states (verified across `t6415#15` and `t7512`).

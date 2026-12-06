@@ -43,15 +43,15 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
 | `LSD-09` | `#953` | `P1` | `implementation` | LSD-10 | `pending` | libra log: implement --simplify-by-decoration parent rewriting, pre-limit filtering, and hidden-ref integration (TC-1724) |
 | `LSD-10` | `#954` | `P1` | `implementation` | - | `pending` | libra log & update-ref: support hidden ref namespaces, --clear-decorations order, and log.initialDecorationSet validation (TC-1727, TC-1728) |
 | `LSD-11` | `#955` | `P1` | `implementation` | - | `pending` | libra log/pager: eliminate TTY stray CR/ESC[m/ESC[K via less -R -F -X and GIT_PAGER/core.pager (TC-1730 / t4202#81) |
-| `LSD-12` | `#956` | `P2` | `implementation` | - | `pending` | libra log: add --do-walk and --no-tags last-one-wins flags (TC-1731, TC-1732) |
-| `LSD-13` | `#957` | `P1` | `implementation` | - | `pending` | libra log: implement full Git human/relative date branches for %ah, %ch, and --date=human (I957-01 / TC-1733) |
+| `LSD-12` | `#956` | `P2` | `implementation` | - | `done / locally-accepted` | libra log: add --do-walk and --no-tags last-one-wins flags (TC-1731, TC-1732) |
+| `LSD-13` | `#957` | `P1` | `implementation` | - | `done / locally-accepted` | libra log: implement full Git human/relative date branches for %ah, %ch, and --date=human (I957-01 / TC-1733) |
 | `LSD-14` | `#959` | `P1` | `implementation` | - | `pending` | libra log: implement color.decorate.stash, color.decorate.grafted, and refs/stash & grafted decorations (TC-1734 / t4207) |
 | `LSD-15` | `#960` | `P1` | `implementation` | LSD-14 | `pending` | replace, log & for-each-ref: honor GIT_REPLACE_REF_BASE globally, color replaced with color.decorate.grafted, and list refs/replace*/** (TC-1735, TC-1736) |
 | `LSD-16` | `#961` | `P1` | `implementation` | - | `pending` | libra log -L: support +count/-count ranges, tree-based EOF/cannot-be-traced checks, and -L --full-diff pre-path guard (TC-1737, TC-1792) |
-| `LSD-17` | `#962` | `P1` | `implementation` | - | `pending` | libra log: support --follow/--no-follow last-one-wins cancellation and exit-128 pathspec diagnostic (TC-1737) |
-| `LSD-18` | `#963` | `P1` | `implementation` | - | `pending` | libra log: fix --output=<file> interaction with -q/--quiet (Expected #3, TC-1745) |
+| `LSD-17` | `#962` | `P1` | `implementation` | - | `done / locally-accepted` | libra log: support --follow/--no-follow last-one-wins cancellation and exit-128 pathspec diagnostic (TC-1737) |
+| `LSD-18` | `#963` | `P1` | `implementation` | - | `done / locally-accepted` | libra log: fix --output=<file> interaction with -q/--quiet (Expected #3, TC-1745) |
 | `LSD-19` | `#964` | `P1` | `implementation` | LSD-16 | `pending` | libra log: add --summary, enforce -L diff-format rejections, and scope -L --raw/--name-only/--name-status/--summary (TC-1749..1755, TC-1794) |
-| `LSD-20` | `#965` | `P2` | `implementation` | LSD-16 | `pending` | libra log: enable last-one-wins overrides for --since/--after and --until/--before with -L composition (TC-1760) |
+| `LSD-20` | `#965` | `P2` | `implementation` | LSD-16 | `done / locally-accepted` | libra log: enable last-one-wins overrides for --since/--after and --until/--before with -L composition (TC-1760) |
 | `LSD-21` | `#966` | `P1` | `implementation` | LSD-16 | `pending` | libra log: compose --word-diff/--color-words/--word-diff-regex with -L, --no-prefix, and root commits (TC-1765, TC-1776) |
 | `LSD-22` | `#967` | `P1` | `implementation` | LSD-16 | `pending` | libra log/show/diff: add --line-prefix, --binary, --inter-hunk-context, --output-indicator-*, --full-diff, and fix -L composition (TC-1766..1768, 1780, 1792, 3475) |
 | `LSD-23` | `#968` | `P1` | `implementation` | LSD-16 | `pending` | libra log --find-object: support abbreviated OIDs/specs, verify object existence, and reject non-blob/tree types (TC-1772) |
@@ -438,7 +438,7 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
 
 ### [LSD-12] Issue #956: libra log: add --do-walk and --no-tags last-one-wins flags (TC-1731, TC-1732)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P2` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05) | **Priority**: `P2` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`LS-10` added `--no-walk[=sorted|unsorted]` (`src/command/log.rs:270-277`) and `--tags[=<pattern>]` (`src/command/log.rs:295-302`) to `LogArgs`, but neither `--do-walk` (Expected behavior #1 & AC #3) nor `--no-tags` (Expected behavior #2) exists on `LogArgs`, and repeating `--no-walk` or `--tags` lacks `overrides_with` last-one-wins handling.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Expected behavior #1 & AC #3: `--do-walk` (to override an earlier `--no-walk` with last-one-wins precedence) is absent from `LogArgs` (`src/command/log.rs:270-277`).
@@ -457,10 +457,10 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
   3. 3. Add unit parse tests in `src/command/log.rs` and end-to-end tests in `tests/command/log_test.rs` (`log_do_walk_and_no_tags_precedence_tc1731_tc1732`) covering `--no-walk`/`--do-walk`, `--tags`/`--no-tags`, `sorted|unsorted` ordering, and nested annotated-tag chains (`t4205#61,#62`), verified against host `git 2.56.0`.
   4. 4. Sync `docs/commands/log.md`, `docs/commands/zh-CN/log.md`, `docs/development/commands/log.md`, `COMPATIBILITY.md:228`, and `../libra-backend/apps/tanstack-app/content/docs/commands/log.en.md`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra log --no-walk --do-walk` overrides the earlier `--no-walk` and walks full ancestry; `libra log --do-walk --no-walk` restricts to named commits (last-one-wins for repeated `--no-walk[=sorted|unsorted]` and `--do-walk`).
-  - [ ] AC2: `libra log --tags --no-tags` cancels `--tags` (falling back to HEAD or explicit revisions); `libra log --no-tags --tags[=<glob>]` re-enables `--tags` (last-one-wins).
-  - [ ] AC3: Both human and `--json` log outputs honor `--no-walk`/`--do-walk` and `--tags`/`--no-tags` precedence, and `libra log --no-walk --tags --pretty='%H %d' --decorate=full` matches Git 2.56.0 including nested annotated-tag chains (`t/t4205-log-pretty-formats.sh#61,#62` / TC-1731, TC-1732).
-  - [ ] AC4: Unit and integration tests pass on SQLite & pure-Redb; `log` docs, `COMPATIBILITY.md:228`, and website `log.en.md` are synced.
+  - [x] AC1: `libra log --no-walk --do-walk` overrides the earlier `--no-walk` and walks full ancestry; `libra log --do-walk --no-walk` restricts to named commits (last-one-wins for repeated `--no-walk[=sorted|unsorted]` and `--do-walk`).
+  - [x] AC2: `libra log --tags --no-tags` cancels `--tags` (falling back to HEAD or explicit revisions); `libra log --no-tags --tags[=<glob>]` re-enables `--tags` (last-one-wins).
+  - [x] AC3: Both human and `--json` log outputs honor `--no-walk`/`--do-walk` and `--tags`/`--no-tags` precedence, and `libra log --no-walk --tags --pretty='%H %d' --decorate=full` matches Git 2.56.0 including nested annotated-tag chains (`t/t4205-log-pretty-formats.sh#61,#62` / TC-1731, TC-1732).
+  - [x] AC4: Unit and integration tests pass on SQLite & pure-Redb; `log` docs, `COMPATIBILITY.md:228`, and website `log.en.md` are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test -E 'test(=command::log_test::log_do_walk_and_no_tags_precedence_tc1731_tc1732)'`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test -E 'test(=command::log_test::log_do_walk_and_no_tags_precedence_tc1731_tc1732)'`
@@ -469,7 +469,7 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
 
 ### [LSD-13] Issue #957: libra log: implement full Git human/relative date branches for %ah, %ch, and --date=human (I957-01 / TC-1733)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`%as`/`%cs`/`%ai`/`%ci` are implemented in `crates/libra-core/src/internal/log/formatter.rs:680-704`, but `I957-01` recorded a deviation omitting Git's human/relative wording under `DEFER-I957-02`. Verified on `bf950be` at `crates/libra-core/src/internal/log/formatter.rs:705-716,771-780`: same-day timestamps emit `%a %H:%M %z` instead of Git's `N minutes ago`/`N hours ago` (`show_date_human` / `show_date_relative`), `<5-day` and future dates diverge from Git, `issues/957.md` V1-V5 remain unchecked, and `plan-status.md:1691` still lists `issues/957.md` as `未启动`.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Summary (`[13 minutes ago] # %ah`, `N minutes ago`) / Expected behavior #3 (`%ah/%ch` print Git's human-readable relative date) / AC #2 & #3 (`%ah`, `%ch` expand like Git; `--date=short/iso/human` equivalence): `I957-01` explicitly omitted the relative wording branch under `DEFER-I957-02` (`issues/957.md:121,488`), violating `ADR-957-02` (`formatter.rs:705-716,771-780` prints `%a %H:%M %z` for same-day commits and diverges on <5-day/future timestamps).
@@ -490,10 +490,10 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
   3. 3. Add exhaustive deterministic unit tests in `crates/libra-core/src/internal/log/formatter.rs` testing `format_human_date` at every boundary with fixed `now`, plus end-to-end integration tests in `tests/command/log_test.rs` (`log_pretty_date_placeholders_and_human_date_tc1733`) comparing `libra log` output against host `git 2.56.0` for recent (same-minute/hour), recent-day, same-year, multi-year, and `--pretty=reference` (`t4205#106`) commits.
   4. 4. Update `docs/development/plan/issues/957.md` (close `DEFER-I957-02` and check V1-V5), `docs/development/plan/plan-status.md`, `docs/commands/log.md`, `docs/commands/zh-CN/log.md`, `docs/development/commands/log.md`, `COMPATIBILITY.md:228`, and `../libra-backend/apps/tanstack-app/content/docs/commands/log.en.md`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `%ah`, `%ch`, and `--date=human` implement ALL branches of Git's `date.c:show_date_human` / `show_date_normal`: recent commits (< 6h / same-day relative like `13 minutes ago`, `2 hours ago`, `5 seconds ago` or exact Git `show_date_human` thresholds verified against Git 2.56.0), < 5 days (`Tue 10:00`), < 180 days / same year (`Nov 3 10:00`), older (`Nov 3 2025`), and future timestamps (`in the future` / explicit date matching Git 2.56.0).
-  - [ ] AC2: Fixed-format placeholders `%as`, `%cs`, `%ai`, `%ci`, `%ah`, `%ch` always ignore an explicit `--date=<mode>` while `%ad`/`%cd` honor `--date=short|iso|human|...` identically to Git (`t/t4205-log-pretty-formats.sh#43-#59` and `#106` / TC-1733).
-  - [ ] AC3: Deterministic unit tests with injected `now` timestamps cover every boundary (seconds/minutes/hours ago, 5-day boundary, 180-day/year boundary, future dates, non-UTC offsets, DST/leap-year edges) AND end-to-end integration tests compare `%as/%cs/%ai/%ci/%ah/%ch` and `--date=short|iso|human` directly against host `git 2.56.0` on SQLite & pure-Redb.
-  - [ ] AC4: `issues/957.md` V1-V5 checkboxes & `plan-status.md:1691` are completed, `DEFER-I957-02` is closed, and `log` docs, `COMPATIBILITY.md:228`, and website `log.en.md` are synced.
+  - [x] AC1: `%ah`, `%ch`, and `--date=human` implement ALL branches of Git's `date.c:show_date_human` / `show_date_normal`: recent commits (< 6h / same-day relative like `13 minutes ago`, `2 hours ago`, `5 seconds ago` or exact Git `show_date_human` thresholds verified against Git 2.56.0), < 5 days (`Tue 10:00`), < 180 days / same year (`Nov 3 10:00`), older (`Nov 3 2025`), and future timestamps (`in the future` / explicit date matching Git 2.56.0).
+  - [x] AC2: Fixed-format placeholders `%as`, `%cs`, `%ai`, `%ci`, `%ah`, `%ch` always ignore an explicit `--date=<mode>` while `%ad`/`%cd` honor `--date=short|iso|human|...` identically to Git (`t/t4205-log-pretty-formats.sh#43-#59` and `#106` / TC-1733).
+  - [x] AC3: Deterministic unit tests with injected `now` timestamps cover every boundary (seconds/minutes/hours ago, 5-day boundary, 180-day/year boundary, future dates, non-UTC offsets, DST/leap-year edges) AND end-to-end integration tests compare `%as/%cs/%ai/%ci/%ah/%ch` and `--date=short|iso|human` directly against host `git 2.56.0` on SQLite & pure-Redb.
+  - [x] AC4: `issues/957.md` V1-V5 checkboxes & `plan-status.md` are completed, `DEFER-I957-02` is closed, and `log` docs, `COMPATIBILITY.md:228`, and website `log.en.md` are synced.
 - **验证命令**：
   - `cargo nextest run --lib -p libra-core -E 'test(/^internal::log::formatter::/)'`
   - `cargo nextest run --test command_test -E 'test(=command::log_test::log_pretty_date_placeholders_and_human_date_tc1733)'`
@@ -610,7 +610,7 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
 
 ### [LSD-17] Issue #962: libra log: support --follow/--no-follow last-one-wins cancellation and exit-128 pathspec diagnostic (TC-1737)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`LS-16` converted `--follow` to an optional-value flag (`src/command/log.rs:600-612`), but left `conflicts_with = "no_follow"` on `LogArgs::follow` (`log.rs:606`), causing `libra log --follow --no-follow [-- <file>]` to fail with a clap conflict error instead of cancelling `--follow` (Expected behavior #2 & AC #3). Additionally, `resolve_follow_path` (`log.rs:1859-1862`) and `validate_line_range_args` (`log.rs:2679-2682`) return `CliError::command_usage(...)` (exit 129) instead of exit 128 (`fatal: --follow requires exactly one pathspec`, AC #2).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Expected behavior #2 & AC #3: `--no-follow` cancelling an earlier `--follow` fails in clap because `src/command/log.rs:606` still has `conflicts_with = "no_follow"`.
@@ -630,10 +630,10 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
   3. 3. Add integration tests in `tests/command/log_test.rs` (`log_follow_no_follow_last_wins_and_exit_128_tc1737`) verifying: (a) `--follow --no-follow -- <renamed_file>` stops at the rename commit while `--no-follow --follow -- <renamed_file>` follows across renames; (b) `log --follow` with 0 paths, 2 paths, and `-L1,1:b.c --follow` / `--follow -L1,1:b.c` all exit 128 with `--follow requires exactly one pathspec`; (c) `log.follow=true` + `--no-follow` override.
   4. 4. Sync `docs/commands/log.md`, `docs/commands/zh-CN/log.md`, `docs/development/commands/log.md`, `COMPATIBILITY.md:228`, and `../libra-backend/apps/tanstack-app/content/docs/commands/log.en.md`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra log --follow --no-follow -- <file>` and `libra log --follow --no-follow` succeed with `--no-follow` cancelling `--follow` (last-one-wins), and `libra log --no-follow --follow -- <file>` re-enables `--follow` (no clap conflict error).
-  - [ ] AC2: `libra log --follow` with zero or multiple pathspecs (as well as `libra log -L1,1:b.c --follow` and `libra log --follow -L1,1:b.c`) exits with status 128 and emits `fatal: --follow requires exactly one pathspec` (matching #962 AC #2 and `t/t4211-line-log.sh#2` steps 3-5).
-  - [ ] AC3: `log.follow=true` (SQLite & Redb + `-c log.follow=true`) enables rename following for single-file pathspecs and is overridden by `--no-follow`; `--follow=<FILE>` deprecated form continues to work.
-  - [ ] AC4: Tests pass on SQLite & pure-Redb; `log` docs, `COMPATIBILITY.md:228`, and website `log.en.md` are synced.
+  - [x] AC1: `libra log --follow --no-follow -- <file>` and `libra log --follow --no-follow` succeed with `--no-follow` cancelling `--follow` (last-one-wins), and `libra log --no-follow --follow -- <file>` re-enables `--follow` (no clap conflict error).
+  - [x] AC2: `libra log --follow` with zero or multiple pathspecs (as well as `libra log -L1,1:b.c --follow` and `libra log --follow -L1,1:b.c`) exits with status 128 and emits `fatal: --follow requires exactly one pathspec` (matching #962 AC #2 and `t/t4211-line-log.sh#2` steps 3-5).
+  - [x] AC3: `log.follow=true` (SQLite & Redb + `-c log.follow=true`) enables rename following for single-file pathspecs and is overridden by `--no-follow`; `--follow=<FILE>` deprecated form continues to work.
+  - [x] AC4: Tests pass on SQLite & pure-Redb; `log` docs, `COMPATIBILITY.md:228`, and website `log.en.md` are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test -E 'test(=command::log_test::log_follow_no_follow_last_wins_and_exit_128_tc1737)'`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test -E 'test(=command::log_test::log_follow_no_follow_last_wins_and_exit_128_tc1737)'`
@@ -642,7 +642,7 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
 
 ### [LSD-18] Issue #963: libra log: fix --output=<file> interaction with -q/--quiet (Expected #3, TC-1745)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`LS-15`/`LS-36`/`LS-37` implemented `--output=<file>` creation, in-place overwrite, `.libra/` guard, unwritable error, and `--json` redirection (`src/command/log.rs:4343-4445`), but `src/command/log.rs:3694-3707` returns early when `output.quiet` is true *before* `LogSink::open(&args, output)`. Because `-q`/`--quiet` is parsed as global `output.quiet` (`src/cli.rs:1043`), `libra log -q --output=<file>` neither creates/truncates `<file>` nor writes commit headers, diverging from Git (`git log -q` suppresses patches while writing the commit log to `--output=<file>`).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Expected behavior #3 (`--output` interacts with `--quiet` (`-q`) like Git): uncovered in `LS-15`/`LS-36`/`LS-37`; `src/command/log.rs:3694-3707` returns early before `LogSink::open` when `output.quiet` is true, so `libra log -q --output=<file>` never creates/truncates `<file>` or writes commit headers.
@@ -661,10 +661,10 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
   3. 3. Add integration tests in `tests/command/log_test.rs` (`log_output_with_quiet_matches_git_tc1745`) covering: (a) `libra log -q --output=out.txt` and `libra log -p -q --output=out.txt` creating/truncating `out.txt` with commit headers only (no patch) and empty stdout, matching host `git 2.56.0`; (b) `libra log -q --output=/nonexistent/dir/out.txt` and `.libra/out.txt` failing cleanly; (c) `libra log --output=out.txt -L :func:file.c` writing line-log output with empty stdout.
   4. 4. Sync `docs/commands/log.md`, `docs/commands/zh-CN/log.md`, `docs/development/commands/log.md`, `COMPATIBILITY.md:228`, and `../libra-backend/apps/tanstack-app/content/docs/commands/log.en.md`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra log -q --output=<file>` and `libra log --quiet --output=<file>` (and `-p -q --output=<file>`) suppress patch output (Git `-q` = `--no-patch`), create/truncate `<file>`, write the commit log into `<file>`, leave stdout empty, and exit 0, matching `git log -q --output=<file>`.
-  - [ ] AC2: When `--output=<file>` targets an unwritable path, a directory, or a path inside `.libra/`, `libra log -q --output=<file>` still validates and fails with the same diagnostic as without `-q`.
-  - [ ] AC3: Root global `libra --quiet log` (without `--output`) and `--machine` keep existing Libra global quiet-mode contracts intact (zero regression in existing `log_test` / `compat_*` suites), while `libra log -q` / `libra log --quiet` behaves like Git's `--no-patch` when used with `--output=<file>` (and verify Git's `log -q` behavior without `--output` vs existing Libra tests).
-  - [ ] AC4: `libra log --output=log -L :main:b.c` (together with `LSD-16`) leaves stdout empty and writes the exact line-log output to `log` (`t/t4211-line-log.sh#37` / TC-1745) on SQLite & pure-Redb; `log` docs, `COMPATIBILITY.md:228`, and website `log.en.md` are synced.
+  - [x] AC1: `libra log -q --output=<file>` and `libra log --quiet --output=<file>` (and `-p -q --output=<file>`) suppress patch output (Git `-q` = `--no-patch`), create/truncate `<file>`, write the commit log into `<file>`, leave stdout empty, and exit 0, matching `git log -q --output=<file>`.
+  - [x] AC2: When `--output=<file>` targets an unwritable path, a directory, or a path inside `.libra/`, `libra log -q --output=<file>` still validates and fails with the same diagnostic as without `-q`.
+  - [x] AC3: Root global `libra --quiet log` (without `--output`) and `--machine` keep existing Libra global quiet-mode contracts intact (zero regression in existing `log_test` / `compat_*` suites), while `libra log -q` / `libra log --quiet` behaves like Git's `--no-patch` when used with `--output=<file>` (and verify Git's `log -q` behavior without `--output` vs existing Libra tests).
+  - [x] AC4: `libra log --output=log -L :main:b.c` (together with `LSD-16`) leaves stdout empty and writes the exact line-log output to `log` (`t/t4211-line-log.sh#37` / TC-1745) on SQLite & pure-Redb; `log` docs, `COMPATIBILITY.md:228`, and website `log.en.md` are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test -E 'test(=command::log_test::log_output_with_quiet_matches_git_tc1745)'`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test -E 'test(=command::log_test::log_output_with_quiet_matches_git_tc1745)'`
@@ -708,7 +708,7 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
 
 ### [LSD-20] Issue #965: libra log: enable last-one-wins overrides for --since/--after and --until/--before with -L composition (TC-1760)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P2` | **Kind**: `implementation` | **Depends on**: `LSD-16`
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05 — last-one-wins overrides for `--since`/`--after` and `--until`/`--before` plus RFC 2822 / raw `<ts> <tz>` / `@<ts>` date parsing and `-L` composition verified) | **Priority**: `P2` | **Kind**: `implementation` | **Depends on**: `LSD-16`
 - **基线现状（`bf950be`）**：`LS-11` added `visible_alias = "after"` to `LogArgs::since` (`src/command/log.rs:234-235`) and `visible_alias = "before"` to `LogArgs::until` (`src/command/log.rs:237-238`), but omitted `overrides_with = "since"` and `overrides_with = "until"`, so passing both `--since` and `--after` (or `--until` and `--before`) fails in clap with `cannot be used multiple times` instead of last-one-wins (AC #2).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Expected behavior #3 & AC #2: combining `--since` and `--after` (or `--until` and `--before`) fails in clap with `cannot be used multiple times` because `LogArgs::since` and `LogArgs::until` (`src/command/log.rs:234-238`) lack `overrides_with`.
@@ -728,10 +728,10 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
   3. 3. Add unit parse tests in `src/command/log.rs` and integration test `log_since_after_until_before_last_wins_and_line_log_tc1760` in `tests/command/log_test.rs` covering last-one-wins pairs, invalid dates, and `-L:func2:file.c --before=<ts> --no-patch --format=%h` (TC-1760), verified against host `git 2.56.0`.
   4. 4. Sync `docs/commands/log.md`, `docs/commands/zh-CN/log.md`, `docs/development/commands/log.md`, `COMPATIBILITY.md:228`, and `../libra-backend/apps/tanstack-app/content/docs/commands/log.en.md`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: Combining `--since` and `--after` (in either order) or `--until` and `--before` (in either order), or repeating any of them, succeeds with last-one-wins semantics instead of failing in clap with `cannot be used multiple times` (#965 Expected behavior #3 & AC #2).
-  - [ ] AC2: Invalid date strings on `--since`/`--after`/`--until`/`--before` fail with Git-style diagnostic (`invalid date format`).
-  - [ ] AC3: `libra log --format=%h --no-patch -L:func2:file.c --before=<ts>` composes cleanly with `-L` (`t/t4211-line-log.sh#54` / TC-1760) on both SQLite & pure-Redb.
-  - [ ] AC4: Unit and integration tests pass on SQLite & pure-Redb; `log` docs, `COMPATIBILITY.md:228`, and website `log.en.md` are synced.
+  - [x] AC1: Combining `--since` and `--after` (in either order) or `--until` and `--before` (in either order), or repeating any of them, succeeds with last-one-wins semantics instead of failing in clap with `cannot be used multiple times` (#965 Expected behavior #3 & AC #2).
+  - [x] AC2: Invalid date strings on `--since`/`--after`/`--until`/`--before` fail with Git-style diagnostic (`invalid date format`), while ISO, RFC 2822, raw `<ts> <tz>`, `@<ts>`, and relative dates parse cleanly.
+  - [x] AC3: `libra log --format=%h --no-patch -L:func2:file.c --before=<ts>` composes cleanly with `-L` (`t/t4211-line-log.sh#54` / TC-1760) on both SQLite & pure-Redb.
+  - [x] AC4: Unit and integration tests pass on SQLite & pure-Redb; `log` docs, `COMPATIBILITY.md:228`, and website `log.en.md` are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test -E 'test(=command::log_test::log_since_after_until_before_last_wins_and_line_log_tc1760)'`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test -E 'test(=command::log_test::log_since_after_until_before_last_wins_and_line_log_tc1760)'`

@@ -1405,7 +1405,7 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
             };
             let commit_hash = crate::internal::object_format::parse_repo_oid(commit)
                 .map_err(|error| SwitchError::CommitResolve(error.to_string()))?;
-            detach_head_in_place(commit_hash, NavigationCommand::Switch).await?;
+            detach_head_in_place(commit_hash, NavigationCommand::Switch, None).await?;
             return Ok(SwitchOutput {
                 previous_branch,
                 previous_commit,
@@ -1434,6 +1434,7 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
             output,
             force,
             &plan.preserve_paths,
+            Some(target.as_str()),
         )
         .await?;
         return Ok(SwitchOutput {
@@ -1462,6 +1463,7 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
                 output,
                 force,
                 &plan.preserve_paths,
+                None,
             )
             .await?;
             return Ok(SwitchOutput {
@@ -5749,11 +5751,32 @@ pub(crate) async fn switch_head_to_unborn_branch(
     update_head_with_reflog_auto(Head::Branch(branch_name.to_string()), context).await
 }
 
+/// Choose the target label written to the HEAD reflog (`moving from <from> to <to>`)
+/// when detaching HEAD. Preserves user-supplied tag/ref names (e.g. `fromtag`) so
+/// `libra branch` can render `(HEAD detached at/from fromtag)`, while falling back
+/// to the abbreviated OID for bare `--detach`, `-`, or raw hex OIDs.
+fn detached_reflog_target(target_label: Option<&str>, commit_hash: ObjectHash) -> String {
+    let Some(raw) = target_label.map(str::trim).filter(|s| !s.is_empty()) else {
+        return short_object_id(commit_hash);
+    };
+    let full_oid = commit_hash.to_string();
+    if raw == "-"
+        || (raw.len() >= 4
+            && raw.len() <= full_oid.len()
+            && raw.bytes().all(|b| b.is_ascii_hexdigit())
+            && full_oid.starts_with(&raw.to_ascii_lowercase()))
+    {
+        return short_object_id(commit_hash);
+    }
+    raw.to_string()
+}
+
 pub(crate) async fn checkout_to_commit_with_options(
     commit_hash: ObjectHash,
     output: &OutputConfig,
     force: bool,
     preserve_paths: &HashSet<PathBuf>,
+    target_label: Option<&str>,
 ) -> Result<ObjectHash, SwitchError> {
     move_to_commit_with_options(
         commit_hash,
@@ -5761,6 +5784,7 @@ pub(crate) async fn checkout_to_commit_with_options(
         output,
         force,
         preserve_paths,
+        target_label,
     )
     .await
 }
@@ -5771,6 +5795,7 @@ async fn move_to_commit_with_options(
     output: &OutputConfig,
     force: bool,
     preserve_paths: &HashSet<PathBuf>,
+    target_label: Option<&str>,
 ) -> Result<ObjectHash, SwitchError> {
     let (old_oid, from_ref_name) = current_navigation_state_auto().await?;
 
@@ -5787,7 +5812,7 @@ async fn move_to_commit_with_options(
     let action = navigation_reflog_action(
         navigation_command,
         from_ref_name,
-        short_object_id(commit_hash),
+        detached_reflog_target(target_label, commit_hash),
     );
     let context = ReflogContext {
         old_oid,
@@ -5808,12 +5833,13 @@ async fn move_to_commit_with_options(
 pub(crate) async fn detach_head_in_place(
     commit_hash: ObjectHash,
     navigation_command: NavigationCommand,
+    target_label: Option<&str>,
 ) -> Result<ObjectHash, SwitchError> {
     let (old_oid, from_ref_name) = current_navigation_state_auto().await?;
     let action = navigation_reflog_action(
         navigation_command,
         from_ref_name,
-        short_object_id(commit_hash),
+        detached_reflog_target(target_label, commit_hash),
     );
     let context = ReflogContext {
         old_oid,

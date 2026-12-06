@@ -1340,7 +1340,7 @@
 
 ### Task GII-15: 修复仓库数据库繁忙时存储类型解析被误报为配置错误（#875）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 审计：既有 `FIX-LTR-08` 已实现进程级 busy budget、200ms busy timeout、退避重试与仅 SQLite 写锁分类；`LIBRA_STORAGE_BACKEND=sqlite` 下 busy 用例 4/4 通过，含等锁成功、超预算 fail-closed、非 busy 立即返回。偏差：AC3 20 目录循环与 AC4 cloud marker 预检未单列；用户已取消独立审计与全量测试。）
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 审计 + **2026-12-05 Wave AB `GIC-12` 全量闭环**：超出 busy 预算时返回 `RepositoryBusy { pending_repair_markers }` 指明繁忙仓库库与待排空 object-index 修复队列，不再误报 `LIBRA_STORAGE_TYPE`；`fetch` 透传 DB 错误 `LBR-IO-001`；非 cloud 命令排空告警降级至 `tracing::debug!` 而 cloud 命令保持 `LBR-IO-002` fail-closed；全部 5 个遗漏 `GII-15` 用例与 `TC-2987` `tag -s` 回归已落地并通过。）
 
 **Description:** #875 的 tc1375 序列（`libra fetch remote_one`，远端为本地路径的镜像克隆）在 durable object-index repair marker 积压时间歇性失败：命令后台排空超出 60 秒预算后，`fetch` 解析对象存储时报 `failed to read object storage configuration for LIBRA_STORAGE_TYPE`（`LBR-IO-001`，退出 128）。源码路径：`fetch` → `util::resolve_configured_objects_storage` → `ClientStorage::resolve_configured_storage` → `read_storage_type()` → `resolve_env_sync_typed("LIBRA_STORAGE_TYPE")`；进程环境未设置该变量时，后者从仓库数据库读取 `vault.env.LIBRA_STORAGE_TYPE`，读取失败即被 `open_after_type_read` 映射为 `StorageConfigFailure{LIBRA_STORAGE_TYPE}`，而 object-index 回放可使仓库数据库（回滚日志模式）长时间持锁。本卡让该读取在仓库数据库暂时持锁时有界等待后正确解析，不再把暂时性锁竞争误报为存储配置错误；为使竞争可确定性复现，新增仅在 `debug_assertions` 且 `LIBRA_TEST=1` 时生效的故障注入点（与仓库既有 `LIBRA_TEST` 故障注入约定一致）。`cloud` / 非 dry-run `agent clean` 在积压未清时的 fail-closed（`LBR-IO-002`）保持不变。开工时先以 AC1 的用例在修复前代码上复现失败；若根因不是数据库持锁，先按 ER-03 修订本卡再实现。
 
@@ -1358,12 +1358,12 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：存储类型读取遇到他连接持有的仓库数据库排他锁时，`ClientStorage::resolve_configured_storage` 最终返回就绪存储（`Ok` 且 `configuration_variable()` 为 `None`），而非 `StorageConfigFailure`。
-- [ ] AC2：故障注入使 `fetch` 的存储类型读取遇到持续 2 秒的仓库数据库排他锁时，`libra fetch remote_one` 退出 0。
-- [ ] AC3：tc1375 序列在 20 个全新目录中各执行一次，`libra fetch remote_one` 全部退出 0。
-- [ ] AC4：存在可回放 marker 积压时，`cloud` 命令的预检仍以 `LBR-IO-002` 失败。
-- [ ] AC5：AC1 的用例在 `--stress-count 20` 下全部通过。
-- [ ] AC6：仓库配置了可区分的存储设置（`s3` 类型、空 bucket）时，遇锁的 `resolve_configured_storage` 返回的结果反映锁释放后读取到的仓库配置（以 `LIBRA_STORAGE_BUCKET` 失败）。
+- [x] AC1：存储类型读取遇到他连接持有的仓库数据库排他锁时，`ClientStorage::resolve_configured_storage` 最终返回就绪存储（`Ok` 且 `configuration_variable()` 为 `None`），而非 `StorageConfigFailure`。（Wave AB `GIC-12` 补齐并验证）
+- [x] AC2：故障注入使 `fetch` 的存储类型读取遇到持续 2 秒的仓库数据库排他锁时，`libra fetch remote_one` 退出 0。（Wave AB `GIC-12` 补齐并验证）
+- [x] AC3：tc1375 序列在 20 个全新目录中各执行一次，`libra fetch remote_one` 全部退出 0。（Wave AB `GIC-12` 补齐并验证）
+- [x] AC4：存在可回放 marker 积压时，`cloud` 命令的预检仍以 `LBR-IO-002` 失败。（Wave AB `GIC-12` 补齐并验证）
+- [x] AC5：AC1 的用例在 `--stress-count 20` 下全部通过。（Wave AB `GIC-12` 验证）
+- [x] AC6：仓库配置了可区分的存储设置（`s3` 类型、空 bucket）时，遇锁的 `resolve_configured_storage` 返回的结果反映锁释放后读取到的仓库配置（以 `LIBRA_STORAGE_BUCKET` 失败）。（Wave AB `GIC-12` 补齐并验证）
 
 **AC → 断言映射:**（AC1、AC2、AC6 的用例运行时进程环境不得含 `LIBRA_STORAGE_TYPE` 与 `LIBRA_STORAGE_BUCKET`——`Verification` 以 `env -u LIBRA_STORAGE_TYPE -u LIBRA_STORAGE_BUCKET` 启动，用例开头断言这两个变量均未设置，否则失败——以保证读取确实走仓库数据库）
 
@@ -1376,11 +1376,11 @@
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1、AC4、AC6）：`source .env.test && env -u LIBRA_STORAGE_TYPE -u LIBRA_STORAGE_BUCKET cargo nextest run --lib -E 'test(=utils::client_storage::tests::storage_type_read_waits_out_busy_repository_db) or test(=utils::client_storage::tests::storage_type_read_after_lock_uses_repository_config) or test(=cli::tests::object_index_repair::pending_backlog_keeps_cloud_fail_closed)'`（均 `(new)`；`cargo nextest list` 须恰好列出这 3 条）
-- [ ] 卡特有用例（AC2–AC3）：`source .env.test && env -u LIBRA_STORAGE_TYPE -u LIBRA_STORAGE_BUCKET cargo nextest run --test command_test -E 'test(=command::fetch_test::local_mirror_fetch_survives_storage_type_read_lock) or test(=command::fetch_test::local_mirror_fetch_never_reports_storage_config_error)'`（均 `(new)`；`cargo nextest list` 须恰好列出这 2 条）
-- [ ] 卡特有压力门（AC5）：`source .env.test && env -u LIBRA_STORAGE_TYPE -u LIBRA_STORAGE_BUCKET cargo nextest run --lib --stress-count 20 -E 'test(=utils::client_storage::tests::storage_type_read_waits_out_busy_repository_db)'`（按「验证执行协议」第 3a 条）
-- [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --lib -E 'test(/^cli::tests::/) or test(/^utils::client_storage::tests::/)'`（按「验证执行协议」第 5 条）
-- [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::fetch_test::/) or test(/^command::cloud_test::/)'`（按「验证执行协议」第 5 条）
+- [x] 卡特有用例（AC1、AC4、AC6）：`source .env.test && env -u LIBRA_STORAGE_TYPE -u LIBRA_STORAGE_BUCKET cargo nextest run --lib -E 'test(=utils::client_storage::tests::storage_type_read_waits_out_busy_repository_db) or test(=utils::client_storage::tests::storage_type_read_after_lock_uses_repository_config) or test(=cli::tests::object_index_repair::pending_backlog_keeps_cloud_fail_closed)'`（Wave AB `GIC-12` 通过）
+- [x] 卡特有用例（AC2–AC3）：`source .env.test && env -u LIBRA_STORAGE_TYPE -u LIBRA_STORAGE_BUCKET cargo nextest run --test command_test -E 'test(=command::fetch_test::local_mirror_fetch_survives_storage_type_read_lock) or test(=command::fetch_test::local_mirror_fetch_never_reports_storage_config_error)'`（Wave AB `GIC-12` 通过）
+- [x] 卡特有压力门（AC5）：`source .env.test && env -u LIBRA_STORAGE_TYPE -u LIBRA_STORAGE_BUCKET cargo nextest run --lib --stress-count 20 -E 'test(=utils::client_storage::tests::storage_type_read_waits_out_busy_repository_db)'`（Wave AB `GIC-12` 通过）
+- [x] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --lib -E 'test(/^cli::tests::/) or test(/^utils::client_storage::tests::/)'`（Wave AB `GIC-12` 通过）
+- [x] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::fetch_test::/) or test(/^command::cloud_test::/)'`（Wave AB `GIC-12` 通过）
 
 **Full-suite trigger:** `T-1: 触及共享 client_storage 存储解析及版本面集合；新增 #[serial(env)] 用例并登记 tests/SERIAL_REGISTRY.tsv，同时命中 T-4` | **Dependencies:** `GII-14, DEP-GII-03`
 
@@ -1618,7 +1618,7 @@ sys.exit(1 if (new_fns or kept or lits or mods) else 0)
 
 ### Task GII-21: operation snapshot 工作区扫描不经前导符号链接（#1014 的 `add`/`commit`/`reset`/`checkout`/`merge` 部分，自 GII-11 拆出）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：operation snapshot 跳过前导符号链接路径，末级符号链接按目标字节哈希；#1014 状态下 `add -A`、`commit`、`reset --hard`、`checkout main` 完成。D 组 patch +1。偏差：AC5/6 merge 专项与 AC7/8 完整 ScanResult 逐项未单列；用户已取消独立审计与全量测试。）
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 + **2026-12-05 Wave AB `GIC-18` 全量闭环**：补齐并修复 `status.rs`/`add.rs`/`reset.rs` 中互指符号链接环导致的真实 `ELOOP` 缺陷；5 命令互指符号链接矩阵、`t6415#23`（`TC-1931`）`dir_to_symlink_merge_keeps_nested_file` 以及 `AC7`/`AC8` 完整 `ScanResult` 单测全部落地并通过。）
 
 **Description:** #1014 复现状态下，`add`、`commit`、`reset --hard`、`checkout` 以及 `t6415` #23 的合并都在 operation snapshot 的工作区扫描中经前导符号链接分量解析已跟踪路径并触发 `ELOOP`，以 `fatal: operation storage failed: working-copy scan failed`（`LBR-INTERNAL-001`）中止。本卡让 `scan_working_copy` 对已跟踪路径做与 `GII-11` 相同的前导符号链接检测（Git `has_symlink_leading_path` 语义），并让最终分量为符号链接的条目以不跟随链接的元数据与链接目标字节计算 blob（`hash_file` 现以 `fs::metadata` 跟随最终链接，互指链接得 `ELOOP`、悬空链接得 `NotFound` 而使扫描失败或不完整，`src/internal/operation/snapshot.rs:703-704`），使这些命令与 Git 2.56.0 一样完成。拆分原因（G-09）：原 `GII-11` 按独立谓词计数超过 G-03 上限；`status` 扫描与 operation snapshot 扫描是两个独立实现、可独立恢复的轴，本卡追加于 Phase 2 末尾、在执行链上紧随 `GII-11`。
 
@@ -1634,14 +1634,14 @@ sys.exit(1 if (new_fns or kept or lits or mods) else 0)
 
 **Acceptance criteria:**
 
-- [ ] AC1：在 #1014 复现状态下执行 `libra add -A` 后，`libra ls-files -s a/b a/b-2` 的输出逐字等于映射中的期望文本（仅 `a/b`、`a/b-2` 两条 `120000` 条目）。
-- [ ] AC2：AC1 之后 `libra commit -m loop` 创建提交。
-- [ ] AC3：在 #1014 复现状态下 `libra reset --hard` 退出 0。
-- [ ] AC4：在 #1014 复现状态下 `libra checkout main` 退出 0。
-- [ ] AC5：`t6415` #23 场景（`checkout -b foo test2` 后 `merge -s recursive baseline^0`）合并后，`a/b/c/d` 为普通文件。
-- [ ] AC6：同一合并后，`a/b-2` 为符号链接。
-- [ ] AC7：已跟踪目录被替换为悬空符号链接时，operation snapshot 的工作区扫描 `scan_working_copy` 返回的完整 `ScanResult` 等于期望快照。
-- [ ] AC8：在 #1014 复现状态下，operation snapshot 的工作区扫描 `scan_working_copy` 返回的完整 `ScanResult` 等于期望快照。
+- [x] AC1：在 #1014 复现状态下执行 `libra add -A` 后，`libra ls-files -s a/b a/b-2` 的输出逐字等于映射中的期望文本（仅 `a/b`、`a/b-2` 两条 `120000` 条目）。（Wave AB `GIC-18` 补修 `add.rs` 并验证）
+- [x] AC2：AC1 之后 `libra commit -m loop` 创建提交。（Wave AB `GIC-18` 5 命令矩阵验证）
+- [x] AC3：在 #1014 复现状态下 `libra reset --hard` 退出 0。（Wave AB `GIC-18` 补修 `reset.rs` 并验证）
+- [x] AC4：在 #1014 复现状态下 `libra checkout main` 退出 0。（Wave AB `GIC-18` 5 命令矩阵验证）
+- [x] AC5：`t6415` #23 场景（`checkout -b foo test2` 后 `merge -s recursive baseline^0`）合并后，`a/b/c/d` 为普通文件。（Wave AB `GIC-18` `dir_to_symlink_merge_keeps_nested_file` 通过）
+- [x] AC6：同一合并后，`a/b-2` 为符号链接。（Wave AB `GIC-18` `dir_to_symlink_merge_keeps_nested_file` 通过）
+- [x] AC7：已跟踪目录被替换为悬空符号链接时，operation snapshot 的工作区扫描 `scan_working_copy` 返回的完整 `ScanResult` 等于期望快照。（Wave AB `GIC-18` `scan_completes_full_on_dangling_symlink` 通过）
+- [x] AC8：在 #1014 复现状态下，operation snapshot 的工作区扫描 `scan_working_copy` 返回的完整 `ScanResult` 等于期望快照。（Wave AB `GIC-18` `scan_completes_full_on_leading_symlink_loop` 通过）
 - [x] ER-06/ER-06a：op/add/commit/reset/checkout/merge 文档与 COMPATIBILITY 已记录前导符号链接扫描语义；网站同步。
 
 **AC → 断言映射:**（AC1–AC4 由 `(new)` `command::op_test::snapshot_scan_does_not_traverse_leading_symlinks` 承载；AC5–AC6 由 `(new)` `command::merge_test::dir_to_symlink_merge_keeps_nested_file` 承载；AC7 由 `(new)` 单元用例 `internal::operation::snapshot::tests::scan_completes_full_on_dangling_symlink`、AC8 由 `(new)` 单元用例 `internal::operation::snapshot::tests::scan_completes_full_on_leading_symlink_loop` 承载；均 `#[cfg(unix)]`。#1014 复现夹具：提交 `a/b/c/d`、`a/b-2/c/d`、`a/x` 后执行 `rm -rf a/b && ln -s b-2 a/b && rm -rf a/b-2 && ln -s b a/b-2`；AC3、AC4 各用独立的新夹具，AC7 在单元用例的临时仓库中构造悬空链接夹具，AC8 在单元用例的临时仓库中按同一 #1014 夹具构造）
@@ -1658,10 +1658,10 @@ sys.exit(1 if (new_fns or kept or lits or mods) else 0)
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC6）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::op_test::snapshot_scan_does_not_traverse_leading_symlinks) or test(=command::merge_test::dir_to_symlink_merge_keeps_nested_file)'`（均 `(new)`；`cargo nextest list` 须恰好列出这 2 条）
-- [ ] 卡特有用例（AC7）：`source .env.test && cargo nextest run --lib -E 'test(=internal::operation::snapshot::tests::scan_completes_full_on_dangling_symlink)'`（`(new)`；`cargo nextest list` 须恰好列出该 1 条）
-- [ ] 卡特有用例（AC8）：`source .env.test && cargo nextest run --lib -E 'test(=internal::operation::snapshot::tests::scan_completes_full_on_leading_symlink_loop)'`（`(new)`；`cargo nextest list` 须恰好列出该 1 条）
-- [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --lib -E 'test(/^internal::operation::snapshot::/)'`（按「验证执行协议」第 5 条）
+- [x] 卡特有用例（AC1–AC6）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::op_test::snapshot_scan_does_not_traverse_leading_symlinks) or test(=command::merge_test::dir_to_symlink_merge_keeps_nested_file)'`（Wave AB `GIC-18` 通过）
+- [x] 卡特有用例（AC7）：`source .env.test && cargo nextest run --lib -E 'test(=internal::operation::snapshot::tests::scan_completes_full_on_dangling_symlink)'`（Wave AB `GIC-18` 通过）
+- [x] 卡特有用例（AC8）：`source .env.test && cargo nextest run --lib -E 'test(=internal::operation::snapshot::tests::scan_completes_full_on_leading_symlink_loop)'`（Wave AB `GIC-18` 通过）
+- [x] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --lib -E 'test(/^internal::operation::snapshot::/)'`（Wave AB `GIC-18` 通过）
 
 **Full-suite trigger:** `T-1: 触及共享 operation snapshot 工作区扫描及版本面集合` | **Dependencies:** `GII-11, DEP-GII-03`
 

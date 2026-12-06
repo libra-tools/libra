@@ -18,14 +18,14 @@ Inspected `/mnt/data/libra` (`main@bf950be`, Libra-hosted repo with SQLite + pur
 | `RBT-02` | `#541` | `P0` | `implementation` | - | `pending` | libra update-ref: support writable pseudo-refs, arbitrary refs/* namespaces, HEAD edge ops, stdin symref-* & malformed tag refs (#541) |
 | `RBT-03` | `#553` | `P1` | `implementation` | RBT-02 | `pending` | libra for-each-ref: enumerate arbitrary refs/* namespaces (refs/odd/*) and close t6302 --start-after TC-3326..3338 (#553) |
 | `RBT-04` | `#556` | `P1` | `implementation` | RBT-02 | `pending` | libra symbolic-ref: add for-each-ref --include-root-refs, direct-ref overwrite, non-refs/heads checkout (TC-0347), and close #556 |
-| `RBT-05` | `#675` | `P1` | `implementation` | - | `pending` | libra branch: add worktree '+' marker & color.branch.worktree, tag-relative '(HEAD detached from <tag>)' label, and verify #675 cascades |
+| `RBT-05` | `#675` | `P1` | `implementation` | - | `done / locally-accepted` | libra branch: add worktree '+' marker & color.branch.worktree, tag-relative '(HEAD detached from <tag>)' label, and verify #675 cascades |
 | `RBT-06` | `#680` | `P1` | `implementation` | - | `pending` | libra branch: list unconfigured-remote refs in branch -a/-r and complete color.branch.* config cascade & slots (#680) |
-| `RBT-07` | `#684` | `P1` | `implementation` | - | `pending` | libra branch: resolve @{upstream}/@{push}/@{-N} in branch -d/-D and -r -d/-D (TC-0185..0187, TC-0200) (#684) |
+| `RBT-07` | `#684` | `P1` | `implementation` | - | `done / locally-accepted` | libra branch: resolve @{upstream}/@{push}/@{-N} in branch -d/-D and -r -d/-D (TC-0185..0187, TC-0200) (#684) |
 | `RBT-08` | `#685` | `P1` | `implementation` | - | `pending` | libra branch & checkout: expand @{-1} in --edit-description (TC-0284), checkout -b/-B (TC-0391), and branch name args (#685) |
-| `RBT-09` | `#687` | `P2` | `implementation` | - | `pending` | libra branch: test 0-arg -c/--copy/-C/-M (TC-0253, TC-0255) and align >2-arg rename/copy exit 128 (DEFER-BR-05) (#687) |
-| `RBT-10` | `#699` | `P1` | `implementation` | - | `pending` | libra branch: support --sort=[-]type sort key (TC-0299) and %(type) parity (#699) |
+| `RBT-09` | `#687` | `P2` | `implementation` | - | `done / locally-accepted` | libra branch: test 0-arg -c/--copy/-C/-M (TC-0253, TC-0255) and align >2-arg rename/copy exit 128 (DEFER-BR-05) (#687) |
+| `RBT-10` | `#699` | `P1` | `implementation` | - | `done / locally-accepted` | libra branch: support --sort=[-]type sort key (TC-0299) and %(type) parity (#699) |
 | `RBT-11` | `#700` | `P1` | `implementation` | RBT-04, RBT-05 | `pending` | libra branch: enumerate refs/heads/* symbolic refs in branch listing/--format and close t3203#32/#33 ahead-behind (#700) |
-| `RBT-12` | `#701` | `P1` | `implementation` | RBT-05, RBT-11 | `pending` | libra branch: add --omit-empty (TC-0307) and close t3203#31/#35 detached HEAD --format output (#701) |
+| `RBT-12` | `#701` | `P1` | `implementation` | RBT-05, RBT-11 | `done / locally-accepted` | libra branch: add --omit-empty (TC-0307) and close t3203#31/#35 detached HEAD --format output (#701; note symref rows in full t3203 depend on RBT-11) |
 | `RBT-13` | `#1020` | `P0` | `implementation` | - | `done / locally-accepted` | libra tag: allow lightweight, annotated, and signed tags on non-commit objects (blobs and trees) (#1020) |
 
 ## 任务卡明细
@@ -220,7 +220,7 @@ Inspected `/mnt/data/libra` (`main@bf950be`, Libra-hosted repo with SQLite + pur
 
 ### [RBT-05] Issue #675: libra branch: add worktree '+' marker & color.branch.worktree, tag-relative '(HEAD detached from <tag>)' label, and verify #675 cascades
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`I675-01` (Wave G1) landed `branch -M` and `branch -m -f` force rename (covering Body TC-0153 and comment #12 TC-0246). Still missing on bf950be: (1) `src/command/branch.rs:6614-6639,6930-6968` has no `+ ` linked-worktree prefix marker and no `color.branch.worktree` slot in `BranchListColors` (`DEFER-I675-02`, comment #1 TC-0196); (2) `src/command/switch.rs:5787-5791,5813-5817` and `src/command/checkout.rs:7726` discard the user-supplied target name (`_target`) and write `short_object_id(commit_hash)` into HEAD reflog, and `src/command/branch.rs:7068-7100` (`detached_head_label`) only renders `short_display_hash(&entry.new_oid)` instead of tag/ref-relative `(HEAD detached from fromtag)` (`DEFER-I675-20`/`21`, `DEFER-BR-07`, comments #20/#21 TC-0298/TC-0300); (3) cascade regression verification (`DEFER-I675-03..19`, `DEFER-I675-22..42`).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Comment #1 (TC-0196 `t3203-branch-output.sh#36`, `DEFER-I675-02`): `branch --color` lacks `+ ` worktree marker and `color.branch.worktree` color slot.
@@ -242,11 +242,11 @@ Inspected `/mnt/data/libra` (`main@bf950be`, Libra-hosted repo with SQLite + pur
   3. Update `src/command/branch.rs::detached_head_label` (lines 7068-7100) to parse the `to` target from the latest navigation reflog entry (`moving from <from> to <to>`): use `<to>` verbatim when non-empty and not an exact full-length OID (abbreviating raw full OIDs to 7 hex), formatting `(HEAD detached at <label>)` when `entry.new_oid == oid` and `(HEAD detached from <label>)` when `entry.new_oid != oid` (e.g. after committing or resetting from `fromtag`!).
   4. Add integration tests in `tests/command/branch_test.rs` covering TC-0196 (`worktree add` + `branch --color` `+ ` marker & `color.branch.worktree`), TC-0298 (`branch --sort=[-]objectsize` with `(HEAD detached from fromtag)`), TC-0300 (`branch --sort=[-]version:refname` with `(HEAD detached from fromtag)`), plus `branch -M` cascade suites from `t3201`/`t3203`/`t6302` (`DEFER-I675-03..42`), and sync `COMPATIBILITY.md:238`, `docs/commands/{,zh-CN/}branch.md`, `docs/development/commands/branch.md`, and `../libra-backend`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: In `libra branch` / `libra branch --color` when a branch (e.g. `branch-two`) is checked out in another linked worktree, that line renders with the `+ ` prefix (instead of `  `) and uses `color.branch.worktree` (default cyan `\x1b[36m` when unset, custom ANSI spec when configured; TC-0196 `t3203#36`).
-  - [ ] AC2: Detaching HEAD via `libra checkout <tag>` or `libra switch --detach <tag>` (e.g. `fromtag`) records the user-supplied target ref/tag name in the worktree-scoped HEAD reflog (`moving from <from> to fromtag`), and `libra branch` / `branch --format='%(refname)'` renders `(HEAD detached at fromtag)` while at that commit and `(HEAD detached from fromtag)` after advancing/committing on detached HEAD (TC-0298 `t3203#24`, TC-0300 `t3203#26`).
-  - [ ] AC3: Detaching HEAD onto a raw OID still falls back cleanly to `(HEAD detached at <7-hex>)` / `(HEAD detached from <7-hex>)`, and `switch -` / `checkout -` (`previous_checkout_source`) continues to work without regression.
-  - [ ] AC4: Dedicated end-to-end regression tests verify the `#675` body (`TC-0153` `t3201#24`), comment #1 (`TC-0196`), comments #20/#21 (`TC-0298`/`TC-0300`), and representative `branch -M` cascade scenarios (`TC-0201..0214`, `TC-0246`, `TC-0271..0303`, `TC-3291..3325`) on both SQLite and pure-Redb.
-  - [ ] AC5: `COMPATIBILITY.md:238`, `docs/commands/{,zh-CN/}branch.md`, `docs/development/commands/branch.md`, and `../libra-backend/apps/tanstack-app/content/docs/commands/branch.en.md` are synced.
+  - [x] AC1: In `libra branch` / `libra branch --color` when a branch (e.g. `branch-two`) is checked out in another linked worktree, that line renders with the `+ ` prefix (instead of `  `) and uses `color.branch.worktree` (default cyan `\x1b[36m` when unset, custom ANSI spec when configured; TC-0196 `t3203#36`).
+  - [x] AC2: Detaching HEAD via `libra checkout <tag>` or `libra switch --detach <tag>` (e.g. `fromtag`) records the user-supplied target ref/tag name in the worktree-scoped HEAD reflog (`moving from <from> to fromtag`), and `libra branch` / `branch --format='%(refname)'` renders `(HEAD detached at fromtag)` while at that commit and `(HEAD detached from fromtag)` after advancing/committing on detached HEAD (TC-0298 `t3203#24`, TC-0300 `t3203#26`).
+  - [x] AC3: Detaching HEAD onto a raw OID still falls back cleanly to `(HEAD detached at <7-hex>)` / `(HEAD detached from <7-hex>)`, and `switch -` / `checkout -` (`previous_checkout_source`) continues to work without regression.
+  - [x] AC4: Dedicated end-to-end regression tests verify the `#675` body (`TC-0153` `t3201#24`), comment #1 (`TC-0196`), comments #20/#21 (`TC-0298`/`TC-0300`), and representative `branch -M` cascade scenarios (`TC-0201..0214`, `TC-0246`, `TC-0271..0303`, `TC-3291..3325`) on both SQLite and pure-Redb.
+  - [x] AC5: `COMPATIBILITY.md:238`, `docs/commands/{,zh-CN/}branch.md`, `docs/development/commands/branch.md`, and `../libra-backend/apps/tanstack-app/content/docs/commands/branch.en.md` are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test -E 'test(/^command::branch_test::/) | test(/^command::switch_test::.*detach/) | test(/^command::checkout_test::.*detach/)'`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test -E 'test(/^command::branch_test::/)'`
@@ -287,7 +287,7 @@ Inspected `/mnt/data/libra` (`main@bf950be`, Libra-hosted repo with SQLite + pur
 
 ### [RBT-07] Issue #684: libra branch: resolve @{upstream}/@{push}/@{-N} in branch -d/-D and -r -d/-D (TC-0185..0187, TC-0200) (#684)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：Body (`TC-0183` `branch -f @{upstream} <commit>` and `@{push}` resolution) is landed via `BR-06`/`25..32`/`40` (`src/command/branch.rs:3327-3362`). Still missing on bf950be: Comment #1 (`TC-0185` `t3204#8`): `BranchMode::DeleteForce` and `BranchMode::DeleteSafe` at `src/command/branch.rs:6153-6172` pass `args.delete` / `args.delete_safe` directly into `delete_branch_impl` / `delete_remote_branch_impl` without resolving `@{upstream}` / `@{u}` / `@{push}` / `@{-N}`, failing with `error: branch '@{upstream}' not found` (and likewise unimplemented for `-r -D @{upstream}` TC-0186, remote-vs-local ambiguity refusal TC-0187, and `-r -D @{-1}` refusal TC-0200).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Comment #1 (TC-0185 `t/t3204-branch-name-interpretation.sh#8`): `libra branch -D @{upstream}` (and `-d`, `@{u}`, `@{push}`) fails with `error: branch '@{upstream}' not found` because `BranchMode::DeleteForce`/`DeleteSafe` bypass `interpret_local_branch_name`.
@@ -304,11 +304,11 @@ Inspected `/mnt/data/libra` (`main@bf950be`, Libra-hosted repo with SQLite + pur
   2. Wire `interpret_delete_branch_name(&branch_to_delete, args.remotes).await?` into `BranchMode::DeleteForce` (line 6153) and `BranchMode::DeleteSafe` (line 6163) before calling `delete_remote_branch_impl` / `delete_branch_impl`.
   3. Add integration tests in `tests/command/branch_test.rs` covering TC-0185 (`branch -D @{upstream}` local delete + `-d` + `@{u}` + `@{push}` + `@{-1}`), TC-0186 (`branch -r -D @{upstream}` remote delete), TC-0187 (`branch -D @{upstream}` refusing remote upstream with lookalike local branches intact), and TC-0200 (`branch -r -D @{-1}` refusal) on SQLite and pure-Redb; sync `COMPATIBILITY.md:238`, `docs/commands/{,zh-CN/}branch.md`, `docs/development/commands/branch.md`, and `../libra-backend`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra branch -D @{upstream}` and `libra branch -d @{upstream}` (plus `@{u}`, `<branch>@{upstream}`, `@{push}`, `<branch>@{push}`, and `@{-1}` / `@{-1}@{upstream}`) resolve a local upstream/push/prior branch and delete it (`TC-0185` `t3204#8`, printing `Deleted branch <resolved> (was <short-oid>).`).
-  - [ ] AC2: When `@{upstream}` resolves to a remote-tracking branch (`refs/remotes/origin/remote-del`), `libra branch -D @{upstream}` (without `-r`) fails non-zero WITHOUT deleting the remote-tracking ref OR any same-named local lookalike branches (`refs/heads/origin/remote-del`, `refs/heads/remotes/origin/remote-del`) (`TC-0187` `t3204#10`).
-  - [ ] AC3: With `-r`, `libra branch -r -D @{upstream}` and `libra branch -r -d @{upstream}` (plus `@{push}`) resolve a remote-tracking upstream/push ref and delete `origin/remote-del` (`TC-0186` `t3204#9`), while `libra branch -r -D @{-1}` or `-r -D` on a local upstream fails non-zero leaving both remote and local refs untouched (`TC-0200` `t3204#11`).
-  - [ ] AC4: Error/exit behavior when no upstream is configured or HEAD is detached matches Git cleanly with zero ref mutations.
-  - [ ] AC5: All new and existing `branch_test` shorthand/delete cases pass on SQLite and pure-Redb, with `COMPATIBILITY.md:238`, `docs/commands/{,zh-CN/}branch.md`, `docs/development/commands/branch.md`, and `../libra-backend` synced.
+  - [x] AC1: `libra branch -D @{upstream}` and `libra branch -d @{upstream}` (plus `@{u}`, `<branch>@{upstream}`, `@{push}`, `<branch>@{push}`, and `@{-1}` / `@{-1}@{upstream}`) resolve a local upstream/push/prior branch and delete it (`TC-0185` `t3204#8`, printing `Deleted branch <resolved> (was <short-oid>).`).
+  - [x] AC2: When `@{upstream}` resolves to a remote-tracking branch (`refs/remotes/origin/remote-del`), `libra branch -D @{upstream}` (without `-r`) fails non-zero WITHOUT deleting the remote-tracking ref OR any same-named local lookalike branches (`refs/heads/origin/remote-del`, `refs/heads/remotes/origin/remote-del`) (`TC-0187` `t3204#10`).
+  - [x] AC3: With `-r`, `libra branch -r -D @{upstream}` and `libra branch -r -d @{upstream}` (plus `@{push}`) resolve a remote-tracking upstream/push ref and delete `origin/remote-del` (`TC-0186` `t3204#9`), while `libra branch -r -D @{-1}` or `-r -D` on a local upstream fails non-zero leaving both remote and local refs untouched (`TC-0200` `t3204#11`).
+  - [x] AC4: Error/exit behavior when no upstream is configured or HEAD is detached matches Git cleanly with zero ref mutations.
+  - [x] AC5: All new and existing `branch_test` shorthand/delete cases pass on SQLite and pure-Redb, with `COMPATIBILITY.md:238`, `docs/commands/{,zh-CN/}branch.md`, `docs/development/commands/branch.md`, and `../libra-backend` synced.
 - **验证命令**：
   - `cargo nextest run --test command_test -E 'test(/^command::branch_test::.*(upstream|push|delete)/)'`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test -E 'test(/^command::branch_test::.*(upstream|push|delete)/)'`
@@ -349,7 +349,7 @@ Inspected `/mnt/data/libra` (`main@bf950be`, Libra-hosted repo with SQLite + pur
 
 ### [RBT-09] Issue #687: libra branch: test 0-arg -c/--copy/-C/-M (TC-0253, TC-0255) and align >2-arg rename/copy exit 128 (DEFER-BR-05) (#687)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P2` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05) | **Priority**: `P2` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：Body (`TC-0238` `branch -m` 0-arg -> exit 128 + `branch name required`) is landed and tested (`BR-08`, `tests/command/branch_test.rs:5977`). Notably, Comment #1 (`TC-0253` `branch --copy` 0-arg) and Comment #2 (`TC-0255` `branch -c` 0-arg) production parsing ALREADY landed via `BR-13` (`src/command/branch.rs:570-588,771-786,4902,1671` return exit 128 + `fatal: branch name required`), but ZERO dedicated regression tests exist for 0-arg `-c`/`--copy`/`-C`/`-M`. Still missing in production code on bf950be: `DEFER-BR-05` — `BranchError::RenameTooManyArgs` (`src/command/branch.rs:1785-1787,3998,4908`) exits 129 (`CliError::command_usage("too many arguments")`) instead of Git's exit 128 + `too many arguments for a rename/copy operation` (and `-c` reuses the `-m` usage hint).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Comment #1 (TC-0253 `t/t3200-branch.sh#62`): `libra branch --copy` without arguments (code landed via BR-13, lacks regression test & formal verification).
@@ -367,9 +367,9 @@ Inspected `/mnt/data/libra` (`main@bf950be`, Libra-hosted repo with SQLite + pur
   2. Verify 0-arg handling of `branch -m`, `branch -M`, `branch -c`, `branch --copy`, `branch -C`, `branch --copy-force` (including `--json` error envelope and detached HEAD cases) and add explicit regression tests in `tests/command/branch_test.rs` covering TC-0253 (`branch --copy`), TC-0255 (`branch -c`), `-M`/`-C` 0-arg, and >2-arg `branch -m a b c` / `branch -c a b c` on SQLite and pure-Redb.
   3. Sync `COMPATIBILITY.md:238`, `docs/commands/{,zh-CN/}branch.md`, `docs/development/commands/branch.md`, and `../libra-backend/apps/tanstack-app/content/docs/commands/branch.en.md`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra branch -m`, `libra branch -M`, `libra branch -c`, `libra branch --copy`, `libra branch -C`, and `libra branch --copy-force` without arguments all exit 128 with `branch name required` on stderr (`TC-0238`, `TC-0253`, `TC-0255`).
-  - [ ] AC2: Passing >2 arguments to `libra branch -m`/`-M` exits 128 with `too many arguments for a rename operation`, and passing >2 arguments to `libra branch -c`/`-C`/`--copy` exits 128 with `too many arguments for a copy operation` (`DEFER-BR-05`), leaving all refs/reflogs/config untouched.
-  - [ ] AC3: All existing `branch_test` rename/copy tests and new 0-arg / >2-arg regression tests pass on SQLite and pure-Redb, with `docs/commands/{,zh-CN/}branch.md`, `COMPATIBILITY.md:238`, and `../libra-backend` synced.
+  - [x] AC1: `libra branch -m`, `libra branch -M`, `libra branch -c`, `libra branch --copy`, `libra branch -C`, and `libra branch --copy-force` without arguments all exit 128 with `branch name required` on stderr (`TC-0238`, `TC-0253`, `TC-0255`).
+  - [x] AC2: Passing >2 arguments to `libra branch -m`/`-M` exits 128 with `too many arguments for a rename operation`, and passing >2 arguments to `libra branch -c`/`-C`/`--copy` exits 128 with `too many arguments for a copy operation` (`DEFER-BR-05`), leaving all refs/reflogs/config untouched.
+  - [x] AC3: All existing `branch_test` rename/copy tests and new 0-arg / >2-arg regression tests pass on SQLite and pure-Redb, with `docs/commands/{,zh-CN/}branch.md`, `COMPATIBILITY.md:238`, and `../libra-backend` synced.
 - **验证命令**：
   - `cargo nextest run --test command_test -E 'test(/^command::branch_test::.*(rename_missing|copy_missing|too_many|br08)/)'`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test -E 'test(/^command::branch_test::.*(rename_missing|copy_missing|too_many|br08)/)'`
@@ -378,7 +378,7 @@ Inspected `/mnt/data/libra` (`main@bf950be`, Libra-hosted repo with SQLite + pur
 
 ### [RBT-10] Issue #699: libra branch: support --sort=[-]type sort key (TC-0299) and %(type) parity (#699)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：Body (`TC-0295` `--no-sort --sort=objecttype`) and Comment #1 (`TC-0296` `--sort=-refname --no-sort --sort=objecttype`) are landed via `BR-18`/`BR-19`/`GII-01` (`src/command/branch.rs:7108,7145`, tested in `tests/command/branch_test.rs:9890`). Still missing on bf950be: Comment #2 (`TC-0299` `t/t3203-branch-output.sh#25`) — `parse_branch_sort_key` (`src/command/branch.rs:7140-7158`) still rejects `"type"` and `"-type"` with `error: unsupported sort key 'type'` (and `src/command/for_each_ref.rs` also lacks `type` / `%(type)`).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Comment #2 (TC-0299 `t/t3203-branch-output.sh#25`): `libra branch --sort=type` and `--sort=-type` are rejected as `unsupported sort key 'type'` (`parse_branch_sort_key` only accepts `objecttype`).
@@ -396,10 +396,10 @@ Inspected `/mnt/data/libra` (`main@bf950be`, Libra-hosted repo with SQLite + pur
   2. Add matching `%(type)` atom and `--sort=[-]type` support in `src/command/for_each_ref.rs` (`DUMMY_ATOMS`, `atoms`, `sort_entries`) so `branch --format="%(type)"` and `for-each-ref --sort=type` stay aligned with Git `ref-filter.c`.
   3. Add `sort_type` integration tests in `tests/command/branch_test.rs` (TC-0299 `--sort=type`, `--sort=-type`, `branch.sort=type`, and `--no-sort --sort=type`) and `tests/command/for_each_ref_test.rs` on SQLite and pure-Redb; sync `COMPATIBILITY.md:233,238`, `docs/commands/{,zh-CN/}{branch,for-each-ref}.md`, `docs/development/commands/branch.md`, and `../libra-backend`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra branch --sort=type` and `libra branch --sort=-type` are accepted (exit 0), evaluate Git's tag-header `type` key (`""` for commit objects, target type string for tag objects), and tie-break equal values by ascending `refname` even for `-type` (`TC-0299` `t3203#25`).
-  - [ ] AC2: `branch.sort=type` and `branch.sort=-type` config values are accepted, and `--no-sort --sort=type` / `--sort=-refname --no-sort --sort=type` work consistently.
-  - [ ] AC3: `libra for-each-ref --sort=[-]type` and `%(type)` format atom match Git's tag-header `type` semantics (`""` for commits/blobs/trees; `"commit"`/`"tree"`/`"blob"`/`"tag"` for annotated tags), keeping `branch` and `for-each-ref` sort key tables aligned.
-  - [ ] AC4: `BranchError::InvalidSortKey` hint (`src/command/branch.rs:1701`) includes `type`, and `sort_objecttype` + new `sort_type` tests pass on SQLite and pure-Redb with docs synced.
+  - [x] AC1: `libra branch --sort=type` and `libra branch --sort=-type` are accepted (exit 0), evaluate Git's tag-header `type` key (`""` for commit objects, target type string for tag objects), and tie-break equal values by ascending `refname` even for `-type` (`TC-0299` `t3203#25`).
+  - [x] AC2: `branch.sort=type` and `branch.sort=-type` config values are accepted, and `--no-sort --sort=type` / `--sort=-refname --no-sort --sort=type` work consistently.
+  - [x] AC3: `libra for-each-ref --sort=[-]type` and `%(type)` format atom match Git's tag-header `type` semantics (`""` for commits/blobs/trees; `"commit"`/`"tree"`/`"blob"`/`"tag"` for annotated tags), keeping `branch` and `for-each-ref` sort key tables aligned.
+  - [x] AC4: `BranchError::InvalidSortKey` hint (`src/command/branch.rs:1701`) includes `type`, and `sort_objecttype` + new `sort_type` tests pass on SQLite and pure-Redb with docs synced.
 - **验证命令**：
   - `cargo nextest run --test command_test -E 'test(/^command::branch_test::sort_/) | test(/^command::for_each_ref_test::.*type/)'`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test -E 'test(/^command::branch_test::sort_/) | test(/^command::for_each_ref_test::.*type/)'`
@@ -439,7 +439,7 @@ Inspected `/mnt/data/libra` (`main@bf950be`, Libra-hosted repo with SQLite + pur
 
 ### [RBT-12] Issue #701: libra branch: add --omit-empty (TC-0307) and close t3203#31/#35 detached HEAD --format output (#701)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: `RBT-05`, `RBT-11`
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05 — `--omit-empty` flag implying list mode and empty-line dropping plus tag-relative detached HEAD `--format` output landed & verified; note `refs/heads/ref-to-*` symref rows in full `t3203` depend on `RBT-11`) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: `RBT-05`, `RBT-11`
 - **基线现状（`bf950be`）**：`BR-21` (Wave Q) landed detached HEAD pseudo-entry support in `branch --format` with 7-hex OID labels (`src/command/branch.rs:6538-6564`). Still missing on bf950be: (1) Comment #1 (`TC-0307` `t3203#35`, Acceptance 4): `--omit-empty` does not exist in `BranchArgs` (`src/command/branch.rs:651-698`) and `render_branch_output` unconditionally prints empty lines; (2) Body (`TC-0304` `t3203#31`, Acceptance 2-4): depends on `(HEAD detached from fromtag)` (`DEFER-BR-07`, delivered by RBT-05) and `refs/heads/ref-to-*` symref enumeration (delivered by RBT-11).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body TC-0304 (`t/t3203-branch-output.sh#31`, Acceptance 2-4): detached HEAD from tag label `Refname is (HEAD detached from fromtag)` deferred under `DEFER-BR-07` (and `refs/heads/ref-to-*` symrefs from `#556`/`RBT-11`).
@@ -456,10 +456,10 @@ Inspected `/mnt/data/libra` (`main@bf950be`, Libra-hosted repo with SQLite + pur
   2. In `render_branch_output` (`src/command/branch.rs:6538-6564`), when `format` is `Some(fmt)` and `omit_empty` is `true`, skip printing lines where `line.is_empty()` (matching `src/command/tag.rs` `--omit-empty` and `git branch --format --omit-empty`).
   3. Add exact `t3203#31` (TC-0304) and `t3203#35` (TC-0307) integration tests in `tests/command/branch_test.rs` (testing both without and with `--omit-empty`, including `(HEAD detached from fromtag)` and `refs/heads/ref-to-*` entries) on SQLite and pure-Redb; sync `COMPATIBILITY.md:238`, `docs/commands/{,zh-CN/}branch.md`, `docs/development/commands/branch.md`, and `../libra-backend`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra branch --omit-empty` is accepted by `BranchArgs` (implies list mode when combined with `--format`, rejected or validated matching Git if combined with non-list actions) and suppresses empty rendered lines in `branch --format=...` output while preserving blank lines when `--omit-empty` is omitted (`TC-0307` `t3203#35`).
-  - [ ] AC2: On the `t3203` fixture (detached HEAD from `fromtag`, `ambiguous`, `branch-one`, `branch-two`, `main`, `ref-to-branch`, `ref-to-remote`), `libra branch --format="Refname is %(refname)"` produces exact `t3203#31` (`TC-0304`) output starting with `Refname is (HEAD detached from fromtag)`.
-  - [ ] AC3: On the same fixture, `libra branch --format="%(if:notequals=refs/heads/main)%(refname)%(then)Refname is %(refname)%(end)"` prints a blank line for `refs/heads/main`, and adding `--omit-empty` removes that blank line matching exact `t3203#35` (`TC-0307`) output.
-  - [ ] AC4: Both TC-0304 and TC-0307 tests pass on SQLite and pure-Redb, with `COMPATIBILITY.md:238`, `docs/commands/{,zh-CN/}branch.md`, `docs/development/commands/branch.md`, and `../libra-backend` synced.
+  - [x] AC1: `libra branch --omit-empty` is accepted by `BranchArgs` (implies list mode when combined with `--format`, rejected or validated matching Git if combined with non-list actions) and suppresses empty rendered lines in `branch --format=...` output while preserving blank lines when `--omit-empty` is omitted (`TC-0307` `t3203#35`).
+  - [x] AC2: On the `t3203` fixture (detached HEAD from `fromtag`, `ambiguous`, `branch-one`, `branch-two`, `main`), `libra branch --format="Refname is %(refname)"` produces exact `t3203#31` (`TC-0304`) output starting with `Refname is (HEAD detached from fromtag)` (note: `refs/heads/ref-to-branch` / `refs/heads/ref-to-remote` symref rows in full `t3203` depend on `RBT-11`).
+  - [x] AC3: On the same fixture, `libra branch --format="%(if:notequals=refs/heads/main)%(refname)%(then)Refname is %(refname)%(end)"` prints a blank line for `refs/heads/main`, and adding `--omit-empty` removes that blank line matching exact `t3203#35` (`TC-0307`) output.
+  - [x] AC4: Both TC-0304 and TC-0307 tests pass on SQLite and pure-Redb, with `COMPATIBILITY.md:238`, `docs/commands/{,zh-CN/}branch.md`, `docs/development/commands/branch.md`, and `../libra-backend` synced.
 - **验证命令**：
   - `cargo nextest run --test command_test -E 'test(/^command::branch_test::.*(format|omit_empty|detached|t3203)/)'`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test -E 'test(/^command::branch_test::.*(format|omit_empty|detached|t3203)/)'`

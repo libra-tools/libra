@@ -99,6 +99,10 @@ pub(crate) struct MergeState {
     /// `--no-commit` continuations retain the original trailer decision.
     #[serde(default)]
     pub signoff: bool,
+    /// Resolved diffstat printing choice (`--stat` / `-n` / `branch.<name>.mergeOptions`
+    /// / `merge.stat`). Persisted so `--continue` and `--restart` retain it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_stat: Option<bool>,
     /// Explicit rerere staging choice from the invocation that wrote this state.
     /// Older sidecars omit it and therefore inherit `rerere.autoUpdate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

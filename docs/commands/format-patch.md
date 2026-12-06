@@ -57,14 +57,14 @@ body, and series metadata.
 | `--subject-prefix <PREFIX>` | | Use `PREFIX` instead of `PATCH` in the Subject: line. An empty prefix removes the empty brackets when numbering is off; cover letters and patches share the same composed label | `PATCH` |
 | `--interdiff <REV>` | | Show `Interdiff against v<n-1>:` (or `Interdiff:` without `-v`) in the cover letter, comparing `<REV>`'s tree directly with the last patch's tree. Implies a cover letter for multi-patch series unless cover letters are explicitly disabled (`--no-cover-letter` or `format.coverLetter=false/no/off/0`), in which case multi-patch series fail with `--interdiff requires --cover-letter or single patch` (`LBR-CLI-002`, exit 129); for a single patch without a cover letter the block is placed after the patch diff and before the signature, indented by two spaces, and it is not repeated in the patch when a cover letter exists | off |
 | `--range-diff <REV>` (unsupported) | | Parsed to enforce Git's cover-letter precondition first (`--range-diff requires --cover-letter or single patch`, `LBR-CLI-002`, exit 129 when explicitly disabled on a multi-patch series); otherwise refused with `LBR-UNSUPPORTED-001` (exit 128, hint pointing to `#898`) | off |
-| `--cover-from-description <MODE>` | | How `branch.<name>.description` feeds the cover letter: `default`/`message` put the whole description in the body, `subject` puts the first paragraph (joined with spaces) in `Subject:` and the rest in the body, `none` keeps the placeholders, and `auto` uses subject mode only when the formatted first paragraph is at most 100 bytes. An invalid mode is rejected even without `--cover-letter` | `default` |
+| `--cover-from-description <MODE>` | | How `branch.<name>.description` feeds the cover letter: `default`/`message` put the whole description in the body, `subject` puts the first paragraph (joined with spaces) in `Subject:` and the rest in the body, `none` keeps the placeholders, and `auto` uses subject mode only when the formatted first paragraph is at most 100 bytes. An invalid mode exits `128` (`fatal: <mode>: invalid cover from description mode`) with zero patch writes, even without `--cover-letter` | `default` |
 | `--cover-letter` | | Generate a cover-letter template (`0000-cover-letter<suffix>`, or `0` under `--numbered-files`). Overrides `format.coverLetter=false/no/off/0` and `--no-cover-letter` (last CLI flag wins) | false |
 | `--no-cover-letter` | | Explicitly disable the cover letter; overrides `format.coverLetter` (including `auto`/`true`) and `--commit-list-format`, and triggers Git's cover-letter precondition error for multi-patch `--interdiff`/`--range-diff` (last of `--cover-letter`/`--no-cover-letter` wins) | — |
 | `--thread[=<STYLE>]` | | Add generated `Message-ID`/`In-Reply-To`/`References` headers (default off). Bare `--thread` or `--thread=shallow` makes every patch reply to the cover letter/first patch; `--thread=deep` chains each patch as a reply to its predecessor, with `References` pointing at the thread root | false |
 | `--no-thread` | | Disable generated threading headers; an explicit `--in-reply-to` still adds the external parent to every mail | false |
 | `format.filenameMaxLength` (config) | | Default whole-filename byte budget (Git default 64, including the `NNNN-` prefix, slug, suffix and any `v<N>-` reroll prefix); `--filename-max-length` wins | `64` |
 | `format.attach` (config) | | Non-empty value supplies the multipart boundary (literal `true` is the boundary `true`); empty disables multipart. Local empty overrides a global value; `--no-attach` wins | — |
-| `format.coverFromDescription` (config) | | Default cover-letter description mode (same values as `--cover-from-description`; the CLI wins). An invalid configured value is rejected with `invalid cover from description mode` even when the CLI supplies a valid mode and even without `--cover-letter` | `default` |
+| `format.coverFromDescription` (config) | | Default cover-letter description mode (same values as `--cover-from-description`; the CLI wins). An invalid configured value exits `128` (`fatal: <mode>: invalid cover from description mode`) with zero patch writes even when the CLI supplies a valid mode and even without `--cover-letter` | `default` |
 | `branch.<name>.description` (config) | | Replaces the cover-letter `*** BLURB HERE ***` paragraph with that branch's description. Git's branch choice applies: the current branch for no selector or a single bare revision, otherwise the unique positive revision's branch | — |
 | `format.useAutoBase` (config) | | `true` behaves like `--base=auto`; `whenAble` uses auto only when a unique upstream merge base can be determined and silently omits the base block otherwise; `false` disables it. `--no-base` and an explicit `--base` override the config | — |
 | `format.commitListFormat` (config) | | Default cover-letter commit-list format (same syntax as `--commit-list-format`, including `log:`/atoms). The CLI option wins; unlike the CLI option, this config alone does not imply a cover letter, and `full` is rejected as an invalid format string | — |
@@ -211,11 +211,11 @@ RFC 2047 Q-encodes `From`/`Subject` header values that contain non-ASCII
 characters (using `=20` for spaces and Git's `is_rfc2047_special` rules for
 address vs subject headers). It is **on by default** (controlled by
 `format.encodeEmailHeaders`, default `true`), and `--no-encode-email-headers`
-disables it to emit raw UTF-8. Long `Subject:` headers exceeding 78 display
+disables it to emit raw UTF-8. Long `Subject:` headers—and long plain ASCII or `--no-encode-email-headers` `From:` headers—exceeding 78 display
 columns are folded across lines per RFC 2822 with a single leading space on
 continuation lines (word-boundary folding for plain headers, encoded-word
-folding under `--encode-email-headers`), while short subjects stay on a single
-line. Unified diff hunk headers (`@@ ... @@ <func>`) include function context
+folding under `--encode-email-headers`), while short headers stay on a single
+line. Per-patch diffstats (including root commits) and cover-letter series diffstats append `--summary` lines (`rename`, `copy`, `create mode`, `delete mode`, `mode change`) below the diffstat when applicable (`--no-stat`/`-p` suppresses the per-patch diffstat and summary lines). Unified diff hunk headers (`@@ ... @@ <func>`) include function context
 using the default function-header rule (`format-patch` does not read per-driver
 `diff.<driver>.xfuncname`, `DEFER-DIFF-15`).
 
@@ -285,6 +285,7 @@ stdout follows Libra's normal quiet BrokenPipe behavior.
 | Output file write failure | `LBR-IO-002` |
 | Output directory creation failure | `LBR-IO-002` |
 | Config read failure | `LBR-IO-001` |
+| Invalid `format.coverFromDescription` or `--cover-from-description` mode | `LBR-CLI-003` / `LBR-CLI-002` (exit 128: `fatal: <mode>: invalid cover from description mode`, zero patch writes) |
 | Invalid `format.signOff` / empty configured output directory | `LBR-CLI-003` |
 
 ## Blake3 repositories

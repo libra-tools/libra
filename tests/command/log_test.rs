@@ -8642,9 +8642,9 @@ fn line_range_argument_diagnostics() {
         stderr.contains("-L<range>:<file> cannot be used with pathspec"),
         "AC1 wording: {stderr}"
     );
-    // AC2: `--follow` plus `-L` is a usage error.
+    // AC2: `--follow` plus `-L` fails with Git's exit 128 pathspec diagnostic (LSD-17).
     let (code, stderr) = run(&["log", "-L", "1,1:f.txt", "--follow"]);
-    assert_eq!(code, Some(129), "AC2 exit: {stderr}");
+    assert_eq!(code, Some(128), "AC2 exit: {stderr}");
     assert!(stderr.contains("LBR-CLI-002"), "AC2 code: {stderr}");
     assert!(
         stderr.contains("--follow requires exactly one pathspec"),
@@ -11437,4 +11437,1073 @@ fn cfg05_override_log_conflict() {
         !stderr.contains("failed to recover log option order"),
         "must not fail secondary clap parse: {stderr}"
     );
+}
+
+// ============================================================================
+// LSD-12 (#956 / TC-1731, TC-1732): --do-walk and --no-tags last-one-wins
+// ============================================================================
+
+#[test]
+fn log_do_walk_and_no_tags_precedence_tc1731_tc1732() {
+    use std::process::Command;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("libra_repo");
+    let git_repo = work.path().join("git_repo");
+    let home = work.path().join("home");
+    std::fs::create_dir_all(&repo).expect("mkdir libra repo");
+    std::fs::create_dir_all(&git_repo).expect("mkdir git repo");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+
+    assert_cli_success(&run_libra_command(&["init"], &repo), "libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "A"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "a@a"], &repo),
+        "user.email",
+    );
+
+    let git = |args: &[&str], ts: &str| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&git_repo)
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@a")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@a")
+            .env("GIT_AUTHOR_DATE", ts)
+            .env("GIT_COMMITTER_DATE", ts);
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    git(&["init", "-q", "-b", "main"], "1700000000 +0000");
+
+    let mut libra_ids = Vec::new();
+    let mut git_ids = Vec::new();
+    for (idx, ts) in ["1700000000 +0000", "1700001000 +0000", "1700002000 +0000"]
+        .iter()
+        .enumerate()
+    {
+        let msg = format!("c{}", idx + 1);
+        std::fs::write(repo.join("f.txt"), format!("{msg}\n")).expect("write libra f");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "libra add");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", &msg, "--no-verify"],
+                &repo,
+                &[("GIT_AUTHOR_DATE", ts), ("GIT_COMMITTER_DATE", ts)],
+            ),
+            "libra commit",
+        );
+        let head = run_libra_command(&["rev-parse", "HEAD"], &repo);
+        assert_cli_success(&head, "libra rev-parse HEAD");
+        libra_ids.push(String::from_utf8_lossy(&head.stdout).trim().to_string());
+
+        std::fs::write(git_repo.join("f.txt"), format!("{msg}\n")).expect("write git f");
+        git(&["add", "f.txt"], ts);
+        git(&["commit", "-q", "-m", &msg], ts);
+        let ghead = git(&["rev-parse", "HEAD"], ts);
+        git_ids.push(String::from_utf8_lossy(&ghead.stdout).trim().to_string());
+    }
+    let (c1, c2, c3) = (
+        libra_ids[0].clone(),
+        libra_ids[1].clone(),
+        libra_ids[2].clone(),
+    );
+
+    // Nested annotated tag chain: tag2 -> tag1 -> c1, plus lightweight v2 -> c2.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["tag", "-a", "tag1", &c1, "-m", "t1"],
+            &repo,
+            &[
+                ("GIT_AUTHOR_DATE", "1700003000 +0000"),
+                ("GIT_COMMITTER_DATE", "1700003000 +0000"),
+            ],
+        ),
+        "libra tag1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["tag", "-a", "tag2", "tag1", "-m", "t2"],
+            &repo,
+            &[
+                ("GIT_AUTHOR_DATE", "1700004000 +0000"),
+                ("GIT_COMMITTER_DATE", "1700004000 +0000"),
+            ],
+        ),
+        "libra tag2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "v2", &c2], &repo),
+        "libra tag v2",
+    );
+
+    git(
+        &["tag", "-a", "-m", "t1", "tag1", &git_ids[0]],
+        "1700003000 +0000",
+    );
+    git(
+        &["tag", "-a", "-m", "t2", "tag2", "tag1"],
+        "1700004000 +0000",
+    );
+    git(&["tag", "v2", &git_ids[1]], "1700004000 +0000");
+
+    let run_out = |args: &[&str]| {
+        let out = run_libra_command(args, &repo);
+        assert_cli_success(&out, &format!("libra {args:?}"));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // AC1: --no-walk --do-walk walks full ancestry; --do-walk --no-walk restricts to named commit.
+    assert_eq!(
+        run_out(&["log", "--no-walk", "--do-walk", "--format=%s"]),
+        String::from_utf8_lossy(
+            &git(
+                &["log", "--no-walk", "--do-walk", "--format=%s"],
+                "1700004000 +0000"
+            )
+            .stdout
+        ),
+        "AC1 --no-walk --do-walk must match Git"
+    );
+    assert_eq!(
+        run_out(&["log", "--do-walk", "--no-walk", "--format=%s"]),
+        String::from_utf8_lossy(
+            &git(
+                &["log", "--do-walk", "--no-walk", "--format=%s"],
+                "1700004000 +0000"
+            )
+            .stdout
+        ),
+        "AC1 --do-walk --no-walk must match Git"
+    );
+    assert_eq!(
+        run_out(&[
+            "log",
+            "--no-walk=unsorted",
+            "--no-walk=sorted",
+            "--format=%H",
+            &c1,
+            &c3
+        ]),
+        format!("{c3}\n{c1}\n"),
+        "AC1 repeated --no-walk last-one-wins (sorted)"
+    );
+    assert_eq!(
+        run_out(&[
+            "log",
+            "--no-walk=sorted",
+            "--no-walk=unsorted",
+            "--format=%H",
+            &c1,
+            &c3
+        ]),
+        format!("{c1}\n{c3}\n"),
+        "AC1 repeated --no-walk last-one-wins (unsorted)"
+    );
+
+    // AC2: --tags --no-tags falls back to HEAD; --no-tags --tags=<glob> re-enables tags.
+    assert_eq!(
+        run_out(&["log", "--tags", "--no-tags", "--format=%s"]),
+        "c3\nc2\nc1\n",
+        "AC2 --tags --no-tags falls back to HEAD"
+    );
+    assert_eq!(
+        run_out(&["log", "--no-walk", "--tags", "--no-tags", "--format=%s"]),
+        "c3\n",
+        "AC2 --no-walk --tags --no-tags restricts to HEAD only"
+    );
+    assert_eq!(
+        run_out(&["log", "--no-walk", "--no-tags", "--tags=v*", "--format=%s"]),
+        "c2\n",
+        "AC2 --no-tags --tags=v* re-enables matching tags"
+    );
+
+    // AC3: JSON output honors --no-walk/--do-walk and --tags/--no-tags.
+    let json_walk = run_libra_command(&["--json", "log", "--no-walk", "--do-walk"], &repo);
+    assert_cli_success(&json_walk, "json --no-walk --do-walk");
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&json_walk.stdout).expect("parse json");
+    assert_eq!(
+        json_val["data"]["commits"].as_array().map(Vec::len),
+        Some(3),
+        "AC3 json --no-walk --do-walk walks full ancestry"
+    );
+
+    let json_no_tags = run_libra_command(
+        &["--json", "log", "--no-walk", "--tags", "--no-tags"],
+        &repo,
+    );
+    assert_cli_success(&json_no_tags, "json --no-walk --tags --no-tags");
+    let json_no_tags_val: serde_json::Value =
+        serde_json::from_slice(&json_no_tags.stdout).expect("parse json");
+    assert_eq!(
+        json_no_tags_val["data"]["commits"].as_array().map(Vec::len),
+        Some(1),
+        "AC3 json --no-walk --tags --no-tags returns HEAD only"
+    );
+
+    // AC3: nested annotated tag chain with --no-walk --tags --pretty='%H %d' --decorate=full.
+    let libra_nested = run_out(&[
+        "log",
+        "--no-walk",
+        "--tags",
+        "--pretty=%H %d",
+        "--decorate=full",
+    ]);
+    let git_nested = String::from_utf8_lossy(
+        &git(
+            &[
+                "log",
+                "--no-walk",
+                "--tags",
+                "--pretty=%H %d",
+                "--decorate=full",
+            ],
+            "1700004000 +0000",
+        )
+        .stdout,
+    )
+    .to_string();
+    // Normalize object IDs to logical labels so hashes compare cleanly.
+    let normalize = |text: &str, ids: &[String]| {
+        text.replace(&ids[0], "<C1>")
+            .replace(&ids[1], "<C2>")
+            .replace(&ids[2], "<C3>")
+    };
+    assert_eq!(
+        normalize(&libra_nested, &libra_ids),
+        normalize(&git_nested, &git_ids),
+        "AC3 nested annotated tag chain --no-walk --tags --pretty='%H %d' --decorate=full must match Git"
+    );
+}
+
+// ============================================================================
+// LSD-13 (#957 / TC-1733): full Git human/relative date branches for %ah/%ch/--date=human
+// ============================================================================
+
+#[test]
+fn log_pretty_date_placeholders_and_human_date_tc1733() {
+    use std::process::Command;
+
+    use chrono::Timelike;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("libra_repo");
+    let git_repo = work.path().join("git_repo");
+    let home = work.path().join("home");
+    std::fs::create_dir_all(&repo).expect("mkdir libra repo");
+    std::fs::create_dir_all(&git_repo).expect("mkdir git repo");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+
+    // Pick a TZ whose local wall clock is safely between 04:00 and 22:59 so
+    // same-day offsets (-13m, -2h, +120s) never straddle local midnight.
+    let now_utc = chrono::Utc::now();
+    let tz_env = if (4..=22).contains(&now_utc.hour()) {
+        "UTC"
+    } else {
+        "CST-8"
+    };
+    let now = now_utc.timestamp();
+
+    assert_cli_success(&run_libra_command(&["init"], &repo), "libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "A"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "a@a"], &repo),
+        "user.email",
+    );
+
+    let run_git = |args: &[&str], author_date: &str, committer_date: &str| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&git_repo)
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("TZ", tz_env)
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@a")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@a")
+            .env("GIT_AUTHOR_DATE", author_date)
+            .env("GIT_COMMITTER_DATE", committer_date);
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    run_git(
+        &["init", "-q", "-b", "main"],
+        "1700000000 +0000",
+        "1700000000 +0000",
+    );
+
+    // Timestamps spaced cleanly away from rounding thresholds:
+    // 1. Multi-year old with single-digit day & non-UTC offset
+    // 2. Same year, outside 5-day window (6 days ago if day-of-year >= 10, else +6 days)
+    // 3. Recent 2 days ago in non-UTC offset (-0500)
+    // 4. Recent 2 hours ago (110m -> "2 hours ago", 20m margin to next threshold)
+    // 5. Recent 13 minutes ago (790s -> "13 minutes ago", 20s margin)
+    // 6. Future same-day (+120s -> "in the future")
+    let local_tz = if tz_env == "UTC" { "+0000" } else { "+0800" };
+    let same_year_other_day = if chrono::Datelike::ordinal(&now_utc) >= 10 {
+        now - 6 * 86_400
+    } else {
+        now + 6 * 86_400
+    };
+    let cases = [
+        (
+            "old-year",
+            "1599134400 +0200".to_string(),
+            "1700000000 -0330".to_string(),
+        ),
+        (
+            "same-year-far",
+            format!("{same_year_other_day} {local_tz}"),
+            format!("{same_year_other_day} +0500"),
+        ),
+        (
+            "two-days-diff-tz",
+            format!("{} -0500", now - 2 * 86_400),
+            format!("{} {local_tz}", now - 2 * 86_400),
+        ),
+        (
+            "two-hours-ago",
+            format!("{} {local_tz}", now - 110 * 60),
+            format!("{} {local_tz}", now - 110 * 60),
+        ),
+        (
+            "thirteen-min-ago",
+            format!("{} {local_tz}", now - 13 * 60 - 10),
+            format!("{} {local_tz}", now - 13 * 60 - 10),
+        ),
+        (
+            "future-same-day",
+            format!("{} {local_tz}", now + 120),
+            format!("{} {local_tz}", now + 120),
+        ),
+    ];
+
+    for (label, author_date, committer_date) in &cases {
+        std::fs::write(repo.join("f.txt"), format!("{label}\n")).expect("write libra f");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "libra add");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", label, "--no-verify"],
+                &repo,
+                &[
+                    ("TZ", tz_env),
+                    ("GIT_AUTHOR_DATE", author_date),
+                    ("GIT_COMMITTER_DATE", committer_date),
+                ],
+            ),
+            "libra commit",
+        );
+
+        std::fs::write(git_repo.join("f.txt"), format!("{label}\n")).expect("write git f");
+        run_git(&["add", "f.txt"], author_date, committer_date);
+        run_git(&["commit", "-q", "-m", label], author_date, committer_date);
+    }
+
+    let libra_log = |args: &[&str]| {
+        let out = run_libra_command_with_env(args, &repo, &[("TZ", tz_env)]);
+        assert_cli_success(&out, &format!("libra {args:?}"));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // AC1 & AC2: fixed placeholders %as/%cs/%ai/%ci/%ah/%ch ignore --date=raw and match Git byte-for-byte.
+    let fixed_fmt = "--format=%s|%as|%cs|%ai|%ci|%ah|%ch";
+    let libra_fixed = libra_log(&["log", "--date=raw", fixed_fmt]);
+    let git_fixed = run_git(
+        &["log", "--date=raw", fixed_fmt],
+        "1700000000 +0000",
+        "1700000000 +0000",
+    );
+    assert_eq!(
+        libra_fixed, git_fixed,
+        "AC1/AC2 fixed date tokens under --date=raw must match Git"
+    );
+    assert!(
+        libra_fixed.contains("thirteen-min-ago|") && libra_fixed.contains("|13 minutes ago|"),
+        "expected relative '13 minutes ago' branch in %ah/%ch: {libra_fixed}"
+    );
+    assert!(
+        libra_fixed.contains("two-hours-ago|") && libra_fixed.contains("|2 hours ago|"),
+        "expected relative '2 hours ago' branch in %ah/%ch: {libra_fixed}"
+    );
+    assert!(
+        libra_fixed.contains("future-same-day|") && libra_fixed.contains("|in the future|"),
+        "expected 'in the future' branch in %ah/%ch: {libra_fixed}"
+    );
+    assert!(
+        libra_fixed.contains("Sep 3 2020"),
+        "expected unpadded single-digit day 'Sep 3 2020': {libra_fixed}"
+    );
+
+    // AC2: %ad/%cd honor --date=short|iso|human and match Git byte-for-byte.
+    for mode in ["short", "iso", "human"] {
+        let date_flag = format!("--date={mode}");
+        let libra_out = libra_log(&["log", &date_flag, "--format=%s|%ad|%cd"]);
+        let git_out = run_git(
+            &["log", &date_flag, "--format=%s|%ad|%cd"],
+            "1700000000 +0000",
+            "1700000000 +0000",
+        );
+        assert_eq!(
+            libra_out, git_out,
+            "AC2 %ad/%cd with {date_flag} must match Git"
+        );
+    }
+
+    // AC2: --pretty=reference matches tformat:%h (%s, %as) (t4205#106).
+    let ref_out = libra_log(&["log", "--pretty=reference"]);
+    let tfmt_out = libra_log(&["log", "--pretty=tformat:%h (%s, %as)"]);
+    assert_eq!(ref_out, tfmt_out, "AC2 --pretty=reference parity");
+}
+
+// ============================================================================
+// LSD-17 (#962 / TC-1737): --follow/--no-follow last-one-wins & exit-128
+// ============================================================================
+
+#[test]
+fn log_follow_no_follow_last_wins_and_exit_128_tc1737() {
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "t"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], &repo),
+        "user.email",
+    );
+
+    std::fs::write(repo.join("a.c"), "int main() {\n  return 0;\n}\n").expect("write a.c");
+    assert_cli_success(&run_libra_command(&["add", "a.c"], &repo), "add a.c");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["mv", "a.c", "b.c"], &repo),
+        "mv a.c b.c",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
+        "commit c2",
+    );
+    std::fs::write(repo.join("b.c"), "int main() {\n  return 1;\n}\n").expect("edit b.c");
+    assert_cli_success(&run_libra_command(&["add", "b.c"], &repo), "add b.c");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], &repo),
+        "commit c3",
+    );
+
+    let out = |args: &[&str]| {
+        let res = run_libra_command(args, &repo);
+        assert_cli_success(&res, &format!("libra {args:?}"));
+        String::from_utf8_lossy(&res.stdout).to_string()
+    };
+
+    // AC1: --follow --no-follow cancels --follow (stops at rename commit c2).
+    assert_eq!(
+        out(&["log", "--follow", "--no-follow", "--format=%s", "--", "b.c"]),
+        "c3\nc2\n",
+        "AC1 --follow --no-follow must stop at rename"
+    );
+    // AC1: --follow --no-follow with zero pathspecs succeeds (no clap conflict, no pathspec error).
+    assert_eq!(
+        out(&["log", "--follow", "--no-follow", "--format=%s"]),
+        "c3\nc2\nc1\n",
+        "AC1 --follow --no-follow with no pathspec must succeed"
+    );
+    // AC1: --no-follow --follow re-enables rename following across c1.
+    assert_eq!(
+        out(&["log", "--no-follow", "--follow", "--format=%s", "--", "b.c"]),
+        "c3\nc2\nc1\n",
+        "AC1 --no-follow --follow must follow across rename"
+    );
+
+    // AC2: --follow with 0 paths, 2 paths, or -L exits 128 with Git wording.
+    for bad in [
+        vec!["log", "--follow"],
+        vec!["log", "--follow", "--", "a.c", "b.c"],
+        vec!["log", "-L1,1:b.c", "--follow"],
+        vec!["log", "--follow", "-L1,1:b.c"],
+        vec!["log", "--no-follow", "--follow"],
+    ] {
+        let res = run_libra_command(&bad, &repo);
+        assert_eq!(
+            res.status.code(),
+            Some(128),
+            "AC2 {bad:?} must exit 128: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("fatal: --follow requires exactly one pathspec"),
+            "AC2 {bad:?} stderr: {stderr}"
+        );
+    }
+
+    // AC3: log.follow=true enables following, overridden by --no-follow; deprecated --follow=<FILE> works.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "log.follow", "true"], &repo),
+        "set log.follow=true",
+    );
+    assert_eq!(
+        out(&["log", "--format=%s", "--", "b.c"]),
+        "c3\nc2\nc1\n",
+        "AC3 log.follow=true follows renames"
+    );
+    assert_eq!(
+        out(&["log", "--no-follow", "--format=%s", "--", "b.c"]),
+        "c3\nc2\n",
+        "AC3 --no-follow overrides log.follow=true"
+    );
+    assert_eq!(
+        out(&["log", "--follow=b.c", "--format=%s"]),
+        "c3\nc2\nc1\n",
+        "AC3 deprecated --follow=<FILE> still works"
+    );
+}
+
+// ============================================================================
+// LSD-18 (#963 / TC-1745): --output=<file> interaction with -q/--quiet
+// ============================================================================
+
+#[test]
+fn log_output_with_quiet_matches_git_tc1745() {
+    use std::process::Command;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("libra_repo");
+    let git_repo = work.path().join("git_repo");
+    let home = work.path().join("home");
+    std::fs::create_dir_all(&repo).expect("mkdir libra repo");
+    std::fs::create_dir_all(&git_repo).expect("mkdir git repo");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+
+    assert_cli_success(&run_libra_command(&["init"], &repo), "libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "A"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "a@a"], &repo),
+        "user.email",
+    );
+
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&git_repo)
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@a")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@a")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000");
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    git(&["init", "-q", "-b", "main"]);
+
+    let v1 = "int main() {\n    return 0;\n}\n";
+    let v2 = "int main() {\n    return 1;\n}\n";
+    for (content, msg) in [(v1, "init"), (v2, "edit")] {
+        std::fs::write(repo.join("b.c"), content).expect("write libra b.c");
+        assert_cli_success(&run_libra_command(&["add", "b.c"], &repo), "libra add");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", msg, "--no-verify"],
+                &repo,
+                &[
+                    ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+                    ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+                ],
+            ),
+            "libra commit",
+        );
+
+        std::fs::write(git_repo.join("b.c"), content).expect("write git b.c");
+        git(&["add", "b.c"]);
+        git(&["commit", "-q", "-m", msg]);
+    }
+
+    // AC1: -q --output=out.txt and --quiet --output=out.txt write headers only and empty stdout.
+    std::fs::write(repo.join("out.txt"), "stale content\n").expect("seed out.txt");
+    let q_out = run_libra_command(&["log", "-q", "--format=%s", "--output=out.txt"], &repo);
+    assert_cli_success(&q_out, "libra log -q --output=out.txt");
+    assert!(q_out.stdout.is_empty(), "AC1 stdout must be empty");
+
+    let git_q = git(&["log", "-q", "--format=%s", "--output=out.txt"]);
+    assert!(git_q.stdout.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("out.txt")).expect("read libra out.txt"),
+        std::fs::read_to_string(git_repo.join("out.txt")).expect("read git out.txt"),
+        "AC1 log -q --output must match Git"
+    );
+
+    let quiet_out = run_libra_command(
+        &["log", "--quiet", "--format=%s", "--output=out_quiet.txt"],
+        &repo,
+    );
+    assert_cli_success(&quiet_out, "libra log --quiet --output=out_quiet.txt");
+    assert!(quiet_out.stdout.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("out_quiet.txt")).expect("read out_quiet.txt"),
+        "edit\ninit\n"
+    );
+
+    // AC1: -p -q --output=out_pq.txt suppresses patch output and writes commit headers only.
+    let pq_out = run_libra_command(
+        &["log", "-p", "-q", "--format=%s", "--output=out_pq.txt"],
+        &repo,
+    );
+    assert_cli_success(&pq_out, "libra log -p -q --output=out_pq.txt");
+    assert!(pq_out.stdout.is_empty());
+    let pq_content = std::fs::read_to_string(repo.join("out_pq.txt")).expect("read out_pq.txt");
+    assert_eq!(pq_content, "edit\ninit\n", "AC1 -p -q must suppress patch");
+
+    // Step 2: -q -p --output=out_qp.txt allows later -p to re-enable patch.
+    let qp_out = run_libra_command(
+        &["log", "-q", "-p", "--format=%s", "--output=out_qp.txt"],
+        &repo,
+    );
+    assert_cli_success(&qp_out, "libra log -q -p --output=out_qp.txt");
+    assert!(qp_out.stdout.is_empty());
+    let qp_content = std::fs::read_to_string(repo.join("out_qp.txt")).expect("read out_qp.txt");
+    assert!(
+        qp_content.contains("diff --git a/b.c b/b.c"),
+        "later -p after -q should emit patch: {qp_content}"
+    );
+
+    // AC2: invalid targets fail with the same LBR-IO-002 diagnostic under -q.
+    let bad_dir = run_libra_command(&["log", "-q", "--output=nonexistent/dir/out.txt"], &repo);
+    assert!(!bad_dir.status.success(), "AC2 unwritable parent must fail");
+    assert!(
+        String::from_utf8_lossy(&bad_dir.stderr).contains("LBR-IO-002"),
+        "AC2 unwritable parent code: {}",
+        String::from_utf8_lossy(&bad_dir.stderr)
+    );
+
+    let bad_meta = run_libra_command(&["log", "-q", "--output=.libra/out.txt"], &repo);
+    assert!(!bad_meta.status.success(), "AC2 .libra target must fail");
+    assert!(
+        String::from_utf8_lossy(&bad_meta.stderr).contains("LBR-IO-002"),
+        "AC2 .libra target code: {}",
+        String::from_utf8_lossy(&bad_meta.stderr)
+    );
+
+    std::fs::create_dir_all(repo.join("sub_dir")).expect("mkdir sub_dir");
+    let bad_is_dir = run_libra_command(&["log", "-q", "--output=sub_dir"], &repo);
+    assert!(
+        !bad_is_dir.status.success(),
+        "AC2 directory target must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_is_dir.stderr).contains("LBR-IO-002"),
+        "AC2 directory target code: {}",
+        String::from_utf8_lossy(&bad_is_dir.stderr)
+    );
+
+    // AC3: root global `libra --quiet log` without --output remains silent.
+    let global_quiet = run_libra_command(&["--quiet", "log", "--format=%s"], &repo);
+    assert_cli_success(&global_quiet, "libra --quiet log");
+    assert!(
+        global_quiet.stdout.is_empty(),
+        "AC3 root --quiet log without --output must keep stdout empty"
+    );
+
+    // AC4: log --output=line.log -L :main:b.c writes line-log output with empty stdout.
+    let line_out = run_libra_command(
+        &["log", "--output=line.log", "-L", ":main:b.c", "--format=%s"],
+        &repo,
+    );
+    assert_cli_success(&line_out, "libra log --output=line.log -L :main:b.c");
+    assert!(line_out.stdout.is_empty(), "AC4 stdout must be empty");
+    let line_content = std::fs::read_to_string(repo.join("line.log")).expect("read line.log");
+    assert!(
+        line_content.contains("edit")
+            && line_content.contains("diff --git a/b.c b/b.c")
+            && line_content.contains("+    return 1;"),
+        "AC4 line-log file contents: {line_content}"
+    );
+}
+
+// ============================================================================
+// LSD-20 (#965 / TC-1760): --since/--after & --until/--before last-one-wins + -L
+// ============================================================================
+
+#[test]
+fn log_since_after_until_before_last_wins_and_line_log_tc1760() {
+    use std::process::Command;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("libra_repo");
+    let git_repo = work.path().join("git_repo");
+    let home = work.path().join("home");
+    std::fs::create_dir_all(&repo).expect("mkdir libra repo");
+    std::fs::create_dir_all(&git_repo).expect("mkdir git repo");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+
+    assert_cli_success(&run_libra_command(&["init"], &repo), "libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "A"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "a@a"], &repo),
+        "user.email",
+    );
+
+    let git = |args: &[&str], ts: &str| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&git_repo)
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@a")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@a")
+            .env("GIT_AUTHOR_DATE", ts)
+            .env("GIT_COMMITTER_DATE", ts);
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    git(&["init", "-q", "-b", "main"], "1700000000 +0000");
+
+    let commits = [
+        (
+            "c1",
+            "1700000000 +0000",
+            "int func1() {\n    return 1;\n}\n\nint func2() {\n    return 10;\n}\n",
+        ),
+        (
+            "c2",
+            "1700003600 +0000",
+            "int func1() {\n    return 1;\n}\n\nint func2() {\n    return 20;\n}\n",
+        ),
+        (
+            "c3",
+            "1700007200 +0000",
+            "int func1() {\n    return 2;\n}\n\nint func2() {\n    return 30;\n}\n",
+        ),
+    ];
+
+    for (msg, ts, body) in commits {
+        std::fs::write(repo.join("file.c"), body).expect("write libra file.c");
+        assert_cli_success(&run_libra_command(&["add", "file.c"], &repo), "libra add");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", msg, "--no-verify"],
+                &repo,
+                &[("GIT_AUTHOR_DATE", ts), ("GIT_COMMITTER_DATE", ts)],
+            ),
+            "libra commit",
+        );
+
+        std::fs::write(git_repo.join("file.c"), body).expect("write git file.c");
+        git(&["add", "file.c"], ts);
+        git(&["commit", "-q", "-m", msg], ts);
+    }
+
+    let libra_out = |args: &[&str]| {
+        let out = run_libra_command(args, &repo);
+        assert_cli_success(&out, &format!("libra {args:?}"));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // AC1: combining --since/--after and --until/--before resolves last-one-wins matching Git.
+    for args in [
+        vec![
+            "log",
+            "--format=%s",
+            "--since=1700003600",
+            "--after=1700000000",
+        ],
+        vec![
+            "log",
+            "--format=%s",
+            "--after=1700000000",
+            "--since=1700003600",
+        ],
+        vec![
+            "log",
+            "--format=%s",
+            "--until=1700000000",
+            "--before=1700003600",
+        ],
+        vec![
+            "log",
+            "--format=%s",
+            "--before=1700003600",
+            "--until=1700000000",
+        ],
+        vec!["log", "--format=%s", "--before=1700003600 +0500"],
+        vec!["log", "--format=%s", "--before=@1700003600"],
+        vec![
+            "log",
+            "--format=%s",
+            "--before=Tue, 14 Nov 2023 23:13:20 +0000",
+        ],
+    ] {
+        assert_eq!(
+            libra_out(&args),
+            git(&args, "1700007200 +0000"),
+            "AC1 {args:?} must match Git"
+        );
+    }
+
+    // AC2: invalid dates on all four spellings fail with 'invalid date format'.
+    for flag in [
+        "--since=not-a-date",
+        "--after=not-a-date",
+        "--until=not-a-date",
+        "--before=not-a-date",
+    ] {
+        let res = run_libra_command(&["log", flag], &repo);
+        assert_eq!(res.status.code(), Some(129), "AC2 {flag} exit code");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("invalid date format"),
+            "AC2 {flag} stderr must contain 'invalid date format': {stderr}"
+        );
+    }
+
+    // AC3: -L:func2:file.c --before=<ts> --no-patch --format=%h (TC-1760 / t4211#54).
+    let libra_line_before = libra_out(&[
+        "log",
+        "--format=%s",
+        "--no-patch",
+        "-L:func2:file.c",
+        "--before=1700003600",
+    ]);
+    let git_line_before = git(
+        &[
+            "log",
+            "--format=%s",
+            "--no-patch",
+            "-L:func2:file.c",
+            "--before=1700003600",
+        ],
+        "1700007200 +0000",
+    );
+    assert_eq!(
+        libra_line_before, git_line_before,
+        "AC3 -L:func2:file.c --before=<ts> must match Git"
+    );
+    let libra_short_hashes = libra_out(&[
+        "log",
+        "--format=%h",
+        "--no-patch",
+        "-L:func2:file.c",
+        "--before=1700003600",
+    ]);
+    assert_eq!(
+        libra_short_hashes.lines().count(),
+        2,
+        "AC3 expected 2 abbreviated hashes for c2 and c1: {libra_short_hashes}"
+    );
+}
+
+/// Wave AB Codex Round 1 P1: a symlinked parent pointing into `.libra/` must
+/// not bypass the metadata-directory guard in `log --output=<path>`.
+#[cfg(unix)]
+#[test]
+fn log_output_rejects_symlinked_parent_pointing_into_metadata_dir() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Log Guard"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "log@example.com"], p),
+        "user.email",
+    );
+    fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit initial",
+    );
+
+    std::os::unix::fs::symlink(".libra", p.join("alias")).expect("symlink alias -> .libra");
+    let index_path = p.join(".libra/index");
+    let index_before = fs::read(&index_path).expect("read .libra/index before");
+
+    // 1. Existing single-link metadata file via symlinked parent must fail without truncation.
+    let existing = run_libra_command(&["log", "-q", "--output=alias/index"], p);
+    assert!(
+        !existing.status.success(),
+        "log --output=alias/index must fail closed"
+    );
+    let existing_err = String::from_utf8_lossy(&existing.stderr);
+    assert!(
+        existing_err.contains("LBR-IO-002") && existing_err.contains("metadata directory"),
+        "expected metadata guard error for alias/index: {existing_err}"
+    );
+    assert_eq!(
+        fs::read(&index_path).expect("read .libra/index after"),
+        index_before,
+        ".libra/index must not be truncated"
+    );
+
+    // 2. Non-existent file beneath symlinked parent must fail without creating it.
+    let created = run_libra_command(&["log", "--output=alias/new-file.log"], p);
+    assert!(
+        !created.status.success(),
+        "log --output=alias/new-file.log must fail closed"
+    );
+    let created_err = String::from_utf8_lossy(&created.stderr);
+    assert!(
+        created_err.contains("LBR-IO-002") && created_err.contains("metadata directory"),
+        "expected metadata guard error for alias/new-file.log: {created_err}"
+    );
+    assert!(
+        !p.join(".libra/new-file.log").exists(),
+        ".libra/new-file.log must not be created"
+    );
+}
+
+/// Wave AB Codex Round 2 P1: `inode_reachable_from` must follow symlinked
+/// directories inside `.libra/` (with cycle safety) and fail closed whenever
+/// metadata directory traversal encounters an unreadable entry.
+#[cfg(unix)]
+#[test]
+fn log_output_inode_guard_follows_symlinked_metadata_dirs_and_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Log Guard"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "log@example.com"], p),
+        "user.email",
+    );
+    fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit initial",
+    );
+
+    // 1. Symlinked directory inside `.libra/` (plus a self-cycle to verify
+    //    termination) pointing to an external directory containing a file
+    //    hard-linked to the `--output` target must refuse without truncation.
+    let ext_dir = tempdir().expect("external dir");
+    let protected_file = ext_dir.path().join("protected.dat");
+    fs::write(&protected_file, "keep-me-intact\n").expect("write protected.dat");
+    let hardlink_out = p.join("outside-hardlink.log");
+    fs::hard_link(&protected_file, &hardlink_out).expect("hard_link protected.dat");
+    std::os::unix::fs::symlink(ext_dir.path(), p.join(".libra/ext-link"))
+        .expect("symlink .libra/ext-link");
+    std::os::unix::fs::symlink(p.join(".libra"), p.join(".libra/self-cycle"))
+        .expect("symlink .libra/self-cycle");
+
+    let symdir_res = run_libra_command(&["log", "-q", "--output=outside-hardlink.log"], p);
+    assert!(
+        !symdir_res.status.success(),
+        "log --output targeting hardlink reachable through symlinked dir in .libra must fail"
+    );
+    assert_eq!(
+        fs::read_to_string(&protected_file).expect("read protected.dat after"),
+        "keep-me-intact\n",
+        "protected file must not be truncated"
+    );
+
+    // Remove the symlinked dir so a clean normal output works when metadata is readable.
+    fs::remove_file(p.join(".libra/ext-link")).expect("remove ext-link");
+    fs::remove_file(p.join(".libra/self-cycle")).expect("remove self-cycle");
+
+    // 2. Unreadable directory inside `.libra/`:
+    //    - A normal single-link `--output` file does not need a `.libra/` scan
+    //      and succeeds cleanly in O(1).
+    //    - A hard-linked (`nlink > 1`) `--output` file triggers the bounded
+    //      metadata scan and fails closed without truncating.
+    let single_link_file = p.join("single-link-out.log");
+    fs::write(&single_link_file, "stale-single\n").expect("write single-link-out.log");
+    let hardlinked_file = p.join("existing-out.log");
+    fs::write(&hardlinked_file, "original-bytes\n").expect("write existing-out.log");
+    fs::hard_link(&hardlinked_file, p.join("existing-out-twin.log"))
+        .expect("hard_link existing-out.log");
+    let unreadable = p.join(".libra/unreadable-subdir");
+    fs::create_dir(&unreadable).expect("mkdir unreadable-subdir");
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+    // Only enforce when the OS actually denies reads (e.g. non-root user).
+    let read_blocked = fs::read_dir(&unreadable).is_err();
+    if read_blocked {
+        let single_res =
+            run_libra_command(&["log", "--oneline", "--output=single-link-out.log"], p);
+        let unreadable_res = run_libra_command(&["log", "-q", "--output=existing-out.log"], p);
+        // Restore permissions before assertions so TempDir cleanup always succeeds.
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755));
+        assert_cli_success(
+            &single_res,
+            "single-link --output must not scan .libra/ or fail on unrelated unreadable dirs",
+        );
+        assert!(
+            fs::read_to_string(&single_link_file)
+                .expect("read single-link-out.log")
+                .contains("initial"),
+            "single-link --output should have written commit log"
+        );
+        assert!(
+            !unreadable_res.status.success(),
+            "incomplete metadata inode scan for hard-linked target must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&unreadable_res.stderr);
+        assert!(
+            stderr.contains("LBR-IO-002") && stderr.contains("aliases repository metadata"),
+            "expected fail-closed inode scan diagnostic: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&hardlinked_file).expect("read existing-out.log after"),
+            "original-bytes\n",
+            "existing hard-linked output file must not be truncated when inode scan fails"
+        );
+    } else {
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755));
+    }
 }

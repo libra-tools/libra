@@ -2882,3 +2882,180 @@ fn color_moved_with_word_diff() {
         "last-one-wins --no-color-moved --color-moved should color moved lines: {reenabled_text:?}"
     );
 }
+
+// ============================================================================
+// SAA-07 (#731 / DEFER-SA-15): show format matrix parity on normal & empty commits
+// ============================================================================
+
+#[test]
+fn show_defer_sa15_format_matrix_matches_git() {
+    use std::process::Command;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let libra_repo = work.path().join("libra_repo");
+    let git_repo = work.path().join("git_repo");
+    let home = work.path().join("home");
+    fs::create_dir_all(&libra_repo).expect("mkdir libra repo");
+    fs::create_dir_all(&git_repo).expect("mkdir git repo");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    let fixed_date = "1700000000 +0000";
+
+    // Build identical histories with a non-empty commit (`main`) and an
+    // `--empty=keep` empty cherry-pick commit (`HEAD` on detached `fork^0`).
+    super::init_repo_via_cli(&libra_repo);
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "A"], &libra_repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "a@a"], &libra_repo),
+        "user.email",
+    );
+    let libra_commit = |msg: &str| {
+        assert_cli_success(
+            &super::run_libra_command_with_env(
+                &["commit", "-m", msg, "--no-verify"],
+                &libra_repo,
+                &[
+                    ("GIT_AUTHOR_DATE", fixed_date),
+                    ("GIT_COMMITTER_DATE", fixed_date),
+                ],
+            ),
+            msg,
+        );
+    };
+    fs::write(libra_repo.join("a.txt"), "base\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &libra_repo), "add a");
+    libra_commit("base");
+    fs::write(libra_repo.join("a.txt"), "changed\n").expect("write changed");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], &libra_repo),
+        "add changed",
+    );
+    libra_commit("main change");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "fork", "HEAD~1"], &libra_repo),
+        "switch fork",
+    );
+    fs::write(libra_repo.join("a.txt"), "changed\n").expect("write fork");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], &libra_repo),
+        "add fork",
+    );
+    libra_commit("fork change");
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "fork"], &libra_repo),
+        "detach fork",
+    );
+    assert_cli_success(
+        &super::run_libra_command_with_env(
+            &["cherry-pick", "--empty=keep", "main"],
+            &libra_repo,
+            &[
+                ("GIT_AUTHOR_DATE", fixed_date),
+                ("GIT_COMMITTER_DATE", fixed_date),
+            ],
+        ),
+        "libra cherry-pick --empty=keep main",
+    );
+
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&git_repo)
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@a")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@a")
+            .env("GIT_AUTHOR_DATE", fixed_date)
+            .env("GIT_COMMITTER_DATE", fixed_date);
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    git(&["init", "-q", "-b", "main", "."]);
+    fs::write(git_repo.join("a.txt"), "base\n").expect("write git a");
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "base"]);
+    fs::write(git_repo.join("a.txt"), "changed\n").expect("write git changed");
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "main change"]);
+    git(&["checkout", "-q", "-b", "fork", "HEAD~1"]);
+    fs::write(git_repo.join("a.txt"), "changed\n").expect("write git fork");
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "fork change"]);
+    git(&["checkout", "-q", "fork^0"]);
+    git(&["cherry-pick", "--empty=keep", "main"]);
+
+    let rev_oid = |is_libra: bool, rev: &str| {
+        if is_libra {
+            let out = run_libra_command(&["rev-parse", rev], &libra_repo);
+            assert_cli_success(&out, "libra rev-parse");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            String::from_utf8_lossy(&git(&["rev-parse", rev]).stdout)
+                .trim()
+                .to_string()
+        }
+    };
+    let libra_main = rev_oid(true, "main");
+    let libra_head = rev_oid(true, "HEAD");
+    let git_main = rev_oid(false, "main");
+    let git_head = rev_oid(false, "HEAD");
+
+    let normalize_oids = |bytes: &[u8], full_main: &str, full_head: &str| {
+        String::from_utf8_lossy(bytes)
+            .replace(full_main, "<MAIN>")
+            .replace(&full_main[..7], "<MAIN7>")
+            .replace(full_head, "<HEAD>")
+            .replace(&full_head[..7], "<HEAD7>")
+    };
+
+    // Byte-for-byte DEFER-SA-15 format matrix across both normal (`main`) and empty (`HEAD`) commits.
+    for (rev, label) in [("main", "non-empty"), ("HEAD", "empty")] {
+        for show_args in [
+            vec!["show", "--no-patch", "--pretty=format:%B", rev],
+            vec!["show", "--no-patch", "--pretty=tformat:%B", rev],
+            vec!["show", "--no-patch", "--format=%B", rev],
+            vec!["show", "--no-patch", "--pretty=medium", rev],
+            vec!["show", "--no-patch", "--oneline", rev],
+            vec!["show", "--pretty=format:%B", "--stat", rev],
+            vec!["show", "--pretty=format:%B", rev],
+            vec!["show", "--pretty=tformat:%B", rev],
+            vec!["show", "--format=%B", rev],
+            vec!["show", "--pretty=format:%s", "--stat", rev],
+            vec!["show", "--pretty=format:%s", rev],
+            vec!["show", "--pretty=medium", rev],
+        ] {
+            let mut libra_argv = vec!["--color=never"];
+            libra_argv.extend_from_slice(&show_args);
+            let l_out = run_libra_command(&libra_argv, &libra_repo);
+            assert_cli_success(&l_out, &format!("libra {label} {show_args:?}"));
+            let g_out = git(&show_args);
+            assert_eq!(
+                normalize_oids(&l_out.stdout, &libra_main, &libra_head),
+                normalize_oids(&g_out.stdout, &git_main, &git_head),
+                "DEFER-SA-15 {label} {show_args:?} must match Git byte-for-byte"
+            );
+        }
+    }
+
+    // Empty commit `--oneline` (no diff block) also matches Git byte-for-byte.
+    let l_oneline_empty =
+        run_libra_command(&["--color=never", "show", "--oneline", "HEAD"], &libra_repo);
+    assert_cli_success(&l_oneline_empty, "libra show --oneline HEAD");
+    let g_oneline_empty = git(&["show", "--oneline", "HEAD"]);
+    assert_eq!(
+        normalize_oids(&l_oneline_empty.stdout, &libra_main, &libra_head),
+        normalize_oids(&g_oneline_empty.stdout, &git_main, &git_head),
+        "DEFER-SA-15 empty --oneline must match Git byte-for-byte"
+    );
+}

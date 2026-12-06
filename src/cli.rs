@@ -1016,9 +1016,10 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     no_pager: bool,
 
-    /// When to use terminal colors. `--color` without a value means `always`
-    /// (Git's `--color[=<when>]`); the `=` is required when a value is given so
-    /// `libra --color <subcommand>` never swallows the subcommand.
+    /// When to use terminal colors (default: auto). `--color` without a value
+    /// means `always` (Git's `--color[=<when>]`); the `=` is required when a
+    /// value is given so `libra --color <subcommand>` never swallows the
+    /// subcommand.
     /// Also respects the NO_COLOR environment variable (see <https://no-color.org>).
     #[arg(
         long,
@@ -1027,10 +1028,9 @@ pub(crate) struct Cli {
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = "always",
-        default_value = "auto",
         value_parser = ["auto", "never", "always"],
     )]
-    color: String,
+    color: Option<String>,
 
     /// Disable terminal colors.
     /// Equivalent to --color=never and takes precedence over --color.
@@ -5145,15 +5145,17 @@ async fn repair_pending_object_index_updates_before_command(
         ))
         .with_stable_code(utils::error::StableErrorCode::IoWriteFailed)
         .with_hint("rerun the command until the bounded repair queue is empty; if it does not shrink, inspect the repository database and repair-marker directory.")),
-        // Only warn when this preflight made forward progress. A no-progress
-        // remaining queue is retried by the next command; warning on silent
-        // status exits (e.g. grep exit 1) would corrupt Git-compatible stderr.
+        // Non-cloud repository commands do not pollute exit-0 stderr with
+        // object-index repair drain notices; route them to debug tracing while
+        // keeping `require_complete == true` (`cloud` / `agent clean`) fail-closed.
         Ok(Some(outcome)) if outcome.remaining && outcome.repaired > 0 => {
-            utils::error::emit_warning(format_repair_pending_warning(
-                RepairPendingWarning::Partial {
+            tracing::debug!(
+                repaired = outcome.repaired,
+                "{}",
+                format_repair_pending_warning(RepairPendingWarning::Partial {
                     repaired: outcome.repaired,
-                },
-            ));
+                })
+            );
             Ok(())
         }
         Ok(Some(outcome)) if outcome.remaining => {
@@ -5170,9 +5172,10 @@ async fn repair_pending_object_index_updates_before_command(
         .with_stable_code(utils::error::StableErrorCode::IoWriteFailed)
         .with_hint("resolve the repository database or repair-marker error, then rerun the command.")),
         Err(error) => {
-            utils::error::emit_warning(format_repair_pending_warning(
-                RepairPendingWarning::Failed { error: &error },
-            ));
+            tracing::debug!(
+                "{}",
+                format_repair_pending_warning(RepairPendingWarning::Failed { error: &error })
+            );
             Ok(())
         }
     }
@@ -7174,10 +7177,11 @@ async fn parse_async_scoped_inner(
         }
         if is_agent_hook_entry {
             apply_global_runtime_flags(&args)?;
+            let color_explicit = args.no_color || args.color.is_some();
             let color = if args.no_color {
                 "never"
             } else {
-                args.color.as_str()
+                args.color.as_deref().unwrap_or("auto")
             };
             let output = OutputConfig::resolve(
                 args.json.as_deref(),
@@ -7189,6 +7193,7 @@ async fn parse_async_scoped_inner(
                 &args.progress,
             );
             output.apply_color_override();
+            utils::output::set_explicit_color(color_explicit);
             utils::output::set_structured_output(output.is_json());
             return match args.command {
                 Commands::Hooks(cmd_args) => {
@@ -7389,10 +7394,11 @@ async fn parse_async_scoped_inner(
             _ => None,
         };
         // Resolve global output flags into a single config before dispatching.
+        let color_explicit = args.no_color || args.color.is_some();
         let color = if args.no_color {
             "never"
         } else {
-            args.color.as_str()
+            args.color.as_deref().unwrap_or("auto")
         };
         let effective_quiet = if let Commands::Am(ref am_args) = args.command {
             resolve_am_quiet_from_argv(args.quiet, args.machine, am_args.no_quiet, &argv)?
@@ -7409,6 +7415,7 @@ async fn parse_async_scoped_inner(
             &args.progress,
         );
         output.apply_color_override();
+        utils::output::set_explicit_color(color_explicit);
         // Warnings raised from here on (including repository preflight, which
         // runs before the command itself) are delivered through the structured
         // envelope when one is being rendered, instead of onto stderr.
@@ -7777,6 +7784,7 @@ async fn parse_async_scoped_inner(
                         cmd_args,
                         &output,
                         grep_resolution.is_grep.then_some(&grep_resolution),
+                        color_explicit,
                     )
                     .await?
                 }
@@ -9215,6 +9223,111 @@ mod tests {
             "failure replay warning must not mention cloud: {msg}"
         );
         assert!(msg.contains(OBJECT_INDEX_REPAIR_NEXT_STEP));
+    }
+
+    mod object_index_repair {
+        use super::*;
+
+        /// GII-15 AC4 / GIC-12 AC3: with 10 replayable markers (> page cap 3),
+        /// non-cloud preflight replays one bounded page silently (zero stderr
+        /// warnings), while `Commands::Cloud` (`require_complete == true`) still
+        /// fails closed with `LBR-IO-002`.
+        #[tokio::test]
+        async fn pending_backlog_keeps_cloud_fail_closed() {
+            let cli = Cli::try_parse_from(["libra", "cloud", "sync"]).expect("parse cloud sync");
+            assert!(
+                command_requires_complete_object_index(&cli.command),
+                "Commands::Cloud must require complete object-index repair"
+            );
+
+            let storage = tempfile::tempdir().expect("create storage dir");
+            let db_path = storage.path().join(crate::utils::util::DATABASE);
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let db_conn = db::create_database(
+                    db_path
+                        .to_str()
+                        .expect("temporary database path should be UTF-8"),
+                )
+                .await
+                .expect("create sqlite database");
+                ConfigKv::set_with_conn(&db_conn, "libra.repoid", "cli-backlog-repo", false)
+                    .await
+                    .expect("set repo id");
+                ConfigKv::set_with_conn(&db_conn, "core.objectformat", "sha1", false)
+                    .await
+                    .expect("set objectformat");
+                db_conn.close().await.expect("close sqlite database");
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                crate::storage::runtime::init_redb_repository_storage(storage.path())
+                    .await
+                    .expect("init redb repository storage");
+                let store =
+                    crate::storage::runtime::open_repo_config_store_read_write(storage.path())
+                        .await
+                        .expect("open redb repo config store");
+                ConfigKv::set_with_store(store.as_ref(), "libra.repoid", "cli-backlog-repo", false)
+                    .await
+                    .expect("set repo id");
+                ConfigKv::set_with_store(store.as_ref(), "core.objectformat", "sha1", false)
+                    .await
+                    .expect("set objectformat");
+                drop(store);
+            }
+
+            let marker_dir = storage.path().join("object-index-repair");
+            std::fs::create_dir_all(&marker_dir).expect("create marker dir");
+            for idx in 1u32..=10 {
+                let oid = format!("{idx:040x}");
+                let marker = serde_json::json!({
+                    "schema_version": 1,
+                    "o_id": oid,
+                    "o_type": "blob",
+                    "o_size": 4,
+                });
+                let path = marker_dir.join(format!("{oid}.blob.json"));
+                std::fs::write(
+                    &path,
+                    serde_json::to_vec(&marker).expect("serialize marker"),
+                )
+                .expect("write marker");
+            }
+
+            let _cap =
+                crate::utils::client_storage::install_test_object_index_page_cap(&db_path, 3);
+
+            // Non-cloud command preflight (`require_complete = false`): replays 3 markers
+            // and succeeds without recording any stderr warning.
+            let warnings_before = crate::utils::output::pending_warning_messages().len();
+            repair_pending_object_index_updates_before_command(storage.path(), false)
+                .await
+                .expect("non-cloud bounded preflight must succeed");
+            assert_eq!(
+                crate::utils::output::pending_warning_messages().len(),
+                warnings_before,
+                "non-cloud preflight partial replay must not emit warnings"
+            );
+
+            // Cloud command preflight (`require_complete = true`): 7 markers remain (> cap 3),
+            // so preflight must fail closed with LBR-IO-002.
+            let err = repair_pending_object_index_updates_before_command(storage.path(), true)
+                .await
+                .expect_err("cloud preflight must fail closed when backlog exceeds one page");
+            assert_eq!(
+                err.stable_code(),
+                crate::utils::error::StableErrorCode::IoWriteFailed,
+                "expected LBR-IO-002, got: {err}"
+            );
+            assert!(
+                err.message().contains(
+                    "cannot run this operation while durable local object-index repair is pending"
+                ),
+                "unexpected cloud preflight error message: {}",
+                err.message()
+            );
+        }
     }
 
     #[test]

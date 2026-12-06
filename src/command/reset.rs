@@ -1873,32 +1873,74 @@ fn validate_guarded_relative_path(path: &Path) -> Result<(), ResetError> {
     Ok(())
 }
 
-/// Return the first existing non-directory or symlink ancestor without ever
-/// following it. A missing ancestor is safe: guarded writes may create it.
-fn blocking_worktree_ancestor(relative_path: &Path) -> Result<Option<PathBuf>, ResetError> {
+/// Return the worktree-relative path of the first existing non-directory or
+/// symlink ancestor beneath `workdir` without ever following symlinks.
+/// A missing ancestor is safe: writes may create it.
+fn blocking_worktree_ancestor_rel(
+    workdir: &Path,
+    relative_path: &Path,
+) -> Result<Option<PathBuf>, ResetError> {
     validate_guarded_relative_path(relative_path)?;
-    let mut cursor = util::working_dir();
+    let mut abs_cursor = workdir.to_path_buf();
+    let mut rel_cursor = PathBuf::new();
     let component_count = relative_path.components().count();
     for component in relative_path
         .components()
         .take(component_count.saturating_sub(1))
     {
-        cursor.push(component.as_os_str());
-        match fs::symlink_metadata(&cursor) {
+        abs_cursor.push(component.as_os_str());
+        rel_cursor.push(component.as_os_str());
+        match fs::symlink_metadata(&abs_cursor) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                return Ok(Some(cursor));
+                return Ok(Some(rel_cursor));
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(ResetError::WorktreeRead(format!(
                     "failed to inspect ancestor {}: {error}",
-                    cursor.display()
+                    abs_cursor.display()
                 )));
             }
         }
     }
     Ok(None)
+}
+
+/// Return the first existing non-directory or symlink ancestor without ever
+/// following it. A missing ancestor is safe: guarded writes may create it.
+fn blocking_worktree_ancestor(relative_path: &Path) -> Result<Option<PathBuf>, ResetError> {
+    let workdir = util::working_dir();
+    Ok(blocking_worktree_ancestor_rel(&workdir, relative_path)?.map(|rel| workdir.join(rel)))
+}
+
+/// Capture physical identity of `rel_path` beneath `workdir`, treating any path
+/// whose leading ancestor is a symlink or non-directory as physically absent
+/// (never traversing leading symlinks or hitting `ELOOP`).
+fn capture_worktree_physical_identity(
+    workdir: &Path,
+    rel_path: &Path,
+    context: &str,
+) -> Result<Option<crate::internal::worktree_io::recovery::FilePhysicalIdentity>, ResetError> {
+    if blocking_worktree_ancestor_rel(workdir, rel_path)?.is_some() {
+        return Ok(None);
+    }
+    crate::internal::worktree_io::recovery::capture_physical_identity(workdir, rel_path)
+        .map_err(|e| ResetError::WorktreeRead(format!("{context} {}: {e}", rel_path.display())))
+}
+
+/// Check whether `rel_path` beneath `workdir` matches the expected tree entry
+/// without traversing any leading symlink or non-directory ancestor.
+fn worktree_entry_matches_beneath(
+    workdir: &Path,
+    rel_path: &Path,
+    mode: TreeItemMode,
+    expected: &[u8],
+) -> Result<bool, ResetError> {
+    if blocking_worktree_ancestor_rel(workdir, rel_path)?.is_some() {
+        return Ok(false);
+    }
+    worktree_entry_matches(&workdir.join(rel_path), mode, expected)
 }
 
 fn index_for_commit(commit_id: &ObjectHash) -> Result<Index, ResetError> {
@@ -4338,21 +4380,57 @@ fn map_recovery_err(err: crate::internal::worktree_io::recovery::ResetRecoveryEr
 }
 
 fn install_target_entry_noreplace(
+    workdir: &Path,
     full_path: &Path,
     rel_path: &Path,
     blob_oid: &ObjectHash,
     target_mode: u32,
+    created_parent_dirs: &mut Vec<String>,
 ) -> Result<(), ResetError> {
     use crate::internal::worktree_io::recovery;
     let blob: git_internal::internal::object::blob::Blob = load_object(blob_oid)
         .map_err(|e| object_load_error("blob", blob_oid.to_string(), e.to_string()))?;
-    if let Some(parent) = full_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            ResetError::WorktreeRestore(format!(
-                "failed to create directory {}: {e}",
-                parent.display()
-            ))
-        })?;
+    if let Some(rel_parent) = rel_path.parent()
+        && !rel_parent.as_os_str().is_empty()
+    {
+        let mut cur_rel = PathBuf::new();
+        let mut cur_abs = workdir.to_path_buf();
+        for comp in rel_parent.components() {
+            cur_rel.push(comp.as_os_str());
+            cur_abs.push(comp.as_os_str());
+            match fs::symlink_metadata(&cur_abs) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(ResetError::WorktreeRestore(format!(
+                        "refusing to traverse symlink parent '{}' while installing '{}'",
+                        cur_rel.display(),
+                        rel_path.display()
+                    )));
+                }
+                Ok(_) => {
+                    return Err(ResetError::WorktreeRestore(format!(
+                        "non-directory parent '{}' blocks installing '{}'",
+                        cur_rel.display(),
+                        rel_path.display()
+                    )));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&cur_abs).map_err(|err| {
+                        ResetError::WorktreeRestore(format!(
+                            "failed to create directory {}: {err}",
+                            cur_abs.display()
+                        ))
+                    })?;
+                    created_parent_dirs.push(cur_rel.to_string_lossy().into_owned());
+                }
+                Err(e) => {
+                    return Err(ResetError::WorktreeRestore(format!(
+                        "failed to inspect parent directory {}: {e}",
+                        cur_abs.display()
+                    )));
+                }
+            }
+        }
     }
     if let Ok(meta) = fs::symlink_metadata(full_path)
         && meta.is_dir()
@@ -4426,8 +4504,7 @@ fn restore_resource_from_backup(
 
     let rel_path = Path::new(&res.path);
     let full_path = workdir.join(rel_path);
-    let current_id = recovery::capture_physical_identity(workdir, rel_path)
-        .map_err(|e| ResetError::WorktreeRead(format!("inspect {}: {e}", res.path)))?;
+    let current_id = capture_worktree_physical_identity(workdir, rel_path, "inspect")?;
 
     // Already matches pre-reset state (idempotent).
     if current_id == res.pre_identity {
@@ -4626,6 +4703,33 @@ fn rollback_hard_reset_from_manifest(
             &manifest.op_uuid,
             &mut manifest.resources[idx],
         )?;
+    }
+
+    // Remove only empty parent directories that Phase 3 actually created
+    // (deepest-first), never pre-existing empty directories (including those
+    // temporarily removed during Phase 2 and recreated above).
+    let removed_preexisting_dirs: HashSet<&str> = manifest
+        .removed_empty_dirs
+        .iter()
+        .map(|d| d.path.as_str())
+        .collect();
+    let mut created_dirs: Vec<&Path> = manifest
+        .resources
+        .iter()
+        .flat_map(|res| res.created_parent_dirs.iter().map(String::as_str))
+        .filter(|dir| !removed_preexisting_dirs.contains(*dir))
+        .map(Path::new)
+        .collect();
+    created_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    created_dirs.dedup();
+    for rel_dir in created_dirs {
+        if validate_guarded_relative_path(rel_dir).is_err() {
+            continue;
+        }
+        let dir = workdir.join(rel_dir);
+        if dir != workdir {
+            let _ = fs::remove_dir(&dir);
+        }
     }
 
     // Restore exact Unix permissions on removed empty directories deepest-first
@@ -5013,10 +5117,14 @@ async fn perform_hard_reset_durable(
         }
     }
     for (rel, (oid, mode)) in &target_map {
+        if let Some(blocker) = blocking_worktree_ancestor_rel(&workdir, rel)? {
+            candidate_paths.insert(blocker);
+            candidate_paths.insert(rel.clone());
+            continue;
+        }
         let blob: git_internal::internal::object::blob::Blob = load_object(oid)
             .map_err(|e| object_load_error("blob", oid.to_string(), e.to_string()))?;
-        let full = workdir.join(rel);
-        let matches = worktree_entry_matches(&full, *mode, &blob.data)?;
+        let matches = worktree_entry_matches_beneath(&workdir, rel, *mode, &blob.data)?;
         if !matches || unmerged_set.contains(rel) {
             candidate_paths.insert(rel.clone());
         }
@@ -5025,8 +5133,7 @@ async fn perform_hard_reset_durable(
     let mut resources = Vec::with_capacity(candidate_paths.len());
     for rel in &candidate_paths {
         validate_guarded_relative_path(rel)?;
-        let pre_identity = recovery::capture_physical_identity(&workdir, rel)
-            .map_err(|e| ResetError::WorktreeRead(format!("inspect {}: {e}", rel.display())))?;
+        let pre_identity = capture_worktree_physical_identity(&workdir, rel, "inspect")?;
         if let Some(pre) = pre_identity.as_ref()
             && pre.kind == EntryKind::Other
         {
@@ -5047,6 +5154,7 @@ async fn perform_hard_reset_durable(
             target_blob_oid,
             target_mode,
             installed_identity: None,
+            created_parent_dirs: Vec::new(),
             outcome: ResourceRecoveryOutcome::Pending,
             conflict_detail: None,
         });
@@ -5249,9 +5357,7 @@ async fn perform_hard_reset_durable(
             }
 
             // Re-verify physical identity (dev/ino/nlink/mode/kind/sha256).
-            let now_id = recovery::capture_physical_identity(&workdir, &rel_path).map_err(|e| {
-                ResetError::WorktreeRead(format!("re-inspect {}: {e}", rel_path.display()))
-            })?;
+            let now_id = capture_worktree_physical_identity(&workdir, &rel_path, "re-inspect")?;
             if now_id != manifest.resources[idx].pre_identity {
                 let detail = match (&manifest.resources[idx].pre_identity, &now_id) {
                     (Some(pre), Some(cur)) if pre.dev == cur.dev && pre.ino == cur.ino => {
@@ -5329,9 +5435,14 @@ async fn perform_hard_reset_durable(
         let full_path = workdir.join(&rel_path);
         let blob_oid = crate::internal::object_format::parse_repo_oid(&blob_oid_str)
             .map_err(|e| object_load_error("blob", blob_oid_str.clone(), e.to_string()))?;
-        if let Err(err) =
-            install_target_entry_noreplace(&full_path, &rel_path, &blob_oid, target_mode)
-        {
+        if let Err(err) = install_target_entry_noreplace(
+            &workdir,
+            &full_path,
+            &rel_path,
+            &blob_oid,
+            target_mode,
+            &mut manifest.resources[idx].created_parent_dirs,
+        ) {
             let _ = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
             return Err(err);
         }
@@ -5849,10 +5960,12 @@ pub async fn recover_reset_hard_operation(
                                 },
                             )?;
                         install_target_entry_noreplace(
+                            workdir,
                             &full_path,
                             rel_path,
                             &blob_oid,
                             res.target_mode.unwrap_or(0o100644),
+                            &mut res.created_parent_dirs,
                         )
                         .map_err(CliError::from)?;
                         res.installed_identity =
@@ -6005,6 +6118,9 @@ async fn reset_working_directory_to_commit(
     // Remove tracked files that should not exist in the target tree.
     for file_path in previously_tracked_paths {
         if !target_files_set.contains(file_path) {
+            if blocking_worktree_ancestor_rel(&workdir, file_path)?.is_some() {
+                continue;
+            }
             let full_path = workdir.join(file_path);
             match fs::symlink_metadata(&full_path) {
                 Ok(_) => {
@@ -6297,6 +6413,17 @@ fn restore_working_directory_from_tree_counted_typed(
 
         match item.mode {
             TreeItemMode::Tree => {
+                if let Ok(meta) = fs::symlink_metadata(&file_path)
+                    && (meta.file_type().is_symlink() || !meta.is_dir())
+                {
+                    fs::remove_file(&file_path).map_err(|e| {
+                        ResetError::WorktreeRestore(format!(
+                            "failed to replace non-directory {} with directory: {}",
+                            file_path.display(),
+                            e
+                        ))
+                    })?;
+                }
                 // Create directory
                 fs::create_dir_all(&file_path).map_err(|e| {
                     ResetError::WorktreeRestore(format!(
@@ -6322,6 +6449,18 @@ fn restore_working_directory_from_tree_counted_typed(
                 let blob = load_object::<git_internal::internal::object::blob::Blob>(&item.id)
                     .map_err(|e| object_load_error("blob", item.id.to_string(), e.to_string()))?;
 
+                let rel_item = Path::new(&full_path);
+                if let Some(blocker) = blocking_worktree_ancestor_rel(workdir, rel_item)? {
+                    let blocker_abs = workdir.join(&blocker);
+                    fs::remove_file(&blocker_abs).map_err(|e| {
+                        ResetError::WorktreeRestore(format!(
+                            "failed to replace non-directory {} with directory: {}",
+                            blocker_abs.display(),
+                            e
+                        ))
+                    })?;
+                }
+
                 // Create parent directory if needed
                 if let Some(parent) = file_path.parent() {
                     fs::create_dir_all(parent).map_err(|e| {
@@ -6333,7 +6472,8 @@ fn restore_working_directory_from_tree_counted_typed(
                     })?;
                 }
 
-                let needs_write = !worktree_entry_matches(&file_path, item.mode, &blob.data)?;
+                let needs_write =
+                    !worktree_entry_matches_beneath(workdir, rel_item, item.mode, &blob.data)?;
 
                 if needs_write {
                     write_worktree_entry(&file_path, item.mode, &blob.data)?;
@@ -9020,5 +9160,129 @@ mod tests {
                 .is_file()
         );
         assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    /// Wave AB Codex Round 4 P2: hard-reset rollback must remove only empty
+    /// parent directories that Phase 3 actually created, preserving any
+    /// pre-existing empty directory.
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn reset_rollback_preserves_preexisting_empty_dir_and_prunes_created_dirs() {
+        use crate::internal::worktree_io::recovery::{
+            IndexBackupRecord, ResetRecoveryManifest, ResetRecoveryPhase, ResetResourceRecord,
+            ResourceRecoveryOutcome,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        let workdir = temp.path().to_path_buf();
+        let gitdir = workdir.join(".libra");
+
+        // Store a blob in object storage for `install_target_entry_noreplace`.
+        let blob = Blob::from_content("installed-by-reset\n");
+        let blob_oid = blob.id;
+        crate::command::save_object(&blob, &blob_oid).expect("save test blob");
+
+        // Pre-existing empty directory that MUST survive rollback.
+        let pre_empty = workdir.join("pre_empty");
+        fs::create_dir(&pre_empty).expect("create pre_empty");
+
+        let mut manifest = ResetRecoveryManifest {
+            version: crate::internal::worktree_io::recovery::RESET_RECOVERY_MANIFEST_VERSION,
+            op_uuid: "test-rollback-preexisting-empty-dir".to_string(),
+            outer_op_id: None,
+            workspace_id: "ws-test".to_string(),
+            phase: ResetRecoveryPhase::BackedUp,
+            external_ref_conflict: false,
+            ref_kind: "branch".to_string(),
+            branch_name: Some("main".to_string()),
+            old_oid: "0".repeat(40),
+            target_oid: "0".repeat(40),
+            target_ref_str: "HEAD".to_string(),
+            index_backup: IndexBackupRecord {
+                existed: false,
+                backup_rel_path: None,
+                pre_identity: None,
+                post_identity: None,
+            },
+            resources: vec![
+                ResetResourceRecord {
+                    path: "pre_empty/installed.txt".to_string(),
+                    backup_rel_path: None,
+                    pre_existed: false,
+                    pre_identity: None,
+                    target_blob_oid: Some(blob_oid.to_string()),
+                    target_mode: Some(0o100644),
+                    installed_identity: None,
+                    created_parent_dirs: Vec::new(),
+                    outcome: ResourceRecoveryOutcome::BackedUp,
+                    conflict_detail: None,
+                },
+                ResetResourceRecord {
+                    path: "fresh/sub/installed.txt".to_string(),
+                    backup_rel_path: None,
+                    pre_existed: false,
+                    pre_identity: None,
+                    target_blob_oid: Some(blob_oid.to_string()),
+                    target_mode: Some(0o100644),
+                    installed_identity: None,
+                    created_parent_dirs: Vec::new(),
+                    outcome: ResourceRecoveryOutcome::BackedUp,
+                    conflict_detail: None,
+                },
+            ],
+            removed_empty_dirs: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+
+        for res in &mut manifest.resources {
+            let rel = PathBuf::from(&res.path);
+            let full = workdir.join(&rel);
+            install_target_entry_noreplace(
+                &workdir,
+                &full,
+                &rel,
+                &blob_oid,
+                0o100644,
+                &mut res.created_parent_dirs,
+            )
+            .expect("install target entry");
+            res.installed_identity =
+                crate::internal::worktree_io::recovery::capture_physical_identity(&workdir, &rel)
+                    .expect("capture installed identity");
+            res.outcome = ResourceRecoveryOutcome::Installed;
+        }
+
+        assert!(
+            manifest.resources[0].created_parent_dirs.is_empty(),
+            "pre_empty already existed so created_parent_dirs must be empty"
+        );
+        assert_eq!(
+            manifest.resources[1].created_parent_dirs,
+            vec!["fresh".to_string(), "fresh/sub".to_string()],
+            "fresh/sub was newly created and must be tracked"
+        );
+
+        rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest)
+            .expect("rollback succeeds");
+
+        assert!(
+            !workdir.join("pre_empty/installed.txt").exists(),
+            "installed file in pre_empty must be removed on rollback"
+        );
+        assert!(
+            pre_empty.is_dir(),
+            "pre-existing empty directory pre_empty must NOT be deleted on rollback"
+        );
+        assert!(
+            !workdir.join("fresh/sub/installed.txt").exists(),
+            "installed file in fresh/sub must be removed on rollback"
+        );
+        assert!(
+            !workdir.join("fresh/sub").exists() && !workdir.join("fresh").exists(),
+            "newly created parent directories fresh/sub and fresh must be pruned on rollback"
+        );
     }
 }

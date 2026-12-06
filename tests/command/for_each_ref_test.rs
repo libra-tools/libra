@@ -4297,3 +4297,110 @@ fn urm01_remote_head_select_failure() {
     assert_eq!(refs_after, refs_before, "refs unchanged");
     assert_eq!(reflogs_after, reflogs_before, "reflog unchanged");
 }
+
+/// RBT-10 (#699): `%(type)` format atom and `--sort=[-]type` parity with Git
+/// `ref-filter.c` (`""` for non-tag objects, tag header target type for
+/// annotated tags, ascending refname tie-breaking even under `-type`).
+#[test]
+fn for_each_ref_type_atom_and_sort_type() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    fs::write(root.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], root),
+        "commit init",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "beta"], root), "branch beta");
+    assert_cli_success(&run_libra_command(&["tag", "lw-commit"], root), "lw-commit");
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "ann commit", "ann-commit"], root),
+        "ann-commit",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "ann tree", "ann-tree", "HEAD^{tree}"],
+            root,
+        ),
+        "ann-tree",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "ann blob", "ann-blob", "HEAD:a.txt"],
+            root,
+        ),
+        "ann-blob",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "nested tag", "ann-tag", "ann-commit"],
+            root,
+        ),
+        "ann-tag",
+    );
+
+    let fmt = run_libra_command(
+        &["for-each-ref", "--format=%(refname)|%(objecttype)|%(type)"],
+        root,
+    );
+    assert_cli_success(&fmt, "for-each-ref %(type)");
+    assert_eq!(
+        String::from_utf8_lossy(&fmt.stdout),
+        "refs/heads/beta|commit|\n\
+         refs/heads/main|commit|\n\
+         refs/tags/ann-blob|tag|blob\n\
+         refs/tags/ann-commit|tag|commit\n\
+         refs/tags/ann-tag|tag|tag\n\
+         refs/tags/ann-tree|tag|tree\n\
+         refs/tags/lw-commit|commit|\n",
+        "%(type) output mismatch"
+    );
+
+    let asc = run_libra_command(
+        &["for-each-ref", "--sort=type", "--format=%(refname)|%(type)"],
+        root,
+    );
+    assert_cli_success(&asc, "for-each-ref --sort=type");
+    assert_eq!(
+        String::from_utf8_lossy(&asc.stdout),
+        "refs/heads/beta|\n\
+         refs/heads/main|\n\
+         refs/tags/lw-commit|\n\
+         refs/tags/ann-blob|blob\n\
+         refs/tags/ann-commit|commit\n\
+         refs/tags/ann-tag|tag\n\
+         refs/tags/ann-tree|tree\n",
+        "--sort=type output mismatch"
+    );
+
+    let desc = run_libra_command(
+        &[
+            "for-each-ref",
+            "--sort=-type",
+            "--format=%(refname)|%(type)",
+        ],
+        root,
+    );
+    assert_cli_success(&desc, "for-each-ref --sort=-type");
+    assert_eq!(
+        String::from_utf8_lossy(&desc.stdout),
+        "refs/tags/ann-tree|tree\n\
+         refs/tags/ann-tag|tag\n\
+         refs/tags/ann-commit|commit\n\
+         refs/tags/ann-blob|blob\n\
+         refs/heads/beta|\n\
+         refs/heads/main|\n\
+         refs/tags/lw-commit|\n",
+        "--sort=-type output mismatch (equal keys must tie-break ascending by refname)"
+    );
+}

@@ -205,6 +205,10 @@ impl BranchOutput {
 pub struct BranchListEntry {
     pub name: String,
     pub current: bool,
+    /// True when this local branch is currently checked out in ANOTHER linked
+    /// or main worktree (Git's `+ ` marker and `color.branch.worktree`).
+    #[serde(skip_serializing)]
+    pub checked_out_worktree: bool,
     pub commit: String,
     #[serde(skip_serializing)]
     pub display_name: String,
@@ -404,7 +408,7 @@ impl clap::Args for BranchSortCliArgs {
                 .help(
                     "Sort the listed branches by key: `refname` (default), `version:refname` / \
                      `v:refname` (numeric-aware), `committerdate` / `creatordate` / `authordate`, \
-                     `objecttype`, `objectsize`, `objectname`, or `ahead-behind:<committish>`. \
+                     `objecttype`, `type`, `objectsize`, `objectname`, or `ahead-behind:<committish>`. \
                      A leading `-` reverses. Repeatable: later keys have higher priority and \
                      earlier keys break ties. Implies --list.",
                 ),
@@ -655,6 +659,11 @@ pub struct BranchArgs {
     #[clap(long, group = "query", value_name = "format")]
     pub format: Option<String>,
 
+    /// Do not print a newline after formatted refs that expand to an empty
+    /// string (Git's `--omit-empty`). Implies --list.
+    #[clap(long = "omit-empty", group = "query")]
+    pub omit_empty: bool,
+
     /// Display the branch list in columns. Modes: `always`, `auto` (only when
     /// stdout is a terminal), `never`. Bare `--column` means `always`.
     #[clap(long, num_args = 0..=1, default_missing_value = "always", value_name = "MODE", overrides_with = "no_column")]
@@ -725,6 +734,7 @@ impl BranchArgs {
             || !self.effective_cli_sort_keys().is_empty()
             || self.effective_no_sort()
             || self.format.is_some()
+            || self.omit_empty
     }
 
     /// True when `-m`/`--move` or `-M`/`--move-force` was requested.
@@ -1105,6 +1115,7 @@ async fn execute_reset_safe(args: BranchResetArgs, output: &OutputConfig) -> Cli
         None,
         0,
         None,
+        false,
         BranchVerboseAbbrev::Width(crate::utils::text::SHORT_HASH_LEN),
     )
     .await?;
@@ -1384,6 +1395,7 @@ pub async fn execute_safe(args: BranchArgs, output: &OutputConfig) -> CliResult<
         args.column.as_deref(),
         args.verbose,
         args.format.as_deref(),
+        args.omit_empty,
         verbose_abbrev,
     )
     .await?;
@@ -1535,8 +1547,11 @@ enum BranchError {
     #[error("failed to edit branch description: {0}")]
     EditorFailed(String),
 
-    #[error("too many arguments")]
+    #[error("too many arguments for a rename operation")]
     RenameTooManyArgs,
+
+    #[error("too many arguments for a copy operation")]
+    CopyTooManyArgs,
 
     #[error("too many arguments")]
     CreateTooManyArgs,
@@ -1698,7 +1713,7 @@ impl From<BranchError> for CliError {
             ))
             .with_stable_code(StableErrorCode::CliInvalidArguments)
             .with_hint(
-                "supported keys: refname, version:refname (v:refname), committerdate, creatordate, authordate, objecttype, objectsize, objectname, ahead-behind:<committish>, each reversible with a leading '-'",
+                "supported keys: refname, version:refname (v:refname), committerdate, creatordate, authordate, objecttype, type, objectsize, objectname, ahead-behind:<committish>, each reversible with a leading '-'",
             ),
             BranchError::InvalidSortConfig { key, value } => {
                 CliError::command_usage(format!(
@@ -1782,9 +1797,18 @@ impl From<BranchError> for CliError {
                 CliError::fatal(format!("failed to load commit {commit}: {detail}"))
                     .with_stable_code(StableErrorCode::RepoCorrupt)
             }
-            BranchError::RenameTooManyArgs => CliError::command_usage("too many arguments")
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-                .with_hint("usage: libra branch -m [old-name] new-name"),
+            BranchError::RenameTooManyArgs => {
+                CliError::fatal("too many arguments for a rename operation")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(128)
+                    .with_hint("usage: libra branch -m [old-name] new-name")
+            }
+            BranchError::CopyTooManyArgs => {
+                CliError::fatal("too many arguments for a copy operation")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(128)
+                    .with_hint("usage: libra branch -c [old-name] new-name")
+            }
             BranchError::CreateTooManyArgs => CliError::command_usage("too many arguments")
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("usage: libra branch <new-branch> [<start-point>]"),
@@ -3355,6 +3379,127 @@ async fn interpret_upstream_target_branch_name(raw: &str) -> Result<String, Bran
     interpret_local_branch_name(raw).await
 }
 
+fn map_delete_branch_name_interpret_error(
+    raw: &str,
+    remote_mode: bool,
+    error: crate::utils::util::CommitBaseError,
+) -> BranchError {
+    match error {
+        crate::utils::util::CommitBaseError::ReadFailure(detail) => BranchError::DelegatedCli(
+            CliError::fatal(detail).with_stable_code(StableErrorCode::IoReadFailed),
+        ),
+        crate::utils::util::CommitBaseError::CorruptReference(detail) => BranchError::DelegatedCli(
+            CliError::fatal(detail).with_stable_code(StableErrorCode::RepoCorrupt),
+        ),
+        crate::utils::util::CommitBaseError::InvalidReference(detail) => {
+            if detail.starts_with("invalid reference:")
+                || detail.starts_with("no @{-")
+                || detail.starts_with("invalid prior checkout selector")
+                || detail.ends_with(" does not refer to a branch")
+            {
+                if remote_mode {
+                    BranchError::RemoteDeleteNotFound(raw.to_string())
+                } else {
+                    BranchError::DeleteNotFound {
+                        name: raw.to_string(),
+                        similar: Vec::new(),
+                    }
+                }
+            } else {
+                BranchError::DelegatedCli(
+                    CliError::fatal(detail).with_stable_code(StableErrorCode::RepoStateInvalid),
+                )
+            }
+        }
+        _ => {
+            if remote_mode {
+                BranchError::RemoteDeleteNotFound(raw.to_string())
+            } else {
+                BranchError::DeleteNotFound {
+                    name: raw.to_string(),
+                    similar: Vec::new(),
+                }
+            }
+        }
+    }
+}
+
+/// Resolve `@{push}`, `@{upstream}`/`@{u}`, and `@{-N}` branch-name shorthand
+/// for `libra branch -d`/`-D` and `-r -d`/`-r -D` (`RBT-07` / `#684`).
+///
+/// - When `remote_mode == false`, only `refs/heads/<local>` targets are
+///   accepted; a remote-tracking `@{upstream}`/`@{push}` fails closed with
+///   [`BranchError::DeleteNotFound`] (exit 1) so local lookalike branches
+///   (`origin/<name>`, `remotes/origin/<name>`) are never touched (`t3204#10`).
+/// - When `remote_mode == true`, only `refs/remotes/<remote>/<branch>` targets
+///   from `@{upstream}`/`@{push}` are accepted; local upstreams and `@{-N}`
+///   fail closed with [`BranchError::RemoteDeleteNotFound`] (`t3204#11`).
+async fn interpret_delete_branch_name(raw: &str, remote_mode: bool) -> Result<String, BranchError> {
+    if let Some(full_ref) = crate::utils::util::resolve_push_spec(raw)
+        .await
+        .map_err(|error| map_delete_branch_name_interpret_error(raw, remote_mode, error))?
+    {
+        return if remote_mode {
+            full_ref
+                .strip_prefix("refs/remotes/")
+                .map(str::to_string)
+                .ok_or_else(|| BranchError::RemoteDeleteNotFound(raw.to_string()))
+        } else {
+            full_ref
+                .strip_prefix("refs/heads/")
+                .map(str::to_string)
+                .ok_or_else(|| BranchError::DeleteNotFound {
+                    name: raw.to_string(),
+                    similar: Vec::new(),
+                })
+        };
+    }
+
+    match crate::utils::util::resolve_upstream_spec(raw).await {
+        Ok(Some(crate::utils::util::UpstreamRef::Local(local_name))) => {
+            return if remote_mode {
+                Err(BranchError::RemoteDeleteNotFound(raw.to_string()))
+            } else {
+                Ok(local_name)
+            };
+        }
+        Ok(Some(crate::utils::util::UpstreamRef::Remote { remote, branch })) => {
+            return if remote_mode {
+                Ok(format!("{remote}/{branch}"))
+            } else {
+                Err(BranchError::DeleteNotFound {
+                    name: raw.to_string(),
+                    similar: Vec::new(),
+                })
+            };
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return Err(map_delete_branch_name_interpret_error(
+                raw,
+                remote_mode,
+                error,
+            ));
+        }
+    }
+
+    if !remote_mode {
+        match crate::utils::util::resolve_prior_branch_name(raw).await {
+            Ok(Some(local_name)) => return Ok(local_name),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(map_delete_branch_name_interpret_error(
+                    raw,
+                    remote_mode,
+                    error,
+                ));
+            }
+        }
+    }
+
+    Ok(raw.to_string())
+}
+
 async fn create_branch_with_optional_track(
     new_branch: String,
     args: &BranchArgs,
@@ -4905,7 +5050,7 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
             Head::Detached(_) => return Err(detached_head_branch_error()),
         },
         2 => (args[0].clone(), args[1].clone()),
-        _ => return Err(BranchError::RenameTooManyArgs),
+        _ => return Err(BranchError::CopyTooManyArgs),
     };
 
     if !is_valid_git_branch_name(&new_name) {
@@ -5801,6 +5946,59 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
     Ok(BranchOutput::Copy { old_name, new_name })
 }
 
+/// Return the set of local branch short names currently checked out as HEAD in
+/// any worktree OTHER than the current worktree (`RBT-05` / `#675`).
+async fn branches_checked_out_in_other_worktrees() -> Result<HashSet<String>, BranchError> {
+    let current_scope = WorktreeScope::current();
+    let own_worktree_id = current_scope.worktree_id();
+    let mut branches = HashSet::new();
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+            let heads = store
+                .list_all_local_heads()
+                .await
+                .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+            for rec in heads {
+                if rec.key.worktree_id() != own_worktree_id
+                    && let crate::storage::RefTarget::Symbolic(name) = rec.target
+                    && !name.is_empty()
+                {
+                    let short = name.strip_prefix("refs/heads/").unwrap_or(&name);
+                    branches.insert(short.to_string());
+                }
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+            use crate::internal::model::reference;
+
+            let db = get_db_conn_instance().await;
+            let rows = reference::Entity::find()
+                .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
+                .filter(reference::Column::Remote.is_null())
+                .all(&db)
+                .await
+                .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+            for row in rows {
+                if row.worktree_id.as_deref() != own_worktree_id
+                    && let Some(name) = row.name
+                    && !name.is_empty()
+                {
+                    let short = name.strip_prefix("refs/heads/").unwrap_or(&name);
+                    branches.insert(short.to_string());
+                }
+            }
+        }
+    }
+    Ok(branches)
+}
+
 /// Return `true` if `name` matches any Git-style wildcard pattern in `patterns`
 /// (`wildmatch` with flags = 0, optionally folded when `ignore_case` is set).
 fn matches_any_branch_pattern(name: &str, patterns: &[&str], ignore_case: bool) -> bool {
@@ -5948,11 +6146,20 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
     }
     let local_branches_empty = local_branches.is_empty();
 
+    let other_worktree_branches = if !local_branches.is_empty() {
+        branches_checked_out_in_other_worktrees().await?
+    } else {
+        HashSet::new()
+    };
+
     let current_name = head_name.as_deref();
     let mut entries = Vec::new();
     for branch in local_branches {
+        let is_current = current_name == Some(branch.name.as_str());
+        let checked_out_worktree = !is_current && other_worktree_branches.contains(&branch.name);
         entries.push(BranchListEntry {
-            current: current_name == Some(branch.name.as_str()),
+            current: is_current,
+            checked_out_worktree,
             commit: branch.commit.to_string(),
             display_name: branch.name.clone(),
             plain_name: branch.name.clone(),
@@ -5971,6 +6178,7 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
             .unwrap_or_else(|| branch.name.clone());
         entries.push(BranchListEntry {
             current: false,
+            checked_out_worktree: false,
             commit: branch.commit.to_string(),
             display_name: match list_mode {
                 BranchListMode::All => plain_name.clone().red().to_string(),
@@ -6032,6 +6240,7 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
                         remote_head_symlink_plain_name(list_mode, &remote.name, &short_target);
                     entries.push(BranchListEntry {
                         current: false,
+                        checked_out_worktree: false,
                         commit: target_branch.commit.to_string(),
                         display_name: plain_name.clone().red().to_string(),
                         plain_name,
@@ -6154,20 +6363,22 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
             let Some(branch_to_delete) = args.delete.clone() else {
                 return Err(BranchError::RenameMissingName);
             };
+            let resolved = interpret_delete_branch_name(&branch_to_delete, args.remotes).await?;
             if args.remotes {
-                delete_remote_branch_impl(branch_to_delete, true).await
+                delete_remote_branch_impl(resolved, true).await
             } else {
-                delete_branch_impl(branch_to_delete, true).await
+                delete_branch_impl(resolved, true).await
             }
         }
         BranchMode::DeleteSafe => {
             let Some(branch_to_delete) = args.delete_safe.clone() else {
                 return Err(BranchError::RenameMissingName);
             };
+            let resolved = interpret_delete_branch_name(&branch_to_delete, args.remotes).await?;
             if args.remotes {
-                delete_remote_branch_impl(branch_to_delete, false).await
+                delete_remote_branch_impl(resolved, false).await
             } else {
-                delete_branch_impl(branch_to_delete, false).await
+                delete_branch_impl(resolved, false).await
             }
         }
         BranchMode::ShowCurrent => {
@@ -6478,6 +6689,7 @@ async fn render_branch_output(
     column: Option<&str>,
     verbose: u8,
     format: Option<&str>,
+    omit_empty: bool,
     verbose_abbrev: BranchVerboseAbbrev,
 ) -> CliResult<()> {
     if output.is_json() {
@@ -6558,7 +6770,9 @@ async fn render_branch_output(
                 )
                 .await?;
                 for line in lines {
-                    println!("{line}");
+                    if !omit_empty || !line.is_empty() {
+                        println!("{line}");
+                    }
                 }
                 return Ok(());
             }
@@ -6578,7 +6792,7 @@ async fn render_branch_output(
                 None => false,
             };
             if column_enabled {
-                // Plain names (current branch marked `* `) laid out in columns.
+                // Plain names (current branch marked `* `, other worktrees `+ `) laid out in columns.
                 let mut entries: Vec<String> = Vec::new();
                 if let Some(label) = detached_label.as_ref() {
                     entries.push(format!("* {label}"));
@@ -6586,6 +6800,8 @@ async fn render_branch_output(
                 entries.extend(sorted.iter().map(|branch| {
                     if branch.current {
                         format!("* {}", branch.plain_name)
+                    } else if branch.checked_out_worktree {
+                        format!("+ {}", branch.plain_name)
                     } else {
                         format!("  {}", branch.plain_name)
                     }
@@ -6598,6 +6814,7 @@ async fn render_branch_output(
                 } else {
                     0
                 };
+                let branch_colors = load_branch_list_colors(color_enabled).await?;
                 if let Some(label) = detached_label.as_ref() {
                     let name = format_list_name_column(label, name_width, verbose >= 1);
                     let suffix = if verbose >= 1 {
@@ -6609,9 +6826,12 @@ async fn render_branch_output(
                     } else {
                         String::new()
                     };
-                    println!("* {}{suffix}", name.green());
+                    if let Some(colors) = &branch_colors {
+                        println!("* {}{name}{GIT_COLOR_RESET}{suffix}", colors.current);
+                    } else {
+                        println!("* {name}{suffix}");
+                    }
                 }
-                let branch_colors = load_branch_list_colors(color_enabled).await?;
                 for branch in sorted {
                     // Remote HEAD symlinks never carry `-v`/`-vv` tip metadata
                     // (matches `git branch -a -v`: `remotes/origin/HEAD -> …`).
@@ -6623,10 +6843,18 @@ async fn render_branch_output(
                     };
                     let name =
                         format_list_name_column(&branch.plain_name, name_width, verbose >= 1);
-                    let prefix = if branch.current { "* " } else { "  " };
+                    let prefix = if branch.current {
+                        "* "
+                    } else if branch.checked_out_worktree {
+                        "+ "
+                    } else {
+                        "  "
+                    };
                     if let Some(colors) = &branch_colors {
                         let slot = if branch.current {
                             &colors.current
+                        } else if branch.checked_out_worktree {
+                            &colors.worktree
                         } else if is_remote_list_entry(&branch) {
                             &colors.remote
                         } else {
@@ -6853,6 +7081,7 @@ pub async fn list_branches(
         args.column.as_deref(),
         args.verbose,
         args.format.as_deref(),
+        args.omit_empty,
         BranchVerboseAbbrev::Width(crate::utils::text::SHORT_HASH_LEN),
     )
     .await
@@ -6931,11 +7160,13 @@ const GIT_COLOR_RESET: &str = "\x1b[m";
 const DEFAULT_BRANCH_COLOR_CURRENT: &str = "\x1b[32m";
 const DEFAULT_BRANCH_COLOR_LOCAL: &str = "";
 const DEFAULT_BRANCH_COLOR_REMOTE: &str = "\x1b[31m";
+const DEFAULT_BRANCH_COLOR_WORKTREE: &str = "\x1b[36m";
 
 struct BranchListColors {
     current: String,
     local: String,
     remote: String,
+    worktree: String,
 }
 
 async fn resolve_branch_color_slot(key: &str, default_ansi: &str) -> CliResult<String> {
@@ -6963,6 +7194,8 @@ async fn load_branch_list_colors(color_enabled: bool) -> CliResult<Option<Branch
             .await?,
         local: resolve_branch_color_slot("color.branch.local", DEFAULT_BRANCH_COLOR_LOCAL).await?,
         remote: resolve_branch_color_slot("color.branch.remote", DEFAULT_BRANCH_COLOR_REMOTE)
+            .await?,
+        worktree: resolve_branch_color_slot("color.branch.worktree", DEFAULT_BRANCH_COLOR_WORKTREE)
             .await?,
     }))
 }
@@ -7062,9 +7295,37 @@ fn format_list_name_column(name: &str, width: usize, pad: bool) -> String {
     }
 }
 
-/// Build Git's `(HEAD detached at <7-hex>)` or `(HEAD detached from <7-hex>)`
+/// Format the target label from a HEAD navigation reflog message
+/// (`moving from <from> to <to>`). Preserves tag/ref names (e.g. `fromtag`)
+/// while abbreviating raw OIDs and falling back to the abbreviated OID for
+/// `HEAD`, `@`, or revision expressions containing `^`/`~`/`@{`.
+fn format_detached_target_label(raw_to: &str, nav_new_oid: &str) -> String {
+    let trimmed = raw_to.trim();
+    if trimmed.is_empty()
+        || trimmed == "HEAD"
+        || trimmed == "@"
+        || trimmed.contains('^')
+        || trimmed.contains('~')
+        || trimmed.contains("@{")
+    {
+        return short_display_hash(nav_new_oid).to_string();
+    }
+    if trimmed.len() >= 4
+        && trimmed.len() <= nav_new_oid.len()
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && nav_new_oid.starts_with(&trimmed.to_ascii_lowercase())
+    {
+        return short_display_hash(nav_new_oid).to_string();
+    }
+    trimmed
+        .strip_prefix("refs/tags/")
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// Build Git's `(HEAD detached at <label>)` or `(HEAD detached from <label>)`
 /// label for a detached HEAD at `oid` by inspecting the newest switch/checkout
-/// entry in the current worktree's HEAD reflog (BR-21 / #701).
+/// entry in the current worktree's HEAD reflog (BR-21 / #701, RBT-05 / #675).
 async fn detached_head_label(oid: &str) -> String {
     let nav = match crate::storage::runtime::detect_current_repo_backend() {
         Ok(crate::storage::StorageBackendKind::Redb) => {
@@ -7088,11 +7349,16 @@ async fn detached_head_label(oid: &str) -> String {
         Err(_) => None,
     };
     if let Some(entry) = nav {
-        let origin_short = short_display_hash(&entry.new_oid);
+        let label = entry
+            .message
+            .strip_prefix("moving from ")
+            .and_then(|rest| rest.rsplit_once(" to "))
+            .map(|(_, to)| format_detached_target_label(to, &entry.new_oid))
+            .unwrap_or_else(|| short_display_hash(&entry.new_oid).to_string());
         if entry.new_oid == oid {
-            format!("(HEAD detached at {origin_short})")
+            format!("(HEAD detached at {label})")
         } else {
-            format!("(HEAD detached from {origin_short})")
+            format!("(HEAD detached from {label})")
         }
     } else {
         format!("(HEAD detached at {})", short_display_hash(oid))
@@ -7106,6 +7372,7 @@ enum BranchSortField {
     CommitterDate,
     AuthorDate,
     ObjectType,
+    TagHeaderType,
     ObjectSize,
     ObjectName,
     AheadBehind(ObjectHash),
@@ -7143,6 +7410,7 @@ async fn parse_branch_sort_key(
             "committerdate" | "creatordate" => BranchSortField::CommitterDate,
             "authordate" => BranchSortField::AuthorDate,
             "objecttype" => BranchSortField::ObjectType,
+            "type" => BranchSortField::TagHeaderType,
             "objectsize" => BranchSortField::ObjectSize,
             "objectname" => BranchSortField::ObjectName,
             _ => {
@@ -7231,6 +7499,9 @@ async fn sort_branch_entries_multi(
     let need_object_type = parsed_keys
         .iter()
         .any(|k| matches!(k.field, BranchSortField::ObjectType));
+    let need_tag_header_type = parsed_keys
+        .iter()
+        .any(|k| matches!(k.field, BranchSortField::TagHeaderType));
     let need_object_size = parsed_keys
         .iter()
         .any(|k| matches!(k.field, BranchSortField::ObjectSize));
@@ -7282,6 +7553,61 @@ async fn sort_branch_entries_multi(
                 .map(object_type_label)
                 .unwrap_or("commit");
             object_types.insert(entry.commit.clone(), ty);
+        }
+    }
+
+    let mut tag_header_types: HashMap<String, &'static str> = HashMap::new();
+    if need_tag_header_type {
+        for entry in entries.iter() {
+            if tag_header_types.contains_key(&entry.commit) {
+                continue;
+            }
+            let hash = crate::internal::object_format::parse_repo_oid(&entry.commit).map_err(
+                |source| {
+                    BranchError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "ref '{}' has an invalid object id '{}': {source}",
+                            entry.name, entry.commit
+                        ))
+                        .with_stable_code(StableErrorCode::RepoCorrupt),
+                    )
+                },
+            )?;
+            let storage = crate::utils::util::objects_storage().map_err(|source| {
+                BranchError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "failed to open object storage while sorting ref '{}': {source}",
+                        entry.name
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            })?;
+            let obj_type = storage.get_object_type(&hash).map_err(|source| {
+                BranchError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "failed to read object type for {hash} (ref '{}'): {source}",
+                        entry.name
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            })?;
+            let ty = if obj_type == git_internal::internal::object::types::ObjectType::Tag {
+                let tag = load_object::<git_internal::internal::object::tag::Tag>(&hash).map_err(
+                    |source| {
+                        BranchError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "failed to read tag object {hash} for ref '{}': {source}",
+                                entry.name
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed),
+                        )
+                    },
+                )?;
+                object_type_label(tag.object_type)
+            } else {
+                ""
+            };
+            tag_header_types.insert(entry.commit.clone(), ty);
         }
     }
 
@@ -7347,6 +7673,11 @@ async fn sort_branch_entries_multi(
                 BranchSortField::ObjectType => {
                     let ta = object_types.get(&a.commit).copied().unwrap_or("commit");
                     let tb = object_types.get(&b.commit).copied().unwrap_or("commit");
+                    ta.cmp(tb)
+                }
+                BranchSortField::TagHeaderType => {
+                    let ta = tag_header_types.get(&a.commit).copied().unwrap_or("");
+                    let tb = tag_header_types.get(&b.commit).copied().unwrap_or("");
                     ta.cmp(tb)
                 }
                 BranchSortField::ObjectSize => {
@@ -8108,7 +8439,19 @@ mod tests {
         );
         assert_eq!(
             BranchError::RenameTooManyArgs.to_string(),
-            "too many arguments",
+            "too many arguments for a rename operation",
+        );
+        assert_eq!(
+            BranchError::CopyTooManyArgs.to_string(),
+            "too many arguments for a copy operation",
+        );
+        assert_eq!(
+            CliError::from(BranchError::RenameTooManyArgs).exit_code(),
+            128
+        );
+        assert_eq!(
+            CliError::from(BranchError::CopyTooManyArgs).exit_code(),
+            128
         );
     }
 
@@ -8238,6 +8581,7 @@ mod tests {
         BranchListEntry {
             name: name.to_string(),
             current: false,
+            checked_out_worktree: false,
             commit: any_hash().to_string(),
             display_name: plain.to_string(),
             plain_name: plain.to_string(),

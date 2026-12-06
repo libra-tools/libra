@@ -609,7 +609,7 @@ pub(crate) fn format_diff_dirstat(result: &DiffOutput, param: &str) -> CliResult
     })
 }
 
-pub(super) fn format_diff_summary(result: &DiffOutput) -> String {
+pub(crate) fn format_diff_summary(result: &DiffOutput) -> String {
     result
         .files
         .iter()

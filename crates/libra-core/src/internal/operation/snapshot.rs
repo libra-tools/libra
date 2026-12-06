@@ -1715,4 +1715,138 @@ mod tests {
             "IN01_BODY_REACHED=internal::operation::snapshot::tests::in01_changed_link_excluded"
         );
     }
+
+    #[cfg(unix)]
+    async fn gii21_snapshot_fixture(
+        tracked_files: &[(&str, &[u8])],
+    ) -> (tempfile::TempDir, WorkspaceSnapshotter) {
+        let dir = tempfile::tempdir().expect("create GII-21 tempdir");
+        let root = dir.path().canonicalize().expect("canonical GII-21 root");
+        let worktree = root.join("repo");
+        let storage_path = worktree.join(".libra");
+        fs::create_dir_all(storage_path.join("objects")).expect("create .libra/objects");
+
+        #[cfg(feature = "storage-sqlite")]
+        {
+            let db_path = storage_path.join(util::DATABASE);
+            let conn = crate::internal::db::create_database(
+                db_path.to_str().expect("UTF-8 GII-21 database path"),
+            )
+            .await
+            .expect("create GII-21 sqlite database");
+            conn.close().await.expect("close GII-21 sqlite database");
+        }
+        #[cfg(not(feature = "storage-sqlite"))]
+        {
+            crate::storage::runtime::init_redb_repository_storage(&storage_path)
+                .await
+                .expect("init GII-21 redb repository storage");
+        }
+
+        let mut index = Index::new();
+        for (rel, content) in tracked_files {
+            let full = worktree.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            fs::write(&full, content).expect("write tracked file");
+            let oid = ObjectHash::from_type_and_data(ObjectType::Blob, content);
+            let entry =
+                IndexEntry::new_from_file(Path::new(rel), oid, &worktree).expect("index entry");
+            index.add(entry);
+        }
+        index
+            .save(storage_path.join("index"))
+            .expect("save GII-21 index");
+
+        let scope = PinnedRequestScope {
+            scope: crate::internal::worktree_scope::WorktreeScope::Main,
+            workdir: worktree.clone(),
+            worktree_root: worktree,
+            gitdir: storage_path.clone(),
+            storage: storage_path,
+        };
+        let seed = ObjectHash::from_type_and_data(ObjectType::Blob, b"gii21-seed");
+        let snapshotter =
+            WorkspaceSnapshotter::new(scope, WorkspaceStatePointer::new("gii21", seed, 0))
+                .with_stat_short_circuit(false);
+        assert_eq!(
+            snapshotter.capture_policy,
+            CapturePolicy::TrackedAndUntracked
+        );
+        (dir, snapshotter)
+    }
+
+    /// GII-21 AC7 / GIC-18 AC3: replacing a tracked directory with a dangling
+    /// symlink completes with `Completeness::Full` and the exact expected `ScanResult`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_completes_full_on_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, snapshotter) = gii21_snapshot_fixture(&[("a/b/c/d", b"d\n")]).await;
+        fs::remove_dir_all(snapshotter.scope.worktree_root.join("a/b")).expect("rm -rf a/b");
+        symlink("missing", snapshotter.scope.worktree_root.join("a/b"))
+            .expect("create dangling symlink a/b -> missing");
+
+        let scan = snapshotter
+            .scan_working_copy()
+            .await
+            .expect("scan_working_copy must succeed on dangling symlink");
+        let expected = ScanResult {
+            tracked: BTreeMap::new(),
+            untracked: BTreeMap::from([(
+                "a/b".to_string(),
+                ObjectHash::from_type_and_data(ObjectType::Blob, b"missing"),
+            )]),
+            completeness: Completeness::Full,
+            bytes: 7,
+            reused_index_oid: BTreeSet::new(),
+        };
+        assert_eq!(scan, expected);
+    }
+
+    /// GII-21 AC8 / GIC-18 AC3: replacing tracked directories with mutually-referential
+    /// symlinks (`a/b -> b-2`, `a/b-2 -> b`) completes with `Completeness::Full` and
+    /// the exact expected `ScanResult` (zero ELOOP errors).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_completes_full_on_leading_symlink_loop() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, snapshotter) =
+            gii21_snapshot_fixture(&[("a/b/c/d", b"d\n"), ("a/b-2/c/d", b"d\n"), ("a/x", b"x\n")])
+                .await;
+        fs::remove_dir_all(snapshotter.scope.worktree_root.join("a/b")).expect("rm -rf a/b");
+        symlink("b-2", snapshotter.scope.worktree_root.join("a/b"))
+            .expect("create symlink a/b -> b-2");
+        fs::remove_dir_all(snapshotter.scope.worktree_root.join("a/b-2")).expect("rm -rf a/b-2");
+        symlink("b", snapshotter.scope.worktree_root.join("a/b-2"))
+            .expect("create symlink a/b-2 -> b");
+
+        let scan = snapshotter
+            .scan_working_copy()
+            .await
+            .expect("scan_working_copy must succeed on leading symlink loop");
+        let expected = ScanResult {
+            tracked: BTreeMap::from([(
+                "a/x".to_string(),
+                ObjectHash::from_type_and_data(ObjectType::Blob, b"x\n"),
+            )]),
+            untracked: BTreeMap::from([
+                (
+                    "a/b".to_string(),
+                    ObjectHash::from_type_and_data(ObjectType::Blob, b"b-2"),
+                ),
+                (
+                    "a/b-2".to_string(),
+                    ObjectHash::from_type_and_data(ObjectType::Blob, b"b"),
+                ),
+            ]),
+            completeness: Completeness::Full,
+            bytes: 6,
+            reused_index_oid: BTreeSet::new(),
+        };
+        assert_eq!(scan, expected);
+    }
 }

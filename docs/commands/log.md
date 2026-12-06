@@ -95,7 +95,9 @@ and still adds no erase-line sequences.
 ### `--output=<file>`
 
 `--output=<file>` writes the human-readable log to `<file>` and leaves stdout
-empty. An existing regular file is overwritten in place — same inode, same
+empty. When combined with `-q`/`--quiet` (e.g., `libra log -p -q --output=log.txt`),
+`-q`/`--quiet` suppresses preceding diff flags while still writing the commit headers
+to `<file>` and leaving stdout empty. An existing regular file is overwritten in place — same inode, same
 permissions, truncated through the verified descriptor, like Git's
 `xfopen(path, "w")` — while a directory target fails with `LBR-IO-002`. Any path
 whose final target lives inside the repository metadata directory `.libra/` is
@@ -161,35 +163,41 @@ libra log -R -p -1
 
 `--after=<date>` is a visible alias of `--since` and `--before=<date>` of `--until`;
 both spellings parse and fail identically (an unparseable date stays `LBR-CLI-002`,
-exit 129).
+exit 129). Repeated `--since`/`--after` flags and repeated `--until`/`--before` flags
+use last-one-wins semantics, and accept RFC 2822 dates, raw `<timestamp> <tz>` values,
+and `@<timestamp>` epochs in addition to ISO/RFC 3339 and relative expressions.
 
 ```bash
 libra log --after=2026-01-15 --oneline
 libra log --before=2026-02-15 --oneline
 ```
 
-### `--no-walk[=<mode>]`
+### `--no-walk[=<mode>]` / `--do-walk`
 
 With `--no-walk` log shows only the commits named on the command line and does not
 walk their ancestry. The bare flag (=`--no-walk=sorted`) orders them by commit time,
 newest first; `--no-walk=unsorted` keeps the command-line order. Any other mode is
-rejected with `LBR-CLI-002`.
+rejected with `LBR-CLI-002`. `--do-walk` re-enables normal ancestry traversal, overriding
+an earlier `--no-walk` (last-one-wins in both human and `--json` modes).
 
 ```bash
 libra log --no-walk --format=%H <commit-a> <commit-b>
 libra log --no-walk=unsorted --oneline <commit-a> <commit-b>
+libra log --no-walk --do-walk --oneline
 ```
 
-### `--tags[=<pattern>]`
+### `--tags[=<pattern>]` / `--no-tags`
 
 `--tags` pretends every ref under `refs/tags/` is listed on the command line: without
 an explicit revision it replaces the implicit `HEAD` start, and the pattern (Git
 wildmatch) restricts the tags taken. Combine it with `--no-walk` to list exactly the
-tagged commits.
+tagged commits. `--no-tags` cancels an earlier `--tags` (last-one-wins in both human
+and `--json` modes).
 
 ```bash
 libra log --tags --oneline
 libra log --tags='v*' --no-walk --format=%H
+libra log --tags --no-tags --oneline
 ```
 
 ### `--no-abbrev`
@@ -285,11 +293,12 @@ the indented message.
 ### `--date=<format>`
 
 Select the human-readable author/committer date mode. Supported modes are
-`default`, `short`, `iso`/`iso8601`, `iso-strict`/`iso8601-strict`, `human`,
+`default`, `short`, `iso`/`iso8601`, `iso-strict`/`iso8601-strict`, `human`
+(using Git's full relative/human date branches for `%ah`/`%ch` and `--date=human`),
 `rfc`/`rfc2822`, `unix`, `raw`, and `format:<strftime>` (the spec passes through
 verbatim, case-sensitively). `log.date` supplies the default for human `log` and
 `show` output; an explicit `--date` wins. Valid Git modes that this renderer does
-not yet implement (`relative`, `human`, `local`, and `auto:*`) are rejected when
+not yet implement (`relative`, `local`, and `auto:*`) are rejected when
 configured instead of being silently ignored. Dates in structured JSON keep
 their schema-defined RFC3339 representation.
 
@@ -592,8 +601,9 @@ In `--json` output every commit carries an additive `trailers` array
 ### `--since <DATE>`
 
 Show commits more recent than the specified date. Accepts `YYYY-MM-DD`,
-`YYYY-MM-DD HH:MM:SS ±HHMM`, RFC 3339, ISO 8601 basic numeric offsets
-(`YYYY-MM-DDTHH:MM:SS±HHMM`), Unix timestamps, and relative expressions.
+`YYYY-MM-DD HH:MM:SS ±HHMM`, RFC 3339, RFC 2822, ISO 8601 basic numeric offsets
+(`YYYY-MM-DDTHH:MM:SS±HHMM`), raw `<timestamp> <tz>`, `@<timestamp>`, Unix timestamps,
+and relative expressions. Repeated `--since`/`--after` flags follow last-one-wins semantics.
 
 ```bash
 libra log --since 2026-01-01
@@ -604,7 +614,8 @@ libra log --since "2 weeks ago"
 ### `--until <DATE>`
 
 Show commits older than the specified date. Accepts the same date formats as
-`--since`, including `YYYY-MM-DDTHH:MM:SS±HHMM`.
+`--since` (including RFC 2822, raw `<timestamp> <tz>`, `@<timestamp>`, and
+`YYYY-MM-DDTHH:MM:SS±HHMM`), and repeated `--until`/`--before` flags follow last-one-wins semantics.
 
 ```bash
 libra log --until 2026-03-01
@@ -882,7 +893,9 @@ Best-effort continuation of a file's history across renames. Paths are
 normalized from the current directory to the repository root. With
 `log.follow=true`, the same traversal is enabled automatically when exactly one
 positional path names an existing file; a single directory remains a normal
-directory filter. `--follow <FILE>` and `--no-follow` override the config. The
+directory filter. `--follow` and `--no-follow` are last-one-wins (no flag conflict)
+and override the config; when `--follow` remains active with 0 or more than 1
+pathspec, the command exits `128` (`--follow requires exactly one pathspec`). The
 config applies to human and JSON commit selection. Rename matching is exact-blob
 best effort, so content-changing and complex/non-linear renames remain outside
 the compatibility promise.
@@ -1117,8 +1130,8 @@ were used to choose the abbreviation length.
 
 ### `--follow`
 
-`--follow` is a boolean flag: the single pathspec names the file whose history is
-traced through renames. No pathspec, or more than one, fails with `LBR-CLI-002`
+`--follow` is a boolean flag (last-one-wins with `--no-follow`): the single pathspec names the file whose history is
+traced through renames. No pathspec, or more than one, fails with exit `128` (`LBR-CLI-002`)
 and Git's wording `--follow requires exactly one pathspec`. The deprecated
 `--follow=<FILE>` spelling keeps working for existing scripts and is equivalent
 to `--follow -- <FILE>`.

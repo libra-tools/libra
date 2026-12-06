@@ -473,6 +473,7 @@ See the user-facing `fetch` page for the local-path Git `objectformat=sha256` re
   - `CFP-21`（#878）：在 `dry_run` 与空更新早返回路径均构造 `fetch_head_records`，重写 `render_fetch_output` 统一在 stderr 输出 `From <display-remote>` 与 ` * branch/tag <name> -> FETCH_HEAD` 计划行（`show_fetch_head = write_fetch_head || dry_run`，覆盖 `--dry-run .`、`--dry-run <remote>` 与 `--dry-run --no-write-fetch-head`；非 dry-run `--no-write-fetch-head` 省略写入与计划行），移除旧版 `Already up to date with '...'` 与 `N objects fetched`，无变更配置抓取静默。
   - `CFP-22`（#879）：`FetchRepositoryResult` 新增结构化 `rejected: Vec<FetchRefRejection>`，SQLite/Redb 更新路径捕获非快进、检出分支与标签冲突拒绝，`format_fetch_porcelain` 在返回错误前于 stdout 输出 `! <old> <new> <local-ref>` 拒绝行。
   - `CFP-23`（#976）：`TagFetchMode::AutoFollow` 下不再把自动跟随标签传入 `build_fetch_head_records`（仍写入 `refs/tags/*`），并在 `FetchRepositoryResult.display_remote` 保留匿名 CLI 远端拼写（`.`、`../repo2`）供 `format_fetch_head` 使用（覆盖 `TC-1865` / `TC-2025`）。
+- 2026-12-05（Wave AB：`GIC-12` #875）：超过进程重试预算的仓库数据库锁争用返回 `RepositoryBusy { pending_repair_markers }`（点名繁忙数据库与待处理对象索引修复队列，不再误报 `LIBRA_STORAGE_TYPE`）；`fetch` 远端解析直接传播 DB 错误（`LBR-IO-001`）而非吞没为 `no configured remote`；非云命令的后台对象索引修复告警降级为 `tracing::debug!`，`cloud` 命令保持 `LBR-IO-002` fail-closed；全部 5 条原跳过的 `GII-15` 回归落地并通过。
 
 ## Issue #1048 `ext::` 传输拒绝合同（I1048-02）与端到端传输（I1048-04）
 

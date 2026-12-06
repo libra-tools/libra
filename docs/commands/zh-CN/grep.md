@@ -36,7 +36,7 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 
 当 stdout 被管道连接且下游命令提前退出时，`libra grep` 会静默正常结束，不打印 panic/backtrace 或 `Broken pipe` 诊断。
 
-退出码遵循 Git 的 grep 合同：有匹配时退出 0；没有选中匹配时退出 1，且不打印错误诊断；grep 命令错误（例如无效正则、缺失 pattern 文件或无效 `--tree` 修订）退出 2；对齐 Git 的 128 拒绝路径（`-O` 非工作树、`--no-index`/`--untracked` 修订/缺失/越界路径以及无效 `color.grep.<slot>` 值）退出 128。仓库模式在 Libra 仓库外运行等仓库预检错误仍使用标准 Libra fatal 退出码。
+退出码遵循 Git 的 grep 合同：有匹配时退出 0；没有选中匹配时退出 1，且不打印错误诊断；grep 命令错误（例如无效正则、缺失 pattern 文件或无效 `--tree` 修订）退出 2；对齐 Git 的 128 拒绝路径（`-O` 非工作树、`--no-index`/`--untracked` 修订/缺失/越界路径、布尔模式表达式语法错误以及无效 `color.grep.<slot>` 值）退出 128。仓库模式在 Libra 仓库外运行等仓库预检错误仍使用标准 Libra fatal 退出码。
 
 ## 模式表达式
 
@@ -45,7 +45,7 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 - **优先级：** `--not`（可重复，如 `--not --not`）> `--and` > `--or`。相邻模式之间为隐式 `--or`；开头或结尾的 `--or` 被忽略；仅给 `--or` 而无其它有效记号时，第一个位置参数仍作模式。
 - **整式取反（`-v`）：** 对整个表达式的求值结果取反。
 - **文件级 `--all-match`：** 沿顶层右结合 OR 树的右脊收集要求，每项须在文件中至少有一行命中才输出该文件命中行；位于左侧的括号组算一项，而唯一或最右侧的括号组会展开到右脊（与 Git 一致）。
-- **语法错误：** 下列 7 类错误均在搜索前以 `LBR-CLI-002`、退出码 2（Git 为 128）拒绝并零输出：`--and not preceded by pattern expression`、`--and not followed by pattern expression`、`--not not followed by pattern expression`、`--not followed by non pattern expression`、`unmatched ( for expression group`、`incomplete pattern expression group: )`、`option '<op>' must come before non-option arguments`。
+- **语法错误：** 下列 7 类错误均在搜索前以 `LBR-CLI-002`、退出码 `128`（与 Git 2.56.0 一致）拒绝并零输出：`--and not preceded by pattern expression`、`--and not followed by pattern expression`、`--not not followed by pattern expression`、`--not followed by non pattern expression`、`unmatched ( for expression group`、`incomplete pattern expression group: )`、`option '<op>' must come before non-option arguments`。
 
 ## 选项
 
@@ -481,14 +481,14 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | 显示函数 | `-p` / `--show-function` | `-p` / `--show-function` | N/A |
 | 最大深度 | `--max-depth <DEPTH>`、`--recursive`、`--no-recursive` | `--max-depth <DEPTH>`、`--recursive`、`--no-recursive` | 等价：`--recursive`（`-1`）、`--no-recursive`（`0`）与 `--max-depth` 按出现顺序最后者生效；含活动通配符的正向 pathspec 不受深度限制。未给 pathspec 时均从当前目录度量深度（无 pathspec 的仓库模式搜索限定到当前目录；传 `:/` 可搜索整个工作树）。 |
 | 线程 | 不支持 | `--threads` | N/A |
-| 颜色 | `--color` / `--no-color`、`color.grep`、`color.ui`、`color.grep.<slot>` | `--color` | 全局 `--color` 默认即 `auto`，显式 `--color=auto` 无法压过 `color.grep=always` |
+| 颜色 | `--color` / `--no-color`、`color.grep`、`color.ui`、`color.grep.<slot>` | `--color` | 显式 `--color=auto`/`--no-color` 覆盖 `color.grep`/`color.ui`；`color.grep.match*` 遵循 Git 声明顺序 |
 | JSON 输出 | 内置 JSON 结构 | 不支持 | N/A |
 
 注意：jj 没有内置 grep 命令。用户依赖 `grep`、`rg` 或 `ag` 等外部工具进行文本搜索。
 
 ## 颜色
 
-`libra grep` 按 Git 顺序决定是否着色：命令行 `--color` / `--no-color`（含 `NO_COLOR` / `--machine`）> `color.grep` > `color.ui` > 终端检测；JSON 输出（`--json` / `--machine`）永不着色。
+`libra grep` 按 Git 顺序决定是否着色：显式命令行 `--color[=<when>]` / `--no-color`（含显式 `--color=auto`，覆盖 `color.grep=always` 与 `color.ui=always`）> `color.grep` > `color.ui` > 终端检测；JSON 输出（`--json` / `--machine`）永不着色。
 
 - `color.grep` 与 `color.ui` 接受 `always`、`never`、`auto` 及 Git 布尔/整数值（`true`/`yes`/`on`/非零整数等同 `auto`；`false`/`no`/`off`/`0`/空值等同 `never`）；无效值在搜索前以 `LBR-CLI-002`（退出码 2）拒绝。
 - 支持的 `color.grep.<slot>` 槽位与默认值：
@@ -499,11 +499,11 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
   - `color.grep.context`（默认无）
   - `color.grep.selected`（默认无）
   - `color.grep.function`（默认无）
-  - `color.grep.match`（别名，同时设置 `color.grep.matchSelected` 与 `color.grep.matchContext`）
+  - `color.grep.match`（别名，同时设置 `color.grep.matchSelected` 与 `color.grep.matchContext`，并按 system → global → local → `-c` 级联与声明顺序与 `matchSelected`/`matchContext` 互覆盖）
   - `color.grep.matchSelected`（默认粗体红 `\e[1;31m`）
   - `color.grep.matchContext`（默认粗体红 `\e[1;31m`）
 - 颜色值遵循 Git 语法：属性词（`bold`、`dim`、`italic`、`ul`、`blink`、`reverse`、`strike`、`no-*`）加可选前景/背景色（颜色名、0–255、`#rrggbb`/`#rgb`、`normal`），转义序列以 `\e[m` 结束；无效 `color.grep.<slot>` 值即使传入 `--color=never` 也在搜索前以 `LBR-CLI-002`、退出码 `128` 拒绝。
-- 已知差异（`DEFER-GR-05`）：① 全局 `--color` 默认值即为 `auto`，因此显式 `--color=auto` 无法压过 `color.grep=always`；② `NO_COLOR` / `TERM=dumb` 按 Libra 全局输出策略将 `auto` 降为 `never`；③ 同时配置 `color.grep.match` 与 `color.grep.matchSelected`/`color.grep.matchContext` 时，后者始终覆盖前者而非按配置写入顺序覆盖。
+- 已知差异：`NO_COLOR` / `TERM=dumb` 按 Libra 全局输出策略将 `auto` 降为 `never`。
 
 ## 错误处理
 
@@ -517,7 +517,7 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | `--no-index` / `--untracked` 在 `--` 前出现位置参数（`--no-index or --untracked cannot be used with revs`） | `LBR-CLI-002`（CliInvalidArguments） | 128 |
 | `--no-index` / `--untracked` 未分隔缺失路径（`<path>: no such path in the working tree.`） | `LBR-CLI-002`（CliInvalidArguments） | 128 |
 | `--no-index` 越界目录树路径（`'<path>' is outside the directory tree`） | `LBR-CLI-002`（CliInvalidArguments） | 128 |
-| 模式表达式语法错误（`--and not preceded by pattern expression`、`--and not followed by pattern expression`、`--not not followed by pattern expression`、`--not followed by non pattern expression`、`unmatched ( for expression group`、`incomplete pattern expression group: )`、`option '<op>' must come before non-option arguments`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
+| 模式表达式语法错误（`--and not preceded by pattern expression`、`--and not followed by pattern expression`、`--not not followed by pattern expression`、`--not followed by non pattern expression`、`unmatched ( for expression group`、`incomplete pattern expression group: )`、`option '<op>' must come before non-option arguments`） | `LBR-CLI-002`（CliInvalidArguments） | 128 |
 | 修订解析时的仓库读取失败 | `LBR-REPO-002`（RepoCorrupt） | 2（Git 为 128） |
 | 未找到匹配 | 仅状态信号 | 1 |
 | 在已跟踪内容上使用 `--[no-]exclude-standard`（默认 / `--cached` / `--tree`） | `LBR-CLI-002`（CliInvalidArguments） | 2 |

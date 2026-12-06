@@ -326,9 +326,8 @@ fn captured_stat_times(
 }
 
 /// Whether any parent component of a tracked relative path is a symlink.
-fn tracked_path_has_symlink_leading_component(workdir: &Path, file: &str) -> bool {
-    let relative = Path::new(file);
-    let Some(parent) = relative.parent() else {
+pub(crate) fn tracked_path_has_symlink_leading_component(workdir: &Path, file: &Path) -> bool {
+    let Some(parent) = file.parent() else {
         return false;
     };
     let mut current = workdir.to_path_buf();
@@ -406,21 +405,22 @@ fn collect_tracked_worktree_changes(
         if stage0_entry.is_some_and(|entry| entry.flags.skip_worktree) {
             continue;
         }
+        // Git's `has_symlink_leading_path`: a tracked path (including a nested
+        // gitlink) with any symlink among its leading components is treated as
+        // deleted in the worktree, never traversed (which could loop or leave
+        // the repository).
+        if tracked_path_has_symlink_leading_component(workdir, file) {
+            if !budget.try_take() {
+                break;
+            }
+            changes.deleted.push(file.clone());
+            continue;
+        }
         // A gitlink (mode 0o160000) records a submodule COMMIT, not a blob:
         // hashing the directory as file content would fail and be reported
         // as an unreadable path. Submodule status is out of R0 scope, so the
         // entry is skipped rather than mis-reported.
         if stage0_entry.is_some_and(|entry| entry.mode == 0o160000) {
-            continue;
-        }
-        // Git's `has_symlink_leading_path`: a tracked path with any symlink
-        // among its leading components is treated as deleted in the worktree,
-        // never traversed (which could loop or leave the repository).
-        if tracked_path_has_symlink_leading_component(workdir, &file.to_string_lossy()) {
-            if !budget.try_take() {
-                break;
-            }
-            changes.deleted.push(file.clone());
             continue;
         }
         let file_abs = workdir.join(file);

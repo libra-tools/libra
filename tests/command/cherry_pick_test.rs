@@ -6620,3 +6620,124 @@ fn cherry_pick_routes_index_publish() {
         "cherry-pick must bump index-tx epoch (before={before}, after={after})"
     );
 }
+
+// ============================================================================
+// SAA-07 (#731 / TC-0524 / t3505#17): cherry-pick --empty=keep + show format:%B
+// ============================================================================
+
+#[test]
+fn cherry_pick_empty_keep_show_message_matches_git() {
+    use std::process::Command;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let libra_repo = work.path().join("libra_repo");
+    let git_repo = work.path().join("git_repo");
+    let home = work.path().join("home");
+    std::fs::create_dir_all(&libra_repo).expect("mkdir libra repo");
+    std::fs::create_dir_all(&git_repo).expect("mkdir git repo");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+
+    // Libra fixture matching t3505#17: base -> main adds file2; fork adds same file2;
+    // detach at fork^0; cherry-pick --empty=keep main.
+    init_repo_via_cli(&libra_repo);
+    configure_identity_via_cli(&libra_repo);
+    std::fs::write(libra_repo.join("file1"), "base\n").expect("write file1");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1"], &libra_repo),
+        "add file1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &libra_repo),
+        "base commit",
+    );
+    std::fs::write(libra_repo.join("file2"), "same\n").expect("write file2");
+    assert_cli_success(
+        &run_libra_command(&["add", "file2"], &libra_repo),
+        "add file2",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "add file2 on main", "--no-verify"],
+            &libra_repo,
+        ),
+        "main commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "fork", "HEAD~1"], &libra_repo),
+        "switch -c fork",
+    );
+    std::fs::write(libra_repo.join("file2"), "same\n").expect("write fork file2");
+    assert_cli_success(
+        &run_libra_command(&["add", "file2"], &libra_repo),
+        "add fork file2",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "add file2 on the side", "--no-verify"],
+            &libra_repo,
+        ),
+        "fork commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "fork"], &libra_repo),
+        "detach at fork",
+    );
+    let before_head = cp_rev_parse(&libra_repo, "HEAD");
+    let pick_out = run_libra_command(&["cherry-pick", "--empty=keep", "main"], &libra_repo);
+    assert_cli_success(&pick_out, "AC1 cherry-pick --empty=keep main");
+    let after_head = cp_rev_parse(&libra_repo, "HEAD");
+    assert_ne!(
+        after_head, before_head,
+        "AC1 HEAD must advance with new empty commit"
+    );
+    let libra_show = run_libra_command(
+        &["show", "--no-patch", "--pretty=format:%B", "HEAD"],
+        &libra_repo,
+    );
+    assert_cli_success(&libra_show, "libra show --no-patch --pretty=format:%B HEAD");
+
+    // Git 2.56.0 reference fixture.
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&git_repo)
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000");
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    git(&["init", "-q", "-b", "main", "."]);
+    std::fs::write(git_repo.join("file1"), "base\n").expect("write git file1");
+    git(&["add", "file1"]);
+    git(&["commit", "-q", "-m", "base"]);
+    std::fs::write(git_repo.join("file2"), "same\n").expect("write git file2");
+    git(&["add", "file2"]);
+    git(&["commit", "-q", "-m", "add file2 on main"]);
+    git(&["checkout", "-q", "-b", "fork", "HEAD~1"]);
+    std::fs::write(git_repo.join("file2"), "same\n").expect("write git fork file2");
+    git(&["add", "file2"]);
+    git(&["commit", "-q", "-m", "add file2 on the side"]);
+    git(&["checkout", "-q", "fork^0"]);
+    git(&["cherry-pick", "--empty=keep", "main"]);
+    let git_show = git(&["show", "--no-patch", "--pretty=format:%B", "HEAD"]);
+
+    assert_eq!(
+        libra_show.stdout, b"add file2 on main\n",
+        "AC1 exact message bytes with single trailing newline"
+    );
+    assert_eq!(
+        libra_show.stdout, git_show.stdout,
+        "AC1 cherry-pick --empty=keep + show --no-patch --pretty=format:%B must match Git byte-for-byte"
+    );
+}

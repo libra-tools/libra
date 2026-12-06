@@ -9440,3 +9440,210 @@ fn test_fetch_redacts_url_credentials_in_discovery_and_transfer_errors() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = server.join();
 }
+
+fn setup_tc1375_local_mirror_repo(root: &Path) -> PathBuf {
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).expect("mkdir tc1375 repo");
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--allow-empty", "-m", "test", "--no-verify"],
+            &repo,
+        ),
+        "tc1375 empty commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["clone", "--mirror", ".", "one"], &repo),
+        "tc1375 mirror clone",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "remote_one", "./one"], &repo),
+        "tc1375 remote add",
+    );
+    let mirror = repo.join("one");
+    assert_cli_success(
+        &run_libra_command(&["tag", "tag_one"], &mirror),
+        "tc1375 tag_one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch_one"], &mirror),
+        "tc1375 branch_one",
+    );
+    repo
+}
+
+/// GII-15 AC2 / GIC-12: `libra fetch remote_one` survives a 2-second storage-type
+/// repository lock injected via `LIBRA_TEST_STORAGE_TYPE_READ_LOCK_MS=2000`.
+#[test]
+fn local_mirror_fetch_survives_storage_type_read_lock() {
+    let temp = tempdir().expect("tempdir");
+    let repo = setup_tc1375_local_mirror_repo(temp.path());
+
+    let out = run_libra_command_with_env(
+        &["fetch", "remote_one"],
+        &repo,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_STORAGE_TYPE_READ_LOCK_MS", "2000"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failpoint: storage-type-read-lock engaged"),
+        "expected failpoint engagement marker in stderr:\n{stderr}"
+    );
+    assert!(
+        out.status.success(),
+        "fetch remote_one must survive a 2s storage-type read lock; exit={:?}\nstderr:\n{stderr}",
+        out.status.code()
+    );
+    assert!(
+        !stderr.contains("LIBRA_STORAGE_TYPE"),
+        "successful fetch must not report LIBRA_STORAGE_TYPE:\n{stderr}"
+    );
+    assert_cli_success(
+        &run_libra_command(&["rev-parse", "--verify", "refs/tags/tag_one"], &repo),
+        "tag_one fetched",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "rev-parse",
+                "--verify",
+                "refs/remotes/remote_one/branch_one",
+            ],
+            &repo,
+        ),
+        "branch_one fetched",
+    );
+}
+
+/// GII-15 AC3 / GIC-12 AC1: running the tc1375 local-mirror fetch sequence in
+/// 20 fresh directories achieves 100% exit-0 success with zero storage-config
+/// or bogus no-configured-remote errors.
+#[test]
+fn local_mirror_fetch_never_reports_storage_config_error() {
+    for i in 0..20 {
+        let temp = tempdir().expect("tempdir");
+        let repo = setup_tc1375_local_mirror_repo(temp.path());
+        let out = run_libra_command(&["fetch", "remote_one"], &repo);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "tc1375 iteration {i} failed (exit={:?}):\n{stderr}",
+            out.status.code()
+        );
+        for forbidden in [
+            "LBR-IO-001",
+            "LBR-IO-002",
+            "LBR-REPO-002",
+            "LIBRA_STORAGE_TYPE",
+            "no configured remote for the current branch",
+            "durable object-index repair",
+            "but more remain",
+        ] {
+            assert!(
+                !stderr.contains(forbidden),
+                "tc1375 iteration {i} leaked `{forbidden}` on stderr:\n{stderr}"
+            );
+        }
+    }
+}
+
+/// GIC-12 AC1 (Body Minimal Reproduction): repeating bare-clone + `fetch --tags`
+/// 10 times in fresh directories succeeds 10/10 with zero storage/remote errors
+/// or repair-drain stderr warnings.
+#[test]
+fn bare_clone_fetch_tags_ten_iterations_clean() {
+    for i in 0..10 {
+        let temp = tempdir().expect("tempdir");
+        let src = temp.path().join("src");
+        let bare = temp.path().join("bare.git");
+        fs::create_dir_all(&src).expect("mkdir src");
+        init_repo_via_cli(&src);
+        configure_identity_via_cli(&src);
+        fs::write(src.join("a.txt"), format!("iter-{i}\n")).expect("write a.txt");
+        assert_cli_success(&run_libra_command(&["add", "."], &src), "add src");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &src),
+            "commit src",
+        );
+        assert_cli_success(
+            &run_libra_command(&["clone", "--bare", ".", bare.to_str().unwrap()], &src),
+            "bare clone",
+        );
+        assert_cli_success(
+            &run_libra_command(&["tag", "-a", "-m", "release", "v1.0"], &src),
+            "create tag v1.0",
+        );
+        let out = run_libra_command(&["fetch", "--tags"], &bare);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "bare-clone fetch --tags iteration {i} failed (exit={:?}):\n{stderr}",
+            out.status.code()
+        );
+        for forbidden in [
+            "LBR-IO-001",
+            "LBR-IO-002",
+            "LBR-REPO-002",
+            "LIBRA_STORAGE_TYPE",
+            "no configured remote for the current branch",
+            "durable object-index repair",
+            "but more remain",
+        ] {
+            assert!(
+                !stderr.contains(forbidden),
+                "bare-clone iteration {i} leaked `{forbidden}` on stderr:\n{stderr}"
+            );
+        }
+        assert_cli_success(
+            &run_libra_command(&["rev-parse", "--verify", "refs/tags/v1.0"], &bare),
+            "v1.0 fetched into bare clone",
+        );
+    }
+}
+
+/// GIC-12 AC2: when `fetch` hits a repository store lock past the 5s busy
+/// budget, it reports the busy repository store / pending repair queue instead
+/// of `failed to read object storage configuration for LIBRA_STORAGE_TYPE`.
+#[test]
+fn local_mirror_fetch_past_busy_budget_never_reports_storage_type() {
+    let temp = tempdir().expect("tempdir");
+    let repo = setup_tc1375_local_mirror_repo(temp.path());
+    let marker_dir = repo.join(".libra/object-index-repair");
+    fs::create_dir_all(&marker_dir).expect("mkdir repair dir");
+    let oid = "1111111111111111111111111111111111111111";
+    fs::write(
+        marker_dir.join(format!("{oid}.blob.json")),
+        format!(r#"{{"schema_version":1,"o_id":"{oid}","o_type":"blob","o_size":4}}"#),
+    )
+    .expect("write marker");
+
+    let out = run_libra_command_with_env(
+        &["fetch", "remote_one"],
+        &repo,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_STORAGE_TYPE_READ_LOCK_MS", "6500"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "fetch held past 5s busy budget must fail closed; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("failpoint: storage-type-read-lock engaged"),
+        "expected failpoint engagement in stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("LIBRA_STORAGE_TYPE"),
+        "past-budget fetch error must never misreport LIBRA_STORAGE_TYPE:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("repository database is busy") && stderr.contains("object-index repair"),
+        "past-budget fetch error must name busy DB and pending repair queue:\n{stderr}"
+    );
+}

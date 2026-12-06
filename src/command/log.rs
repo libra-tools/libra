@@ -156,6 +156,8 @@ pub(crate) struct DiffFormatPositions {
     name_status: Option<usize>,
     raw: Option<usize>,
     numstat: Option<usize>,
+    dirstat: Option<usize>,
+    quiet: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -169,6 +171,7 @@ struct ResolvedDiffFormats {
     name_status: bool,
     raw: bool,
     numstat: bool,
+    suppress_dirstat: bool,
 }
 
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
@@ -231,10 +234,20 @@ pub struct LogArgs {
     #[clap(long, value_name = "PATTERN")]
     pub author: Option<String>,
     /// Show commits more recent than DATE (RFC3339, `YYYY-MM-DD`, or relative like `24h` / `7d`)
-    #[clap(long, value_name = "DATE", visible_alias = "after")]
+    #[clap(
+        long,
+        value_name = "DATE",
+        visible_alias = "after",
+        overrides_with = "since"
+    )]
     pub since: Option<String>,
     /// Show commits older than DATE (RFC3339, `YYYY-MM-DD`, or relative like `1h`)
-    #[clap(long, value_name = "DATE", visible_alias = "before")]
+    #[clap(
+        long,
+        value_name = "DATE",
+        visible_alias = "before",
+        overrides_with = "until"
+    )]
     pub until: Option<String>,
     /// Custom pretty format string (e.g. `%h - %s`)
     #[clap(long, value_name = "FORMAT", overrides_with_all = ["oneline", "format"])]
@@ -272,9 +285,13 @@ pub struct LogArgs {
         value_name = "MODE",
         num_args = 0..=1,
         default_missing_value = "sorted",
-        require_equals = true
+        require_equals = true,
+        overrides_with_all = ["no_walk", "do_walk"]
     )]
     pub no_walk: Option<String>,
+    /// Undo a preceding `--no-walk` so history is walked normally
+    #[clap(long = "do-walk", overrides_with_all = ["no_walk", "do_walk"])]
+    pub do_walk: bool,
     /// Write the human-readable output to FILE instead of stdout (the file
     /// must not exist yet and must stay outside `.libra/`)
     #[clap(long, value_name = "FILE")]
@@ -297,9 +314,13 @@ pub struct LogArgs {
         value_name = "PATTERN",
         num_args = 0..=1,
         default_missing_value = "*",
-        require_equals = true
+        require_equals = true,
+        overrides_with_all = ["tags", "no_tags"]
     )]
     pub tags: Option<String>,
+    /// Undo a preceding `--tags`
+    #[clap(long = "no-tags", overrides_with_all = ["tags", "no_tags"])]
+    pub no_tags: bool,
     /// Draw a text-based graphical representation of the commit history
     #[clap(long)]
     pub graph: bool,
@@ -603,12 +624,12 @@ pub struct LogArgs {
         num_args = 0..=1,
         default_missing_value = "",
         require_equals = true,
-        conflicts_with = "no_follow"
+        overrides_with_all = ["follow", "no_follow"]
     )]
     pub follow: Option<String>,
 
     /// Do not follow renames, overriding `log.follow=true`.
-    #[clap(long = "no-follow")]
+    #[clap(long = "no-follow", overrides_with_all = ["follow", "no_follow"])]
     pub no_follow: bool,
 
     /// Trace the evolution of the line range in the given file.
@@ -1856,10 +1877,9 @@ fn resolve_follow_path(args: &LogArgs, paths: &[String]) -> CliResult<Option<std
         None => Ok(None),
         Some("") => match paths {
             [single] => Ok(Some(util::to_workdir_path(single))),
-            _ => Err(
-                CliError::command_usage("--follow requires exactly one pathspec")
-                    .with_stable_code(StableErrorCode::CliInvalidArguments),
-            ),
+            _ => Err(CliError::fatal("--follow requires exactly one pathspec")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)),
         },
         Some(explicit) => Ok(Some(util::to_workdir_path(explicit))),
     }
@@ -2676,10 +2696,9 @@ fn validate_line_range_args(args: &LogArgs, paths: &[String]) -> CliResult<()> {
         );
     }
     if args.follow.is_some() {
-        return Err(
-            CliError::command_usage("--follow requires exactly one pathspec")
-                .with_stable_code(StableErrorCode::CliInvalidArguments),
-        );
+        return Err(CliError::fatal("--follow requires exactly one pathspec")
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
     let ranges = resolve_line_ranges(&args.line_range)?;
     for range in &ranges {
@@ -3025,6 +3044,9 @@ async fn commit_affects_line_range(
 }
 
 fn last_command_line_position(matches: &ArgMatches, id: &str) -> Option<usize> {
+    if !matches.ids().any(|present| present == id) {
+        return None;
+    }
     if matches.value_source(id) != Some(ValueSource::CommandLine) {
         return None;
     }
@@ -3032,6 +3054,13 @@ fn last_command_line_position(matches: &ArgMatches, id: &str) -> Option<usize> {
 }
 
 pub(crate) fn diff_format_positions(matches: &ArgMatches) -> DiffFormatPositions {
+    let dirstat = [
+        last_command_line_position(matches, "dirstat"),
+        last_command_line_position(matches, "dirstat_by_file"),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
     DiffFormatPositions {
         patch: last_command_line_position(matches, "patch"),
         no_patch: last_command_line_position(matches, "no_patch"),
@@ -3042,6 +3071,8 @@ pub(crate) fn diff_format_positions(matches: &ArgMatches) -> DiffFormatPositions
         name_status: last_command_line_position(matches, "name_status"),
         raw: last_command_line_position(matches, "raw"),
         numstat: last_command_line_position(matches, "numstat"),
+        dirstat,
+        quiet: last_command_line_position(matches, "quiet"),
     }
 }
 
@@ -3075,6 +3106,7 @@ fn resolve_diff_formats(positions: DiffFormatPositions) -> ResolvedDiffFormats {
         name_status,
         raw,
         numstat,
+        suppress_dirstat: false,
     }
 }
 
@@ -3089,31 +3121,71 @@ fn legacy_diff_formats(args: &LogArgs) -> ResolvedDiffFormats {
         name_status: args.name_status,
         raw: args.raw,
         numstat: args.numstat,
+        suppress_dirstat: false,
     }
 }
 
 fn resolved_diff_formats(
     args: &LogArgs,
     positions: Option<DiffFormatPositions>,
+    quiet_output_redirect: bool,
 ) -> CliResult<ResolvedDiffFormats> {
     let has_positions = positions.is_some();
-    let resolved = positions
+    let mut resolved = positions
         .map(resolve_diff_formats)
         .unwrap_or_else(|| legacy_diff_formats(args));
     let name_output_conflict = (resolved.no_patch && (resolved.name_only || resolved.name_status))
         || (resolved.name_only && resolved.name_status);
-
-    // `-L` always prints the hunks of the tracked range, like Git.
-    let mut resolved = resolved;
-    if (!args.line_range.is_empty() || args.cc) && !resolved.no_patch {
-        resolved.patch = true;
-    }
     if has_positions && name_output_conflict {
         return Err(CliError::fatal(
             "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
         )
         .with_exit_code(129)
         .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+
+    // LSD-18 (#963): when `-q`/`--quiet` is combined with `--output=<file>`
+    // (human mode), treat `-q` like Git's `--no-patch` for diff suppression
+    // unless overridden by a later diff-format flag, while still opening and
+    // writing commit headers to `--output=<file>`.
+    if quiet_output_redirect {
+        if let Some(pos) = positions
+            && let Some(quiet_pos) = pos.quiet
+        {
+            let suppress_pos = pos
+                .no_patch
+                .into_iter()
+                .chain(std::iter::once(quiet_pos))
+                .max();
+            resolved.patch = after_last_no_patch(pos.patch, suppress_pos);
+            resolved.stat = after_last_no_patch(pos.stat, suppress_pos);
+            resolved.shortstat = after_last_no_patch(pos.shortstat, suppress_pos);
+            resolved.patch_with_stat = after_last_no_patch(pos.patch_with_stat, suppress_pos);
+            resolved.name_only = after_last_no_patch(pos.name_only, suppress_pos);
+            resolved.name_status = after_last_no_patch(pos.name_status, suppress_pos);
+            resolved.raw = after_last_no_patch(pos.raw, suppress_pos);
+            resolved.numstat = after_last_no_patch(pos.numstat, suppress_pos);
+            let keep_dirstat = after_last_no_patch(pos.dirstat, suppress_pos);
+            resolved.suppress_dirstat = !keep_dirstat;
+            resolved.no_patch = !(resolved.patch
+                || resolved.stat
+                || resolved.shortstat
+                || resolved.patch_with_stat
+                || resolved.raw
+                || resolved.numstat
+                || keep_dirstat);
+        } else {
+            resolved = ResolvedDiffFormats {
+                no_patch: true,
+                suppress_dirstat: true,
+                ..ResolvedDiffFormats::default()
+            };
+        }
+    }
+
+    // `-L` always prints the hunks of the tracked range, like Git.
+    if (!args.line_range.is_empty() || args.cc) && !resolved.no_patch {
+        resolved.patch = true;
     }
 
     Ok(resolved)
@@ -3281,7 +3353,7 @@ async fn execute_walk_reflogs(
     // Enforce newest-first ordering across both backends: timestamp DESC, then id DESC.
     logs.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
 
-    if output.quiet {
+    if output.quiet && args.output.is_none() {
         return Ok(());
     }
 
@@ -3468,7 +3540,8 @@ async fn execute_walk_reflogs(
 /// receive the legacy order-independent diff-format behavior. The CLI
 /// dispatcher uses parsed argument positions to apply option-order semantics.
 pub async fn execute_safe(args: LogArgs, output: &OutputConfig) -> CliResult<()> {
-    let diff_formats = resolved_diff_formats(&args, None)?;
+    let quiet_output_redirect = output.quiet && args.output.is_some() && !output.is_json();
+    let diff_formats = resolved_diff_formats(&args, None, quiet_output_redirect)?;
     let identity_filters = LogIdentityFilters::from_args(&args);
     execute_safe_with_diff_formats(args, output, diff_formats, identity_filters).await
 }
@@ -3479,7 +3552,8 @@ pub(crate) async fn execute_safe_with_positions_and_identity_filters(
     positions: DiffFormatPositions,
     identity_filters: LogIdentityFilters,
 ) -> CliResult<()> {
-    let diff_formats = resolved_diff_formats(&args, Some(positions))?;
+    let quiet_output_redirect = output.quiet && args.output.is_some() && !output.is_json();
+    let diff_formats = resolved_diff_formats(&args, Some(positions), quiet_output_redirect)?;
     execute_safe_with_diff_formats(args, output, diff_formats, identity_filters).await
 }
 
@@ -3499,6 +3573,9 @@ async fn execute_safe_with_diff_formats(
         } else {
             format!("files,{param}")
         });
+    }
+    if diff_formats.suppress_dirstat {
+        args.dirstat = None;
     }
     if args.walk_reflogs {
         validate_walk_reflogs_args(&args, output)?;
@@ -3691,7 +3768,7 @@ async fn execute_safe_with_diff_formats(
         abbrev_length_for(&rendered)
     };
 
-    if output.quiet {
+    if output.quiet && args.output.is_none() {
         return validate_selected_log_commits(
             &selected_commits,
             name_only,
@@ -4286,50 +4363,86 @@ fn file_identity(metadata: &std::fs::Metadata) -> (u64, u128) {
     }
 }
 
-/// Hard-link count of an open file.
-fn link_count(metadata: &std::fs::Metadata) -> u64 {
+/// Hard link count of an open file descriptor when the platform exposes it.
+fn file_link_count(metadata: &std::fs::Metadata) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        metadata.nlink()
+        Some(metadata.nlink())
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        metadata.number_of_links().unwrap_or(1) as u64
+        metadata.number_of_links().map(u64::from)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = metadata;
-        1
+        None
     }
 }
 
+/// Hard cap on entries visited when verifying whether a hard-linked `--output`
+/// target aliases a file inside `.libra/`. Exceeding the bound fails closed so
+/// overwriting a hard link can never hang on an unbounded tree.
+const MAX_METADATA_INODE_SCAN_ENTRIES: usize = 65_536;
+
 /// Whether any file inside `root` shares the identity of `metadata`.
-fn inode_reachable_from(root: &std::path::Path, metadata: &std::fs::Metadata) -> bool {
+///
+/// Follows symlinked directories with `(dev, ino)` cycle tracking, enforces
+/// `max_entries`, and fails closed on any directory traversal or metadata error
+/// so an incomplete scan can never silently allow truncating a protected
+/// repository metadata file.
+fn inode_reachable_from(
+    root: &std::path::Path,
+    metadata: &std::fs::Metadata,
+    max_entries: usize,
+) -> std::io::Result<bool> {
     let identity = file_identity(metadata);
+    let root_meta = std::fs::metadata(root)?;
+    let mut visited_dirs = std::collections::HashSet::new();
+    visited_dirs.insert(file_identity(&root_meta));
+    let mut visited_entries = 0usize;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if file_type.is_dir() {
-                stack.push(path);
-                continue;
+        let entries = std::fs::read_dir(&dir)?;
+        for entry_res in entries {
+            visited_entries += 1;
+            if visited_entries > max_entries {
+                return Err(std::io::Error::other(format!(
+                    "metadata inode scan exceeded maximum entry limit ({max_entries})"
+                )));
             }
-            if let Ok(candidate) = std::fs::metadata(&path)
-                && file_identity(&candidate) == identity
-            {
-                return true;
+            let entry = entry_res?;
+            let path = entry.path();
+            let lmeta = std::fs::symlink_metadata(&path)?;
+            if file_identity(&lmeta) == identity {
+                return Ok(true);
+            }
+            if lmeta.file_type().is_dir() {
+                if visited_dirs.insert(file_identity(&lmeta)) {
+                    stack.push(path);
+                }
+            } else if lmeta.file_type().is_symlink() {
+                match std::fs::metadata(&path) {
+                    Ok(target_meta) => {
+                        if file_identity(&target_meta) == identity {
+                            return Ok(true);
+                        }
+                        if target_meta.is_dir() && visited_dirs.insert(file_identity(&target_meta))
+                        {
+                            stack.push(path);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // A dangling symlink cannot reference our already-open target descriptor.
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Output sink for the human-readable log: the configured pager, or a freshly
@@ -4388,6 +4501,7 @@ impl LogSink {
         let storage = util::storage_path();
         let parent = final_target
             .parent()
+            .filter(|p| !p.as_os_str().is_empty())
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let absolute_parent = if parent.is_absolute() {
@@ -4400,8 +4514,9 @@ impl LogSink {
                 })?
                 .join(&parent)
         };
-        // Compare the lexically normalized paths so a path that does not exist
-        // yet is still recognised as living inside `.libra/`.
+        // Compare both lexically normalized paths and symlink-resolved canonical
+        // paths so a symlinked parent (e.g. `alias -> .libra`) or nonexistent
+        // path beneath it can never bypass the `.libra/` metadata guard.
         let normalize = |path: &std::path::Path| -> std::path::PathBuf {
             let mut out = std::path::PathBuf::new();
             for component in path.components() {
@@ -4415,18 +4530,59 @@ impl LogSink {
             }
             out
         };
+        let resolve_existing_ancestors = |path: &std::path::Path| -> std::path::PathBuf {
+            let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+            let mut probe = path.to_path_buf();
+            loop {
+                if let Ok(canon) = std::fs::canonicalize(&probe) {
+                    let mut resolved = canon;
+                    for part in suffix.into_iter().rev() {
+                        resolved.push(part);
+                    }
+                    return resolved;
+                }
+                match probe.file_name() {
+                    Some(name) => {
+                        suffix.push(name.to_os_string());
+                        if !probe.pop() {
+                            return normalize(path);
+                        }
+                    }
+                    None => return normalize(path),
+                }
+            }
+        };
         let normalized_parent = normalize(&absolute_parent);
         let normalized_storage = normalize(&storage);
-        if normalized_parent.starts_with(&normalized_storage) {
+        let canonical_storage =
+            std::fs::canonicalize(&storage).unwrap_or_else(|_| normalized_storage.clone());
+        let canonical_parent = resolve_existing_ancestors(&absolute_parent);
+        if normalized_parent.starts_with(&normalized_storage)
+            || canonical_parent.starts_with(&canonical_storage)
+        {
             return Err(CliError::fatal(format!(
                 "refusing to write log output inside the repository metadata directory ({})",
-                normalized_parent.display()
+                canonical_parent.display()
             ))
             .with_stable_code(StableErrorCode::IoWriteFailed));
         }
+        let open_target = match final_target.file_name() {
+            Some(file_name) => {
+                let candidate = canonical_parent.join(file_name);
+                if candidate.starts_with(&canonical_storage) {
+                    return Err(CliError::fatal(format!(
+                        "refusing to write log output inside the repository metadata directory ({})",
+                        candidate.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed));
+                }
+                candidate
+            }
+            None => final_target.clone(),
+        };
         // `LS-37`: existing regular files are overwritten in place, the way
         // Git's `xfopen(path, "w")` truncates them — same inode, same mode.
-        match std::fs::metadata(&final_target) {
+        match std::fs::metadata(&open_target) {
             Ok(metadata) if metadata.is_dir() => {
                 return Err(CliError::fatal(format!(
                     "could not open '{}' for writing: Is a directory",
@@ -4442,10 +4598,12 @@ impl LogSink {
                 } else {
                     normalize(&absolute_parent.join(&final_target))
                 };
-                if normalized_target.starts_with(&normalized_storage) {
+                if normalized_target.starts_with(&normalized_storage)
+                    || open_target.starts_with(&canonical_storage)
+                {
                     return Err(CliError::fatal(format!(
                         "refusing to write log output inside the repository metadata directory ({})",
-                        normalized_target.display()
+                        open_target.display()
                     ))
                     .with_stable_code(StableErrorCode::IoWriteFailed));
                 }
@@ -4453,7 +4611,7 @@ impl LogSink {
                 // verified before any byte is destroyed.
                 let file = std::fs::OpenOptions::new()
                     .write(true)
-                    .open(&final_target)
+                    .open(&open_target)
                     .map_err(|error| {
                         CliError::fatal(format!(
                             "could not open '{}' for writing: {error}",
@@ -4475,14 +4633,63 @@ impl LogSink {
                     ))
                     .with_stable_code(StableErrorCode::IoWriteFailed));
                 }
-                // A second link could point at repository state: refuse when
-                // this inode is also reachable inside `.libra/`.
-                if link_count(&opened) > 1 && inode_reachable_from(&normalized_storage, &opened) {
+                // Re-verify the opened target's canonical path in O(1) so
+                // single-link files cannot race into `.libra/` via a parent
+                // symlink swap and do not pay for a storage directory walk.
+                let canonical_opened = std::fs::canonicalize(&open_target).map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to verify canonical path of --output target {}: {error}",
+                        final_target.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+                })?;
+                if canonical_opened.starts_with(&canonical_storage) {
                     return Err(CliError::fatal(format!(
-                        "refusing to overwrite {} because it shares an inode with repository metadata",
+                        "refusing to write log output inside the repository metadata directory ({})",
+                        canonical_opened.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed));
+                }
+                let canonical_opened_meta =
+                    std::fs::metadata(&canonical_opened).map_err(|error| {
+                        CliError::fatal(format!(
+                            "failed to re-inspect --output target {}: {error}",
+                            final_target.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoWriteFailed)
+                    })?;
+                if file_identity(&canonical_opened_meta) != file_identity(&opened) {
+                    return Err(CliError::fatal(format!(
+                        "--output target {} changed while it was being opened",
                         final_target.display()
                     ))
                     .with_stable_code(StableErrorCode::IoWriteFailed));
+                }
+                // Only hard-linked targets (`nlink > 1`, or platforms without a
+                // link count) can alias another path inside `.libra/`; scan
+                // `.libra/` with a hard entry cap and fail closed on error.
+                if file_link_count(&opened).is_none_or(|nlink| nlink > 1) {
+                    match inode_reachable_from(
+                        &canonical_storage,
+                        &opened,
+                        MAX_METADATA_INODE_SCAN_ENTRIES,
+                    ) {
+                        Ok(true) => {
+                            return Err(CliError::fatal(format!(
+                                "refusing to overwrite {} because it shares an inode with repository metadata",
+                                final_target.display()
+                            ))
+                            .with_stable_code(StableErrorCode::IoWriteFailed));
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            return Err(CliError::fatal(format!(
+                                "failed to verify whether --output target {} aliases repository metadata: {error}",
+                                final_target.display()
+                            ))
+                            .with_stable_code(StableErrorCode::IoWriteFailed));
+                        }
+                    }
                 }
                 file.set_len(0).map_err(|error| {
                     CliError::fatal(format!(
@@ -4505,7 +4712,7 @@ impl LogSink {
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&final_target)
+            .open(&open_target)
             .map_err(|error| {
                 CliError::fatal(format!(
                     "failed to create --output file {}: {error}",
@@ -8114,5 +8321,119 @@ mod tests {
                 .expect("walk writer history");
             assert_eq!(w_walked.len(), 6, "writer-{writer_idx} must have 6 commits");
         }
+    }
+
+    #[test]
+    fn parse_do_walk_and_no_tags_last_one_wins() {
+        let parsed = LogArgs::try_parse_from(["log", "--no-walk", "--do-walk"]).expect("parse");
+        assert_eq!(parsed.no_walk, None);
+        assert!(parsed.do_walk);
+
+        let parsed = LogArgs::try_parse_from(["log", "--do-walk", "--no-walk"]).expect("parse");
+        assert_eq!(parsed.no_walk.as_deref(), Some("sorted"));
+        assert!(!parsed.do_walk);
+
+        let parsed = LogArgs::try_parse_from(["log", "--no-walk=unsorted", "--no-walk=sorted"])
+            .expect("parse");
+        assert_eq!(parsed.no_walk.as_deref(), Some("sorted"));
+
+        let parsed = LogArgs::try_parse_from(["log", "--tags", "--no-tags"]).expect("parse");
+        assert_eq!(parsed.tags, None);
+        assert!(parsed.no_tags);
+
+        let parsed = LogArgs::try_parse_from(["log", "--no-tags", "--tags=v*"]).expect("parse");
+        assert_eq!(parsed.tags.as_deref(), Some("v*"));
+        assert!(!parsed.no_tags);
+
+        let parsed = LogArgs::try_parse_from(["log", "--tags=a*", "--tags=b*"]).expect("parse");
+        assert_eq!(parsed.tags.as_deref(), Some("b*"));
+    }
+
+    #[test]
+    fn parse_follow_and_no_follow_last_one_wins() {
+        let parsed = LogArgs::try_parse_from(["log", "--follow", "--no-follow", "--", "a.txt"])
+            .expect("parse");
+        assert_eq!(parsed.follow, None);
+        assert!(parsed.no_follow);
+
+        let parsed = LogArgs::try_parse_from(["log", "--no-follow", "--follow", "--", "a.txt"])
+            .expect("parse");
+        assert_eq!(parsed.follow.as_deref(), Some(""));
+        assert!(!parsed.no_follow);
+
+        let parsed =
+            LogArgs::try_parse_from(["log", "--follow=a.txt", "--no-follow"]).expect("parse");
+        assert_eq!(parsed.follow, None);
+        assert!(parsed.no_follow);
+
+        let parsed =
+            LogArgs::try_parse_from(["log", "--no-follow", "--follow=b.txt"]).expect("parse");
+        assert_eq!(parsed.follow.as_deref(), Some("b.txt"));
+        assert!(!parsed.no_follow);
+    }
+
+    #[test]
+    fn parse_since_after_until_before_last_one_wins() {
+        let parsed = LogArgs::try_parse_from([
+            "log",
+            "--since=2026-01-01",
+            "--after=2026-02-01",
+            "--until=2026-03-01",
+            "--before=2026-02-15",
+        ])
+        .expect("parse");
+        assert_eq!(parsed.since.as_deref(), Some("2026-02-01"));
+        assert_eq!(parsed.until.as_deref(), Some("2026-02-15"));
+
+        let parsed = LogArgs::try_parse_from([
+            "log",
+            "--after=2026-01-01",
+            "--since=2026-02-01",
+            "--before=2026-03-01",
+            "--until=2026-02-15",
+        ])
+        .expect("parse");
+        assert_eq!(parsed.since.as_deref(), Some("2026-02-01"));
+        assert_eq!(parsed.until.as_deref(), Some("2026-02-15"));
+    }
+
+    #[test]
+    fn resolved_diff_formats_quiet_output_ordering() {
+        use clap::CommandFactory;
+
+        let resolve = |argv: &[&str]| {
+            let cli_matches = crate::cli::Cli::command()
+                .try_get_matches_from(argv)
+                .expect("cli parse");
+            let log_matches = cli_matches
+                .subcommand_matches("log")
+                .expect("log subcommand");
+            let positions = diff_format_positions(log_matches);
+            let sub_argv: Vec<&str> = std::iter::once("log")
+                .chain(
+                    argv.iter()
+                        .skip_while(|arg| **arg != "log")
+                        .skip(1)
+                        .copied(),
+                )
+                .filter(|arg| *arg != "-q" && *arg != "--quiet")
+                .collect();
+            let args = LogArgs::try_parse_from(sub_argv).expect("log args");
+            resolved_diff_formats(&args, Some(positions), true).expect("resolved")
+        };
+
+        let p_then_q = resolve(&["libra", "log", "-p", "-q", "--output=out.txt"]);
+        assert!(!p_then_q.patch, "-p -q should suppress patch");
+        assert!(p_then_q.no_patch);
+
+        let q_then_p = resolve(&["libra", "log", "-q", "-p", "--output=out.txt"]);
+        assert!(q_then_p.patch, "-q -p should allow later -p");
+        assert!(!q_then_p.no_patch);
+
+        let q_with_l = resolve(&["libra", "log", "-q", "-L", "1,1:a.c", "--output=out.txt"]);
+        assert!(!q_with_l.patch, "-q with -L should suppress patch");
+
+        let dirstat_then_q = resolve(&["libra", "log", "--dirstat", "-q", "--output=out.txt"]);
+        assert!(dirstat_then_q.suppress_dirstat);
     }
 }

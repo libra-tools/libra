@@ -62,7 +62,9 @@ impl Drop for Expr {
 }
 
 fn expr_usage_error(message: impl Into<String>) -> CliError {
-    CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidArguments)
+    CliError::fatal(message)
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128)
 }
 
 /// Parse an ordered token slice into a Git-compatible boolean expression tree.
@@ -344,4 +346,54 @@ pub(crate) fn eval_expression(
     line: &str,
 ) -> CliResult<bool> {
     Ok(eval_expression_with_columns(expr, matchers, line, false)?.matched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expr_syntax_errors_use_git_exit_code_128() {
+        let cases: &[(&[ExprToken], &str)] = &[
+            (
+                &[ExprToken::And, ExprToken::Operand(0)],
+                "--and not preceded by pattern expression",
+            ),
+            (
+                &[ExprToken::Operand(0), ExprToken::And],
+                "--and not followed by pattern expression",
+            ),
+            (
+                &[ExprToken::Operand(0), ExprToken::Or, ExprToken::And],
+                "--and not preceded by pattern expression",
+            ),
+            (
+                &[ExprToken::Not],
+                "--not not followed by pattern expression",
+            ),
+            (
+                &[ExprToken::Not, ExprToken::And, ExprToken::Operand(0)],
+                "--not followed by non pattern expression",
+            ),
+            (
+                &[ExprToken::LParen, ExprToken::Operand(0)],
+                "unmatched ( for expression group",
+            ),
+            (
+                &[ExprToken::Operand(0), ExprToken::RParen],
+                "incomplete pattern expression group: )",
+            ),
+        ];
+        for (tokens, expected_msg) in cases {
+            let err = parse_expression(tokens).expect_err("invalid expression must error");
+            assert_eq!(
+                err.exit_code(),
+                128,
+                "expected exit 128 for {tokens:?}, got {:?}",
+                err.exit_code()
+            );
+            assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+            assert_eq!(err.message(), *expected_msg);
+        }
+    }
 }

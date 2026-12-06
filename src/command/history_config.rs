@@ -87,6 +87,14 @@ pub(crate) async fn merge_verify_signatures() -> Result<Option<bool>, HistoryCon
     read_bool("merge.verifySignatures").await
 }
 
+pub(crate) async fn merge_stat() -> Result<Option<bool>, HistoryConfigError> {
+    read_bool("merge.stat").await
+}
+
+pub(crate) async fn merge_signoff() -> Result<Option<bool>, HistoryConfigError> {
+    read_bool("merge.signoff").await
+}
+
 pub(crate) async fn advice_diverging() -> Result<bool, HistoryConfigError> {
     Ok(read_bool("advice.diverging").await?.unwrap_or(true))
 }

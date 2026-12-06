@@ -30,7 +30,7 @@ Fetch 支持 SSH、HTTPS、本地文件、Git v2 bundle 文件和 `git://` 传�
 `curl --proto '=https' --tlsv1.2 -sSf https://download.libra.tools/install.sh | sh`。
 禁止手工删除或修改 SQLite receipt。仅在明确需要本地对象访问时使用 `--offline` 或 `LIBRA_READ_POLICY=offline|local`；这些模式会告警，并不授权远端同步。
 
-`LIBRA_STORAGE_TYPE` 为 `s3` 或 `r2` 时，`fetch` 会在更新引用或安装 pack 之前检查其余对象存储设置。读不到设置、bucket、access key 或 secret 为空，或 endpoint 不是 URL 时，以 `LBR-IO-001` 失败，并且只报告变量名。未设置的 bucket、endpoint、region、key、secret、allow-http、threshold 或 cache size 仍用原来的默认值。`pull` 和 `clone` 走同一检查。可读的未设置类型，包括全局库文件不存在，fetch 仍走原来的本地路径。仓库库打不开，或解析没有返回时，`fetch`、`pull` 和 `clone` 以 `LBR-IO-001` 失败，只报告 `LIBRA_STORAGE_TYPE`，并且不安装 pack。仓库库只是被其他写者占用时，先重试，同一进程内合计约 5 秒。全局库文件存在但打不开时，对象存储仍走原来的本地路径，已有对象仍可读取。读取类型时遇到 future global schema 仍走原来的本地路径。`gcs` 这类不受支持的类型同样以 `LBR-IO-001` 失败。`ClientStorage::init` 对这种未决读取也不构造可写的本地后端。`LIBRA_STORAGE_TYPE=local` 对 `ClientStorage::init` 仍打印原来的警告并保持本地。`fetch`、`pull` 和 `clone` 对这个精确值已经失败。文本输出时，全局库不可读的降级、`LIBRA_STORAGE_TYPE=local` 的警告及其空 bucket 警告向 stderr 打印 `Warning:` 行，不触发 `--exit-code-on-warning`；在 `--json`/`--machine` 下它们不写入 stderr，消息进入本次调用的警告缓冲，`--exit-code-on-warning` 时退出 9（`LBR-WARN-001`）；`status` 把 `local` 与空 bucket 警告列为 `repository_preflight` 条目。
+`LIBRA_STORAGE_TYPE` 为 `s3` 或 `r2` 时，`fetch` 会在更新引用或安装 pack 之前检查其余对象存储设置。读不到设置、bucket、access key 或 secret 为空，或 endpoint 不是 URL 时，以 `LBR-IO-001` 失败，并且只报告变量名。未设置的 bucket、endpoint、region、key、secret、allow-http、threshold 或 cache size 仍用原来的默认值。`pull` 和 `clone` 走同一检查。可读的未设置类型，包括全局库文件不存在，fetch 仍走原来的本地路径。仓库库打不开，或解析没有返回时，`fetch`、`pull` 和 `clone` 以 `LBR-IO-001` 失败，只报告 `LIBRA_STORAGE_TYPE`，并且不安装 pack。仓库库只是被其他写者占用时，先重试，同一进程内合计约 5 秒；超过预算仍被锁定时，返回 `LBR-IO-001` 明确指出仓库数据库正忙及待处理的对象索引修复队列（绝不误报 `LIBRA_STORAGE_TYPE`）。同样，`fetch` 解析远端时的数据库/配置读取错误会直接以 `LBR-IO-001` 传播，不再被吞没为 `no configured remote`。非云命令的后台对象索引修复告警降级为 debug 日志，而 `cloud` 命令仍保持 `LBR-IO-002` fail-closed。全局库文件存在但打不开时，对象存储仍走原来的本地路径，已有对象仍可读取。读取类型时遇到 future global schema 仍走原来的本地路径。`gcs` 这类不受支持的类型同样以 `LBR-IO-001` 失败。`ClientStorage::init` 对这种未决读取也不构造可写的本地后端。`LIBRA_STORAGE_TYPE=local` 对 `ClientStorage::init` 仍打印原来的警告并保持本地。`fetch`、`pull` 和 `clone` 对这个精确值已经失败。文本输出时，全局库不可读的降级、`LIBRA_STORAGE_TYPE=local` 的警告及其空 bucket 警告向 stderr 打印 `Warning:` 行，不触发 `--exit-code-on-warning`；在 `--json`/`--machine` 下它们不写入 stderr，消息进入本次调用的警告缓冲，`--exit-code-on-warning` 时退出 9（`LBR-WARN-001`）；`status` 把 `local` 与空 bucket 警告列为 `repository_preflight` 条目。
 
 ### 抓取相关的 config 默认值（`fetch.prune`、`remote.<name>.prune`）
 
@@ -320,6 +320,7 @@ Shallow fetch 会引入通常的 Git “shallow boundary” 注意事项（blame
 | 已配置本地 upstream（`branch.<name>.remote=.`） | `LBR-CLI-003` | 129 | 用 `libra branch --unset-upstream` 清除；网络支持见 issues/480 HP-16 |
 | 找不到远程分支 | `LBR-CLI-003` | 129 | "verify the remote branch name and try again" |
 | 无效或通配不匹配的 fetch refspec | `LBR-CLI-002` | 129 | 使用有效的 `<src>:<dst>` 与成对可选通配符 |
+| 仓库数据库锁争用超过重试预算 / 远端解析时数据库读取失败 | `LBR-IO-001` | 128 | 报告仓库数据库忙及待处理对象索引修复队列（不误报 `LIBRA_STORAGE_TYPE`）；直接传播 DB 错误而不吞没为 `no configured remote` |
 | 读取配置 refspec 失败 | `LBR-IO-001` | 128 | 检查 `remote.<name>.fetch` 配置 |
 | 当前 checkout 目标 / 未放行的非快进 | `LBR-CONFLICT-002` | 128 | 修改目标，或有意添加 `+` / `--force` |
 | 无效远程 spec（缺少 repo、URL 格式错误、不支持的 scheme） | `LBR-CLI-003` 或 `LBR-REPO-001` | 129 / 128 | 因原因而异 |

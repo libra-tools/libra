@@ -985,7 +985,13 @@ pub async fn execute(args: GrepArgs) {
 /// Safe entry point that returns structured [`CliResult`] instead of printing
 /// errors and exiting. Searches for pattern matches in tracked files.
 pub async fn execute_safe(args: GrepArgs, output: &OutputConfig) -> CliResult<()> {
-    execute_safe_with_resolution(args, output, None).await
+    execute_safe_with_resolution(
+        args,
+        output,
+        None,
+        crate::utils::output::explicit_color_active(),
+    )
+    .await
 }
 
 /// Safe entry point with raw argv pre-scan resolution (ADR-GP-02).
@@ -993,6 +999,7 @@ pub(crate) async fn execute_safe_with_resolution(
     mut args: GrepArgs,
     output: &OutputConfig,
     resolution: Option<&argv::GrepArgvResolution>,
+    color_explicit: bool,
 ) -> CliResult<()> {
     // `(` and `)` are boolean-expression tokens, not pathspecs (ADR-LG-08).
     args.pathspec.retain(|entry| entry != "(" && entry != ")");
@@ -1098,7 +1105,15 @@ pub(crate) async fn execute_safe_with_resolution(
         return run_open_files_in_pager(&pager_cmd, &result.pager_files);
     }
     let has_selected_results = has_selected_results(&args, &result);
-    render_grep_output(&args, &result, output, dialect, &color_config, quote_path)?;
+    render_grep_output(
+        &args,
+        &result,
+        output,
+        color_explicit,
+        dialect,
+        &color_config,
+        quote_path,
+    )?;
 
     if has_selected_results {
         Ok(())
@@ -1711,7 +1726,7 @@ async fn resolve_grep_inputs(
         push_newline_split_pattern(&positional_pattern, &mut operands, &mut tokens)?;
     }
 
-    let expression = expr::parse_expression(&tokens)?;
+    let expression = expr::parse_expression(&tokens).map_err(GrepRunError::Exact)?;
 
     if operands.is_empty() {
         return Err(grep_usage_error("at least one search pattern is required").into());
@@ -2333,18 +2348,19 @@ fn build_matcher(
 
 /// Rebuild `-e`/`--and`/`--or`/`--not`/`(`/`)` in command-line order when
 /// invoked directly without the CLI argv pre-scanner.
-fn build_pattern_expression(args: &GrepArgs) -> CliResult<(Vec<String>, expr::Expr)> {
+fn build_pattern_expression(args: &GrepArgs) -> Result<(Vec<String>, expr::Expr), GrepRunError> {
     if !args.pattern_file.is_empty() {
         let patterns = collect_patterns(args)?;
         if patterns.is_empty() {
             return Err(
                 CliError::command_usage("at least one search pattern is required")
-                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .into(),
             );
         }
         let tokens: Vec<expr::ExprToken> =
             (0..patterns.len()).map(expr::ExprToken::Operand).collect();
-        let expression = expr::parse_expression(&tokens)?;
+        let expression = expr::parse_expression(&tokens).map_err(GrepRunError::Exact)?;
         return Ok((patterns, expression));
     }
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -2398,13 +2414,14 @@ fn build_pattern_expression(args: &GrepArgs) -> CliResult<(Vec<String>, expr::Ex
     if operands.is_empty() && tokens.is_empty() {
         return Err(
             CliError::command_usage("at least one search pattern is required")
-                .with_stable_code(StableErrorCode::CliInvalidArguments),
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .into(),
         );
     }
     if tokens.is_empty() {
         tokens = (0..operands.len()).map(expr::ExprToken::Operand).collect();
     }
-    let expression = expr::parse_expression(&tokens)?;
+    let expression = expr::parse_expression(&tokens).map_err(GrepRunError::Exact)?;
     Ok((operands, expression))
 }
 
@@ -4378,9 +4395,25 @@ struct GrepColorConfig {
 }
 
 impl GrepColorConfig {
-    fn should_color(&self, output: &OutputConfig) -> bool {
+    fn should_color(&self, output: &OutputConfig, color_explicit: bool) -> bool {
+        self.should_color_with_tty(output, color_explicit, std::io::stdout().is_terminal())
+    }
+
+    fn should_color_with_tty(
+        &self,
+        output: &OutputConfig,
+        color_explicit: bool,
+        is_tty: bool,
+    ) -> bool {
         if output.is_json() {
             return false;
+        }
+        if color_explicit {
+            return match output.color {
+                ColorChoice::Always => true,
+                ColorChoice::Never => false,
+                ColorChoice::Auto => is_tty,
+            };
         }
         match output.color {
             ColorChoice::Always => true,
@@ -4388,7 +4421,7 @@ impl GrepColorConfig {
             ColorChoice::Auto => match self.color_grep.or(self.color_ui) {
                 Some(GitColorWhen::Always) => true,
                 Some(GitColorWhen::Never) => false,
-                Some(GitColorWhen::Auto) | None => std::io::stdout().is_terminal(),
+                Some(GitColorWhen::Auto) | None => is_tty,
             },
         }
     }
@@ -4467,15 +4500,40 @@ async fn resolve_grep_color_config() -> Result<GrepColorConfig, GrepRunError> {
     if let Some(val) = read_grep_color_slot(local_target, "color.grep.function").await? {
         palette.function = val;
     }
-    if let Some(val) = read_grep_color_slot(local_target, "color.grep.match").await? {
-        palette.match_selected = val.clone();
-        palette.match_context = val;
-    }
-    if let Some(val) = read_grep_color_slot(local_target, "color.grep.matchSelected").await? {
-        palette.match_selected = val;
-    }
-    if let Some(val) = read_grep_color_slot(local_target, "color.grep.matchContext").await? {
-        palette.match_context = val;
+    let match_entries = crate::internal::config::read_cascaded_config_entries_strict(
+        local_target,
+        &[
+            "color.grep.match",
+            "color.grep.matchSelected",
+            "color.grep.matchContext",
+        ],
+    )
+    .await
+    .map_err(|err| {
+        CliError::fatal(format!("failed to read config 'color.grep.match*': {err}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    for (key, raw) in match_entries {
+        let val = parse_git_color(&raw).map_err(|err| {
+            GrepRunError::Exact(
+                CliError::fatal(format!("invalid color value '{}' for '{key}'", err.value()))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(128),
+            )
+        })?;
+        match key.as_str() {
+            "color.grep.match" => {
+                palette.match_selected = val.clone();
+                palette.match_context = val;
+            }
+            "color.grep.matchSelected" => {
+                palette.match_selected = val;
+            }
+            "color.grep.matchContext" => {
+                palette.match_context = val;
+            }
+            _ => {}
+        }
     }
 
     Ok(GrepColorConfig {
@@ -4524,6 +4582,7 @@ fn render_grep_output(
     args: &GrepArgs,
     result: &GrepOutput,
     output: &OutputConfig,
+    color_explicit: bool,
     dialect: GrepPatternType,
     color_config: &GrepColorConfig,
     quote_path: bool,
@@ -4545,7 +4604,7 @@ fn render_grep_output(
     }
 
     let mut pager = Pager::with_config(output)?;
-    let should_color = color_config.should_color(output);
+    let should_color = color_config.should_color(output, color_explicit);
     let palette = should_color.then_some(&color_config.palette);
     let matcher = should_color
         .then(|| build_matcher(&result.patterns, args, dialect))
@@ -5669,5 +5728,67 @@ mod tests {
         let err = validate_aggregate_pattern_bytes(&over)
             .expect_err("aggregate pattern bytes over cap must be rejected");
         assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+    }
+
+    #[test]
+    fn grep_color_explicit_auto_overrides_config() {
+        let auto_output = OutputConfig {
+            color: ColorChoice::Auto,
+            ..Default::default()
+        };
+        let never_output = OutputConfig {
+            color: ColorChoice::Never,
+            ..Default::default()
+        };
+        let always_output = OutputConfig {
+            color: ColorChoice::Always,
+            ..Default::default()
+        };
+        let json_output = OutputConfig {
+            json_format: Some(crate::utils::output::JsonFormat::Pretty),
+            color: ColorChoice::Always,
+            ..Default::default()
+        };
+
+        let grep_always = GrepColorConfig {
+            color_grep: Some(GitColorWhen::Always),
+            color_ui: None,
+            palette: GrepColorPalette::default(),
+        };
+        let ui_always = GrepColorConfig {
+            color_grep: None,
+            color_ui: Some(GitColorWhen::Always),
+            palette: GrepColorPalette::default(),
+        };
+        let grep_never = GrepColorConfig {
+            color_grep: Some(GitColorWhen::Never),
+            color_ui: Some(GitColorWhen::Always),
+            palette: GrepColorPalette::default(),
+        };
+        let ui_never = GrepColorConfig {
+            color_grep: None,
+            color_ui: Some(GitColorWhen::Never),
+            palette: GrepColorPalette::default(),
+        };
+
+        // Explicit `--color=auto` bypasses `color.grep` and `color.ui` in both pipe and TTY.
+        assert!(!grep_always.should_color_with_tty(&auto_output, true, false));
+        assert!(grep_always.should_color_with_tty(&auto_output, true, true));
+        assert!(!ui_always.should_color_with_tty(&auto_output, true, false));
+        assert!(grep_never.should_color_with_tty(&auto_output, true, true));
+        assert!(!grep_never.should_color_with_tty(&auto_output, true, false));
+        assert!(ui_never.should_color_with_tty(&auto_output, true, true));
+
+        // Omitted `--color` falls back to `color.grep` > `color.ui` > TTY.
+        assert!(grep_always.should_color_with_tty(&auto_output, false, false));
+        assert!(ui_always.should_color_with_tty(&auto_output, false, false));
+        assert!(!grep_never.should_color_with_tty(&auto_output, false, true));
+        assert!(!ui_never.should_color_with_tty(&auto_output, false, true));
+
+        // Explicit `--color=always` / `--color=never` and JSON mode still take precedence.
+        assert!(grep_never.should_color_with_tty(&always_output, true, false));
+        assert!(!grep_always.should_color_with_tty(&never_output, true, true));
+        assert!(!grep_always.should_color_with_tty(&never_output, false, true));
+        assert!(!grep_always.should_color_with_tty(&json_output, true, true));
     }
 }

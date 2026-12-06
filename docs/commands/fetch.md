@@ -94,7 +94,14 @@ on the historical local path. If the repository database cannot be read, or
 its resolver worker exits before returning the `LIBRA_STORAGE_TYPE` result,
 `fetch`, `pull`, and `clone` fail with `LBR-IO-001` before installing a pack
 and report only `LIBRA_STORAGE_TYPE`. A repository database held by another
-writer is retried for about 5 seconds in total per process. If the repository
+writer is retried for about 5 seconds in total per process; when lock contention
+exceeds that budget, Libra returns a busy-repository `LBR-IO-001` error naming
+the busy repository database and any pending object-index repair queue (never
+misreporting `LIBRA_STORAGE_TYPE`). Similarly, database errors during remote
+resolution in `fetch` propagate as `LBR-IO-001` instead of being swallowed into
+`no configured remote`. Non-cloud commands log transient object-index repair
+drain warnings at debug level, while `cloud` commands stay fail-closed
+(`LBR-IO-002`). If the repository
 has no type but the global config store is unreadable, object commands that
 initialize storage stay on the historical local path so existing objects can
 still be read.
@@ -592,6 +599,7 @@ by default for maximum script friendliness.
 | Configured local upstream (`branch.<name>.remote=.`) | `LBR-CLI-003` | 129 | "use 'libra branch --unset-upstream' to clear the local upstream"; network support is issues/480 HP-16 |
 | Remote branch not found | `LBR-CLI-003` | 129 | "verify the remote branch name and try again" |
 | Invalid/mismatched fetch refspec | `LBR-CLI-002` | 129 | Use a valid `<src>:<dst>` mapping with matching optional wildcards |
+| Repository DB lock contention past retry budget / DB read error during remote resolution | `LBR-IO-001` | 128 | Reports busy repository DB + pending object-index repair queue (never `LIBRA_STORAGE_TYPE`); propagates DB errors instead of `no configured remote` |
 | Configured refspec read failure | `LBR-IO-001` | 128 | Inspect `remote.<name>.fetch` configuration |
 | Checked-out destination / non-fast-forward without force | `LBR-CONFLICT-002` | 128 | Change the destination, add `+`, or use `--force` intentionally |
 | Invalid remote spec (missing repo, malformed URL, unsupported scheme) | `LBR-CLI-003` or `LBR-REPO-001` | 129 / 128 | Varies by cause |

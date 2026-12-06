@@ -805,6 +805,7 @@ pub(crate) async fn run_pull(
                 dry_run: false,
                 // `pull` has no `--signoff` surface.
                 signoff: false,
+                show_stat: None,
                 // `pull` has no rerere per-invocation override; inherit config.
                 rerere_autoupdate: None,
                 // `pull` exposes no merge-commit signing controls. Keep its

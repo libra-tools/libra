@@ -19,7 +19,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 | `DFP-03` | `#555` | `P1` | `implementation` | DFP-08, DFP-01 | `pending` | Close diff-tree #555 residuals (DEFER-DTR-05 options, D-layout .libra decisions, t4103/t4150 verification & DTR-05/CLOSE-555) |
 | `DFP-04` | `#785` | `P1` | `implementation` | - | `pending` | Complete diff -B/--break-rewrites binary rewrite, --summary rewrite line, explicit thresholds, and commit summary parity (#785) |
 | `DFP-05` | `#806` | `P0` | `implementation` | - | `done / locally-accepted` | Fix diff-files -s/--no-patch clearing all prior format flags before trailing -p (TC-1063 / #806) |
-| `DFP-06` | `#807` | `P2` | `verify_and_test` | DFP-16 | `pending` | Verify and test diff --dirstat=0 --cumulative [-M] and --dirstat-by-file --cumulative [-M] (t4047#13/#24 / #807) |
+| `DFP-06` | `#807` | `P2` | `verify_and_test` | DFP-16 | `done / locally-accepted` | Verify and test diff --dirstat=0 --cumulative [-M] and --dirstat-by-file --cumulative [-M] (t4047#13/#24 / #807) |
 | `DFP-07` | `#809` | `P1` | `implementation` | - | `pending` | Implement libra mktree plumbing and verify 4-tree & 40-tree diff --cc --raw (t4038#7-#9 / #809) |
 | `DFP-08` | `#810` | `P1` | `implementation` | DFP-09 | `pending` | Implement diff-tree -c/--combined-all-paths/-z/funny-names/-C and libra diff-pairs plumbing (#810) |
 | `DFP-09` | `#813` | `P0` | `implementation` | - | `pending` | Implement diff -C/-C -C copy detection and Git C-style path quoting (core.quotePath) (#813) |
@@ -30,17 +30,17 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 | `DFP-14` | `#840` | `P1` | `implementation` | - | `pending` | Implement core.whitespace incomplete-line rule for diff --ws-error-highlight and --check (t4015#106 / #840) |
 | `DFP-15` | `#841` | `P1` | `implementation` | - | `pending` | Complete --color-moved blocks, dimmed-zebra, diff.colorMoved config, and MIN_ALNUM_COUNT rewind (#841) |
 | `DFP-16` | `#846` | `P1` | `implementation` | DFP-09 | `pending` | Accumulate repeated --dirstat flags left-to-right and align --dirstat with -M and -C -C (t4047 / #846) |
-| `DFP-17` | `#847` | `P2` | `verify_and_test` | DFP-09, DFP-16 | `pending` | Verify and test attached -X<param> dirstat options with -M and -C -C (t4047#7/#11/#15 / #847) |
+| `DFP-17` | `#847` | `P2` | `verify_and_test` | DFP-09, DFP-16 | `in_progress — plain & -M verified; -C -C blocked on DFP-09` | Verify and test attached -X<param> dirstat options with -M and -C -C (t4047#7/#11/#15 / #847) |
 | `DFP-18` | `#849` | `P0` | `implementation` | - | `done / locally-accepted` | Auto-route outside-repo two-path libra diff to --no-index and honor GIT_CEILING_DIRECTORIES (#849) |
 | `DFP-19` | `#850` | `P1` | `verify_and_test` | DFP-18 | `done / locally-accepted` | Verify and test outside-repo diff --quiet --ignore-all-space under GIT_CEILING_DIRECTORIES (t4035#21 / #850) |
 | `DFP-20` | `#853` | `P1` | `implementation` | - | `pending` | Fix rm -f on tracked file replaced by directory to complete diff -I t4013#216 (#853) |
 | `DFP-21` | `#855` | `P1` | `implementation` | - | `pending` | Add --[no-]indent-heuristic to blame, diff-tree, and diff-index (t4061#10/#12/#16/#18/#22 / #855) |
 | `DFP-22` | `#856` | `P1` | `implementation` | - | `pending` | Support applying non-rename cross-path --no-index patches (a/pre -> b/post) in libra apply (t4065#5 / #856) |
 | `DFP-23` | `#859` | `P1` | `implementation` | - | `pending` | Pass live worktree path to GIT_EXTERNAL_DIFF and verify typechange & --output (t4020#5/#6 / #859) |
-| `DFP-24` | `#886` | `P1` | `implementation` | - | `pending` | Fold long From: (and general) headers at 78 columns under --no-encode-email-headers (TC-1469 / #886) |
+| `DFP-24` | `#886` | `P1` | `implementation` | - | `done / locally-accepted` | Fold long From: (and general) headers at 78 columns under --no-encode-email-headers (TC-1469 / #886) |
 | `DFP-25` | `#891` | `P1` | `implementation` | - | `pending` | Implement format-patch --description-file <path> cover-letter composition (TC-1504 / #891) |
-| `DFP-26` | `#905` | `P1` | `implementation` | - | `pending` | Emit diffstat --summary lines (rename/create/delete/mode) in format-patch cover letters and patches (#905) |
-| `DFP-27` | `#906` | `P1` | `implementation` | - | `pending` | Align invalid format.coverFromDescription and --cover-from-description exit code to 128 and Git diagnostic (#906) |
+| `DFP-26` | `#905` | `P1` | `implementation` | - | `done / locally-accepted` | Emit diffstat --summary lines (rename/create/delete/mode) in format-patch cover letters and patches (#905) |
+| `DFP-27` | `#906` | `P1` | `implementation` | - | `done / locally-accepted` | Align invalid format.coverFromDescription and --cover-from-description exit code to 128 and Git diagnostic (#906) |
 | `DFP-28` | `#913` | `P1` | `implementation` | - | `pending` | Wire per-driver diff.<driver>.funcname/xfuncname into format-patch, show, and log -p (#913) |
 
 ## 任务卡明细
@@ -254,7 +254,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-06] Issue #807: Verify and test diff --dirstat=0 --cumulative [-M] and --dirstat-by-file --cumulative [-M] (t4047#13/#24 / #807)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P2` | **Kind**: `verify_and_test` | **Depends on**: `DFP-16`
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05) | **Priority**: `P2` | **Kind**: `verify_and_test` | **Depends on**: `DFP-16`
 - **基线现状（`bf950be`）**：Implementation for Body (`DIFF-06`) and `--cumulative` composition (`src/command/diff.rs:315-378, 1048-1064`, merging `--dirstat=0 --cumulative` into `0,cumulative` and `--dirstat-by-file --cumulative` into `files,cumulative`) is ALREADY landed on `bf950be`. Only explicit verification and regression test coverage for Comment #1 (TC-1222 / `t4047#13`: `--dirstat=0 --cumulative [-M] HEAD^..HEAD`) and Comment #2 (TC-1229 / `t4047#24`: `--dirstat-by-file --cumulative [-M] HEAD^..HEAD`) are missing (depending on DFP-16 for full `-M` / repeated-dirstat parity).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Comment #1: TC-1222 (`t/t4047-diff-dirstat.sh#13`) `diff --dirstat=0 --cumulative HEAD^..HEAD` and `diff --dirstat=0 --cumulative -M HEAD^..HEAD` have no explicit completed task card or test verification.
@@ -268,10 +268,10 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   2. Add regression tests in `tests/command/diff_test.rs` mirroring `t/t4047-diff-dirstat.sh#13` (TC-1222: `--dirstat=0 --cumulative` with and without `-M`) and `t/t4047-diff-dirstat.sh#24` (TC-1229: `--dirstat-by-file --cumulative` with and without `-M`) against the `t4047` directory fixture, plus verify Body `t4000#29-#39` coverage.
   3. Verify `COMPATIBILITY.md:260` and `docs/commands/diff.md` accurately document `--cumulative` and `--dirstat-by-file` composition; update only if any doc text is out of sync.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra diff --dirstat=0 --cumulative HEAD^..HEAD` and `libra diff --dirstat=0 --cumulative -M HEAD^..HEAD` emit Git-exact cumulative dirstat rows matching `t/t4047-diff-dirstat.sh#13` (Comment #1 / TC-1222).
-  - [ ] AC2: `libra diff --dirstat-by-file --cumulative HEAD^..HEAD` and `libra diff --dirstat-by-file --cumulative -M HEAD^..HEAD` emit Git-exact file-counted cumulative dirstat rows matching `t/t4047-diff-dirstat.sh#24` (Comment #2 / TC-1229).
-  - [ ] AC3: `libra diff --no-patch --$format` remains verified identical to `libra diff --$format` for all 11 formats including `--cumulative`, `--patch-with-raw`, and `--patch-with-stat` (Body / TC-1064 / `t4000#29-#39`).
-  - [ ] AC4: Both SQLite and pure-Redb nextest runs pass cleanly with zero regressions.
+  - [x] AC1: `libra diff --dirstat=0 --cumulative HEAD^..HEAD` and `libra diff --dirstat=0 --cumulative -M HEAD^..HEAD` emit Git-exact cumulative dirstat rows matching `t/t4047-diff-dirstat.sh#13` (Comment #1 / TC-1222).
+  - [x] AC2: `libra diff --dirstat-by-file --cumulative HEAD^..HEAD` and `libra diff --dirstat-by-file --cumulative -M HEAD^..HEAD` emit Git-exact file-counted cumulative dirstat rows matching `t/t4047-diff-dirstat.sh#24` (Comment #2 / TC-1229).
+  - [x] AC3: `libra diff --no-patch --$format` remains verified identical to `libra diff --$format` for all 11 formats including `--cumulative`, `--patch-with-raw`, and `--patch-with-stat` (Body / TC-1064 / `t4000#29-#39`).
+  - [x] AC4: Both SQLite and pure-Redb nextest runs pass cleanly with zero regressions.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_test::dirstat`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_test::dirstat`
@@ -604,7 +604,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-17] Issue #847: Verify and test attached -X<param> dirstat options with -M and -C -C (t4047#7/#11/#15 / #847)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P2` | **Kind**: `verify_and_test` | **Depends on**: `DFP-09`, `DFP-16`
+- **Lifecycle**: `in_progress` | **Acceptance**: `partial` (Wave AB, 2026-12-05 — plain and `-M` attached `-X<param>` cases verified; `-C -C` sub-cases blocked on unlanded `DFP-09`; keep open until `DFP-09` lands) | **Priority**: `P2` | **Kind**: `verify_and_test` | **Depends on**: `DFP-09`, `DFP-16`
 - **基线现状（`bf950be`）**：`DIFF-31` already landed attached `-X<param>` parsing (`-Xchanges,noncumulative,3`, `-X0`, `-X0,cumulative`) in `src/command/diff.rs:365-373` and `crates/libra-core/src/utils/diff_format.rs:58-95`. Only verification and regression test coverage for the `-M` and `-C -C` combinations across `t4047#7/#11/#15` (Body TC-1218 and Comments #1-#2 TC-1221/1224) remain once DFP-09 (`-C -C`) and DFP-16 (`--dirstat` `-M`/`-C -C` parity) land.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body & `DEFER-DIFF-04`: TC-1218 (`t/t4047-diff-dirstat.sh#7`) `diff -Xchanges,noncumulative,3 -M HEAD^..HEAD` and `-Xchanges,noncumulative,3 -C -C HEAD^..HEAD`.
@@ -618,10 +618,10 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   2. Add regression tests in `tests/command/diff_test.rs` reusing the `t4047` fixture to verify Body (TC-1218 `t4047#7`), Comment #1 (TC-1221 `t4047#11`), and Comment #2 (TC-1224 `t4047#15`) across plain, `-M`, and `-C -C` invocations.
   3. Confirm `COMPATIBILITY.md:260` and `docs/commands/diff.md` accurately describe attached `-X<param>` syntax.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra diff -Xchanges,noncumulative,3 HEAD^..HEAD`, `-Xchanges,noncumulative,3 -M HEAD^..HEAD`, and `-Xchanges,noncumulative,3 -C -C HEAD^..HEAD` emit Git-exact leaf dirstat rows (Body TC-1218 / `t4047#7`).
-  - [ ] AC2: `libra diff -X0`, `-X0 -M`, and `-X0 -C -C` emit Git-exact 0%-threshold dirstat rows (Comment #1 TC-1221 / `t4047#11`).
-  - [ ] AC3: `libra diff -X0,cumulative`, `-X0,cumulative -M`, and `-X0,cumulative -C -C` emit Git-exact cumulative 0%-threshold dirstat rows (Comment #2 TC-1224 / `t4047#15`).
-  - [ ] AC4: Both SQLite and pure-Redb nextest runs pass cleanly.
+  - [ ] AC1: `libra diff -Xchanges,noncumulative,3 HEAD^..HEAD`, `-Xchanges,noncumulative,3 -M HEAD^..HEAD`, and `-Xchanges,noncumulative,3 -C -C HEAD^..HEAD` emit Git-exact leaf dirstat rows (Body TC-1218 / `t4047#7`; Wave AB: plain & `-M` verified, `-C -C` blocked on `DFP-09`).
+  - [ ] AC2: `libra diff -X0`, `-X0 -M`, and `-X0 -C -C` emit Git-exact 0%-threshold dirstat rows (Comment #1 TC-1221 / `t4047#11`; Wave AB: plain & `-M` verified, `-C -C` blocked on `DFP-09`).
+  - [ ] AC3: `libra diff -X0,cumulative`, `-X0,cumulative -M`, and `-X0,cumulative -C -C` emit Git-exact cumulative 0%-threshold dirstat rows (Comment #2 TC-1224 / `t4047#15`; Wave AB: plain & `-M` verified, `-C -C` blocked on `DFP-09`).
+  - [ ] AC4: Both SQLite and pure-Redb nextest runs pass cleanly (Wave AB: plain & `-M` cases green on both backends; pending `-C -C` completion after `DFP-09`).
 - **验证命令**：
   - `cargo nextest run --test command_test diff_test::dirstat`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_test::dirstat`
@@ -805,7 +805,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-24] Issue #886: Fold long From: (and general) headers at 78 columns under --no-encode-email-headers (TC-1469 / #886)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`FPG-29` implemented 78-column `Subject:` folding (`wrap_subject_plain` at `src/command/format_patch.rs:4063-4130`) for long ASCII and RFC 2047 subjects (covering Body TC-1467). Still missing on `bf950be`: `format_from_header` (`src/command/format_patch.rs:4041-4057`) only folds when `encode_email_headers && needs_rfc2047_encoding(name)` is true; line 4056 returns an unfolded single line `format!("{PREFIX}{name} <{email}>\n")` whenever `--no-encode-email-headers` is passed (or for long pure-ASCII author names), breaking Comment #1 (TC-1469 / `t4014`).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Comment #1: TC-1469 (`t/t4014-format-patch.sh` "format-patch wraps extremely long from-header (non-ASCII without Q-encoding)") — `format_from_header` (`src/command/format_patch.rs:4056`) emits an unfolded single line when `encode_email_headers` is false (and for long ASCII names) instead of folding at 78 columns with 1-space continuation indents.
@@ -818,9 +818,9 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   3. Check `format_patch.rs` for any other generated headers (`To:`, `Cc:`, in-body `From:` when `--from` differs from author) and apply the same plain header folding helper where Git wraps them.
   4. Add unit and integration tests in `tests/command/format_patch_test.rs` reproducing Comment #1 (TC-1469: 176-byte non-ASCII `From:` with `--no-encode-email-headers`, asserting exact wrapped lines and lengths `77, 76, 34`), long ASCII `From:`, and short single-line `From:` controls.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: With `--no-encode-email-headers`, a long non-ASCII (or ASCII) `From:` header folds at <= 78 display columns on word boundaries with single-space continuation indents (matching Git's `77, 76, 34` line lengths on the 176-byte `Foö Bar ... <a@b>` repro in Comment #1 / TC-1469 / `t4014`).
-  - [ ] AC2: Other generated mail headers (`To:`, `Cc:`, `Reply-To:`, `In-Reply-To:`, `Subject:`) also fold cleanly when exceeding 78 columns without corrupting short headers (short headers stay on a single line) or RFC 2047 encoded headers (breaks stay between encoded words).
-  - [ ] AC3: Existing `Subject:` ASCII and RFC 2047 folding tests (`FPG-29`, TC-1467) and new `From:` folding tests pass on both SQLite and pure-Redb.
+  - [x] AC1: With `--no-encode-email-headers`, a long non-ASCII (or ASCII) `From:` header folds at <= 78 display columns on word boundaries with single-space continuation indents (matching Git's `77, 76, 34` line lengths on the 176-byte `Foö Bar ... <a@b>` repro in Comment #1 / TC-1469 / `t4014`).
+  - [x] AC2: Other generated mail headers (`To:`, `Cc:`, `Reply-To:`, `In-Reply-To:`, `Subject:`) also fold cleanly when exceeding 78 columns without corrupting short headers (short headers stay on a single line) or RFC 2047 encoded headers (breaks stay between encoded words).
+  - [x] AC3: Existing `Subject:` ASCII and RFC 2047 folding tests (`FPG-29`, TC-1467) and new `From:` folding tests pass on both SQLite and pure-Redb.
 - **验证命令**：
   - `cargo nextest run --test command_test format_patch_test`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test format_patch_test`
@@ -858,7 +858,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-26] Issue #905: Emit diffstat --summary lines (rename/create/delete/mode) in format-patch cover letters and patches (#905)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`FPG-58`, `FPG-13`, and `FPG-39` implemented the cover-letter template, series diffstat (`src/command/format_patch.rs:2585-2608`), and rename-option inheritance (`-M`/`--no-renames`). Still missing on `bf950be`: `format_patch.rs:2602` (cover letter) and `format_patch.rs:3366` (individual patches) only call `render::format_diff_stat_output(&output)` and NEVER append `render::format_diff_summary(&output)` (`src/command/diff/render.rs:612-667`), so ` rename file => foo (100%)`, ` create mode ...`, and ` delete mode ...` lines are omitted (`DEFER-FPG-03` / `DEFER-FP-02`, blocking Body AC #1 / TC-1541).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Expected behavior #1, AC #1, `DEFER-FPG-03`, `DEFER-FP-02`: cover letter and patch diffstat omit `--summary` lines (`rename file => foo (100%)`, `create mode ...`, `delete mode ...`, `mode change ...`), blocking full closure of #905 (TC-1541).
@@ -876,10 +876,10 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   4. Add integration tests in `tests/command/format_patch_test.rs` mirroring `t4014` "cover-letter inherits diff options" and Issue #905 repro verbatim (rename `file` -> `foo`, assert cover letter contains `file => foo | 0`, `1 file changed, 0 insertions(+), 0 deletions(-)`, and `rename file => foo (100%)`; assert `-p`/`--no-stat` omits the block; assert create/delete mode summary lines appear).
   5. Update `COMPATIBILITY.md:257` and `docs/commands/format-patch.md` (EN + zh-CN) to remove the `DEFER-FPG-03` diffstat-summary caveat, and sync `../libra-backend` (`--only format-patch`).
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra format-patch --cover-letter -o p1 -1` on a rename commit emits ` file => foo | 0`, ` 1 file changed, 0 insertions(+), 0 deletions(-)`, AND ` rename file => foo (100%)` after the commit list and before `-- \n<version>` (Body Expected #1 & AC #1: TC-1541 / `t4014` "cover-letter inherits diff options"; closes `DEFER-FPG-03` / `DEFER-FP-02`).
-  - [ ] AC2: Cover-letter and individual patch diffstat blocks also emit `--summary` lines for `create mode <mode> <path>`, `delete mode <mode> <path>`, `mode change <old> => <new> <path>`, and `copy <old> => <new> (<pct>%)` matching Git's `format-patch` (`DIFF_FORMAT_DIFFSTAT | DIFF_FORMAT_SUMMARY`).
-  - [ ] AC3: `--no-stat` / `-p` suppresses both the diffstat and summary lines in cover letters and patches (Body AC #2).
-  - [ ] AC4: Both SQLite and pure-Redb nextest runs pass, and `COMPATIBILITY.md:257`, `docs/commands/format-patch.md` (EN + zh-CN), and `../libra-backend` are synced.
+  - [x] AC1: `libra format-patch --cover-letter -o p1 -1` on a rename commit emits ` file => foo | 0`, ` 1 file changed, 0 insertions(+), 0 deletions(-)`, AND ` rename file => foo (100%)` after the commit list and before `-- \n<version>` (Body Expected #1 & AC #1: TC-1541 / `t4014` "cover-letter inherits diff options"; closes `DEFER-FPG-03` / `DEFER-FP-02`).
+  - [x] AC2: Cover-letter and individual patch diffstat blocks also emit `--summary` lines for `create mode <mode> <path>`, `delete mode <mode> <path>`, `mode change <old> => <new> <path>`, and `copy <old> => <new> (<pct>%)` matching Git's `format-patch` (`DIFF_FORMAT_DIFFSTAT | DIFF_FORMAT_SUMMARY`).
+  - [x] AC3: `--no-stat` / `-p` suppresses both the diffstat and summary lines in cover letters and patches (Body AC #2).
+  - [x] AC4: Both SQLite and pure-Redb nextest runs pass, and `COMPATIBILITY.md:257`, `docs/commands/format-patch.md` (EN + zh-CN), and `../libra-backend` are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test format_patch_test`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test format_patch_test`
@@ -887,7 +887,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-27] Issue #906: Align invalid format.coverFromDescription and --cover-from-description exit code to 128 and Git diagnostic (#906)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AB, 2026-12-05) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`FPG-25` and `FPG-33` added validation for `--cover-from-description` (`src/command/format_patch.rs:776-783`) and `format.coverFromDescription` (`format_patch.rs:714-715, 742-744, 3625-3634`). Still divergent on `bf950be`: both `validate_cli_args` (`StableErrorCode::CliInvalidArguments`, `LBR-CLI-002`) and `FormatPatchError::InvalidCoverMode` (`StableErrorCode::CliInvalidTarget`, `LBR-CLI-003`) exit with **129** instead of Git's **128** (`DEFER-FPG-04`), and their message format is `invalid cover from description mode '{0}'` rather than Git's `fatal: {0}: invalid cover from description mode`.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Expected behavior #3, AC #1, AC #2, & `DEFER-FPG-04`: invalid `format.coverFromDescription` and `--cover-from-description garbage` currently exit 129 (`LBR-CLI-002`/`LBR-CLI-003`) instead of Git's exit 128 (`fatal: garbage: invalid cover from description mode`).
@@ -901,9 +901,9 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   3. Verify invalid `format.coverFromDescription` is also rejected BEFORE writing any patch files (even when `--cover-letter` is active or not, matching Git's config callback validation).
   4. Update/add tests in `tests/command/format_patch_test.rs` asserting exact exit code **128**, stderr containing `garbage: invalid cover from description mode`, and zero patch files written for both config and CLI invalid values (`t4014` TC-1544), and check `COMPATIBILITY.md:257`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra config format.coverFromDescription garbage` followed by `libra format-patch --cover-letter main` exits with code **128** (NOT 129), prints `fatal: garbage: invalid cover from description mode` on stderr, and writes zero patch files (Body AC #1).
-  - [ ] AC2: `libra format-patch --cover-letter --cover-from-description garbage main` exits with code **128** (NOT 129), prints `fatal: garbage: invalid cover from description mode` on stderr, and writes zero patch files (Body AC #2).
-  - [ ] AC3: Valid modes (`default`, `auto`, `none`, `message`, `subject`) continue working identically via config and CLI (CLI overriding config; Body AC #3), and `t4014` "cover letter with invalid --cover-from-description and config" passes on both SQLite and pure-Redb (Body AC #4).
+  - [x] AC1: `libra config format.coverFromDescription garbage` followed by `libra format-patch --cover-letter main` exits with code **128** (NOT 129), prints `fatal: garbage: invalid cover from description mode` on stderr, and writes zero patch files (Body AC #1).
+  - [x] AC2: `libra format-patch --cover-letter --cover-from-description garbage main` exits with code **128** (NOT 129), prints `fatal: garbage: invalid cover from description mode` on stderr, and writes zero patch files (Body AC #2).
+  - [x] AC3: Valid modes (`default`, `auto`, `none`, `message`, `subject`) continue working identically via config and CLI (CLI overriding config; Body AC #3), and `t4014` "cover letter with invalid --cover-from-description and config" passes on both SQLite and pure-Redb (Body AC #4).
 - **验证命令**：
   - `cargo nextest run --test command_test format_patch_test`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test format_patch_test`

@@ -5042,6 +5042,93 @@ fn status_does_not_traverse_leading_symlinks() {
     assert!(String::from_utf8_lossy(&out.stdout).contains(" D d/f"));
 }
 
+/// GIC-18 AC1 (Issue #1014 Body AC1/AC2): unified 5-command mutually-referential
+/// symlink loop matrix (`status --short`, `add -A`, `commit -m loop`, `reset --hard`,
+/// `checkout main`) succeeds without ELOOP or `LBR-INTERNAL-001` and stages mode
+/// `120000` symlink entries.
+#[cfg(unix)]
+#[test]
+fn issue_1014_mutual_symlink_loop_five_commands() {
+    let make_loop_fixture = || -> tempfile::TempDir {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        for (path, content) in [("a/b/c/d", "d\n"), ("a/b-2/c/d", "d\n"), ("a/x", "x\n")] {
+            std::fs::create_dir_all(p.join(path).parent().expect("parent")).expect("mkdir");
+            std::fs::write(p.join(path), content).expect("write tracked file");
+        }
+        assert_cli_success(&run_libra_command(&["add", "."], p), "add tracked tree");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "tree", "--no-gpg-sign"], p),
+            "commit tracked tree",
+        );
+        std::fs::remove_dir_all(p.join("a/b")).expect("rm -rf a/b");
+        std::os::unix::fs::symlink("b-2", p.join("a/b")).expect("ln -s b-2 a/b");
+        std::fs::remove_dir_all(p.join("a/b-2")).expect("rm -rf a/b-2");
+        std::os::unix::fs::symlink("b", p.join("a/b-2")).expect("ln -s b a/b-2");
+        repo
+    };
+
+    // 1. `status --short`, `add -A`, and `commit -m loop` on the loop worktree.
+    let repo1 = make_loop_fixture();
+    let p1 = repo1.path();
+    let head_before = run_libra_command(&["rev-parse", "HEAD"], p1);
+    assert_cli_success(&head_before, "rev-parse HEAD before loop commit");
+
+    let status_out = run_libra_command(&["status", "--short", "--no-branch"], p1);
+    assert_cli_success(&status_out, "status --short on mutual symlink loop");
+    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_stdout.contains(" D a/b/c/d"), "{status_stdout}");
+    assert!(status_stdout.contains(" D a/b-2/c/d"), "{status_stdout}");
+
+    let oid_b2 = run_libra_command_with_stdin(&["hash-object", "--stdin"], p1, "b-2");
+    assert_cli_success(&oid_b2, "hash-object b-2");
+    let oid_b = run_libra_command_with_stdin(&["hash-object", "--stdin"], p1, "b");
+    assert_cli_success(&oid_b, "hash-object b");
+    let expected_ls_files = format!(
+        "120000 {} 0\ta/b\n120000 {} 0\ta/b-2\n",
+        String::from_utf8_lossy(&oid_b2.stdout).trim(),
+        String::from_utf8_lossy(&oid_b.stdout).trim(),
+    );
+
+    let add_out = run_libra_command(&["add", "-A"], p1);
+    assert_cli_success(&add_out, "add -A on mutual symlink loop");
+    let ls_out = run_libra_command(&["ls-files", "-s", "a/b", "a/b-2"], p1);
+    assert_cli_success(&ls_out, "ls-files -s a/b a/b-2");
+    assert_eq!(
+        String::from_utf8_lossy(&ls_out.stdout),
+        expected_ls_files,
+        "add -A must stage mode 120000 symlink entries for a/b and a/b-2"
+    );
+
+    let commit_out = run_libra_command(&["commit", "-m", "loop", "--no-gpg-sign"], p1);
+    assert_cli_success(&commit_out, "commit -m loop on mutual symlink loop");
+    let head_after = run_libra_command(&["rev-parse", "HEAD"], p1);
+    assert_cli_success(&head_after, "rev-parse HEAD after loop commit");
+    assert_ne!(
+        head_before.stdout, head_after.stdout,
+        "commit -m loop must advance HEAD"
+    );
+
+    // 2. `reset --hard` on a fresh mutual symlink loop fixture.
+    let repo2 = make_loop_fixture();
+    let p2 = repo2.path();
+    let reset_out = run_libra_command(&["reset", "--hard"], p2);
+    assert_cli_success(&reset_out, "reset --hard on mutual symlink loop");
+    assert!(
+        std::fs::symlink_metadata(p2.join("a/b/c/d"))
+            .expect("a/b/c/d restored")
+            .file_type()
+            .is_file(),
+        "reset --hard must restore a/b/c/d"
+    );
+
+    // 3. `checkout main` on a fresh mutual symlink loop fixture.
+    let repo3 = make_loop_fixture();
+    let p3 = repo3.path();
+    let checkout_out = run_libra_command(&["checkout", "main"], p3);
+    assert_cli_success(&checkout_out, "checkout main on mutual symlink loop");
+}
+
 #[test]
 fn verbose_staged_and_unstaged_diff() {
     let repo = create_committed_repo_via_cli();
@@ -6368,4 +6455,85 @@ async fn reconcile_unmerged_dir_bounded_budget_retains_marker_and_records_io_blo
             "retained paths must stay within max_paths=10, got {retained}"
         );
     }
+}
+
+/// Wave AB Codex Round 4 P2: a tracked nested gitlink (`0o160000`) beneath a
+/// symlinked leading directory component must be reported as deleted instead of
+/// following the symlink into another directory and reporting clean.
+#[cfg(unix)]
+#[test]
+fn status_reports_deleted_for_nested_gitlink_under_symlink_parent() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Gitlink Symlink"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "gitlink@example.com"], p),
+        "user.email",
+    );
+    fs::create_dir_all(p.join("a/sub")).expect("mkdir a/sub");
+    fs::create_dir_all(p.join("other/sub")).expect("mkdir other/sub");
+    fs::write(p.join("a/file.txt"), "hi\n").expect("write a/file.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "a/file.txt"], p),
+        "add a/file.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit initial",
+    );
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head_oid},a/sub"),
+            ],
+            p,
+        ),
+        "stage nested gitlink a/sub",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add nested gitlink", "--no-verify"], p),
+        "commit nested gitlink",
+    );
+
+    // Replace real directory `a/` with a symlink pointing to `other/` (which
+    // also contains a real `sub/` directory).
+    fs::remove_dir_all(p.join("a")).expect("rm -rf a");
+    std::os::unix::fs::symlink("other", p.join("a")).expect("symlink a -> other");
+
+    let porcelain = run_libra_command(&["status", "--porcelain"], p);
+    assert_cli_success(
+        &porcelain,
+        "status --porcelain with symlinked gitlink parent",
+    );
+    let out = String::from_utf8_lossy(&porcelain.stdout);
+    assert!(
+        out.lines().any(|l| l == " D a/sub"),
+        "expected ' D a/sub' for nested gitlink behind symlink parent, got:\n{out}"
+    );
+    assert!(
+        out.lines().any(|l| l == " D a/file.txt"),
+        "expected ' D a/file.txt' behind symlink parent, got:\n{out}"
+    );
+
+    let json = run_libra_command(&["status", "--json"], p);
+    assert_cli_success(&json, "status --json with symlinked gitlink parent");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json.stdout).expect("parse status --json");
+    let deleted = parsed["data"]["unstaged"]["deleted"]
+        .as_array()
+        .expect("unstaged.deleted array");
+    assert!(
+        deleted.iter().any(|v| v.as_str() == Some("a/sub")),
+        "status --json must report a/sub in unstaged.deleted: {parsed}"
+    );
 }

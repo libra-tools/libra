@@ -1515,11 +1515,25 @@ pub enum FetchError {
     /// AutoFollow could not tell whether a tag object is present.
     #[error("failed to read object storage while checking fetched tags: {message}")]
     TagObjectProbe { message: String },
-    /// Confirmed object-storage settings could not be completed.
-    ///
-    /// `variable` is the setting name. It is never a configured value.
-    #[error("failed to read object storage configuration for {variable}")]
-    StorageConfig { variable: &'static str },
+    /// Confirmed object-storage settings could not be completed, or the
+    /// repository database remained busy past the storage wait budget.
+    #[error("{}", format_fetch_storage_error(failure))]
+    StorageConfig {
+        failure: crate::utils::client_storage::StorageConfigFailure,
+    },
+}
+
+fn format_fetch_storage_error(
+    failure: &crate::utils::client_storage::StorageConfigFailure,
+) -> String {
+    if failure.is_repository_busy() {
+        failure.to_string()
+    } else {
+        format!(
+            "failed to read object storage configuration for {}",
+            failure.variable()
+        )
+    }
 }
 
 impl From<FetchError> for CliError {
@@ -2273,10 +2287,10 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
     };
 
     if all {
-        let all_remotes = ConfigKv::all_remote_configs().await.map_err(|error| {
-            CliError::fatal(format!("failed to read remote configuration: {error}"))
-                .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
+        let all_remotes = retry_transient_busy_config_read("remote configuration", || {
+            ConfigKv::all_remote_configs()
+        })
+        .await?;
 
         // Respect `remote.<name>.skipFetchAll` (BR-24 / #866): fail closed on
         // invalid booleans/read errors before any network transfer, and skip
@@ -2386,12 +2400,12 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
         // Git's `remotes_remote_for_branch`: a configured upstream wins; a
         // branch without one (or a detached HEAD, or a bare/mirror HEAD with no
         // upstream) falls back to the only configured remote, then `origin`.
-        None => match ConfigKv::get_current_remote().await {
+        None => match resolve_current_branch_remote().await? {
             // A local upstream (`branch.<b>.remote=.`) is treated as the
             // current repository as an anonymous fetch source (issues/480
             // HP-16), replacing the earlier fail-closed refusal.
-            Ok(Some(remote)) => remote,
-            Ok(None) | Err(_) => match default_fetch_remote().await {
+            Some(remote) => remote,
+            None => match default_fetch_remote().await? {
                 Some(remote) => remote,
                 None => {
                     return Err(
@@ -2404,10 +2418,10 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
         },
     };
 
-    let configured_remote = ConfigKv::remote_config(&remote).await.map_err(|error| {
-        CliError::fatal(format!("failed to read remote configuration: {error}"))
-            .with_stable_code(StableErrorCode::IoReadFailed)
-    })?;
+    let configured_remote = retry_transient_busy_config_read("remote configuration", || {
+        ConfigKv::remote_config(&remote)
+    })
+    .await?;
     // `fetch <path|file://url> <branch>` (or a local upstream `.`): an anonymous
     // local-repo spec that is not a configured remote. It negotiates directly
     // against the target, writes only `FETCH_HEAD` (no tracking ref), and
@@ -4306,10 +4320,8 @@ async fn fetch_repository_with_result_internal(
         ));
     }
 
-    let configured_storage =
-        util::resolve_configured_objects_storage().map_err(|error| FetchError::StorageConfig {
-            variable: error.variable(),
-        })?;
+    let configured_storage = util::resolve_configured_objects_storage()
+        .map_err(|failure| FetchError::StorageConfig { failure })?;
 
     if refs.is_empty() {
         let (refs_updated, rejected) = if remote_head_only {
@@ -7104,19 +7116,75 @@ fn write_fetch_head(result: &FetchOutput, append: bool) -> Result<(), FetchError
 /// tip; otherwise falls back to `main`, then `master`, then the first branch.
 /// Shared by `fetch` (to cache the remote HEAD) and `remote show` /
 /// `remote set-head --auto`.
+fn is_transient_busy_storage_message(message: &str) -> bool {
+    message.contains("database is locked")
+        || message.contains("database schema is locked")
+        || message.contains("database table is locked")
+        || message.contains("write lock remained busy")
+}
+
+async fn retry_transient_busy_config_read<T, E, F, Fut>(label: &str, mut op: F) -> CliResult<T>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    const BUSY_BUDGET: Duration = Duration::from_secs(5);
+    const BACKOFF_STEP: Duration = Duration::from_millis(50);
+    const BACKOFF_CAP: Duration = Duration::from_millis(500);
+
+    let deadline = Instant::now() + BUSY_BUDGET;
+    let mut attempt: u32 = 0;
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                let message = error.to_string();
+                let now = Instant::now();
+                if !is_transient_busy_storage_message(&message) || now >= deadline {
+                    return Err(
+                        CliError::fatal(format!("failed to read {label}: {message}"))
+                            .with_stable_code(StableErrorCode::IoReadFailed),
+                    );
+                }
+                attempt = attempt.saturating_add(1);
+                let pause = BACKOFF_STEP
+                    .saturating_mul(attempt)
+                    .min(BACKOFF_CAP)
+                    .min(deadline.saturating_duration_since(now));
+                tokio::time::sleep(pause).await;
+            }
+        }
+    }
+}
+
+async fn resolve_current_branch_remote() -> CliResult<Option<String>> {
+    match retry_transient_busy_config_read("HEAD state", Head::current_result).await? {
+        Head::Branch(name) => {
+            retry_transient_busy_config_read("branch remote configuration", || {
+                ConfigKv::get_remote(&name)
+            })
+            .await
+        }
+        Head::Detached(_) => Ok(None),
+    }
+}
+
 /// The remote a branch without an upstream falls back to (Git's
 /// `remotes_remote_for_branch`): the only configured remote, or `origin` when
 /// several remotes exist. Two or more remotes without `origin` have no default.
-async fn default_fetch_remote() -> Option<String> {
-    let remotes = ConfigKv::all_remote_configs().await.ok()?;
-    match remotes.as_slice() {
+async fn default_fetch_remote() -> CliResult<Option<String>> {
+    let remotes =
+        retry_transient_busy_config_read("remote configuration", ConfigKv::all_remote_configs)
+            .await?;
+    Ok(match remotes.as_slice() {
         [] => None,
         [only] => Some(only.name.clone()),
         many => many
             .iter()
             .find(|remote| remote.name == "origin")
             .map(|remote| remote.name.clone()),
-    }
+    })
 }
 
 pub(crate) fn resolve_remote_default_branch(

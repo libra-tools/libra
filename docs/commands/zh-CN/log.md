@@ -108,29 +108,31 @@ libra log -R -p -1
 
 ### `--after` / `--before`
 
-`--after=<date>` 是 `--since` 的可见别名，`--before=<date>` 是 `--until` 的可见别名；两种拼写的解析与报错完全一致（无法解析的日期仍为 `LBR-CLI-002`、退出码 129）。
+`--after=<date>` 是 `--since` 的可见别名，`--before=<date>` 是 `--until` 的可见别名；两种拼写的解析与报错完全一致（无法解析的日期仍为 `LBR-CLI-002`、退出码 129）。重复给出的 `--since`/`--after` 与 `--until`/`--before` 均按后出现优先（last-one-wins）求值，并除 ISO/RFC 3339 与相对时间外还支持 RFC 2822、原始 `<ts> <tz>` 与 `@<ts>` 时间戳。
 
 ```bash
 libra log --after=2026-01-15 --oneline
 libra log --before=2026-02-15 --oneline
 ```
 
-### `--no-walk[=<mode>]`
+### `--no-walk[=<mode>]` / `--do-walk`
 
-`--no-walk` 只显示命令行给出的提交，不沿父链遍历。裸标志（等同 `--no-walk=sorted`）按提交时间从新到旧排序；`--no-walk=unsorted` 保持命令行顺序；其他取值以 `LBR-CLI-002` 拒绝。
+`--no-walk` 只显示命令行给出的提交，不沿父链遍历。裸标志（等同 `--no-walk=sorted`）按提交时间从新到旧排序；`--no-walk=unsorted` 保持命令行顺序；其他取值以 `LBR-CLI-002` 拒绝。`--do-walk` 重新启用常规祖先遍历，覆盖先前的 `--no-walk`（人类与 `--json` 输出均为 last-one-wins）。
 
 ```bash
 libra log --no-walk --format=%H <commit-a> <commit-b>
 libra log --no-walk=unsorted --oneline <commit-a> <commit-b>
+libra log --no-walk --do-walk --oneline
 ```
 
-### `--tags[=<pattern>]`
+### `--tags[=<pattern>]` / `--no-tags`
 
-`--tags` 相当于把 `refs/tags/` 下的所有引用都列在命令行：没有显式修订时它取代隐式的 `HEAD` 起点，pattern（Git wildmatch）用于筛选标签；与 `--no-walk` 组合可精确列出被标记的提交。
+`--tags` 相当于把 `refs/tags/` 下的所有引用都列在命令行：没有显式修订时它取代隐式的 `HEAD` 起点，pattern（Git wildmatch）用于筛选标签；与 `--no-walk` 组合可精确列出被标记的提交。`--no-tags` 取消先前的 `--tags`（人类与 `--json` 输出均为 last-one-wins）。
 
 ```bash
 libra log --tags --oneline
 libra log --tags='v*' --no-walk --format=%H
+libra log --tags --no-tags --oneline
 ```
 
 ### `--no-abbrev`
@@ -195,12 +197,12 @@ libra log --pretty=reference
 ### `--date=<format>`
 
 选择人类输出中的作者/提交者日期格式。支持 `default`、`short`、
-`iso`/`iso8601`、`iso-strict`/`iso8601-strict`、`human`、`rfc`/`rfc2822`、`unix`
+`iso`/`iso8601`、`iso-strict`/`iso8601-strict`、`human`（对 `%ah`/`%ch` 与 `--date=human` 实现完整 Git human/relative 分支）、`rfc`/`rfc2822`、`unix`
 固定签名日期占位符 `%as`/`%ai`/`%ah`/`%cs`/`%ci`/`%ch` 按作者/提交者自带时区输出，且不受 `--date` 影响；`%ad`/`%cd` 继续遵循 `--date`（现已时区感知并支持 `--date=human`）。
 
 与 `raw`，以及 `format:<strftime>`（按 `strftime` 格式渲染日期）。
 `log.date` 为人类 `log`/`show` 输出提供默认值，显式 `--date`
-优先。当前 renderer 尚未实现的合法 Git 模式（`relative`、`human`、
+优先。当前 renderer 尚未实现的合法 Git 模式（`relative`、
 `local`、`auto:*`）在配置中会明确报错，而不是静默忽略。
 结构化 JSON 日期继续使用 schema 规定的 RFC3339 表示。
 
@@ -417,7 +419,7 @@ Git 无此二 flag（最近等价：过滤用脆弱的 `--grep='^Key: '`，展�
 
 ### `--since <DATE>`
 
-显示晚于指定日期的提交。支持 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM:SS ±HHMM`、RFC 3339、ISO 8601 basic 数字偏移（`YYYY-MM-DDTHH:MM:SS±HHMM`）、Unix 时间戳与相对时间。
+显示晚于指定日期的提交。支持 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM:SS ±HHMM`、RFC 3339、RFC 2822、ISO 8601 basic 数字偏移（`YYYY-MM-DDTHH:MM:SS±HHMM`）、原始 `<ts> <tz>`、`@<ts>`、Unix 时间戳与相对时间；重复 `--since`/`--after` 按后出现优先。
 
 ```bash
 libra log --since 2026-01-01
@@ -427,7 +429,7 @@ libra log --since "2 weeks ago"
 
 ### `--until <DATE>`
 
-显示早于指定日期的提交。接受与 `--since` 相同的日期格式（含 `YYYY-MM-DDTHH:MM:SS±HHMM`）。
+显示早于指定日期的提交。接受与 `--since` 相同的日期格式（含 RFC 2822、原始 `<ts> <tz>`、`@<ts>` 与 `YYYY-MM-DDTHH:MM:SS±HHMM`）；重复 `--until`/`--before` 按后出现优先。
 
 ```bash
 libra log --until 2026-03-01
@@ -610,7 +612,7 @@ libra log --no-show-signature
 
 Best-effort 跨重命名追踪单个文件历史。路径会从当前目录规范化到仓库根。
 `log.follow=true` 时，恰好一个位置路径且它指向现存文件时会自动启用同一遍历；
-单一目录仍保持普通目录过滤。`--follow <FILE>` 与 `--no-follow` 均优先于配置。
+单一目录仍保持普通目录过滤。`--follow` 与 `--no-follow` 构成后出现优先（last-one-wins，无参数冲突）并优先于配置；`--follow` 生效但路径数不为 1 时以退出码 `128` 失败（`--follow requires exactly one pathspec`）。
 该配置同时影响人类输出与 JSON 的提交选择。重命名匹配采用 exact-blob best
 effort，修改内容的重命名、复杂/非线性重命名仍不在兼容承诺内。
 
@@ -770,7 +772,7 @@ Git 接受 `git log A..B` 这种位置修订表达式（其后可跟 pathspec）
 
 ### `--follow`
 
-`--follow` 为无值布尔标志：由唯一位置 pathspec 指定被跟踪的文件，跨重命名回溯历史。无路径或多于一个路径以 `LBR-CLI-002` 拒绝，诊断与 Git 同文：`--follow requires exactly one pathspec`。旧写法 `--follow=<FILE>` 继续可用（等价于 `--follow -- <FILE>`，已在兼容表中登记为有意差异）。
+`--follow` 为无值布尔标志（与 `--no-follow` 构成 last-one-wins）：由唯一位置 pathspec 指定被跟踪的文件，跨重命名回溯历史。无路径或多于一个路径以退出码 `128`（`LBR-CLI-002`）拒绝，诊断与 Git 同文：`--follow requires exactly one pathspec`。旧写法 `--follow=<FILE>` 继续可用（等价于 `--follow -- <FILE>`，已在兼容表中登记为有意差异）。
 
 ```bash
 libra log --follow --oneline -- b.txt
@@ -795,7 +797,7 @@ Libra 将 `--graph` 实现为基于文本的 ASCII/Unicode 图渲染器，类似
 
 ### `--output=<file>`
 
-`--output=<file>` 把人类可读输出写入 `<file>`，stdout 为空。已存在的普通文件会被原地覆盖（inode 与权限不变，经已核验的描述符截断，与 Git 的 `xfopen(path, "w")` 一致）；目录目标以 `LBR-IO-002` 失败；最终目标位于仓库元数据目录 `.libra/` 内同样拒绝（含经符号链接或硬链接触及仓库文件的情形；Libra 专有防护，Git 无此限制）。配合全局 `--json` 时，JSON 信封本身写入该文件，stdout 为空。
+`--output=<file>` 把人类可读输出写入 `<file>`，stdout 为空。与 `-q`/`--quiet` 同用时（如 `libra log -p -q --output=log.txt`），`-q`/`--quiet` 抑制此前的 diff 标志、将提交头写入 `<file>` 并保持 stdout 为空。已存在的普通文件会被原地覆盖（inode 与权限不变，经已核验的描述符截断，与 Git 的 `xfopen(path, "w")` 一致）；目录目标以 `LBR-IO-002` 失败；最终目标位于仓库元数据目录 `.libra/` 内同样拒绝（含经符号链接或硬链接触及仓库文件的情形；Libra 专有防护，Git 无此限制）。配合全局 `--json` 时，JSON 信封本身写入该文件，stdout 为空。
 
 ```bash
 libra log --oneline --output=log.txt

@@ -13410,3 +13410,185 @@ fn issue_817_config_negated_core_whitespace_diff_check() {
         );
     }
 }
+
+/// DFP-06 (#807; `t4047-diff-dirstat.sh#13/#24`, `t4000-diff-format.sh#29-#39`):
+/// verify `--dirstat=0 --cumulative [-M]`, `--dirstat-by-file --cumulative [-M]`,
+/// reversed left-to-right option orders, and `--no-patch --$format` across all 11
+/// diff output formats against Git byte-for-byte.
+#[test]
+fn dirstat_cumulative_and_by_file_t4047_and_no_patch_matrix() {
+    let (libra_repo, git_repo) = setup_t4047_dirstat_repos();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    let snap = diff_p5_readonly_snapshot(lp);
+
+    let dirstat_cases: &[(&str, &[&str])] = &[
+        // AC1 (TC-1222 / t4047#13): `--dirstat=0 --cumulative` plain and `-M`
+        (
+            "AC1 t4047#13 --dirstat=0 --cumulative",
+            &["diff", "--dirstat=0", "--cumulative", "HEAD^..HEAD"],
+        ),
+        (
+            "AC1 t4047#13 --dirstat=0 --cumulative -M",
+            &["diff", "--dirstat=0", "--cumulative", "-M", "HEAD^..HEAD"],
+        ),
+        (
+            "AC1 reversed --cumulative --dirstat=0",
+            &["diff", "--cumulative", "--dirstat=0", "HEAD^..HEAD"],
+        ),
+        (
+            "AC1 reversed --cumulative --dirstat=0 -M",
+            &["diff", "--cumulative", "--dirstat=0", "-M", "HEAD^..HEAD"],
+        ),
+        // AC2 (TC-1229 / t4047#24): `--dirstat-by-file --cumulative` plain and `-M`
+        (
+            "AC2 t4047#24 --dirstat-by-file --cumulative",
+            &["diff", "--dirstat-by-file", "--cumulative", "HEAD^..HEAD"],
+        ),
+        (
+            "AC2 t4047#24 --dirstat-by-file --cumulative -M",
+            &[
+                "diff",
+                "--dirstat-by-file",
+                "--cumulative",
+                "-M",
+                "HEAD^..HEAD",
+            ],
+        ),
+        (
+            "AC2 reversed --cumulative --dirstat-by-file",
+            &["diff", "--cumulative", "--dirstat-by-file", "HEAD^..HEAD"],
+        ),
+        (
+            "AC2 reversed --cumulative --dirstat-by-file -M",
+            &[
+                "diff",
+                "--cumulative",
+                "--dirstat-by-file",
+                "-M",
+                "HEAD^..HEAD",
+            ],
+        ),
+        // Left-to-right override ordering edge cases uncovered during DFP-06 audit.
+        (
+            "order --cumulative --dirstat=noncumulative",
+            &[
+                "diff",
+                "--cumulative",
+                "--dirstat=noncumulative",
+                "HEAD^..HEAD",
+            ],
+        ),
+        (
+            "order --dirstat-by-file --dirstat=changes",
+            &[
+                "diff",
+                "--dirstat-by-file",
+                "--dirstat=changes",
+                "HEAD^..HEAD",
+            ],
+        ),
+    ];
+
+    for (label, args) in dirstat_cases {
+        let l_out = diff_p5_run_clean_env(args, lp);
+        let g_out = diff_p6_git(gp, args);
+        assert_cli_success(&l_out, label);
+        assert!(g_out.status.success(), "{label} git failed");
+        assert!(l_out.stderr.is_empty(), "{label} libra stderr non-empty");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "DFP-06 {label} must match Git byte-for-byte"
+        );
+    }
+
+    // AC3 (TC-1064 / t4000#29-#39): `--no-patch --$format` matches `--$format`
+    // across all 11 formats, and `--$format --no-patch` suppresses all output.
+    let formats = [
+        "--stat",
+        "--raw",
+        "--numstat",
+        "--shortstat",
+        "--summary",
+        "--dirstat",
+        "--cumulative",
+        "--dirstat-by-file",
+        "--patch-with-raw",
+        "--patch-with-stat",
+        "--compact-summary",
+    ];
+    for fmt in formats {
+        let plain = diff_p5_run_clean_env(&["diff", fmt, "HEAD^..HEAD"], lp);
+        let after_no_patch = diff_p5_run_clean_env(&["diff", "--no-patch", fmt, "HEAD^..HEAD"], lp);
+        let cleared = diff_p5_run_clean_env(&["diff", fmt, "--no-patch", "HEAD^..HEAD"], lp);
+        assert_cli_success(&plain, fmt);
+        assert_cli_success(&after_no_patch, &format!("--no-patch {fmt}"));
+        assert_cli_success(&cleared, &format!("{fmt} --no-patch"));
+        assert!(
+            !plain.stdout.is_empty(),
+            "DFP-06 AC3 {fmt} must produce non-empty output"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&after_no_patch.stdout),
+            String::from_utf8_lossy(&plain.stdout),
+            "DFP-06 AC3 --no-patch {fmt} must match {fmt}"
+        );
+        assert!(
+            cleared.stdout.is_empty(),
+            "DFP-06 AC3 {fmt} --no-patch must suppress output"
+        );
+    }
+
+    assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+}
+
+/// DFP-17 (#847; `t4047-diff-dirstat.sh#7/#11/#15`): verify attached `-X<param>`
+/// forms (`-Xchanges,noncumulative,3`, `-X0`, `-X0,cumulative`) for plain and `-M`
+/// invocations against Git byte-for-byte. (The `-C -C` sub-cases await DFP-09.)
+#[test]
+fn dirstat_short_x_attached_params_with_renames_t4047() {
+    let (libra_repo, git_repo) = setup_t4047_dirstat_repos();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    let snap = diff_p5_readonly_snapshot(lp);
+
+    let cases: &[(&str, &[&str])] = &[
+        // AC1 (TC-1218 / t4047#7)
+        (
+            "AC1 t4047#7 -Xchanges,noncumulative,3",
+            &["diff", "-Xchanges,noncumulative,3", "HEAD^..HEAD"],
+        ),
+        (
+            "AC1 t4047#7 -Xchanges,noncumulative,3 -M",
+            &["diff", "-Xchanges,noncumulative,3", "-M", "HEAD^..HEAD"],
+        ),
+        // AC2 (TC-1221 / t4047#11)
+        ("AC2 t4047#11 -X0", &["diff", "-X0", "HEAD^..HEAD"]),
+        ("AC2 t4047#11 -X0 -M", &["diff", "-X0", "-M", "HEAD^..HEAD"]),
+        // AC3 (TC-1224 / t4047#15)
+        (
+            "AC3 t4047#15 -X0,cumulative",
+            &["diff", "-X0,cumulative", "HEAD^..HEAD"],
+        ),
+        (
+            "AC3 t4047#15 -X0,cumulative -M",
+            &["diff", "-X0,cumulative", "-M", "HEAD^..HEAD"],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let l_out = diff_p5_run_clean_env(args, lp);
+        let g_out = diff_p6_git(gp, args);
+        assert_cli_success(&l_out, label);
+        assert!(g_out.status.success(), "{label} git failed");
+        assert!(l_out.stderr.is_empty(), "{label} libra stderr non-empty");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "DFP-17 {label} must match Git byte-for-byte"
+        );
+    }
+
+    assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+}

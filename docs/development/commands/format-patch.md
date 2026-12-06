@@ -210,5 +210,9 @@ flowchart TD
 - 2026-12-01（FPG-08 / #887、#911）：默认启用非 ASCII `From`/`Subject` 邮件头 RFC 2047 Q 编码，并在 `resolve_format_config` 读取 `format.encodeEmailHeaders`（默认 `true`，`--encode-email-headers`/`--no-encode-email-headers` 覆盖配置）；重写编码器按 Git `is_rfc2047_special` 区分 `Subject` 与 `Address` 特殊字符集合（空格编为 `=20`）。回归：`format_patch_test::encode_email_headers_default_on`（AC1–AC7）与迁移后的 `encode_email_headers_q_encodes_nonascii_subject`。
 - 2026-12-01（FPG-29 / #886）：新增 `format_subject_header` / `wrap_subject_plain` 与 76 列 RFC 2047 折行，对超过 78 显示列的 `Subject:` 头按 RFC 2822 在词边界（Unicode 显示宽度）或编码字之间折行（续行前导单空格），短标题保持单行。回归：`format_patch_test::subject_header_folding`（AC1–AC5、AC7）、迁移后的 `encode_email_headers_splits_long_words_under_75_chars` 与 `compat_format_patch_mail_roundtrip::folded_subject_roundtrips_with_git_am`（AC6）。
 - 2026-12-01（DIFF-11 / #913）：补丁 diff 统一附带默认函数头上下文（`@@ ... @@ <func>`）；`format-patch` 只使用默认函数头规则，不承诺按路径 diff driver 读取 `diff.<driver>.xfuncname`（`DEFER-DIFF-15`）。回归：`format_patch_test::format_patch_emits_hunk_function_context`（AC2）。
+- 2026-12-05（Wave AB：`DFP-24` #886、`DFP-26` #905、`DFP-27` #906）：
+  - `DFP-24`（#886）：长纯 ASCII 与 `--no-encode-email-headers` 的 `From:` 头同样按 78 显示列折行（续行前导单空格），与 `Subject:` 共用 RFC 2822 折行契约。
+  - `DFP-26`（#905）：封面信与逐补丁（含根提交）diffstat 下方统一追加 `--summary` 行（`rename`、`copy`、`create mode`、`delete mode`、`mode change`），受 `--no-stat`/`-p` 门控（关闭 `DEFER-FPG-03`）。
+  - `DFP-27`（#906）：无效 `format.coverFromDescription` 与 `--cover-from-description` 统一以退出码 `128` 失败并输出 `fatal: <mode>: invalid cover from description mode`，确保零补丁写出。
 
 format-patch signoff identity failures exit LBR-CLI-003.

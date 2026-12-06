@@ -2,13 +2,429 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use git_internal::{hash::ObjectHash, internal::object::commit::Commit};
+use git_internal::{
+    hash::ObjectHash,
+    internal::object::{commit::Commit, tag::Tag, types::ObjectType},
+};
 
 use crate::{
-    command::load_object,
+    command::{load_object, load_object_raw},
     common_utils::parse_commit_msg,
-    utils::error::{CliError, StableErrorCode},
+    internal::{
+        config::{LocalIdentityTarget, read_cascaded_config_values_strict},
+        tag::tag_message_without_signature,
+    },
+    utils::{
+        error::{CliError, StableErrorCode},
+        util,
+    },
 };
+
+/// Maximum depth when peeling nested annotated tag objects to a target commit.
+pub(crate) const MAX_ANNOTATED_TAG_PEEL_DEPTH: usize = 16;
+
+/// Result of peeling a commit or annotated tag OID to its underlying commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeeledCommitTarget {
+    pub(crate) commit_oid: ObjectHash,
+    /// Outermost non-empty annotated tag message body (PGP/SSH signature block
+    /// stripped and leading/trailing blank lines normalized), or `None` for
+    /// direct commits / lightweight tags / empty tag messages.
+    pub(crate) tag_message: Option<String>,
+}
+
+/// Errors returned when peeling a commit or annotated tag target.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum PeelTagError {
+    #[error("failed to access object store: {0}")]
+    Storage(String),
+    #[error("failed to load object {oid}: {detail}")]
+    ObjectLoad { oid: ObjectHash, detail: String },
+    #[error("object {oid} is a {kind:?}, not a commit")]
+    NonCommitTarget { oid: ObjectHash, kind: ObjectType },
+    #[error("annotated tag nesting exceeded depth limit at {oid}")]
+    DepthLimitExceeded { oid: ObjectHash },
+}
+
+/// Normalize an annotated tag message by stripping any appended PGP/SSH/X.509
+/// signature block (and any leading `gpgsig` header) and trimming surrounding
+/// whitespace/blank lines. Returns `None` if nothing remains.
+pub(crate) fn extract_annotated_tag_message(raw_message: &str) -> Option<String> {
+    let unsigned = tag_message_without_signature(raw_message);
+    let (body, _) = parse_commit_msg(unsigned);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Peel `raw_oid` through up to [`MAX_ANNOTATED_TAG_PEEL_DEPTH`] annotated
+/// `Tag` objects to the underlying `Commit` OID, capturing the outermost
+/// non-empty tag message body. Rejects non-commit targets (blob/tree) cleanly.
+pub(crate) fn peel_to_commit_with_tag_message(
+    raw_oid: ObjectHash,
+) -> Result<PeeledCommitTarget, PeelTagError> {
+    let storage =
+        util::try_objects_storage().map_err(|error| PeelTagError::Storage(error.to_string()))?;
+    let mut current_oid = raw_oid;
+    let mut tag_message: Option<String> = None;
+    for depth in 0..=MAX_ANNOTATED_TAG_PEEL_DEPTH {
+        let obj_type =
+            storage
+                .get_object_type(&current_oid)
+                .map_err(|error| PeelTagError::ObjectLoad {
+                    oid: current_oid,
+                    detail: error.to_string(),
+                })?;
+        match obj_type {
+            ObjectType::Commit => {
+                return Ok(PeeledCommitTarget {
+                    commit_oid: current_oid,
+                    tag_message,
+                });
+            }
+            ObjectType::Tag => {
+                if depth == MAX_ANNOTATED_TAG_PEEL_DEPTH {
+                    return Err(PeelTagError::DepthLimitExceeded { oid: raw_oid });
+                }
+                let tag_obj: Tag =
+                    load_object_raw(&current_oid).map_err(|error| PeelTagError::ObjectLoad {
+                        oid: current_oid,
+                        detail: error.to_string(),
+                    })?;
+                if tag_message.is_none() {
+                    tag_message = extract_annotated_tag_message(&tag_obj.message);
+                }
+                current_oid = tag_obj.object_hash;
+            }
+            kind => {
+                return Err(PeelTagError::NonCommitTarget {
+                    oid: current_oid,
+                    kind,
+                });
+            }
+        }
+    }
+    Err(PeelTagError::DepthLimitExceeded { oid: raw_oid })
+}
+
+/// Validate a `--into-name` destination value shared by `merge` and
+/// `fmt-merge-msg`. Rejects empty, whitespace-only, or control-character
+/// strings (including NUL, CR, LF).
+pub(crate) fn validate_into_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("option '--into-name' requires a non-empty destination name".to_string());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("option '--into-name' must not contain control characters".to_string());
+    }
+    Ok(())
+}
+
+/// Maximum byte length accepted for a single `merge.suppressDest` glob pattern.
+pub(crate) const MAX_SUPPRESS_DEST_PATTERN_BYTES: usize = 4096;
+
+/// Maximum byte length accepted for a destination branch name matched against
+/// `merge.suppressDest`.
+pub(crate) const MAX_SUPPRESS_DEST_VALUE_BYTES: usize = 4096;
+
+/// Evaluate Git's multi-valued `merge.suppressDest` configuration across
+/// system → global → local → CLI `-c` layers to decide whether `into <dest>`
+/// should be omitted from default merge subjects.
+pub(crate) async fn should_suppress_destination(destination: &str) -> Result<bool, String> {
+    let values =
+        read_cascaded_config_values_strict(LocalIdentityTarget::CurrentRepo, "merge.suppressDest")
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+    should_suppress_destination_from_values(destination, &values)
+}
+
+/// Pure evaluation helper for `merge.suppressDest` values:
+/// - unset (no entries): suppress `"main"` and `"master"` by default
+/// - empty entry `""`: clears all previously accumulated patterns (including
+///   the default suppression when no non-empty entry follows)
+/// - subsequent non-empty entries: append glob patterns matched via
+///   [`glob_matches`] (Git `WM_PATHNAME` wildmatch semantics).
+pub(crate) fn should_suppress_destination_from_values(
+    destination: &str,
+    values: &[String],
+) -> Result<bool, String> {
+    if values.is_empty() {
+        return Ok(matches!(destination, "main" | "master"));
+    }
+    let mut patterns: Vec<&str> = Vec::new();
+    for value in values {
+        if value.is_empty() {
+            patterns.clear();
+        } else {
+            patterns.push(value.as_str());
+        }
+    }
+    if patterns.is_empty() {
+        return Ok(false);
+    }
+    for pattern in &patterns {
+        if pattern.len() > MAX_SUPPRESS_DEST_PATTERN_BYTES {
+            return Err(format!(
+                "merge.suppressDest pattern length ({} bytes) exceeds maximum supported length ({MAX_SUPPRESS_DEST_PATTERN_BYTES} bytes); shorten the configured pattern",
+                pattern.len()
+            ));
+        }
+    }
+    if destination.len() > MAX_SUPPRESS_DEST_VALUE_BYTES {
+        return Err(format!(
+            "merge destination length ({} bytes) exceeds maximum supported length ({MAX_SUPPRESS_DEST_VALUE_BYTES} bytes); use a shorter branch or --into-name value",
+            destination.len()
+        ));
+    }
+    for pattern in patterns {
+        if glob_matches(pattern, destination)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Match `value` against `pattern` using Git `wildmatch` with `WM_PATHNAME`
+/// semantics (`*`, `?`, `[...]`/`[!...]`/`[^...]` do not cross `/`; `**` at
+/// path-component boundaries crosses `/`; `\x` escapes literals).
+///
+/// Uses an iterative two-row NFA/DP evaluation with O(|pattern| + |value|)
+/// space and zero recursion, rejecting inputs beyond
+/// [`MAX_SUPPRESS_DEST_PATTERN_BYTES`] / [`MAX_SUPPRESS_DEST_VALUE_BYTES`].
+pub(crate) fn glob_matches(pattern: &str, value: &str) -> Result<bool, String> {
+    if pattern.len() > MAX_SUPPRESS_DEST_PATTERN_BYTES {
+        return Err(format!(
+            "merge.suppressDest pattern length ({} bytes) exceeds maximum supported length ({MAX_SUPPRESS_DEST_PATTERN_BYTES} bytes); shorten the configured pattern",
+            pattern.len()
+        ));
+    }
+    if value.len() > MAX_SUPPRESS_DEST_VALUE_BYTES {
+        return Err(format!(
+            "merge destination length ({} bytes) exceeds maximum supported length ({MAX_SUPPRESS_DEST_VALUE_BYTES} bytes); use a shorter branch or --into-name value",
+            value.len()
+        ));
+    }
+
+    #[derive(Clone, Copy)]
+    enum GlobToken {
+        DoubleStarEnd,
+        DoubleStarDir,
+        Star,
+        Question,
+        Literal(u8),
+        CharClass { start: usize },
+    }
+
+    fn parse_char_class_end(pat: &[u8], start: usize) -> Option<usize> {
+        if start >= pat.len() {
+            return None;
+        }
+        let mut idx = start;
+        if matches!(pat.get(idx), Some(b'!' | b'^')) {
+            idx += 1;
+        }
+        let mut first = true;
+        while idx < pat.len() {
+            let b = pat[idx];
+            if b == b']' && !first {
+                return Some(idx + 1);
+            }
+            first = false;
+            if b == b'\\' {
+                idx += 1;
+                pat.get(idx)?;
+            }
+            idx += 1;
+            if idx + 1 < pat.len() && pat[idx] == b'-' && pat[idx + 1] != b']' {
+                idx += 1;
+                if pat[idx] == b'\\' {
+                    idx += 1;
+                    pat.get(idx)?;
+                }
+                idx += 1;
+            }
+        }
+        None
+    }
+
+    fn match_char_class(pat: &[u8], start: usize, ch: u8) -> Option<bool> {
+        // `start` points to the byte immediately after `[`.
+        if start >= pat.len() {
+            return None;
+        }
+        let mut idx = start;
+        let negated = matches!(pat.get(idx), Some(b'!' | b'^'));
+        if negated {
+            idx += 1;
+        }
+        let mut matched = false;
+        let mut first = true;
+        while idx < pat.len() {
+            let b = pat[idx];
+            if b == b']' && !first {
+                return Some(if negated { !matched } else { matched });
+            }
+            first = false;
+            let c1 = if b == b'\\' {
+                idx += 1;
+                *pat.get(idx)?
+            } else {
+                b
+            };
+            idx += 1;
+            if idx + 1 < pat.len() && pat[idx] == b'-' && pat[idx + 1] != b']' {
+                idx += 1;
+                let c2 = if pat[idx] == b'\\' {
+                    idx += 1;
+                    *pat.get(idx)?
+                } else {
+                    pat[idx]
+                };
+                idx += 1;
+                if c1 <= ch && ch <= c2 {
+                    matched = true;
+                }
+            } else if ch == c1 {
+                matched = true;
+            }
+        }
+        None
+    }
+
+    let pat = pattern.as_bytes();
+    let val = value.as_bytes();
+
+    // Linearly tokenize the pattern; any unclosed `[` or trailing lone `\`
+    // makes a full-pattern match impossible (matching prior DP behavior).
+    let mut tokens = Vec::with_capacity(pat.len());
+    let mut pi = 0usize;
+    let mut at_slash_boundary = true;
+    while pi < pat.len() {
+        if at_slash_boundary && pat.get(pi) == Some(&b'*') && pat.get(pi + 1) == Some(&b'*') {
+            let after = pi + 2;
+            if after == pat.len() {
+                tokens.push(GlobToken::DoubleStarEnd);
+                pi = after;
+                at_slash_boundary = false;
+                continue;
+            } else if pat.get(after) == Some(&b'/') {
+                tokens.push(GlobToken::DoubleStarDir);
+                pi = after + 1;
+                at_slash_boundary = true;
+                continue;
+            }
+        }
+        match pat[pi] {
+            b'*' => {
+                // Coalesce consecutive `*` tokens inside a single segment.
+                if !matches!(tokens.last(), Some(GlobToken::Star)) {
+                    tokens.push(GlobToken::Star);
+                }
+                pi += 1;
+                at_slash_boundary = false;
+            }
+            b'?' => {
+                tokens.push(GlobToken::Question);
+                pi += 1;
+                at_slash_boundary = false;
+            }
+            b'\\' => {
+                let Some(&escaped) = pat.get(pi + 1) else {
+                    return Ok(false);
+                };
+                tokens.push(GlobToken::Literal(escaped));
+                pi += 2;
+                at_slash_boundary = false;
+            }
+            b'[' => {
+                let Some(next_pi) = parse_char_class_end(pat, pi + 1) else {
+                    return Ok(false);
+                };
+                tokens.push(GlobToken::CharClass { start: pi + 1 });
+                pi = next_pi;
+                at_slash_boundary = false;
+            }
+            literal => {
+                tokens.push(GlobToken::Literal(literal));
+                pi += 1;
+                at_slash_boundary = literal == b'/';
+            }
+        }
+    }
+
+    let n = val.len();
+    let mut curr = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    curr[0] = true;
+
+    for token in tokens {
+        next.fill(false);
+        match token {
+            GlobToken::DoubleStarEnd => {
+                return Ok(curr.iter().any(|&reachable| reachable));
+            }
+            GlobToken::DoubleStarDir => {
+                let mut seen_reachable = false;
+                for vi in 0..=n {
+                    if curr[vi] {
+                        seen_reachable = true;
+                        next[vi] = true;
+                    }
+                    if seen_reachable && vi < n && val[vi] == b'/' {
+                        next[vi + 1] = true;
+                    }
+                }
+            }
+            GlobToken::Star => {
+                let mut run_active = false;
+                for vi in 0..=n {
+                    if curr[vi] {
+                        run_active = true;
+                    }
+                    if run_active {
+                        next[vi] = true;
+                    }
+                    if vi < n && val[vi] == b'/' {
+                        run_active = false;
+                    }
+                }
+            }
+            GlobToken::Question => {
+                for vi in 0..n {
+                    if curr[vi] && val[vi] != b'/' {
+                        next[vi + 1] = true;
+                    }
+                }
+            }
+            GlobToken::Literal(literal) => {
+                for vi in 0..n {
+                    if curr[vi] && val[vi] == literal {
+                        next[vi + 1] = true;
+                    }
+                }
+            }
+            GlobToken::CharClass { start } => {
+                for vi in 0..n {
+                    if curr[vi]
+                        && val[vi] != b'/'
+                        && match_char_class(pat, start, val[vi]) == Some(true)
+                    {
+                        next[vi + 1] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut curr, &mut next);
+        if !curr.iter().any(|&reachable| reachable) {
+            return Ok(false);
+        }
+    }
+
+    Ok(curr[n])
+}
 
 /// Hard upper bound on unique target-side commits scanned while counting and
 /// collecting shortlog entries (ADR-I977-02).
@@ -282,15 +698,20 @@ pub(crate) fn collect_side_subjects_with_stats(
 }
 
 /// Format the `fmt-merge-msg` shortlog section reusing [`render_shortlog`]
-/// with optional `# By ...` / `# Via ...` attribution lines prefixed before the
-/// `* <header>:` bullet (ADR-I975-04).
+/// with optional annotated tag body folded BEFORE `# By ...` / `# Via ...`
+/// attribution lines and the `* <header>:` bullet (ADR-I975-04 / MP2-02).
 pub(crate) fn render_fmt_merge_msg_shortlog(
     mut message: String,
     section_header: &str,
+    tag_message: Option<&str>,
     side_with_stats: &SideSubjectsWithStats,
     current_user: Option<&str>,
     comment_char: &str,
 ) -> String {
+    if let Some(tag_msg) = tag_message.map(str::trim).filter(|m| !m.is_empty()) {
+        message.push_str("\n\n");
+        message.push_str(tag_msg);
+    }
     if side_with_stats.side.total == 0 || side_with_stats.side.subjects.is_empty() {
         return message;
     }
@@ -786,5 +1207,174 @@ mod tests {
             rendered,
             "Merge remote-tracking branch 'origin/x'\n\n* remote-tracking branch 'origin/x':\n  remote change"
         );
+    }
+
+    #[test]
+    fn extract_annotated_tag_message_strips_signatures_and_blank_lines() {
+        assert_eq!(
+            extract_annotated_tag_message("Release 1.0\n\nHighlights.\n\n\n"),
+            Some("Release 1.0\n\nHighlights.".to_string())
+        );
+        assert_eq!(
+            extract_annotated_tag_message(
+                "Signed release\n-----BEGIN PGP SIGNATURE-----\nAAAA\n-----END PGP SIGNATURE-----\n"
+            ),
+            Some("Signed release".to_string())
+        );
+        assert_eq!(
+            extract_annotated_tag_message(
+                "SSH release\n-----BEGIN SSH SIGNATURE-----\nBBBB\n-----END SSH SIGNATURE-----\n"
+            ),
+            Some("SSH release".to_string())
+        );
+        assert_eq!(
+            extract_annotated_tag_message(
+                "-----BEGIN PGP SIGNATURE-----\nAAAA\n-----END PGP SIGNATURE-----\n"
+            ),
+            None
+        );
+        assert_eq!(extract_annotated_tag_message("   \n\n  "), None);
+    }
+
+    #[test]
+    fn render_fmt_merge_msg_shortlog_places_tag_body_before_stats_and_shortlog() {
+        let stats = SideSubjectsWithStats {
+            side: SideSubjects {
+                subjects: vec!["Left #2".to_string(), "Left #1".to_string()],
+                total: 2,
+            },
+            authors: vec![("Other Author".to_string(), 1), ("A U Thor".to_string(), 1)],
+            committers: vec![("Other Committer".to_string(), 1)],
+        };
+        let rendered = render_fmt_merge_msg_shortlog(
+            "Merge tag 'atag'".to_string(),
+            "tag 'atag'",
+            Some("Tag subject\n\nTag body.\n\n"),
+            &stats,
+            Some("A U Thor"),
+            "x",
+        );
+        assert_eq!(
+            rendered,
+            "Merge tag 'atag'\n\nTag subject\n\nTag body.\n\nx By Other Author (1) and A U Thor (1)\nx Via Other Committer\n* tag 'atag':\n  Left #2\n  Left #1"
+        );
+
+        let empty_side = SideSubjectsWithStats {
+            side: SideSubjects {
+                subjects: Vec::new(),
+                total: 0,
+            },
+            authors: Vec::new(),
+            committers: Vec::new(),
+        };
+        let tag_only = render_fmt_merge_msg_shortlog(
+            "Merge tag 'atag'".to_string(),
+            "tag 'atag'",
+            Some("Only tag body"),
+            &empty_side,
+            None,
+            "#",
+        );
+        assert_eq!(tag_only, "Merge tag 'atag'\n\nOnly tag body");
+    }
+
+    #[test]
+    fn validate_into_name_rejects_empty_whitespace_and_control_chars() {
+        assert!(validate_into_name("").is_err());
+        assert!(validate_into_name("   \t ").is_err());
+        assert!(validate_into_name("foo\nbar").is_err());
+        assert!(validate_into_name("foo\rbar").is_err());
+        assert!(validate_into_name("foo\0bar").is_err());
+        assert!(validate_into_name("main").is_ok());
+        assert!(validate_into_name("release/1.0").is_ok());
+    }
+
+    #[test]
+    fn suppress_dest_and_glob_matches_honor_wildmatch_pathname_and_reset() {
+        // Unset -> suppresses main and master only.
+        assert!(should_suppress_destination_from_values("main", &[]).expect("unset main"));
+        assert!(should_suppress_destination_from_values("master", &[]).expect("unset master"));
+        assert!(!should_suppress_destination_from_values("other", &[]).expect("unset other"));
+
+        // Empty string clears defaults.
+        assert!(
+            !should_suppress_destination_from_values("main", &[String::new()])
+                .expect("empty clear")
+        );
+
+        // Append-after-empty-clear: foo & main NOT suppressed, bar IS suppressed.
+        let append_after_clear = vec!["foo".to_string(), String::new(), "bar".to_string()];
+        assert!(
+            !should_suppress_destination_from_values("foo", &append_after_clear)
+                .expect("cleared foo")
+        );
+        assert!(
+            !should_suppress_destination_from_values("main", &append_after_clear)
+                .expect("cleared main")
+        );
+        assert!(
+            should_suppress_destination_from_values("bar", &append_after_clear)
+                .expect("appended bar")
+        );
+
+        // WM_PATHNAME wildmatch semantics.
+        assert!(glob_matches("release/*", "release/1.0").expect("release/* hit"));
+        assert!(!glob_matches("release/*", "release/1/2").expect("release/* no slash"));
+        assert!(glob_matches("release/**", "release/1/2").expect("release/** hit"));
+        assert!(glob_matches("a/**/b", "a/b").expect("a/**/b zero dirs"));
+        assert!(glob_matches("a/**/b", "a/x/y/b").expect("a/**/b nested"));
+        assert!(glob_matches("[a-z]*", "other").expect("char class"));
+        assert!(!glob_matches("rel[a-z]*", "release/1.0").expect("char class no slash"));
+        assert!(!glob_matches("[!m]ain", "main").expect("negated class miss"));
+        assert!(glob_matches("[!m]ain", "xain").expect("negated class ! hit"));
+        assert!(glob_matches("[^m]ain", "xain").expect("negated class ^ hit"));
+        assert!(glob_matches("foo\\*bar", "foo*bar").expect("escaped star hit"));
+        assert!(!glob_matches("foo\\*bar", "fooxbar").expect("escaped star miss"));
+        assert!(glob_matches("foo\\?bar", "foo?bar").expect("escaped qmark hit"));
+        assert!(!glob_matches("foo\\?bar", "fooxbar").expect("escaped qmark miss"));
+        assert!(!glob_matches("a?c", "a/c").expect("qmark no slash"));
+        assert!(glob_matches("a?c", "abc").expect("qmark hit"));
+        assert!(glob_matches("[]a]", "]").expect("leading ] in class"));
+        assert!(glob_matches("[a-]", "-").expect("trailing - in class"));
+    }
+
+    #[test]
+    fn suppress_dest_rejects_oversized_pattern_and_handles_max_length_iteratively() {
+        // Oversized pattern and destination return actionable errors instead of
+        // allocating a quadratic matrix or overflowing the call stack.
+        let oversized_pattern = "a/".repeat(MAX_SUPPRESS_DEST_PATTERN_BYTES / 2 + 1);
+        let err = should_suppress_destination_from_values("main", &[oversized_pattern])
+            .expect_err("oversized merge.suppressDest pattern must fail");
+        assert!(
+            err.contains("exceeds maximum supported length"),
+            "expected actionable length error, got: {err}"
+        );
+
+        let oversized_dest = "b".repeat(MAX_SUPPRESS_DEST_VALUE_BYTES + 1);
+        let dest_err =
+            should_suppress_destination_from_values(&oversized_dest, &["b*".to_string()])
+                .expect_err("oversized destination must fail");
+        assert!(
+            dest_err.contains("exceeds maximum supported length"),
+            "expected actionable destination length error, got: {dest_err}"
+        );
+
+        // Cleared oversized pattern followed by empty reset does not poison active rules.
+        let reset_oversized = vec![
+            "x".repeat(MAX_SUPPRESS_DEST_PATTERN_BYTES + 16),
+            String::new(),
+            "release/*".to_string(),
+        ];
+        assert!(
+            should_suppress_destination_from_values("release/1.0", &reset_oversized)
+                .expect("cleared oversized pattern should not fail")
+        );
+
+        // Deep wildcard pattern at the upper bound runs iteratively without stack overflow.
+        let deep_pattern = "**/".repeat(1000) + "target";
+        assert!(deep_pattern.len() <= MAX_SUPPRESS_DEST_PATTERN_BYTES);
+        let deep_value = "d/".repeat(500) + "target";
+        assert!(glob_matches(&deep_pattern, &deep_value).expect("deep iterative match"));
+        assert!(!glob_matches(&deep_pattern, &(deep_value + "-miss")).expect("deep mismatch"));
     }
 }

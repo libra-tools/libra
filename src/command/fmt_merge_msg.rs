@@ -219,29 +219,42 @@ fn format_subject_with_origin(parsed: &ParsedLabel, into_destination: Option<&st
     }
 }
 
+fn join_quoted_names(parsed: &[ParsedLabel]) -> String {
+    let quoted: Vec<String> = parsed.iter().map(|p| format!("'{}'", p.name)).collect();
+    match quoted.len() {
+        0 => String::new(),
+        1 => quoted[0].clone(),
+        2 => format!("{} and {}", quoted[0], quoted[1]),
+        _ => {
+            let (head, last) = quoted.split_at(quoted.len() - 1);
+            format!("{} and {}", head.join(", "), last[0])
+        }
+    }
+}
+
 fn format_multi_target_subject(parsed: &[ParsedLabel], into_destination: Option<&str>) -> String {
     if let [single] = parsed {
         return format_subject_with_origin(single, into_destination);
     }
 
     let all_branches = parsed.iter().all(|p| p.kind == MergeTargetKind::Branch);
+    let all_tags = parsed.iter().all(|p| p.kind == MergeTargetKind::Tag);
     let shared_origin = parsed
         .first()
         .map(|p| p.origin.as_deref())
         .filter(|first| parsed.iter().all(|p| p.origin.as_deref() == *first));
 
     let body = if all_branches && shared_origin.is_some() {
-        let quoted: Vec<String> = parsed.iter().map(|p| format!("'{}'", p.name)).collect();
-        let joined = match quoted.len() {
-            2 => format!("{} and {}", quoted[0], quoted[1]),
-            _ => {
-                let (head, last) = quoted.split_at(quoted.len() - 1);
-                format!("{} and {}", head.join(", "), last[0])
-            }
-        };
+        let joined = join_quoted_names(parsed);
         match shared_origin.flatten() {
             Some(origin) => format!("Merge branches {joined} of {origin}"),
             None => format!("Merge branches {joined}"),
+        }
+    } else if all_tags && shared_origin.is_some() {
+        let joined = join_quoted_names(parsed);
+        match shared_origin.flatten() {
+            Some(origin) => format!("Merge tags {joined} of {origin}"),
+            None => format!("Merge tags {joined}"),
         }
     } else {
         let labels: Vec<String> = parsed
@@ -267,6 +280,34 @@ fn format_multi_target_subject(parsed: &[ParsedLabel], into_destination: Option<
     match into_destination {
         Some(dest) => format!("{body} into {dest}"),
         None => body,
+    }
+}
+
+fn fold_tag_messages(mut msg: String, targets: &[MergeTarget], comment_char: &str) -> String {
+    let tag_bodies: Vec<(&str, &str)> = targets
+        .iter()
+        .filter_map(|target| {
+            let body = target
+                .tag_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())?;
+            Some((target.name.as_str(), body))
+        })
+        .collect();
+    match tag_bodies.as_slice() {
+        [] => msg,
+        [(_, body)] => {
+            msg.push_str("\n\n");
+            msg.push_str(body);
+            msg
+        }
+        many => {
+            for (name, body) in many {
+                msg.push_str(&format!("\n\n{comment_char} tag '{name}'\n{body}"));
+            }
+            msg
+        }
     }
 }
 
@@ -328,6 +369,10 @@ pub async fn execute(args: FmtMergeMsgArgs) {
 pub async fn execute_safe(args: FmtMergeMsgArgs, _output: &OutputConfig) -> CliResult<()> {
     util::try_get_storage_path(None).map_err(|_| CliError::repo_not_found())?;
 
+    if let Some(into_name) = args.into_name.as_deref() {
+        merge_message::validate_into_name(into_name).map_err(invalid_input_error)?;
+    }
+
     let raw_input = match args.file.as_deref() {
         Some(path) if path.as_os_str() != "-" => fs::read_to_string(path).map_err(|e| {
             CliError::fatal(format!("failed to read '{}': {e}", path.display()))
@@ -357,18 +402,24 @@ pub async fn execute_safe(args: FmtMergeMsgArgs, _output: &OutputConfig) -> CliR
     let mut targets = Vec::with_capacity(active.len());
     for entry in &active {
         let parsed_label = parse_label(&entry.label);
+        // Peel annotated tag objects (single or nested up to depth 16) to their
+        // target commit OID while capturing the outermost non-empty tag message
+        // body; reject non-commit targets (blob/tree) fail-closed with LBR-CLI-002.
+        let peeled = merge_message::peel_to_commit_with_tag_message(entry.oid).map_err(|err| {
+            invalid_input_error(format!("failed to load commit {}: {err}", entry.oid))
+        })?;
+        // Fail-closed if the peeled commit object cannot be loaded from the store
+        // (AC60-AC62 / V38: map synthesizer object-load errors to LBR-CLI-002).
+        load_object::<Commit>(&peeled.commit_oid).map_err(|e| {
+            invalid_input_error(format!("failed to load commit {}: {e}", peeled.commit_oid))
+        })?;
         let target = MergeTarget {
             kind: parsed_label.kind.clone(),
             name: parsed_label.name.clone(),
             literal: parsed_label.literal.clone(),
-            oid: entry.oid,
-            tag_message: None,
+            oid: peeled.commit_oid,
+            tag_message: peeled.tag_message,
         };
-        // Fail-closed if any target commit object cannot be loaded from the store
-        // (AC60-AC62 / V38: map synthesizer object-load errors to LBR-CLI-002).
-        load_object::<Commit>(&target.oid).map_err(|e| {
-            invalid_input_error(format!("failed to load commit {}: {e}", target.oid))
-        })?;
         parsed_labels.push(parsed_label);
         targets.push(target);
     }
@@ -380,7 +431,13 @@ pub async fn execute_safe(args: FmtMergeMsgArgs, _output: &OutputConfig) -> CliR
     let head_oid = Head::current_commit().await;
 
     let destination = args.into_name.as_deref().unwrap_or(head_branch.as_str());
-    let suppress_dest = matches!(destination, "main" | "master");
+    let suppress_dest = merge_message::should_suppress_destination(destination)
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!("failed to read config 'merge.suppressDest': {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+                .with_exit_code(128)
+        })?;
     let into_dest = (!suppress_dest).then_some(destination);
 
     let subject = format_multi_target_subject(&parsed_labels, into_dest);
@@ -392,29 +449,65 @@ pub async fn execute_safe(args: FmtMergeMsgArgs, _output: &OutputConfig) -> CliR
     };
 
     let rendered = if log_limit == 0 {
-        subject
+        let non_empty_tag_count = targets
+            .iter()
+            .filter(|t| {
+                t.tag_message
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|m| !m.is_empty())
+            })
+            .count();
+        let comment_char = if non_empty_tag_count > 1 {
+            resolve_comment_char().await?
+        } else {
+            "#".to_string()
+        };
+        fold_tag_messages(subject, &targets, &comment_char)
     } else {
         let current_user = resolve_current_user_name().await?;
         let comment_char = resolve_comment_char().await?;
-        let mut msg = subject;
-        for target in &targets {
+        if let [single] = targets.as_slice() {
             let side_with_stats = collect_side_subjects_with_stats(
                 head_oid,
-                target.oid,
+                single.oid,
                 log_limit,
                 current_user.as_deref(),
             )
             .map_err(|e| invalid_input_error(format!("failed to synthesize merge message: {e}")))?;
-            let header = section_label(&target.kind, &target.literal);
-            msg = render_fmt_merge_msg_shortlog(
-                msg,
+            let header = section_label(&single.kind, &single.literal);
+            render_fmt_merge_msg_shortlog(
+                subject,
                 &header,
+                single.tag_message.as_deref(),
                 &side_with_stats,
                 current_user.as_deref(),
                 &comment_char,
-            );
+            )
+        } else {
+            let mut msg = fold_tag_messages(subject, &targets, &comment_char);
+            for target in &targets {
+                let side_with_stats = collect_side_subjects_with_stats(
+                    head_oid,
+                    target.oid,
+                    log_limit,
+                    current_user.as_deref(),
+                )
+                .map_err(|e| {
+                    invalid_input_error(format!("failed to synthesize merge message: {e}"))
+                })?;
+                let header = section_label(&target.kind, &target.literal);
+                msg = render_fmt_merge_msg_shortlog(
+                    msg,
+                    &header,
+                    None,
+                    &side_with_stats,
+                    current_user.as_deref(),
+                    &comment_char,
+                );
+            }
+            msg
         }
-        msg
     };
 
     let mut stdout = std::io::stdout();
@@ -446,6 +539,60 @@ mod tests {
         assert_eq!(
             remote.origin.as_deref(),
             Some("https://example.com/repo.git")
+        );
+
+        let tag = parse_label("tag 'v1.0' of .");
+        assert_eq!(tag.kind, MergeTargetKind::Tag);
+        assert_eq!(tag.name, "v1.0");
+        assert_eq!(tag.origin, None);
+    }
+
+    #[test]
+    fn format_multi_target_subject_handles_multiple_tags() {
+        let t1 = parse_label("tag 't1' of .");
+        let t2 = parse_label("tag 't2' of .");
+        let t3 = parse_label("tag 't3' of .");
+        assert_eq!(
+            format_multi_target_subject(&[t1.clone(), t2.clone()], None),
+            "Merge tags 't1' and 't2'"
+        );
+        assert_eq!(
+            format_multi_target_subject(&[t1, t2, t3], Some("release")),
+            "Merge tags 't1', 't2' and 't3' into release"
+        );
+
+        let r1 = parse_label("tag 't1' of https://example.com/r.git");
+        let r2 = parse_label("tag 't2' of https://example.com/r.git");
+        assert_eq!(
+            format_multi_target_subject(&[r1, r2], None),
+            "Merge tags 't1' and 't2' of https://example.com/r.git"
+        );
+    }
+
+    #[test]
+    fn fold_tag_messages_handles_single_and_multiple_annotated_tags() {
+        let oid = ObjectHash::from_bytes(&[1; 20]).expect("valid synthetic oid");
+        let t1 = MergeTarget {
+            kind: MergeTargetKind::Tag,
+            name: "t1".to_string(),
+            literal: "t1".to_string(),
+            oid,
+            tag_message: Some("First tag note".to_string()),
+        };
+        let t2 = MergeTarget {
+            kind: MergeTargetKind::Tag,
+            name: "t2".to_string(),
+            literal: "t2".to_string(),
+            oid,
+            tag_message: Some("Second tag note".to_string()),
+        };
+        assert_eq!(
+            fold_tag_messages("Merge tag 't1'".to_string(), std::slice::from_ref(&t1), "#"),
+            "Merge tag 't1'\n\nFirst tag note"
+        );
+        assert_eq!(
+            fold_tag_messages("Merge tags 't1' and 't2'".to_string(), &[t1, t2], "x"),
+            "Merge tags 't1' and 't2'\n\nx tag 't1'\nFirst tag note\n\nx tag 't2'\nSecond tag note"
         );
     }
 

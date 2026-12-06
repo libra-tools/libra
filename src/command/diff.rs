@@ -1069,10 +1069,14 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
     let mut args = args;
     // `--dirstat-by-file[=<param>]` is `--dirstat=files[,<param>]`.
     if let Some(param) = args.dirstat_by_file.clone() {
-        let merged = if param.is_empty() {
+        let by_file = if param.is_empty() {
             "files".to_string()
         } else {
             format!("files,{param}")
+        };
+        let merged = match args.dirstat.take() {
+            Some(existing) if !existing.is_empty() => format!("{existing},{by_file}"),
+            _ => by_file,
         };
         args.dirstat = Some(merged);
     }
@@ -4953,6 +4957,27 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
             idx += 1;
             continue;
         }
+        if arg == "--cumulative" {
+            saw_dirstat_flag = true;
+            dirstat_parts.push("cumulative".to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "--dirstat-by-file" {
+            saw_dirstat_flag = true;
+            dirstat_parts.push("files".to_string());
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--dirstat-by-file=") {
+            saw_dirstat_flag = true;
+            dirstat_parts.push("files".to_string());
+            if !val.is_empty() {
+                dirstat_parts.push(val.to_string());
+            }
+            idx += 1;
+            continue;
+        }
         if arg == "-X" || arg == "--dirstat" {
             saw_dirstat_flag = true;
             if let Some(next) = diff_argv.get(idx + 1)
@@ -5007,6 +5032,8 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
     }
     if saw_dirstat_flag {
         args.dirstat = Some(dirstat_parts.join(","));
+        args.dirstat_by_file = None;
+        args.cumulative = false;
     }
 }
 

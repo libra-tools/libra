@@ -43,14 +43,14 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `--subject-prefix <PREFIX>` | | 在 Subject: 行使用 `PREFIX` 而不是 `PATCH`；空值在关闭编号时去掉空方括号，cover letter 与补丁共享组合后的标签 | `PATCH` |
 | `--interdiff <REV>` | | 在封面信输出 `Interdiff against v<n-1>:`（无 `-v` 时为 `Interdiff:`），直接比较 `<REV>` 的树与末个补丁的树；多补丁系列默认隐含封面信，但显式禁用封面信（`--no-cover-letter` 或 `format.coverLetter=false/no/off/0`）时以 `--interdiff requires --cover-letter or single patch`（`LBR-CLI-002`，退出 129）拒绝；单补丁且无封面信时区块位于补丁 diff 之后、签名之前并缩进两空格，有封面信时补丁不重复输出 | 关闭 |
 | `--range-diff <REV>`（不支持） | | 先按 Git 三态规则检查封面信前置条件（多补丁且显式禁用封面信时以 `--range-diff requires --cover-letter or single patch`、`LBR-CLI-002`/129 拒绝），前置条件满足时以 `LBR-UNSUPPORTED-001`（退出 128，提示指向 `#898`）拒绝 | 关闭 |
-| `--cover-from-description <MODE>` | | 分支描述如何进入封面信：`default`/`message` 整段写入正文，`subject` 把首段（空格拼接）写入 `Subject:`、其余写入正文，`none` 保留占位符，`auto` 仅在格式化首段不超过 100 字节时用 subject；非法模式即使没有 `--cover-letter` 也拒绝 | `default` |
+| `--cover-from-description <MODE>` | | 分支描述如何进入封面信：`default`/`message` 整段写入正文，`subject` 把首段（空格拼接）写入 `Subject:`、其余写入正文，`none` 保留占位符，`auto` 仅在格式化首段不超过 100 字节时用 subject；非法模式以退出码 `128`（`fatal: <mode>: invalid cover from description mode`）拒绝且不写任何补丁，即使没有 `--cover-letter` | `default` |
 | `--cover-letter` | | 生成 cover-letter 模板（`0000-cover-letter<suffix>`，或 `--numbered-files` 下的 `0`） | false  覆盖 `format.coverLetter=false/no/off/0` 与 `--no-cover-letter`（CLI 最后者优先）；未给 `--from`/`format.from` 时，封面信 `From:` 默认取执行时提交者身份（`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`，否则 `user.name`/`user.email`）；补丁仍用提交作者。 `format.coverLetter=true|false|auto` 提供默认值（`auto` 仅在多补丁系列生成），`--commit-list-format` 隐含封面信（`--no-cover-letter` 可关闭）。 |
 | `--no-cover-letter` | | 显式禁用封面信；覆盖 `format.coverLetter`（含 `auto`/`true`）以及 `--commit-list-format` 隐含的封面信，并在多补丁 `--interdiff`/`--range-diff` 下触发封面信前置条件错误（与 `--cover-letter` 以最后者为准） | — |
 | `--thread[=<STYLE>]` | | 添加生成的 `Message-ID`/`In-Reply-To`/`References` headers（默认关闭）。裸 `--thread` 或 `--thread=shallow` 使每封补丁回复封面信/首补丁；`--thread=deep` 使每封补丁回复前一封，`References` 指向线程根 | false |
 | `--no-thread` | | 禁用生成的 threading headers；显式 `--in-reply-to` 仍会为每封邮件添加外部父邮件头 | false |
 | `format.filenameMaxLength`（配置） | | 文件名整体字节预算默认值（Git 默认 64，含 `NNNN-` 前缀、slug、后缀与 `v<N>-` reroll 前缀）；`--filename-max-length` 优先 | `64` |
 | `format.attach`（配置） | | 非空值作为 multipart boundary（字面 `true` 即 boundary `true`），空值关闭；本地空值覆盖全局值，`--no-attach` 优先 | — |
-| `format.coverFromDescription`（配置） | | 封面信描述默认模式（取值同 `--cover-from-description`，CLI 优先）。配置值非法时即使 CLI 给出合法模式、即使未启用封面信，也以 `invalid cover from description mode` 拒绝 | `default` |
+| `format.coverFromDescription`（配置） | | 封面信描述默认模式（取值同 `--cover-from-description`，CLI 优先）。配置值非法时即使 CLI 给出合法模式、即使未启用封面信，也以退出码 `128`（`fatal: <mode>: invalid cover from description mode`）拒绝且不写任何补丁 | `default` |
 | `branch.<name>.description`（配置） | | 用该分支描述替换封面信正文的 `*** BLURB HERE ***`。分支选择遵循 Git：无修订或单一裸修订取当前分支，否则取唯一正向修订对应的分支 | — |
 | `format.useAutoBase`（配置） | | `true` 等价 `--base=auto`；`whenAble` 仅在能确定唯一上游 merge base 时自动取基线、否则静默省略 base 区块；`false` 关闭。`--no-base` 与显式 `--base` 覆盖配置 | — |
 | `format.commitListFormat`（配置） | | 封面信列表默认格式（语法同 `--commit-list-format`，含 `log:`/原子）；命令行选项优先，且与命令行不同，配置本身不隐含封面信；`full` 按无效格式串拒绝 | — |
@@ -172,7 +172,7 @@ unified diff
 <libra-version>
 ```
 
-`-- ` footer 默认为 `libra <version>`（与 `libra --version` 首行 / `libra -V` 一致）；`format.signature` 可配置默认签名（空串禁用），`--signature <text>` 用自定义文本替换它，`--signature-file <file>` 从文件原样读取 footer 文本（保留首尾换行），`--no-signature` 完全省略 footer。按 Git `print_signature` 语义，每个签名块在文本后按需补换行并追加一个尾随空行；`--stdout` / `--output` 仅在相邻两封补丁邮件之间插入一个分隔空行（封面信之后与最后一封邮件之后均不额外插入）。`--encode-email-headers` 对包含非 ASCII 字符的 `From`/`Subject` 头做 RFC 2047 Q 编码（空格编码为 `=20`，遵循 Git 地址类与主题类特殊字符规则），默认开启并由 `format.encodeEmailHeaders`（默认 `true`）控制，`--no-encode-email-headers` 可关闭编码保留原始 UTF-8。超过 78 显示列的长 `Subject:` 邮件头按 RFC 2822 在词边界或编码字之间折行（续行前导单空格），短标题保持单行。补丁的 unified diff hunk 头（`@@ ... @@ <func>`）使用默认函数头规则附带函数上下文（`format-patch` 不读取按路径 diff driver 的 `diff.<driver>.xfuncname`，`DEFER-DIFF-15`）。
+`-- ` footer 默认为 `libra <version>`（与 `libra --version` 首行 / `libra -V` 一致）；`format.signature` 可配置默认签名（空串禁用），`--signature <text>` 用自定义文本替换它，`--signature-file <file>` 从文件原样读取 footer 文本（保留首尾换行），`--no-signature` 完全省略 footer。按 Git `print_signature` 语义，每个签名块在文本后按需补换行并追加一个尾随空行；`--stdout` / `--output` 仅在相邻两封补丁邮件之间插入一个分隔空行（封面信之后与最后一封邮件之后均不额外插入）。`--encode-email-headers` 对包含非 ASCII 字符的 `From`/`Subject` 头做 RFC 2047 Q 编码（空格编码为 `=20`，遵循 Git 地址类与主题类特殊字符规则），默认开启并由 `format.encodeEmailHeaders`（默认 `true`）控制，`--no-encode-email-headers` 可关闭编码保留原始 UTF-8。超过 78 显示列的长 `Subject:` 邮件头以及长纯 ASCII / `--no-encode-email-headers` 的 `From:` 邮件头按 RFC 2822 在词边界或编码字之间折行（续行前导单空格），短邮件头保持单行。逐补丁 diffstat（含根提交）与封面信系列 diffstat 会在下方按需追加 `--summary` 行（`rename`、`copy`、`create mode`、`delete mode`、`mode change`；`--no-stat`/`-p` 抑制逐补丁的 diffstat 与 summary 行）。补丁的 unified diff hunk 头（`@@ ... @@ <func>`）使用默认函数头规则附带函数上下文（`format-patch` 不读取按路径 diff driver 的 `diff.<driver>.xfuncname`，`DEFER-DIFF-15`）。
 
 带 `--json` 或 `--machine` 时，`data.patches` 列出每个生成的输出。设置 `--cover-letter` 时，列表会在 commit patch records 前包含 record number `0` 的 cover letter。其文件名为带配置 suffix 的 `0000-cover-letter`（默认 `.patch`），或在 `--numbered-files` 下为 `0`。
 
@@ -205,6 +205,7 @@ unified diff
 | 输出文件写入失败 | `LBR-IO-002` |
 | 输出目录创建失败 | `LBR-IO-002` |
 | 配置读取失败 | `LBR-IO-001` |
+| 无效 `format.coverFromDescription` 或 `--cover-from-description` 模式 | `LBR-CLI-003` / `LBR-CLI-002`（退出 128：`fatal: <mode>: invalid cover from description mode`，不写补丁） |
 | 无效 `format.signOff` / 配置的输出目录为空 | `LBR-CLI-003` |
 
 ## Blake3 仓库

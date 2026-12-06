@@ -9726,3 +9726,245 @@ fn lf08_icase_reset_regression() {
         "only fOo/BAR.txt must be unstaged; foo/BAR.txt must remain staged"
     );
 }
+
+/// GAW-13 / WC-10 AC5 (#1013, upstream `t/t6415-merge-dir-to-symlink.sh#1,#4,#5,#15`,
+/// TC-1926): `reset --hard main` succeeds during dir-to-symlink history transitions,
+/// and `merge -s recursive main` refuses/conflicts without losing untracked `a/b/c/e`.
+#[cfg(unix)]
+#[test]
+fn reset_hard_main_t6415_merge_keeps_untracked() {
+    use std::os::unix::fs::symlink;
+
+    let repo = tempdir().expect("create t6415 tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    // t6415#1: create a/b/c/d, a/b-2/c/d, a/x -> commit & tag `start`,
+    // then replace directory `a/b` with symlink `a/b -> b-2` and commit on `main`.
+    fs::create_dir_all(root.join("a/b/c")).expect("mkdir a/b/c");
+    fs::create_dir_all(root.join("a/b-2/c")).expect("mkdir a/b-2/c");
+    fs::write(root.join("a/b/c/d"), "").expect("write a/b/c/d");
+    fs::write(root.join("a/b-2/c/d"), "").expect("write a/b-2/c/d");
+    fs::write(root.join("a/x"), "").expect("write a/x");
+    assert_cli_success(
+        &run_libra_command(&["add", "-A"], root),
+        "t6415#1 add start",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "start", "--no-verify"], root),
+        "t6415#1 commit start",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "start"], root),
+        "t6415#1 tag start",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["rm", "-rf", "a/b"], root),
+        "t6415#1 rm -rf a/b",
+    );
+    symlink("b-2", root.join("a/b")).expect("create symlink a/b -> b-2");
+    assert_cli_success(
+        &run_libra_command(&["add", "a/b"], root),
+        "t6415#1 add symlink",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "replace a/b with symlink", "--no-verify"],
+            root,
+        ),
+        "t6415#1 commit symlink on main",
+    );
+
+    // t6415#4: checkout HEAD^0, reset --hard main, checkout start^0.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "HEAD^0"], root),
+        "t6415#4 checkout HEAD^0",
+    );
+    let reset_main = run_libra_command(&["reset", "--hard", "main"], root);
+    assert_cli_success(&reset_main, "t6415#4 reset --hard main");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "start^0"], root),
+        "t6415#4 checkout start^0",
+    );
+
+    // t6415#5: reset --hard, edit a/x, commit & tag `baseline`.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard"], root),
+        "t6415#5 reset --hard",
+    );
+    fs::write(root.join("a/x"), "x\n").expect("write a/x");
+    assert_cli_success(&run_libra_command(&["add", "a/x"], root), "t6415#5 add a/x");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "baseline", "--no-verify"], root),
+        "t6415#5 commit baseline",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "baseline"], root),
+        "t6415#5 tag baseline",
+    );
+
+    // t6415#15 (TC-1926): reset --hard, checkout baseline^0, create untracked
+    // a/b/c/e inside directory a/b, then `merge -s recursive main`.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard"], root),
+        "t6415#15 reset --hard",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "baseline^0"], root),
+        "t6415#15 checkout baseline^0",
+    );
+    fs::write(root.join("a/b/c/e"), "untracked-precious\n").expect("write untracked a/b/c/e");
+
+    let merge_out = run_libra_command(&["merge", "-s", "recursive", "main"], root);
+    assert!(
+        !merge_out.status.success(),
+        "t6415#15 merge -s recursive main must exit non-zero when untracked a/b/c/e blocks dir->symlink takeover;\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&merge_out.stdout),
+        String::from_utf8_lossy(&merge_out.stderr),
+    );
+
+    let untracked_meta =
+        fs::symlink_metadata(root.join("a/b/c/e")).expect("untracked a/b/c/e must remain on disk");
+    assert!(
+        untracked_meta.file_type().is_file(),
+        "a/b/c/e must remain a regular file"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("a/b/c/e")).expect("read a/b/c/e"),
+        "untracked-precious\n",
+        "untracked a/b/c/e contents must be preserved intact"
+    );
+
+    let sibling_meta =
+        fs::symlink_metadata(root.join("a/b-2/c/d")).expect("a/b-2/c/d must remain on disk");
+    assert!(
+        sibling_meta.file_type().is_file(),
+        "a/b-2/c/d must remain a regular file"
+    );
+}
+
+/// GAW-13 AC2 & AC3 (#1013, Comment #1 `t7512-status-help.sh` cascade chain):
+/// `reset --hard main` succeeds across conflicted merge, detached HEAD,
+/// conflicted cherry-pick, conflicted rebase, and branch switches without ever
+/// triggering `refusing to reset to locked branch 'main'`, while genuinely
+/// Libra-managed branches (`intent`, `traces`, `agent-traces`) remain locked.
+#[test]
+fn reset_hard_main_t7512_cascade_chain() {
+    let repo = tempdir().expect("create t7512 cascade tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("shared.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "shared.txt"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], root),
+        "switch -c side",
+    );
+    fs::write(root.join("shared.txt"), "side\n").expect("write side");
+    assert_cli_success(&run_libra_command(&["add", "shared.txt"], root), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side change", "--no-verify"], root),
+        "commit side",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    fs::write(root.join("shared.txt"), "main\n").expect("write main");
+    assert_cli_success(&run_libra_command(&["add", "shared.txt"], root), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main change", "--no-verify"], root),
+        "commit main",
+    );
+    let main_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], root).stdout)
+        .trim()
+        .to_string();
+
+    // 1. Conflicted merge -> `reset --hard main` succeeds and restores main.
+    let merge_conflict = run_libra_command(&["merge", "side"], root);
+    assert!(!merge_conflict.status.success(), "merge side must conflict");
+    let reset_from_merge = run_libra_command(&["reset", "--hard", "main"], root);
+    assert_cli_success(&reset_from_merge, "reset --hard main after merge conflict");
+    assert_eq!(
+        fs::read_to_string(root.join("shared.txt")).expect("read shared.txt"),
+        "main\n"
+    );
+
+    // 2. Conflicted cherry-pick -> `reset --hard main` succeeds.
+    let cp_conflict = run_libra_command(&["cherry-pick", "side"], root);
+    assert!(
+        !cp_conflict.status.success(),
+        "cherry-pick side must conflict"
+    );
+    let reset_from_cp = run_libra_command(&["reset", "--hard", "main"], root);
+    assert_cli_success(
+        &reset_from_cp,
+        "reset --hard main after cherry-pick conflict",
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("shared.txt")).expect("read shared.txt"),
+        "main\n"
+    );
+
+    // 3. Detached HEAD at `side` -> `reset --hard main` succeeds.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", "side"], root),
+        "detach at side",
+    );
+    let reset_from_detached = run_libra_command(&["reset", "--hard", "main"], root);
+    assert_cli_success(&reset_from_detached, "reset --hard main from detached HEAD");
+    let head_after_detached =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_after_detached, main_oid);
+
+    // 4. Conflicted rebase on branch `topic` -> `rebase --abort` / `reset --hard main`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic", "side"], root),
+        "switch -c topic side",
+    );
+    let rebase_conflict = run_libra_command(&["rebase", "main"], root);
+    assert!(
+        !rebase_conflict.status.success(),
+        "rebase main must conflict"
+    );
+    assert_cli_success(
+        &run_libra_command(&["rebase", "--abort"], root),
+        "rebase --abort",
+    );
+    let reset_from_topic = run_libra_command(&["reset", "--hard", "main"], root);
+    assert_cli_success(&reset_from_topic, "reset --hard main from topic");
+    assert_eq!(
+        fs::read_to_string(root.join("shared.txt")).expect("read shared.txt"),
+        "main\n"
+    );
+
+    // 5. Checked out on `main` -> `reset --hard main` succeeds.
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "main"], root),
+        "reset --hard main while on main",
+    );
+
+    // 6. AC3: Genuinely Libra-managed branches remain locked with LBR-CLI-003 (exit 129).
+    for locked in ["intent", "traces", "agent-traces"] {
+        let out = run_libra_command(&["reset", "--hard", locked], root);
+        let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "locked branch {locked} must exit 129: {stderr}"
+        );
+        assert_eq!(
+            report.error_code, "LBR-CLI-003",
+            "locked branch {locked} must return LBR-CLI-003: {stderr}"
+        );
+    }
+}

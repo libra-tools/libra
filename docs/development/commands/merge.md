@@ -352,3 +352,9 @@ SQUASH_MSG 冲突段使用 core.commentChar（单字符，默认 #）。
   - `MP2-13`（#1007）：增量与拍平引擎实现 `RenameDeclined::DestinationBlocked` 改名/目录碰撞处理——消费 `sub/file`、对移位路径 `dir~HEAD` 执行三方合并并打印 `Auto-merging dir~HEAD`，`status --short` 消除误报 `?? dir/`（`TC-1900`）。
   - `MP2-14`（#1011，关闭 `DEFER-MP-05`）：`rename_marker_labels` 改为返回完整 `GitConflictLabels`（含 `base: <ancestor>:<old>`）并覆盖 `rename/rename(1to1)` 与移位 D/F 冲突，同时传入 `automatic_merge_tree` 使 `AUTO_MERGE` 树携带一致的 `diff3`/`zdiff3` 扩展路径标签。
   - `MP2-16`（#1019）：增量与拍平引擎的链式 `DivergentRenames` 碰撞改为两阶段求解（先汇总各 1to2 合并输出，再逐唯一目标结算碰撞），修复 `mod6`（`TC-1955`）丢失 ours 行并补齐 `TC-1957` 回归。
+- 2026-12-05（Wave AB：`MP2-02` #975、`MP2-03` #978、`MP2-05` #984、`MP2-09` #999、`GIC-18` #1014）：
+  - `MP2-02`（#975）：`merge` 与 `fmt-merge-msg` 共享附注/嵌套（深度 ≤ 16）/已签名 tag 递归剥皮与 tag 消息折叠（剥离 PGP/SSH 签名块；指向非提交的 tag 以 `LBR-CLI-002`/129 拒绝）。
+  - `MP2-03`（#978）：接入 `branch.<name>.mergeOptions` 中的 `--stat`/`-n` 与 `merge.stat` 配置优先级（`CLI > branch.<name>.mergeOptions > merge.stat > 默认`）。
+  - `MP2-05`（#984）：新增 `--no-signoff` 与 `merge.signoff` 配置，构成命令行 last-one-wins 优先级（含 `merge --continue --no-signoff` 覆盖持久化 signoff 选择）。
+  - `MP2-09`（#999）：`merge` 与 `fmt-merge-msg` 共享多层级联 `merge.suppressDest`（`WM_PATHNAME` glob、空值清空先前模式与清空后追加）与 `--into-name` 非法值 `LBR-CLI-002`/129 校验。
+  - `GIC-18`（#1014）：验证 `t6415#23`（`TC-1931`）目录到符号链接合并场景，保留嵌套普通文件与符号链接且不触发 `ELOOP`。

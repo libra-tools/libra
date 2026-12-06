@@ -949,6 +949,11 @@ fn stage_resolved_path(
         return Ok(StagedAction::Unchanged);
     }
 
+    if crate::command::status_untracked::tracked_path_has_symlink_leading_component(workdir, rel) {
+        remove_all_stages(index, file);
+        return Ok(StagedAction::Removed);
+    }
+
     match file_abs.symlink_metadata() {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             remove_all_stages(index, file);
@@ -2508,6 +2513,13 @@ async fn run_add_resolved(
 
     if args.dry_run {
         for file in &files {
+            if crate::command::status_untracked::tracked_path_has_symlink_leading_component(
+                workdir,
+                Path::new(file),
+            ) {
+                add_output.removed.push(file.clone());
+                continue;
+            }
             match workdir.join(file).symlink_metadata() {
                 Err(_) => add_output.removed.push(file.clone()),
                 Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
@@ -4217,10 +4229,11 @@ async fn stage_a_file(
     let file_str = file_key.as_str();
 
     // Skip real directories - symlinks to directories are staged as link blobs.
-    if file_abs
-        .symlink_metadata()
-        .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-        .unwrap_or(false)
+    if !crate::command::status_untracked::tracked_path_has_symlink_leading_component(workdir, file)
+        && file_abs
+            .symlink_metadata()
+            .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+            .unwrap_or(false)
     {
         return Ok(StagedAction::Unchanged);
     }
@@ -4402,7 +4415,9 @@ fn check_file_status(
     })?;
     let file_abs = workdir.join(file);
     let unmerged = path_has_conflict_stages(index, file_str);
-    if file_abs.symlink_metadata().is_err() {
+    if crate::command::status_untracked::tracked_path_has_symlink_leading_component(workdir, file)
+        || file_abs.symlink_metadata().is_err()
+    {
         if index.tracked(file_str, 0) || unmerged {
             Ok(FileStatus::Deleted)
         } else {

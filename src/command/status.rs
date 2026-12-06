@@ -2592,6 +2592,15 @@ fn changes_to_be_staged_split_force_with_index(
         };
         let file_str = file_key.as_str();
         let stage0_entry = index.get(file_str, 0);
+        // Git's `has_symlink_leading_path`: a tracked path (including a nested
+        // gitlink) with any symlink among its leading components is absent in
+        // the worktree and must never be traversed through the symlink.
+        if crate::command::status_untracked::tracked_path_has_symlink_leading_component(
+            workdir, file,
+        ) {
+            visible.deleted.push(file.clone());
+            continue;
+        }
         // Gitlinks have no working-tree blob to compare (see
         // `changes_to_be_staged_split_with_index`).
         if stage0_entry.is_some_and(|entry| entry.mode == 0o160000) {
@@ -3008,6 +3017,23 @@ fn changes_to_be_staged_split_with_index_inner(
         // its worktree copy may legitimately be absent or stale, so neither
         // shape is a change. add -u/-A and commit -a share this computation.
         if stage0_entry.is_some_and(|entry| entry.flags.skip_worktree) {
+            continue;
+        }
+        // Git's `has_symlink_leading_path`: a tracked path (including a nested
+        // gitlink) with any symlink among its leading components is absent in
+        // the worktree and must never be traversed through the symlink.
+        if crate::command::status_untracked::tracked_path_has_symlink_leading_component(
+            workdir, file,
+        ) {
+            visible.deleted.push(file.clone());
+            if let Some(stamps) = stamps.as_deref_mut() {
+                let observed_absent = matches!(stamps.get(file), Some(ObservedPath::Absent) | None);
+                if observed_absent {
+                    stamps.insert(file.clone(), ObservedPath::Absent);
+                } else {
+                    stamps.insert(file.clone(), ObservedPath::Unstable);
+                }
+            }
             continue;
         }
         // A `160000` gitlink names a SUBMODULE commit, not a blob of this

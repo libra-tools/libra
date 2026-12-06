@@ -136,7 +136,8 @@ last-one-wins.
 With `--pretty=format:<template>` / `--format=format:<template>`, no trailing
 newline is appended when no patch or stat block follows (for example,
 `libra show -s --pretty=format:%b HEAD` produces `0` bytes on a commit without
-a body, while `%B` keeps its own trailing newline). `tformat:<template>` and
+a body, and `libra show --no-patch --pretty=format:%B` matches Git 2.56.0
+without an extra trailing newline). `tformat:<template>` and
 bare templates append one terminating newline.
 
 ### Tree objects
