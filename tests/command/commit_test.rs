@@ -13576,3 +13576,434 @@ fn commit_auto_maintenance_isolation_harness_without_nextest() {
         "AC8 base_libra_command must inject LIBRA_NO_AUTO_MAINTENANCE=1 to suppress maintenance: {events:?}"
     );
 }
+
+/// CSN-01 AC4 (#673 / `t5003-archive-zip.sh` #21/#22/#44/#54, `TC-0123/0125/0126/0140`):
+/// timezone-less `GIT_COMMITTER_DATE="2005-05-27 22:00"` commit setup followed by
+/// `archive --format=zip --output=d2.zip HEAD`, `core.bigfilethreshold=1` large-file zip,
+/// `--add-file=untracked`, and `--output=d3.zip` format inference matching `d.zip` byte-for-byte.
+#[test]
+fn date_t5003_archive_zip_sequence_tc0123_0125_0126_0140() {
+    let repo = tempdir().expect("create repo tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::create_dir_all(p.join("a/bin")).expect("mkdir a/bin");
+    fs::write(p.join("a/a"), "simple textfile\n").expect("write a/a");
+    fs::write(p.join("a/bin/sh"), "hello\n").expect("write a/bin/sh");
+    fs::write(p.join("untracked"), "extra file content\n").expect("write untracked");
+
+    assert_cli_success(&run_libra_command(&["add", "a"], p), "add a");
+    let env = [
+        ("TZ", "UTC"),
+        ("GIT_AUTHOR_DATE", "2005-05-27 22:00"),
+        ("GIT_COMMITTER_DATE", "2005-05-27 22:00"),
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "initial", "--no-verify"], p, &env),
+        "commit with timezone-less GIT_COMMITTER_DATE",
+    );
+
+    // Baseline zip written to stdout (`d.zip`) and via `--output=d2.zip` (`TC-0123`).
+    let d_zip = run_libra_command(&["archive", "--format=zip", "HEAD"], p);
+    assert_cli_success(&d_zip, "archive --format=zip HEAD");
+    assert!(
+        d_zip.stdout.starts_with(b"PK\x03\x04"),
+        "zip output must start with PK local header"
+    );
+    fs::write(p.join("d.zip"), &d_zip.stdout).expect("write d.zip");
+
+    assert_cli_success(
+        &run_libra_command(&["archive", "--format=zip", "--output=d2.zip", "HEAD"], p),
+        "archive --format=zip --output=d2.zip HEAD",
+    );
+    assert_eq!(
+        fs::read(p.join("d2.zip")).expect("read d2.zip"),
+        d_zip.stdout,
+        "d2.zip must match d.zip byte-for-byte"
+    );
+
+    // Format inference from `.zip` extension (`TC-0140`): `--output=d3.zip` matches `d.zip`.
+    assert_cli_success(
+        &run_libra_command(&["archive", "--output=d3.zip", "HEAD"], p),
+        "archive --output=d3.zip HEAD (format inference)",
+    );
+    assert_eq!(
+        fs::read(p.join("d3.zip")).expect("read d3.zip"),
+        d_zip.stdout,
+        "d3.zip inferred format must match d.zip byte-for-byte"
+    );
+
+    // `core.bigfilethreshold=1` large-file zip path (`TC-0125`).
+    let big_zip = run_libra_command(
+        &[
+            "-c",
+            "core.bigfilethreshold=1",
+            "archive",
+            "--format=zip",
+            "--output=big.zip",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(
+        &big_zip,
+        "archive --format=zip with core.bigfilethreshold=1",
+    );
+    let big_bytes = fs::read(p.join("big.zip")).expect("read big.zip");
+    assert!(
+        big_bytes.starts_with(b"PK\x03\x04"),
+        "big.zip must be a valid zip archive"
+    );
+
+    // `--add-file=untracked` (`TC-0126`).
+    let add_file_zip = run_libra_command(
+        &[
+            "archive",
+            "--format=zip",
+            "--add-file=untracked",
+            "--output=with_untracked.zip",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&add_file_zip, "archive --format=zip --add-file=untracked");
+    let with_untracked_bytes = fs::read(p.join("with_untracked.zip")).expect("read zip");
+    assert!(
+        with_untracked_bytes.starts_with(b"PK\x03\x04"),
+        "with_untracked.zip must be a valid zip archive"
+    );
+    assert!(
+        with_untracked_bytes
+            .windows(b"untracked".len())
+            .any(|w| w == b"untracked"),
+        "with_untracked.zip must include the added untracked filename"
+    );
+}
+
+/// CSN-06 (#767 / `t7505-prepare-commit-msg-hook.sh`): `.git/hooks/prepare-commit-msg`,
+/// `core.hooksPath` (relative, absolute, tilde, empty), `GIT_EDITOR` visibility (`:` vs
+/// resolved editor), atomic `mv "$1.tmp" "$1"` rewrite inside sandbox, and `--no-verify`
+/// still invoking `prepare-commit-msg` (while `LIBRA_NO_HOOKS=1` disables all hooks).
+#[cfg(unix)]
+#[test]
+fn commit_prepare_commit_msg_git_hooks_path_editor_and_no_verify_t7505() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempdir().expect("create repo tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("base.txt"), "base\n").expect("write base.txt");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base commit", "--no-verify"], p),
+        "commit base",
+    );
+    let base_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Install `.git/hooks/prepare-commit-msg` (compatibility fallback when absent in `.libra/hooks`)
+    // that uses atomic `mv "$1.tmp" "$1"` and records `$2`, `$3`, and `$GIT_EDITOR`.
+    let git_hooks_dir = p.join(".git/hooks");
+    fs::create_dir_all(&git_hooks_dir).expect("mkdir .git/hooks");
+    let hook_path = git_hooks_dir.join("prepare-commit-msg");
+    fs::write(
+        &hook_path,
+        "#!/bin/sh\n\
+         printf 'src=%s sha=%s ed=%s\\n' \"$2\" \"$3\" \"$GIT_EDITOR\" >> \"$LIBRA_WORK_TREE/prepare.log\"\n\
+         { printf 'HOOK(%s,%s,%s): ' \"$2\" \"$3\" \"$GIT_EDITOR\"; cat \"$1\"; } > \"$1.tmp\"\n\
+         mv \"$1.tmp\" \"$1\"\n",
+    )
+    .expect("write .git/hooks/prepare-commit-msg");
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+
+    let editor_script = p.join("noop-editor.sh");
+    fs::write(&editor_script, "#!/bin/sh\nexit 0\n").expect("write editor");
+    fs::set_permissions(&editor_script, fs::Permissions::from_mode(0o755)).expect("chmod editor");
+    let editor_str = editor_script.to_str().expect("utf8 editor").to_string();
+
+    // 1. `-F <file>` (`TC-0788`): source=`message`, GIT_EDITOR=`:`
+    let msg_file = p.join("msg.txt");
+    fs::write(&msg_file, "from file\n").expect("write msg.txt");
+    fs::write(p.join("f1.txt"), "1\n").expect("write f1");
+    assert_cli_success(&run_libra_command(&["add", "f1.txt"], p), "add f1");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-F", msg_file.to_str().expect("utf8")],
+            p,
+            &[("GIT_EDITOR", &editor_str)],
+        ),
+        "commit -F",
+    );
+    let m1 = String::from_utf8_lossy(&run_libra_command(&["log", "-1", "--format=%s"], p).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(m1, "HOOK(message,,:): from file");
+
+    // 2. `-e -F <file>` (`TC-0789`): source=`message`, GIT_EDITOR=resolved editor
+    fs::write(p.join("f2.txt"), "2\n").expect("write f2");
+    assert_cli_success(&run_libra_command(&["add", "f2.txt"], p), "add f2");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-e", "-F", msg_file.to_str().expect("utf8")],
+            p,
+            &[("GIT_EDITOR", &editor_str)],
+        ),
+        "commit -e -F",
+    );
+    let m2 = String::from_utf8_lossy(&run_libra_command(&["log", "-1", "--format=%s"], p).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(m2, format!("HOOK(message,,{editor_str}): from file"));
+
+    // 3. `-m` (`TC-0901`) and `-e -m` (`TC-0902`)
+    fs::write(p.join("f3.txt"), "3\n").expect("write f3");
+    assert_cli_success(&run_libra_command(&["add", "f3.txt"], p), "add f3");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-m", "inline"],
+            p,
+            &[("GIT_EDITOR", &editor_str)],
+        ),
+        "commit -m",
+    );
+    let m3 = String::from_utf8_lossy(&run_libra_command(&["log", "-1", "--format=%s"], p).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(m3, "HOOK(message,,:): inline");
+
+    fs::write(p.join("f4.txt"), "4\n").expect("write f4");
+    assert_cli_success(&run_libra_command(&["add", "f4.txt"], p), "add f4");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-e", "-m", "inline-edit"],
+            p,
+            &[("GIT_EDITOR", &editor_str)],
+        ),
+        "commit -e -m",
+    );
+    let m4 = String::from_utf8_lossy(&run_libra_command(&["log", "-1", "--format=%s"], p).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(m4, format!("HOOK(message,,{editor_str}): inline-edit"));
+
+    // 4. `-c <commit>` (`TC-0945`) and `-C <commit>` (`TC-0955`) and `--amend` (`TC-1027`)
+    fs::write(p.join("f5.txt"), "5\n").expect("write f5");
+    assert_cli_success(&run_libra_command(&["add", "f5.txt"], p), "add f5");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-c", &base_oid],
+            p,
+            &[("GIT_EDITOR", &editor_str)],
+        ),
+        "commit -c",
+    );
+    let m5 = String::from_utf8_lossy(&run_libra_command(&["log", "-1", "--format=%s"], p).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(
+        m5,
+        format!("HOOK(commit,{base_oid},{editor_str}): base commit")
+    );
+
+    fs::write(p.join("f6.txt"), "6\n").expect("write f6");
+    assert_cli_success(&run_libra_command(&["add", "f6.txt"], p), "add f6");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-C", &base_oid],
+            p,
+            &[("GIT_EDITOR", &editor_str)],
+        ),
+        "commit -C",
+    );
+    let m6 = String::from_utf8_lossy(&run_libra_command(&["log", "-1", "--format=%s"], p).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(m6, format!("HOOK(commit,{base_oid},:): base commit"));
+
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "--amend", "--no-edit"],
+            p,
+            &[("GIT_EDITOR", &editor_str)],
+        ),
+        "commit --amend --no-edit",
+    );
+    let m7 = String::from_utf8_lossy(&run_libra_command(&["log", "-1", "--format=%s"], p).stdout)
+        .trim()
+        .to_string();
+    assert!(
+        m7.starts_with("HOOK(commit,HEAD,:): "),
+        "amend hook must receive commit + HEAD + GIT_EDITOR=:, got: {m7}"
+    );
+
+    // 5. Failing `prepare-commit-msg` aborts commit EVEN WITH `--no-verify` (`TC-0946` & `TC-0947`).
+    fs::write(&hook_path, "#!/bin/sh\nexit 17\n").expect("write failing hook");
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).expect("chmod failing hook");
+    let head_before = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    fs::write(p.join("f7.txt"), "7\n").expect("write f7");
+    assert_cli_success(&run_libra_command(&["add", "f7.txt"], p), "add f7");
+
+    let fail_normal = run_libra_command_with_env(
+        &["commit", "-c", &base_oid],
+        p,
+        &[("GIT_EDITOR", &editor_str)],
+    );
+    assert!(
+        !fail_normal.status.success(),
+        "failing hook must abort commit"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        head_before
+    );
+
+    let fail_no_verify = run_libra_command_with_env(
+        &["commit", "--no-verify", "-c", &base_oid],
+        p,
+        &[("GIT_EDITOR", &editor_str)],
+    );
+    assert!(
+        !fail_no_verify.status.success(),
+        "TC-0947: --no-verify must still invoke prepare-commit-msg and abort on failure"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        head_before
+    );
+
+    // 6. `core.hooksPath` overrides `.git/hooks` and `.libra/hooks` (relative, `-c`, and empty).
+    let custom_hooks = p.join("custom-hooks");
+    fs::create_dir_all(&custom_hooks).expect("mkdir custom-hooks");
+    let custom_hook = custom_hooks.join("prepare-commit-msg");
+    fs::write(
+        &custom_hook,
+        "#!/bin/sh\nprintf 'FROM_HOOKS_PATH\\n' > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
+    )
+    .expect("write custom hook");
+    fs::set_permissions(&custom_hook, fs::Permissions::from_mode(0o755))
+        .expect("chmod custom hook");
+
+    assert_cli_success(
+        &run_libra_command(
+            &["-c", "core.hooksPath=custom-hooks", "commit", "-m", "orig"],
+            p,
+        ),
+        "commit with -c core.hooksPath=custom-hooks",
+    );
+    let m8 = String::from_utf8_lossy(&run_libra_command(&["log", "-1", "--format=%s"], p).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(m8, "FROM_HOOKS_PATH");
+
+    // Empty `core.hooksPath=""` disables hooks without falling back to failing `.git/hooks`.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "-c",
+                "core.hooksPath=",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "disabled-by-empty-hooks-path",
+            ],
+            p,
+        ),
+        "commit with empty core.hooksPath",
+    );
+    let m9 = String::from_utf8_lossy(&run_libra_command(&["log", "-1", "--format=%s"], p).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(m9, "disabled-by-empty-hooks-path");
+}
+
+/// RBT-02 AC1 (TC-0796 / TC-0969): `libra commit -a` and `--reset-author`
+/// respect an explicit `update-ref CHERRY_PICK_HEAD <oid>` plus `MERGE_MSG`,
+/// preserving the picked commit's author by default, resetting it under
+/// `--reset-author`, and cleaning up `CHERRY_PICK_HEAD` and `MERGE_MSG` on commit.
+#[test]
+fn rbt02_commit_respects_update_ref_cherry_pick_head_and_merge_msg_tc0796_tc0969() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p = dir.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Current User"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "cur@example.com"], p),
+        "user.email",
+    );
+    fs::write(p.join("f.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-m", "orig picked commit", "--no-verify"],
+            p,
+            &[
+                ("GIT_AUTHOR_NAME", "Orig Author"),
+                ("GIT_AUTHOR_EMAIL", "orig@example.com"),
+            ],
+        ),
+        "initial commit with custom author",
+    );
+    let orig_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // 1. `update-ref CHERRY_PICK_HEAD` + `MERGE_MSG` + `commit -a --no-edit`:
+    //    preserves `Orig Author` and uses `MERGE_MSG`, then cleans up both.
+    fs::write(p.join("f.txt"), "v2\n").expect("write v2");
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "CHERRY_PICK_HEAD", &orig_oid], p),
+        "update-ref CHERRY_PICK_HEAD",
+    );
+    fs::write(p.join(".libra/MERGE_MSG"), "custom merge msg\n").expect("write MERGE_MSG");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-a", "--no-edit", "--no-verify"], p),
+        "commit -a --no-edit with CHERRY_PICK_HEAD + MERGE_MSG",
+    );
+    let log1 = String::from_utf8_lossy(
+        &run_libra_command(&["log", "-1", "--format=%an <%ae> | %s"], p).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(log1, "Orig Author <orig@example.com> | custom merge msg");
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "CHERRY_PICK_HEAD"], p)
+            .status
+            .success(),
+        "CHERRY_PICK_HEAD must be removed after commit"
+    );
+    assert!(
+        !p.join(".libra/MERGE_MSG").exists(),
+        "MERGE_MSG must be removed after commit"
+    );
+
+    // 2. `update-ref CHERRY_PICK_HEAD` + `MERGE_MSG` + `commit -a --reset-author --no-edit`:
+    //    resets author to `Current User`.
+    fs::write(p.join("f.txt"), "v3\n").expect("write v3");
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "CHERRY_PICK_HEAD", &orig_oid], p),
+        "update-ref CHERRY_PICK_HEAD #2",
+    );
+    fs::write(p.join(".libra/MERGE_MSG"), "reset author msg\n").expect("write MERGE_MSG #2");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-a", "--reset-author", "--no-edit", "--no-verify"],
+            p,
+        ),
+        "commit -a --reset-author --no-edit with CHERRY_PICK_HEAD",
+    );
+    let log2 = String::from_utf8_lossy(
+        &run_libra_command(&["log", "-1", "--format=%an <%ae> | %s"], p).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(log2, "Current User <cur@example.com> | reset author msg");
+}

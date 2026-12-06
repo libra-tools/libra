@@ -2354,82 +2354,106 @@ async fn claim_interactive_onto(
     };
     state.claim_start().await.map_err(RebaseError::StateSave)?;
     update_detached_head_auto(newbase_id).await?;
+    // Sync index and tracked worktree to `newbase_id` as soon as HEAD detaches
+    // onto `newbase_id`, matching Git so empty drops, breaks, or exec stops
+    // never expose stale staged diffs from `orig_head` (`CSR2-12` / TC-2463).
+    let index_file = path::index();
+    let current_index = git_internal::internal::index::Index::load(&index_file)
+        .map_err(|e| RebaseError::IndexLoad(e.to_string()))?;
+    crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut guard_index);
+    reset_workdir_tracked_only(&current_index, &guard_index).map_err(RebaseError::WorkdirReset)?;
+    crate::utils::index_tx::publish(&guard_index, &index_file)
+        .map_err(|e| RebaseError::IndexSave(e.to_string()))?;
     Ok(state)
 }
 
 async fn collect_interactive_todo_plan(
     spec: &RebaseStartSpec,
 ) -> Result<InteractiveTodoPlan, RebaseError> {
-    let current_branch_name = match Head::current().await {
-        Head::Branch(name) if !name.is_empty() => name,
-        _ => return Err(RebaseError::NotOnBranch),
-    };
-    let head_id = Head::current_commit()
-        .await
-        .ok_or_else(|| RebaseError::BranchHasNoCommits {
-            branch: current_branch_name.clone(),
-        })?;
-
-    let (onto_id, commits) =
-        if spec.root {
-            let commits = collect_commits_from_root(&head_id)
-                .await
-                .map_err(|detail| RebaseError::CommitLoad {
-                    commit: head_id.to_string(),
-                    detail,
-                })?;
-            let root_id = *commits
-                .first()
-                .ok_or_else(|| RebaseError::BranchHasNoCommits {
-                    branch: current_branch_name.clone(),
-                })?;
-            let onto_id = match spec.onto.as_deref() {
-                Some(onto) => resolve_branch_or_commit(onto).await.map_err(|detail| {
-                    RebaseError::OntoResolve {
-                        onto: onto.to_string(),
-                        detail,
-                    }
-                })?,
-                None => root_id,
-            };
-            (onto_id, commits)
-        } else {
-            let upstream =
-                spec.upstream
-                    .as_deref()
-                    .ok_or_else(|| RebaseError::UpstreamResolve {
-                        upstream: String::new(),
-                        detail: "no upstream specified".to_string(),
-                    })?;
-            let upstream_id = resolve_branch_or_commit(upstream).await.map_err(|detail| {
+    let (target_branch_name, head_id) = match spec.branch.as_deref() {
+        Some(branch) => {
+            let id = resolve_branch_or_commit(branch).await.map_err(|detail| {
                 RebaseError::UpstreamResolve {
-                    upstream: upstream.to_string(),
+                    upstream: branch.to_string(),
                     detail,
                 }
             })?;
-            let onto_id = match spec.onto.as_deref() {
-                Some(onto) => resolve_branch_or_commit(onto).await.map_err(|detail| {
-                    RebaseError::OntoResolve {
-                        onto: onto.to_string(),
-                        detail,
-                    }
-                })?,
-                None => upstream_id,
+            (branch.to_string(), id)
+        }
+        None => {
+            let current_branch_name = match Head::current().await {
+                Head::Branch(name) if !name.is_empty() => name,
+                _ => return Err(RebaseError::NotOnBranch),
             };
-            let base_id = crate::internal::merge_base::merge_base(&head_id, &upstream_id)
-                .map_err(|error| RebaseError::CommitLoad {
-                    commit: head_id.to_string(),
-                    detail: format!("computing merge base with {upstream_id}: {error}"),
-                })?
-                .ok_or(RebaseError::NoCommonAncestor)?;
-            let commits = collect_commits_to_replay(&base_id, &head_id)
+            let head_id =
+                Head::current_commit()
+                    .await
+                    .ok_or_else(|| RebaseError::BranchHasNoCommits {
+                        branch: current_branch_name.clone(),
+                    })?;
+            (current_branch_name, head_id)
+        }
+    };
+
+    let (onto_id, commits) = if spec.root {
+        let commits = collect_commits_from_root(&head_id)
+            .await
+            .map_err(|detail| RebaseError::CommitLoad {
+                commit: head_id.to_string(),
+                detail,
+            })?;
+        let root_id = *commits
+            .first()
+            .ok_or_else(|| RebaseError::BranchHasNoCommits {
+                branch: target_branch_name.clone(),
+            })?;
+        let onto_id = match spec.onto.as_deref() {
+            Some(onto) => resolve_rebase_onto_commit(onto, Some(head_id))
                 .await
-                .map_err(|detail| RebaseError::CommitLoad {
-                    commit: head_id.to_string(),
+                .map_err(|detail| RebaseError::OntoResolve {
+                    onto: onto.to_string(),
                     detail,
-                })?;
-            (onto_id, commits)
+                })?,
+            None => root_id,
         };
+        (onto_id, commits)
+    } else {
+        let upstream = spec
+            .upstream
+            .as_deref()
+            .ok_or_else(|| RebaseError::UpstreamResolve {
+                upstream: String::new(),
+                detail: "no upstream specified".to_string(),
+            })?;
+        let upstream_id = resolve_branch_or_commit(upstream).await.map_err(|detail| {
+            RebaseError::UpstreamResolve {
+                upstream: upstream.to_string(),
+                detail,
+            }
+        })?;
+        let onto_id = match spec.onto.as_deref() {
+            Some(onto) => resolve_rebase_onto_commit(onto, Some(head_id))
+                .await
+                .map_err(|detail| RebaseError::OntoResolve {
+                    onto: onto.to_string(),
+                    detail,
+                })?,
+            None => upstream_id,
+        };
+        let base_id = crate::internal::merge_base::merge_base(&head_id, &upstream_id)
+            .map_err(|error| RebaseError::CommitLoad {
+                commit: head_id.to_string(),
+                detail: format!("computing merge base with {upstream_id}: {error}"),
+            })?
+            .ok_or(RebaseError::NoCommonAncestor)?;
+        let commits = collect_commits_to_replay(&base_id, &head_id)
+            .await
+            .map_err(|detail| RebaseError::CommitLoad {
+                commit: head_id.to_string(),
+                detail,
+            })?;
+        (onto_id, commits)
+    };
 
     let picks = commits
         .iter()
@@ -2943,17 +2967,21 @@ async fn preflight_rebase(args: &RebaseArgs, spec: &RebaseStartSpec) -> CliResul
     } else if !spec.root {
         return Err(CliError::fatal("no upstream specified"));
     }
-    if let Some(branch) = spec.branch.as_deref() {
-        resolve_branch_or_commit(branch)
-            .await
-            .map_err(CliError::from_legacy_string)?;
-    }
+    let target_head_id = if let Some(branch) = spec.branch.as_deref() {
+        Some(
+            resolve_branch_or_commit(branch)
+                .await
+                .map_err(CliError::from_legacy_string)?,
+        )
+    } else {
+        Head::current_commit().await
+    };
 
-    // Pre-resolve the --onto target so an unresolvable newbase fails fast,
-    // before any worktree/state mutation (run_rebase_start re-resolves it for
-    // the typed `OntoResolve` error).
+    // Pre-resolve the --onto target so an unresolvable newbase (including
+    // `<rev>...` with 0 or 2+ merge bases) fails fast before any branch switch
+    // or worktree/state mutation (`CSR2-10` / TC-2275/2278/2279).
     if let Some(onto) = spec.onto.as_deref() {
-        resolve_branch_or_commit(onto)
+        resolve_rebase_onto_commit(onto, target_head_id)
             .await
             .map_err(CliError::from_legacy_string)?;
     }
@@ -3580,7 +3608,7 @@ async fn preflight_rebase_gitlinks(
             return Ok(());
         };
         let newbase_id = match onto {
-            Some(target) => match resolve_branch_or_commit(target).await {
+            Some(target) => match resolve_rebase_onto_commit(target, Some(head_id)).await {
                 Ok(id) => id,
                 Err(_) => return Ok(()),
             },
@@ -3595,7 +3623,7 @@ async fn preflight_rebase_gitlinks(
             return Ok(());
         };
         let newbase_id = match onto {
-            Some(target) => match resolve_branch_or_commit(target).await {
+            Some(target) => match resolve_rebase_onto_commit(target, Some(head_id)).await {
                 Ok(id) => id,
                 Err(_) => return Ok(()),
             },
@@ -3709,12 +3737,14 @@ async fn run_rebase_start(
             })?;
 
     let onto_id = match onto {
-        Some(target) => Some(resolve_branch_or_commit(target).await.map_err(|detail| {
-            RebaseError::OntoResolve {
-                onto: target.to_string(),
-                detail,
-            }
-        })?),
+        Some(target) => Some(
+            resolve_rebase_onto_commit(target, Some(head_to_rebase_id))
+                .await
+                .map_err(|detail| RebaseError::OntoResolve {
+                    onto: target.to_string(),
+                    detail,
+                })?,
+        ),
         None => None,
     };
 
@@ -4096,6 +4126,16 @@ async fn run_rebase_start(
     // The first write of a STARTING rebase is a claim, not a replace (§C.4.4).
     state.claim_start().await.map_err(RebaseError::StateSave)?;
     update_detached_head_auto(newbase_id).await?;
+    // Sync index and tracked worktree to `newbase_id` immediately upon detaching
+    // HEAD onto `newbase_id`, so dropped empty commits or early stops never
+    // leave stale staged entries from `orig_head` (`CSR2-12` / TC-2463).
+    let index_file = path::index();
+    let current_index = git_internal::internal::index::Index::load(&index_file)
+        .map_err(|e| RebaseError::IndexLoad(e.to_string()))?;
+    crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut guard_index);
+    reset_workdir_tracked_only(&current_index, &guard_index).map_err(RebaseError::WorkdirReset)?;
+    crate::utils::index_tx::publish(&guard_index, &index_file)
+        .map_err(|e| RebaseError::IndexSave(e.to_string()))?;
 
     let replay = continue_replay(
         &mut state,
@@ -6204,6 +6244,42 @@ async fn resolve_branch_or_commit(reference: &str) -> Result<ObjectHash, String>
     util::get_commit_base(reference).await
 }
 
+/// Resolve a `rebase --onto` target, handling Git's `<left>...<right>` symmetric
+/// difference merge-base syntax relative to `head_commit` (the target `<branch>`
+/// when specified, or `HEAD` otherwise) and emitting Git's exact
+/// `'{onto}': need exactly one merge base` diagnostic when 0 or 2+ merge bases
+/// exist (`CSR2-10`, #720 / `t3416-rebase-onto-threedots.sh`).
+async fn resolve_rebase_onto_commit(
+    onto: &str,
+    head_commit: Option<ObjectHash>,
+) -> Result<ObjectHash, String> {
+    if let Some((left, right)) = onto.split_once("...") {
+        let a = if left.is_empty() {
+            match head_commit {
+                Some(oid) => oid,
+                None => resolve_branch_or_commit("HEAD").await?,
+            }
+        } else {
+            Box::pin(resolve_rebase_onto_commit(left, head_commit)).await?
+        };
+        let b = if right.is_empty() {
+            match head_commit {
+                Some(oid) => oid,
+                None => resolve_branch_or_commit("HEAD").await?,
+            }
+        } else {
+            Box::pin(resolve_rebase_onto_commit(right, head_commit)).await?
+        };
+        let bases = crate::internal::merge_base::merge_bases(&a, &b)
+            .map_err(|error| format!("computing merge base for '{onto}': {error}"))?;
+        return match bases.as_slice() {
+            [base] => Ok(*base),
+            _ => Err(format!("'{onto}': need exactly one merge base")),
+        };
+    }
+    resolve_branch_or_commit(onto).await
+}
+
 /// Replay a single commit with conflict detection
 ///
 /// This function performs a three-way merge to apply the changes from one commit
@@ -6310,6 +6386,11 @@ async fn replay_commit_with_unified_merge(
     };
     if empty_mode == RebaseEmptyMode::Drop && new_tree_id == our_commit.tree_id && !originally_empty
     {
+        if let Err(error) =
+            restore_replay_index_and_workdir(&current_index, &index_file, &new_tree_id)
+        {
+            return error;
+        }
         let subject = commit_subject_from_message(&commit_to_replay.message);
         return ReplayResult::BecameEmptyDropped { subject };
     }

@@ -358,3 +358,5 @@ SQUASH_MSG 冲突段使用 core.commentChar（单字符，默认 #）。
   - `MP2-05`（#984）：新增 `--no-signoff` 与 `merge.signoff` 配置，构成命令行 last-one-wins 优先级（含 `merge --continue --no-signoff` 覆盖持久化 signoff 选择）。
   - `MP2-09`（#999）：`merge` 与 `fmt-merge-msg` 共享多层级联 `merge.suppressDest`（`WM_PATHNAME` glob、空值清空先前模式与清空后追加）与 `--into-name` 非法值 `LBR-CLI-002`/129 校验。
   - `GIC-18`（#1014）：验证 `t6415#23`（`TC-1931`）目录到符号链接合并场景，保留嵌套普通文件与符号链接且不触发 `ELOOP`。
+
+- 2026-12-06（Wave AC `CSN-06`）：合并提交接入沙箱化 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 优先级、`GIT_EDITOR` 透传、合并编辑器前作用于 `MERGE_MSG` 的原子 `$1` `prepare-commit-msg`，以及对齐 Git 的 `--no-verify`（仍运行 `prepare-commit-msg`）与 `LIBRA_NO_HOOKS=1` 全跳过。

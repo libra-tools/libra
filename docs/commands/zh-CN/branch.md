@@ -298,5 +298,10 @@ Git 将分支引用存储为 `.git/refs/heads/` 下的单独文件。这在规�
 按 refname 排序，当前分支只标记不置顶
 `branch -d` 的三类拒绝以退出码 1 结束
 
+## 颜色与远端列表说明（Wave AC `RBT-06`）
+
+- `-a` / `-r` 列出未配置远端的跟踪分支，以及符号和 direct detached 两种形态的 remote `HEAD`。
+- 着色策略按 `color.branch` > `color.ui` 级联并遵循 `--color`/`--no-color`、环境变量与 `--machine` 优先级；支持 `color.branch.{current,local,remote,worktree,upstream,plain}`，以及 unborn/detached HEAD 与 `--column` 的 ANSI 剥离宽度对齐。
+
 
 > 支持 `--separate-git-dir` 指针布局：当 `<worktree>/.libra` 是指向 `<dir>` 的 `gitdir:` 指针文件（由 `libra clone --separate-git-dir` 创建）时，本命令会解析真实元数据目录并读取 `<dir>/libra.db` 与 `<dir>/objects`，而不是 `<worktree>/.libra`。

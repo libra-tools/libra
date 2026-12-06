@@ -3590,6 +3590,177 @@ async fn resolve_object_atom_typed(name: &str) -> Result<ResolvedAtom, CommitBas
     resolve_object_atom_inner(name, &mut limits).await
 }
 
+async fn load_symbolic_refs_map(
+    display_name: &str,
+) -> Result<std::collections::HashMap<String, String>, CommitBaseError> {
+    let scope = crate::internal::worktree_scope::WorktreeScope::current();
+    let wt_id = scope.worktree_id();
+    let rows = match crate::storage::runtime::detect_current_repo_backend().map_err(|err| {
+        CommitBaseError::ReadFailure(format!(
+            "failed to detect storage backend while resolving '{display_name}': {err}"
+        ))
+    })? {
+        crate::storage::StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let db = get_db_conn_instance().await;
+                let store = crate::storage::SqliteGitStore::from_connection(db, true);
+                crate::storage::GitStore::list_symbolic_refs(&store, wt_id)
+                    .await
+                    .map_err(|err| {
+                        CommitBaseError::ReadFailure(format!(
+                            "failed to list symbolic refs while resolving '{display_name}': {err}"
+                        ))
+                    })?
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                Vec::new()
+            }
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|err| {
+                    CommitBaseError::ReadFailure(format!(
+                        "failed to open redb git store while resolving '{display_name}': {err}"
+                    ))
+                })?;
+            store.list_symbolic_refs(wt_id).await.map_err(|err| {
+                CommitBaseError::ReadFailure(format!(
+                    "failed to list symbolic refs while resolving '{display_name}': {err}"
+                ))
+            })?
+        }
+    };
+    Ok(rows.into_iter().collect())
+}
+
+async fn resolve_generic_ref_atom_typed(
+    full_ref: &str,
+    display_name: &str,
+    max_tag_bytes: u64,
+) -> Result<Option<ResolvedAtom>, CommitBaseError> {
+    if !full_ref.starts_with("refs/")
+        || full_ref.starts_with("refs/heads/")
+        || full_ref.starts_with("refs/tags/")
+        || full_ref.starts_with("refs/remotes/")
+    {
+        return Ok(None);
+    }
+    if let Some(oid) = Branch::find_generic_ref_result(full_ref)
+        .await
+        .map_err(|err| {
+            CommitBaseError::from_branch_store_error(
+                format!("failed to resolve ref '{display_name}'"),
+                err,
+            )
+        })?
+    {
+        let storage = objects_storage()?;
+        let object_id = validate_referenced_object_with_tag_limit(
+            &storage,
+            oid,
+            display_name,
+            None,
+            max_tag_bytes,
+        )?;
+        return Ok(Some(ResolvedAtom {
+            object_id,
+            reflog_ref: Some(full_ref.to_string()),
+        }));
+    }
+    if let Some(suffix) = full_ref.strip_prefix("refs/replace/")
+        && !suffix.is_empty()
+        && !suffix.contains('/')
+        && let Ok(storage_dir) = try_get_storage_path(None)
+    {
+        let path = storage_dir.join("refs").join("replace").join(suffix);
+        if let Ok(raw) = fs::read_to_string(&path) {
+            let trimmed = raw.trim();
+            if let Ok(oid) = crate::internal::object_format::parse_repo_oid(trimmed) {
+                let storage = objects_storage()?;
+                let object_id = validate_referenced_object_with_tag_limit(
+                    &storage,
+                    oid,
+                    display_name,
+                    None,
+                    max_tag_bytes,
+                )?;
+                return Ok(Some(ResolvedAtom {
+                    object_id,
+                    reflog_ref: Some(full_ref.to_string()),
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn resolve_symbolic_ref_atom_typed(
+    candidate: &str,
+    display_name: &str,
+    max_tag_bytes: u64,
+) -> Result<Option<ResolvedAtom>, CommitBaseError> {
+    let sym_map = load_symbolic_refs_map(display_name).await?;
+    let Some(mut target) = sym_map.get(candidate).cloned() else {
+        return Ok(None);
+    };
+    let mut visited = HashSet::new();
+    visited.insert(candidate.to_string());
+    for _ in 0..32 {
+        if !visited.insert(target.clone()) {
+            return Err(CommitBaseError::CorruptReference(format!(
+                "symbolic reference loop detected while resolving '{display_name}'"
+            )));
+        }
+        if let Some(next) = sym_map.get(&target) {
+            target = next.clone();
+            continue;
+        }
+        if target == "HEAD" {
+            let object_id = match Head::current_commit_result().await {
+                Ok(Some(commit_id)) => commit_id,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    return Err(CommitBaseError::from_branch_store_error(
+                        format!("failed to resolve symbolic ref '{display_name}' via HEAD"),
+                        error,
+                    ));
+                }
+            };
+            let storage = objects_storage()?;
+            let object_id = validate_referenced_object_with_tag_limit(
+                &storage,
+                object_id,
+                display_name,
+                Some(ObjectType::Commit),
+                max_tag_bytes,
+            )?;
+            return Ok(Some(ResolvedAtom {
+                object_id,
+                reflog_ref: Some("HEAD".to_string()),
+            }));
+        }
+        if target.starts_with("refs/heads/") {
+            return resolve_local_branch_atom_typed(&target, display_name).await;
+        }
+        if target.starts_with("refs/tags/") {
+            return resolve_tag_atom_typed(&target, display_name, max_tag_bytes).await;
+        }
+        if target.starts_with("refs/remotes/") {
+            return resolve_remote_branch_atom_typed(&target, display_name).await;
+        }
+        if target.starts_with("refs/") {
+            return resolve_generic_ref_atom_typed(&target, display_name, max_tag_bytes).await;
+        }
+        return Ok(None);
+    }
+    Err(CommitBaseError::CorruptReference(format!(
+        "symbolic reference depth exceeded while resolving '{display_name}'"
+    )))
+}
+
 async fn resolve_object_atom_inner(
     name: &str,
     limits: &mut SpecReadLimits,
@@ -3634,10 +3805,53 @@ async fn resolve_object_atom_inner(
         });
     }
 
+    if let Some(pseudo) = crate::internal::pseudo_ref::PseudoRef::parse(name) {
+        match crate::internal::pseudo_ref::WorktreePseudoRefs::for_request()
+            .resolve(pseudo)
+            .await
+        {
+            Ok(Some(resolved)) => {
+                let parsed_oid = crate::internal::object_format::parse_repo_oid(&resolved.oid)
+                    .map_err(|err| {
+                        CommitBaseError::CorruptReference(format!(
+                            "pseudo-ref '{name}' has invalid object id '{}': {err}",
+                            resolved.oid
+                        ))
+                    })?;
+                let storage = objects_storage()?;
+                let object_id = validate_referenced_object_with_tag_limit(
+                    &storage,
+                    parsed_oid,
+                    name,
+                    None,
+                    max_tag_bytes,
+                )?;
+                return Ok(ResolvedAtom {
+                    object_id,
+                    reflog_ref: None,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err(CommitBaseError::ReadFailure(format!(
+                    "failed to resolve pseudo-ref '{name}': {error}"
+                )));
+            }
+        }
+    }
+
     if name.starts_with("refs/tags/") || name.starts_with("tags/") {
         let canonical = name.strip_prefix("tags/").unwrap_or(name);
         if let Some(tag) = resolve_tag_atom_typed(canonical, name, max_tag_bytes).await? {
             return Ok(tag);
+        }
+        let full_tag = if canonical.starts_with("refs/tags/") {
+            canonical.to_string()
+        } else {
+            format!("refs/tags/{canonical}")
+        };
+        if let Some(sym) = resolve_symbolic_ref_atom_typed(&full_tag, name, max_tag_bytes).await? {
+            return Ok(sym);
         }
         // Git resolves the complete name against the other namespaces before it
         // treats the name as a describe suffix (`ref_rev_parse_rules`).
@@ -3657,6 +3871,14 @@ async fn resolve_object_atom_inner(
         if let Some(branch) = resolve_local_branch_atom_typed(canonical, name).await? {
             return Ok(branch);
         }
+        let full_head = if canonical.starts_with("refs/heads/") {
+            canonical.to_string()
+        } else {
+            format!("refs/heads/{canonical}")
+        };
+        if let Some(sym) = resolve_symbolic_ref_atom_typed(&full_head, name, max_tag_bytes).await? {
+            return Ok(sym);
+        }
         // Complete-name lookups across the other namespaces before the name is
         // treated as a describe suffix (Git's `ref_rev_parse_rules`).
         if let Some(tag) = resolve_tag_atom_typed(name, name, max_tag_bytes).await? {
@@ -3675,6 +3897,16 @@ async fn resolve_object_atom_inner(
         if let Some(branch) = resolve_remote_branch_atom_typed(canonical, name).await? {
             return Ok(branch);
         }
+        let full_remote = if canonical.starts_with("refs/remotes/") {
+            canonical.to_string()
+        } else {
+            format!("refs/remotes/{canonical}")
+        };
+        if let Some(sym) =
+            resolve_symbolic_ref_atom_typed(&full_remote, name, max_tag_bytes).await?
+        {
+            return Ok(sym);
+        }
         // Complete-name lookups across the other namespaces before the name is
         // treated as a describe suffix (Git's `ref_rev_parse_rules`).
         if let Some(tag) = resolve_tag_atom_typed(name, name, max_tag_bytes).await? {
@@ -3687,6 +3919,35 @@ async fn resolve_object_atom_inner(
             return resolve_describe_hash_typed(&hash, name, max_tag_bytes).await;
         }
         return Err(invalid_reference(name));
+    }
+    if name.starts_with("refs/") {
+        if let Some(generic) = resolve_generic_ref_atom_typed(name, name, max_tag_bytes).await? {
+            return Ok(generic);
+        }
+        if let Some(sym) = resolve_symbolic_ref_atom_typed(name, name, max_tag_bytes).await? {
+            return Ok(sym);
+        }
+        if let Some(tag) = resolve_tag_atom_typed(name, name, max_tag_bytes).await? {
+            return Ok(tag);
+        }
+        if let Some(branch) = resolve_local_branch_atom_typed(name, name).await? {
+            return Ok(branch);
+        }
+        return Err(invalid_reference(name));
+    }
+
+    // Root symbolic ref (`CUSTOM_SYM`) and Git's `refs/<name>` rule (e.g. `notes/commits`, `odd/spot`).
+    if let Some(sym) = resolve_symbolic_ref_atom_typed(name, name, max_tag_bytes).await? {
+        return Ok(sym);
+    }
+    let refs_prefixed = format!("refs/{name}");
+    if let Some(generic) =
+        resolve_generic_ref_atom_typed(&refs_prefixed, name, max_tag_bytes).await?
+    {
+        return Ok(generic);
+    }
+    if let Some(sym) = resolve_symbolic_ref_atom_typed(&refs_prefixed, name, max_tag_bytes).await? {
+        return Ok(sym);
     }
 
     // Git's short-ref precedence checks tags before local and remote branches.

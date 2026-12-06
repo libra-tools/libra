@@ -453,3 +453,8 @@ Change ID，并记录类型化的 `rebase` predecessor 边；不会向 Git commi
 
 仍不支持的交互入口返回 `LBR-UNSUPPORTED-001`
 交互式 rebase 的 todo 指令表
+
+
+## `--onto <rev>...` 对称基点上下文（Wave AC `CSR2-10`）
+
+- `rebase [-i] --onto <rev>... [<upstream>] [<branch>]` 在指定 `<branch>` 时按 `<branch>` 上下文解析三点对称 merge base；当存在零个或多个 merge base 时 fail-closed 并报 `"need exactly one merge base"`。

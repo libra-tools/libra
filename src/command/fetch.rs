@@ -31,13 +31,7 @@ use tokio_util::io::StreamReader;
 use url::Url;
 
 use crate::{
-    command::{
-        index_pack_support::ReceivedObjects,
-        index_pack_v1, index_pack_v2, load_object,
-        remote::{
-            RemotePruneEntry, classify_stale_tracking_branches, remote_advertised_branch_names,
-        },
-    },
+    command::{index_pack_support::ReceivedObjects, index_pack_v1, index_pack_v2, load_object},
     git_protocol::{
         PKT_LINE_PROTOCOL_ERROR_PREFIX, PktLineError,
         ServiceType::{self, UploadPack},
@@ -464,6 +458,7 @@ impl RemoteClient {
         want: &[String],
         shallow: &[String],
         depth: Option<usize>,
+        unshallow: bool,
         advertised_capabilities: &[String],
         expected_shallow_boundaries: &[String],
         version: ProtocolVersion,
@@ -486,7 +481,7 @@ impl RemoteClient {
             }
             RemoteClient::Local(client) => {
                 client
-                    .fetch_objects(have, want, shallow, depth, filter)
+                    .fetch_objects_with_unshallow(have, want, shallow, depth, unshallow, filter)
                     .await
             }
             RemoteClient::Git(client) => {
@@ -2329,6 +2324,7 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
                 remote,
                 None,
                 false,
+                true,
                 depth,
                 dry_run,
                 tag_cli,
@@ -2484,6 +2480,7 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
         remote_config,
         refspec.clone(),
         refspec.is_some(),
+        true,
         depth,
         dry_run,
         tag_cli,
@@ -3252,12 +3249,29 @@ fn expand_refspec(
     Ok(plans)
 }
 
+fn remote_head_only_fetch_plans(remote: &str, refs: &[DiscRef]) -> Vec<FetchRefPlan> {
+    refs.iter()
+        .find(|reference| reference._ref == HEAD)
+        .cloned()
+        .map(|head_ref| {
+            vec![FetchRefPlan {
+                reference: head_ref,
+                destination: format!("refs/remotes/{remote}/HEAD"),
+                force: true,
+                extra_wants: Vec::new(),
+                update_tracking: false,
+            }]
+        })
+        .unwrap_or_default()
+}
+
 async fn build_fetch_ref_plans(
     remote: &str,
     refs: &[DiscRef],
     branch: Option<&str>,
     single_branch: bool,
     refmap: Option<&str>,
+    empty_config_fetches_head_only: bool,
 ) -> Result<Vec<FetchRefPlan>, FetchError> {
     if single_branch {
         return single_branch_fetch_plans(remote, refs, branch, refmap).await;
@@ -3266,20 +3280,7 @@ async fn build_fetch_ref_plans(
         // Anonymous repository fetch with no explicit refspec (e.g.
         // `libra fetch .` or `libra fetch --dry-run .`): fetch only remote
         // HEAD into FETCH_HEAD without creating any remote-tracking refs.
-        return Ok(refs
-            .iter()
-            .find(|reference| reference._ref == HEAD)
-            .cloned()
-            .map(|head_ref| {
-                vec![FetchRefPlan {
-                    reference: head_ref,
-                    destination: format!("refs/remotes/{remote}/HEAD"),
-                    force: true,
-                    extra_wants: Vec::new(),
-                    update_tracking: false,
-                }]
-            })
-            .unwrap_or_default());
+        return Ok(remote_head_only_fetch_plans(remote, refs));
     }
     let specs = if branch.is_some() {
         Vec::new()
@@ -3288,6 +3289,13 @@ async fn build_fetch_ref_plans(
     };
 
     let plans = if specs.is_empty() {
+        if branch.is_none() && empty_config_fetches_head_only {
+            // CFP-16 / Git semantics: when a configured remote has no
+            // `remote.<name>.fetch` refspecs (for example after `clone
+            // --single-branch` from a detached HEAD), fetch remote `HEAD` into
+            // `FETCH_HEAD` only without inventing `refs/remotes/<remote>/*`.
+            return Ok(remote_head_only_fetch_plans(remote, refs));
+        }
         refs.iter()
             .filter_map(|reference| {
                 default_fetch_destination(remote, &reference._ref)
@@ -3326,17 +3334,12 @@ async fn single_branch_fetch_plans(
         return Ok(Vec::new());
     };
     let parsed = parse_fetch_refspec(raw, remote)?;
-    // `--refmap=` (empty) explicitly suppresses any tracking-ref update
-    // (FETCH_HEAD only), overriding the configured mapping.
+    // `--refmap=` (empty) clears the implicit refmap for destination-less CLI
+    // refspecs (FETCH_HEAD only), but NEVER suppresses an explicit `src:dst`
+    // destination supplied on the command line (Git parity, CFP-06).
     let suppress_tracking = refmap == Some("");
     if raw.contains(':') {
-        let mut plans = expand_refspec(&parsed, refs, remote)?;
-        if suppress_tracking {
-            for plan in &mut plans {
-                plan.update_tracking = false;
-            }
-        }
-        return Ok(plans);
+        return expand_refspec(&parsed, refs, remote);
     }
     // `--refmap=<spec>` replaces the configured mapping used to derive the
     // tracking destination for a command-line refspec. An empty value means no
@@ -3817,11 +3820,59 @@ enum FetchPlanMode<'a> {
         branch: Option<String>,
         single_branch: bool,
         refmap: Option<&'a str>,
+        empty_config_fetches_head_only: bool,
     },
     /// Pull from an anonymous repository without a refspec (ADR-PL-07 / PL-10):
     /// reuse a single discovery to fetch the remote's advertised `HEAD`
     /// (symbolic or detached) without writing any remote-tracking ref.
     RemoteHeadOnly,
+    /// Clone `--revision=<ref-or-oid>` (CFP-08): fetch a single resolved
+    /// commit OID (with optional `--depth`) without creating any local or
+    /// remote-tracking refs.
+    DirectOid { oid: String },
+}
+
+/// Fetch a single resolved revision commit OID for `libra clone --revision`.
+///
+/// Reuses the standard fetch transport (including `--depth`, object filters,
+/// and `--bundle-uri`), writes no local or remote-tracking refs, and returns
+/// the fetch summary so `clone` can check out the commit as a detached HEAD.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_revision_oid_for_clone(
+    remote_config: RemoteConfig,
+    oid: String,
+    depth: Option<usize>,
+    notes: bool,
+    output: &OutputConfig,
+    filter: Option<ObjectFilter>,
+    bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
+) -> Result<FetchRepositoryResult, FetchError> {
+    let (result, _, rejection_error) = fetch_repository_with_result_internal(
+        remote_config,
+        FetchPlanMode::DirectOid { oid },
+        depth,
+        false,
+        Some(TagFetchMode::NoTags),
+        false,
+        false,
+        false,
+        notes,
+        output,
+        false,
+        &[],
+        false,
+        &[],
+        filter,
+        bundle_verification,
+        false,
+        false,
+    )
+    .await?;
+    if let Some(error) = rejection_error {
+        result.release_pack_pin();
+        return Err(error);
+    }
+    Ok(result)
 }
 
 /// Fetch the remote's advertised `HEAD` (symbolic or detached) for `libra pull`
@@ -3895,6 +3946,7 @@ async fn fetch_repository_with_result_reusing(
         remote_config,
         branch,
         single_branch,
+        false,
         depth,
         dry_run,
         tag_cli,
@@ -3926,6 +3978,7 @@ async fn fetch_repository_with_result_reusing_with_rejections(
     remote_config: RemoteConfig,
     branch: Option<String>,
     single_branch: bool,
+    empty_config_fetches_head_only: bool,
     depth: Option<usize>,
     dry_run: bool,
     tag_cli: Option<TagFetchMode>,
@@ -3950,6 +4003,7 @@ async fn fetch_repository_with_result_reusing_with_rejections(
             branch,
             single_branch,
             refmap,
+            empty_config_fetches_head_only,
         },
         depth,
         dry_run,
@@ -3994,13 +4048,26 @@ async fn fetch_repository_with_result_internal(
     porcelain: bool,
 ) -> Result<(FetchRepositoryResult, Option<String>, Option<FetchError>), FetchError> {
     let remote_head_only = matches!(plan_mode, FetchPlanMode::RemoteHeadOnly);
-    let (branch, single_branch, refmap) = match plan_mode {
+    let direct_oid = match &plan_mode {
+        FetchPlanMode::DirectOid { oid } => Some(oid.clone()),
+        _ => None,
+    };
+    let skip_ref_updates = remote_head_only || direct_oid.is_some();
+    let (branch, single_branch, refmap, empty_config_fetches_head_only) = match plan_mode {
         FetchPlanMode::Standard {
             branch,
             single_branch,
             refmap,
-        } => (branch, single_branch, refmap),
-        FetchPlanMode::RemoteHeadOnly => (None, true, None),
+            empty_config_fetches_head_only,
+        } => (
+            branch,
+            single_branch,
+            refmap,
+            empty_config_fetches_head_only,
+        ),
+        FetchPlanMode::RemoteHeadOnly | FetchPlanMode::DirectOid { .. } => {
+            (None, true, None, false)
+        }
     };
     let cli_prune_refspec = branch.clone();
     let explicit_refspec = single_branch && branch.is_some();
@@ -4009,7 +4076,7 @@ async fn fetch_repository_with_result_internal(
         body.contains(':')
     });
 
-    if !remote_head_only {
+    if !skip_ref_updates {
         if single_branch {
             if let Some(requested) = branch.as_deref() {
                 parse_fetch_refspec(requested, &remote_config.name)?;
@@ -4031,11 +4098,6 @@ async fn fetch_repository_with_result_internal(
     let normalized_url =
         redact_url_credentials(&normalize_remote_url(&remote_config.url, &remote_client));
     let display_remote = Some(format_display_remote(&remote_config.url));
-    if (depth.is_some() || unshallow)
-        && matches!(&remote_client, RemoteClient::Local(client) if client.is_libra_source())
-    {
-        return Err(FetchError::UnsupportedShallowLocalLibra);
-    }
     let local_kind = git_internal::hash::get_hash_kind();
     if discovery.hash_kind != local_kind {
         return Err(FetchError::ObjectFormatMismatch {
@@ -4045,7 +4107,7 @@ async fn fetch_repository_with_result_internal(
     }
     set_wire_hash_kind(discovery.hash_kind);
 
-    if discovery.refs.is_empty() {
+    if discovery.refs.is_empty() && direct_oid.is_none() {
         if remote_head_only {
             return Err(FetchError::RemoteBranchNotFound {
                 branch: HEAD.to_string(),
@@ -4103,7 +4165,18 @@ async fn fetch_repository_with_result_internal(
         .filter(|reference| reference._ref.starts_with("refs/heads/"))
         .cloned()
         .collect::<Vec<_>>();
-    let ref_plans = if remote_head_only {
+    let ref_plans = if let Some(oid) = direct_oid.clone() {
+        vec![FetchRefPlan {
+            reference: DiscRef {
+                _ref: oid.clone(),
+                _hash: oid,
+            },
+            destination: format!("refs/remotes/{}/_revision", remote_config.name),
+            force: true,
+            extra_wants: Vec::new(),
+            update_tracking: false,
+        }]
+    } else if remote_head_only {
         let Some(head_ref) = remote_head.clone() else {
             return Err(FetchError::RemoteBranchNotFound {
                 branch: HEAD.to_string(),
@@ -4124,20 +4197,10 @@ async fn fetch_repository_with_result_internal(
             branch.as_deref(),
             single_branch,
             refmap,
+            empty_config_fetches_head_only,
         )
         .await?
     };
-    let mut prune_branch_names =
-        mapped_remote_tracking_branch_names(&remote_config.name, &ref_plans);
-    if !remote_head_only && single_branch {
-        // An explicit refspec narrows this fetch, not the remote's prune
-        // scope. Preserve ordinary and configured tracking destinations while
-        // also retaining any custom destination updated by this fetch.
-        prune_branch_names.extend(remote_advertised_branch_names(&discovery.refs));
-        prune_branch_names.extend(
-            configured_remote_tracking_branch_names(&remote_config.name, &discovery.refs).await?,
-        );
-    }
 
     // Resolve tag handling for this remote (CLI > `remote.<name>.tagOpt` > auto).
     let tag_mode = resolve_tag_mode(&remote_config.name, tag_cli).await;
@@ -4285,7 +4348,6 @@ async fn fetch_repository_with_result_internal(
         let pruned = if prune {
             prune_after_fetch(
                 &remote_config.name,
-                &prune_branch_names,
                 &discovery.refs,
                 true,
                 cli_prune_refspec.as_deref(),
@@ -4324,7 +4386,7 @@ async fn fetch_repository_with_result_internal(
         .map_err(|failure| FetchError::StorageConfig { failure })?;
 
     if refs.is_empty() {
-        let (refs_updated, rejected) = if remote_head_only {
+        let (refs_updated, rejected) = if skip_ref_updates {
             (Vec::new(), Vec::new())
         } else {
             let outcome = update_references(
@@ -4364,7 +4426,6 @@ async fn fetch_repository_with_result_internal(
         let pruned = if prune {
             prune_after_fetch(
                 &remote_config.name,
-                &prune_branch_names,
                 &discovery.refs,
                 false,
                 cli_prune_refspec.as_deref(),
@@ -4436,6 +4497,7 @@ async fn fetch_repository_with_result_internal(
                     &want,
                     &shallow,
                     effective_depth,
+                    unshallow,
                     &discovery.capabilities,
                     &discovery.shallow_boundaries,
                     discovery.version,
@@ -4634,8 +4696,13 @@ async fn fetch_repository_with_result_internal(
             }
             record_received_objects(&received).await?;
             if unshallow {
-                // `--unshallow` drops the shallow boundary records entirely.
-                write_shallow_boundaries(&BTreeSet::new())?;
+                // `--unshallow` drops the client's shallow boundaries while
+                // keeping any boundary inherent to a shallow local source.
+                if matches!(&remote_client, RemoteClient::Local(_)) {
+                    write_shallow_boundaries(&final_boundaries)?;
+                } else {
+                    write_shallow_boundaries(&BTreeSet::new())?;
+                }
             } else if !shallow_updates.is_empty() || !fetch_data.unshallow.is_empty() {
                 write_shallow_boundaries(&final_boundaries)?;
             }
@@ -4710,9 +4777,10 @@ async fn fetch_repository_with_result_internal(
     );
     let fail_on_tag_conflict = matches!(tag_mode, TagFetchMode::All);
 
-    let (mut refs_updated, rejected, mut tag_rejections) = if remote_head_only {
-        // ADR-PL-07 / PL-10: anonymous remote HEAD fetch writes no tracking
-        // refs and must not mutate or remove any existing `refs/remotes/*`.
+    let (mut refs_updated, rejected, mut tag_rejections) = if skip_ref_updates {
+        // ADR-PL-07 / PL-10 / CFP-08: anonymous remote HEAD fetch and
+        // `clone --revision` direct-OID fetch write no tracking refs and must
+        // not mutate or remove any existing `refs/remotes/*`.
         (Vec::new(), Vec::new(), Vec::new())
     } else {
         let outcome = update_references(
@@ -4776,7 +4844,7 @@ async fn fetch_repository_with_result_internal(
         ));
     }
 
-    if remote_head_only || !atomic {
+    if skip_ref_updates || !atomic {
         let (tag_updates, separate_tag_rejections) =
             persist_fetched_tags(&tags_to_persist, force, fail_on_tag_conflict, atomic).await?;
         refs_updated.extend(tag_updates);
@@ -4841,7 +4909,6 @@ async fn fetch_repository_with_result_internal(
     let pruned = if prune {
         prune_after_fetch(
             &remote_config.name,
-            &prune_branch_names,
             &discovery.refs,
             false,
             cli_prune_refspec.as_deref(),
@@ -6794,12 +6861,16 @@ async fn compute_fetch_ref_preview(
             }
         }
     };
+    let configured_remotes: HashSet<String> = ConfigKv::all_remote_configs()
+        .await
+        .map(|remotes| remotes.into_iter().map(|remote| remote.name).collect())
+        .unwrap_or_default();
     for plan in plans {
         if !plan.update_tracking {
             continue;
         }
         let (storage_name, remote_scope) =
-            fetch_destination_storage(&plan.destination, &remote_config.name).await?;
+            fetch_destination_storage(&plan.destination, &remote_config.name, &configured_remotes)?;
         let tag_destination = plan.destination.starts_with("refs/tags/");
         let old_oid = if let Some(tag_name) = plan.destination.strip_prefix("refs/tags/") {
             tag::find_tag_ref(tag_name)
@@ -6930,9 +7001,10 @@ fn reject_checked_out_destination(
     Ok(())
 }
 
-async fn fetch_destination_storage(
+fn fetch_destination_storage(
     destination: &str,
     fetched_remote: &str,
+    configured_remotes: &HashSet<String>,
 ) -> Result<(String, Option<String>), FetchError> {
     if let Some(branch) = destination.strip_prefix("refs/heads/") {
         return Ok((branch.to_string(), None));
@@ -6947,11 +7019,7 @@ async fn fetch_destination_storage(
             .map(|_| fetched_remote.to_string())
             .or_else(|| rest.split_once('/').map(|(remote, _)| remote.to_string()));
         if let Some(remote) = candidate
-            && (remote == fetched_remote
-                || crate::internal::config::ConfigKv::all_remote_configs()
-                    .await
-                    .map(|remotes| remotes.iter().any(|config| config.name == remote))
-                    .unwrap_or(false))
+            && (remote == fetched_remote || configured_remotes.contains(&remote))
         {
             return Ok((destination.to_string(), Some(remote)));
         }
@@ -7223,19 +7291,8 @@ pub(crate) fn resolve_remote_default_branch(
         .map(str::to_owned)
 }
 
-/// Prune stale `refs/remotes/<name>/*` tracking refs after a fetch (`--prune`/`-p`).
-///
-/// Staleness is classified by [`classify_stale_tracking_branches`] — the same
-/// rule `remote prune` uses: a local tracking ref is stale when the remote no
-/// longer advertises a matching `refs/heads/*` / `refs/mr/*` ref.
-/// `refs/remotes/<name>/HEAD`, local branches, tags, and every other remote are
-/// never considered.
-///
-/// With `dry_run`, the stale refs are classified and returned but nothing is
-/// written. Otherwise each stale ref is removed and a non-lossy audit reflog
-/// entry (`<old> -> 0…0`) recorded **inside a single transaction**: a failure
-/// part-way through rolls back every deletion, so the repository never ends up
-/// in a partially-pruned state.
+/// Match a refspec destination pattern (containing at most one `*`) against a
+/// fully-qualified local reference name.
 fn refspec_pattern_matches(pattern: &str, reference_name: &str) -> bool {
     match pattern.split_once('*') {
         Some((prefix, suffix)) => {
@@ -7247,58 +7304,245 @@ fn refspec_pattern_matches(pattern: &str, reference_name: &str) -> bool {
     }
 }
 
-async fn prune_stale_remote_refs(
+#[derive(Debug, Clone)]
+enum PruneTargetStorage {
+    RemoteBranch { remote: String },
+    LocalCustom { stored_name: String },
+}
+
+#[derive(Debug, Clone)]
+struct StalePruneCandidate {
+    entry: FetchPruneEntry,
+    storage: PruneTargetStorage,
+}
+
+fn format_pruned_branch_display(full_ref: &str) -> String {
+    full_ref
+        .strip_prefix("refs/remotes/")
+        .or_else(|| full_ref.strip_prefix("refs/heads/"))
+        .unwrap_or(full_ref)
+        .to_string()
+}
+
+fn is_exclusively_configured_remote_pattern(
+    pattern: &str,
+    configured_remotes: &HashSet<String>,
+) -> bool {
+    let Some(rest) = pattern.strip_prefix("refs/remotes/") else {
+        return false;
+    };
+    configured_remotes.iter().any(|remote| {
+        rest.strip_prefix(remote.as_str())
+            .is_some_and(|tail| tail.starts_with('/'))
+    })
+}
+
+fn collect_live_prune_destinations(
+    active_specs: &[FetchRefspec],
+    advertised: &[DiscRef],
+) -> HashSet<String> {
+    let mut live = HashSet::new();
+    for spec in active_specs {
+        if let Some((source_prefix, source_suffix)) = spec.source.split_once('*') {
+            let Some((dst_prefix, dst_suffix)) = spec.destination.split_once('*') else {
+                continue;
+            };
+            for reference in advertised {
+                if reference._ref.ends_with("^{}") || reference._ref == HEAD {
+                    continue;
+                }
+                if let Some(middle) = reference
+                    ._ref
+                    .strip_prefix(source_prefix)
+                    .and_then(|value| value.strip_suffix(source_suffix))
+                {
+                    let destination = format!("{dst_prefix}{middle}{dst_suffix}");
+                    if refspec_ref_is_valid(&destination) {
+                        live.insert(destination);
+                    }
+                }
+            }
+        } else if resolve_refspec_source(spec, advertised).is_ok() {
+            live.insert(spec.destination.clone());
+        }
+    }
+    live
+}
+
+async fn prune_stale_refs_for_specs(
     remote_name: &str,
-    remote_branch_names: &HashSet<String>,
+    active_specs: &[FetchRefspec],
+    advertised: &[DiscRef],
     dry_run: bool,
-    cli_refspec: Option<&str>,
 ) -> Result<Vec<FetchPruneEntry>, FetchError> {
-    let local = Branch::list_branches_result(Some(remote_name))
+    let wildcard_specs: Vec<&FetchRefspec> = active_specs
+        .iter()
+        .filter(|spec| {
+            spec.source.contains('*')
+                && spec.destination.contains('*')
+                && !spec.destination.starts_with("refs/tags/")
+        })
+        .collect();
+    if wildcard_specs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let live_destinations = collect_live_prune_destinations(active_specs, advertised);
+
+    let mut configured_remotes: HashSet<String> = ConfigKv::all_remote_configs()
         .await
         .map_err(|error| FetchError::UpdateRefs {
-            message: format!(
-                "failed to list remote-tracking refs for prune of '{remote_name}': {error}"
-            ),
-        })?;
+            message: format!("failed to read remote configuration for prune: {error}"),
+        })?
+        .into_iter()
+        .map(|remote| remote.name)
+        .collect();
+    configured_remotes.insert(remote_name.to_string());
 
-    // A command-line refspec restricts which local refs may be pruned: only the
-    // ones its destination pattern covers. A refspec without a destination (a
-    // bare branch name) prunes nothing (Git semantics).
-    let destination = cli_refspec.map(|spec| {
-        spec.strip_prefix('+')
-            .unwrap_or(spec)
-            .split_once(':')
-            .map(|(_, destination)| destination.to_string())
+    let mut remote_scopes: Vec<String> = configured_remotes
+        .iter()
+        .filter(|remote| {
+            let prefix = format!("refs/remotes/{remote}/");
+            wildcard_specs.iter().any(|spec| {
+                spec.destination.starts_with(&prefix)
+                    || spec.destination.starts_with("refs/remotes/*")
+            })
+        })
+        .cloned()
+        .collect();
+    remote_scopes.sort();
+
+    let needs_custom_scope = wildcard_specs.iter().any(|spec| {
+        !is_exclusively_configured_remote_pattern(&spec.destination, &configured_remotes)
     });
-    let remote_prefix = format!("refs/remotes/{remote_name}/");
-    let pruned: Vec<FetchPruneEntry> =
-        classify_stale_tracking_branches(remote_name, remote_branch_names, &local)
-            .into_iter()
-            .map(|entry: RemotePruneEntry| {
-                let short_name = entry.remote_ref.strip_prefix(&remote_prefix);
-                let old_oid = local
-                    .iter()
-                    .find(|b| b.name == entry.remote_ref || short_name == Some(b.name.as_str()))
-                    .map(|b| b.commit.to_string());
-                FetchPruneEntry {
-                    remote_ref: entry.remote_ref,
-                    branch: entry.branch,
-                    old_oid,
-                }
-            })
-            .filter(|entry: &FetchPruneEntry| match &destination {
-                Some(Some(pattern)) => refspec_pattern_matches(pattern, &entry.remote_ref),
-                Some(None) => false,
-                None => true,
-            })
-            .collect();
+    let prunes_local_heads = wildcard_specs
+        .iter()
+        .any(|spec| spec.destination.starts_with("refs/heads/"));
 
-    if dry_run || pruned.is_empty() {
+    let mut candidates: Vec<StalePruneCandidate> = Vec::new();
+    let mut seen_refs: HashSet<String> = HashSet::new();
+
+    for remote in remote_scopes {
+        let local = Branch::list_branches_result(Some(&remote))
+            .await
+            .map_err(|error| FetchError::UpdateRefs {
+                message: format!(
+                    "failed to list remote-tracking refs for prune of '{remote}': {error}"
+                ),
+            })?;
+        for branch in local {
+            let full_ref = if branch.name.starts_with("refs/") {
+                branch.name.clone()
+            } else {
+                format!("refs/remotes/{remote}/{}", branch.name)
+            };
+            if full_ref == HEAD || full_ref.ends_with("/HEAD") {
+                continue;
+            }
+            if wildcard_specs
+                .iter()
+                .any(|spec| refspec_pattern_matches(&spec.destination, &full_ref))
+                && !live_destinations.contains(&full_ref)
+                && seen_refs.insert(full_ref.clone())
+            {
+                let display = format_pruned_branch_display(&full_ref);
+                candidates.push(StalePruneCandidate {
+                    entry: FetchPruneEntry {
+                        remote_ref: full_ref,
+                        branch: display,
+                        old_oid: Some(branch.commit.to_string()),
+                    },
+                    storage: PruneTargetStorage::RemoteBranch {
+                        remote: remote.clone(),
+                    },
+                });
+            }
+        }
+    }
+
+    if needs_custom_scope {
+        let generic_refs =
+            Branch::list_generic_refs_result()
+                .await
+                .map_err(|error| FetchError::UpdateRefs {
+                    message: format!("failed to list custom-namespace refs for prune: {error}"),
+                })?;
+        for (full_ref, commit) in generic_refs {
+            if full_ref == HEAD || full_ref.ends_with("/HEAD") {
+                continue;
+            }
+            if wildcard_specs
+                .iter()
+                .any(|spec| refspec_pattern_matches(&spec.destination, &full_ref))
+                && !live_destinations.contains(&full_ref)
+                && seen_refs.insert(full_ref.clone())
+            {
+                let display = format_pruned_branch_display(&full_ref);
+                candidates.push(StalePruneCandidate {
+                    entry: FetchPruneEntry {
+                        remote_ref: full_ref.clone(),
+                        branch: display,
+                        old_oid: Some(commit.to_string()),
+                    },
+                    storage: PruneTargetStorage::LocalCustom {
+                        stored_name: full_ref,
+                    },
+                });
+            }
+        }
+        if prunes_local_heads {
+            let checked_out_branch = if !repository_is_bare().await {
+                match Head::current_result().await {
+                    Ok(Head::Branch(name)) => Some(name),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let local = Branch::list_branches_result(None).await.map_err(|error| {
+                FetchError::UpdateRefs {
+                    message: format!("failed to list local branches for prune: {error}"),
+                }
+            })?;
+            for branch in local {
+                if crate::internal::branch::is_locked_branch(&branch.name)
+                    || checked_out_branch.as_deref() == Some(branch.name.as_str())
+                {
+                    continue;
+                }
+                let full_ref = format!("refs/heads/{}", branch.name);
+                if wildcard_specs
+                    .iter()
+                    .any(|spec| refspec_pattern_matches(&spec.destination, &full_ref))
+                    && !live_destinations.contains(&full_ref)
+                    && seen_refs.insert(full_ref.clone())
+                {
+                    let display = format_pruned_branch_display(&full_ref);
+                    candidates.push(StalePruneCandidate {
+                        entry: FetchPruneEntry {
+                            remote_ref: full_ref,
+                            branch: display,
+                            old_oid: Some(branch.commit.to_string()),
+                        },
+                        storage: PruneTargetStorage::LocalCustom {
+                            stored_name: branch.name,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| a.entry.remote_ref.cmp(&b.entry.remote_ref));
+    let pruned: Vec<FetchPruneEntry> = candidates
+        .iter()
+        .map(|candidate| candidate.entry.clone())
+        .collect();
+
+    if dry_run || candidates.is_empty() {
         return Ok(pruned);
     }
 
-    let remote_owned = remote_name.to_string();
-    let to_delete = pruned.clone();
     let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
     match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
         FetchError::LocalState {
@@ -7306,7 +7550,7 @@ async fn prune_stale_remote_refs(
         }
     })? {
         crate::storage::StorageBackendKind::Redb => {
-            use crate::storage::git_store::{RefCasOutcome, RefKey};
+            use crate::storage::git_store::{RefBatchCasOutcome, RefCasBatchOp, RefKey};
 
             let git_store = crate::storage::runtime::open_current_git_store_read_write()
                 .await
@@ -7318,52 +7562,76 @@ async fn prune_stale_remote_refs(
                 .map_err(|error| FetchError::LocalState {
                     message: error.to_string(),
                 })?;
-            for entry in &to_delete {
-                let (short, full) = crate::internal::branch::remote_branch_name_variants(
-                    &entry.remote_ref,
-                    &remote_owned,
-                )
-                .map_err(|source| FetchError::UpdateRefs {
-                    message: format!(
-                        "failed to inspect stale remote-tracking ref '{}': {source}",
-                        entry.remote_ref
-                    ),
-                })?;
-                let short_key = RefKey::RemoteBranch {
-                    remote: remote_owned.clone(),
-                    name: short,
-                };
-                let full_key = RefKey::RemoteBranch {
-                    remote: remote_owned.clone(),
-                    name: full.clone(),
-                };
-                let short_existing = git_store.get_ref(&short_key).await.map_err(|source| {
-                    FetchError::UpdateRefs {
-                        message: format!(
-                            "failed to inspect stale remote-tracking ref '{}': {source}",
-                            entry.remote_ref
-                        ),
-                    }
-                })?;
-                let full_existing = git_store.get_ref(&full_key).await.map_err(|source| {
-                    FetchError::UpdateRefs {
-                        message: format!(
-                            "failed to inspect stale remote-tracking ref '{}': {source}",
-                            entry.remote_ref
-                        ),
-                    }
-                })?;
-                let (key, existing) = match (short_existing, full_existing) {
-                    (Some(_), Some(_)) => {
-                        return Err(FetchError::UpdateRefs {
+            let mut batch_ops = Vec::with_capacity(candidates.len());
+            let mut op_refs = Vec::with_capacity(candidates.len());
+            for candidate in &candidates {
+                let entry = &candidate.entry;
+                let (key, existing) = match &candidate.storage {
+                    PruneTargetStorage::RemoteBranch { remote } => {
+                        let (short, full) = crate::internal::branch::remote_branch_name_variants(
+                            &entry.remote_ref,
+                            remote,
+                        )
+                        .map_err(|source| FetchError::UpdateRefs {
                             message: format!(
-                                "corrupt reference store: duplicate short and full remote branch entries for '{full}'"
+                                "failed to inspect stale remote-tracking ref '{}': {source}",
+                                entry.remote_ref
                             ),
-                        });
+                        })?;
+                        let short_key = RefKey::RemoteBranch {
+                            remote: remote.clone(),
+                            name: short,
+                        };
+                        let full_key = RefKey::RemoteBranch {
+                            remote: remote.clone(),
+                            name: full.clone(),
+                        };
+                        let short_existing = git_store.get_ref(&short_key).await.map_err(
+                            |source| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect stale remote-tracking ref '{}': {source}",
+                                    entry.remote_ref
+                                ),
+                            },
+                        )?;
+                        let full_existing = git_store.get_ref(&full_key).await.map_err(
+                            |source| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect stale remote-tracking ref '{}': {source}",
+                                    entry.remote_ref
+                                ),
+                            },
+                        )?;
+                        match (short_existing, full_existing) {
+                            (Some(_), Some(_)) => {
+                                return Err(FetchError::UpdateRefs {
+                                    message: format!(
+                                        "corrupt reference store: duplicate short and full remote branch entries for '{full}'"
+                                    ),
+                                });
+                            }
+                            (Some(val), None) => (short_key, Some(val)),
+                            (None, Some(val)) => (full_key, Some(val)),
+                            (None, None) => continue,
+                        }
                     }
-                    (Some(val), None) => (short_key, Some(val)),
-                    (None, Some(val)) => (full_key, Some(val)),
-                    (None, None) => continue,
+                    PruneTargetStorage::LocalCustom { stored_name } => {
+                        let key = RefKey::LocalBranch {
+                            name: stored_name.clone(),
+                        };
+                        let existing = git_store.get_ref(&key).await.map_err(|source| {
+                            FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect stale ref '{}': {source}",
+                                    entry.remote_ref
+                                ),
+                            }
+                        })?;
+                        if existing.is_none() {
+                            continue;
+                        }
+                        (key, existing)
+                    }
                 };
                 let context = ReflogContext {
                     old_oid: entry.old_oid.clone().unwrap_or_else(|| zero.clone()),
@@ -7379,22 +7647,29 @@ async fn prune_stale_remote_refs(
                                 entry.remote_ref
                             ),
                         })?;
+                batch_ops.push(RefCasBatchOp {
+                    key,
+                    expected: existing,
+                    new_target: None,
+                    reflogs: vec![reflog_write],
+                });
+                op_refs.push(entry.remote_ref.clone());
+            }
+            if !batch_ops.is_empty() {
                 match git_store
-                    .update_ref_cas(&key, existing.as_ref(), None, &[reflog_write])
+                    .update_refs_cas_batch_atomic(&batch_ops)
                     .await
                     .map_err(|source| FetchError::UpdateRefs {
-                        message: format!(
-                            "failed to prune stale remote-tracking ref '{}': {source}",
-                            entry.remote_ref
-                        ),
+                        message: format!("failed to prune stale refs atomically: {source}"),
                     })? {
-                    RefCasOutcome::Applied { .. } => {}
-                    RefCasOutcome::CasConflict { .. } => {
+                    RefBatchCasOutcome::Applied => {}
+                    RefBatchCasOutcome::CasConflict { index, .. } => {
+                        let ref_name = op_refs
+                            .get(index)
+                            .map(String::as_str)
+                            .unwrap_or("stale ref");
                         return Err(FetchError::UpdateRefs {
-                            message: format!(
-                                "concurrent modification while pruning '{}'",
-                                entry.remote_ref
-                            ),
+                            message: format!("concurrent modification while pruning '{ref_name}'"),
                         });
                     }
                 }
@@ -7404,11 +7679,13 @@ async fn prune_stale_remote_refs(
             let db = crate::internal::sequencer::request_db_checked()
                 .await
                 .map_err(|message| FetchError::LocalState { message })?;
+            let to_delete = candidates;
             // Reads the refs it is about to move/delete before writing them, so the
             // write lock is taken up front (`db::begin_write_transaction`).
             crate::internal::db::write_transaction(&db, |txn| {
                 Box::pin(async move {
-                    for entry in &to_delete {
+                    for candidate in &to_delete {
+                        let entry = &candidate.entry;
                         // Record a non-lossy audit entry before deleting the ref. The
                         // reflog table is keyed by ref name (no FK to the reference
                         // row), so the entry survives the ref's deletion and the prune
@@ -7426,18 +7703,32 @@ async fn prune_stale_remote_refs(
                                     entry.remote_ref
                                 ),
                             })?;
-                        Branch::delete_branch_result_with_conn(
-                            txn,
-                            &entry.remote_ref,
-                            Some(&remote_owned),
-                        )
-                        .await
-                        .map_err(|source| FetchError::UpdateRefs {
-                            message: format!(
-                                "failed to prune stale remote-tracking ref '{}': {source}",
-                                entry.remote_ref
-                            ),
-                        })?;
+                        match &candidate.storage {
+                            PruneTargetStorage::RemoteBranch { remote } => {
+                                Branch::delete_branch_result_with_conn(
+                                    txn,
+                                    &entry.remote_ref,
+                                    Some(remote),
+                                )
+                                .await
+                                .map_err(|source| FetchError::UpdateRefs {
+                                    message: format!(
+                                        "failed to prune stale remote-tracking ref '{}': {source}",
+                                        entry.remote_ref
+                                    ),
+                                })?;
+                            }
+                            PruneTargetStorage::LocalCustom { stored_name } => {
+                                Branch::delete_branch_result_with_conn(txn, stored_name, None)
+                                    .await
+                                    .map_err(|source| FetchError::UpdateRefs {
+                                        message: format!(
+                                            "failed to prune stale ref '{}': {source}",
+                                            entry.remote_ref
+                                        ),
+                                    })?;
+                            }
+                        }
                     }
                     Ok::<_, FetchError>(())
                 })
@@ -7457,12 +7748,35 @@ async fn prune_stale_remote_refs(
 
 async fn prune_after_fetch(
     remote_name: &str,
-    remote_branch_names: &HashSet<String>,
     advertised: &[DiscRef],
     dry_run: bool,
     cli_refspec: Option<&str>,
 ) -> Result<Vec<FetchPruneEntry>, FetchError> {
+    if let Some(raw) = cli_refspec {
+        let body = raw.strip_prefix('+').unwrap_or(raw);
+        if !body.contains(':') {
+            // A destination-less CLI refspec (e.g. `fetch --prune origin main`)
+            // never prunes any local refs (Git parity).
+            return Ok(Vec::new());
+        }
+        let spec = parse_fetch_refspec(raw, remote_name)?;
+        if is_mirror_wildcard_refspec(&spec.source, &spec.destination) {
+            let live = advertised
+                .iter()
+                .filter(|reference| {
+                    reference._ref.starts_with("refs/") && !reference._ref.ends_with("^{}")
+                })
+                .map(|reference| reference._ref.clone())
+                .collect::<HashSet<_>>();
+            return prune_stale_mirror_refs(&live, dry_run).await;
+        }
+        return prune_stale_refs_for_specs(remote_name, &[spec], advertised, dry_run).await;
+    }
+
     let specs = configured_fetch_refspecs(remote_name).await?;
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
     if specs
         .iter()
         .any(|spec| is_mirror_wildcard_refspec(&spec.source, &spec.destination))
@@ -7476,7 +7790,7 @@ async fn prune_after_fetch(
             .collect::<HashSet<_>>();
         prune_stale_mirror_refs(&live, dry_run).await
     } else {
-        prune_stale_remote_refs(remote_name, remote_branch_names, dry_run, cli_refspec).await
+        prune_stale_refs_for_specs(remote_name, &specs, advertised, dry_run).await
     }
 }
 
@@ -7490,7 +7804,13 @@ async fn prune_stale_mirror_refs(
             .map_err(|error| FetchError::UpdateRefs {
                 message: format!("failed to list mirrored refs for prune: {error}"),
             })?;
-    let pruned: Vec<FetchPruneEntry> = local
+    let generic_refs =
+        Branch::list_generic_refs_result()
+            .await
+            .map_err(|error| FetchError::UpdateRefs {
+                message: format!("failed to list mirrored generic refs for prune: {error}"),
+            })?;
+    let mut pruned: Vec<FetchPruneEntry> = local
         .into_iter()
         .filter(|branch| {
             // Skip locked short names (`main`, AI capture refs). Fully-qualified
@@ -7511,6 +7831,15 @@ async fn prune_stale_mirror_refs(
             })
         })
         .collect();
+    for (full_ref, commit) in generic_refs {
+        if !live.contains(&full_ref) {
+            pruned.push(FetchPruneEntry {
+                remote_ref: full_ref.clone(),
+                branch: full_ref,
+                old_oid: Some(commit.to_string()),
+            });
+        }
+    }
     if dry_run {
         return Ok(pruned);
     }
@@ -7758,6 +8087,10 @@ async fn update_references(
     atomic_tags: Option<FetchTagPersistence<'_>>,
 ) -> Result<FetchRefCommitOutcome, FetchError> {
     let bare_repo = repository_is_bare().await;
+    let configured_remotes: HashSet<String> = ConfigKv::all_remote_configs()
+        .await
+        .map(|remotes| remotes.into_iter().map(|remote| remote.name).collect())
+        .unwrap_or_default();
     match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
         FetchError::LocalState {
             message: format!("failed to detect repository backend: {error}"),
@@ -7824,8 +8157,11 @@ async fn update_references(
                 if !plan.update_tracking {
                     continue;
                 }
-                let (storage_name, remote_scope) =
-                    fetch_destination_storage(&plan.destination, &remote_config.name).await?;
+                let (storage_name, remote_scope) = fetch_destination_storage(
+                    &plan.destination,
+                    &remote_config.name,
+                    &configured_remotes,
+                )?;
                 let tag_destination = plan.destination.starts_with("refs/tags/");
                 let (key, existing) = if tag_destination {
                     let key = RefKey::Tag {
@@ -8118,7 +8454,7 @@ async fn update_references(
                 } else {
                     None
                 }
-            } else if branch.is_none() {
+            } else if branch.is_none() && plans.iter().any(|plan| plan.update_tracking) {
                 let key = RefKey::RemoteHead {
                     remote: remote_config.name.clone(),
                 };
@@ -8304,9 +8640,11 @@ async fn update_references(
                         if !plan.update_tracking {
                             continue;
                         }
-                        let (storage_name, remote_scope) =
-                            fetch_destination_storage(&plan.destination, &remote_config.name)
-                                .await?;
+                        let (storage_name, remote_scope) = fetch_destination_storage(
+                            &plan.destination,
+                            &remote_config.name,
+                            &configured_remotes,
+                        )?;
                         let tag_destination = plan.destination.starts_with("refs/tags/");
                         if tag_destination {
                             use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
@@ -8627,7 +8965,7 @@ async fn update_references(
                                 remote_config.name
                             ),
                         })?;
-                    } else if branch.is_none() {
+                    } else if branch.is_none() && plans.iter().any(|plan| plan.update_tracking) {
                         ref_model::Entity::delete_many()
                             .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Head))
                             .filter(ref_model::Column::Remote.eq(&remote_config.name))

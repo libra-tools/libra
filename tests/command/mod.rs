@@ -1222,6 +1222,7 @@ mod update_ref_test;
 mod upgrade_cmd_test;
 mod upload_pack_test;
 mod var_test;
+mod verify_commit_test;
 mod verify_pack_stat_test;
 mod verify_pack_test;
 mod worktree_doctor_test;

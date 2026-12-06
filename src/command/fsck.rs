@@ -2259,6 +2259,9 @@ async fn build_object_name_map() -> std::collections::HashMap<String, String> {
                                 refs_out.push((oid, name));
                             }
                         }
+                        for (name, oid) in store.list_generic_refs().await.unwrap_or_default() {
+                            refs_out.push((oid, name));
+                        }
                         let logs_out = store
                             .list_all_reflogs()
                             .await
@@ -2288,6 +2291,14 @@ async fn build_object_name_map() -> std::collections::HashMap<String, String> {
                 {
                     for entry in ns_refs {
                         refs.push((entry.target_oid.clone(), entry.full_refname()));
+                    }
+                }
+                if let Ok(generic_refs) =
+                    crate::internal::branch::Branch::list_generic_refs_result_with_conn(&db_conn)
+                        .await
+                {
+                    for (name, hash) in generic_refs {
+                        refs.push((hash.to_string(), name));
                     }
                 }
                 let logs = reflog::Entity::find()
@@ -2579,6 +2590,24 @@ async fn collect_reachability_context(storage: &ClientStorage) -> CliResult<Reac
                     ctx.refs_reachable.insert(hash);
                 }
             }
+            let generic_refs =
+                crate::internal::branch::Branch::list_generic_refs_result_with_store(
+                    store.as_ref(),
+                )
+                .await
+                .map_err(|e| {
+                    let code = match &e {
+                        crate::internal::branch::BranchStoreError::Corrupt { .. } => {
+                            StableErrorCode::RepoCorrupt
+                        }
+                        _ => StableErrorCode::IoReadFailed,
+                    };
+                    CliError::fatal(format!("failed to load generic refs: {e}"))
+                        .with_stable_code(code)
+                })?;
+            for (_name, hash) in generic_refs {
+                ctx.refs_reachable.insert(hash);
+            }
             let is_null_oid = |oid: &str| oid.chars().all(|c| c == '0');
             for entry in store.list_all_reflogs().await.map_err(|e| {
                 CliError::fatal(format!("failed to load reflogs: {e}"))
@@ -2622,6 +2651,23 @@ async fn collect_reachability_context(storage: &ClientStorage) -> CliResult<Reac
                 if let Some(hash) = parse_object_hash(&entry.target_oid) {
                     ctx.refs_reachable.insert(hash);
                 }
+            }
+
+            let generic_refs =
+                crate::internal::branch::Branch::list_generic_refs_result_with_conn(&db_conn)
+                    .await
+                    .map_err(|e| {
+                        let code = match &e {
+                            crate::internal::branch::BranchStoreError::Corrupt { .. } => {
+                                StableErrorCode::RepoCorrupt
+                            }
+                            _ => StableErrorCode::IoReadFailed,
+                        };
+                        CliError::fatal(format!("failed to load generic refs: {e}"))
+                            .with_stable_code(code)
+                    })?;
+            for (_name, hash) in generic_refs {
+                ctx.refs_reachable.insert(hash);
             }
 
             // Collect objects from reflogs

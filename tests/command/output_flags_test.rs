@@ -866,12 +866,14 @@ fn quiet_checkout_dirty_repo_suppresses_status_summary() {
     let repo = temp.path().join("repo");
     init_repo_with_commit_via_cli(&repo);
 
-    let branch = run(&["branch", "foo"], &repo);
-    assert!(
-        branch.status.success(),
-        "branch foo: {}",
-        String::from_utf8_lossy(&branch.stderr)
+    assert_cli_success(&run(&["checkout", "-b", "foo"], &repo), "checkout -b foo");
+    fs::write(repo.join("f.txt"), "foo branch").unwrap();
+    assert_cli_success(&run(&["add", "f.txt"], &repo), "add f.txt on foo");
+    assert_cli_success(
+        &run(&["commit", "-m", "foo change", "--no-verify"], &repo),
+        "commit on foo",
     );
+    assert_cli_success(&run(&["checkout", "main"], &repo), "checkout main");
 
     fs::write(repo.join("f.txt"), "dirty").unwrap();
 
@@ -886,7 +888,7 @@ fn quiet_checkout_dirty_repo_suppresses_status_summary() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("local changes would be overwritten by checkout"),
+        stderr.contains("would be overwritten by checkout"),
         "quiet checkout should preserve checkout error wording, got: {stderr}"
     );
     assert!(
@@ -901,12 +903,14 @@ fn machine_checkout_dirty_repo_returns_only_json_error() {
     let repo = temp.path().join("repo");
     init_repo_with_commit_via_cli(&repo);
 
-    let branch = run(&["branch", "foo"], &repo);
-    assert!(
-        branch.status.success(),
-        "branch foo: {}",
-        String::from_utf8_lossy(&branch.stderr)
+    assert_cli_success(&run(&["checkout", "-b", "foo"], &repo), "checkout -b foo");
+    fs::write(repo.join("f.txt"), "foo branch").unwrap();
+    assert_cli_success(&run(&["add", "f.txt"], &repo), "add f.txt on foo");
+    assert_cli_success(
+        &run(&["commit", "-m", "foo change", "--no-verify"], &repo),
+        "commit on foo",
     );
+    assert_cli_success(&run(&["checkout", "main"], &repo), "checkout main");
 
     fs::write(repo.join("f.txt"), "dirty").unwrap();
 
@@ -926,7 +930,7 @@ fn machine_checkout_dirty_repo_returns_only_json_error() {
         parsed["message"]
             .as_str()
             .unwrap_or_default()
-            .contains("local changes would be overwritten by checkout"),
+            .contains("would be overwritten by checkout"),
         "machine checkout should preserve checkout error wording, got: {parsed}"
     );
     assert!(

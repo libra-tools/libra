@@ -152,7 +152,8 @@ pub use git_store::{
     RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome, RevisionOrdinalMeta,
     UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome, UpdateRefBatchRejection,
     UpdateRefBatchRequest, UpdateRefBatchTarget, UpdateRefCommandOutcome, UpdateRefExpected,
-    UpdateRefLogMeta, is_obliteration_fenced_error, is_valid_bridge_operation_id,
+    UpdateRefLogMeta, UpdateRefNoteOp, UpdateRefNotesSync, UpdateRefSymrefExpected,
+    is_obliteration_fenced_error, is_valid_bridge_operation_id,
 };
 #[cfg(feature = "storage-redb")]
 pub use git_store::{RedbCompletionRefsQuery, RedbCompletionRefsSnapshot, RedbGitStore};

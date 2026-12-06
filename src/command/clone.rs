@@ -26,7 +26,7 @@ use crate::{
     git_protocol::PKT_LINE_PROTOCOL_ERROR_PREFIX,
     internal::{
         branch::{self, Branch},
-        config::{ConfigKv, LocalIdentityTarget, RemoteConfig},
+        config::{ConfigKeyIdentity, ConfigKv, LocalIdentityTarget, RemoteConfig},
         db::get_db_conn_instance,
         head::Head,
         protocol::{DiscoveryResult, ObjectFilter},
@@ -421,19 +421,28 @@ fn inferred_clone_destination(url: &str, bare: bool) -> Option<String> {
     }
 }
 
-/// A plain filesystem Git path uses Git's local-clone rules: `--depth`,
+/// A plain filesystem Git or Libra path uses Git's local-clone rules: `--depth`,
 /// `--shallow-since`, `--shallow-exclude`, and `--filter` are ignored.
-/// `file://` and `--no-local` keep transport semantics. A local Libra source
-/// stays on the fail-closed path (D20).
-fn uses_local_clone_semantics(args: &CloneArgs, remote_client: &fetch::RemoteClient) -> bool {
+/// `file://`, `--no-local`, and shallow local sources keep transport semantics
+/// so shallow boundaries are preserved.
+fn uses_local_clone_semantics(
+    args: &CloneArgs,
+    remote_client: &fetch::RemoteClient,
+    discovery: &crate::internal::protocol::DiscoveryResult,
+) -> bool {
     match remote_client {
         fetch::RemoteClient::Bundle(_) => {
             remote_spec_is_plain_local_path(&args.remote_repo) && !args.no_local
         }
-        fetch::RemoteClient::Local(client) if !client.is_libra_source() => {
-            // A shallow Git source must use the transport so its `.git/shallow`
+        fetch::RemoteClient::Local(client) => {
+            // A shallow local source must use the transport so its shallow
             // boundaries are copied (git `builtin/clone.c:1333-1340`).
-            if git_source_is_shallow(client.repo_path()) {
+            let source_is_shallow = if client.is_libra_source() {
+                !discovery.shallow_boundaries.is_empty()
+            } else {
+                git_source_is_shallow(client.repo_path())
+            };
+            if source_is_shallow {
                 return false;
             }
             remote_spec_is_plain_local_path(&args.remote_repo) && !args.no_local
@@ -876,7 +885,8 @@ impl CloneArgs {
     }
 }
 
-/// Parse `-c <key>=<value>` entries, refusing a missing `=` or an empty key.
+/// Parse `-c <key>=<value>` entries, refusing a missing `=` or an invalid
+/// `<section>[.<subsection>].<variable>` configuration key.
 fn parse_clone_config(entries: &[String]) -> Result<Vec<(String, String)>, CloneError> {
     entries
         .iter()
@@ -887,7 +897,7 @@ fn parse_clone_config(entries: &[String]) -> Result<Vec<(String, String)>, Clone
                     .ok_or_else(|| CloneError::InvalidConfigEntry {
                         entry: entry.clone(),
                     })?;
-            if key.trim().is_empty() {
+            if key.trim().is_empty() || ConfigKeyIdentity::parse(key).is_err() {
                 return Err(CloneError::InvalidConfigEntry {
                     entry: entry.clone(),
                 });
@@ -895,6 +905,66 @@ fn parse_clone_config(entries: &[String]) -> Result<Vec<(String, String)>, Clone
             Ok((key.to_string(), value.to_string()))
         })
         .collect()
+}
+
+/// Persist mirror config entries (`remote.<name>.url`, `.mirror`), the default
+/// `remote.<name>.fetch` mapping, and explicit `-c` overrides into the newly
+/// initialized repository config, propagating any storage write failure
+/// immediately before fetching.
+async fn persist_clone_config_entries<FSet, FutSet, FAdd, FutAdd>(
+    mirror_url: Option<&str>,
+    remote_name: &str,
+    default_fetch_spec: Option<&str>,
+    config_overrides: &[(String, String)],
+    mut set_config: FSet,
+    mut add_config: FAdd,
+) -> Result<(), CloneError>
+where
+    FSet: FnMut(String, String) -> FutSet,
+    FutSet: std::future::Future<Output = anyhow::Result<()>>,
+    FAdd: FnMut(String, String) -> FutAdd,
+    FutAdd: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let remote_fetch_key = format!("remote.{remote_name}.fetch");
+    if let Some(url) = mirror_url {
+        let url_key = format!("remote.{remote_name}.url");
+        set_config(url_key.clone(), url.to_string())
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to write config '{url_key}': {error}"),
+            })?;
+    }
+    if let Some(spec) = default_fetch_spec {
+        add_config(remote_fetch_key.clone(), spec.to_string())
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to write config '{remote_fetch_key}': {error}"),
+            })?;
+    }
+    if mirror_url.is_some() {
+        let mirror_key = format!("remote.{remote_name}.mirror");
+        set_config(mirror_key.clone(), "true".to_string())
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to write config '{mirror_key}': {error}"),
+            })?;
+    }
+
+    // `-c <key>=<value>`: record every entry in the new repository's config in
+    // command-line order (Git writes the same values into the clone).
+    for (key, value) in config_overrides {
+        if key.eq_ignore_ascii_case(&remote_fetch_key) && default_fetch_spec == Some(value.as_str())
+        {
+            continue;
+        }
+        add_config(key.clone(), value.clone())
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to write config '{key}': {error}"),
+            })?;
+    }
+
+    Ok(())
 }
 
 /// Start point selected by `-b`/`--branch` (or default remote HEAD) during
@@ -934,36 +1004,20 @@ fn clone_fetch_branch(
     discovery: &DiscoveryResult,
     single_branch: bool,
 ) -> Option<String> {
-    if let Some(revision) = args.revision.as_deref() {
-        // Fetch exactly the requested ref. A tag (or any non-head ref) needs an
-        // explicit destination; the revision clone deletes the persisted row
-        // again right after the checkout.
-        if revision.starts_with("refs/heads/") {
-            return Some(revision.to_string());
-        }
-        // Tag destinations are rejected by the fetch refspec validator, so map
-        // the tag onto a temporary remote-tracking destination; the revision
-        // clone deletes that ref right after the checkout.
-        let remote = args.origin.clone().unwrap_or_else(|| "origin".to_string());
-        return Some(format!("{revision}:refs/remotes/{remote}/_revision"));
-    }
-    if let Some(branch) = args.branch.clone() {
-        if !args.mirror
-            && matches!(
-                resolve_clone_branch_arg(discovery, &branch),
-                Some(CloneStartPoint::Tag(_))
-            )
-        {
-            return if single_branch {
-                Some(format!("+refs/tags/{branch}:refs/tags/{branch}"))
-            } else {
-                None
-            };
-        }
-        return Some(branch);
+    if args.mirror || args.revision.is_some() {
+        return None;
     }
     if !single_branch {
         return None;
+    }
+    if let Some(branch) = args.branch.clone() {
+        if matches!(
+            resolve_clone_branch_arg(discovery, &branch),
+            Some(CloneStartPoint::Tag(_))
+        ) {
+            return Some(format!("+refs/tags/{branch}:refs/tags/{branch}"));
+        }
+        return Some(branch);
     }
     let remote_head = discovery
         .refs
@@ -977,6 +1031,89 @@ fn clone_fetch_branch(
         .cloned()
         .collect::<Vec<_>>();
     fetch::resolve_remote_default_branch(&discovery.capabilities, &ref_heads, remote_head.as_ref())
+}
+
+/// Resolve `--revision=<rev>` against advertised remote refs or a full commit
+/// OID (CFP-08 / DEFER-CL-06), returning the commit OID to check out as a
+/// detached HEAD.
+fn resolve_clone_revision(
+    revision: &str,
+    remote_client: &fetch::RemoteClient,
+    discovery: &DiscoveryResult,
+) -> Result<git_internal::hash::ObjectHash, CloneError> {
+    if let Some(reference) = discovery
+        .refs
+        .iter()
+        .find(|reference| reference._ref == revision && !reference._ref.ends_with("^{}"))
+    {
+        let peeled_ref = format!("{revision}^{{}}");
+        let target_hex = discovery
+            .refs
+            .iter()
+            .find(|candidate| candidate._ref == peeled_ref)
+            .map(|candidate| candidate._hash.as_str())
+            .unwrap_or(reference._hash.as_str());
+        let oid =
+            crate::internal::object_format::parse_hex_for_kind(discovery.hash_kind, target_hex)
+                .map_err(|_| CloneError::RevisionNotFound {
+                    revision: revision.to_string(),
+                })?;
+        if reference._ref.starts_with("refs/tags/")
+            && let fetch::RemoteClient::Local(client) = remote_client
+            && let Some(peeled) = client.resolve_commit_oid(&oid, discovery.hash_kind)
+        {
+            return Ok(peeled);
+        }
+        return Ok(oid);
+    }
+
+    if let Ok(oid) =
+        crate::internal::object_format::parse_hex_for_kind(discovery.hash_kind, revision)
+    {
+        if let Some(reference) = discovery.refs.iter().find(|reference| {
+            !reference._ref.ends_with("^{}") && reference._hash.eq_ignore_ascii_case(revision)
+        }) {
+            let peeled_ref = format!("{}^{{}}", reference._ref);
+            if let Some(peeled) = discovery
+                .refs
+                .iter()
+                .find(|candidate| candidate._ref == peeled_ref)
+                .and_then(|candidate| {
+                    crate::internal::object_format::parse_hex_for_kind(
+                        discovery.hash_kind,
+                        &candidate._hash,
+                    )
+                    .ok()
+                })
+            {
+                return Ok(peeled);
+            }
+            if let fetch::RemoteClient::Local(client) = remote_client
+                && let Some(peeled) = client.resolve_commit_oid(&oid, discovery.hash_kind)
+            {
+                return Ok(peeled);
+            }
+            return Ok(oid);
+        }
+        if let fetch::RemoteClient::Local(client) = remote_client {
+            if let Some(commit_oid) = client.resolve_commit_oid(&oid, discovery.hash_kind) {
+                return Ok(commit_oid);
+            }
+        } else if discovery.capabilities.iter().any(|cap| {
+            matches!(
+                cap.as_str(),
+                "allow-tip-sha1-in-want"
+                    | "allow-reachable-sha1-in-want"
+                    | "allow-any-sha1-in-want"
+            )
+        }) {
+            return Ok(oid);
+        }
+    }
+
+    Err(CloneError::RevisionNotFound {
+        revision: revision.to_string(),
+    })
 }
 
 fn clone_should_reject_shallow(
@@ -1127,7 +1264,7 @@ pub enum CloneError {
     SeparateGitDirWithBare,
     #[error("failed to move repository metadata for --separate-git-dir: {message}")]
     SeparateGitDirFailed { message: String },
-    #[error("remote revision '{revision}' was not advertised by the source repository")]
+    #[error("remote revision '{revision}' not found")]
     RevisionNotFound { revision: String },
     #[error("invalid configuration entry '{entry}': expected <key>=<value>")]
     InvalidConfigEntry { entry: String },
@@ -1270,11 +1407,13 @@ impl From<CloneError> for CliError {
             ))
             .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
             .with_hint("pass `-c <key>=<value>`; the key must not be empty"),
-            CloneError::RevisionNotFound { ref revision } => CliError::command_usage(format!(
-                "remote revision '{revision}' was not advertised by the source repository"
+            CloneError::RevisionNotFound { ref revision } => CliError::fatal(format!(
+                "remote revision '{revision}' not found"
             ))
             .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidTarget)
-            .with_hint("pass a ref the remote advertises (for example refs/heads/main or refs/tags/v1)"),
+            .with_hint(
+                "pass a ref or commit OID present in the remote (for example refs/heads/main, refs/tags/v1, or a full commit OID)",
+            ),
             CloneError::SeparateGitDirWithBare => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("drop either `--bare`/`--mirror` or `--separate-git-dir`"),
@@ -2290,8 +2429,11 @@ async fn execute_clone_inner(
         }
     }
 
-    // Inspect a local Git source's `.git/shallow` before creating the dest so
-    // `--reject-shallow` and corrupt metadata leave no partial clone behind.
+    // Inspect a local Git/Libra source's shallow metadata before creating the
+    // dest so `--reject-shallow` and corrupt metadata leave no partial clone behind.
+    if !discovery.shallow_boundaries.is_empty() && args.reject_shallow {
+        return Err((CloneError::RejectShallow, None));
+    }
     match inspect_local_git_shallow(&remote_client) {
         Ok(set) if !set.oids().is_empty() && args.reject_shallow => {
             return Err((CloneError::RejectShallow, None));
@@ -2299,6 +2441,16 @@ async fn execute_clone_inner(
         Err(source) => return Err((CloneError::SourceShallow { source }, None)),
         _ => {}
     }
+
+    // Validate `--revision=<ref-or-oid>` before creating the destination
+    // directory so a missing revision fails cleanly with no leftover directory.
+    let resolved_revision_oid = match args.revision.as_deref() {
+        Some(revision) => match resolve_clone_revision(revision, &remote_client, &discovery) {
+            Ok(oid) => Some(oid),
+            Err(error) => return Err((error, None)),
+        },
+        None => None,
+    };
 
     // --- Step 3: Destination pre-checks ---
     if metadata_root.exists() && contains_initialized_repo(&metadata_root) {
@@ -2364,6 +2516,7 @@ async fn execute_clone_inner(
         original_dir,
         output,
         object_filter,
+        resolved_revision_oid,
     )
     .await
     .map_err(|error| {
@@ -2533,6 +2686,7 @@ async fn clone_into_destination(
     original_dir: &Path,
     output: &OutputConfig,
     object_filter: Option<ObjectFilter>,
+    resolved_revision_oid: Option<git_internal::hash::ObjectHash>,
 ) -> Result<CloneOutput, CloneError> {
     // `--separate-git-dir` is resolved against the caller's directory; the
     // metadata move itself happens after the initial checkout below.
@@ -2592,11 +2746,78 @@ async fn clone_into_destination(
     .await
     .map_err(|source| CloneError::InitializeRepository { source })?;
 
-    // `-c <key>=<value>`: record every entry in the new repository's config in
-    // command-line order (Git writes the same values into the clone).
-    for (key, value) in &parse_clone_config(&args.config)? {
-        let _ = ConfigKv::add(key, value, false).await;
-    }
+    // Resolve remote name and default fetch refspec BEFORE applying `-c`
+    // overrides so `-c remote.<name>.fetch=<refspec>` appends onto the clone's
+    // default fetch mapping and takes effect during the initial clone fetch
+    // (Git `builtin/clone.c` ordering, CFP-15).
+    let config_overrides = parse_clone_config(&args.config)?;
+    // `--origin` wins over `-c clone.defaultRemoteName`, which wins over the
+    // global default and finally `origin` (Git's `clone.defaultRemoteName`).
+    let remote_name = if let Some(origin) = args.origin.clone() {
+        origin
+    } else if let Some(name) = config_overrides
+        .iter()
+        .find_map(|(key, value)| (key == "clone.defaultRemoteName").then(|| value.clone()))
+    {
+        name
+    } else {
+        crate::internal::config::read_cascaded_config_value(
+            clone_config_local_target(),
+            "clone.defaultRemoteName",
+        )
+        .await
+        .ok()
+        .flatten()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "origin".to_string())
+    };
+    let remote_config = RemoteConfig {
+        name: remote_name.clone(),
+        url: remote_url.to_string(),
+    };
+    // `--depth` / `--shallow-*` imply `--single-branch` unless
+    // `--no-single-branch` (git `builtin/clone.c:1025-1028`). Resolve HEAD's
+    // branch so a flag-less `--single-branch` still writes one refspec.
+    let single_branch = args.effective_single_branch() || args.revision.is_some();
+    let detached_head_oid =
+        if !args.mirror && args.single_branch && args.branch.is_none() && args.revision.is_none() {
+            source_detached_head_oid(discovery)
+        } else {
+            None
+        };
+    let detached_source = detached_head_oid.is_some();
+    let fetch_branch = clone_fetch_branch(args, discovery, single_branch);
+
+    let default_fetch_spec: Option<String> = if args.mirror {
+        Some(crate::internal::protocol::mega2_traces::mirror_fetch_refspec(remote_url).to_string())
+    } else if args.revision.is_some() || detached_source {
+        None
+    } else if !single_branch {
+        Some(format!("+refs/heads/*:refs/remotes/{remote_name}/*"))
+    } else if let Some(branch) = args.branch.as_deref() {
+        match resolve_clone_branch_arg(discovery, branch) {
+            Some(CloneStartPoint::Tag(tag_name)) => {
+                Some(format!("+refs/tags/{tag_name}:refs/tags/{tag_name}"))
+            }
+            Some(CloneStartPoint::Branch(branch_name)) => Some(format!(
+                "+refs/heads/{branch_name}:refs/remotes/{remote_name}/{branch_name}"
+            )),
+            _ => None,
+        }
+    } else {
+        fetch_branch.as_deref().map(|branch_name| {
+            format!("+refs/heads/{branch_name}:refs/remotes/{remote_name}/{branch_name}")
+        })
+    };
+    persist_clone_config_entries(
+        args.mirror.then_some(remote_config.url.as_str()),
+        &remote_name,
+        default_fetch_spec.as_deref(),
+        &config_overrides,
+        |key, value| async move { ConfigKv::set(&key, &value, false).await },
+        |key, value| async move { ConfigKv::add(&key, &value, false).await },
+    )
+    .await?;
 
     // `--bundle-uri=<uri>` (CLN-05 / CLN-06 / CLN-07 / ADR-CLN-05..07): apply
     // a local/file:// bundle or bundle list after init and before fetching from
@@ -2677,45 +2898,9 @@ async fn clone_into_destination(
     let child_output = output.child_output_config();
     let child_output =
         fetch::apply_no_progress(&child_output, args.no_progress).unwrap_or(child_output);
-    // `-o`/`--origin` names the remote (and its tracking refs); defaults to
-    // `origin`. `setup_repository` threads `remote_config.name` through the
-    // `refs/remotes/<name>/*` refs, `branch.<b>.remote`, and `remote.<name>.url`.
-    let config_overrides = parse_clone_config(&args.config)?;
-    // `--origin` wins over `-c clone.defaultRemoteName`, which wins over the
-    // global default and finally `origin` (Git's `clone.defaultRemoteName`).
-    let remote_name = if let Some(origin) = args.origin.clone() {
-        origin
-    } else if let Some(name) = config_overrides
-        .iter()
-        .find_map(|(key, value)| (key == "clone.defaultRemoteName").then(|| value.clone()))
-    {
-        name
-    } else {
-        crate::internal::config::read_cascaded_config_value(
-            clone_config_local_target(),
-            "clone.defaultRemoteName",
-        )
-        .await
-        .ok()
-        .flatten()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "origin".to_string())
-    };
-    let remote_config = RemoteConfig {
-        name: remote_name.clone(),
-        url: remote_url.to_string(),
-    };
-    // Capture the fetch result so the clone can report transfer counts
-    // (`objects_fetched`/`bytes_received`) in its structured output. `dry_run`
-    // and `force` are always false for a clone into a fresh repository.
-    // `--depth` / `--shallow-*` imply `--single-branch` unless
-    // `--no-single-branch` (git `builtin/clone.c:1025-1028`). Resolve HEAD's
-    // branch so a flag-less `--single-branch` still writes one refspec.
-    let single_branch = args.effective_single_branch() || args.revision.is_some();
-    let fetch_branch = clone_fetch_branch(args, discovery, single_branch);
-    // A plain local Git path ignores `--depth` (git local-clone). `file://`
-    // and `--no-local` keep the transport depth.
-    let local_clone = uses_local_clone_semantics(args, remote_client);
+    // A plain local Git or Libra path ignores `--depth` (git local-clone).
+    // `file://`, `--no-local`, and shallow sources keep transport depth.
+    let local_clone = uses_local_clone_semantics(args, remote_client, discovery);
     // `git clone` fetches ALL tags by default; `--no-tags` skips them and records
     // `remote.<name>.tagOpt=--no-tags` so later fetches also skip tags.
     // Single-branch transport clones follow only tags pointing into the fetched
@@ -2741,21 +2926,6 @@ async fn clone_into_destination(
     } else {
         object_filter
     };
-    if args.mirror {
-        let _ = ConfigKv::set(
-            &format!("remote.{remote_name}.url"),
-            &remote_config.url,
-            false,
-        )
-        .await;
-        let _ = ConfigKv::add(
-            &format!("remote.{remote_name}.fetch"),
-            crate::internal::protocol::mega2_traces::mirror_fetch_refspec(remote_url),
-            false,
-        )
-        .await;
-        let _ = ConfigKv::set(&format!("remote.{remote_name}.mirror"), "true", false).await;
-    }
     // A remote that does not advertise the `filter` capability cannot be
     // partially cloned: fall back to a full clone (Git warns and does the same)
     // instead of promising a promisor remote that cannot serve missing objects.
@@ -2820,11 +2990,52 @@ async fn clone_into_destination(
                 })?;
         }
         fetch::FetchRepositoryResult::borrowed(remote_name.clone(), remote_url.to_string())
+    } else if let Some(revision_oid) = resolved_revision_oid {
+        fetch::fetch_revision_oid_for_clone(
+            remote_config.clone(),
+            revision_oid.to_string(),
+            fetch_depth,
+            !args.deps_of.is_empty(),
+            &child_output,
+            object_filter.clone(),
+            bundle_verification.as_ref(),
+        )
+        .await
+        .map_err(|source| CloneError::FetchFailed { source })?
+    } else if detached_source {
+        // Fetch only the source's detached HEAD without creating any
+        // `refs/remotes/<name>/*` tracking refs (CFP-16).
+        fetch::fetch_repository_with_result(
+            remote_config.clone(),
+            None,
+            false,
+            fetch_depth,
+            false,
+            Some(clone_tag_mode),
+            false,
+            false,
+            false,
+            !args.deps_of.is_empty(),
+            &child_output,
+            false,
+            Some(""),
+            &[],
+            false,
+            object_filter.clone(),
+            bundle_verification.as_ref(),
+        )
+        .await
+        .map_err(|source| CloneError::FetchFailed { source })?
     } else {
+        // `remote.<name>.fetch` already contains the clone's default mapping
+        // (including `+refs/*:refs/*` for `--mirror` or the single-branch spec
+        // for `--single-branch`) followed by any `-c remote.<name>.fetch=...`
+        // overrides, so passing `branch = None, single_branch = false` expands
+        // all configured refspecs in one fetch (CFP-12 / CFP-15).
         let mut primary = fetch::fetch_repository_with_result(
             remote_config.clone(),
-            fetch_branch.clone(),
-            single_branch,
+            None,
+            false,
             fetch_depth,
             false,
             Some(clone_tag_mode),
@@ -2901,29 +3112,9 @@ async fn clone_into_destination(
     // landed inside — release the pack's `.keep` pin now.
     fetch_result.release_pack_pin();
 
-    // A detached source HEAD cloned with `--single-branch` (and no `--branch`)
-    // reproduces that detached HEAD: no local branch and no remote-tracking
-    // branch is invented for it.
-    let detached_source = args.single_branch && args.branch.is_none() && args.revision.is_none();
-    let detached_head_oid = if detached_source {
-        source_detached_head_oid(discovery)
-    } else {
-        None
-    };
-    let detached_source = detached_source && detached_head_oid.is_some();
     let detached_target: Option<(git_internal::hash::ObjectHash, Option<String>)> =
-        if let Some(revision) = &args.revision {
-            let oid = discovery
-                .refs
-                .iter()
-                .find(|reference| reference._ref == *revision)
-                .and_then(|reference| {
-                    crate::internal::object_format::parse_repo_oid(&reference._hash).ok()
-                })
-                .ok_or_else(|| CloneError::RevisionNotFound {
-                    revision: revision.clone(),
-                })?;
-            Some((oid, Some(revision.clone())))
+        if let Some(oid) = resolved_revision_oid {
+            Some((oid, args.revision.clone()))
         } else if detached_source {
             detached_head_oid.map(|oid| (oid, None))
         } else {
@@ -2932,26 +3123,20 @@ async fn clone_into_destination(
 
     // `--revision` (and the detached-source form): check out exactly that
     // commit as a detached HEAD. No local branch, tag or remote-tracking ref is
-    // created, and `remote.<name>.fetch` is never written.
+    // created, and `remote.<name>.fetch` is never written (CFP-08 / CFP-16).
     if let Some((oid, revision_label)) = detached_target {
+        let oid = match revision_label.as_deref() {
+            Some(label) => peel_tag_to_commit_oid(&oid.to_string(), label)?,
+            None => oid,
+        };
         // Record the remote URL so a later `libra fetch` still finds it; no
-        // `remote.<name>.fetch` refspec is written for a detached clone.
-        let _ = ConfigKv::set(&format!("remote.{remote_name}.url"), remote_url, false).await;
-        // The clone tracks no branch, so a later fetch must not invent a
-        // remote-tracking branch: the recorded refspec names a source ref that
-        // no repository advertises (a ref whose name is a commit id).
-        // The clone tracks no branch, so a later fetch records the remote's
-        // branches under a private namespace instead of inventing
-        // `refs/remotes/<name>/<branch>`.
-        if revision_label.is_none() {
-            let no_branch_spec = format!("+refs/heads/*:refs/remotes/{remote_name}/_detached/*");
-            let _ = ConfigKv::add(
-                &format!("remote.{remote_name}.fetch"),
-                &no_branch_spec,
-                false,
-            )
-            .await;
-        }
+        // `remote.<name>.fetch` refspec is written for a detached or revision clone.
+        let url_key = format!("remote.{remote_name}.url");
+        ConfigKv::set(&url_key, remote_url, false)
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to write config '{url_key}': {error}"),
+            })?;
         Head::update(Head::Detached(oid), None).await;
         if !args.bare && !args.no_checkout {
             crate::command::switch::restore_to_commit(oid, output)
@@ -3040,7 +3225,7 @@ async fn clone_into_destination(
         CloneStartPoint::Default
     };
     let setup_result = if args.mirror {
-        setup_mirror_repository(&remote_config, discovery).await?
+        setup_mirror_repository(&remote_config, discovery, args.branch.as_deref()).await?
     } else {
         setup_repository(
             remote_config.clone(),
@@ -3151,6 +3336,7 @@ async fn clone_into_destination(
     // `--separate-git-dir` relocation, so the destination objects still live in
     // the worktree.
     if !args.no_local
+        && fetch_depth.is_none()
         && remote_spec_is_plain_local_path(&args.remote_repo)
         && let fetch::RemoteClient::Local(client) = remote_client
         && client.is_libra_source()
@@ -3229,6 +3415,7 @@ pub(crate) struct SetupResult {
 async fn setup_mirror_repository(
     remote_config: &RemoteConfig,
     discovery: &DiscoveryResult,
+    requested_branch: Option<&str>,
 ) -> Result<SetupResult, CloneError> {
     let _ = ConfigKv::set(
         &format!("remote.{}.url", remote_config.name),
@@ -3254,31 +3441,34 @@ async fn setup_mirror_repository(
         remote_head.as_ref(),
     );
 
-    let head = match (remote_head.as_ref(), default_branch) {
-        (Some(advertised), Some(name))
-            if ref_heads.iter().any(|reference| {
-                reference._ref == format!("refs/heads/{name}")
-                    && reference._hash == advertised._hash
-            }) =>
-        {
-            Head::Branch(name)
-        }
-        (Some(advertised), _) => {
-            let oid = crate::internal::object_format::parse_repo_oid(&advertised._hash).map_err(
-                |error| CloneError::SetupFailed {
-                    message: format!(
-                        "mirror HEAD '{}' is not a valid object id: {error}",
-                        advertised._hash
-                    ),
-                },
-            )?;
-            Head::Detached(oid)
-        }
-        _ => {
-            return Ok(SetupResult {
-                branch_name: None,
-                detached_head: false,
-            });
+    let head = if let Some(branch) = requested_branch {
+        Head::Branch(branch.to_string())
+    } else {
+        match (remote_head.as_ref(), default_branch) {
+            (Some(advertised), Some(name))
+                if ref_heads.iter().any(|reference| {
+                    reference._ref == format!("refs/heads/{name}")
+                        && reference._hash == advertised._hash
+                }) =>
+            {
+                Head::Branch(name)
+            }
+            (Some(advertised), _) => {
+                let oid = crate::internal::object_format::parse_repo_oid(&advertised._hash)
+                    .map_err(|error| CloneError::SetupFailed {
+                        message: format!(
+                            "mirror HEAD '{}' is not a valid object id: {error}",
+                            advertised._hash
+                        ),
+                    })?;
+                Head::Detached(oid)
+            }
+            _ => {
+                return Ok(SetupResult {
+                    branch_name: None,
+                    detached_head: false,
+                });
+            }
         }
     };
     let detached_head = matches!(head, Head::Detached(_));
@@ -3530,19 +3720,19 @@ pub(crate) async fn setup_repository(
                     None
                 };
                 if let Some(spec) = spec {
-                    ConfigKv::add_with_store(
-                        &*config_store,
-                        &format!("remote.{}.fetch", remote_config.name),
-                        &spec,
-                        false,
-                    )
-                    .await
-                    .map_err(|error| CloneError::SetupFailed {
-                        message: format!(
-                            "failed to persist remote.{}.fetch: {error}",
-                            remote_config.name
-                        ),
-                    })?;
+                    let fetch_key = format!("remote.{}.fetch", remote_config.name);
+                    let existing = ConfigKv::get_all_with_store(&*config_store, &fetch_key)
+                        .await
+                        .map_err(|error| CloneError::SetupFailed {
+                            message: format!("failed to inspect {fetch_key}: {error}"),
+                        })?;
+                    if !existing.iter().any(|entry| entry.value == spec) {
+                        ConfigKv::add_with_store(&*config_store, &fetch_key, &spec, false)
+                            .await
+                            .map_err(|error| CloneError::SetupFailed {
+                                message: format!("failed to persist {fetch_key}: {error}"),
+                            })?;
+                    }
                 }
                 drop(git_store);
                 drop(config_store);
@@ -3710,13 +3900,15 @@ pub(crate) async fn setup_repository(
                     None
                 };
                 if let Some(spec) = spec {
-                    let _ = ConfigKv::add_with_store(
-                        &*config_store,
-                        &format!("remote.{}.fetch", remote_config.name),
-                        &spec,
-                        false,
-                    )
-                    .await;
+                    let fetch_key = format!("remote.{}.fetch", remote_config.name);
+                    let already_present = ConfigKv::get_all_with_store(&*config_store, &fetch_key)
+                        .await
+                        .map(|entries| entries.iter().any(|entry| entry.value == spec))
+                        .unwrap_or(false);
+                    if !already_present {
+                        let _ = ConfigKv::add_with_store(&*config_store, &fetch_key, &spec, false)
+                            .await;
+                    }
                 }
                 drop(git_store);
                 drop(config_store);
@@ -3808,14 +4000,18 @@ pub(crate) async fn setup_repository(
                                 None
                             };
                             if let Some(spec) = spec {
-                                ConfigKv::add_with_conn(
-                                    txn,
-                                    &format!("remote.{}.fetch", remote_config.name),
-                                    &spec,
-                                    false,
-                                )
-                                .await
-                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                                let fetch_key = format!("remote.{}.fetch", remote_config.name);
+                                let existing =
+                                    ConfigKv::get_all_with_conn(txn, &fetch_key).await.map_err(
+                                        |error| sea_orm::DbErr::Custom(error.to_string()),
+                                    )?;
+                                if !existing.iter().any(|entry| entry.value == spec) {
+                                    ConfigKv::add_with_conn(txn, &fetch_key, &spec, false)
+                                        .await
+                                        .map_err(|error| {
+                                            sea_orm::DbErr::Custom(error.to_string())
+                                        })?;
+                                }
                             }
                             Ok(())
                         })
@@ -3956,13 +4152,15 @@ pub(crate) async fn setup_repository(
                                 None
                             };
                             if let Some(spec) = spec {
-                                let _ = ConfigKv::add_with_conn(
-                                    txn,
-                                    &format!("remote.{}.fetch", remote_config.name),
-                                    &spec,
-                                    false,
-                                )
-                                .await;
+                                let fetch_key = format!("remote.{}.fetch", remote_config.name);
+                                let already_present = ConfigKv::get_all_with_conn(txn, &fetch_key)
+                                    .await
+                                    .map(|entries| entries.iter().any(|entry| entry.value == spec))
+                                    .unwrap_or(false);
+                                if !already_present {
+                                    let _ = ConfigKv::add_with_conn(txn, &fetch_key, &spec, false)
+                                        .await;
+                                }
                             }
                             Ok(())
                         })
@@ -4721,5 +4919,132 @@ mod tests {
             reason: "unsupported remote scheme 'ftp'".to_string(),
         });
         assert_eq!(url_err.stable_code(), StableErrorCode::CliInvalidTarget);
+    }
+
+    #[tokio::test]
+    async fn persist_clone_config_entries_propagates_write_errors() {
+        let overrides = vec![
+            (
+                "remote.origin.fetch".to_string(),
+                "+refs/grab/*:refs/grab/*".to_string(),
+            ),
+            ("core.foo".to_string(), "bar".to_string()),
+        ];
+
+        // Failure writing the default remote.<name>.fetch mapping aborts before any -c override.
+        let mut written = Vec::new();
+        let err = persist_clone_config_entries(
+            None,
+            "origin",
+            Some("+refs/heads/*:refs/remotes/origin/*"),
+            &overrides,
+            |_key, _value| async { Ok(()) },
+            |key, value| {
+                written.push((key, value));
+                async { Err(anyhow::anyhow!("disk full")) }
+            },
+        )
+        .await
+        .expect_err("default fetch spec write error must propagate");
+        assert_eq!(written.len(), 1);
+        assert!(
+            matches!(err, CloneError::SetupFailed { ref message } if message.contains("failed to write config 'remote.origin.fetch'") && message.contains("disk full")),
+            "unexpected error: {err:?}"
+        );
+
+        // Failure writing mirror remote.<name>.url or remote.<name>.mirror propagates immediately.
+        let err = persist_clone_config_entries(
+            Some("https://example.invalid/repo.git"),
+            "origin",
+            Some("+refs/*:refs/*"),
+            &[],
+            |key, _value| async move {
+                if key == "remote.origin.url" {
+                    Err(anyhow::anyhow!("url write failed"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_key, _value| async { Ok(()) },
+        )
+        .await
+        .expect_err("mirror url write error must propagate");
+        assert!(
+            matches!(err, CloneError::SetupFailed { ref message } if message.contains("failed to write config 'remote.origin.url'")),
+            "unexpected error: {err:?}"
+        );
+
+        let err = persist_clone_config_entries(
+            Some("https://example.invalid/repo.git"),
+            "origin",
+            Some("+refs/*:refs/*"),
+            &[],
+            |key, _value| async move {
+                if key == "remote.origin.mirror" {
+                    Err(anyhow::anyhow!("mirror flag write failed"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_key, _value| async { Ok(()) },
+        )
+        .await
+        .expect_err("mirror flag write error must propagate");
+        assert!(
+            matches!(err, CloneError::SetupFailed { ref message } if message.contains("failed to write config 'remote.origin.mirror'")),
+            "unexpected error: {err:?}"
+        );
+
+        // Failure writing a -c override aborts before subsequent overrides are written.
+        let mut written = Vec::new();
+        let err = persist_clone_config_entries(
+            None,
+            "origin",
+            Some("+refs/heads/*:refs/remotes/origin/*"),
+            &overrides,
+            |_key, _value| async { Ok(()) },
+            |key, value| {
+                let fail = key == "remote.origin.fetch" && value == "+refs/grab/*:refs/grab/*";
+                written.push((key, value));
+                async move {
+                    if fail {
+                        Err(anyhow::anyhow!("readonly database"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await
+        .expect_err("-c override write error must propagate");
+        assert_eq!(
+            written.len(),
+            2,
+            "must stop immediately on the failing -c entry without writing later keys"
+        );
+        assert!(
+            matches!(err, CloneError::SetupFailed { ref message } if message.contains("failed to write config 'remote.origin.fetch'") && message.contains("readonly database")),
+            "unexpected error: {err:?}"
+        );
+
+        // Duplicate default fetch spec in -c is deduplicated cleanly.
+        let mut written = Vec::new();
+        persist_clone_config_entries(
+            None,
+            "origin",
+            Some("+refs/heads/*:refs/remotes/origin/*"),
+            &[(
+                "Remote.origin.Fetch".to_string(),
+                "+refs/heads/*:refs/remotes/origin/*".to_string(),
+            )],
+            |_key, _value| async { Ok(()) },
+            |key, value| {
+                written.push((key, value));
+                async { Ok(()) }
+            },
+        )
+        .await
+        .expect("deduplicated write must succeed");
+        assert_eq!(written.len(), 1);
     }
 }

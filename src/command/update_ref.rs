@@ -1,55 +1,39 @@
-//! `libra update-ref` — update, create, or delete `HEAD`, `refs/heads/*`,
-//! `refs/tags/*`, and `refs/remotes/*` safely, a focused subset of
-//! `git update-ref`. The ref read, branch policy/worktree guards,
-//! compare-and-swap check, write/delete, metadata cascade, and reflog entry all
-//! execute inside a single authoritative database write transaction on both
-//! SQLite and Redb so any failure leaves refs, metadata, and reflogs untouched.
-//!
-//! Supported targets:
-//! - `HEAD`: default dereference on attached HEAD (updates current branch,
-//!   writes both current-branch and worktree-scoped `HEAD` reflogs) and direct
-//!   CAS update on detached HEAD (writes worktree-scoped `HEAD` reflog).
-//!   `--no-deref HEAD`, `option no-deref` on `HEAD`, `-d`/`delete HEAD`, and
-//!   unborn `HEAD` creation are rejected with zero writes.
-//! - `refs/heads/<branch>`: local branch commit CRUD/CAS with `protect`/
-//!   `archive` and cross-worktree checkout guards.
-//! - `refs/remotes/<remote>/<branch>`: remote-tracking branch commit CRUD/CAS
-//!   (including slash-containing branch names and unconfigured remotes).
-//! - `refs/remotes/<remote>/HEAD`: direct detached commit OID CRUD/CAS;
-//!   seeded symbolic `Head::Branch` rows are rejected with zero writes
-//!   (use `libra symbolic-ref`).
-//! - `refs/tags/<tag>` (including `refs/tags/HEAD`): CRUD/CAS preserving the
-//!   original object id for existing valid commit, annotated tag, tree, or blob
-//!   objects while rejecting dangling, malformed, cyclic, over-deep, or
-//!   oversized tag objects/chains.
-//!
-//! Arbitrary namespaces (e.g. `refs/notes/*`), pseudo-refs (`ORIG_HEAD`,
-//! `CHERRY_PICK_HEAD`, ...), and `--stdin` `symref-*` commands remain rejected
-//! with zero writes.
+//! `libra update-ref` — update, create, verify, or delete Git references safely
+//! (including `HEAD`, `refs/heads/*`, `refs/tags/*`, `refs/remotes/*`, arbitrary
+//! `refs/*` namespaces, worktree-scoped pseudo-refs, and `--stdin` `symref-*`
+//! transactions). The ref read, branch policy/worktree guards, compare-and-swap
+//! check, write/delete, metadata cascade, and reflog entries all execute inside
+//! a single authoritative database write transaction on both SQLite and Redb so
+//! any failure leaves refs, metadata, and reflogs untouched.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use clap::Parser;
 use git_internal::{errors::GitError, hash::ObjectHash, internal::object::types::ObjectType};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionError};
 use serde::Serialize;
 
 use crate::{
     internal::{
-        head::Head,
-        metadata::{MetadataKv, MetadataScope},
-        model::reference,
         object_format::parse_repo_oid,
-        reflog::{Reflog, ReflogAction, ReflogContext},
-        tag::{self, MAX_TAG_OBJECT_BYTES, TagObjectValidationError},
-        worktree_scope::{WorktreeScope, request_db},
+        pseudo_ref::PseudoRef,
+        symbolic_ref::{
+            SymbolicRefNameKind, validate_symbolic_ref_name, validate_symbolic_ref_target,
+        },
+        tag::MAX_TAG_OBJECT_BYTES,
+        worktree_scope::WorktreeScope,
     },
     storage::{
         StorageBackendKind,
         git_store::{
             UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
             UpdateRefBatchRejection, UpdateRefBatchRequest, UpdateRefBatchTarget,
-            UpdateRefExpected, UpdateRefLogMeta,
+            UpdateRefCommandOutcome, UpdateRefExpected, UpdateRefLogMeta, UpdateRefNotesSync,
+            UpdateRefSymrefExpected,
         },
     },
     utils::{
@@ -63,21 +47,26 @@ const HEAD_REF_NAME: &str = "HEAD";
 const HEADS_PREFIX: &str = "refs/heads/";
 const REMOTES_PREFIX: &str = "refs/remotes/";
 const TAGS_PREFIX: &str = "refs/tags/";
+const NOTES_PREFIX: &str = "refs/notes/";
+const REPLACE_PREFIX: &str = "refs/replace/";
 
 /// `--help` examples (cross-cutting EXAMPLES contract, `_general.md`).
 pub const UPDATE_REF_EXAMPLES: &str = "\
 EXAMPLES:
     libra update-ref HEAD <newoid>                       Move HEAD (or attached branch)
+    libra update-ref --no-deref HEAD <newoid>            Detach HEAD directly at <newoid>
     libra update-ref refs/heads/main <newoid>            Point a branch at a commit
     libra update-ref refs/heads/main <newoid> <oldoid>   Compare-and-swap update
     libra update-ref refs/heads/topic <oid> 0000000...   Create only if absent
     libra update-ref refs/tags/v1.0 <oid>                Point a tag at an existing object
     libra update-ref refs/remotes/origin/main <newoid>   Update a remote-tracking branch
+    libra update-ref refs/odd/spot <oid>                 Update a custom refs/* namespace
+    libra update-ref CHERRY_PICK_HEAD <oid>              Update a worktree pseudo-ref
     libra update-ref -d refs/heads/old                   Delete a branch ref
     libra update-ref -d refs/heads/old <oldoid>          Delete only if it matches";
 
-/// Update, create, or delete `HEAD`, `refs/heads/*`, `refs/tags/*`, or
-/// `refs/remotes/*` with an optional compare-and-swap against its current value.
+/// Update, create, verify, or delete references with optional compare-and-swap
+/// and atomic `--stdin` transactions.
 #[derive(Parser, Debug)]
 #[command(after_help = UPDATE_REF_EXAMPLES)]
 pub struct UpdateRefArgs {
@@ -97,15 +86,14 @@ pub struct UpdateRefArgs {
     #[clap(short = 'z', long = "null")]
     pub nul_terminated: bool,
 
-    /// Read a batch of `update`/`create`/`delete`/`verify`/`option`/
+    /// Read a batch of `update`/`create`/`delete`/`verify`/`symref-*`/`option`/
     /// `start`/`prepare`/`commit`/`abort` commands from stdin (Git's
     /// `update-ref --stdin` transaction protocol).
     #[clap(long)]
     pub stdin: bool,
 
-    /// Accepted for Git parity on non-symbolic branch, tag, and remote-tracking
-    /// branch refs. Rejected on `HEAD` and symbolic remote HEADs (use
-    /// `symbolic-ref`).
+    /// Modify the ref directly instead of dereferencing symbolic references
+    /// (such as `HEAD` or `refs/remotes/<remote>/HEAD`).
     #[clap(long = "no-deref")]
     pub no_deref: bool,
 
@@ -115,8 +103,8 @@ pub struct UpdateRefArgs {
     #[clap(long = "create-reflog")]
     pub create_reflog: bool,
 
-    /// The ref to update, e.g. `HEAD`, `refs/heads/main`, `refs/tags/v1`, or
-    /// `refs/remotes/origin/main`.
+    /// The ref to update, e.g. `HEAD`, `refs/heads/main`, `refs/tags/v1`,
+    /// `refs/remotes/origin/main`, `refs/odd/spot`, or `ORIG_HEAD`.
     #[clap(value_name = "REF", required_unless_present = "stdin")]
     pub ref_name: Option<String>,
 
@@ -140,7 +128,7 @@ struct UpdateRefOutput {
     deleted: bool,
 }
 
-/// Parsed supported target reference for `update-ref`.
+/// Parsed target reference for `update-ref`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UpdateRefTarget {
     LocalBranch { name: String },
@@ -148,6 +136,9 @@ enum UpdateRefTarget {
     RemoteBranch { remote: String, name: String },
     Tag { name: String },
     Head,
+    Generic { name: String },
+    PseudoRef { name: String },
+    RootSymref { name: String },
 }
 
 impl UpdateRefTarget {
@@ -158,6 +149,9 @@ impl UpdateRefTarget {
             Self::RemoteBranch { remote, name } => format!("{REMOTES_PREFIX}{remote}/{name}"),
             Self::Tag { name } => format!("{TAGS_PREFIX}{name}"),
             Self::Head => HEAD_REF_NAME.to_string(),
+            Self::Generic { name } | Self::PseudoRef { name } | Self::RootSymref { name } => {
+                name.clone()
+            }
         }
     }
 
@@ -173,29 +167,9 @@ impl UpdateRefTarget {
             },
             Self::Tag { name } => UpdateRefBatchTarget::Tag { name: name.clone() },
             Self::Head => UpdateRefBatchTarget::Head,
-        }
-    }
-}
-
-/// Canonical underlying ref identity inside a single transaction, used to
-/// detect `HEAD` ↔ current-branch aliases before any write (issues/541 URH-02).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum CanonicalRef {
-    LocalBranch(String),
-    DetachedHead,
-    RemoteHead(String),
-    RemoteBranch(String, String),
-    Tag(String),
-}
-
-impl CanonicalRef {
-    fn display_name(&self) -> String {
-        match self {
-            Self::LocalBranch(name) => format!("{HEADS_PREFIX}{name}"),
-            Self::DetachedHead => HEAD_REF_NAME.to_string(),
-            Self::RemoteHead(remote) => format!("{REMOTES_PREFIX}{remote}/HEAD"),
-            Self::RemoteBranch(remote, name) => format!("{REMOTES_PREFIX}{remote}/{name}"),
-            Self::Tag(name) => format!("{TAGS_PREFIX}{name}"),
+            Self::Generic { name } => UpdateRefBatchTarget::Generic { name: name.clone() },
+            Self::PseudoRef { name } => UpdateRefBatchTarget::PseudoRef { name: name.clone() },
+            Self::RootSymref { name } => UpdateRefBatchTarget::RootSymref { name: name.clone() },
         }
     }
 }
@@ -302,6 +276,11 @@ fn rejection_to_tx_error(rejection: UpdateRefBatchRejection) -> UpdateRefTxError
         } => UpdateRefTxError::Storage(format!(
             "cannot create reference '{ref_name}': '{conflicting}' exists"
         )),
+        UpdateRefBatchRejection::NotesConflict {
+            notes_ref, object, ..
+        } => UpdateRefTxError::Storage(format!(
+            "notes synchronization conflict for '{notes_ref}' on object '{object}'"
+        )),
         UpdateRefBatchRejection::Storage(detail) => UpdateRefTxError::Storage(detail),
     }
 }
@@ -349,6 +328,828 @@ fn map_tx_error(error: UpdateRefTxError) -> CliError {
     }
 }
 
+static REPLACE_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Extract `notes` table synchronization payloads for every `refs/notes/*`
+/// mutation in `commands` BEFORE opening any database write transaction so
+/// unreadable or corrupt notes trees fail cleanly without partially committing
+/// reference updates, and valid payloads commit inside the SAME SQLite/Redb
+/// transaction as the ref & reflog writes.
+fn prepare_batch_notes_sync(
+    commands: &[UpdateRefBatchCommand],
+) -> CliResult<Vec<UpdateRefNotesSync>> {
+    let mut syncs = Vec::new();
+    for cmd in commands {
+        if cmd.op.is_verify() || cmd.op.is_symref() {
+            continue;
+        }
+        let UpdateRefBatchTarget::Generic { name } = &cmd.target else {
+            continue;
+        };
+        if !name.starts_with(NOTES_PREFIX) {
+            continue;
+        }
+        let new_oid_opt = match &cmd.op {
+            UpdateRefBatchOp::Update { new_oid, .. } | UpdateRefBatchOp::Create { new_oid } => {
+                Some(parse_repo_oid(new_oid).map_err(|err| {
+                    map_tx_error(UpdateRefTxError::Storage(format!(
+                        "invalid notes ref OID '{new_oid}': {err}"
+                    )))
+                })?)
+            }
+            UpdateRefBatchOp::Delete { .. } => None,
+            _ => continue,
+        };
+        let entries = crate::internal::notes::extract_notes_map_from_ref_target(new_oid_opt)
+            .map_err(|err| {
+                map_tx_error(UpdateRefTxError::Storage(format!(
+                    "failed to read notes tree for '{name}': {err}"
+                )))
+            })?;
+        syncs.push(UpdateRefNotesSync::ReplaceAll {
+            notes_ref: name.clone(),
+            entries,
+        });
+    }
+    Ok(syncs)
+}
+
+enum StagedReplaceAction {
+    Write {
+        file_path: PathBuf,
+        stage_path: PathBuf,
+        prior_bytes: Option<Vec<u8>>,
+    },
+    Delete {
+        file_path: PathBuf,
+        prior_bytes: Vec<u8>,
+    },
+}
+
+fn validate_replace_dir_no_symlink(storage_dir: &Path) -> CliResult<PathBuf> {
+    let refs_dir = storage_dir.join("refs");
+    match std::fs::symlink_metadata(&refs_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(CliError::io(format!(
+                "refusing to follow symlinked refs directory '{}'",
+                refs_dir.display()
+            )));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(CliError::io(format!(
+                "refs path '{}' is not a directory",
+                refs_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(CliError::io(format!(
+                "failed to inspect refs directory '{}': {err}",
+                refs_dir.display()
+            )));
+        }
+    }
+
+    let replace_dir = refs_dir.join("replace");
+    match std::fs::symlink_metadata(&replace_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(CliError::io(format!(
+                "refusing to follow symlinked replace ref directory '{}'",
+                replace_dir.display()
+            )));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(CliError::io(format!(
+                "replace ref path '{}' is not a directory",
+                replace_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(CliError::io(format!(
+                "failed to inspect replace ref directory '{}': {err}",
+                replace_dir.display()
+            )));
+        }
+    }
+
+    Ok(replace_dir)
+}
+
+fn validate_replace_file_no_symlink(file_path: &Path) -> CliResult<()> {
+    match std::fs::symlink_metadata(file_path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(CliError::io(format!(
+            "refusing to follow symlinked replace ref '{}'",
+            file_path.display()
+        ))),
+        Ok(meta) if !meta.is_file() => Err(CliError::io(format!(
+            "replace ref path '{}' is not a regular file",
+            file_path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CliError::io(format!(
+            "failed to inspect replace ref '{}': {err}",
+            file_path.display()
+        ))),
+    }
+}
+
+/// Pre-staged `.libra/refs/replace/<oid>` filesystem updates prepared BEFORE
+/// committing the database ref transaction.
+///
+/// - Any symlinked `refs` / `refs/replace` / `<oid>` component, unwritable
+///   directory, or I/O failure is detected BEFORE any DB mutation occurs.
+/// - If the DB transaction rejects or fails, `Drop` deletes all staged temp
+///   files (and removes a newly created empty `refs/replace` directory).
+/// - After DB commit, `finalize` re-verifies no symlink was introduced and
+///   performs atomic same-directory `rename` / `remove_file`; if an extreme OS
+///   race causes an error, already-applied files are restored to their
+///   snapshots and the caller runs a CAS-guarded compensating DB rollback.
+struct PreStagedReplaceBatch {
+    storage_dir: Option<PathBuf>,
+    replace_dir: Option<PathBuf>,
+    created_replace_dir: bool,
+    actions: Vec<StagedReplaceAction>,
+    committed: bool,
+}
+
+impl PreStagedReplaceBatch {
+    fn prepare(commands: &[UpdateRefBatchCommand]) -> CliResult<Self> {
+        let mut batch = Self {
+            storage_dir: None,
+            replace_dir: None,
+            created_replace_dir: false,
+            actions: Vec::new(),
+            committed: false,
+        };
+
+        let mut replace_ops: Vec<(String, Option<String>)> = Vec::new();
+        for cmd in commands {
+            if cmd.op.is_verify() || cmd.op.is_symref() {
+                continue;
+            }
+            let UpdateRefBatchTarget::Generic { name } = &cmd.target else {
+                continue;
+            };
+            let Some(suffix) = name.strip_prefix(REPLACE_PREFIX) else {
+                continue;
+            };
+            if suffix.is_empty() || suffix.contains('/') || parse_repo_oid(suffix).is_err() {
+                continue;
+            }
+            let new_oid_opt = match &cmd.op {
+                UpdateRefBatchOp::Update { new_oid, .. } | UpdateRefBatchOp::Create { new_oid } => {
+                    Some(new_oid.clone())
+                }
+                UpdateRefBatchOp::Delete { .. } => None,
+                _ => continue,
+            };
+            replace_ops.push((suffix.to_string(), new_oid_opt));
+        }
+
+        if replace_ops.is_empty() {
+            return Ok(batch);
+        }
+
+        let storage_dir =
+            crate::internal::worktree_scope::request_storage_dir().map_err(|err| {
+                CliError::io(format!("failed to locate repository storage dir: {err}"))
+            })?;
+        let replace_dir = validate_replace_dir_no_symlink(&storage_dir)?;
+        let dir_existed = std::fs::symlink_metadata(&replace_dir).is_ok();
+        batch.storage_dir = Some(storage_dir.clone());
+        batch.replace_dir = Some(replace_dir.clone());
+
+        let mut dir_writability_probed = false;
+        let pid = std::process::id();
+
+        for (suffix, new_oid_opt) in replace_ops {
+            let file_path = replace_dir.join(&suffix);
+            validate_replace_file_no_symlink(&file_path)?;
+            match new_oid_opt {
+                Some(new_oid) => {
+                    if std::fs::symlink_metadata(&replace_dir).is_err() {
+                        let refs_dir = storage_dir.join("refs");
+                        if std::fs::symlink_metadata(&refs_dir).is_err() {
+                            std::fs::create_dir(&refs_dir).map_err(|err| {
+                                CliError::io(format!(
+                                    "failed to create refs directory '{}': {err}",
+                                    refs_dir.display()
+                                ))
+                            })?;
+                        }
+                        validate_replace_dir_no_symlink(&storage_dir)?;
+                        std::fs::create_dir(&replace_dir).map_err(|err| {
+                            CliError::io(format!(
+                                "failed to create replace ref directory '{}': {err}",
+                                replace_dir.display()
+                            ))
+                        })?;
+                        if !dir_existed {
+                            batch.created_replace_dir = true;
+                        }
+                    }
+                    let prior_bytes = match std::fs::read(&file_path) {
+                        Ok(bytes) => Some(bytes),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(err) => {
+                            return Err(CliError::io(format!(
+                                "failed to inspect existing replace ref '{}': {err}",
+                                file_path.display()
+                            )));
+                        }
+                    };
+                    let seq = REPLACE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let stage_path =
+                        replace_dir.join(format!(".update-ref-stage.{pid}.{seq}.{suffix}"));
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&stage_path)
+                        .map_err(|err| {
+                            CliError::io(format!(
+                                "failed to stage replace ref '{}': {err}",
+                                file_path.display()
+                            ))
+                        })?;
+                    let payload = format!("{new_oid}\n");
+                    if let Err(err) = file
+                        .write_all(payload.as_bytes())
+                        .and_then(|()| file.sync_all())
+                    {
+                        let _ = std::fs::remove_file(&stage_path);
+                        return Err(CliError::io(format!(
+                            "failed to write staged replace ref '{}': {err}",
+                            file_path.display()
+                        )));
+                    }
+                    drop(file);
+                    dir_writability_probed = true;
+                    batch.actions.push(StagedReplaceAction::Write {
+                        file_path,
+                        stage_path,
+                        prior_bytes,
+                    });
+                }
+                None => {
+                    let prior_bytes = match std::fs::read(&file_path) {
+                        Ok(bytes) => bytes,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            return Err(CliError::io(format!(
+                                "failed to inspect replace ref '{}' before delete: {err}",
+                                file_path.display()
+                            )));
+                        }
+                    };
+                    if !dir_writability_probed {
+                        let seq = REPLACE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let probe_path = replace_dir.join(format!(".update-ref-probe.{pid}.{seq}"));
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&probe_path)
+                            .map_err(|err| {
+                                CliError::io(format!(
+                                    "replace ref directory '{}' is not writable: {err}",
+                                    replace_dir.display()
+                                ))
+                            })?;
+                        let _ = std::fs::remove_file(&probe_path);
+                        dir_writability_probed = true;
+                    }
+                    batch.actions.push(StagedReplaceAction::Delete {
+                        file_path,
+                        prior_bytes,
+                    });
+                }
+            }
+        }
+
+        Ok(batch)
+    }
+
+    fn finalize(&mut self) -> Result<(), CliError> {
+        if let Some(storage_dir) = &self.storage_dir {
+            validate_replace_dir_no_symlink(storage_dir)?;
+        }
+        for (applied_count, action) in self.actions.iter().enumerate() {
+            let res = match action {
+                StagedReplaceAction::Write {
+                    file_path,
+                    stage_path,
+                    ..
+                } => validate_replace_file_no_symlink(file_path).and_then(|()| {
+                    std::fs::rename(stage_path, file_path).map_err(|err| {
+                        CliError::io(format!(
+                            "failed to publish replace ref '{}': {err}",
+                            file_path.display()
+                        ))
+                    })
+                }),
+                StagedReplaceAction::Delete { file_path, .. } => {
+                    validate_replace_file_no_symlink(file_path).and_then(|()| {
+                        match std::fs::remove_file(file_path) {
+                            Ok(()) => Ok(()),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(err) => Err(CliError::io(format!(
+                                "failed to remove replace ref '{}': {err}",
+                                file_path.display()
+                            ))),
+                        }
+                    })
+                }
+            };
+            if let Err(err) = res {
+                // Best-effort restore of every file already modified in this batch.
+                for prev in self.actions[..applied_count].iter().rev() {
+                    match prev {
+                        StagedReplaceAction::Write {
+                            file_path,
+                            prior_bytes,
+                            ..
+                        } => match prior_bytes {
+                            Some(bytes) => {
+                                let _ = crate::utils::atomic_write::write_atomic(
+                                    file_path, bytes, true,
+                                );
+                            }
+                            None => {
+                                let _ = std::fs::remove_file(file_path);
+                            }
+                        },
+                        StagedReplaceAction::Delete {
+                            file_path,
+                            prior_bytes,
+                        } => {
+                            let _ = crate::utils::atomic_write::write_atomic(
+                                file_path,
+                                prior_bytes,
+                                true,
+                            );
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PreStagedReplaceBatch {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for action in &self.actions {
+            if let StagedReplaceAction::Write { stage_path, .. } = action {
+                let _ = std::fs::remove_file(stage_path);
+            }
+        }
+        if self.created_replace_dir
+            && let Some(dir) = &self.replace_dir
+        {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+async fn read_scoped_head_symref_for_snapshot(
+    worktree_id: Option<&str>,
+) -> CliResult<Option<String>> {
+    let key = crate::storage::RefKey::LocalHead {
+        worktree_id: worktree_id.map(ToOwned::to_owned),
+    };
+    let target = match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        StorageBackendKind::Redb => {
+            let git_store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|error| {
+                    CliError::fatal(error.to_string())
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            git_store.get_ref(&key).await.map_err(|error| {
+                CliError::io(format!(
+                    "failed to snapshot HEAD before replace ref batch: {error}"
+                ))
+            })?
+        }
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::storage::GitStore;
+                let db = crate::internal::worktree_scope::request_db()
+                    .await
+                    .map_err(|error| {
+                        CliError::fatal(error.to_string())
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                let git_store = crate::storage::SqliteGitStore::from_connection(db, true);
+                git_store.get_ref(&key).await.map_err(|error| {
+                    CliError::io(format!(
+                        "failed to snapshot HEAD before replace ref batch: {error}"
+                    ))
+                })?
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                return Err(CliError::fatal(
+                    "sqlite storage backend is not compiled in".to_string(),
+                )
+                .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+        }
+    };
+    Ok(match target {
+        Some(crate::storage::RefTarget::Symbolic(target_ref)) => {
+            if target_ref.starts_with("refs/") {
+                Some(target_ref)
+            } else {
+                Some(format!("refs/heads/{target_ref}"))
+            }
+        }
+        Some(crate::storage::RefTarget::Direct(_)) | None => None,
+    })
+}
+
+async fn snapshot_no_deref_symrefs(
+    commands: &[UpdateRefBatchCommand],
+    worktree_id: Option<&str>,
+) -> CliResult<std::collections::HashMap<usize, String>> {
+    let mut prior = std::collections::HashMap::new();
+    let needs_head = commands.iter().any(|cmd| {
+        cmd.no_deref
+            && !cmd.op.is_verify()
+            && !cmd.op.is_symref()
+            && cmd.target == UpdateRefBatchTarget::Head
+    });
+    let needs_refs = commands.iter().any(|cmd| {
+        cmd.no_deref
+            && !cmd.op.is_verify()
+            && !cmd.op.is_symref()
+            && cmd.target != UpdateRefBatchTarget::Head
+    });
+    let head_sym = if needs_head {
+        read_scoped_head_symref_for_snapshot(worktree_id).await?
+    } else {
+        None
+    };
+    let sym_map: std::collections::HashMap<String, String> = if needs_refs {
+        crate::command::show_ref::list_symbolic_refs_for_show_ref()
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    for (idx, cmd) in commands.iter().enumerate() {
+        if !cmd.no_deref || cmd.op.is_verify() || cmd.op.is_symref() {
+            continue;
+        }
+        if cmd.target == UpdateRefBatchTarget::Head {
+            if let Some(target_ref) = &head_sym {
+                prior.insert(idx, target_ref.clone());
+            }
+        } else if let Some(target_ref) = sym_map.get(&cmd.target.full_ref_name()) {
+            prior.insert(idx, target_ref.clone());
+        }
+    }
+    Ok(prior)
+}
+
+fn build_compensating_rollback_request(
+    original: &UpdateRefBatchRequest,
+    outcomes: &[UpdateRefCommandOutcome],
+    pre_no_deref_symrefs: &std::collections::HashMap<usize, String>,
+) -> CliResult<UpdateRefBatchRequest> {
+    let mut rollback_cmds = Vec::new();
+    for (idx, (cmd, outcome)) in original
+        .commands
+        .iter()
+        .zip(outcomes.iter())
+        .enumerate()
+        .rev()
+    {
+        if cmd.op.is_verify() {
+            continue;
+        }
+        if outcome.old.is_none() && outcome.new.is_none() {
+            continue;
+        }
+
+        let expected_sym = || match &outcome.new {
+            Some(new_val) => Some(match new_val.strip_prefix("ref:") {
+                Some(target_ref) => UpdateRefSymrefExpected::Symref(target_ref.to_string()),
+                None => UpdateRefSymrefExpected::Oid(new_val.clone()),
+            }),
+            None => Some(UpdateRefSymrefExpected::MustNotExist),
+        };
+
+        if let Some(prior_sym_target) = pre_no_deref_symrefs.get(&idx) {
+            rollback_cmds.push(UpdateRefBatchCommand {
+                target: cmd.target.clone(),
+                op: UpdateRefBatchOp::SymrefUpdate {
+                    new_target: prior_sym_target.clone(),
+                    expected: expected_sym(),
+                },
+                no_deref: true,
+            });
+            continue;
+        }
+
+        let is_sym_transition = cmd.op.is_symref()
+            || outcome
+                .old
+                .as_deref()
+                .is_some_and(|v| v.starts_with("ref:"))
+            || outcome
+                .new
+                .as_deref()
+                .is_some_and(|v| v.starts_with("ref:"));
+
+        if is_sym_transition {
+            match &outcome.old {
+                Some(old_val) => {
+                    if let Some(old_target) = old_val.strip_prefix("ref:") {
+                        rollback_cmds.push(UpdateRefBatchCommand {
+                            target: cmd.target.clone(),
+                            op: UpdateRefBatchOp::SymrefUpdate {
+                                new_target: old_target.to_string(),
+                                expected: expected_sym(),
+                            },
+                            no_deref: true,
+                        });
+                    } else {
+                        // A symref replaced a direct ref: CAS-delete the symref,
+                        // then recreate the original direct OID in the same tx.
+                        rollback_cmds.push(UpdateRefBatchCommand {
+                            target: cmd.target.clone(),
+                            op: UpdateRefBatchOp::SymrefDelete {
+                                expected: expected_sym(),
+                            },
+                            no_deref: true,
+                        });
+                        rollback_cmds.push(UpdateRefBatchCommand {
+                            target: cmd.target.clone(),
+                            op: UpdateRefBatchOp::Create {
+                                new_oid: old_val.clone(),
+                            },
+                            no_deref: true,
+                        });
+                    }
+                }
+                None => {
+                    rollback_cmds.push(UpdateRefBatchCommand {
+                        target: cmd.target.clone(),
+                        op: UpdateRefBatchOp::SymrefDelete {
+                            expected: expected_sym(),
+                        },
+                        no_deref: true,
+                    });
+                }
+            }
+            continue;
+        }
+
+        let expected_direct = match &outcome.new {
+            Some(new_oid) => Some(UpdateRefExpected::Exact(new_oid.clone())),
+            None => Some(UpdateRefExpected::MustNotExist),
+        };
+        let op = match &outcome.old {
+            Some(old_oid) => UpdateRefBatchOp::Update {
+                new_oid: old_oid.clone(),
+                expected: expected_direct,
+            },
+            None => UpdateRefBatchOp::Delete {
+                expected: expected_direct,
+            },
+        };
+        rollback_cmds.push(UpdateRefBatchCommand {
+            target: cmd.target.clone(),
+            op,
+            no_deref: cmd.no_deref,
+        });
+    }
+
+    // Reconstruct inverse `notes_sync` payloads from each touched `refs/notes/*`
+    // ref's pre-batch OID so the `notes` table rolls back atomically with refs.
+    let mut rollback_notes_sync = Vec::new();
+    let mut seen_notes_refs = std::collections::HashSet::new();
+    for sync in &original.notes_sync {
+        let notes_ref = match sync {
+            UpdateRefNotesSync::ReplaceAll { notes_ref, .. }
+            | UpdateRefNotesSync::CasBatch { notes_ref, .. } => notes_ref,
+        };
+        if !seen_notes_refs.insert(notes_ref.clone()) {
+            continue;
+        }
+        let prior_oid_str = original
+            .commands
+            .iter()
+            .zip(outcomes.iter())
+            .find_map(|(cmd, outcome)| {
+                if cmd.op.is_verify() || cmd.op.is_symref() {
+                    return None;
+                }
+                match &cmd.target {
+                    UpdateRefBatchTarget::Generic { name } if name == notes_ref => {
+                        Some(outcome.old.clone())
+                    }
+                    _ => None,
+                }
+            })
+            .flatten();
+        let prior_oid = match prior_oid_str {
+            Some(oid_str) => Some(parse_repo_oid(&oid_str).map_err(|err| {
+                CliError::io(format!(
+                    "failed to parse prior notes OID '{oid_str}' for '{notes_ref}': {err}"
+                ))
+            })?),
+            None => None,
+        };
+        let entries = crate::internal::notes::extract_notes_map_from_ref_target(prior_oid)
+            .map_err(|err| {
+                CliError::io(format!(
+                    "failed to read prior notes tree for '{notes_ref}': {err}"
+                ))
+            })?;
+        rollback_notes_sync.push(UpdateRefNotesSync::ReplaceAll {
+            notes_ref: notes_ref.clone(),
+            entries,
+        });
+    }
+
+    Ok(UpdateRefBatchRequest {
+        worktree_id: original.worktree_id.clone(),
+        hash_kind: original.hash_kind,
+        reflog_meta: make_batch_log_meta("update-ref: rollback failed replace mirror".to_string()),
+        commands: rollback_cmds,
+        notes_sync: rollback_notes_sync,
+    })
+}
+
+/// Validate a batch read-only on either SQLite or Redb via [`GitStore`].
+async fn validate_batch_via_store(
+    commands: &[UpdateRefBatchCommand],
+    scope: &WorktreeScope,
+) -> CliResult<Option<(Option<usize>, UpdateRefBatchRejection)>> {
+    let hash_kind = git_internal::hash::get_hash_kind();
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        StorageBackendKind::Redb => {
+            let git_store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|error| {
+                    CliError::fatal(error.to_string())
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            git_store
+                .validate_update_ref_batch(scope.worktree_id(), hash_kind, commands)
+                .await
+                .map_err(|error| map_tx_error(UpdateRefTxError::Storage(error.to_string())))
+        }
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::storage::GitStore;
+                let db = crate::internal::worktree_scope::request_db()
+                    .await
+                    .map_err(|error| {
+                        CliError::fatal(error.to_string())
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                let git_store = crate::storage::SqliteGitStore::from_connection(db, true);
+                git_store
+                    .validate_update_ref_batch(scope.worktree_id(), hash_kind, commands)
+                    .await
+                    .map_err(|error| map_tx_error(UpdateRefTxError::Storage(error.to_string())))
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                Err(
+                    CliError::fatal("sqlite storage backend is not compiled in".to_string())
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            }
+        }
+    }
+}
+
+async fn apply_raw_batch_via_store(
+    request: &UpdateRefBatchRequest,
+) -> CliResult<UpdateRefBatchOutcome> {
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        StorageBackendKind::Redb => {
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| {
+                    CliError::fatal(error.to_string())
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            git_store
+                .apply_update_ref_batch_atomic(request)
+                .await
+                .map_err(|error| map_tx_error(UpdateRefTxError::Storage(error.to_string())))
+        }
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::storage::GitStore;
+                let db = crate::internal::worktree_scope::request_db()
+                    .await
+                    .map_err(|error| {
+                        CliError::fatal(error.to_string())
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                let git_store = crate::storage::SqliteGitStore::from_connection(db, false);
+                git_store
+                    .apply_update_ref_batch_atomic(request)
+                    .await
+                    .map_err(|error| map_tx_error(UpdateRefTxError::Storage(error.to_string())))
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                Err(
+                    CliError::fatal("sqlite storage backend is not compiled in".to_string())
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            }
+        }
+    }
+}
+
+/// Execute a batch atomically on either SQLite or Redb via [`GitStore`]:
+/// 1. Pre-read & validate any `refs/notes/*` targets into `notes_sync` so the
+///    `notes` table updates inside the SAME atomic DB transaction as the refs.
+/// 2. Pre-stage any `.libra/refs/replace/<oid>` files BEFORE opening the DB
+///    transaction so unwritable directories fail before any DB mutation.
+/// 3. Commit the DB transaction atomically; on rejection, Drop cleans up staged
+///    files. On commit, atomically publish staged replace files (rolling back
+///    files and DB refs if an unexpected OS error occurs).
+async fn apply_batch_via_store(
+    request: &UpdateRefBatchRequest,
+) -> CliResult<Vec<UpdateRefCommandOutcome>> {
+    let notes_sync = prepare_batch_notes_sync(&request.commands)?;
+    let mut staged_replace = PreStagedReplaceBatch::prepare(&request.commands)?;
+    let pre_no_deref_symrefs = if staged_replace.actions.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        snapshot_no_deref_symrefs(&request.commands, request.worktree_id.as_deref()).await?
+    };
+
+    let mut effective_request = request.clone();
+    effective_request.notes_sync.extend(notes_sync);
+
+    match apply_raw_batch_via_store(&effective_request).await? {
+        UpdateRefBatchOutcome::Applied(outcomes) => {
+            if let Err(err) = staged_replace.finalize() {
+                let rollback_result = match build_compensating_rollback_request(
+                    &effective_request,
+                    &outcomes,
+                    &pre_no_deref_symrefs,
+                ) {
+                    Ok(rollback_req)
+                        if rollback_req.commands.is_empty()
+                            && rollback_req.notes_sync.is_empty() =>
+                    {
+                        Ok(())
+                    }
+                    Ok(rollback_req) => match apply_raw_batch_via_store(&rollback_req).await {
+                        Ok(UpdateRefBatchOutcome::Applied(_)) => Ok(()),
+                        Ok(UpdateRefBatchOutcome::Rejected { rejection, .. }) => Err(format!(
+                            "compensating rollback rejected (concurrent ref modification): {}",
+                            rejection_to_tx_error(rejection)
+                        )),
+                        Err(rb_err) => Err(format!("compensating rollback failed: {rb_err}")),
+                    },
+                    Err(build_err) => Err(format!(
+                        "failed to prepare compensating rollback: {build_err}"
+                    )),
+                };
+                if let Err(rb_detail) = rollback_result {
+                    return Err(CliError::io(format!("{err}; {rb_detail}")));
+                }
+                return Err(err);
+            }
+            Ok(outcomes)
+        }
+        UpdateRefBatchOutcome::Rejected { rejection, .. } => {
+            Err(map_tx_error(rejection_to_tx_error(rejection)))
+        }
+    }
+}
+
 pub async fn execute(args: UpdateRefArgs) {
     if let Err(err) = execute_safe(args, &OutputConfig::default()).await {
         err.print_stderr();
@@ -358,9 +1159,7 @@ pub async fn execute(args: UpdateRefArgs) {
 
 /// Safe entry point. Pins [`WorktreeScope::for_request`] once at entry,
 /// validates inputs, then performs the read/CAS/write+reflog inside a single
-/// transaction. All failures exit 128 (matching Git's fatals); out-of-scope
-/// refs and `symref-*` commands in `--stdin` batches keep the invalid-target
-/// class (`LBR-CLI-003`/129, ADR-PL-07) and leave every ref untouched.
+/// transaction on both SQLite and Redb.
 pub async fn execute_safe(args: UpdateRefArgs, output: &OutputConfig) -> CliResult<()> {
     crate::internal::worktree_scope::request_storage_dir()
         .map_err(|_| CliError::repo_not_found())?;
@@ -381,22 +1180,7 @@ pub async fn execute_safe(args: UpdateRefArgs, output: &OutputConfig) -> CliResu
         .as_deref()
         .ok_or_else(|| fatal("missing ref name".to_string()))?;
 
-    let target = parse_update_ref_target(ref_name).map_err(fatal)?;
-
-    // URH-01 (DEFER-UR-03): reject `-d HEAD` and `--no-deref HEAD` with zero writes.
-    if target == UpdateRefTarget::Head {
-        if args.delete {
-            return Err(fatal(
-                "cannot delete HEAD via update-ref; use `switch` or `symbolic-ref`".to_string(),
-            ));
-        }
-        if args.no_deref {
-            return Err(fatal(
-                "--no-deref is not supported for HEAD in update-ref; use `symbolic-ref`"
-                    .to_string(),
-            ));
-        }
-    }
+    let target = parse_update_ref_target(ref_name, false).map_err(fatal)?;
 
     let hash_kind = git_internal::hash::get_hash_kind();
     let zero = ObjectHash::zero_str(hash_kind);
@@ -427,88 +1211,32 @@ pub async fn execute_safe(args: UpdateRefArgs, output: &OutputConfig) -> CliResu
     };
 
     let reflog_reason = args.message.clone().unwrap_or_default();
-    let new_value_for_txn = new_oid.clone();
-    let target_for_txn = target.clone();
-    let scope_for_txn = scope.clone();
-
-    let outcome = match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
-        CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
-    })? {
-        StorageBackendKind::Redb => {
-            let git_store = crate::storage::runtime::open_current_git_store_read_write()
-                .await
-                .map_err(|error| {
-                    CliError::fatal(error.to_string())
-                        .with_stable_code(StableErrorCode::IoReadFailed)
-                })?;
-            let op = match new_value_for_txn {
-                Some(new_oid) => UpdateRefBatchOp::Update {
-                    new_oid,
-                    expected: old_spec.as_ref().map(OldValue::to_batch_expected),
-                },
-                None => UpdateRefBatchOp::Delete {
-                    expected: old_spec.as_ref().map(OldValue::to_batch_expected),
-                },
-            };
-            let request = UpdateRefBatchRequest {
-                worktree_id: scope_for_txn.worktree_id().map(str::to_string),
-                hash_kind,
-                reflog_meta: make_batch_log_meta(reflog_reason),
-                commands: vec![UpdateRefBatchCommand {
-                    target: target_for_txn.to_batch_target(),
-                    op,
-                }],
-            };
-            match git_store
-                .apply_update_ref_batch_atomic(&request)
-                .await
-                .map_err(|error| map_tx_error(UpdateRefTxError::Storage(error.to_string())))?
-            {
-                UpdateRefBatchOutcome::Applied(mut outcomes) => {
-                    let item = outcomes.pop().ok_or_else(|| {
-                        map_tx_error(UpdateRefTxError::Storage(
-                            "atomic update-ref batch returned no outcome".to_string(),
-                        ))
-                    })?;
-                    UpdateRefOutcome {
-                        old: item.old,
-                        new: item.new,
-                    }
-                }
-                UpdateRefBatchOutcome::Rejected { rejection, .. } => {
-                    return Err(map_tx_error(rejection_to_tx_error(rejection)));
-                }
-            }
-        }
-        StorageBackendKind::Sqlite => {
-            let db = request_db().await.map_err(|error| {
-                CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
-            })?;
-            // A compare-and-swap on a ref: it READS the current value and any
-            // branch policy / HEAD state before it writes, so it must take the
-            // write lock up front (see `db::begin_write_transaction`).
-            crate::internal::db::write_transaction(&db, move |txn| {
-                Box::pin(async move {
-                    apply_target_update_with_conn(
-                        txn,
-                        &target_for_txn,
-                        new_value_for_txn.as_deref(),
-                        old_spec.as_ref(),
-                        &reflog_reason,
-                        &scope_for_txn,
-                    )
-                    .await
-                })
-            })
-            .await
-            .map_err(|error| match error {
-                TransactionError::Transaction(tx_err) => map_tx_error(tx_err),
-                TransactionError::Connection(conn_err) => CliError::fatal(conn_err.to_string())
-                    .with_exit_code(128)
-                    .with_stable_code(StableErrorCode::RepoStateInvalid),
-            })?
-        }
+    let op = match new_oid {
+        Some(new_oid) => UpdateRefBatchOp::Update {
+            new_oid,
+            expected: old_spec.as_ref().map(OldValue::to_batch_expected),
+        },
+        None => UpdateRefBatchOp::Delete {
+            expected: old_spec.as_ref().map(OldValue::to_batch_expected),
+        },
     };
+    let request = UpdateRefBatchRequest {
+        worktree_id: scope.worktree_id().map(str::to_string),
+        hash_kind,
+        reflog_meta: make_batch_log_meta(reflog_reason),
+        commands: vec![UpdateRefBatchCommand {
+            target: target.to_batch_target(),
+            op,
+            no_deref: args.no_deref,
+        }],
+        notes_sync: Vec::new(),
+    };
+    let mut outcomes = apply_batch_via_store(&request).await?;
+    let outcome = outcomes.pop().ok_or_else(|| {
+        map_tx_error(UpdateRefTxError::Storage(
+            "atomic update-ref batch returned no outcome".to_string(),
+        ))
+    })?;
 
     if output.is_json() {
         emit_json_data(
@@ -526,7 +1254,39 @@ pub async fn execute_safe(args: UpdateRefArgs, output: &OutputConfig) -> CliResu
     }
 }
 
-/// One parsed `update-ref --stdin` command (ADR-PL-07 / issues/479 UR-01).
+/// Remove an explicit worktree-scoped pseudo-ref (such as `CHERRY_PICK_HEAD`
+/// written via `libra update-ref`) after a concluding command such as `commit`
+/// finishes. Works identically on SQLite and Redb stores.
+pub(crate) async fn delete_explicit_pseudo_ref(which: PseudoRef) -> Result<(), String> {
+    let scope = WorktreeScope::for_request();
+    let hash_kind = git_internal::hash::get_hash_kind();
+    let request = UpdateRefBatchRequest {
+        worktree_id: scope.worktree_id().map(str::to_string),
+        hash_kind,
+        reflog_meta: make_batch_log_meta(String::new()),
+        commands: vec![UpdateRefBatchCommand {
+            target: UpdateRefBatchTarget::PseudoRef {
+                name: which.name().to_string(),
+            },
+            op: UpdateRefBatchOp::Delete { expected: None },
+            no_deref: true,
+        }],
+        notes_sync: Vec::new(),
+    };
+    apply_batch_via_store(&request)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Optional old-value expectation parsed for `symref-update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StdinSymrefOld {
+    Symref(String),
+    Oid(String),
+}
+
+/// One parsed `update-ref --stdin` command (ADR-PL-07 / issues/479 / issues/541).
 #[derive(Debug)]
 enum StdinCommand {
     Update {
@@ -546,8 +1306,23 @@ enum StdinCommand {
         ref_name: String,
         old_value: Option<String>,
     },
-    /// `option no-deref` — accepted on non-symbolic refs; rejected on `HEAD`
-    /// and symbolic remote HEADs.
+    SymrefCreate {
+        ref_name: String,
+        new_target: String,
+    },
+    SymrefUpdate {
+        ref_name: String,
+        new_target: String,
+        old: Option<StdinSymrefOld>,
+    },
+    SymrefDelete {
+        ref_name: String,
+        old_target: Option<String>,
+    },
+    SymrefVerify {
+        ref_name: String,
+        old_target: Option<String>,
+    },
     OptionNoDeref,
     Start,
     Prepare,
@@ -556,37 +1331,170 @@ enum StdinCommand {
 }
 
 impl StdinCommand {
-    fn ref_name(&self) -> Option<&str> {
-        match self {
-            Self::Update { ref_name, .. }
-            | Self::Create { ref_name, .. }
-            | Self::Delete { ref_name, .. }
-            | Self::Verify { ref_name, .. } => Some(ref_name.as_str()),
-            Self::OptionNoDeref | Self::Start | Self::Prepare | Self::Commit | Self::Abort => None,
-        }
+    fn is_symref(&self) -> bool {
+        matches!(
+            self,
+            Self::SymrefCreate { .. }
+                | Self::SymrefUpdate { .. }
+                | Self::SymrefDelete { .. }
+                | Self::SymrefVerify { .. }
+        )
     }
 }
 
-/// Parse one stdin line. Errors carry the exit class: malformed lines and
-/// invalid commands are 128 (git's stdin fatals); out-of-scope refs and
-/// `symref-*` commands keep the invalid-target class (129 / `LBR-CLI-003`,
-/// ADR-PL-07) and abort the whole batch untouched.
+/// Split an LF-mode `--stdin` line into tokens, decoding Git C-style double
+/// quotes (`"..."` with `\"`, `\\`, `\a`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`,
+/// and 3-digit octal escapes `\ooo`).
+fn parse_stdin_tokens(line: &str) -> Result<Vec<String>, (String, i32)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut decoded: Vec<u8> = Vec::new();
+            let mut closed = false;
+            while i < len {
+                match bytes[i] {
+                    b'"' => {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    b'\\' => {
+                        i += 1;
+                        if i >= len {
+                            return Err((
+                                "unterminated escape sequence in quoted token".to_string(),
+                                128,
+                            ));
+                        }
+                        match bytes[i] {
+                            b'"' => {
+                                decoded.push(b'"');
+                                i += 1;
+                            }
+                            b'\\' => {
+                                decoded.push(b'\\');
+                                i += 1;
+                            }
+                            b'a' => {
+                                decoded.push(0x07);
+                                i += 1;
+                            }
+                            b'b' => {
+                                decoded.push(0x08);
+                                i += 1;
+                            }
+                            b'f' => {
+                                decoded.push(0x0c);
+                                i += 1;
+                            }
+                            b'n' => {
+                                decoded.push(b'\n');
+                                i += 1;
+                            }
+                            b'r' => {
+                                decoded.push(b'\r');
+                                i += 1;
+                            }
+                            b't' => {
+                                decoded.push(b'\t');
+                                i += 1;
+                            }
+                            b'v' => {
+                                decoded.push(0x0b);
+                                i += 1;
+                            }
+                            b'0'..=b'7' => {
+                                if i + 3 > len
+                                    || !matches!(bytes[i + 1], b'0'..=b'7')
+                                    || !matches!(bytes[i + 2], b'0'..=b'7')
+                                {
+                                    return Err((
+                                        "invalid octal escape in quoted token".to_string(),
+                                        128,
+                                    ));
+                                }
+                                let val = ((bytes[i] - b'0') as u16) * 64
+                                    + ((bytes[i + 1] - b'0') as u16) * 8
+                                    + ((bytes[i + 2] - b'0') as u16);
+                                if val == 0 || val > 255 {
+                                    return Err((
+                                        "out-of-range octal escape in quoted token".to_string(),
+                                        128,
+                                    ));
+                                }
+                                decoded.push(val as u8);
+                                i += 3;
+                            }
+                            other => {
+                                return Err((
+                                    format!("invalid escape '\\{}' in quoted token", other as char),
+                                    128,
+                                ));
+                            }
+                        }
+                    }
+                    b => {
+                        decoded.push(b);
+                        i += 1;
+                    }
+                }
+            }
+            if !closed {
+                return Err(("unterminated quoted token".to_string(), 128));
+            }
+            if i < len && !matches!(bytes[i], b' ' | b'\t') {
+                return Err(("garbage after closing quote in token".to_string(), 128));
+            }
+            let text = String::from_utf8(decoded)
+                .map_err(|_| ("quoted token is not valid UTF-8".to_string(), 128))?;
+            tokens.push(text);
+        } else {
+            let start = i;
+            while i < len && !matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            tokens.push(line[start..i].to_string());
+        }
+    }
+    Ok(tokens)
+}
+
+/// Validate a symbolic-ref target refname for `symref-*` commands.
+fn validate_symref_target_arg(target: &str) -> Result<(), (String, i32)> {
+    if target.starts_with("ref:") {
+        return Err((format!("invalid ref format: {target}"), 128));
+    }
+    validate_symbolic_ref_target(target)
+        .map_err(|err| (format!("invalid ref format: {target} ({err})"), 128))
+}
+
+/// Parse one stdin line in LF mode (supporting C-style double quotes and `symref-*`).
 fn parse_stdin_command(line: &str) -> Result<StdinCommand, (String, i32)> {
-    let mut tokens = line.split_whitespace();
+    let raw_tokens = parse_stdin_tokens(line)?;
+    let mut tokens = raw_tokens.into_iter();
     let Some(keyword) = tokens.next() else {
         return Err(("empty update-ref stdin command".to_string(), 128));
     };
-    match keyword {
+    match keyword.as_str() {
         "update" => {
             let ref_name = tokens
                 .next()
-                .ok_or_else(|| ("update: missing ref".to_string(), 128))?
-                .to_string();
+                .ok_or_else(|| ("update: missing ref".to_string(), 128))?;
             let new_value = tokens
                 .next()
-                .ok_or_else(|| ("update: missing <newvalue>".to_string(), 128))?
-                .to_string();
-            let old_value = tokens.next().map(str::to_string);
+                .ok_or_else(|| ("update: missing <newvalue>".to_string(), 128))?;
+            let old_value = tokens.next();
             if tokens.next().is_some() {
                 return Err(("update: too many arguments".to_string(), 128));
             }
@@ -599,12 +1507,10 @@ fn parse_stdin_command(line: &str) -> Result<StdinCommand, (String, i32)> {
         "create" => {
             let ref_name = tokens
                 .next()
-                .ok_or_else(|| ("create: missing ref".to_string(), 128))?
-                .to_string();
+                .ok_or_else(|| ("create: missing ref".to_string(), 128))?;
             let new_value = tokens
                 .next()
-                .ok_or_else(|| ("create: missing <newvalue>".to_string(), 128))?
-                .to_string();
+                .ok_or_else(|| ("create: missing <newvalue>".to_string(), 128))?;
             if tokens.next().is_some() {
                 return Err(("create: too many arguments".to_string(), 128));
             }
@@ -616,9 +1522,8 @@ fn parse_stdin_command(line: &str) -> Result<StdinCommand, (String, i32)> {
         "delete" => {
             let ref_name = tokens
                 .next()
-                .ok_or_else(|| ("delete: missing ref".to_string(), 128))?
-                .to_string();
-            let old_value = tokens.next().map(str::to_string);
+                .ok_or_else(|| ("delete: missing ref".to_string(), 128))?;
+            let old_value = tokens.next();
             if tokens.next().is_some() {
                 return Err(("delete: too many arguments".to_string(), 128));
             }
@@ -630,9 +1535,8 @@ fn parse_stdin_command(line: &str) -> Result<StdinCommand, (String, i32)> {
         "verify" => {
             let ref_name = tokens
                 .next()
-                .ok_or_else(|| ("verify: missing ref".to_string(), 128))?
-                .to_string();
-            let old_value = tokens.next().map(str::to_string);
+                .ok_or_else(|| ("verify: missing ref".to_string(), 128))?;
+            let old_value = tokens.next();
             if tokens.next().is_some() {
                 return Err(("verify: too many arguments".to_string(), 128));
             }
@@ -641,7 +1545,91 @@ fn parse_stdin_command(line: &str) -> Result<StdinCommand, (String, i32)> {
                 old_value,
             })
         }
-        "option" => match tokens.next() {
+        "symref-create" => {
+            let ref_name = tokens
+                .next()
+                .ok_or_else(|| ("symref-create: missing ref".to_string(), 128))?;
+            let new_target = tokens
+                .next()
+                .ok_or_else(|| ("symref-create: missing <newtarget>".to_string(), 128))?;
+            if tokens.next().is_some() {
+                return Err(("symref-create: too many arguments".to_string(), 128));
+            }
+            validate_symref_target_arg(&new_target)?;
+            Ok(StdinCommand::SymrefCreate {
+                ref_name,
+                new_target,
+            })
+        }
+        "symref-update" => {
+            let ref_name = tokens
+                .next()
+                .ok_or_else(|| ("symref-update: missing ref".to_string(), 128))?;
+            let new_target = tokens
+                .next()
+                .ok_or_else(|| ("symref-update: missing <newtarget>".to_string(), 128))?;
+            validate_symref_target_arg(&new_target)?;
+            let old = match tokens.next() {
+                None => None,
+                Some(tag) if tag == "ref" => {
+                    let old_ref = tokens.next().ok_or_else(|| {
+                        (format!("symref-update {ref_name}: expected old value"), 128)
+                    })?;
+                    validate_symref_target_arg(&old_ref)?;
+                    Some(StdinSymrefOld::Symref(old_ref))
+                }
+                Some(tag) if tag == "oid" => {
+                    let old_oid = tokens.next().ok_or_else(|| {
+                        (format!("symref-update {ref_name}: expected old value"), 128)
+                    })?;
+                    Some(StdinSymrefOld::Oid(old_oid))
+                }
+                Some(_) => {
+                    return Err((format!("symref-update {ref_name}: expected old value"), 128));
+                }
+            };
+            if tokens.next().is_some() {
+                return Err(("symref-update: too many arguments".to_string(), 128));
+            }
+            Ok(StdinCommand::SymrefUpdate {
+                ref_name,
+                new_target,
+                old,
+            })
+        }
+        "symref-delete" => {
+            let ref_name = tokens
+                .next()
+                .ok_or_else(|| ("symref-delete: missing ref".to_string(), 128))?;
+            let old_target = tokens.next();
+            if let Some(ref target) = old_target {
+                validate_symref_target_arg(target)?;
+            }
+            if tokens.next().is_some() {
+                return Err(("symref-delete: too many arguments".to_string(), 128));
+            }
+            Ok(StdinCommand::SymrefDelete {
+                ref_name,
+                old_target,
+            })
+        }
+        "symref-verify" => {
+            let ref_name = tokens
+                .next()
+                .ok_or_else(|| ("symref-verify: missing ref".to_string(), 128))?;
+            let old_target = tokens.next();
+            if let Some(ref target) = old_target {
+                validate_symref_target_arg(target)?;
+            }
+            if tokens.next().is_some() {
+                return Err(("symref-verify: too many arguments".to_string(), 128));
+            }
+            Ok(StdinCommand::SymrefVerify {
+                ref_name,
+                old_target,
+            })
+        }
+        "option" => match tokens.next().as_deref() {
             Some("no-deref") => {
                 if tokens.next().is_some() {
                     return Err(("option no-deref: too many arguments".to_string(), 128));
@@ -675,11 +1663,6 @@ fn parse_stdin_command(line: &str) -> Result<StdinCommand, (String, i32)> {
             }
             Ok(StdinCommand::Abort)
         }
-        // DEFER-UR-05: symbolic-ref update commands remain out of scope.
-        "symref-update" | "symref-create" | "symref-delete" | "symref-verify" => Err((
-            format!("{keyword}: symbolic refs are not supported by update-ref"),
-            129,
-        )),
         other => Err((format!("invalid update-ref stdin command '{other}'"), 128)),
     }
 }
@@ -820,6 +1803,61 @@ fn parse_stdin_z_command(
                 old_value: z_optional_value(reader, keyword, "<oldvalue>")?,
             })
         }
+        "symref-create" => {
+            z_ref_field(keyword, rest)?;
+            let new_target = z_required_value(reader, keyword, "<newtarget>")?;
+            validate_symref_target_arg(&new_target)?;
+            Ok(StdinCommand::SymrefCreate {
+                ref_name: rest.unwrap_or_default().to_string(),
+                new_target,
+            })
+        }
+        "symref-update" => {
+            z_ref_field(keyword, rest)?;
+            let ref_name = rest.unwrap_or_default().to_string();
+            let new_target = z_required_value(reader, keyword, "<newtarget>")?;
+            validate_symref_target_arg(&new_target)?;
+            let tag = z_read_field(reader, keyword, "<oldvalue>")?;
+            let old = if tag.is_empty() {
+                None
+            } else if tag == "ref" {
+                let old_ref = z_required_value(reader, keyword, "<oldtarget>")?;
+                validate_symref_target_arg(&old_ref)?;
+                Some(StdinSymrefOld::Symref(old_ref))
+            } else if tag == "oid" {
+                let old_oid = z_required_value(reader, keyword, "<oldoid>")?;
+                Some(StdinSymrefOld::Oid(old_oid))
+            } else {
+                return Err((format!("symref-update {ref_name}: expected old value"), 128));
+            };
+            Ok(StdinCommand::SymrefUpdate {
+                ref_name,
+                new_target,
+                old,
+            })
+        }
+        "symref-delete" => {
+            z_ref_field(keyword, rest)?;
+            let old_target = z_optional_value(reader, keyword, "<oldtarget>")?;
+            if let Some(ref target) = old_target {
+                validate_symref_target_arg(target)?;
+            }
+            Ok(StdinCommand::SymrefDelete {
+                ref_name: rest.unwrap_or_default().to_string(),
+                old_target,
+            })
+        }
+        "symref-verify" => {
+            z_ref_field(keyword, rest)?;
+            let old_target = z_optional_value(reader, keyword, "<oldtarget>")?;
+            if let Some(ref target) = old_target {
+                validate_symref_target_arg(target)?;
+            }
+            Ok(StdinCommand::SymrefVerify {
+                ref_name: rest.unwrap_or_default().to_string(),
+                old_target,
+            })
+        }
         "option" => match rest {
             Some("no-deref") => Ok(StdinCommand::OptionNoDeref),
             Some(other) => Err((format!("unknown option '{other}'"), 128)),
@@ -836,61 +1874,31 @@ fn parse_stdin_z_command(
                 _ => StdinCommand::Abort,
             })
         }
-        // DEFER-UR-05: symbolic-ref update commands remain out of scope.
-        "symref-update" | "symref-create" | "symref-delete" | "symref-verify" => Err((
-            format!("{keyword}: symbolic refs are not supported by update-ref"),
-            129,
-        )),
         other => Err((format!("invalid update-ref stdin command '{other}'"), 128)),
     }
 }
 
 /// A fully parsed and value-resolved batch command, ready for the transaction.
 #[derive(Clone)]
-enum PreparedKind {
-    Update { new: String, old: Option<OldValue> },
-    Create { new: String },
-    Delete { old: Option<OldValue> },
-    Verify { old: Option<OldValue> },
-}
-
-#[derive(Clone)]
 struct PreparedCommand {
     target: UpdateRefTarget,
     full_ref: String,
-    kind: PreparedKind,
+    op: UpdateRefBatchOp,
+    no_deref: bool,
 }
 
 impl PreparedCommand {
     fn to_batch_command(&self) -> UpdateRefBatchCommand {
-        let op = match &self.kind {
-            PreparedKind::Update { new, old } => UpdateRefBatchOp::Update {
-                new_oid: new.clone(),
-                expected: old.as_ref().map(OldValue::to_batch_expected),
-            },
-            PreparedKind::Create { new } => UpdateRefBatchOp::Create {
-                new_oid: new.clone(),
-            },
-            PreparedKind::Delete { old } => UpdateRefBatchOp::Delete {
-                expected: old.as_ref().map(OldValue::to_batch_expected),
-            },
-            PreparedKind::Verify { old } => UpdateRefBatchOp::Verify {
-                expected: old.as_ref().map(OldValue::to_batch_expected),
-            },
-        };
         UpdateRefBatchCommand {
             target: self.target.to_batch_target(),
-            op,
+            op: self.op.clone(),
+            no_deref: self.no_deref,
         }
     }
 }
 
 /// The `--stdin` batch path: stream-parse the commands, resolve values, then
-/// apply every update atomically in ONE transaction. `start`/`prepare`/
-/// `commit`/`abort` drive git's transaction protocol (`<cmd>: ok` lines are
-/// flushed as the commands are processed, exactly like git); an `abort`
-/// applies nothing. Any failure leaves refs + reflogs byte-identical
-/// (GC-PL-02).
+/// apply every update atomically in ONE transaction across SQLite and Redb.
 async fn execute_stdin_safe(
     args: &UpdateRefArgs,
     output: &OutputConfig,
@@ -918,7 +1926,7 @@ async fn execute_stdin_safe(
     let mut stdout = std::io::stdout().lock();
     let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind());
     let message = args.message.clone().unwrap_or_default();
-    let mut pending: Vec<StdinCommand> = Vec::new();
+    let mut pending: Vec<(StdinCommand, bool)> = Vec::new();
     let mut prepared: Vec<PreparedCommand> = Vec::new();
     let mut committed_refs: Vec<String> = Vec::new();
     let mut any_committed = false;
@@ -963,7 +1971,6 @@ async fn execute_stdin_safe(
                         128,
                     ));
                 }
-                // A finished transaction may be followed by a fresh `start`.
                 StdinPhase::Idle | StdinPhase::Closed => {
                     pending.clear();
                     prepared.clear();
@@ -986,10 +1993,6 @@ async fn execute_stdin_safe(
                     }
                     _ => {}
                 }
-                // Git's `prepare` locks and validates the queued updates, so a
-                // failing CAS, HEAD alias duplicate, policy block, or `create`
-                // of an existing ref is reported here — never acknowledged with
-                // `prepare: ok`.
                 prepared = resolve_stdin_batch(&pending, &zero, &stdin_fatal).await?;
                 validate_prepared_batch(&prepared, scope).await?;
                 phase = StdinPhase::Prepared;
@@ -1002,8 +2005,6 @@ async fn execute_stdin_safe(
                 if phase != StdinPhase::Prepared {
                     prepared = resolve_stdin_batch(&pending, &zero, &stdin_fatal).await?;
                 }
-                // Detect a broken stdout BEFORE the transaction commits: a
-                // failure afterwards would move refs and then fail to report it.
                 stdout.flush().map_err(|error| {
                     stdin_fatal(
                         format!("failed to flush update-ref output before commit: {error}"),
@@ -1054,22 +2055,15 @@ async fn execute_stdin_safe(
                     return Err(stdin_fatal("transaction is closed".to_string(), 128));
                 }
                 no_deref_active = true;
-                if pending
-                    .iter()
-                    .any(|queued| queued.ref_name() == Some(HEAD_REF_NAME))
-                {
-                    return Err(stdin_fatal(
-                        "option no-deref is not supported for HEAD in update-ref; \
-                         use `symbolic-ref`"
-                            .to_string(),
-                        128,
-                    ));
-                }
             }
             StdinCommand::Update { ref_name, .. }
             | StdinCommand::Create { ref_name, .. }
             | StdinCommand::Delete { ref_name, .. }
-            | StdinCommand::Verify { ref_name, .. } => {
+            | StdinCommand::Verify { ref_name, .. }
+            | StdinCommand::SymrefCreate { ref_name, .. }
+            | StdinCommand::SymrefUpdate { ref_name, .. }
+            | StdinCommand::SymrefDelete { ref_name, .. }
+            | StdinCommand::SymrefVerify { ref_name, .. } => {
                 match phase {
                     StdinPhase::Prepared => {
                         return Err(stdin_fatal(
@@ -1082,24 +2076,22 @@ async fn execute_stdin_safe(
                     }
                     _ => {}
                 }
-                let target =
-                    parse_update_ref_target(ref_name).map_err(|msg| stdin_fatal(msg, 129))?;
-                if target == UpdateRefTarget::Head {
-                    if matches!(command, StdinCommand::Delete { .. }) {
-                        return Err(stdin_fatal(
-                            "cannot delete HEAD via update-ref; use `switch` or `symbolic-ref`"
-                                .to_string(),
-                            128,
-                        ));
-                    }
-                    if no_deref_active {
-                        return Err(stdin_fatal(
-                            "no-deref is not supported for HEAD in update-ref; \
-                             use `symbolic-ref`"
-                                .to_string(),
-                            128,
-                        ));
-                    }
+                let _ = parse_update_ref_target(ref_name, command.is_symref())
+                    .map_err(|msg| stdin_fatal(msg, 129))?;
+                if matches!(
+                    command,
+                    StdinCommand::SymrefDelete { .. } | StdinCommand::SymrefVerify { .. }
+                ) && !no_deref_active
+                {
+                    let kw = if matches!(command, StdinCommand::SymrefDelete { .. }) {
+                        "symref-delete"
+                    } else {
+                        "symref-verify"
+                    };
+                    return Err(stdin_fatal(
+                        format!("{kw}: cannot operate with deref mode"),
+                        128,
+                    ));
                 }
                 if seen_refs.insert(ref_name.clone(), ()).is_some() {
                     return Err(stdin_fatal(
@@ -1107,7 +2099,7 @@ async fn execute_stdin_safe(
                         128,
                     ));
                 }
-                pending.push(command);
+                pending.push((command, no_deref_active));
             }
         }
     }
@@ -1142,20 +2134,21 @@ enum StdinPhase {
 
 /// Resolve the queued `--stdin` commands into transaction-ready entries.
 async fn resolve_stdin_batch(
-    pending: &[StdinCommand],
+    pending: &[(StdinCommand, bool)],
     zero: &str,
     stdin_fatal: &impl Fn(String, i32) -> CliError,
 ) -> CliResult<Vec<PreparedCommand>> {
     let mut prepared: Vec<PreparedCommand> = Vec::new();
-    for command in pending {
+    for (command, cmd_no_deref) in pending {
+        let no_deref = *cmd_no_deref;
         let resolved = match command {
             StdinCommand::Update {
                 ref_name,
                 new_value,
                 old_value,
             } => {
-                let target =
-                    parse_update_ref_target(ref_name).map_err(|msg| stdin_fatal(msg, 129))?;
+                let target = parse_update_ref_target(ref_name, false)
+                    .map_err(|msg| stdin_fatal(msg, 129))?;
                 let new = resolve_new_value(new_value, zero, ref_name, &target).await?;
                 let old = match old_value {
                     Some(value) => Some(resolve_old_value(value, zero, ref_name).await?),
@@ -1164,33 +2157,35 @@ async fn resolve_stdin_batch(
                 PreparedCommand {
                     full_ref: target.full_ref_name(),
                     target,
-                    kind: PreparedKind::Update {
-                        new: new.to_string(),
-                        old,
+                    op: UpdateRefBatchOp::Update {
+                        new_oid: new.to_string(),
+                        expected: old.as_ref().map(OldValue::to_batch_expected),
                     },
+                    no_deref,
                 }
             }
             StdinCommand::Create {
                 ref_name,
                 new_value,
             } => {
-                let target =
-                    parse_update_ref_target(ref_name).map_err(|msg| stdin_fatal(msg, 129))?;
+                let target = parse_update_ref_target(ref_name, false)
+                    .map_err(|msg| stdin_fatal(msg, 129))?;
                 let new = resolve_new_value(new_value, zero, ref_name, &target).await?;
                 PreparedCommand {
                     full_ref: target.full_ref_name(),
                     target,
-                    kind: PreparedKind::Create {
-                        new: new.to_string(),
+                    op: UpdateRefBatchOp::Create {
+                        new_oid: new.to_string(),
                     },
+                    no_deref,
                 }
             }
             StdinCommand::Delete {
                 ref_name,
                 old_value,
             } => {
-                let target =
-                    parse_update_ref_target(ref_name).map_err(|msg| stdin_fatal(msg, 129))?;
+                let target = parse_update_ref_target(ref_name, false)
+                    .map_err(|msg| stdin_fatal(msg, 129))?;
                 let old = match old_value {
                     Some(value) => Some(resolve_old_value(value, zero, ref_name).await?),
                     None => None,
@@ -1198,19 +2193,18 @@ async fn resolve_stdin_batch(
                 PreparedCommand {
                     full_ref: target.full_ref_name(),
                     target,
-                    kind: PreparedKind::Delete { old },
+                    op: UpdateRefBatchOp::Delete {
+                        expected: old.as_ref().map(OldValue::to_batch_expected),
+                    },
+                    no_deref,
                 }
             }
             StdinCommand::Verify {
                 ref_name,
                 old_value,
             } => {
-                let target =
-                    parse_update_ref_target(ref_name).map_err(|msg| stdin_fatal(msg, 129))?;
-                // Git: `verify` with no <oldvalue> (LF) or an empty one (`-z`)
-                // carries the all-zero id, so the ref must NOT exist — it is not
-                // "any value". An absent value therefore differs from `update`
-                // and `delete`, where it means "no CAS".
+                let target = parse_update_ref_target(ref_name, false)
+                    .map_err(|msg| stdin_fatal(msg, 129))?;
                 let old = match old_value.as_deref().filter(|value| !value.is_empty()) {
                     Some(value) => Some(resolve_old_value(value, zero, ref_name).await?),
                     None => Some(OldValue::MustNotExist),
@@ -1218,7 +2212,87 @@ async fn resolve_stdin_batch(
                 PreparedCommand {
                     full_ref: target.full_ref_name(),
                     target,
-                    kind: PreparedKind::Verify { old },
+                    op: UpdateRefBatchOp::Verify {
+                        expected: old.as_ref().map(OldValue::to_batch_expected),
+                    },
+                    no_deref,
+                }
+            }
+            StdinCommand::SymrefCreate {
+                ref_name,
+                new_target,
+            } => {
+                let target =
+                    parse_update_ref_target(ref_name, true).map_err(|msg| stdin_fatal(msg, 129))?;
+                PreparedCommand {
+                    full_ref: target.full_ref_name(),
+                    target,
+                    op: UpdateRefBatchOp::SymrefCreate {
+                        new_target: new_target.clone(),
+                    },
+                    no_deref,
+                }
+            }
+            StdinCommand::SymrefUpdate {
+                ref_name,
+                new_target,
+                old,
+            } => {
+                let target =
+                    parse_update_ref_target(ref_name, true).map_err(|msg| stdin_fatal(msg, 129))?;
+                let expected = match old {
+                    None => None,
+                    Some(StdinSymrefOld::Symref(t)) => {
+                        Some(UpdateRefSymrefExpected::Symref(t.clone()))
+                    }
+                    Some(StdinSymrefOld::Oid(v)) => {
+                        match resolve_old_value(v, zero, ref_name).await? {
+                            OldValue::MustNotExist => Some(UpdateRefSymrefExpected::MustNotExist),
+                            OldValue::Exact(oid) => Some(UpdateRefSymrefExpected::Oid(oid)),
+                        }
+                    }
+                };
+                PreparedCommand {
+                    full_ref: target.full_ref_name(),
+                    target,
+                    op: UpdateRefBatchOp::SymrefUpdate {
+                        new_target: new_target.clone(),
+                        expected,
+                    },
+                    no_deref,
+                }
+            }
+            StdinCommand::SymrefDelete {
+                ref_name,
+                old_target,
+            } => {
+                let target =
+                    parse_update_ref_target(ref_name, true).map_err(|msg| stdin_fatal(msg, 129))?;
+                let expected = old_target
+                    .as_ref()
+                    .map(|t| UpdateRefSymrefExpected::Symref(t.clone()));
+                PreparedCommand {
+                    full_ref: target.full_ref_name(),
+                    target,
+                    op: UpdateRefBatchOp::SymrefDelete { expected },
+                    no_deref,
+                }
+            }
+            StdinCommand::SymrefVerify {
+                ref_name,
+                old_target,
+            } => {
+                let target =
+                    parse_update_ref_target(ref_name, true).map_err(|msg| stdin_fatal(msg, 129))?;
+                let expected = Some(match old_target {
+                    Some(t) => UpdateRefSymrefExpected::Symref(t.clone()),
+                    None => UpdateRefSymrefExpected::MustNotExist,
+                });
+                PreparedCommand {
+                    full_ref: target.full_ref_name(),
+                    target,
+                    op: UpdateRefBatchOp::SymrefVerify { expected },
+                    no_deref,
                 }
             }
             StdinCommand::OptionNoDeref
@@ -1232,62 +2306,7 @@ async fn resolve_stdin_batch(
     Ok(prepared)
 }
 
-/// Compute canonical ref identity for `target` given the live scoped `HEAD`
-/// snapshot (required whenever `target == UpdateRefTarget::Head`).
-fn canonical_ref_for_target(
-    target: &UpdateRefTarget,
-    scoped_head: Option<&Head>,
-) -> Result<(CanonicalRef, bool), UpdateRefTxError> {
-    match target {
-        UpdateRefTarget::LocalBranch { name } => {
-            Ok((CanonicalRef::LocalBranch(name.clone()), false))
-        }
-        UpdateRefTarget::RemoteHead { remote } => {
-            Ok((CanonicalRef::RemoteHead(remote.clone()), false))
-        }
-        UpdateRefTarget::RemoteBranch { remote, name } => Ok((
-            CanonicalRef::RemoteBranch(remote.clone(), name.clone()),
-            false,
-        )),
-        UpdateRefTarget::Tag { name } => Ok((CanonicalRef::Tag(name.clone()), false)),
-        UpdateRefTarget::Head => match scoped_head {
-            Some(Head::Branch(branch_name)) => {
-                Ok((CanonicalRef::LocalBranch(branch_name.clone()), true))
-            }
-            Some(Head::Detached(_)) => Ok((CanonicalRef::DetachedHead, false)),
-            None => Err(UpdateRefTxError::Storage(
-                "missing HEAD snapshot for canonical alias check".to_string(),
-            )),
-        },
-    }
-}
-
-/// Check that no two commands in `prepared` resolve to the same underlying ref
-/// (including `HEAD` aliasing `refs/heads/<current>` under attached HEAD).
-fn check_canonical_aliases(
-    prepared: &[PreparedCommand],
-    scoped_head: Option<&Head>,
-) -> Result<(), UpdateRefTxError> {
-    let mut seen: HashMap<CanonicalRef, bool> = HashMap::new();
-    for command in prepared {
-        let (canonical, via_head) = canonical_ref_for_target(&command.target, scoped_head)?;
-        if let Some(prev_via_head) = seen.insert(canonical.clone(), via_head) {
-            let canonical_ref = canonical.display_name();
-            if prev_via_head || via_head {
-                return Err(UpdateRefTxError::DuplicateViaSymrefHead { canonical_ref });
-            }
-            return Err(UpdateRefTxError::DuplicateCanonicalRef { canonical_ref });
-        }
-    }
-    Ok(())
-}
-
-/// Validate the queued preconditions the way Git's `prepare` does (it locks
-/// the refs there): canonical `HEAD` alias conflicts, symbolic remote HEADs,
-/// branch policy/worktree guards, `create` of an existing ref, and CAS
-/// mismatches are all reported at `prepare`, never acknowledged with
-/// `prepare: ok`. Read-only — the authoritative check still runs inside the
-/// commit transaction.
+/// Validate the queued preconditions the way Git's `prepare` does.
 async fn validate_prepared_batch(
     prepared: &[PreparedCommand],
     scope: &WorktreeScope,
@@ -1295,64 +2314,21 @@ async fn validate_prepared_batch(
     if prepared.is_empty() {
         return Ok(());
     }
-    let has_head = prepared
+    let commands: Vec<UpdateRefBatchCommand> = prepared
         .iter()
-        .any(|command| command.target == UpdateRefTarget::Head);
-    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
-        CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
-    })? {
-        StorageBackendKind::Redb => {
-            let git_store = crate::storage::runtime::open_current_git_store_read_only()
-                .await
-                .map_err(|error| {
-                    CliError::fatal(error.to_string())
-                        .with_stable_code(StableErrorCode::IoReadFailed)
-                })?;
-            let commands: Vec<UpdateRefBatchCommand> = prepared
-                .iter()
-                .map(PreparedCommand::to_batch_command)
-                .collect();
-            let hash_kind = git_internal::hash::get_hash_kind();
-            if let Some((failed_index, rejection)) = git_store
-                .validate_update_ref_batch(scope.worktree_id(), hash_kind, &commands)
-                .await
-                .map_err(|error| map_tx_error(UpdateRefTxError::Storage(error.to_string())))?
-            {
-                let tx_err = rejection_to_tx_error(rejection);
-                if let Some(idx) = failed_index
-                    && let Some(cmd) = prepared.get(idx)
-                {
-                    return Err(map_prepare_error(&cmd.full_ref, tx_err));
-                }
-                return Err(map_tx_error(tx_err));
-            }
-            Ok(())
+        .map(PreparedCommand::to_batch_command)
+        .collect();
+    if let Some((failed_index, rejection)) = validate_batch_via_store(&commands, scope).await? {
+        let tx_err = rejection_to_tx_error(rejection);
+        if let Some(idx) = failed_index
+            && let Some(cmd) = prepared.get(idx)
+        {
+            return Err(map_prepare_error(&cmd.full_ref, tx_err));
         }
-        StorageBackendKind::Sqlite => {
-            let db = request_db().await.map_err(|error| {
-                CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
-            })?;
-            let scoped_head = if has_head {
-                Some(
-                    Head::current_for_scope_result_with_conn(&db, scope)
-                        .await
-                        .map_err(|error| {
-                            map_tx_error(UpdateRefTxError::Storage(error.to_string()))
-                        })?,
-                )
-            } else {
-                None
-            };
-            check_canonical_aliases(prepared, scoped_head.as_ref()).map_err(map_tx_error)?;
-
-            for command in prepared {
-                validate_single_prepared_with_conn(&db, command, scoped_head.as_ref(), scope)
-                    .await
-                    .map_err(|error| map_prepare_error(&command.full_ref, error))?;
-            }
-            Ok(())
-        }
+        return Err(map_tx_error(tx_err));
     }
+    let _ = prepare_batch_notes_sync(&commands)?;
+    Ok(())
 }
 
 /// Apply a resolved batch atomically and return the refs it touched.
@@ -1365,127 +2341,22 @@ async fn apply_prepared_batch(
         return Ok(Vec::new());
     }
     let ref_names: Vec<String> = prepared.iter().map(|c| c.full_ref.clone()).collect();
-    let message = message.to_string();
-    let scope_owned = scope.clone();
-    let has_head = prepared
-        .iter()
-        .any(|command| command.target == UpdateRefTarget::Head);
-
-    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
-        CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
-    })? {
-        StorageBackendKind::Redb => {
-            let git_store = crate::storage::runtime::open_current_git_store_read_write()
-                .await
-                .map_err(|error| {
-                    CliError::fatal(error.to_string())
-                        .with_stable_code(StableErrorCode::IoReadFailed)
-                })?;
-            let request = UpdateRefBatchRequest {
-                worktree_id: scope_owned.worktree_id().map(str::to_string),
-                hash_kind: git_internal::hash::get_hash_kind(),
-                reflog_meta: make_batch_log_meta(message),
-                commands: prepared
-                    .iter()
-                    .map(PreparedCommand::to_batch_command)
-                    .collect(),
-            };
-            match git_store
-                .apply_update_ref_batch_atomic(&request)
-                .await
-                .map_err(|error| map_tx_error(UpdateRefTxError::Storage(error.to_string())))?
-            {
-                UpdateRefBatchOutcome::Applied(_) => {}
-                UpdateRefBatchOutcome::Rejected { rejection, .. } => {
-                    return Err(map_tx_error(rejection_to_tx_error(rejection)));
-                }
-            }
-        }
-        StorageBackendKind::Sqlite => {
-            let db = request_db().await.map_err(|error| {
-                CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
-            })?;
-            crate::internal::db::write_transaction(&db, move |txn| {
-                Box::pin(async move {
-                    // Authoritative live HEAD + canonical alias dedup INSIDE
-                    // the write transaction BEFORE any DB write (URH-02).
-                    let scoped_head = if has_head {
-                        Some(
-                            Head::current_for_scope_result_with_conn(txn, &scope_owned)
-                                .await
-                                .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?,
-                        )
-                    } else {
-                        None
-                    };
-                    check_canonical_aliases(&prepared, scoped_head.as_ref())?;
-
-                    for command in &prepared {
-                        match &command.kind {
-                            PreparedKind::Update { new, old } => {
-                                apply_target_update_with_conn(
-                                    txn,
-                                    &command.target,
-                                    Some(new),
-                                    old.as_ref(),
-                                    &message,
-                                    &scope_owned,
-                                )
-                                .await?;
-                            }
-                            PreparedKind::Create { new } => {
-                                let must_not_exist = OldValue::MustNotExist;
-                                apply_target_update_with_conn(
-                                    txn,
-                                    &command.target,
-                                    Some(new),
-                                    Some(&must_not_exist),
-                                    &message,
-                                    &scope_owned,
-                                )
-                                .await?;
-                            }
-                            PreparedKind::Delete { old } => {
-                                apply_target_update_with_conn(
-                                    txn,
-                                    &command.target,
-                                    None,
-                                    old.as_ref(),
-                                    &message,
-                                    &scope_owned,
-                                )
-                                .await?;
-                            }
-                            PreparedKind::Verify { old } => {
-                                verify_target_value_with_conn(
-                                    txn,
-                                    &command.target,
-                                    old.as_ref(),
-                                    scoped_head.as_ref(),
-                                    &scope_owned,
-                                )
-                                .await?;
-                            }
-                        }
-                    }
-                    Ok::<_, UpdateRefTxError>(())
-                })
-            })
-            .await
-            .map_err(|error| match error {
-                TransactionError::Transaction(tx_err) => map_tx_error(tx_err),
-                TransactionError::Connection(conn_err) => CliError::fatal(conn_err.to_string())
-                    .with_exit_code(128)
-                    .with_stable_code(StableErrorCode::RepoStateInvalid),
-            })?;
-        }
-    }
+    let request = UpdateRefBatchRequest {
+        worktree_id: scope.worktree_id().map(str::to_string),
+        hash_kind: git_internal::hash::get_hash_kind(),
+        reflog_meta: make_batch_log_meta(message.to_string()),
+        commands: prepared
+            .iter()
+            .map(PreparedCommand::to_batch_command)
+            .collect(),
+        notes_sync: Vec::new(),
+    };
+    let _ = apply_batch_via_store(&request).await?;
     Ok(ref_names)
 }
 
 /// True when stdout's pipe has no reader left, so the next acknowledgement
-/// would fail. Checked before a commit so a closed pipe cannot move refs and
-/// then fail to report it.
+/// would fail.
 #[cfg(unix)]
 fn stdout_pipe_closed() -> bool {
     use std::os::fd::AsRawFd;
@@ -1518,567 +2389,6 @@ fn truncate_input(line: &str) -> String {
     }
 }
 
-struct UpdateRefOutcome {
-    old: Option<String>,
-    new: Option<String>,
-}
-
-/// Compare `current` against an optional CAS expectation.
-fn check_cas(
-    full_ref: &str,
-    expected: Option<&OldValue>,
-    current: &Option<String>,
-) -> Result<(), UpdateRefTxError> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    match (expected, current) {
-        (OldValue::MustNotExist, Some(actual)) => Err(UpdateRefTxError::MustNotExist {
-            ref_name: full_ref.to_string(),
-            actual: actual.clone(),
-        }),
-        (OldValue::MustNotExist, None) => Ok(()),
-        (OldValue::Exact(want), actual) if actual.as_deref() != Some(want.as_str()) => {
-            Err(UpdateRefTxError::CasMismatch {
-                ref_name: full_ref.to_string(),
-                expected: want.clone(),
-                actual: actual
-                    .clone()
-                    .unwrap_or_else(|| ObjectHash::zero_str(git_internal::hash::get_hash_kind())),
-            })
-        }
-        (OldValue::Exact(_), _) => Ok(()),
-    }
-}
-
-/// Check `verify` expectation (`None` => must exist; `Some(exp)` => CAS check).
-fn check_verify(
-    full_ref: &str,
-    expected: Option<&OldValue>,
-    current: &Option<String>,
-) -> Result<(), UpdateRefTxError> {
-    let Some(expected) = expected else {
-        if current.is_none() {
-            return Err(UpdateRefTxError::DoesNotExist {
-                ref_name: full_ref.to_string(),
-            });
-        }
-        return Ok(());
-    };
-    check_cas(full_ref, Some(expected), current)
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// SQLite transaction helpers (`*_with_conn`)
-// ─────────────────────────────────────────────────────────────────────────────
-
-async fn check_local_branch_guards_with_conn<C: sea_orm::ConnectionTrait>(
-    txn: &C,
-    branch_name: &str,
-    full_ref: &str,
-    scope: &WorktreeScope,
-) -> Result<(), UpdateRefTxError> {
-    if let Some(other) =
-        Head::branch_checked_out_elsewhere_for_scope_result_with_conn(txn, branch_name, scope)
-            .await
-            .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?
-    {
-        return Err(UpdateRefTxError::CheckedOutElsewhere {
-            ref_name: full_ref.to_string(),
-            branch: branch_name.to_string(),
-            worktree: other,
-        });
-    }
-    let protected = MetadataKv::is_protected_with_conn(txn, branch_name)
-        .await
-        .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-    if protected {
-        return Err(UpdateRefTxError::PolicyBlocked {
-            branch: branch_name.to_string(),
-            policy: "protected".to_string(),
-        });
-    }
-    let archived = MetadataKv::is_archived_with_conn(txn, branch_name)
-        .await
-        .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-    if archived {
-        return Err(UpdateRefTxError::PolicyBlocked {
-            branch: branch_name.to_string(),
-            policy: "archived".to_string(),
-        });
-    }
-    Ok(())
-}
-
-/// Query a local branch row on `txn`, failing closed on duplicate rows.
-async fn find_local_branch_row_with_conn<C: sea_orm::ConnectionTrait>(
-    txn: &C,
-    branch_name: &str,
-) -> Result<Option<reference::Model>, UpdateRefTxError> {
-    let mut rows = reference::Entity::find()
-        .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
-        .filter(reference::Column::Name.eq(branch_name))
-        .filter(reference::Column::Remote.is_null())
-        .all(txn)
-        .await
-        .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-    if rows.len() > 1 {
-        return Err(UpdateRefTxError::Storage(format!(
-            "corrupt reference table: duplicate local branch rows for 'refs/heads/{branch_name}'"
-        )));
-    }
-    Ok(rows.pop())
-}
-
-/// Query a remote-tracking branch row on `txn` using canonical
-/// `(refs/remotes/<remote>/<name>, Some(remote))` first and falling back to
-/// legacy `(<name>, Some(remote))`. Fails closed on duplicate rows.
-async fn find_remote_branch_row_with_conn<C: sea_orm::ConnectionTrait>(
-    txn: &C,
-    remote: &str,
-    short_name: &str,
-) -> Result<Option<reference::Model>, UpdateRefTxError> {
-    let full_ref = format!("{REMOTES_PREFIX}{remote}/{short_name}");
-    let mut full_rows = reference::Entity::find()
-        .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
-        .filter(reference::Column::Name.eq(&full_ref))
-        .filter(reference::Column::Remote.eq(remote))
-        .all(txn)
-        .await
-        .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-    let mut short_rows = reference::Entity::find()
-        .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
-        .filter(reference::Column::Name.eq(short_name))
-        .filter(reference::Column::Remote.eq(remote))
-        .all(txn)
-        .await
-        .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-    if full_rows.len() + short_rows.len() > 1 {
-        return Err(UpdateRefTxError::Storage(format!(
-            "corrupt reference table: duplicate remote branch rows for '{full_ref}'"
-        )));
-    }
-    Ok(full_rows.pop().or_else(|| short_rows.pop()))
-}
-
-/// Read the current OID of `target` on `txn` (rejecting symbolic remote HEADs).
-async fn read_target_current_oid_with_conn<C: sea_orm::ConnectionTrait>(
-    txn: &C,
-    target: &UpdateRefTarget,
-    scoped_head: Option<&Head>,
-    scope: &WorktreeScope,
-) -> Result<Option<String>, UpdateRefTxError> {
-    match target {
-        UpdateRefTarget::LocalBranch { name } => Ok(find_local_branch_row_with_conn(txn, name)
-            .await?
-            .and_then(|row| row.commit)),
-        UpdateRefTarget::RemoteHead { remote } => {
-            let full_ref = target.full_ref_name();
-            match Head::remote_current_result_with_conn(txn, remote)
-                .await
-                .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?
-            {
-                Some(Head::Branch(sym)) => Err(UpdateRefTxError::SymbolicRemoteHeadUnsupported {
-                    ref_name: full_ref,
-                    target: sym,
-                }),
-                Some(Head::Detached(oid)) => Ok(Some(oid.to_string())),
-                None => Ok(None),
-            }
-        }
-        UpdateRefTarget::RemoteBranch { remote, name } => {
-            Ok(find_remote_branch_row_with_conn(txn, remote, name)
-                .await?
-                .and_then(|row| row.commit))
-        }
-        UpdateRefTarget::Tag { name } => {
-            let existing = tag::find_tag_ref_with_conn(txn, name)
-                .await
-                .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-            Ok(existing.and_then(|row| row.target))
-        }
-        UpdateRefTarget::Head => {
-            let live_head = match scoped_head {
-                Some(head) => head.clone(),
-                None => Head::current_for_scope_result_with_conn(txn, scope)
-                    .await
-                    .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?,
-            };
-            match live_head {
-                Head::Branch(branch_name) => Ok(find_local_branch_row_with_conn(txn, &branch_name)
-                    .await?
-                    .and_then(|row| row.commit)),
-                Head::Detached(oid) => Ok(Some(oid.to_string())),
-            }
-        }
-    }
-}
-
-async fn validate_single_prepared_with_conn<C: sea_orm::ConnectionTrait>(
-    txn: &C,
-    command: &PreparedCommand,
-    scoped_head: Option<&Head>,
-    scope: &WorktreeScope,
-) -> Result<(), UpdateRefTxError> {
-    let is_verify = matches!(command.kind, PreparedKind::Verify { .. });
-    match &command.target {
-        UpdateRefTarget::LocalBranch { name } if !is_verify => {
-            check_local_branch_guards_with_conn(txn, name, &command.full_ref, scope).await?;
-        }
-        UpdateRefTarget::Head if !is_verify => {
-            let head = match scoped_head {
-                Some(h) => h.clone(),
-                None => Head::current_for_scope_result_with_conn(txn, scope)
-                    .await
-                    .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?,
-            };
-            if let Head::Branch(branch_name) = head {
-                let row = find_local_branch_row_with_conn(txn, &branch_name).await?;
-                if row.as_ref().and_then(|r| r.commit.as_ref()).is_none() {
-                    return Err(UpdateRefTxError::UnbornHeadUnsupported {
-                        branch: branch_name,
-                    });
-                }
-                check_local_branch_guards_with_conn(
-                    txn,
-                    &branch_name,
-                    &format!("{HEADS_PREFIX}{branch_name}"),
-                    scope,
-                )
-                .await?;
-            }
-        }
-        _ => {}
-    }
-
-    let current =
-        read_target_current_oid_with_conn(txn, &command.target, scoped_head, scope).await?;
-    match &command.kind {
-        PreparedKind::Update { old, .. } => check_cas(&command.full_ref, old.as_ref(), &current),
-        PreparedKind::Create { .. } => {
-            check_cas(&command.full_ref, Some(&OldValue::MustNotExist), &current)
-        }
-        PreparedKind::Delete { old } => check_cas(&command.full_ref, old.as_ref(), &current),
-        PreparedKind::Verify { old } => check_verify(&command.full_ref, old.as_ref(), &current),
-    }
-}
-
-async fn verify_target_value_with_conn<C: sea_orm::ConnectionTrait>(
-    txn: &C,
-    target: &UpdateRefTarget,
-    expected: Option<&OldValue>,
-    scoped_head: Option<&Head>,
-    scope: &WorktreeScope,
-) -> Result<(), UpdateRefTxError> {
-    let current = read_target_current_oid_with_conn(txn, target, scoped_head, scope).await?;
-    check_verify(&target.full_ref_name(), expected, &current)
-}
-
-async fn apply_target_update_with_conn<C: sea_orm::ConnectionTrait>(
-    txn: &C,
-    target: &UpdateRefTarget,
-    new_value: Option<&str>,
-    old_spec: Option<&OldValue>,
-    reflog_reason: &str,
-    scope: &WorktreeScope,
-) -> Result<UpdateRefOutcome, UpdateRefTxError> {
-    let full_ref = target.full_ref_name();
-    let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind());
-
-    match target {
-        UpdateRefTarget::LocalBranch { name } => {
-            check_local_branch_guards_with_conn(txn, name, &full_ref, scope).await?;
-            let existing = find_local_branch_row_with_conn(txn, name).await?;
-            let current = existing.as_ref().and_then(|row| row.commit.clone());
-            check_cas(&full_ref, old_spec, &current)?;
-
-            if let Some(new) = new_value {
-                match existing {
-                    Some(row) => {
-                        let mut active: reference::ActiveModel = row.into();
-                        active.commit = Set(Some(new.to_string()));
-                        active
-                            .update(txn)
-                            .await
-                            .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                    }
-                    None => {
-                        reference::ActiveModel {
-                            name: Set(Some(name.clone())),
-                            kind: Set(reference::ConfigKind::Branch),
-                            commit: Set(Some(new.to_string())),
-                            remote: Set(None),
-                            ..Default::default()
-                        }
-                        .insert(txn)
-                        .await
-                        .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                    }
-                }
-                let old = current.clone().unwrap_or_else(|| zero.clone());
-                write_reflog_for_scope(txn, &full_ref, &old, new, reflog_reason, scope).await?;
-                Ok(UpdateRefOutcome {
-                    old: current,
-                    new: Some(new.to_string()),
-                })
-            } else {
-                let Some(row) = existing else {
-                    return Ok(UpdateRefOutcome {
-                        old: None,
-                        new: None,
-                    });
-                };
-                let old = row.commit.clone().unwrap_or_else(|| zero.clone());
-                let active: reference::ActiveModel = row.into();
-                active
-                    .delete(txn)
-                    .await
-                    .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                MetadataKv::delete_all_for_target_with_conn(txn, MetadataScope::Branch, name)
-                    .await
-                    .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                write_reflog_for_scope(txn, &full_ref, &old, &zero, reflog_reason, scope).await?;
-                Ok(UpdateRefOutcome {
-                    old: Some(old),
-                    new: None,
-                })
-            }
-        }
-        UpdateRefTarget::RemoteHead { remote } => {
-            let current = match Head::remote_current_result_with_conn(txn, remote)
-                .await
-                .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?
-            {
-                Some(Head::Branch(sym)) => {
-                    return Err(UpdateRefTxError::SymbolicRemoteHeadUnsupported {
-                        ref_name: full_ref,
-                        target: sym,
-                    });
-                }
-                Some(Head::Detached(oid)) => Some(oid.to_string()),
-                None => None,
-            };
-            check_cas(&full_ref, old_spec, &current)?;
-
-            if let Some(new) = new_value {
-                let new_oid = parse_repo_oid(new)
-                    .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                Head::update_for_scope_result_with_conn(
-                    txn,
-                    Head::Detached(new_oid),
-                    Some(remote),
-                    scope,
-                )
-                .await
-                .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                let old = current.clone().unwrap_or_else(|| zero.clone());
-                write_reflog_for_scope(txn, &full_ref, &old, new, reflog_reason, scope).await?;
-                Ok(UpdateRefOutcome {
-                    old: current,
-                    new: Some(new.to_string()),
-                })
-            } else {
-                let Some(old) = current.clone() else {
-                    return Ok(UpdateRefOutcome {
-                        old: None,
-                        new: None,
-                    });
-                };
-                Head::delete_remote_head_with_conn(txn, remote)
-                    .await
-                    .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                write_reflog_for_scope(txn, &full_ref, &old, &zero, reflog_reason, scope).await?;
-                Ok(UpdateRefOutcome {
-                    old: Some(old),
-                    new: None,
-                })
-            }
-        }
-        UpdateRefTarget::RemoteBranch { remote, name } => {
-            let existing = find_remote_branch_row_with_conn(txn, remote, name).await?;
-            let current = existing.as_ref().and_then(|row| row.commit.clone());
-            check_cas(&full_ref, old_spec, &current)?;
-
-            if let Some(new) = new_value {
-                match existing {
-                    Some(row) => {
-                        let mut active: reference::ActiveModel = row.into();
-                        active.commit = Set(Some(new.to_string()));
-                        active
-                            .update(txn)
-                            .await
-                            .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                    }
-                    None => {
-                        reference::ActiveModel {
-                            name: Set(Some(full_ref.clone())),
-                            kind: Set(reference::ConfigKind::Branch),
-                            commit: Set(Some(new.to_string())),
-                            remote: Set(Some(remote.clone())),
-                            ..Default::default()
-                        }
-                        .insert(txn)
-                        .await
-                        .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                    }
-                }
-                let old = current.clone().unwrap_or_else(|| zero.clone());
-                write_reflog_for_scope(txn, &full_ref, &old, new, reflog_reason, scope).await?;
-                Ok(UpdateRefOutcome {
-                    old: current,
-                    new: Some(new.to_string()),
-                })
-            } else {
-                let Some(row) = existing else {
-                    return Ok(UpdateRefOutcome {
-                        old: None,
-                        new: None,
-                    });
-                };
-                let old = row.commit.clone().unwrap_or_else(|| zero.clone());
-                let active: reference::ActiveModel = row.into();
-                active
-                    .delete(txn)
-                    .await
-                    .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                write_reflog_for_scope(txn, &full_ref, &old, &zero, reflog_reason, scope).await?;
-                Ok(UpdateRefOutcome {
-                    old: Some(old),
-                    new: None,
-                })
-            }
-        }
-        UpdateRefTarget::Tag { name } => {
-            let existing = tag::find_tag_ref_with_conn(txn, name)
-                .await
-                .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-            let current = existing.and_then(|row| row.target);
-            check_cas(&full_ref, old_spec, &current)?;
-
-            if let Some(new) = new_value {
-                tag::upsert_tag_ref_with_conn(txn, name, new)
-                    .await
-                    .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                let old = current.clone().unwrap_or_else(|| zero.clone());
-                write_reflog_for_scope(txn, &full_ref, &old, new, reflog_reason, scope).await?;
-                Ok(UpdateRefOutcome {
-                    old: current,
-                    new: Some(new.to_string()),
-                })
-            } else {
-                let Some(old) = current.clone() else {
-                    return Ok(UpdateRefOutcome {
-                        old: None,
-                        new: None,
-                    });
-                };
-                tag::delete_tag_ref_with_conn(txn, name)
-                    .await
-                    .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                write_reflog_for_scope(txn, &full_ref, &old, &zero, reflog_reason, scope).await?;
-                Ok(UpdateRefOutcome {
-                    old: Some(old),
-                    new: None,
-                })
-            }
-        }
-        UpdateRefTarget::Head => {
-            let Some(new) = new_value else {
-                return Err(UpdateRefTxError::Storage(
-                    "cannot delete HEAD via update-ref".to_string(),
-                ));
-            };
-            let live_head = Head::current_for_scope_result_with_conn(txn, scope)
-                .await
-                .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-            match live_head {
-                Head::Branch(branch_name) => {
-                    let branch_full_ref = format!("{HEADS_PREFIX}{branch_name}");
-                    let existing = find_local_branch_row_with_conn(txn, &branch_name).await?;
-                    let current = existing.as_ref().and_then(|row| row.commit.clone());
-                    let Some(row) = existing else {
-                        return Err(UpdateRefTxError::UnbornHeadUnsupported {
-                            branch: branch_name,
-                        });
-                    };
-                    let Some(old) = current.clone() else {
-                        return Err(UpdateRefTxError::UnbornHeadUnsupported {
-                            branch: branch_name,
-                        });
-                    };
-                    check_local_branch_guards_with_conn(txn, &branch_name, &branch_full_ref, scope)
-                        .await?;
-                    check_cas(HEAD_REF_NAME, old_spec, &current)?;
-
-                    let mut active: reference::ActiveModel = row.into();
-                    active.commit = Set(Some(new.to_string()));
-                    active
-                        .update(txn)
-                        .await
-                        .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-
-                    // Attached HEAD writes both current-branch reflog and
-                    // worktree-scoped HEAD reflog in the same transaction.
-                    write_reflog_for_scope(txn, &branch_full_ref, &old, new, reflog_reason, scope)
-                        .await?;
-                    write_reflog_for_scope(txn, HEAD_REF_NAME, &old, new, reflog_reason, scope)
-                        .await?;
-
-                    Ok(UpdateRefOutcome {
-                        old: Some(old),
-                        new: Some(new.to_string()),
-                    })
-                }
-                Head::Detached(cur_oid) => {
-                    let old = cur_oid.to_string();
-                    let current = Some(old.clone());
-                    check_cas(HEAD_REF_NAME, old_spec, &current)?;
-
-                    let new_oid = parse_repo_oid(new)
-                        .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                    Head::update_for_scope_result_with_conn(
-                        txn,
-                        Head::Detached(new_oid),
-                        None,
-                        scope,
-                    )
-                    .await
-                    .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
-                    write_reflog_for_scope(txn, HEAD_REF_NAME, &old, new, reflog_reason, scope)
-                        .await?;
-
-                    Ok(UpdateRefOutcome {
-                        old: Some(old),
-                        new: Some(new.to_string()),
-                    })
-                }
-            }
-        }
-    }
-}
-
-/// Write a single `update-ref` reflog entry using the pinned [`WorktreeScope`]
-/// (never leaks the user's CAS operand or falls back to ambient cwd for `HEAD`).
-async fn write_reflog_for_scope<C: sea_orm::ConnectionTrait>(
-    txn: &C,
-    full_ref: &str,
-    old: &str,
-    new: &str,
-    reason: &str,
-    scope: &WorktreeScope,
-) -> Result<(), UpdateRefTxError> {
-    let context = ReflogContext {
-        old_oid: old.to_string(),
-        new_oid: new.to_string(),
-        action: ReflogAction::UpdateRef {
-            message: reason.to_string(),
-        },
-    };
-    Reflog::insert_single_entry_for_scope(txn, &context, full_ref, scope)
-        .await
-        .map_err(|error| UpdateRefTxError::Storage(error.to_string()))
-}
-
 /// The parsed compare-and-swap operand.
 #[derive(Clone)]
 enum OldValue {
@@ -2098,7 +2408,10 @@ impl OldValue {
 }
 
 /// Parse and validate a supported `update-ref` target reference.
-fn parse_update_ref_target(ref_name: &str) -> Result<UpdateRefTarget, String> {
+fn parse_update_ref_target(
+    ref_name: &str,
+    allow_root_symref: bool,
+) -> Result<UpdateRefTarget, String> {
     if ref_name == HEAD_REF_NAME {
         return Ok(UpdateRefTarget::Head);
     }
@@ -2147,23 +2460,44 @@ fn parse_update_ref_target(ref_name: &str) -> Result<UpdateRefTarget, String> {
             name: tag_name.to_string(),
         });
     }
+    if let Some(rest) = ref_name.strip_prefix("refs/") {
+        if rest.is_empty() || !util::is_valid_refname(ref_name) {
+            return Err(format!("invalid ref name '{ref_name}'"));
+        }
+        return Ok(UpdateRefTarget::Generic {
+            name: ref_name.to_string(),
+        });
+    }
+    if PseudoRef::parse(ref_name).is_some() {
+        return Ok(UpdateRefTarget::PseudoRef {
+            name: ref_name.to_string(),
+        });
+    }
+    if allow_root_symref
+        && matches!(
+            validate_symbolic_ref_name(ref_name),
+            Ok(SymbolicRefNameKind::RootRef)
+        )
+    {
+        return Ok(UpdateRefTarget::RootSymref {
+            name: ref_name.to_string(),
+        });
+    }
     Err(format!(
-        "unsupported ref '{ref_name}': update-ref supports HEAD, refs/heads/*, \
-         refs/tags/*, and refs/remotes/*"
+        "unsupported or invalid ref '{ref_name}': expected HEAD, refs/*, or a writable pseudo-ref"
     ))
 }
 
 /// Resolve the `<newvalue>` operand to the object id the ref will point at.
 ///
-/// Uses the unified bounded revision resolver (`resolve_object_spec_bounded_typed`)
-/// and tag-aware streaming object probes (`MAX_TAG_OBJECT_BYTES = 1 MiB`) so
-/// arbitrarily large valid remote-only blobs/trees (`> 4 MiB`) can be verified
-/// without full-body materialization while oversized tags abort early.
-///
-/// - `refs/tags/*`: accepts any existing valid commit, annotated tag (strictly
-///   validated with cycle/depth/size-budget caps), tree, or blob object and
-///   preserves its original object id verbatim.
-/// - `HEAD`, `refs/heads/*`, `refs/remotes/*`: requires an existing commit
+/// - `refs/tags/*`, arbitrary `refs/*`, and writable pseudo-refs: verify only
+///   that `<newvalue>` resolves to an existing object in object storage
+///   (preserving raw OID verbatim without rejecting malformed/dangling tag
+///   payloads needed by `fsck --tags`, `DEFER-UR-07`), while keeping the
+///   streaming object-type integrity probe (`MAX_TAG_OBJECT_BYTES = 1 MiB`)
+///   so arbitrarily large valid remote-only blobs/trees (`> 4 MiB`) pass in
+///   O(chunk) memory.
+/// - `HEAD`, `refs/heads/*`, `refs/remotes/*`: require an existing commit
 ///   object with no implicit peel.
 async fn resolve_new_value(
     value: &str,
@@ -2173,7 +2507,7 @@ async fn resolve_new_value(
 ) -> CliResult<ObjectHash> {
     if value.starts_with("ref:") {
         return Err(usage_fatal(
-            "symbolic refs are not supported by update-ref; use `symbolic-ref`".to_string(),
+            "symbolic refs require `symref-*` or `symbolic-ref`".to_string(),
         ));
     }
     if value == zero {
@@ -2188,23 +2522,6 @@ async fn resolve_new_value(
 
     let storage = util::try_objects_storage().map_err(|_| CliError::repo_not_found())?;
 
-    if matches!(target, UpdateRefTarget::Tag { .. }) {
-        tag::validate_target_object_for_tag(&storage, &object_id).map_err(|error| match error {
-            TagObjectValidationError::NotFound(_) => invalid_target_fatal(format!(
-                "cannot update '{ref_name}': object {value} does not exist in the repository"
-            )),
-            TagObjectValidationError::InvalidTag(detail) => invalid_target_fatal(format!(
-                "cannot update '{ref_name}': invalid tag target '{value}': {detail}"
-            )),
-            TagObjectValidationError::Storage(detail) => CliError::fatal(format!(
-                "cannot update '{ref_name}': could not read object {object_id}: {detail}"
-            ))
-            .with_exit_code(128)
-            .with_stable_code(StableErrorCode::RepoCorrupt),
-        })?;
-        return Ok(object_id);
-    }
-
     let object_type = storage
         .get_object_type_streaming(&object_id, MAX_TAG_OBJECT_BYTES)
         .map_err(|error| match error {
@@ -2217,6 +2534,15 @@ async fn resolve_new_value(
             .with_exit_code(128)
             .with_stable_code(StableErrorCode::RepoCorrupt),
         })?;
+
+    if matches!(
+        target,
+        UpdateRefTarget::Tag { .. }
+            | UpdateRefTarget::Generic { .. }
+            | UpdateRefTarget::PseudoRef { .. }
+    ) {
+        return Ok(object_id);
+    }
 
     if object_type != ObjectType::Commit {
         return Err(invalid_target_fatal(format!(
@@ -2379,12 +2705,18 @@ mod stdin_parse_tests {
             128
         );
         assert_eq!(parse_stdin_command("option deref").unwrap_err().1, 128);
-        assert_eq!(
-            parse_stdin_command("symref-update HEAD refs/heads/main")
-                .unwrap_err()
-                .1,
-            129
-        );
+        assert!(matches!(
+            parse_stdin_command("symref-update HEAD refs/heads/main"),
+            Ok(StdinCommand::SymrefUpdate {
+                ref ref_name,
+                ref new_target,
+                old: None
+            }) if ref_name == "HEAD" && new_target == "refs/heads/main"
+        ));
+        assert!(matches!(
+            parse_stdin_command(r#"create "refs/odd/q\165oted" 1111111111111111111111111111111111111111"#),
+            Ok(StdinCommand::Create { ref ref_name, .. }) if ref_name == "refs/odd/quoted"
+        ));
     }
 }
 
@@ -2397,7 +2729,7 @@ mod tests {
         ObjectTrait, commit::Commit, signature::Signature, tree::Tree,
     };
 
-    use super::{UpdateRefArgs, execute_safe};
+    use super::*;
     use crate::{
         internal::{
             head::Head,
@@ -2855,5 +3187,164 @@ mod tests {
                 assert!(main_logs.is_empty(), "main HEAD reflog must remain empty");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_ref_validator_rejects_symlinked_directories_and_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let storage = dir.path().join(".libra");
+        std::fs::create_dir_all(&storage).expect("mkdir storage");
+
+        // 1. Symlinked `.libra/refs` directory must be rejected.
+        std::os::unix::fs::symlink(outside.path(), storage.join("refs")).expect("symlink refs");
+        let err = validate_replace_dir_no_symlink(&storage)
+            .expect_err("symlinked refs directory must be rejected");
+        assert!(err.to_string().contains("symlinked refs directory"));
+        std::fs::remove_file(storage.join("refs")).expect("rm refs symlink");
+
+        // 2. Symlinked `.libra/refs/replace` directory must be rejected.
+        std::fs::create_dir_all(storage.join("refs")).expect("mkdir refs");
+        std::os::unix::fs::symlink(outside.path(), storage.join("refs").join("replace"))
+            .expect("symlink replace");
+        let err = validate_replace_dir_no_symlink(&storage)
+            .expect_err("symlinked replace directory must be rejected");
+        assert!(err.to_string().contains("symlinked replace ref directory"));
+        std::fs::remove_file(storage.join("refs").join("replace")).expect("rm replace symlink");
+
+        // 3. Symlinked replace target file must be rejected.
+        let replace_dir = storage.join("refs").join("replace");
+        std::fs::create_dir_all(&replace_dir).expect("mkdir replace");
+        let outside_file = outside.path().join("target");
+        std::fs::write(&outside_file, "deadbeef\n").expect("write outside");
+        let link_file = replace_dir.join("1111111111111111111111111111111111111111");
+        std::os::unix::fs::symlink(&outside_file, &link_file).expect("symlink file");
+        let err = validate_replace_file_no_symlink(&link_file)
+            .expect_err("symlinked replace file must be rejected");
+        assert!(err.to_string().contains("symlinked replace ref"));
+    }
+
+    #[test]
+    fn compensating_rollback_preserves_head_deref_cas_and_notes_sync() {
+        let oid_old = "1111111111111111111111111111111111111111".to_string();
+        let oid_new = "2222222222222222222222222222222222222222".to_string();
+        let notes_ref = "refs/notes/commits".to_string();
+        let original = UpdateRefBatchRequest {
+            worktree_id: None,
+            hash_kind: git_internal::hash::HashKind::Sha1,
+            reflog_meta: make_batch_log_meta("test".to_string()),
+            commands: vec![
+                UpdateRefBatchCommand {
+                    target: UpdateRefBatchTarget::Head,
+                    op: UpdateRefBatchOp::Update {
+                        new_oid: oid_new.clone(),
+                        expected: Some(UpdateRefExpected::Exact(oid_old.clone())),
+                    },
+                    no_deref: false,
+                },
+                UpdateRefBatchCommand {
+                    target: UpdateRefBatchTarget::Generic {
+                        name: notes_ref.clone(),
+                    },
+                    op: UpdateRefBatchOp::Create {
+                        new_oid: oid_new.clone(),
+                    },
+                    no_deref: false,
+                },
+            ],
+            notes_sync: vec![UpdateRefNotesSync::ReplaceAll {
+                notes_ref: notes_ref.clone(),
+                entries: std::collections::BTreeMap::from([(oid_old.clone(), oid_new.clone())]),
+            }],
+        };
+        let outcomes = vec![
+            UpdateRefCommandOutcome {
+                old: Some(oid_old.clone()),
+                new: Some(oid_new.clone()),
+            },
+            UpdateRefCommandOutcome {
+                old: None,
+                new: Some(oid_new.clone()),
+            },
+        ];
+
+        let rollback = build_compensating_rollback_request(
+            &original,
+            &outcomes,
+            &std::collections::HashMap::new(),
+        )
+        .expect("rollback request must build");
+
+        // Reversed order: first delete newly created notes ref with CAS on oid_new,
+        // then restore dereferenced HEAD with `no_deref: false` and CAS on oid_new.
+        assert_eq!(rollback.commands.len(), 2);
+        assert_eq!(
+            rollback.commands[0],
+            UpdateRefBatchCommand {
+                target: UpdateRefBatchTarget::Generic {
+                    name: notes_ref.clone(),
+                },
+                op: UpdateRefBatchOp::Delete {
+                    expected: Some(UpdateRefExpected::Exact(oid_new.clone())),
+                },
+                no_deref: false,
+            }
+        );
+        assert_eq!(
+            rollback.commands[1],
+            UpdateRefBatchCommand {
+                target: UpdateRefBatchTarget::Head,
+                op: UpdateRefBatchOp::Update {
+                    new_oid: oid_old.clone(),
+                    expected: Some(UpdateRefExpected::Exact(oid_new.clone())),
+                },
+                no_deref: false,
+            }
+        );
+        assert_eq!(
+            rollback.notes_sync,
+            vec![UpdateRefNotesSync::ReplaceAll {
+                notes_ref,
+                entries: std::collections::BTreeMap::new(),
+            }]
+        );
+
+        // When a `no_deref` direct write overwrote a symbolic HEAD, rollback emits
+        // a CAS-guarded SymrefUpdate back to the prior branch.
+        let mut pre_sym = std::collections::HashMap::new();
+        pre_sym.insert(0usize, "refs/heads/main".to_string());
+        let no_deref_req = UpdateRefBatchRequest {
+            worktree_id: None,
+            hash_kind: git_internal::hash::HashKind::Sha1,
+            reflog_meta: make_batch_log_meta("test".to_string()),
+            commands: vec![UpdateRefBatchCommand {
+                target: UpdateRefBatchTarget::Head,
+                op: UpdateRefBatchOp::Update {
+                    new_oid: oid_new.clone(),
+                    expected: None,
+                },
+                no_deref: true,
+            }],
+            notes_sync: Vec::new(),
+        };
+        let no_deref_outcomes = vec![UpdateRefCommandOutcome {
+            old: Some(oid_old),
+            new: Some(oid_new.clone()),
+        }];
+        let rb_sym =
+            build_compensating_rollback_request(&no_deref_req, &no_deref_outcomes, &pre_sym)
+                .expect("symref rollback");
+        assert_eq!(
+            rb_sym.commands,
+            vec![UpdateRefBatchCommand {
+                target: UpdateRefBatchTarget::Head,
+                op: UpdateRefBatchOp::SymrefUpdate {
+                    new_target: "refs/heads/main".to_string(),
+                    expected: Some(UpdateRefSymrefExpected::Oid(oid_new)),
+                },
+                no_deref: true,
+            }]
+        );
     }
 }

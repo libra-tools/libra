@@ -6537,6 +6537,7 @@ dependencies = [
  "diffs",
  "diffy",
  "dirs 6.0.0",
+ "encoding_rs",
  "errno",
  "fancy-regex 0.16.2",
  "fastcdc",

@@ -140,3 +140,11 @@ same-name unborn orphan without -f clears the index.
 - **unborn orphan 分支上的 `checkout -b`（CSR-16）**：在无提交的 unborn `HEAD` 上不带 `<start-point>` 执行 `checkout -b <new>` 时直接把 unborn `HEAD` 改指向 `<new>`，保留索引与工作区且不留原分支引用。
 - **全远端 DWIM 与多远端歧义不回退 pathspec（CSR-17 / CSR-19）**：`disambiguate_path_argument` 先于 `index_matches_path` 调用 `switch::resolve_checkout_dwim_remote`，多远端匹配直接以 `LBR-CONFLICT-002` 报告 `'<name>' matched multiple (<N>) remote tracking branches`（不再回退为 pathspec，`checkout -- <name>` 仍可显式恢复文件）；唯一远端匹配或经 `checkout.defaultRemote` 消歧选中时，直接按本地远程跟踪引用建分支并设置上游，不再执行 `pull`（`--json` 恒 `pulled: false` 并填充 `tracking.remote`）。
 - **2-way 预检保留可合并改动（CSR-18）**：`switch::ensure_switch_clean_or_force_with_plan` 对跨提交切换执行 Git 2-way merge 预检，在 `checkout -B <branch> <start-point>` 等场景保留目标树未触及的已暂存/未暂存改动（冲突时 `LBR-CONFLICT-002` 拒绝并保持仓库状态不变）。
+
+
+## Wave AC（2026-12-06，`CSR2-04` / `CSR2-11` / `CSR2-12` / `CFP-05`）
+
+- `CSR2-04`：`checkout -p`/`--patch` 旁路远端跟踪 DWIM。
+- `CFP-05`：多远端 DWIM 歧义遵循 `advice.checkoutAmbiguousRemoteBranchName` 并输出 `hint:` 提示。
+- `CSR2-11`：同提交 `checkout -B`/`--detach`/`-b` 保留暂存与工作区改动。
+- `CSR2-12`：unborn `HEAD` 下索引匹配 `<start-point>` 时允许 `checkout -b/-B <new> <start-point>`。

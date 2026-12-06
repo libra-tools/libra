@@ -365,3 +365,9 @@ hint.
 ## Same-Name Unborn Orphan Boundary
 
 switch --orphan refuses the currently checked-out unborn branch with `LBR-CONFLICT-002` (exit 128) and leaves `refs/heads` unchanged. Use `libra checkout [--force] --orphan <same>` to rebuild the currently checked-out unborn branch.
+
+
+## Wave AC Notes (`CFP-05`, `CSR2-11`)
+
+- Ambiguous remote-tracking branch DWIM honors `advice.checkoutAmbiguousRemoteBranchName` (emitting `hint:` guidance unless set to `false`; `CFP-05`).
+- Same-commit `switch`, `switch -c`/`-C`, and `switch --detach` preserve staged and unstaged local changes (`CSR2-11`).

@@ -43,7 +43,7 @@ use crate::{
         reflog::{ReflogAction, ReflogContext, with_reflog},
         repo_hooks::{
             AdvisoryOutcome, RepoHook, RepoHookError, replay_repo_hook_output,
-            run_advisory_repo_hook, run_repo_hook_with_io,
+            run_advisory_repo_hook, run_repo_hook_with_io_and_env,
         },
         tree_plumbing,
     },
@@ -233,7 +233,7 @@ pub struct CommitArgs {
     #[arg(short = 'a', long)]
     pub all: bool,
 
-    /// Skip all `.libra/hooks` lifecycle hooks and commit-message validations.
+    /// Bypass pre-commit and commit-msg hooks as well as conventional commit-message validation.
     #[arg(long = "no-verify")]
     pub no_verify: bool,
 
@@ -2695,7 +2695,7 @@ async fn run_commit_with_index(
     let is_signoff = args.signoff;
     let is_conventional = args.conventional;
     let skip_pre_commit = args.disable_pre || args.no_verify;
-    let skip_all_hooks = args.no_verify;
+    let skip_commit_msg = args.no_verify;
     let skip_conventional_check = args.no_verify;
     // `commit.status` only controls an editor template. Avoid reading it when no
     // editor can open or cleanup would retain comments; explicit CLI toggles
@@ -2915,6 +2915,13 @@ async fn run_commit_with_index(
     // message).
     let parents_commit_ids = get_parents_ids(merge_state.as_ref()).await?;
 
+    let active_cherry_pick_head = resolve_active_cherry_pick_head().await.map_err(|detail| {
+        CommitError::ParentCommitLoad {
+            commit_id: "CHERRY_PICK_HEAD".to_string(),
+            detail,
+        }
+    })?;
+
     // Resolve the commit message (may open the editor for -e/-v or a bare commit).
     let merge_message_seed = if let Some(state) = merge_state.as_ref() {
         let merge_msg_path = util::request_worktree_gitdir_strict().join("MERGE_MSG");
@@ -2930,6 +2937,20 @@ async fn run_commit_with_index(
         } else {
             Some(crate::command::merge::merge_commit_message(state))
         }
+    } else if active_cherry_pick_head.is_some() {
+        let merge_msg_path = util::request_worktree_gitdir_strict().join("MERGE_MSG");
+        if merge_msg_path.exists() {
+            Some(
+                tokio::fs::read_to_string(&merge_msg_path)
+                    .await
+                    .map_err(|e| CommitError::MessageFileRead {
+                        path: merge_msg_path.display().to_string(),
+                        detail: e.to_string(),
+                    })?,
+            )
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -2938,14 +2959,14 @@ async fn run_commit_with_index(
     } else {
         None
     };
-    let message = Box::pin(resolve_final_message(
+    let (message, prepare_modified) = Box::pin(resolve_final_message(
         &args,
         output,
         &parents_commit_ids,
         message_settings,
         status_section,
         dry_run,
-        !dry_run && !skip_all_hooks,
+        !dry_run,
         merge_message_seed.as_deref(),
         squash_message_seed.as_deref(),
         args.no_edit
@@ -3052,7 +3073,7 @@ async fn run_commit_with_index(
             || args.fixup.is_some()
             || args.squash.is_some()
             || args.template.is_some();
-        let final_message = if args.no_edit && !has_explicit_message_source {
+        let final_message = if args.no_edit && !has_explicit_message_source && !prepare_modified {
             parse_commit_msg(&parent_commit.message).0.to_string()
         } else {
             message.clone()
@@ -3069,7 +3090,7 @@ async fn run_commit_with_index(
             commit_message = persist_and_run_commit_msg_hook(
                 &commit_message,
                 output,
-                !skip_all_hooks,
+                !skip_commit_msg,
                 args.allow_empty_message,
             )
             .await?;
@@ -3267,7 +3288,7 @@ async fn run_commit_with_index(
         )
         .await
         .map_err(|error| CommitError::ChangeRevision(error.to_string()))?;
-        let post_commit = if !skip_all_hooks {
+        let post_commit = {
             let outcome = run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
             let rewrite_input = format!("{} {}\n", parents_commit_ids[0], commit.id);
             run_advisory_repo_hook(
@@ -3278,8 +3299,6 @@ async fn run_commit_with_index(
             )
             .await;
             outcome
-        } else {
-            AdvisoryOutcome::NotRun
         };
         sequence_warnings.extend(notes_rewrite_prep.warnings);
         if let Some(plan) = notes_rewrite_prep.plan {
@@ -3329,7 +3348,7 @@ async fn run_commit_with_index(
         commit_message = persist_and_run_commit_msg_hook(
             &commit_message,
             output,
-            !skip_all_hooks,
+            !skip_commit_msg,
             args.allow_empty_message,
         )
         .await?;
@@ -3511,11 +3530,7 @@ async fn run_commit_with_index(
     record_current_repo_commit_revision_for_active_operation(commit.id.to_string(), None)
         .await
         .map_err(|error| CommitError::ChangeRevision(error.to_string()))?;
-    let post_commit = if !skip_all_hooks {
-        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await
-    } else {
-        AdvisoryOutcome::NotRun
-    };
+    let post_commit = run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
 
     let conventional_result = if is_conventional && !skip_conventional_check {
         Some(true)
@@ -3610,7 +3625,7 @@ async fn resolve_final_message(
     merge_message_seed: Option<&str>,
     squash_message_seed: Option<&str>,
     keep_merge_comments: bool,
-) -> Result<String, CommitError> {
+) -> Result<(String, bool), CommitError> {
     let CommitMessageSettings {
         needs_editor,
         mut mode,
@@ -3681,20 +3696,22 @@ async fn resolve_final_message(
         }
     } else if explicit_body.is_some() {
         explicit_body
-    } else if let Some(state) = crate::command::cherry_pick::CherryPickState::load()
-        .await
-        .map_err(|detail| CommitError::ParentCommitLoad {
-            commit_id: "CHERRY_PICK_HEAD".to_string(),
-            detail,
-        })?
+    } else if let Some(seed) = merge_message_seed {
+        Some(seed.to_string())
+    } else if let Some(cherry_pick_oid) =
+        resolve_active_cherry_pick_head()
+            .await
+            .map_err(|detail| CommitError::ParentCommitLoad {
+                commit_id: "CHERRY_PICK_HEAD".to_string(),
+                detail,
+            })?
     {
-        // A commit that concludes a stopped cherry-pick seeds the picked
-        // commit's message, including `--reset-author --no-edit`.
-        Some(load_commit_message(&state.current_oid.to_string()).await?)
+        // A commit that concludes a stopped cherry-pick (or an explicit
+        // `update-ref CHERRY_PICK_HEAD`) seeds the picked commit's message
+        // when no `MERGE_MSG` override was present.
+        Some(load_commit_message(&cherry_pick_oid).await?)
     } else {
-        merge_message_seed
-            .or(squash_message_seed)
-            .map(str::to_string)
+        squash_message_seed.map(str::to_string)
     };
 
     // `-t`/`--template` (or the `commit.template` config) seeds the message only
@@ -3765,14 +3782,17 @@ async fn resolve_final_message(
             args,
             parent_ids,
             template_content.is_some(),
+            squash_message_seed.is_some(),
             &message_path,
         )
         .await?;
-        run_checked_repo_hook(
+        let git_editor_env = editor_cmd.as_deref().unwrap_or(":");
+        run_checked_repo_hook_with_env(
             RepoHook::PrepareCommitMsg,
             &hook_args,
             None,
             Some(&message_path),
+            &[("GIT_EDITOR", git_editor_env)],
             output,
         )
         .await?;
@@ -3896,9 +3916,9 @@ async fn resolve_final_message(
     }
 
     if args.trailers.is_empty() {
-        Ok(resolved)
+        Ok((resolved, prepare_modified))
     } else {
-        Ok(append_trailers(&resolved, &args.trailers))
+        Ok((append_trailers(&resolved, &args.trailers), prepare_modified))
     }
 }
 
@@ -4141,11 +4161,36 @@ async fn load_commit_message(spec: &str) -> Result<String, CommitError> {
     Ok(parse_commit_msg(&commit.message).0.to_string())
 }
 
+async fn resolve_active_cherry_pick_head() -> Result<Option<String>, String> {
+    if let Some(state) = crate::command::cherry_pick::CherryPickState::load().await? {
+        return Ok(Some(state.current_oid.to_string()));
+    }
+    let resolved = crate::internal::pseudo_ref::WorktreePseudoRefs::for_request()
+        .resolve(crate::internal::pseudo_ref::PseudoRef::CherryPickHead)
+        .await?;
+    Ok(resolved.map(|entry| entry.oid))
+}
+
 async fn load_reused_commit_author(args: &CommitArgs) -> Result<Option<Signature>, CommitError> {
-    let Some(spec) = args.reuse_message.as_ref().or(args.reedit_message.as_ref()) else {
-        return Ok(None);
-    };
-    Ok(Some(load_commit_for_message_source(spec).await?.author))
+    if let Some(spec) = args.reuse_message.as_ref().or(args.reedit_message.as_ref()) {
+        return Ok(Some(load_commit_for_message_source(spec).await?.author));
+    }
+    if !args.amend
+        && let Some(cherry_pick_oid) =
+            resolve_active_cherry_pick_head().await.map_err(|detail| {
+                CommitError::ParentCommitLoad {
+                    commit_id: "CHERRY_PICK_HEAD".to_string(),
+                    detail,
+                }
+            })?
+    {
+        return Ok(Some(
+            load_commit_for_message_source(&cherry_pick_oid)
+                .await?
+                .author,
+        ));
+    }
+    Ok(None)
 }
 
 async fn load_commit_for_message_source(spec: &str) -> Result<Commit, CommitError> {
@@ -4978,6 +5023,7 @@ async fn prepare_commit_msg_hook_args(
     args: &CommitArgs,
     parent_ids: &[ObjectHash],
     template_seeded: bool,
+    squash_seeded: bool,
     message_path: &std::path::Path,
 ) -> Result<Vec<String>, CommitError> {
     let message_path = message_path
@@ -5014,6 +5060,8 @@ async fn prepare_commit_msg_hook_args(
         hook_args.push("HEAD".to_string());
     } else if parent_ids.len() > 1 {
         hook_args.push("merge".to_string());
+    } else if squash_seeded {
+        hook_args.push("squash".to_string());
     }
     Ok(hook_args)
 }
@@ -5063,17 +5111,29 @@ async fn run_checked_repo_hook(
     writable_message_file: Option<&std::path::Path>,
     output: &OutputConfig,
 ) -> Result<(), CommitError> {
-    let Some(hook_output) = run_repo_hook_with_io(hook, args, stdin, writable_message_file)
-        .await
-        .map_err(|error| match error {
-            RepoHookError::RefusedByPolicy { hook } => CommitError::HookRefusedByPolicy {
-                hook: hook.as_str(),
-            },
-            other => CommitError::RepositoryHook {
-                hook: hook.as_str(),
-                detail: other.to_string(),
-            },
-        })?
+    run_checked_repo_hook_with_env(hook, args, stdin, writable_message_file, &[], output).await
+}
+
+async fn run_checked_repo_hook_with_env(
+    hook: RepoHook,
+    args: &[String],
+    stdin: Option<&[u8]>,
+    writable_message_file: Option<&std::path::Path>,
+    extra_env: &[(&str, &str)],
+    output: &OutputConfig,
+) -> Result<(), CommitError> {
+    let Some(hook_output) =
+        run_repo_hook_with_io_and_env(hook, args, stdin, writable_message_file, extra_env)
+            .await
+            .map_err(|error| match error {
+                RepoHookError::RefusedByPolicy { hook } => CommitError::HookRefusedByPolicy {
+                    hook: hook.as_str(),
+                },
+                other => CommitError::RepositoryHook {
+                    hook: hook.as_str(),
+                    detail: other.to_string(),
+                },
+            })?
     else {
         return Ok(());
     };
@@ -5209,12 +5269,21 @@ fn with_sequence_warnings(mut output: CommitOutput, warnings: Vec<String>) -> Co
 /// (ADR-HF-03 items 2 and 5, #477 HF-29).
 struct StoppedSequences {
     cherry_pick: Result<Option<crate::internal::sequencer::SequenceState>, String>,
+    explicit_cherry_pick_head: bool,
     revert: Result<Option<Vec<u8>>, String>,
 }
 
 async fn snapshot_stopped_sequences() -> StoppedSequences {
+    let cherry_pick = crate::command::cherry_pick::snapshot_stopped_cherry_pick().await;
+    let explicit_cherry_pick_head = matches!(
+        crate::internal::pseudo_ref::WorktreePseudoRefs::for_request()
+            .resolve(crate::internal::pseudo_ref::PseudoRef::CherryPickHead)
+            .await,
+        Ok(Some(ref entry)) if entry.source == "pseudo_reference"
+    );
     StoppedSequences {
-        cherry_pick: crate::command::cherry_pick::snapshot_stopped_cherry_pick().await,
+        cherry_pick,
+        explicit_cherry_pick_head,
         revert: crate::command::revert::snapshot_stopped_revert(),
     }
 }
@@ -5383,6 +5452,25 @@ async fn conclude_stopped_sequences(stopped: StoppedSequences) -> Vec<String> {
             "commit completed, but the stopped cherry-pick state could not be updated: {error}; finish it with 'libra cherry-pick --quit'"
         ));
         return warnings;
+    }
+    if stopped.explicit_cherry_pick_head {
+        if let Err(error) = crate::command::update_ref::delete_explicit_pseudo_ref(
+            crate::internal::pseudo_ref::PseudoRef::CherryPickHead,
+        )
+        .await
+        {
+            warnings.push(format!(
+                "commit completed, but CHERRY_PICK_HEAD could not be removed: {error}"
+            ));
+        }
+        let merge_msg_path = util::request_worktree_gitdir_strict().join("MERGE_MSG");
+        if merge_msg_path.exists()
+            && let Err(error) = crate::utils::atomic_write::remove_durably(&merge_msg_path)
+        {
+            warnings.push(format!(
+                "commit completed, but MERGE_MSG could not be removed: {error}"
+            ));
+        }
     }
     let revert_snapshot = match stopped.revert {
         Ok(Some(snapshot)) => snapshot,
@@ -5560,12 +5648,7 @@ pub async fn execute_safe(mut args: CommitArgs, output: &OutputConfig) -> CliRes
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
         let reuse = args.reuse_message.is_some() || args.reedit_message.is_some() || args.amend;
-        if !reuse
-            && !matches!(
-                crate::command::cherry_pick::CherryPickState::is_in_progress().await,
-                Ok(true)
-            )
-        {
+        if !reuse && !matches!(resolve_active_cherry_pick_head().await, Ok(Some(_))) {
             return Err(CliError::failure(
                 "--reset-author can be used only with -C, -c or --amend.",
             )
@@ -6585,13 +6668,132 @@ pub(crate) enum CommitSignatureStatus {
     Bad,
 }
 
-/// Detailed result of commit signature verification including signer identity
-/// and non-fatal diagnostics (such as a missing `gpg.ssh.revocationFile`).
+/// Detailed result of commit signature verification including signer identity,
+/// non-fatal diagnostics (such as a missing `gpg.ssh.revocationFile`), and
+/// captured verifier output for `--show-signature` and `verify-commit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommitSignatureVerification {
     pub(crate) status: CommitSignatureStatus,
     pub(crate) signer: Option<String>,
     pub(crate) warnings: Vec<String>,
+    pub(crate) gpg_output: String,
+    pub(crate) raw_status: String,
+}
+
+/// Structured JSON representation of a commit signature verification result.
+#[derive(Debug, Clone, Serialize)]
+pub struct CommitSignatureJson {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer: Option<String>,
+    pub output: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl From<&CommitSignatureVerification> for CommitSignatureJson {
+    fn from(v: &CommitSignatureVerification) -> Self {
+        let status = match v.status {
+            CommitSignatureStatus::Unsigned => "unsigned",
+            CommitSignatureStatus::Good { .. } => "good",
+            CommitSignatureStatus::Bad => "bad",
+        }
+        .to_string();
+        Self {
+            status,
+            signer: v.signer.clone(),
+            output: v.gpg_output.clone(),
+            warnings: v.warnings.clone(),
+        }
+    }
+}
+
+/// Format verifier output and non-fatal warnings for `show --show-signature`
+/// and `log --show-signature`.
+pub(crate) fn format_signature_verification_block(v: &CommitSignatureVerification) -> String {
+    let mut out = String::new();
+    if !v.gpg_output.is_empty() {
+        out.push_str(&v.gpg_output);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    for warning in &v.warnings {
+        out.push_str("warning: ");
+        out.push_str(warning);
+        out.push('\n');
+    }
+    out
+}
+
+/// Resolve effective `--show-signature` / `--no-show-signature` / `log.showSignature`.
+///
+/// Always validates `log.showSignature` when present (failing closed with
+/// `LBR-CLI-002` on invalid booleans, matching Git).
+pub(crate) async fn resolve_log_show_signature(
+    show_signature: bool,
+    no_show_signature: bool,
+) -> CliResult<bool> {
+    let config_default = match crate::internal::config::read_cascaded_config_value_strict(
+        LocalIdentityTarget::CurrentRepo,
+        "log.showSignature",
+    )
+    .await
+    {
+        Ok(Some(raw)) => match parse_git_config_bool(&raw) {
+            Some(flag) => flag,
+            None => {
+                return Err(CliError::command_usage(format!(
+                    "bad boolean config value '{raw}' for 'log.showSignature'"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            }
+        },
+        Ok(None) => false,
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to read config 'log.showSignature': {err:#}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+    if show_signature {
+        Ok(true)
+    } else if no_show_signature {
+        Ok(false)
+    } else {
+        Ok(config_default)
+    }
+}
+
+/// Extract the exact unsigned commit payload bytes if the commit carries a
+/// `gpgsig` / `gpgsig-sha256` header (used by `verify-commit --verbose`).
+pub(crate) fn extract_unsigned_commit_payload(
+    commit: &Commit,
+) -> Result<Option<Vec<u8>>, CommitError> {
+    match extract_commit_signature_and_payload(commit)? {
+        ExtractedCommitSignature::Present { payload, .. } => Ok(Some(payload)),
+        ExtractedCommitSignature::Unsigned | ExtractedCommitSignature::Malformed => Ok(None),
+    }
+}
+
+fn combine_ssh_verifier_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut out = String::new();
+    let stdout_str = String::from_utf8_lossy(stdout);
+    let stderr_str = String::from_utf8_lossy(stderr);
+    if !stdout_str.is_empty() {
+        out.push_str(&stdout_str);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if !stderr_str.is_empty() {
+        out.push_str(&stderr_str);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 enum ExtractedCommitSignature {
@@ -6821,11 +7023,16 @@ async fn verify_external_gpg_signature(
     drop(temp_dir);
     let output = output?;
 
+    let gpg_output = String::from_utf8_lossy(&output.stderr).into_owned();
+    let raw_status = String::from_utf8_lossy(&output.stdout).into_owned();
+
     if !output.status.success() {
         return Ok(CommitSignatureVerification {
             status: CommitSignatureStatus::Bad,
             signer: None,
             warnings: Vec::new(),
+            gpg_output,
+            raw_status,
         });
     }
 
@@ -6834,6 +7041,8 @@ async fn verify_external_gpg_signature(
         status,
         signer,
         warnings: Vec::new(),
+        gpg_output,
+        raw_status,
     })
 }
 
@@ -7057,6 +7266,7 @@ async fn verify_ssh_commit_signature(
         .await;
         drop(temp_dir);
         let cnv_out = cnv_out?;
+        let gpg_output = combine_ssh_verifier_output(&cnv_out.stdout, &cnv_out.stderr);
         return Ok(CommitSignatureVerification {
             status: if cnv_out.status.success() {
                 CommitSignatureStatus::Good {
@@ -7067,6 +7277,8 @@ async fn verify_ssh_commit_signature(
             },
             signer: None,
             warnings: Vec::new(),
+            gpg_output,
+            raw_status: String::new(),
         });
     }
 
@@ -7123,6 +7335,7 @@ async fn verify_ssh_commit_signature(
     };
 
     let mut tried = HashSet::new();
+    let mut last_ssh_output = String::new();
     for principal in &principals {
         if !tried.insert(principal.clone()) {
             continue;
@@ -7137,15 +7350,26 @@ async fn verify_ssh_commit_signature(
             v_timeout,
         )
         .await?;
+        let rendered = combine_ssh_verifier_output(&v_out.stdout, &v_out.stderr);
         if v_out.status.success() {
             drop(temp_dir);
+            let gpg_output = if rendered.is_empty() {
+                format!("Good \"git\" signature for {principal}\n")
+            } else {
+                rendered
+            };
             return Ok(CommitSignatureVerification {
                 status: CommitSignatureStatus::Good {
                     trust: SignatureTrustLevel::Fully,
                 },
                 signer: Some(principal.clone()),
                 warnings,
+                gpg_output,
+                raw_status: String::new(),
             });
+        }
+        if !rendered.is_empty() {
+            last_ssh_output = rendered;
         }
     }
 
@@ -7175,15 +7399,26 @@ async fn verify_ssh_commit_signature(
                 v_timeout,
             )
             .await?;
+            let rendered = combine_ssh_verifier_output(&v_out.stdout, &v_out.stderr);
             if v_out.status.success() {
                 drop(temp_dir);
+                let gpg_output = if rendered.is_empty() {
+                    format!("Good \"git\" signature for {principal}\n")
+                } else {
+                    rendered
+                };
                 return Ok(CommitSignatureVerification {
                     status: CommitSignatureStatus::Good {
                         trust: SignatureTrustLevel::Fully,
                     },
                     signer: Some(principal),
                     warnings,
+                    gpg_output,
+                    raw_status: String::new(),
                 });
+            }
+            if !rendered.is_empty() {
+                last_ssh_output = rendered;
             }
         }
     }
@@ -7193,6 +7428,8 @@ async fn verify_ssh_commit_signature(
         status: CommitSignatureStatus::Bad,
         signer: None,
         warnings,
+        gpg_output: last_ssh_output,
+        raw_status: String::new(),
     })
 }
 
@@ -7215,6 +7452,8 @@ pub(crate) async fn verify_commit_signature_detailed(
                 status: CommitSignatureStatus::Unsigned,
                 signer: None,
                 warnings: Vec::new(),
+                gpg_output: String::new(),
+                raw_status: String::new(),
             });
         }
         ExtractedCommitSignature::Malformed => {
@@ -7222,6 +7461,8 @@ pub(crate) async fn verify_commit_signature_detailed(
                 status: CommitSignatureStatus::Bad,
                 signer: None,
                 warnings: Vec::new(),
+                gpg_output: String::new(),
+                raw_status: String::new(),
             });
         }
         ExtractedCommitSignature::Present { armored, payload } => (armored, payload),
@@ -7236,6 +7477,8 @@ pub(crate) async fn verify_commit_signature_detailed(
             status: CommitSignatureStatus::Bad,
             signer: None,
             warnings: Vec::new(),
+            gpg_output: String::new(),
+            raw_status: String::new(),
         });
     }
 
@@ -7258,6 +7501,8 @@ pub(crate) async fn verify_commit_signature_detailed(
                 status: CommitSignatureStatus::Bad,
                 signer: None,
                 warnings: Vec::new(),
+                gpg_output: String::new(),
+                raw_status: String::new(),
             });
         }
     };
@@ -7274,18 +7519,25 @@ pub(crate) async fn verify_commit_signature_detailed(
         let signer = vault::configured_signing_user_id().await.map_err(|e| {
             CommitError::VaultSign(format!("failed to read vault signing user: {e}"))
         })?;
+        let gpg_output = format!("gpg: Good signature from \"{signer}\" [ultimate]\n");
+        let raw_status =
+            format!("[GNUPG:] GOODSIG vault {signer}\n[GNUPG:] TRUST_ULTIMATE 0 pgp\n");
         Ok(CommitSignatureVerification {
             status: CommitSignatureStatus::Good {
                 trust: SignatureTrustLevel::Ultimate,
             },
             signer: Some(signer),
             warnings: Vec::new(),
+            gpg_output,
+            raw_status,
         })
     } else {
         Ok(CommitSignatureVerification {
             status: CommitSignatureStatus::Bad,
             signer: None,
             warnings: Vec::new(),
+            gpg_output: "gpg: BAD signature\n".to_string(),
+            raw_status: "[GNUPG:] BADSIG vault\n".to_string(),
         })
     }
 }

@@ -29,7 +29,7 @@ For large files, the `-L` option restricts output to a specific line range, redu
 | Revision | | positional (optional) | Optional positive starting revision (defaults to `HEAD`) and/or at most one excluded boundary revision (`^<rev>`). Accepted in Git order (`[<rev>] [^<rev>] [--] <file>`) or legacy order (`<file> <commit>` when no `^<rev>` is present). An excluded `^<rev>` stops history traversal at that commit and its ancestors and marks them as boundaries (even under `--root` / `blame.showRoot`). When two bare arguments are given without `^<rev>` and the first resolves as a valid revision (even if it is also a file path), Git `<rev> <file>` order wins; pass `-- <file>` to force path interpretation. Unsupported revision forms (multiple `^<rev>`, empty `^`, `file ^<rev>`, or `A..B` ranges) fail closed (`LBR-CLI-002`). |
 | File | | positional (required) | The file to blame. Must exist in the specified revision (or, when no explicit positive revision is given and the path is absent from `HEAD`, exist as a clean regular stage-0 entry in the index whose working-tree bytes match on Unix). May follow `--` to disambiguate paths that also match a revision name or start with `-`. |
 | Line range | `-L` | `-L <RANGE>` | Restrict blame to a line range. Repeatable; ranges are merged. See formats below. |
-| Show email | `-e` | `--show-email` | Show the author email (as `<email>`) instead of the author name in the default output. |
+| Show email | `-e` | `--show-email` / `--no-show-email` | Show (or suppress) the author email (as `<email>`) instead of the author name in the default output (last-one-wins, overriding cascaded `blame.showEmail`; `CSN-01`). |
 | Long hash | `-l` | | Show the full commit hash instead of the abbreviated one. |
 | No abbrev | | `--no-abbrev` | Show the full commit hash (countermands `--abbrev`; equivalent to `-l`). |
 | Suppress | `-s` | | Suppress the author name and timestamp columns (show only hash + line). |
@@ -227,7 +227,7 @@ When **no** explicit positive revision is given and `<file>` is absent from `HEA
 | Line range (regex) | `-L /regex/` / `-L /start/,/end/` | `-L /regex/` | N/A |
 | Line range (funcname) | Not supported | `-L :<funcname>` | N/A |
 | Reverse blame | `--reverse <start>[..<end>]` (linear history & `--first-parent` merge chains; default, `--porcelain`, and `--json` for SHA-1/SHA-256; non-first-parent merge graphs and `-L`/`-M`/`-C`/`--incremental`/`--line-porcelain`/`--ignore-rev`/`--ignore-revs-file`/`-c`/`--root`/`-b` fail closed) | `--reverse` | N/A |
-| Show email | `-e` / `--show-email` (default human output & `-c -e`) | `-e` / `--show-email` | N/A |
+| Show email | `-e` / `--show-email` / `--no-show-email` & `blame.showEmail` (default human output & `-c -e`) | `-e` / `--show-email` / `--no-show-email` & `blame.showEmail` | N/A |
 | Annotate layout | `-c` (tab-separated layout, `-c -e` supported) | `-c` | N/A |
 | Long hash | `-l` | `-l` | N/A |
 | No abbrev | `--no-abbrev` | `--no-abbrev` | N/A |

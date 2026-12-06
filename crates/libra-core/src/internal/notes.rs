@@ -4,7 +4,20 @@
 //! SQLite `notes` table. Each row maps a (`notes_ref`, `object`) pair to a blob
 //! hash. The default notes ref is `refs/notes/commits`.
 
-use git_internal::{errors::GitError, hash::ObjectHash, internal::object::ObjectTrait};
+use std::collections::BTreeMap;
+
+use git_internal::{
+    errors::GitError,
+    hash::ObjectHash,
+    internal::object::{
+        ObjectTrait,
+        commit::Commit,
+        signature::{Signature, SignatureType},
+        tag::Tag as GitTag,
+        tree::{Tree, TreeItem, TreeItemMode},
+        types::ObjectType,
+    },
+};
 use sea_orm::{ConnectionTrait, DbErr, Statement};
 
 use crate::{internal::db::get_db_conn_instance, utils::util};
@@ -221,10 +234,10 @@ pub struct CommitMergeResult {
 
 /// Apply a materialized manual merge (`notes merge --commit`).
 ///
-/// All row checks happen before any write inside one transaction, so a
-/// concurrent change leaves the table untouched. Every merge form holds the
-/// worktree-scoped `NOTES_MERGE_LOCK`, and the commit-in-progress marker turns a
-/// crash window into a fail-closed state (retry semantics: `PM-38`).
+/// All row checks happen before any write, the Git notes tree and commit
+/// objects are persisted BEFORE mutating any database state or creating the
+/// commit-in-progress marker, and the `notes` table rows plus `refs/notes/*`
+/// update commit in one atomic transaction on both SQLite and Redb.
 pub async fn commit_merge() -> Result<CommitMergeResult, NotesError> {
     let _lock = NotesMergeLock::acquire()?;
     let dir = merge_state_dir()?;
@@ -270,342 +283,673 @@ pub async fn commit_merge() -> Result<CommitMergeResult, NotesError> {
     }
 
     let marker = dir.join(NOTES_MERGE_COMMITTING);
-    match crate::storage::runtime::detect_current_repo_backend()
-        .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
+    let current_map = load_notes_map(&state.target_ref).await?;
+
+    // A pre-existing marker means the previous commit crashed before or after
+    // its transaction. Retry CONFIRMS only (never replays): every row must
+    // already hold its target value, in which case the three state paths are
+    // cleaned up; otherwise fail closed and keep everything so the user can
+    // `--abort` and merge again (`PM-38`).
+    if marker.exists() {
+        for (object, _before, target) in &targets {
+            if current_map.get(object).map(String::as_str) != Some(target.as_str()) {
+                return Err(NotesError::MergeRaced {
+                    object: object.clone(),
+                });
+            }
+        }
+        for copy in &state.to_copy {
+            if current_map.get(&copy.object).map(String::as_str) != Some(copy.source.as_str()) {
+                return Err(NotesError::MergeRaced {
+                    object: copy.object.clone(),
+                });
+            }
+        }
+        let skipped = targets.len() + state.to_copy.len();
+        let _ = std::fs::remove_file(&state_path);
+        let _ = std::fs::remove_dir_all(&worktree);
+        let _ = std::fs::remove_file(&marker);
+        return Ok(CommitMergeResult {
+            notes_ref: state.target_ref,
+            source_ref: state.source_ref,
+            applied: 0,
+            skipped,
+        });
+    }
+
+    // Verify preconditions against the current snapshot and build the CAS ops
+    // plus post-merge notes map BEFORE persisting Git objects or touching DB.
+    let mut ops: Vec<crate::storage::UpdateRefNoteOp> = Vec::new();
+    let mut post_map = current_map.clone();
+    let mut skipped = 0usize;
+
+    for (object, before, target) in &targets {
+        let current = current_map.get(object).map(String::as_str);
+        if current == Some(target.as_str()) {
+            skipped += 1;
+        } else if current == Some(before.as_str()) {
+            if before == target {
+                skipped += 1;
+            } else {
+                ops.push(crate::storage::UpdateRefNoteOp::UpdateIfMatches {
+                    object: object.clone(),
+                    expected_blob: before.clone(),
+                    new_blob: target.clone(),
+                });
+                post_map.insert(object.clone(), target.clone());
+            }
+        } else {
+            return Err(NotesError::MergeRaced {
+                object: object.clone(),
+            });
+        }
+    }
+    for copy in &state.to_copy {
+        match current_map.get(&copy.object).map(String::as_str) {
+            None => {
+                ops.push(crate::storage::UpdateRefNoteOp::InsertIfAbsent {
+                    object: copy.object.clone(),
+                    blob: copy.source.clone(),
+                });
+                post_map.insert(copy.object.clone(), copy.source.clone());
+            }
+            Some(cur) if cur == copy.source.as_str() => {
+                skipped += 1;
+            }
+            Some(_) => {
+                return Err(NotesError::MergeRaced {
+                    object: copy.object.clone(),
+                });
+            }
+        }
+    }
+
+    let applied = ops.len();
+
+    // Persist the Git notes Tree + Commit objects FIRST (propagating any
+    // object-store failure before creating the committing marker or mutating
+    // the database).
+    let materialized = if applied > 0 {
+        Some(build_and_persist_notes_commit(&state.target_ref, &post_map, "merge").await?)
+    } else {
+        None
+    };
+
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
     {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(NotesError::MergeInProgress);
+        }
+        Err(error) => {
+            return Err(NotesError::MergeStateIo {
+                path: marker.display().to_string(),
+                detail: error.to_string(),
+            });
+        }
+    }
+
+    if let Some((commit_oid, prev_oid)) = materialized {
+        match commit_notes_and_ref_atomic(
+            &state.target_ref,
+            commit_oid,
+            prev_oid,
+            ops,
+            false,
+            "merge",
+        )
+        .await
+        {
+            Ok(crate::storage::UpdateRefBatchOutcome::Applied(_)) => {}
+            Ok(crate::storage::UpdateRefBatchOutcome::Rejected {
+                rejection: crate::storage::UpdateRefBatchRejection::NotesConflict { object, .. },
+                ..
+            }) => {
+                let _ = std::fs::remove_file(&marker);
+                return Err(NotesError::MergeRaced { object });
+            }
+            Ok(crate::storage::UpdateRefBatchOutcome::Rejected { rejection, .. }) => {
+                let _ = std::fs::remove_file(&marker);
+                return Err(NotesError::MergeRaced {
+                    object: format!("{}: {rejection:?}", state.target_ref),
+                });
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&marker);
+                return Err(err);
+            }
+        }
+    }
+
+    // Cleanup order from ADR-PM-02: state, worktree, marker.
+    let _ = std::fs::remove_file(&state_path);
+    let _ = std::fs::remove_dir_all(&worktree);
+    let _ = std::fs::remove_file(&marker);
+
+    Ok(CommitMergeResult {
+        notes_ref: state.target_ref,
+        source_ref: state.source_ref,
+        applied,
+        skipped,
+    })
+}
+
+/// Normalize a user-supplied `--ref` value matching Git's `expand_notes_ref`:
+/// - `refs/notes/...` passes through unchanged;
+/// - `notes/...` expands to `refs/notes/...`;
+/// - any other non-empty string (including `review` or `refs/heads/main`)
+///   expands to `refs/notes/<raw>` (`CSN-14` / `TC-2062`).
+pub fn normalize_notes_ref(raw: &str) -> Result<String, NotesError> {
+    if raw.is_empty() {
+        return Err(NotesError::InvalidNotesRef(raw.to_string()));
+    }
+    if raw.starts_with("refs/notes/") {
+        return Ok(raw.to_string());
+    }
+    if raw.starts_with("notes/") {
+        return Ok(format!("refs/{raw}"));
+    }
+    Ok(format!("refs/notes/{raw}"))
+}
+
+/// Validates that a notes ref starts with `refs/notes/` and is a valid Git refname.
+pub fn validate_notes_ref(notes_ref: &str) -> Result<(), NotesError> {
+    if let Some(rest) = notes_ref.strip_prefix("refs/notes/")
+        && !rest.is_empty()
+        && util::is_valid_refname(notes_ref)
+    {
+        Ok(())
+    } else {
+        Err(NotesError::InvalidNotesRef(notes_ref.to_string()))
+    }
+}
+
+/// Returns `true` if `raw` looks like a revision/tree-ish/reflog expression
+/// rather than a plain writable notes ref name (e.g. `commits^{tree}`, `commits@{1}`).
+pub fn is_treeish_or_reflog_notes_spec(raw: &str) -> bool {
+    if raw.contains("^{") || raw.contains("@{") || raw.contains('~') || raw.contains('^') {
+        return true;
+    }
+    match normalize_notes_ref(raw) {
+        Ok(expanded) => validate_notes_ref(&expanded).is_err(),
+        Err(_) => true,
+    }
+}
+
+/// Extract all `(annotated_object_oid, note_blob_oid)` entries from a notes tree,
+/// supporting both flat `<oid>` blob entries and Git fanout `xx/yy...` subtrees.
+fn collect_notes_from_tree(
+    storage: &crate::utils::client_storage::ClientStorage,
+    tree_id: &ObjectHash,
+    prefix: &str,
+    expected_hex_len: usize,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), NotesError> {
+    let raw = storage.get(tree_id).map_err(|e| {
+        NotesError::ResolveFailed(format!("failed to load notes tree {tree_id}: {e}"))
+    })?;
+    let tree = Tree::from_bytes(&raw, *tree_id).map_err(|e| {
+        NotesError::ResolveFailed(format!("failed to parse notes tree {tree_id}: {e}"))
+    })?;
+    for item in tree.tree_items {
+        let joined = format!("{prefix}{}", item.name);
+        match item.mode {
+            TreeItemMode::Tree
+                if item.name.bytes().all(|b| b.is_ascii_hexdigit())
+                    && joined.len() < expected_hex_len =>
+            {
+                collect_notes_from_tree(storage, &item.id, &joined, expected_hex_len, out)?;
+            }
+            TreeItemMode::Blob | TreeItemMode::BlobExecutable
+                if joined.len() == expected_hex_len
+                    && joined.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                out.insert(joined.to_ascii_lowercase(), item.id.to_string());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Peel an object OID (commit, tag, or tree) to its root `Tree` OID.
+fn peel_object_to_tree(
+    storage: &crate::utils::client_storage::ClientStorage,
+    start: ObjectHash,
+) -> Result<Option<ObjectHash>, NotesError> {
+    let mut cur = start;
+    for _ in 0..32 {
+        let obj_type = storage
+            .get_object_type_streaming(&cur, u64::MAX)
+            .map_err(|e| {
+                NotesError::ResolveFailed(format!("failed to inspect notes object {cur}: {e}"))
+            })?;
+        match obj_type {
+            ObjectType::Tree => return Ok(Some(cur)),
+            ObjectType::Commit => {
+                let raw = storage.get(&cur).map_err(|e| {
+                    NotesError::ResolveFailed(format!("failed to load notes commit {cur}: {e}"))
+                })?;
+                let commit = Commit::from_bytes(&raw, cur).map_err(|e| {
+                    NotesError::ResolveFailed(format!("failed to parse notes commit {cur}: {e}"))
+                })?;
+                return Ok(Some(commit.tree_id));
+            }
+            ObjectType::Tag => {
+                let raw = storage.get(&cur).map_err(|e| {
+                    NotesError::ResolveFailed(format!("failed to load notes tag {cur}: {e}"))
+                })?;
+                let tag = GitTag::from_bytes(&raw, cur).map_err(|e| {
+                    NotesError::ResolveFailed(format!("failed to parse notes tag {cur}: {e}"))
+                })?;
+                cur = tag.object_hash;
+            }
+            _ => return Ok(None),
+        }
+    }
+    Err(NotesError::ResolveFailed(format!(
+        "tag peel depth exceeded while resolving notes tree {start}"
+    )))
+}
+
+/// Resolve a notes tree-ish/reflog spec (e.g. `commits^{tree}`, `commits@{1}`,
+/// `refs/notes/commits^{tree}`, `<tree-oid>`) and extract its `(object -> blob)` map.
+async fn load_notes_map_from_treeish(
+    raw_spec: &str,
+) -> Result<BTreeMap<String, String>, NotesError> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(expanded) = normalize_notes_ref(raw_spec) {
+        candidates.push(expanded);
+    }
+    if !candidates.iter().any(|c| c == raw_spec) {
+        candidates.push(raw_spec.to_string());
+    }
+
+    let mut resolved_oid = None;
+    let mut last_err = None;
+    for candidate in &candidates {
+        match util::resolve_object_spec_typed(candidate).await {
+            Ok(oid) => {
+                resolved_oid = Some(oid);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err.to_string());
+            }
+        }
+    }
+    let Some(oid) = resolved_oid else {
+        return Err(NotesError::InvalidNotesRef(format!(
+            "{raw_spec} ({})",
+            last_err.unwrap_or_else(|| "not a valid notes tree-ish".to_string())
+        )));
+    };
+    let storage =
+        crate::utils::client_storage::ClientStorage::try_init(crate::utils::path::objects())?;
+    let Some(tree_id) = peel_object_to_tree(&storage, oid)? else {
+        return Err(NotesError::InvalidNotesRef(format!(
+            "object '{raw_spec}' is not a notes tree-ish"
+        )));
+    };
+    let expected_hex_len = git_internal::hash::get_hash_kind().hex_len();
+    let mut map = BTreeMap::new();
+    collect_notes_from_tree(&storage, &tree_id, "", expected_hex_len, &mut map)?;
+    Ok(map)
+}
+
+/// Read-only `notes list` against a tree-ish or reflog expression (`CSN-14` / `TC-2059`).
+pub async fn list_from_treeish(
+    raw_spec: &str,
+    object: Option<&str>,
+) -> Result<Vec<NoteEntry>, NotesError> {
+    let map = load_notes_map_from_treeish(raw_spec).await?;
+    if let Some(obj) = object {
+        let obj_str = resolve_object(Some(obj)).await?.to_string();
+        let note_hash = map.get(&obj_str).cloned();
+        Ok(vec![NoteEntry {
+            note_hash,
+            annotated_object: obj_str,
+        }])
+    } else {
+        Ok(map
+            .into_iter()
+            .map(|(annotated_object, note_hash)| NoteEntry {
+                note_hash: Some(note_hash),
+                annotated_object,
+            })
+            .collect())
+    }
+}
+
+/// Read-only `notes show` (byte-exact) against a tree-ish or reflog expression (`CSN-14` / `TC-2059`).
+pub async fn show_bytes_from_treeish(
+    raw_spec: &str,
+    object: Option<&str>,
+) -> Result<(String, String, Vec<u8>), NotesError> {
+    let obj_hash = resolve_object(object).await?;
+    let obj_str = obj_hash.to_string();
+    let map = load_notes_map_from_treeish(raw_spec).await?;
+    let blob_hash = map
+        .get(&obj_str)
+        .cloned()
+        .ok_or_else(|| NotesError::NotFound {
+            notes_ref: raw_spec.to_string(),
+            object: obj_str.clone(),
+        })?;
+    let blob_hash_parsed = crate::internal::object_format::parse_repo_oid(&blob_hash)
+        .map_err(|e| NotesError::InvalidObject(blob_hash.clone(), e.to_string()))?;
+    let storage =
+        crate::utils::client_storage::ClientStorage::try_init(crate::utils::path::objects())?;
+    let data = storage.get(&blob_hash_parsed).map_err(|e| {
+        NotesError::InvalidObject(blob_hash.clone(), format!("failed to read blob: {e}"))
+    })?;
+    Ok((obj_str, blob_hash, data))
+}
+
+async fn load_notes_map(notes_ref: &str) -> Result<BTreeMap<String, String>, NotesError> {
+    let entries = list(notes_ref, None).await?;
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        if let Some(blob) = entry.note_hash {
+            map.insert(entry.annotated_object, blob);
+        }
+    }
+    Ok(map)
+}
+
+async fn apply_notes_batch_atomic(
+    req: &crate::storage::UpdateRefBatchRequest,
+) -> Result<crate::storage::UpdateRefBatchOutcome, NotesError> {
+    let backend = crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
+    match backend {
+        crate::storage::StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let db = get_db_conn_instance().await;
+                let store = crate::storage::SqliteGitStore::from_connection(db, false);
+                crate::storage::GitStore::apply_update_ref_batch_atomic(&store, req)
+                    .await
+                    .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                Err(NotesError::from(DbErr::Custom(
+                    "SQLite backend is not enabled in this build".to_string(),
+                )))
+            }
+        }
         crate::storage::StorageBackendKind::Redb => {
             let store = crate::storage::runtime::open_current_git_store_read_write()
                 .await
                 .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
+            store
+                .apply_update_ref_batch_atomic(req)
+                .await
+                .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))
+        }
+    }
+}
 
-            if marker.exists() {
-                for (object, _before, target) in &targets {
-                    let current = store
-                        .get_note(&state.target_ref, object)
-                        .await
-                        .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
-                        .map(|r| r.blob);
-                    if current.as_deref() != Some(target.as_str()) {
-                        return Err(NotesError::MergeRaced {
-                            object: object.clone(),
-                        });
-                    }
-                }
-                for copy in &state.to_copy {
-                    let current = store
-                        .get_note(&state.target_ref, &copy.object)
-                        .await
-                        .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
-                        .map(|r| r.blob);
-                    if current.as_deref() != Some(copy.source.as_str()) {
-                        return Err(NotesError::MergeRaced {
-                            object: copy.object.clone(),
-                        });
-                    }
-                }
-                let skipped = targets.len() + state.to_copy.len();
-                let _ = std::fs::remove_file(&state_path);
-                let _ = std::fs::remove_dir_all(&worktree);
-                let _ = std::fs::remove_file(&marker);
-                return Ok(CommitMergeResult {
-                    notes_ref: state.target_ref,
-                    source_ref: state.source_ref,
-                    applied: 0,
-                    skipped,
-                });
+/// Persist the Git-compatible notes `Tree` + parent-chained `Commit` objects
+/// for `entries` into the repository object database BEFORE mutating any DB
+/// rows. Returns `(new_commit_oid, previous_notes_ref_oid)`.
+async fn build_and_persist_notes_commit(
+    notes_ref: &str,
+    entries: &BTreeMap<String, String>,
+    action_msg: &str,
+) -> Result<(ObjectHash, Option<ObjectHash>), NotesError> {
+    validate_notes_ref(notes_ref)?;
+    let storage =
+        crate::utils::client_storage::ClientStorage::try_init(crate::utils::path::objects())?;
+
+    let mut tree_items: Vec<TreeItem> = Vec::with_capacity(entries.len());
+    for (annotated_object, blob_hex) in entries {
+        let blob_oid = crate::internal::object_format::parse_repo_oid(blob_hex)
+            .map_err(|e| NotesError::InvalidObject(blob_hex.clone(), e.to_string()))?;
+        tree_items.push(TreeItem::new(
+            TreeItemMode::Blob,
+            blob_oid,
+            annotated_object.clone(),
+        ));
+    }
+    let tree_id = if tree_items.is_empty() {
+        let empty_id = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
+        storage
+            .put(&empty_id, &[], ObjectType::Tree)
+            .map_err(NotesError::StoreBlobFailed)?;
+        empty_id
+    } else {
+        crate::utils::tree::sort_tree_items_for_git(&mut tree_items);
+        let tree = Tree::from_tree_items(tree_items)
+            .map_err(|e| NotesError::ResolveFailed(format!("failed to build notes tree: {e}")))?;
+        let tree_data = tree
+            .to_data()
+            .map_err(|e| NotesError::ResolveFailed(format!("failed to encode notes tree: {e}")))?;
+        storage
+            .put(&tree.id, &tree_data, ObjectType::Tree)
+            .map_err(NotesError::StoreBlobFailed)?;
+        tree.id
+    };
+
+    let prev_oid = crate::internal::branch::Branch::find_generic_ref_result(notes_ref)
+        .await
+        .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
+    let mut parents: Vec<ObjectHash> = Vec::new();
+    if let Some(prev) = prev_oid
+        && matches!(
+            storage.get_object_type_streaming(&prev, u64::MAX),
+            Ok(ObjectType::Commit)
+        )
+    {
+        parents.push(prev);
+    }
+
+    let name = crate::internal::config::ConfigKv::get("user.name")
+        .await
+        .ok()
+        .flatten()
+        .map(|e| e.value)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Libra".to_string());
+    let email = crate::internal::config::ConfigKv::get("user.email")
+        .await
+        .ok()
+        .flatten()
+        .map(|e| e.value)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "libra@example.com".to_string());
+    let author = Signature::new(SignatureType::Author, name.clone(), email.clone());
+    let committer = Signature::new(SignatureType::Committer, name, email);
+    let commit = Commit::new(
+        author,
+        committer,
+        tree_id,
+        parents,
+        &format!("Notes added by 'libra notes {action_msg}'\n"),
+    );
+    let commit_data = commit
+        .to_data()
+        .map_err(|e| NotesError::ResolveFailed(format!("failed to encode notes commit: {e}")))?;
+    storage
+        .put(&commit.id, &commit_data, ObjectType::Commit)
+        .map_err(NotesError::StoreBlobFailed)?;
+
+    Ok((commit.id, prev_oid))
+}
+
+async fn commit_notes_and_ref_atomic(
+    notes_ref: &str,
+    new_commit_oid: ObjectHash,
+    expected_ref_oid: Option<ObjectHash>,
+    ops: Vec<crate::storage::UpdateRefNoteOp>,
+    best_effort_deletes: bool,
+    action_msg: &str,
+) -> Result<crate::storage::UpdateRefBatchOutcome, NotesError> {
+    let hash_kind = git_internal::hash::get_hash_kind();
+    let expected = Some(match expected_ref_oid {
+        Some(prev) => crate::storage::UpdateRefExpected::Exact(prev.to_string()),
+        None => crate::storage::UpdateRefExpected::MustNotExist,
+    });
+    let notes_sync = if ops.is_empty() {
+        Vec::new()
+    } else {
+        vec![crate::storage::UpdateRefNotesSync::CasBatch {
+            notes_ref: notes_ref.to_string(),
+            ops,
+            best_effort_deletes,
+        }]
+    };
+    let req = crate::storage::UpdateRefBatchRequest {
+        worktree_id: None,
+        hash_kind,
+        reflog_meta: crate::storage::UpdateRefLogMeta {
+            committer_name: None,
+            committer_email: None,
+            timestamp: chrono::Utc::now().timestamp(),
+            action: "notes".to_string(),
+            message: format!("notes: {action_msg}"),
+        },
+        commands: vec![crate::storage::UpdateRefBatchCommand {
+            target: crate::storage::UpdateRefBatchTarget::Generic {
+                name: notes_ref.to_string(),
+            },
+            op: crate::storage::UpdateRefBatchOp::Update {
+                new_oid: new_commit_oid.to_string(),
+                expected,
+            },
+            no_deref: false,
+        }],
+        notes_sync,
+    };
+    apply_notes_batch_atomic(&req).await
+}
+
+/// Materialize the current `notes` table rows for `notes_ref` as a Git-compatible
+/// notes `Tree` + parent-chained `Commit` object, updating generic ref `notes_ref`
+/// and recording a reflog entry on both SQLite and Redb (`CSN-14` / `DEFER-PM-08`).
+pub async fn materialize_notes_ref_commit(
+    notes_ref: &str,
+    action_msg: &str,
+) -> Result<ObjectHash, NotesError> {
+    validate_notes_ref(notes_ref)?;
+    let entries = load_notes_map(notes_ref).await?;
+    let (commit_oid, prev_oid) =
+        build_and_persist_notes_commit(notes_ref, &entries, action_msg).await?;
+    match commit_notes_and_ref_atomic(
+        notes_ref,
+        commit_oid,
+        prev_oid,
+        Vec::new(),
+        false,
+        action_msg,
+    )
+    .await?
+    {
+        crate::storage::UpdateRefBatchOutcome::Applied(_) => Ok(commit_oid),
+        crate::storage::UpdateRefBatchOutcome::Rejected { rejection, .. } => {
+            Err(NotesError::from(DbErr::Custom(format!(
+                "failed to update notes ref '{notes_ref}': {rejection:?}"
+            ))))
+        }
+    }
+}
+
+/// Extract the `(annotated_object -> note_blob)` map from an optional Git
+/// notes commit/tree/tag target OID (`RBT-02` / `TC-2064`, `TC-2065`).
+///
+/// Called BEFORE opening any ref-update transaction so missing or corrupt
+/// notes trees fail cleanly without partially committing the reference update.
+pub fn extract_notes_map_from_ref_target(
+    target_oid: Option<ObjectHash>,
+) -> Result<BTreeMap<String, String>, NotesError> {
+    match target_oid {
+        Some(oid) => {
+            let storage = crate::utils::client_storage::ClientStorage::try_init(
+                crate::utils::path::objects(),
+            )?;
+            let mut map = BTreeMap::new();
+            if let Some(tree_id) = peel_object_to_tree(&storage, oid)? {
+                let expected_hex_len = git_internal::hash::get_hash_kind().hex_len();
+                collect_notes_from_tree(&storage, &tree_id, "", expected_hex_len, &mut map)?;
             }
+            Ok(map)
+        }
+        None => Ok(BTreeMap::new()),
+    }
+}
 
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&marker)
-            {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(NotesError::MergeInProgress);
-                }
-                Err(error) => {
-                    return Err(NotesError::MergeStateIo {
-                        path: marker.display().to_string(),
-                        detail: error.to_string(),
-                    });
-                }
-            }
+/// Synchronize the `notes` DB table for `notes_ref` from a ref target updated by
+/// `libra update-ref refs/notes/*` (`RBT-02` / `TC-2064`, `TC-2065`).
+pub async fn sync_notes_table_from_ref_target(
+    notes_ref: &str,
+    target_oid: Option<ObjectHash>,
+) -> Result<(), NotesError> {
+    validate_notes_ref(notes_ref)?;
+    let extracted = extract_notes_map_from_ref_target(target_oid)?;
+    let req = crate::storage::UpdateRefBatchRequest {
+        worktree_id: None,
+        hash_kind: git_internal::hash::get_hash_kind(),
+        reflog_meta: crate::storage::UpdateRefLogMeta {
+            committer_name: None,
+            committer_email: None,
+            timestamp: chrono::Utc::now().timestamp(),
+            action: "notes".to_string(),
+            message: "notes: sync".to_string(),
+        },
+        commands: Vec::new(),
+        notes_sync: vec![crate::storage::UpdateRefNotesSync::ReplaceAll {
+            notes_ref: notes_ref.to_string(),
+            entries: extracted,
+        }],
+    };
+    match apply_notes_batch_atomic(&req).await? {
+        crate::storage::UpdateRefBatchOutcome::Applied(_) => Ok(()),
+        crate::storage::UpdateRefBatchOutcome::Rejected { rejection, .. } => {
+            Err(NotesError::from(DbErr::Custom(format!(
+                "failed to sync notes table for '{notes_ref}': {rejection:?}"
+            ))))
+        }
+    }
+}
 
-            let mut ops: Vec<crate::storage::NoteCasOp> = Vec::new();
-            let mut skipped = 0usize;
-            let mut verify_err: Option<NotesError> = None;
-            for (object, before, target) in &targets {
-                let current = match store.get_note(&state.target_ref, object).await {
-                    Ok(rec) => rec.map(|r| r.blob),
-                    Err(err) => {
-                        verify_err = Some(NotesError::from(DbErr::Custom(err.to_string())));
-                        break;
-                    }
-                };
-                if current.as_deref() == Some(target.as_str()) {
-                    skipped += 1;
-                } else if current.as_deref() == Some(before.as_str()) {
-                    if before == target {
-                        skipped += 1;
-                    } else {
-                        ops.push(crate::storage::NoteCasOp::UpdateIfMatches {
-                            object: object.clone(),
-                            expected_blob: before.clone(),
-                            new_blob: target.clone(),
-                        });
-                    }
-                } else {
-                    verify_err = Some(NotesError::MergeRaced {
-                        object: object.clone(),
-                    });
-                    break;
-                }
-            }
-            if verify_err.is_none() {
-                for copy in &state.to_copy {
-                    let current = match store.get_note(&state.target_ref, &copy.object).await {
-                        Ok(rec) => rec.map(|r| r.blob),
-                        Err(err) => {
-                            verify_err = Some(NotesError::from(DbErr::Custom(err.to_string())));
-                            break;
-                        }
-                    };
-                    match current {
-                        None => {
-                            ops.push(crate::storage::NoteCasOp::InsertIfAbsent {
-                                object: copy.object.clone(),
-                                blob: copy.source.clone(),
-                            });
-                        }
-                        Some(cur) if cur == copy.source => {
-                            skipped += 1;
-                        }
-                        Some(_) => {
-                            verify_err = Some(NotesError::MergeRaced {
-                                object: copy.object.clone(),
-                            });
-                            break;
-                        }
-                    }
-                }
-            }
-            if let Some(error) = verify_err {
-                let _ = std::fs::remove_file(&marker);
-                return Err(error);
-            }
-
-            let applied = if ops.is_empty() {
-                0
-            } else {
-                match store
-                    .apply_notes_cas_batch(&state.target_ref, &ops)
-                    .await
-                    .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
-                {
-                    crate::storage::NoteBatchOutcome::Applied {
-                        inserted, updated, ..
-                    } => inserted + updated,
-                    crate::storage::NoteBatchOutcome::CasConflict { object, .. } => {
-                        let _ = std::fs::remove_file(&marker);
-                        return Err(NotesError::MergeRaced { object });
-                    }
-                }
-            };
-
-            // Cleanup order from ADR-PM-02: state, worktree, marker.
-            let _ = std::fs::remove_file(&state_path);
-            let _ = std::fs::remove_dir_all(&worktree);
-            let _ = std::fs::remove_file(&marker);
-
-            Ok(CommitMergeResult {
-                notes_ref: state.target_ref,
-                source_ref: state.source_ref,
-                applied,
-                skipped,
-            })
+/// List all distinct `refs/notes/*` namespaces present in the `notes` table.
+pub async fn list_all_notes_refs() -> Result<Vec<String>, NotesError> {
+    let backend = crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
+            let all = store
+                .list_all_notes()
+                .await
+                .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
+            let mut refs: Vec<String> = all.into_iter().map(|r| r.notes_ref).collect();
+            refs.sort();
+            refs.dedup();
+            Ok(refs)
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db = get_db_conn_instance().await;
-
-            // A pre-existing marker means the previous commit crashed before or after
-            // its transaction. We cannot distinguish those cases, so retry CONFIRMS
-            // only (never replays): every row must already hold its target value, in
-            // which case the three state paths are cleaned up; otherwise fail closed
-            // and keep everything so the user can `--abort` and merge again.
-            if marker.exists() {
-                for (object, before, target) in &targets {
-                    let current = note_blob_with_conn(&db, &state.target_ref, object).await?;
-                    let _ = before;
-                    if current.as_deref() != Some(target.as_str()) {
-                        return Err(NotesError::MergeRaced {
-                            object: object.clone(),
-                        });
-                    }
-                }
-                for copy in &state.to_copy {
-                    let current = note_blob_with_conn(&db, &state.target_ref, &copy.object).await?;
-                    if current.as_deref() != Some(copy.source.as_str()) {
-                        return Err(NotesError::MergeRaced {
-                            object: copy.object.clone(),
-                        });
-                    }
-                }
-                let skipped = targets.len() + state.to_copy.len();
-                let _ = std::fs::remove_file(&state_path);
-                let _ = std::fs::remove_dir_all(&worktree);
-                let _ = std::fs::remove_file(&marker);
-                return Ok(CommitMergeResult {
-                    notes_ref: state.target_ref,
-                    source_ref: state.source_ref,
-                    applied: 0,
-                    skipped,
-                });
-            }
-
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&marker)
-            {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(NotesError::MergeInProgress);
-                }
-                Err(error) => {
-                    return Err(NotesError::MergeStateIo {
-                        path: marker.display().to_string(),
-                        detail: error.to_string(),
-                    });
-                }
-            }
-
-            let txn = crate::internal::db::begin_write_transaction(&db).await?;
-            let verify = async {
-                for (object, before, target) in &targets {
-                    let current = note_blob_with_conn(&txn, &state.target_ref, object).await?;
-                    if current.as_deref() != Some(before.as_str())
-                        && current.as_deref() != Some(target.as_str())
-                    {
-                        return Err(NotesError::MergeRaced {
-                            object: object.clone(),
-                        });
-                    }
-                }
-                for copy in &state.to_copy {
-                    let current =
-                        note_blob_with_conn(&txn, &state.target_ref, &copy.object).await?;
-                    if let Some(current) = current
-                        && current != copy.source
-                    {
-                        return Err(NotesError::MergeRaced {
-                            object: copy.object.clone(),
-                        });
-                    }
-                }
-                Ok(())
-            }
-            .await;
-            if let Err(error) = verify {
-                txn.rollback().await?;
-                let _ = std::fs::remove_file(&marker);
-                return Err(error);
-            }
-
-            let mut applied = 0usize;
-            let mut skipped = 0usize;
-            for (object, before, target) in &targets {
-                if before == target {
-                    skipped += 1;
-                    continue;
-                }
-                txn.execute_raw(Statement::from_sql_and_values(
+            let rows = db
+                .query_all_raw(Statement::from_string(
                     sea_orm::DatabaseBackend::Sqlite,
-                    "UPDATE notes SET blob = ? WHERE notes_ref = ? AND object = ? AND blob = ?",
-                    [
-                        target.clone().into(),
-                        state.target_ref.clone().into(),
-                        object.clone().into(),
-                        before.clone().into(),
-                    ],
+                    "SELECT DISTINCT notes_ref FROM notes ORDER BY notes_ref ASC".to_string(),
                 ))
                 .await?;
-                applied += 1;
-            }
-            for copy in &state.to_copy {
-                let current = note_blob_with_conn(&txn, &state.target_ref, &copy.object).await?;
-                if current.is_some() {
-                    skipped += 1;
-                    continue;
+            let mut refs = Vec::with_capacity(rows.len());
+            for row in rows {
+                if let Ok(r) = row.try_get::<String>("", "notes_ref") {
+                    refs.push(r);
                 }
-                txn.execute_raw(Statement::from_sql_and_values(
-                    sea_orm::DatabaseBackend::Sqlite,
-                    "INSERT INTO notes (notes_ref, object, blob) VALUES (?, ?, ?)",
-                    [
-                        state.target_ref.clone().into(),
-                        copy.object.clone().into(),
-                        copy.source.clone().into(),
-                    ],
-                ))
-                .await?;
-                applied += 1;
             }
-            txn.commit().await?;
-
-            // Cleanup order from ADR-PM-02: state, worktree, marker.
-            let _ = std::fs::remove_file(&state_path);
-            let _ = std::fs::remove_dir_all(&worktree);
-            let _ = std::fs::remove_file(&marker);
-
-            Ok(CommitMergeResult {
-                notes_ref: state.target_ref,
-                source_ref: state.source_ref,
-                applied,
-                skipped,
-            })
+            Ok(refs)
         }
-    }
-}
-
-async fn note_blob_with_conn<C>(
-    conn: &C,
-    notes_ref: &str,
-    object: &str,
-) -> Result<Option<String>, NotesError>
-where
-    C: sea_orm::ConnectionTrait,
-{
-    let row = conn
-        .query_one_raw(Statement::from_sql_and_values(
-            sea_orm::DatabaseBackend::Sqlite,
-            "SELECT blob FROM notes WHERE notes_ref = ? AND object = ? LIMIT 1",
-            [notes_ref.into(), object.into()],
-        ))
-        .await?;
-    Ok(row.and_then(|row| row.try_get::<String>("", "blob").ok()))
-}
-
-/// Normalize a user-supplied notes ref. Short names (e.g. `review`) are
-/// expanded to `refs/notes/<name>` for Git compatibility; refs that already
-/// start with `refs/notes/` pass through unchanged. Any other fully-qualified
-/// ref (e.g. `refs/heads/main`) is rejected.
-pub fn normalize_notes_ref(raw: &str) -> Result<String, NotesError> {
-    if raw.starts_with("refs/notes/") {
-        return Ok(raw.to_string());
-    }
-    // Short name: no path separator — expand to refs/notes/<name>.
-    if !raw.contains('/') {
-        return Ok(format!("refs/notes/{raw}"));
-    }
-    Err(NotesError::InvalidNotesRef(raw.to_string()))
-}
-
-/// Validates that a notes ref starts with `refs/notes/`.
-pub fn validate_notes_ref(notes_ref: &str) -> Result<(), NotesError> {
-    if notes_ref.starts_with("refs/notes/") {
-        Ok(())
-    } else {
-        Err(NotesError::InvalidNotesRef(notes_ref.to_string()))
     }
 }
 
@@ -857,6 +1201,104 @@ pub async fn remove_with_store(
     Ok(existing.blob)
 }
 
+/// Add a binary-safe note to an object (`CSN-14` / `TC-2063`).
+///
+/// Persists the note blob plus Git-compatible notes `Tree` and parent-chained
+/// `Commit` objects FIRST (surfacing any object-store failure before mutating
+/// any database state), then commits BOTH the `(notes_ref, object, blob)` row
+/// and the `refs/notes/*` generic ref + reflog in a single atomic transaction
+/// on both SQLite and Redb.
+pub async fn add_bytes(
+    notes_ref: &str,
+    object: &str,
+    content: &[u8],
+    force: bool,
+) -> Result<AddNoteResult, NotesError> {
+    validate_notes_ref(notes_ref)?;
+    let object_hash = resolve_object(Some(object)).await?;
+    let object_str = object_hash.to_string();
+
+    let current_map = load_notes_map(notes_ref).await?;
+    if !force && current_map.contains_key(&object_str) {
+        return Err(NotesError::AlreadyExists {
+            notes_ref: notes_ref.to_string(),
+            object: object_str,
+        });
+    }
+
+    let blob = git_internal::internal::object::blob::Blob::from_content_bytes(content.to_vec());
+    let storage =
+        crate::utils::client_storage::ClientStorage::try_init(crate::utils::path::objects())?;
+    storage
+        .put(&blob.id, &blob.data, blob.get_type())
+        .map_err(NotesError::StoreBlobFailed)?;
+    let note_hash = blob.id.to_string();
+
+    for attempt in 0..3 {
+        let mut post_map = if attempt == 0 {
+            current_map.clone()
+        } else {
+            let fresh = load_notes_map(notes_ref).await?;
+            if !force && fresh.contains_key(&object_str) {
+                return Err(NotesError::AlreadyExists {
+                    notes_ref: notes_ref.to_string(),
+                    object: object_str,
+                });
+            }
+            fresh
+        };
+        post_map.insert(object_str.clone(), note_hash.clone());
+        let (commit_oid, prev_oid) =
+            build_and_persist_notes_commit(notes_ref, &post_map, "add").await?;
+        let op = if force {
+            crate::storage::UpdateRefNoteOp::Upsert {
+                object: object_str.clone(),
+                blob: note_hash.clone(),
+            }
+        } else {
+            crate::storage::UpdateRefNoteOp::InsertIfAbsent {
+                object: object_str.clone(),
+                blob: note_hash.clone(),
+            }
+        };
+        match commit_notes_and_ref_atomic(notes_ref, commit_oid, prev_oid, vec![op], false, "add")
+            .await?
+        {
+            crate::storage::UpdateRefBatchOutcome::Applied(_) => {
+                return Ok(AddNoteResult {
+                    notes_ref: notes_ref.to_string(),
+                    object: object_str,
+                    note_hash,
+                });
+            }
+            crate::storage::UpdateRefBatchOutcome::Rejected {
+                rejection: crate::storage::UpdateRefBatchRejection::NotesConflict { object, .. },
+                ..
+            } => {
+                return Err(NotesError::AlreadyExists {
+                    notes_ref: notes_ref.to_string(),
+                    object,
+                });
+            }
+            crate::storage::UpdateRefBatchOutcome::Rejected {
+                rejection:
+                    crate::storage::UpdateRefBatchRejection::CasMismatch { .. }
+                    | crate::storage::UpdateRefBatchRejection::MustNotExist { .. },
+                ..
+            } if attempt < 2 => continue,
+            crate::storage::UpdateRefBatchOutcome::Rejected { rejection, .. } => {
+                return Err(NotesError::from(DbErr::Custom(format!(
+                    "failed to commit note add for '{notes_ref}': {rejection:?}"
+                ))));
+            }
+        }
+    }
+
+    Err(NotesError::from(DbErr::Custom(format!(
+        "concurrent update conflict while adding note in '{notes_ref}'"
+    ))))
+}
+
 /// Add a note to an object.
 ///
 /// Creates a blob from `message`, stores it in the object database, and
@@ -868,71 +1310,7 @@ pub async fn add(
     message: &str,
     force: bool,
 ) -> Result<AddNoteResult, NotesError> {
-    validate_notes_ref(notes_ref)?;
-    let object_hash = resolve_object(Some(object)).await?;
-    let object_str = object_hash.to_string();
-
-    // Create and store the blob
-    let blob = git_internal::internal::object::blob::Blob::from_content(message);
-    let storage =
-        crate::utils::client_storage::ClientStorage::try_init(crate::utils::path::objects())?;
-    storage
-        .put(&blob.id, &blob.data, blob.get_type())
-        .map_err(NotesError::StoreBlobFailed)?;
-    let note_hash = blob.id.to_string();
-
-    match crate::storage::runtime::detect_current_repo_backend()
-        .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
-    {
-        crate::storage::StorageBackendKind::Redb => {
-            let store = crate::storage::runtime::open_current_git_store_read_write()
-                .await
-                .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
-            add_with_store(store.as_ref(), notes_ref, &object_str, &note_hash, force).await
-        }
-        crate::storage::StorageBackendKind::Sqlite => {
-            let db = get_db_conn_instance().await;
-
-            if force {
-                db.execute_raw(Statement::from_sql_and_values(
-                    sea_orm::DatabaseBackend::Sqlite,
-                    "INSERT INTO notes (notes_ref, object, blob) VALUES (?, ?, ?) \
-                     ON CONFLICT(notes_ref, object) DO UPDATE SET blob = excluded.blob",
-                    [
-                        notes_ref.into(),
-                        object_str.clone().into(),
-                        note_hash.clone().into(),
-                    ],
-                ))
-                .await?;
-            } else {
-                let result = db
-                    .execute_raw(Statement::from_sql_and_values(
-                        sea_orm::DatabaseBackend::Sqlite,
-                        "INSERT OR IGNORE INTO notes (notes_ref, object, blob) VALUES (?, ?, ?)",
-                        [
-                            notes_ref.into(),
-                            object_str.clone().into(),
-                            note_hash.clone().into(),
-                        ],
-                    ))
-                    .await?;
-
-                if result.rows_affected() == 0 {
-                    return Err(NotesError::AlreadyExists {
-                        notes_ref: notes_ref.to_string(),
-                        object: object_str,
-                    });
-                }
-            }
-
-            Ok(AddNoteResult {
-                notes_ref: notes_ref.to_string(),
-                object: object_str,
-                note_hash,
-            })
-        }
-    }
+    add_bytes(notes_ref, object, message.as_bytes(), force).await
 }
 
 /// List notes in a notes ref.
@@ -999,16 +1377,16 @@ pub async fn list(notes_ref: &str, object: Option<&str>) -> Result<Vec<NoteEntry
     }
 }
 
-/// Show the note text for an object.
-pub async fn show(
+/// Show the raw note bytes for an object (`CSN-14` / `TC-2063`).
+pub async fn show_bytes(
     notes_ref: &str,
     object: Option<&str>,
-) -> Result<(String, String, String), NotesError> {
+) -> Result<(String, String, Vec<u8>), NotesError> {
     validate_notes_ref(notes_ref)?;
     let obj_hash = resolve_object(object).await?;
     let obj_str = obj_hash.to_string();
 
-    let blob_hash = match crate::storage::runtime::detect_current_repo_backend()
+    let blob_hash_opt = match crate::storage::runtime::detect_current_repo_backend()
         .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
     {
         crate::storage::StorageBackendKind::Redb => {
@@ -1020,23 +1398,23 @@ pub async fn show(
                 .await
                 .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
                 .map(|r| r.blob)
-                .ok_or_else(|| NotesError::NotFound {
-                    notes_ref: notes_ref.to_string(),
-                    object: obj_str.clone(),
-                })?
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db = get_db_conn_instance().await;
-            find_note_blob(&db, notes_ref, &obj_str)
-                .await?
-                .ok_or_else(|| NotesError::NotFound {
-                    notes_ref: notes_ref.to_string(),
-                    object: obj_str.clone(),
-                })?
+            find_note_blob(&db, notes_ref, &obj_str).await?
         }
     };
 
-    // Load the blob to get the text
+    let blob_hash = match blob_hash_opt {
+        Some(b) => b,
+        None => {
+            return Err(NotesError::NotFound {
+                notes_ref: notes_ref.to_string(),
+                object: obj_str,
+            });
+        }
+    };
+
     let blob_hash_parsed = crate::internal::object_format::parse_repo_oid(&blob_hash)
         .map_err(|e| NotesError::InvalidObject(blob_hash.clone(), e.to_string()))?;
     let storage =
@@ -1044,17 +1422,26 @@ pub async fn show(
     let data = storage.get(&blob_hash_parsed).map_err(|e| {
         NotesError::InvalidObject(blob_hash.clone(), format!("failed to read blob: {e}"))
     })?;
-    let text = String::from_utf8_lossy(&data).to_string();
 
+    Ok((obj_str, blob_hash, data))
+}
+
+/// Show the note text for an object.
+pub async fn show(
+    notes_ref: &str,
+    object: Option<&str>,
+) -> Result<(String, String, String), NotesError> {
+    let (obj_str, blob_hash, data) = show_bytes(notes_ref, object).await?;
+    let text = String::from_utf8_lossy(&data).to_string();
     Ok((obj_str, blob_hash, text))
 }
 
 /// Remove notes for one or more objects.
 ///
-/// Resolves and verifies every object before deleting any row so that a
-/// partial-delete on mixed valid/invalid input is impossible: either all
-/// targets are valid and the entire removal succeeds, or nothing is deleted
-/// and the caller gets the first error.
+/// Resolves and verifies every object first, persists the post-removal Git
+/// notes `Tree` + `Commit` objects BEFORE mutating any database state, and
+/// deletes all verified rows plus updates `refs/notes/*` inside a single
+/// atomic transaction on both SQLite and Redb.
 ///
 /// Returns the list of (object, note_hash) that were removed.
 pub async fn remove(
@@ -1062,106 +1449,63 @@ pub async fn remove(
     objects: &[String],
 ) -> Result<Vec<(String, String)>, NotesError> {
     validate_notes_ref(notes_ref)?;
-    match crate::storage::runtime::detect_current_repo_backend()
-        .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
+
+    let current_map = load_notes_map(notes_ref).await?;
+
+    // Phase 1: resolve and verify every target before writing anything.
+    let mut to_delete: Vec<(String, String)> = Vec::new();
+    for obj in objects {
+        let resolved = resolve_object(Some(obj)).await?;
+        let obj_str = resolved.to_string();
+        let blob_hash = current_map
+            .get(&obj_str)
+            .cloned()
+            .ok_or_else(|| NotesError::NotFound {
+                notes_ref: notes_ref.to_string(),
+                object: obj_str.clone(),
+            })?;
+        to_delete.push((obj_str, blob_hash));
+    }
+
+    if to_delete.is_empty() {
+        return Ok(to_delete);
+    }
+
+    let mut post_map = current_map;
+    for (obj_str, _) in &to_delete {
+        post_map.remove(obj_str);
+    }
+
+    // Phase 2: persist the post-removal Git notes Tree + Commit FIRST
+    // (propagating any object-store error before mutating the database).
+    let (commit_oid, prev_oid) =
+        build_and_persist_notes_commit(notes_ref, &post_map, "remove").await?;
+
+    // Phase 3: atomically delete all verified rows (CAS on blob) AND update
+    // `refs/notes/*` in one transaction.
+    let ops: Vec<crate::storage::UpdateRefNoteOp> = to_delete
+        .iter()
+        .map(
+            |(obj_str, blob_hash)| crate::storage::UpdateRefNoteOp::DeleteIfMatches {
+                object: obj_str.clone(),
+                expected_blob: blob_hash.clone(),
+            },
+        )
+        .collect();
+    match commit_notes_and_ref_atomic(notes_ref, commit_oid, prev_oid, ops, false, "remove").await?
     {
-        crate::storage::StorageBackendKind::Redb => {
-            let store = crate::storage::runtime::open_current_git_store_read_write()
-                .await
-                .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
-
-            // Phase 1: resolve and verify every target first.
-            let mut to_delete: Vec<(String, String)> = Vec::new();
-            for obj in objects {
-                let resolved = resolve_object(Some(obj)).await?;
-                let obj_str = resolved.to_string();
-                let blob_hash = store
-                    .get_note(notes_ref, &obj_str)
-                    .await
-                    .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
-                    .map(|rec| rec.blob)
-                    .ok_or_else(|| NotesError::NotFound {
-                        notes_ref: notes_ref.to_string(),
-                        object: obj_str.clone(),
-                    })?;
-                to_delete.push((obj_str, blob_hash));
-            }
-
-            // Phase 2: atomically delete all verified rows via CAS batch.
-            let ops: Vec<crate::storage::NoteCasOp> = to_delete
-                .iter()
-                .map(
-                    |(obj_str, blob_hash)| crate::storage::NoteCasOp::DeleteIfMatches {
-                        object: obj_str.clone(),
-                        expected_blob: blob_hash.clone(),
-                    },
-                )
-                .collect();
-            if !ops.is_empty() {
-                match store
-                    .apply_notes_cas_batch(notes_ref, &ops)
-                    .await
-                    .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
-                {
-                    crate::storage::NoteBatchOutcome::Applied { .. } => {}
-                    crate::storage::NoteBatchOutcome::CasConflict { object, .. } => {
-                        return Err(NotesError::NotFound {
-                            notes_ref: notes_ref.to_string(),
-                            object,
-                        });
-                    }
-                }
-            }
-
-            Ok(to_delete)
-        }
-        crate::storage::StorageBackendKind::Sqlite => {
-            let db = get_db_conn_instance().await;
-
-            // Phase 1: resolve and verify every target first.
-            let mut to_delete: Vec<(String, String)> = Vec::new();
-            for obj in objects {
-                let resolved = resolve_object(Some(obj)).await?;
-                let obj_str = resolved.to_string();
-                let blob_hash =
-                    find_note_blob(&db, notes_ref, &obj_str)
-                        .await?
-                        .ok_or_else(|| NotesError::NotFound {
-                            notes_ref: notes_ref.to_string(),
-                            object: obj_str.clone(),
-                        })?;
-                to_delete.push((obj_str, blob_hash));
-            }
-
-            // Phase 2: delete all verified rows inside a single transaction.
-            // Include `blob = ?` so that a concurrent `add -f` cannot overwrite
-            // the blob between Phase 1 and Phase 2 — if the blob hash changed,
-            // rows_affected() is 0 and we roll back the whole transaction.
-            let txn = crate::internal::db::begin_write_transaction(&db).await?;
-            for (obj_str, blob_hash) in &to_delete {
-                let result = txn
-                    .execute_raw(Statement::from_sql_and_values(
-                        sea_orm::DatabaseBackend::Sqlite,
-                        "DELETE FROM notes WHERE notes_ref = ? AND object = ? AND blob = ?",
-                        [
-                            notes_ref.into(),
-                            obj_str.clone().into(),
-                            blob_hash.clone().into(),
-                        ],
-                    ))
-                    .await?;
-
-                if result.rows_affected() == 0 {
-                    txn.rollback().await?;
-                    return Err(NotesError::NotFound {
-                        notes_ref: notes_ref.to_string(),
-                        object: obj_str.clone(),
-                    });
-                }
-            }
-            txn.commit().await?;
-
-            Ok(to_delete)
+        crate::storage::UpdateRefBatchOutcome::Applied(_) => Ok(to_delete),
+        crate::storage::UpdateRefBatchOutcome::Rejected {
+            rejection: crate::storage::UpdateRefBatchRejection::NotesConflict { object, .. },
+            ..
+        } => Err(NotesError::NotFound {
+            notes_ref: notes_ref.to_string(),
+            object,
+        }),
+        crate::storage::UpdateRefBatchOutcome::Rejected { rejection, .. } => {
+            Err(NotesError::from(DbErr::Custom(format!(
+                "failed to commit note removal for '{notes_ref}': {rejection:?}"
+            ))))
         }
     }
 }
@@ -1173,114 +1517,102 @@ pub async fn remove(
 /// A note is stale only when its annotated object is genuinely absent
 /// (`GitError::ObjectNotFound`) or its id is malformed; any other object-store
 /// read error aborts the whole prune (so a transient/corrupt read never deletes
-/// a still-valid note). Unlike [`remove`], stale rows are NOT resolved through
-/// `resolve_object` (their objects are gone) — instead they are deleted by a
-/// `(notes_ref, object, blob)` compare-and-swap, so a note rewritten between
-/// classification and deletion (0 rows affected) is left intact and not
-/// reported as pruned.
+/// a still-valid note). Post-prune Git notes `Tree` + `Commit` objects are
+/// persisted BEFORE mutating any DB rows, and the CAS row deletes plus
+/// `refs/notes/*` ref update commit in one atomic transaction.
 pub async fn prune(notes_ref: &str, dry_run: bool) -> Result<Vec<String>, NotesError> {
     validate_notes_ref(notes_ref)?;
 
     let storage = util::objects_storage()?;
-    // Each stale row carries its blob hash so the delete can compare-and-swap on
-    // it (like `remove`): if the note was rewritten between classification and
-    // deletion — e.g. its object was restored and re-annotated — the blob no
-    // longer matches, the delete affects 0 rows, and the row is left intact.
-    let mut stale: Vec<(String, Option<String>)> = Vec::new();
-    for entry in list(notes_ref, None).await? {
-        // A note is stale ONLY when its annotated object is genuinely absent
-        // (`ObjectNotFound`) or its id is malformed and can never name an object.
-        // Any other read error (transient/corrupt/tiered-storage failure) must
-        // abort rather than risk deleting a note for a still-valid object.
-        let missing = match crate::internal::object_format::parse_repo_oid(&entry.annotated_object)
+    for attempt in 0..3 {
+        let all_entries = list(notes_ref, None).await?;
+        let mut current_map = BTreeMap::new();
+        let mut stale: Vec<(String, Option<String>)> = Vec::new();
+        for entry in all_entries {
+            if let Some(blob) = &entry.note_hash {
+                current_map.insert(entry.annotated_object.clone(), blob.clone());
+            }
+            let missing = match crate::internal::object_format::parse_repo_oid(
+                &entry.annotated_object,
+            ) {
+                Err(_) => true,
+                Ok(hash) => match storage.get(&hash) {
+                    Ok(_) => false,
+                    Err(GitError::ObjectNotFound(_)) => true,
+                    Err(other) => {
+                        return Err(NotesError::ResolveFailed(format!(
+                            "failed to check object {} while pruning notes in {notes_ref}: {other}",
+                            entry.annotated_object
+                        )));
+                    }
+                },
+            };
+            if missing {
+                stale.push((entry.annotated_object, entry.note_hash));
+            }
+        }
+        stale.sort();
+        stale.dedup();
+
+        if dry_run || stale.is_empty() {
+            return Ok(stale.into_iter().map(|(object, _)| object).collect());
+        }
+
+        let mut post_map = current_map;
+        for (object, _) in &stale {
+            post_map.remove(object);
+        }
+
+        // Persist post-prune Git notes Tree + Commit FIRST (propagating errors
+        // before mutating any DB rows).
+        let (commit_oid, prev_oid) =
+            build_and_persist_notes_commit(notes_ref, &post_map, "prune").await?;
+
+        let ops: Vec<crate::storage::UpdateRefNoteOp> = stale
+            .iter()
+            .map(|(object, blob)| match blob {
+                Some(expected_blob) => crate::storage::UpdateRefNoteOp::DeleteIfMatches {
+                    object: object.clone(),
+                    expected_blob: expected_blob.clone(),
+                },
+                None => crate::storage::UpdateRefNoteOp::Delete {
+                    object: object.clone(),
+                },
+            })
+            .collect();
+
+        match commit_notes_and_ref_atomic(notes_ref, commit_oid, prev_oid, ops, false, "prune")
+            .await?
         {
-            Err(_) => true,
-            Ok(hash) => match storage.get(&hash) {
-                Ok(_) => false,
-                Err(GitError::ObjectNotFound(_)) => true,
-                Err(other) => {
-                    return Err(NotesError::ResolveFailed(format!(
-                        "failed to check object {} while pruning notes in {notes_ref}: {other}",
-                        entry.annotated_object
-                    )));
-                }
-            },
-        };
-        if missing {
-            stale.push((entry.annotated_object, entry.note_hash));
-        }
-    }
-    stale.sort();
-    stale.dedup();
-
-    if dry_run {
-        return Ok(stale.into_iter().map(|(object, _)| object).collect());
-    }
-
-    match crate::storage::runtime::detect_current_repo_backend()
-        .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
-    {
-        crate::storage::StorageBackendKind::Redb => {
-            let store = crate::storage::runtime::open_current_git_store_read_write()
-                .await
-                .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
-            let mut pruned = Vec::new();
-            for (object, blob) in stale {
-                let removed = store
-                    .remove_note_cas(notes_ref, &object, blob.as_deref())
-                    .await
-                    .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
-                if removed {
-                    pruned.push(object);
-                }
+            crate::storage::UpdateRefBatchOutcome::Applied(_) => {
+                return Ok(stale.into_iter().map(|(object, _)| object).collect());
             }
-            Ok(pruned)
-        }
-        crate::storage::StorageBackendKind::Sqlite => {
-            let db = get_db_conn_instance().await;
-            let txn = crate::internal::db::begin_write_transaction(&db).await?;
-            let mut pruned = Vec::new();
-            for (object, blob) in stale {
-                let result = match &blob {
-                    Some(blob) => {
-                        txn.execute_raw(Statement::from_sql_and_values(
-                            sea_orm::DatabaseBackend::Sqlite,
-                            "DELETE FROM notes WHERE notes_ref = ? AND object = ? AND blob = ?",
-                            [notes_ref.into(), object.clone().into(), blob.clone().into()],
-                        ))
-                        .await?
-                    }
-                    None => {
-                        txn.execute_raw(Statement::from_sql_and_values(
-                            sea_orm::DatabaseBackend::Sqlite,
-                            "DELETE FROM notes WHERE notes_ref = ? AND object = ?",
-                            [notes_ref.into(), object.clone().into()],
-                        ))
-                        .await?
-                    }
-                };
-                // Only report rows actually removed: a 0-row delete means the note
-                // changed concurrently and is no longer the stale row we inspected.
-                if result.rows_affected() > 0 {
-                    pruned.push(object);
-                }
+            crate::storage::UpdateRefBatchOutcome::Rejected {
+                rejection:
+                    crate::storage::UpdateRefBatchRejection::NotesConflict { .. }
+                    | crate::storage::UpdateRefBatchRejection::CasMismatch { .. }
+                    | crate::storage::UpdateRefBatchRejection::MustNotExist { .. },
+                ..
+            } if attempt < 2 => continue,
+            crate::storage::UpdateRefBatchOutcome::Rejected { rejection, .. } => {
+                return Err(NotesError::from(DbErr::Custom(format!(
+                    "failed to commit notes prune for '{notes_ref}': {rejection:?}"
+                ))));
             }
-            txn.commit().await?;
-
-            Ok(pruned)
         }
     }
+
+    Err(NotesError::from(DbErr::Custom(format!(
+        "concurrent update conflict while pruning notes in '{notes_ref}'"
+    ))))
 }
 
 /// Merge the notes of `other_ref` into `notes_ref` (`notes merge <other-ref>`).
 ///
-/// Libra notes are flat `(notes_ref, object, blob)` rows, not Git's commit-backed
-/// notes trees, so there is no common base to 3-way against — this is a 2-way
-/// merge: objects annotated only in `other_ref` are copied, identical notes are
-/// skipped, and an object with a DIFFERING note on both sides is a conflict
-/// resolved per `strategy` (`Manual` aborts the whole merge, applying nothing —
-/// Libra has no NOTES_MERGE worktree for hand resolution). The merge is
-/// all-or-nothing under `Manual`: conflicts are detected before any row changes.
+/// Persists any resolved note blobs plus the post-merge Git notes `Tree` and
+/// `Commit` objects FIRST (surfacing any object-store error before mutating the
+/// database), then commits both the CAS `notes` rows and `refs/notes/*` in a
+/// single atomic transaction on both SQLite and Redb.
 pub async fn merge(
     notes_ref: &str,
     other_ref: &str,
@@ -1291,53 +1623,19 @@ pub async fn merge(
     // All merge forms take the same worktree-scoped lock before touching state.
     let _lock = NotesMergeLock::acquire()?;
     ensure_no_merge_in_progress()?;
-    let backend = crate::storage::runtime::detect_current_repo_backend()
-        .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
+
+    let current_map = load_notes_map(notes_ref).await?;
+    let other_map = load_notes_map(other_ref).await?;
 
     // Classify every object annotated in `other_ref` against the current ref.
     let mut to_copy: Vec<(String, String)> = Vec::new(); // (object, other_blob)
     let mut conflicts: Vec<(String, String, String)> = Vec::new(); // (object, current_blob, other_blob)
     let mut skipped = 0usize;
-    match backend {
-        crate::storage::StorageBackendKind::Redb => {
-            let store = crate::storage::runtime::open_current_git_store_read_only()
-                .await
-                .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
-            let other_rows = store
-                .list_notes(other_ref)
-                .await
-                .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
-            for rec in other_rows {
-                let current = store
-                    .get_note(notes_ref, &rec.object)
-                    .await
-                    .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
-                    .map(|r| r.blob);
-                match current {
-                    None => to_copy.push((rec.object, rec.blob)),
-                    Some(current) if current == rec.blob => skipped += 1,
-                    Some(current) => conflicts.push((rec.object, current, rec.blob)),
-                }
-            }
-        }
-        crate::storage::StorageBackendKind::Sqlite => {
-            let db = get_db_conn_instance().await;
-            let other_rows = db
-                .query_all_raw(Statement::from_sql_and_values(
-                    sea_orm::DatabaseBackend::Sqlite,
-                    "SELECT object, blob FROM notes WHERE notes_ref = ?",
-                    [other_ref.into()],
-                ))
-                .await?;
-            for row in &other_rows {
-                let object = row.try_get::<String>("", "object")?;
-                let other_blob = row.try_get::<String>("", "blob")?;
-                match find_note_blob(&db, notes_ref, &object).await? {
-                    None => to_copy.push((object, other_blob)),
-                    Some(current) if current == other_blob => skipped += 1,
-                    Some(current) => conflicts.push((object, current, other_blob)),
-                }
-            }
+    for (object, other_blob) in other_map {
+        match current_map.get(&object) {
+            None => to_copy.push((object, other_blob)),
+            Some(current) if *current == other_blob => skipped += 1,
+            Some(current) => conflicts.push((object, current.clone(), other_blob)),
         }
     }
 
@@ -1352,11 +1650,9 @@ pub async fn merge(
         });
     }
 
-    // Precompute the resolved blob for each conflict BEFORE the transaction —
-    // building union/cat_sort_uniq notes reads/writes the (content-addressed,
-    // idempotent) object store, which must not happen inside the DB txn. `None`
-    // means "keep current" (ours: no row change).
-    let mut conflict_updates: Vec<(&str, Option<String>, &str)> = Vec::new(); // (object, new_blob, expected_current_blob)
+    // Precompute the resolved blob for each conflict BEFORE persisting the tree
+    // or opening the DB transaction. `None` means "keep current" (`ours`).
+    let mut conflict_updates: Vec<(&str, Option<String>, &str)> = Vec::new();
     for (object, current_blob, other_blob) in &conflicts {
         let new_blob = match strategy {
             NoteMergeStrategy::Ours => None,
@@ -1384,92 +1680,48 @@ pub async fn merge(
         conflict_updates.push((object.as_str(), new_blob, current_blob.as_str()));
     }
 
-    // Apply every row mutation atomically with compare-and-swap guards: a copy
-    // must still be absent (`ON CONFLICT DO NOTHING` + `rows_affected == 0` →
-    // a note appeared), and a conflict update must still see the classified
-    // current blob (`AND blob = <expected>`). Any mismatch means another writer
-    // changed the notes between classification and apply, so the whole merge
-    // rolls back rather than clobbering concurrent work or applying partially.
-    match backend {
-        crate::storage::StorageBackendKind::Redb => {
-            let store = crate::storage::runtime::open_current_git_store_read_write()
-                .await
-                .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?;
-            let mut ops: Vec<crate::storage::NoteCasOp> = Vec::new();
-            for (object, blob) in &to_copy {
-                ops.push(crate::storage::NoteCasOp::InsertIfAbsent {
-                    object: object.clone(),
-                    blob: blob.clone(),
-                });
-            }
-            for (object, new_blob, expected_current) in &conflict_updates {
-                if let Some(blob) = new_blob {
-                    ops.push(crate::storage::NoteCasOp::UpdateIfMatches {
-                        object: (*object).to_string(),
-                        expected_blob: (*expected_current).to_string(),
-                        new_blob: blob.clone(),
-                    });
-                }
-            }
-            if !ops.is_empty() {
-                match store
-                    .apply_notes_cas_batch(notes_ref, &ops)
-                    .await
-                    .map_err(|err| NotesError::from(DbErr::Custom(err.to_string())))?
-                {
-                    crate::storage::NoteBatchOutcome::Applied { .. } => {}
-                    crate::storage::NoteBatchOutcome::CasConflict { object, .. } => {
-                        return Err(NotesError::MergeRaced { object });
-                    }
-                }
-            }
-        }
-        crate::storage::StorageBackendKind::Sqlite => {
-            let db = get_db_conn_instance().await;
-            let txn = crate::internal::db::begin_write_transaction(&db).await?;
-            for (object, blob) in &to_copy {
-                let result = txn
-                    .execute_raw(Statement::from_sql_and_values(
-                        sea_orm::DatabaseBackend::Sqlite,
-                        "INSERT INTO notes (notes_ref, object, blob) VALUES (?, ?, ?) \
-                         ON CONFLICT(notes_ref, object) DO NOTHING",
-                        [notes_ref.into(), object.clone().into(), blob.clone().into()],
-                    ))
-                    .await?;
-                if result.rows_affected() == 0 {
-                    txn.rollback().await?;
-                    return Err(NotesError::MergeRaced {
-                        object: object.clone(),
-                    });
-                }
-            }
-            for (object, new_blob, expected_current) in &conflict_updates {
-                if let Some(blob) = new_blob {
-                    let result = txn
-                        .execute_raw(Statement::from_sql_and_values(
-                            sea_orm::DatabaseBackend::Sqlite,
-                            "UPDATE notes SET blob = ? WHERE notes_ref = ? AND object = ? AND blob = ?",
-                            [
-                                blob.clone().into(),
-                                notes_ref.into(),
-                                (*object).into(),
-                                (*expected_current).into(),
-                            ],
-                        ))
-                        .await?;
-                    if result.rows_affected() == 0 {
-                        txn.rollback().await?;
-                        return Err(NotesError::MergeRaced {
-                            object: (*object).to_string(),
-                        });
-                    }
-                }
-            }
-            txn.commit().await?;
+    let merged = to_copy.len() + conflicts.len();
+    let mut ops: Vec<crate::storage::UpdateRefNoteOp> = Vec::new();
+    let mut post_map = current_map;
+    for (object, blob) in &to_copy {
+        ops.push(crate::storage::UpdateRefNoteOp::InsertIfAbsent {
+            object: object.clone(),
+            blob: blob.clone(),
+        });
+        post_map.insert(object.clone(), blob.clone());
+    }
+    for (object, new_blob, expected_current) in &conflict_updates {
+        if let Some(blob) = new_blob {
+            ops.push(crate::storage::UpdateRefNoteOp::UpdateIfMatches {
+                object: (*object).to_string(),
+                expected_blob: (*expected_current).to_string(),
+                new_blob: blob.clone(),
+            });
+            post_map.insert((*object).to_string(), blob.clone());
         }
     }
 
-    let merged = to_copy.len() + conflicts.len();
+    if merged > 0 {
+        let (commit_oid, prev_oid) =
+            build_and_persist_notes_commit(notes_ref, &post_map, "merge").await?;
+        match commit_notes_and_ref_atomic(notes_ref, commit_oid, prev_oid, ops, false, "merge")
+            .await?
+        {
+            crate::storage::UpdateRefBatchOutcome::Applied(_) => {}
+            crate::storage::UpdateRefBatchOutcome::Rejected {
+                rejection: crate::storage::UpdateRefBatchRejection::NotesConflict { object, .. },
+                ..
+            } => {
+                return Err(NotesError::MergeRaced { object });
+            }
+            crate::storage::UpdateRefBatchOutcome::Rejected { rejection, .. } => {
+                return Err(NotesError::MergeRaced {
+                    object: format!("{notes_ref}: {rejection:?}"),
+                });
+            }
+        }
+    }
+
     let resolved_conflicts: Vec<String> =
         conflicts.into_iter().map(|(object, ..)| object).collect();
 

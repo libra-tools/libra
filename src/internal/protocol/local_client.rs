@@ -17,7 +17,6 @@ use git_internal::{
     internal::{
         object::{
             ObjectTrait,
-            blob::Blob,
             commit::Commit,
             tag::Tag,
             tree::{Tree, TreeItemMode},
@@ -31,7 +30,6 @@ use url::Url;
 
 use super::{DiscoveryResult, FetchStream, ObjectFilter, ProtocolClient};
 use crate::{
-    command::{load_object, log::get_reachable_commits},
     git_protocol::ServiceType,
     internal::{
         branch::Branch, config::ConfigKv, db::get_db_conn_instance_for_path, head::Head,
@@ -39,7 +37,6 @@ use crate::{
     },
     utils::{
         client_storage::ClientStorage,
-        object_ext::TreeExt,
         util::{DATABASE, cur_dir},
     },
 };
@@ -579,12 +576,55 @@ impl LocalClient {
         }
     }
 
-    async fn repo_hash_kind(&self) -> Result<HashKind, String> {
-        let storage_dir = if is_libra_storage_dir(&self.repo_path) {
+    fn libra_storage_dir(&self) -> PathBuf {
+        if is_libra_storage_dir(&self.repo_path) {
             self.repo_path.clone()
         } else {
             self.repo_path.join(".libra")
-        };
+        }
+    }
+
+    pub(crate) fn object_storage_dir(&self) -> PathBuf {
+        match self.source_type {
+            RepoType::GitRepo => self.repo_path.join("objects"),
+            RepoType::LibraRepo => self.libra_storage_dir().join("objects"),
+        }
+    }
+
+    pub(crate) fn shallow_file_path(&self) -> PathBuf {
+        match self.source_type {
+            RepoType::GitRepo => self.repo_path.join("shallow"),
+            RepoType::LibraRepo => self.libra_storage_dir().join("shallow"),
+        }
+    }
+
+    /// Resolve a full object ID directly against this local repository's object
+    /// store, returning the target commit OID if `oid` is a commit or a tag
+    /// chain peeling to a commit.
+    pub(crate) fn resolve_commit_oid(
+        &self,
+        oid: &ObjectHash,
+        hash_kind: HashKind,
+    ) -> Option<ObjectHash> {
+        let storage = ClientStorage::init_local_existing_with_alternates(self.object_storage_dir());
+        let _hash_guard = HashKindRestoreGuard::switch_to(hash_kind);
+        let mut current = *oid;
+        for _ in 0..32 {
+            match storage.get_object_type(&current) {
+                Ok(ObjectType::Commit) => return Some(current),
+                Ok(ObjectType::Tag) => {
+                    let data = storage.get(&current).ok()?;
+                    let tag_obj = Tag::from_bytes(&data, current).ok()?;
+                    current = tag_obj.object_hash;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    async fn repo_hash_kind(&self) -> Result<HashKind, String> {
+        let storage_dir = self.libra_storage_dir();
         let backend =
             crate::storage::runtime::detect_repo_backend(&storage_dir).map_err(|err| {
                 format!(
@@ -691,6 +731,9 @@ impl LocalClient {
                     let local_branches = Branch::list_branches_result(None)
                         .await
                         .map_err(|error| GitError::CustomError(error.to_string()))?;
+                    let generic_refs = Branch::list_generic_refs_result()
+                        .await
+                        .map_err(|error| GitError::CustomError(error.to_string()))?;
 
                     let remote_configs = ConfigKv::all_remote_configs()
                         .await
@@ -783,11 +826,27 @@ impl LocalClient {
                             crate::internal::object_format::as_str(repo_hash_kind)
                         ));
                     }
+                    let source_shallow =
+                        ShallowSet::load_at_for_kind(&self.shallow_file_path(), repo_hash_kind)
+                            .map_err(|error| {
+                                GitError::CustomError(format!(
+                                    "source shallow metadata is corrupt: {error}"
+                                ))
+                            })?;
+                    let shallow_boundaries = source_shallow
+                        .oids()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>();
                     Ok(DiscoveryResult {
                         refs: local_branches
                             .into_iter()
                             .chain(remote_branches)
                             .map(Into::into)
+                            .chain(generic_refs.into_iter().map(|(name, commit)| DiscRef {
+                                _hash: commit.to_string(),
+                                _ref: name,
+                            }))
                             .chain(tag_references)
                             .chain(namespace_references)
                             .chain(head_commit.map(|x| x.to_string()).map(|hash| DiscRef {
@@ -796,7 +855,7 @@ impl LocalClient {
                             }))
                             .collect::<Vec<_>>(),
                         capabilities,
-                        shallow_boundaries: Vec::new(),
+                        shallow_boundaries,
                         hash_kind: repo_hash_kind,
                         version: super::ProtocolVersion::V0,
                     })
@@ -814,31 +873,48 @@ impl LocalClient {
         depth: Option<usize>,
         filter: Option<ObjectFilter>,
     ) -> Result<FetchStream, IoError> {
+        self.fetch_objects_with_unshallow(have, want, shallow, depth, false, filter)
+            .await
+    }
+
+    pub async fn fetch_objects_with_unshallow(
+        &self,
+        have: &[String],
+        want: &[String],
+        shallow: &[String],
+        depth: Option<usize>,
+        unshallow: bool,
+        filter: Option<ObjectFilter>,
+    ) -> Result<FetchStream, IoError> {
         match self.source_type {
             RepoType::GitRepo => {
                 // In-process fetch: walk reachable OIDs into a temporary spool
                 // file (O(1) entry residency), then decode in bounded batches
                 // into the streaming pack encoder and frame directly into
                 // sideband chunks on `FetchStream` (IG-05).
-                let _ = shallow; // requested-shallow negotiation is not honoured (matches LibraRepo)
                 let hash_kind = git_repo_hash_kind(&self.repo_path).map_err(IoError::other)?;
                 // A strictly local store — never route a foreign repo's reads
-                // through cloud storage or write objects back into it.
-                let storage = ClientStorage::try_init_local(self.repo_path.join("objects"))?;
+                // through cloud storage or write objects back into it, while
+                // still resolving any `objects/info/alternates` entries.
+                let storage = ClientStorage::init_local_existing_with_alternates(
+                    self.repo_path.join("objects"),
+                );
                 // Collect reachable OIDs synchronously with the foreign hash
                 // kind active, then drop the (thread-local) guard before
                 // spawning the async streaming pipeline so it is never held
                 // across an `.await`.
                 // `want` is already scoped by fetch's single-branch / refspec
                 // plan (CL-05); this walk only truncates those tips by `--depth`.
-                let (spool, shallow) = {
+                let (spool, new_shallow, unshallow_out) = {
                     let _hash_guard = HashKindRestoreGuard::switch_to(hash_kind);
                     collect_git_repo_object_spool(
                         &storage,
                         &self.repo_path,
                         want,
                         have,
+                        shallow,
                         depth,
+                        unshallow,
                         filter.as_ref(),
                         hash_kind,
                     )
@@ -852,7 +928,8 @@ impl LocalClient {
                 Ok(stream_git_repo_spool_to_fetch_response(
                     storage,
                     spool,
-                    shallow,
+                    new_shallow,
+                    unshallow_out,
                     hash_kind,
                     #[cfg(test)]
                     &self.repo_path,
@@ -863,10 +940,19 @@ impl LocalClient {
                     let repo_hash_kind = self.repo_hash_kind().await.map_err(IoError::other)?;
                     let _hash_guard = HashKindRestoreGuard::switch_to(repo_hash_kind);
 
-                    let mut seen = HashSet::new();
-                    have.iter().for_each(|hash| {
-                        seen.insert(hash.clone());
-                    });
+                    let storage = ClientStorage::init_local_existing_with_alternates(
+                        self.object_storage_dir(),
+                    );
+                    let source_shallow =
+                        ShallowSet::load_at_for_kind(&self.shallow_file_path(), repo_hash_kind)
+                            .map_err(|error| {
+                                IoError::other(format!(
+                                    "source shallow metadata is corrupt: {error}"
+                                ))
+                            })?;
+
+                    let have_set: HashSet<String> = have.iter().cloned().collect();
+                    let mut seen = have_set.clone();
 
                     // Classify each want. An annotated-tag object contributes the
                     // tag object(s) to the pack and resolves to a target commit;
@@ -916,71 +1002,133 @@ impl LocalClient {
                         }
                     }
 
-                    let mut reachable_commits = Vec::new();
+                    let mut commit_seeds = Vec::with_capacity(commit_targets.len());
                     for branch_hash in &commit_targets {
-                        let commits = get_reachable_commits(branch_hash.to_string(), depth)
-                            .await
-                            .map_err(|error| {
-                                IoError::other(format!(
-                                    "failed to walk reachable commits for '{branch_hash}': \
-                                         {error}"
-                                ))
-                            })?;
-                        reachable_commits.extend(commits);
+                        let oid = crate::internal::object_format::parse_hex_for_kind(
+                            repo_hash_kind,
+                            branch_hash,
+                        )
+                        .map_err(|error| {
+                            IoError::other(format!(
+                                "failed to walk reachable commits for '{branch_hash}': {error}"
+                            ))
+                        })?;
+                        commit_seeds.push(oid);
                     }
 
-                    let commits = reachable_commits
-                        .into_iter()
-                        .filter(|c| seen.insert(c.id.to_string()))
-                        .collect::<Vec<_>>();
+                    let bypass_have_for_shallow =
+                        unshallow || (depth.is_some() && !shallow.is_empty());
+                    let walk_have_set = if bypass_have_for_shallow {
+                        HashSet::new()
+                    } else {
+                        have_set
+                    };
 
-                    let (tree_hash, blob_hash): (Vec<_>, Vec<_>) = commits
-                        .iter()
-                        .map(|commit| &commit.tree_id)
-                        .map(load_object::<Tree>)
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|giterror| match giterror {
-                            GitError::IOError(io_error) => io_error,
-                            _ => IoError::other(format!("{}", giterror)),
-                        })?
-                        .into_iter()
-                        .map(|t| {
-                            t.get_items_with_mode().map(|items| {
-                                items
-                                    .into_iter()
-                                    .map(|(_, hash, mode)| (hash, mode))
-                                    .collect::<Vec<_>>()
-                            })
-                        })
-                        .collect::<Result<Vec<_>, IoError>>()?
-                        .into_iter()
-                        .flatten()
-                        .filter(|(hash, _)| seen.insert(hash.to_string()))
-                        .partition(|(_, mode)| *mode == TreeItemMode::Tree);
+                    let (included, distances, graphs) = walk_git_commits_for_depth(
+                        &storage,
+                        &commit_seeds,
+                        &walk_have_set,
+                        depth,
+                        &source_shallow,
+                    )
+                    .map_err(|error| {
+                        if let [single] = commit_targets.as_slice() {
+                            IoError::other(format!(
+                                "failed to walk reachable commits for '{single}': {error}"
+                            ))
+                        } else {
+                            IoError::other(format!("failed to walk reachable commits: {error}"))
+                        }
+                    })?;
 
-                    let trees = tree_hash
-                        .into_iter()
-                        .map(|(hash, _)| load_object::<Tree>(&hash))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|giterror| match giterror {
+                    let new_shallow = shallow_boundaries_for_depth(
+                        &included,
+                        &distances,
+                        &graphs,
+                        &walk_have_set,
+                        depth,
+                        &source_shallow,
+                    );
+                    let unshallow_out = compute_unshallow_boundaries(
+                        shallow,
+                        &new_shallow,
+                        &included,
+                        depth,
+                        unshallow,
+                        repo_hash_kind,
+                    );
+
+                    let mut included_oids: Vec<ObjectHash> = included.iter().copied().collect();
+                    included_oids.sort_by_key(ToString::to_string);
+
+                    let mut commit_entries: Vec<Entry> = Vec::new();
+                    let mut tree_queue: VecDeque<ObjectHash> = VecDeque::new();
+                    for oid in included_oids {
+                        if !seen.insert(oid.to_string()) {
+                            continue;
+                        }
+                        let data = storage.get(&oid).map_err(|giterror| match giterror {
                             GitError::IOError(io_error) => io_error,
-                            _ => IoError::other(format!("{}", giterror)),
+                            _ => IoError::other(format!("{giterror}")),
                         })?;
+                        if let Some(graph) = graphs.get(&oid) {
+                            tree_queue.push_back(graph.tree_id);
+                        }
+                        commit_entries.push(Entry {
+                            obj_type: ObjectType::Commit,
+                            data,
+                            hash: oid,
+                            chain_len: 0,
+                        });
+                    }
 
-                    let blobs = blob_hash
-                        .into_iter()
-                        .map(|(hash, _)| load_object::<Blob>(&hash))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|giterror| match giterror {
+                    let mut tree_entries: Vec<Entry> = Vec::new();
+                    let mut blob_entries: Vec<Entry> = Vec::new();
+                    while let Some(tree_oid) = tree_queue.pop_front() {
+                        if !seen.insert(tree_oid.to_string()) {
+                            continue;
+                        }
+                        let data = storage.get(&tree_oid).map_err(|giterror| match giterror {
                             GitError::IOError(io_error) => io_error,
-                            _ => IoError::other(format!("{}", giterror)),
+                            _ => IoError::other(format!("{giterror}")),
                         })?;
-
-                    let commit_entries: Vec<Entry> = commits.into_iter().map(Entry::from).collect();
-
-                    let tree_entries: Vec<Entry> = trees.into_iter().map(Entry::from).collect();
-
-                    let blob_entries: Vec<Entry> = blobs.into_iter().map(Entry::from).collect();
+                        let tree =
+                            Tree::from_bytes(&data, tree_oid).map_err(
+                                |giterror| match giterror {
+                                    GitError::IOError(io_error) => io_error,
+                                    _ => IoError::other(format!("{giterror}")),
+                                },
+                            )?;
+                        for item in &tree.tree_items {
+                            match item.mode {
+                                TreeItemMode::Tree => tree_queue.push_back(item.id),
+                                // Gitlinks point at submodule commits in another repository.
+                                TreeItemMode::Commit => {}
+                                _ => {
+                                    if seen.insert(item.id.to_string()) {
+                                        let blob_data = storage.get(&item.id).map_err(
+                                            |giterror| match giterror {
+                                                GitError::IOError(io_error) => io_error,
+                                                _ => IoError::other(format!("{giterror}")),
+                                            },
+                                        )?;
+                                        blob_entries.push(Entry {
+                                            obj_type: ObjectType::Blob,
+                                            data: blob_data,
+                                            hash: item.id,
+                                            chain_len: 0,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        tree_entries.push(Entry {
+                            obj_type: ObjectType::Tree,
+                            data,
+                            hash: tree_oid,
+                            chain_len: 0,
+                        });
+                    }
 
                     let mut all_entries = Vec::new();
                     all_entries.extend(commit_entries);
@@ -989,13 +1137,17 @@ impl LocalClient {
                     all_entries.extend(tag_entries);
                     all_entries.extend(direct_entries);
 
-                    // The Libra-native fetch path does not negotiate shallow
-                    // boundaries, so no `shallow` lines are emitted.
                     let all_entries = match filter {
                         Some(filter) => apply_object_filter(all_entries, filter),
                         None => all_entries,
                     };
-                    encode_entries_to_fetch_response(all_entries, Vec::new(), repo_hash_kind).await
+                    encode_entries_to_fetch_response(
+                        all_entries,
+                        new_shallow,
+                        unshallow_out,
+                        repo_hash_kind,
+                    )
+                    .await
                 })
                 .await
             }
@@ -1175,7 +1327,7 @@ fn read_git_repo_refs(repo_path: &Path) -> std::io::Result<Vec<DiscRef>> {
     // Advertise the peeled commit of every annotated tag as `<ref>^{}`, like
     // `git-upload-pack`. Always dereference the *advertised* tag object through
     // the (strictly local) object store, so loose/packed shadowing is correct.
-    let storage = ClientStorage::try_init_local(repo_path.join("objects"))?;
+    let storage = ClientStorage::init_local_existing_with_alternates(repo_path.join("objects"));
     let tag_refs: Vec<(String, String)> = out
         .iter()
         .filter(|r| r._ref.starts_with("refs/tags/"))
@@ -1432,15 +1584,18 @@ impl OidSpoolReader {
 /// Depth uses ADR-CL-02: shortest distance from any want, then one boundary
 /// pass after the union. A commit is a shallow boundary when at least one
 /// parent was not sent, or when a root sits exactly on the depth cutoff.
+#[allow(clippy::too_many_arguments)]
 fn collect_git_repo_object_spool(
     storage: &ClientStorage,
     repo_path: &Path,
     want: &[String],
     have: &[String],
+    client_shallow: &[String],
     depth: Option<usize>,
+    unshallow: bool,
     filter: Option<&ObjectFilter>,
     hash_kind: HashKind,
-) -> Result<(OidSpool, Vec<String>), GitError> {
+) -> Result<(OidSpool, Vec<String>, Vec<String>), GitError> {
     let have_set: HashSet<String> = have.iter().cloned().collect();
     let mut seen: HashSet<ObjectHash> = have
         .iter()
@@ -1495,16 +1650,27 @@ fn collect_git_repo_object_spool(
     }
 
     let source_shallow = load_git_repo_shallow(repo_path)?;
-    let (included, distances, graphs) =
-        walk_git_commits_for_depth(storage, &commit_seeds, &have_set, depth, &source_shallow)?;
+    let bypass_have_for_shallow = unshallow || (depth.is_some() && !client_shallow.is_empty());
+    let walk_have_set = if bypass_have_for_shallow {
+        HashSet::new()
+    } else {
+        have_set.clone()
+    };
+    let (included, distances, graphs) = walk_git_commits_for_depth(
+        storage,
+        &commit_seeds,
+        &walk_have_set,
+        depth,
+        &source_shallow,
+    )?;
 
     let mut tree_roots: Vec<ObjectHash> = Vec::new();
     let mut included_oids: Vec<ObjectHash> = included.iter().copied().collect();
     included_oids.sort_by_key(ToString::to_string);
     for oid in &included_oids {
-        seen.insert(*oid);
-    }
-    for oid in &included_oids {
+        if !seen.insert(*oid) {
+            continue;
+        }
         let graph = graphs.get(oid).ok_or_else(|| {
             GitError::CustomError(format!("internal walk missed included commit {oid}"))
         })?;
@@ -1516,9 +1682,17 @@ fn collect_git_repo_object_spool(
         &included,
         &distances,
         &graphs,
-        &have_set,
+        &walk_have_set,
         depth,
         &source_shallow,
+    );
+    let unshallow_out = compute_unshallow_boundaries(
+        client_shallow,
+        &shallow,
+        &included,
+        depth,
+        unshallow,
+        hash_kind,
     );
     drop(included_oids);
     drop(included);
@@ -1614,7 +1788,7 @@ fn collect_git_repo_object_spool(
     )?;
 
     let spool = spool.finish()?;
-    Ok((spool, shallow))
+    Ok((spool, shallow, unshallow_out))
 }
 
 /// Decode one spooled object from `storage` into a pack [`Entry`].
@@ -1641,6 +1815,7 @@ fn stream_git_repo_spool_to_fetch_response(
     storage: ClientStorage,
     spool: OidSpool,
     shallow: Vec<String>,
+    unshallow: Vec<String>,
     hash_kind: HashKind,
     #[cfg(test)] repo_path: &Path,
 ) -> Result<FetchStream, IoError> {
@@ -1728,7 +1903,9 @@ fn stream_git_repo_spool_to_fetch_response(
         });
     }
 
-    Ok(frame_pack_stream_to_fetch_response(pack_rx, shallow))
+    Ok(frame_pack_stream_to_fetch_response(
+        pack_rx, shallow, unshallow,
+    ))
 }
 
 /// Graph facts needed after the shortest-distance walk.
@@ -1843,6 +2020,35 @@ fn shallow_boundaries_for_depth(
     shallow.sort();
     shallow.dedup();
     shallow
+}
+
+/// Compute `unshallow <oid>` updates for client shallow boundaries that are no
+/// longer shallow after a deepen (`--depth`) or `--unshallow` walk.
+fn compute_unshallow_boundaries(
+    client_shallow: &[String],
+    new_shallow: &[String],
+    included: &HashSet<ObjectHash>,
+    depth: Option<usize>,
+    unshallow: bool,
+    hash_kind: HashKind,
+) -> Vec<String> {
+    if client_shallow.is_empty() || (!unshallow && depth.is_none()) {
+        return Vec::new();
+    }
+    let new_shallow_set: HashSet<&str> = new_shallow.iter().map(String::as_str).collect();
+    let mut out: Vec<String> = client_shallow
+        .iter()
+        .filter(|old| {
+            !new_shallow_set.contains(old.as_str())
+                && (unshallow
+                    || crate::internal::object_format::parse_hex_for_kind(hash_kind, old)
+                        .is_ok_and(|oid| included.contains(&oid)))
+        })
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Add annotated tag objects whose peeled target is in the just-sent set.
@@ -2026,13 +2232,19 @@ fn append_sideband_frame(out: &mut BytesMut, channel: u8, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-fn build_response_preamble(shallow: &[String]) -> Bytes {
+fn build_response_preamble(shallow: &[String], unshallow: &[String]) -> Bytes {
     let mut preamble = BytesMut::new();
-    // Shallow boundary section: `shallow <oid>` pkt-lines, then a flush, before
-    // the NAK — so the receiver can persist the shallow metadata.
-    if !shallow.is_empty() {
+    // Shallow boundary section: `shallow <oid>` / `unshallow <oid>` pkt-lines,
+    // then a flush, before the NAK — so the receiver can persist the shallow metadata.
+    if !shallow.is_empty() || !unshallow.is_empty() {
         for oid in shallow {
             let line = format!("shallow {oid}\n");
+            let len_hex = format!("{:04x}", line.len() + 4);
+            preamble.extend_from_slice(len_hex.as_bytes());
+            preamble.extend_from_slice(line.as_bytes());
+        }
+        for oid in unshallow {
+            let line = format!("unshallow {oid}\n");
             let len_hex = format!("{:04x}", line.len() + 4);
             preamble.extend_from_slice(len_hex.as_bytes());
             preamble.extend_from_slice(line.as_bytes());
@@ -2063,9 +2275,10 @@ struct PackResponseStreamState {
 fn frame_pack_stream_to_fetch_response(
     pack_rx: tokio::sync::mpsc::Receiver<Result<Bytes, IoError>>,
     shallow: Vec<String>,
+    unshallow: Vec<String>,
 ) -> FetchStream {
     let state = PackResponseStreamState {
-        preamble: Some(build_response_preamble(&shallow)),
+        preamble: Some(build_response_preamble(&shallow, &unshallow)),
         pack_rx,
         current_chunk: Bytes::new(),
         current_offset: 0,
@@ -2148,6 +2361,7 @@ fn frame_pack_stream_to_fetch_response(
 async fn encode_entries_to_fetch_response(
     entries: Vec<Entry>,
     shallow: Vec<String>,
+    unshallow: Vec<String>,
     hash_kind: HashKind,
 ) -> Result<FetchStream, IoError> {
     // ADR-CLH-01 / ADR-IG-01 / IG-05: reuse the single streaming pack encoder
@@ -2167,7 +2381,9 @@ async fn encode_entries_to_fetch_response(
         }
     });
 
-    Ok(frame_pack_stream_to_fetch_response(pack_rx, shallow))
+    Ok(frame_pack_stream_to_fetch_response(
+        pack_rx, shallow, unshallow,
+    ))
 }
 
 fn tag_object_hash(object: &tag::TagObject) -> String {
@@ -2865,12 +3081,14 @@ mod tests {
         let storage =
             ClientStorage::try_init_local(gdeep.git_dir.join("objects")).expect("storage");
         let wants: Vec<String> = want.iter().map(|oid| (*oid).to_string()).collect();
-        let (spool, shallow) = collect_git_repo_object_spool(
+        let (spool, shallow, _unshallow) = collect_git_repo_object_spool(
             &storage,
             &gdeep.git_dir,
             &wants,
             &[],
+            &[],
             depth,
+            false,
             None,
             hash_kind,
         )

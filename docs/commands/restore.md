@@ -325,3 +325,10 @@ remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`
 > `completions` run in that layout.
 
 reset and restore accept the main branch.
+
+
+## `--pathspec-from-file` Error Parity (Wave AC `CSR2-15`, closing `CSR-25`)
+
+- `--pathspec-file-nul` requires `--pathspec-from-file` (rejected otherwise before any write).
+- `--pathspec-from-file` is mutually exclusive with positional pathspecs and `-p` / `--patch`.
+- Empty pathspec files/stdin and empty or NUL-only pathspec entries are rejected with Git-aligned diagnostics and zero writes.

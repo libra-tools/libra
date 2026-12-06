@@ -70,3 +70,5 @@
     - `AM-11`：新增 `--quoted-cr=strip` 与 `mailinfo.quotedCr=strip` 严格级联配置解析（复用 `mailinfo::resolve_quoted_cr`），在 `read_mail_patches` 与 claim state 之前校验并拒绝其他显式值（含 `warn`/`nowarn`）；未设置时保留解码后的 CRLF 且不告警（见 `DEFER-AM-01`）。回归 `compat_mail_am_basic::am11_*`（5 项）。
 
 am applies mail series to an unborn branch.
+
+- 2026-12-06（Wave AC `SAA-02`）：共享解析层接入 `encoding_rs` 通用 ICONV/WHATWG 字符集解码（含原始 8-bit 正文、RFC 2047 头部、精确 Latin-1 `U+0000..=U+00FF` 与未知字符集 fail-closed 拒绝），并在 NUL 诊断时保留会话状态以便 `am --abort`/`--skip` 干净清理（`t4254#3/#4`）。

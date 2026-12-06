@@ -600,11 +600,12 @@ libra log --no-notes
 libra log --no-mailmap
 ```
 
-### `--no-show-signature`
+### `--show-signature` / `--no-show-signature`
 
-不显示已签名提交的 GPG 签名。为对齐 Git 而接受的 no-op：Libra 的 log 从不内联显示提交签名，故已是默认行为。（Git 的反向标志 `--show-signature` 未实现。）
+校验并展示已签名提交的 OpenPGP 或 SSH 签名（末次生效，覆盖级联配置 `log.showSignature`；`CSN-10`）。在 `--json` 下启用时，每条提交记录附带结构化 `signature` 对象。另见 [`libra verify-commit`](verify-commit.md)。
 
 ```bash
+libra log --show-signature -n 5
 libra log --no-show-signature
 ```
 
@@ -898,3 +899,8 @@ libra log --format=format:
 
 
 > 支持 `--separate-git-dir` 指针布局：当 `<worktree>/.libra` 是指向 `<dir>` 的 `gitdir:` 指针文件（由 `libra clone --separate-git-dir` 创建）时，本命令会解析真实元数据目录并读取 `<dir>/libra.db` 与 `<dir>/objects`，而不是 `<worktree>/.libra`。
+
+
+## 分页器优先级（Wave AC `LSD-11`）
+
+- 交互分页遵循 Git 优先级 `GIT_PAGER` > `core.pager` > `PAGER` > 默认 `less`，未设置时默认注入 `LESS=FRX` 与 `LV=-c`，解析为 `""` 或 `"cat"` 时绕过分页器。

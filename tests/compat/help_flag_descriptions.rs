@@ -69,6 +69,7 @@ const COMMANDS: &[&str] = &[
     "describe",
     "cat-file",
     "hash-object",
+    "verify-commit",
     "verify-pack",
     "commit",
     "branch",

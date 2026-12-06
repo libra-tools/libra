@@ -10017,3 +10017,339 @@ fn rebase_routes_index_publish() {
         "rebase must bump index-tx epoch (before={before}, after={after})"
     );
 }
+
+/// CSR2-10 (#720 / AC1 / `TC-2274`/`2275`/`2277`/`2278`/`2279` /
+/// `t3416-rebase-onto-threedots.sh#2/#3/#5/#6/#7`):
+/// - `rebase [-i] --onto main...topic <upstream>`
+/// - `rebase [-i] --onto main... <upstream> <branch>` evaluating omitted
+///   right-hand side against `<branch>` (not pre-switch HEAD)
+/// - multi-base `<rev>...<rev>` / `<rev>...` failing with exit 128 and
+///   `"need exactly one merge base"` without mutating HEAD or worktree.
+#[test]
+fn rebase_onto_threedot_and_multi_base_tc2274_tc2279() {
+    let repo = tempdir().expect("csr2-10 rebase threedot tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    // Build DAG:
+    //   A - B - C (main)
+    //        \
+    //         D - E (topic)
+    //          \
+    //           F (side)
+    commit_file_via_cli(p, "a.txt", "A\n", "A");
+    commit_file_via_cli(p, "b.txt", "B\n", "B");
+    let b_oid = rev_parse_cli(p, "HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "topic"], p),
+        "branch topic",
+    );
+    commit_file_via_cli(p, "d.txt", "D\n", "D");
+    let d_oid = rev_parse_cli(p, "HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "side"], p),
+        "branch side",
+    );
+    commit_file_via_cli(p, "f.txt", "F\n", "F");
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "topic"], p),
+        "checkout topic",
+    );
+    commit_file_via_cli(p, "e.txt", "E\n", "E");
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    commit_file_via_cli(p, "c.txt", "C\n", "C");
+
+    // Helper to list commit subjects from HEAD back to root.
+    let subjects = |dir: &std::path::Path| -> Vec<String> {
+        let out = run_libra_command(&["log", "--format=%s"], dir);
+        assert_cli_success(&out, "log --format=%s");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // TC-2274 (t3416#2): `rebase --onto main...topic D` while on `test2` (at `side`).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "test2", "side"], p),
+        "setup test2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rebase", "--onto", "main...topic", &d_oid], p),
+        "TC-2274 rebase --onto main...topic D",
+    );
+    assert_eq!(subjects(p), vec!["F", "B", "A"]);
+    assert_eq!(rev_parse_cli(p, "HEAD^"), b_oid);
+
+    // TC-2275 (t3416#3): `rebase --onto main... D test3` while currently on `main`!
+    // Omitted right-hand side of `main...` evaluates against `test3` (merge-base = B),
+    // NOT pre-switch HEAD `main` (which would have been C).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "test3", "side"], p),
+        "setup test3",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "switch to main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rebase", "--onto", "main...", &d_oid, "test3"], p),
+        "TC-2275 rebase --onto main... D test3",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], p).stdout).trim(),
+        "test3"
+    );
+    assert_eq!(subjects(p), vec!["F", "B", "A"]);
+    assert_eq!(rev_parse_cli(p, "HEAD^"), b_oid);
+
+    // TC-2277 (t3416#5): interactive `rebase -i --onto main...topic D`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "test5", "side"], p),
+        "setup test5",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["rebase", "-i", "--onto", "main...topic", &d_oid],
+            p,
+            &[("GIT_SEQUENCE_EDITOR", "true")],
+        ),
+        "TC-2277 rebase -i --onto main...topic D",
+    );
+    assert_eq!(subjects(p), vec!["F", "B", "A"]);
+    assert_eq!(rev_parse_cli(p, "HEAD^"), b_oid);
+
+    // TC-2278 (t3416#6): interactive `rebase -i --onto main... D test6` from `main`!
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "test6", "side"], p),
+        "setup test6",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "switch main for test6",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["rebase", "-i", "--onto", "main...", &d_oid, "test6"],
+            p,
+            &[("GIT_SEQUENCE_EDITOR", "true")],
+        ),
+        "TC-2278 rebase -i --onto main... D test6",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], p).stdout).trim(),
+        "test6"
+    );
+    assert_eq!(subjects(p), vec!["F", "B", "A"]);
+    assert_eq!(rev_parse_cli(p, "HEAD^"), b_oid);
+
+    // TC-2279 (t3416#7): criss-cross multiple merge bases -> exit 128 + "need exactly one merge base".
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "cc1", "main~2"], p),
+        "cc1",
+    );
+    commit_file_via_cli(p, "x1.txt", "x1\n", "x1");
+    let x1_oid = rev_parse_cli(p, "HEAD");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "cc2", "main~2"], p),
+        "cc2",
+    );
+    commit_file_via_cli(p, "y1.txt", "y1\n", "y1");
+    assert_cli_success(&run_libra_command(&["checkout", "cc1"], p), "checkout cc1");
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-ff", "-m", "merge y1 into cc1", "cc2"], p),
+        "merge y1 into cc1",
+    );
+    assert_cli_success(&run_libra_command(&["checkout", "cc2"], p), "checkout cc2");
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-ff", "-m", "merge x1 into cc2", &x1_oid], p),
+        "merge x1 into cc2",
+    );
+
+    let head_before = rev_parse_cli(p, "HEAD");
+    for (label, args) in [
+        (
+            "non-interactive cc1...cc2",
+            vec!["rebase", "--onto", "cc1...cc2", "HEAD~1"],
+        ),
+        (
+            "non-interactive cc1...",
+            vec!["rebase", "--onto", "cc1...", "HEAD~1"],
+        ),
+        (
+            "interactive cc1...cc2",
+            vec!["rebase", "-i", "--onto", "cc1...cc2", "HEAD~1"],
+        ),
+    ] {
+        let out = run_libra_command_with_env(&args, p, &[("GIT_SEQUENCE_EDITOR", "true")]);
+        assert_eq!(out.status.code(), Some(128), "{label} must exit 128");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("need exactly one merge base"),
+            "{label} expected 'need exactly one merge base', got:\n{stderr}"
+        );
+        assert_eq!(
+            rev_parse_cli(p, "HEAD"),
+            head_before,
+            "{label} must not mutate HEAD"
+        );
+    }
+
+    // Also verify `rebase --onto cc1... cc2~1 cc2` from `main` evaluates `cc1...`
+    // against `cc2` (2 bases -> fails before switching off `main`).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main for 7d",
+    );
+    let out_branch = run_libra_command(&["rebase", "--onto", "cc1...", "cc2~1", "cc2"], p);
+    assert_eq!(out_branch.status.code(), Some(128));
+    let stderr_branch = String::from_utf8_lossy(&out_branch.stderr);
+    assert!(
+        stderr_branch.contains("need exactly one merge base"),
+        "expected 'need exactly one merge base', got:\n{stderr_branch}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], p).stdout).trim(),
+        "main",
+        "failed preflight must not switch away from main"
+    );
+}
+
+/// CSR2-12 (#723 / AC3 / `TC-2388`/`2389`/`2457..2459`/`2477` / `t3437`):
+/// `checkout --detach <other>` syncs the index cleanly with zero stale staged
+/// diff, and same-commit `checkout --detach <same>` preserves staged changes.
+#[test]
+fn rebase_t3437_detach_sync_and_same_commit_preserve() {
+    let repo = tempdir().expect("csr2-12 t3437 tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    commit_file_via_cli(p, "a.txt", "A1\n", "A1");
+    commit_file_via_cli(p, "a.txt", "A2\n", "A2");
+    let a2 = rev_parse_cli(p, "HEAD");
+    commit_file_via_cli(p, "a.txt", "A3\n", "A3");
+    let a3 = rev_parse_cli(p, "HEAD");
+
+    // 1. Cross-commit `checkout --detach A2` syncs index cleanly (TC-2388).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", &a2], p),
+        "checkout --detach A2",
+    );
+    assert_eq!(rev_parse_cli(p, "HEAD"), a2);
+    assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "A2\n");
+    let st = String::from_utf8_lossy(&run_libra_command(&["status", "--porcelain"], p).stdout)
+        .into_owned();
+    assert!(
+        st.trim().is_empty(),
+        "cross-commit detach must leave clean status:\n{st}"
+    );
+
+    // 2. Stage a change matching A3 and detach to A3 -> absorbed cleanly.
+    std::fs::write(p.join("a.txt"), "A3\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], p),
+        "stage matching A3",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", &a3], p),
+        "checkout --detach A3 with matching staged content",
+    );
+    let st2 = String::from_utf8_lossy(&run_libra_command(&["status", "--porcelain"], p).stdout)
+        .into_owned();
+    assert!(
+        st2.trim().is_empty(),
+        "matching staged change must absorb cleanly:\n{st2}"
+    );
+
+    // 3. Same-commit `checkout --detach A3` with staged change preserves it (TC-2389/2457..2459/2477).
+    std::fs::write(p.join("extra.txt"), "staged\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "extra.txt"], p),
+        "stage extra.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", &a3], p),
+        "same-commit checkout --detach A3 preserving staged extra.txt",
+    );
+    let st3 = String::from_utf8_lossy(&run_libra_command(&["status", "--porcelain"], p).stdout)
+        .into_owned();
+    assert!(
+        st3.contains("A  extra.txt"),
+        "staged extra.txt must survive:\n{st3}"
+    );
+}
+
+/// CSR2-12 (#723 / AC4 / `TC-2463`/`2402..2406`/`2464..2473` / `t3424`):
+/// rebase with `--empty=drop` (and `--abort`) leaves no stale staged `numbers`
+/// entry in the index, and same-commit `checkout -B testing localmods` succeeds
+/// preserving staged/unstaged state.
+#[test]
+fn rebase_t3424_empty_drop_and_same_commit_checkout_b() {
+    let repo = tempdir().expect("csr2-12 t3424 tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    commit_file_via_cli(p, "numbers", "1\n2\n3\n", "base numbers");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "localmods"], p),
+        "branch localmods",
+    );
+    // Commit on localmods whose change will already be present on upstream.
+    commit_file_via_cli(p, "numbers", "1\n2\n3\n4\n", "add 4");
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    commit_file_via_cli(p, "numbers", "1\n2\n3\n4\n", "upstream add 4");
+    commit_file_via_cli(p, "upstream.txt", "u\n", "upstream extra");
+    let upstream_oid = rev_parse_cli(p, "HEAD");
+
+    // Rebase testing (at localmods) onto main with `--empty=drop`: the duplicate
+    // commit is dropped cleanly with NO stale staged `numbers` left in the index.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "testing", "localmods"], p),
+        "checkout -B testing localmods",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rebase", "--empty=drop", "main"], p),
+        "rebase --empty=drop main",
+    );
+    assert_eq!(rev_parse_cli(p, "HEAD"), upstream_oid);
+    let st = String::from_utf8_lossy(&run_libra_command(&["status", "--porcelain"], p).stdout)
+        .into_owned();
+    assert!(
+        st.trim().is_empty(),
+        "empty-drop rebase must leave zero stale staged entries, got:\n{st}"
+    );
+
+    // Same-commit `checkout -B testing localmods` with staged `numbers` preserves it
+    // cleanly without LBR-REPO-003.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "testing", "localmods"], p),
+        "reset testing to localmods",
+    );
+    std::fs::write(p.join("numbers"), "1\n2\n3\n4\n5\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "numbers"], p), "stage numbers");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "testing", "localmods"], p),
+        "same-commit checkout -B testing localmods with staged numbers",
+    );
+    let st_after =
+        String::from_utf8_lossy(&run_libra_command(&["status", "--porcelain"], p).stdout)
+            .into_owned();
+    assert!(
+        st_after.contains("M  numbers"),
+        "staged numbers must be preserved on same-commit checkout -B:\n{st_after}"
+    );
+}

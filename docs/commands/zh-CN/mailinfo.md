@@ -73,6 +73,5 @@ libra --json mailinfo message.txt patch.diff < 0001-fix.patch
 
 P2-02 最小 surface 不提供 Git `mailinfo` 的 `-k`、`-b`、`-m`、`-u`、
 `--encoding`、`--scissors` 等选项，`--quoted-cr` / `mailinfo.quotedCr` 当前仅支持
-`strip`（未设置时原样保留解码后的 CRLF 且不告警，而非 Git 默认的 `warn`）。MIME multipart、
-attachment、UTF-8/US-ASCII/ISO-8859-1 之外的 charset、多消息 mbox、binary patch，以及没有
+`strip`（未设置时原样保留解码后的 CRLF 且不告警，而非 Git 默认的 `warn`）。通过 `encoding_rs` 支持通用 ICONV/WHATWG 字符集解码（覆盖原始 8-bit 正文与 RFC 2047 编码头，保留精确 Latin-1 `U+0000..=U+00FF` 映射，并对未知字符集 fail-closed 拒绝；`SAA-02`）。MIME multipart、attachment、未知 charset、多消息 mbox、binary patch，以及没有
 `diff --git` section 的 patch 文本都会被拒绝。

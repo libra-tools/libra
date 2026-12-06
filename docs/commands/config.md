@@ -1323,3 +1323,12 @@ legacy and subcommand config entries match.
 explicit system list on a missing store exits 128.
 
 Repository format validation applies to commands that open the repository, but `config` itself is exempt so `core.repositoryformatversion` and `extensions.*` can be repaired.
+
+
+## Wave AC Configuration Keys
+
+- `advice.checkoutAmbiguousRemoteBranchName` (`CFP-05`): controls `hint:` advice when `checkout`/`switch` remote-tracking DWIM matches multiple remotes.
+- `blame.showEmail` (`CSN-01`): default for showing author email in `libra blame` (overridden by `-e`/`--show-email` and `--no-show-email`).
+- `core.hooksPath` (`CSN-06`): sandboxed hook directory override (`core.hooksPath` -> `.libra/hooks` -> `.git/hooks`; supports relative, absolute, and `~/` paths; empty value disables hooks without fallback).
+- `log.showSignature` (`CSN-10`): default signature verification display for `libra log` and `libra show` (overridden by `--show-signature`/`--no-show-signature`).
+- `diff.renames=copies|copy` (`DFP-09`), `core.whitespace` (`tab-in-indent` + `indent-with-non-tab` conflict exit 128; `incomplete-line`/`-incomplete-line`; `DFP-14`/`16`), `color.branch.{upstream,plain}` + `color.branch` > `color.ui` (`RBT-06`), and `core.pager` precedence (`LSD-11`).

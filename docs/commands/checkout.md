@@ -376,3 +376,11 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
 same-name unborn orphan with -f clears the index. `checkout -f --orphan <same>` on the currently checked-out unborn branch exits 0, clears the index atomically via `write_atomic` (refusing symlink index paths fail-closed), keeps `HEAD` unborn on `<same>`, and preserves worktree files as untracked.
 
 same-name unborn orphan without -f clears the index. `checkout --orphan <same>` on the currently checked-out unborn branch follows the same rebuild path: exits 0, clears the index atomically, leaves `HEAD` unborn on `<same>`, and preserves worktree bytes. Committed same-name branches remain rejected with `LBR-CONFLICT-002` (exit 128), and `checkout --orphan <new-name>` continues to preserve the start-point index.
+
+
+## Wave AC Notes (`CSR2-04`, `CSR2-11`, `CSR2-12`, `CFP-05`)
+
+- `checkout -p` / `--patch` bypasses remote-tracking DWIM so patch mode always resolves its argument as a tree-ish or pathspec rather than creating a tracking branch (`CSR2-04`).
+- Ambiguous remote-tracking branch DWIM honors `advice.checkoutAmbiguousRemoteBranchName` (emitting Git-style `hint:` guidance unless disabled; `CFP-05`).
+- Same-commit `checkout -B <branch>`, `checkout --detach`, and `checkout -b <branch>` preserve staged and unstaged local changes (`CSR2-11`).
+- On an unborn `HEAD`, `checkout -b/-B <new> <start-point>` succeeds when the index matches `<start-point>` (`CSR2-12`).

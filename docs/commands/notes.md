@@ -34,8 +34,12 @@ original commit hash stays unchanged. This makes them useful for post-hoc
 metadata such as code-review results, CI status, or deploy tracking.
 
 Notes are stored as blob objects under a notes ref (default
-`refs/notes/commits`, or `core.notesRef` when set). Use `--ref <ref>` to operate on a different namespace
-(e.g., `refs/notes/review`).
+`refs/notes/commits`, or `core.notesRef` / `GIT_NOTES_REF` when set). Use
+`--ref <ref>` to operate on a different namespace (short names expand via
+`expand_notes_ref`, e.g., `--ref review` -> `refs/notes/review`). `refs/notes/*`
+entries are visible in `for-each-ref` and stay synchronized with `update-ref
+refs/notes/*`; read-only `show`/`list` accept tree-ish and reflog specs, and
+`-C`/`-F`/`copy`/`show` preserve raw binary bytes without UTF-8 loss (`CSN-14`).
 
 Omitting a subcommand defaults to `list`.
 

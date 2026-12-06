@@ -260,8 +260,8 @@ auto-follow never overwrites an existing local tag and never fails for it.
 | `<repository>` | Remote name or URL to fetch from. When omitted, uses the current branch's upstream remote. | `libra fetch origin` |
 | `<refspec>` | Source ref or exact `<src>:<dst>` mapping. Requires `<repository>`. When omitted, `remote.<name>.fetch` mappings are used, falling back to all remote branches. | `libra fetch origin refs/heads/main:refs/remotes/origin/release` |
 | `-a`, `--all` | Fetch from every configured remote (skipping remotes with `remote.<name>.skipFetchAll = true`; explicit `libra fetch <remote>` still fetches them). Conflicts with `<repository>`. | `libra fetch --all` |
-| `--depth <N>` | Limit fetching to the specified number of commits from the tip of each remote branch (shallow fetch). Network Git (`git://`), HTTP(S), and SSH servers must advertise the `shallow` capability; an in-process local Git path supports `--depth` without such an advertisement. Local Libra remotes fail closed with `LBR-REPO-002` — the accepted end state (decision D20), since that transport cannot provide shallow metadata. | `libra fetch origin --depth 1` |
-| `--unshallow` | Convert a shallow repository to a complete one: fetch the full history and drop the shallow boundary records. A repository without shallow history errors, and a local Libra source is refused (D20). | `libra fetch --unshallow origin main` |
+| `--depth <N>` | Limit fetching to the specified number of commits from the tip of each remote branch (shallow fetch). Network Git (`git://`), HTTP(S), and SSH servers must advertise the `shallow` capability; in-process local Git paths and local Libra remotes support `--depth` directly by computing true shallow boundaries and persisting `.libra/shallow` (`CFP-08`). | `libra fetch origin --depth 1` |
+| `--unshallow` | Convert a shallow repository to a complete one: fetch the full history and drop the shallow boundary records. Supported for both Git remotes and local Libra sources (`CFP-08`); a repository without shallow history errors. | `libra fetch --unshallow origin main` |
 | `--negotiation-tip <commit>` | Restrict the negotiation `have` set to commits reachable from the given commit or ref (repeatable). Accepted by the local transport, which computes the object difference from the narrowed set. A missing/unresolvable tip errors. | `libra fetch --negotiation-tip <oid> origin main` |
 | `--tags` | Fetch every tag from the remote into the local `refs/tags/*` (overrides the default auto-follow and `remote.<name>.tagOpt`). | `libra fetch origin --tags` |
 | `--no-tags` | Fetch no tags at all, not even tags reachable from fetched commits (overrides the default auto-follow). | `libra fetch origin --no-tags` |
@@ -375,11 +375,11 @@ Smart HTTP additionally checks the advertisement again after the upload-pack
 POST; if the boundaries changed, it reports a `NetworkProtocol` error asking you
 to retry before writing the pack or refs.
 
-Local Libra repositories cannot (the accepted end state — decision D20 in the
-development compatibility register), so `libra fetch <local-libra-remote>
---depth <N>` fails before downloading objects or writing `.libra/shallow`,
-classified as `LBR-REPO-002`. This fail-closed behavior prevents a remote-tracking
-ref from pointing at a commit whose parents are missing without a shallow marker.
+Local Libra repositories also support `--depth <N>` and `--unshallow` (Wave AC
+`CFP-08`, lifting the earlier D20/PD-06 fail-closed restriction): `fetch`
+computes true shortest-distance shallow boundaries and persists `.libra/shallow`
+before updating refs, and `--unshallow` restores complete history and clears
+the shallow boundaries.
 
 ## FETCH_HEAD
 
@@ -888,3 +888,10 @@ ext:: transports pass GIT_NAMESPACE and the working directory to the spawned com
 ext:: runs the command as an argument vector and does not use a shell
 
 By default, `ext::` remote specs are denied before SSH spec parsing and before any child process is spawned. `fetch` rejects denied `ext::` remotes with `LBR-CLI-003` and exit code `129` (message includes `transport 'ext' not allowed`), which is an intentional compatibility difference from Git's `fatal` exit code `128`. When allowed by policy (`protocol.ext.allow`, `protocol.allow`, or `GIT_ALLOW_PROTOCOL`), `ext::` runs the command as an argument vector and does not use a shell: the template splits on unescaped spaces, expands `% ` (literal space), `%%` (literal `%`), `%s` (`upload-pack`/`receive-pack`), and `%S` (`git-upload-pack`/`git-receive-pack`), rejects unsupported `%G`/`%V` and unknown/truncated escapes before spawning, sets `GIT_EXT_SERVICE` and `GIT_EXT_SERVICE_NOPREFIX`, and runs pkt-line discovery/fetch/push over stdio (non-zero child exit maps to exit code `128`). Full Libra-server TC-2198 parity also depends on I1048-05, I1048-06, and I1048-08.
+
+
+## Wave AC Notes (`CFP-06`, `CFP-08`, `CFP-16`)
+
+- **Custom-namespace `--prune` & `--refmap=""` (`CFP-06`)**: `--prune` prunes stale refs under custom mapped namespaces, and `--refmap=""` suppresses configured refmaps so explicit `<src>:<dst>` refspecs apply verbatim.
+- **Local Libra shallow & `--unshallow` (`CFP-08`)**: local Libra remotes support `--depth` and `--unshallow` with accurate `.libra/shallow` boundary tracking.
+- **Empty `remote.<name>.fetch` (`CFP-16`)**: when `remote.<name>.fetch` is explicitly configured empty, `fetch` fetches `HEAD` only (into `FETCH_HEAD`) without falling back to the default `refs/heads/*:refs/remotes/<name>/*` mapping.

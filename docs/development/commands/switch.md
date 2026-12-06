@@ -91,3 +91,5 @@ flowchart TD
 - **`-f`/`--force` 符号链接安全与 D/F 替换（CSR-11 / CSR-29 / CSR-14 / CSR-30）**：`restore_to_commit_with_options` 把 `force` 与 `preserve_paths` 传入 `restore.rs`，逐组件检查前导符号链接（删除不跟随、写入仅 unlink 符号链接或挡路文件而不触碰外部目标），并在保留非空 submodule gitlink 保护的前提下支持替换含未跟踪文件的非空普通目录 `destdir/`。
 - **多远端 DWIM 歧义文案与共享入口（CSR-17 / CSR-19）**：`find_guess_target` 返回 `LBR-CONFLICT-002` 且文案包含 `'<branch>' matched multiple (<N>) remote tracking branches`（同时保留 `SwitchError::AmbiguousGuessRemote` 变体兼容既有单测）；`resolve_checkout_dwim_remote` 复用于 `checkout`。
 - **unborn `HEAD` 上的 `switch -C <branch>`（CSR-22）**：当 `HEAD` 尚无提交且未显式给 `<start-point>` 时，`switch -C <branch>` 校验分支名、检查重名/D/F 引用冲突与其它 worktree 占用，调用 `switch_head_to_unborn_branch` 将 unborn `HEAD` 指向 `refs/heads/<branch>` 并保留索引与工作树。
+
+- **Wave AC（2026-12-06，`CFP-05` / `CSR2-11`）**：远端 DWIM 歧义接入 `advice.checkoutAmbiguousRemoteBranchName`（输出 `hint:`）；同提交 `switch` / `-c` / `-C` / `--detach` 保留暂存与工作区本地修改。

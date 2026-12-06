@@ -54,6 +54,14 @@ impl Fixture {
         self.command(cwd, args).output().expect("spawn libra")
     }
 
+    fn run_with_env(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let mut command = self.command(cwd, args);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command.output().expect("spawn libra")
+    }
+
     fn success(&self, cwd: &Path, args: &[&str]) -> Output {
         let output = self.run(cwd, args);
         assert!(
@@ -125,22 +133,24 @@ fn commit_hooks_run_in_order_modify_the_message_and_honor_escape_valves() {
     );
 
     fixture.success(&repo, &["commit", "--no-gpg-sign", "-m", "subject"]);
-    // Hooks receive the canonicalized message-file path (the sandbox runner
-    // resolves `/var` -> `/private/var` on macOS), so expectations must be
-    // built from the canonical repo path to stay portable across platforms.
-    let message_path = repo
-        .canonicalize()
-        .expect("canonicalize repo path")
-        .join(".libra/COMMIT_EDITMSG");
-    let expected_log = format!(
-        "pre-commit\nprepare:{}:message:\ncommit-msg:{}\npost-commit\n",
-        message_path.display(),
-        message_path.display()
+    // Message-editing hooks receive a private staged copy outside `.libra/`
+    // whose basename is `COMMIT_EDITMSG`, allowing atomic `mv "$1.tmp" "$1"`
+    // rewrites without exposing `.libra/` for writes.
+    let hook_log = fs::read_to_string(repo.join("hook.log")).expect("read hook order");
+    let lines: Vec<&str> = hook_log.lines().collect();
+    assert_eq!(lines.len(), 4, "unexpected hook log: {hook_log}");
+    assert_eq!(lines[0], "pre-commit");
+    assert!(
+        lines[1].starts_with("prepare:") && lines[1].ends_with("/COMMIT_EDITMSG:message:"),
+        "unexpected prepare-commit-msg line: {}",
+        lines[1]
     );
-    assert_eq!(
-        fs::read_to_string(repo.join("hook.log")).expect("read hook order"),
-        expected_log
+    assert!(
+        lines[2].starts_with("commit-msg:") && lines[2].ends_with("/COMMIT_EDITMSG"),
+        "unexpected commit-msg line: {}",
+        lines[2]
     );
+    assert_eq!(lines[3], "post-commit");
     let message = String::from_utf8(fixture.success(&repo, &["log", "-1", "--format=%B"]).stdout)
         .expect("commit message is utf8");
     assert!(
@@ -165,10 +175,41 @@ fn commit_hooks_run_in_order_modify_the_message_and_honor_escape_valves() {
         &repo,
         &["commit", "--no-gpg-sign", "--no-verify", "-m", "no hooks"],
     );
+    let after_no_verify =
+        fs::read_to_string(repo.join("hook.log")).expect("read no-verify hook log");
+    let no_verify_delta = after_no_verify
+        .strip_prefix(&before_no_verify)
+        .expect("hook log only appends");
+    let no_verify_lines: Vec<&str> = no_verify_delta.lines().collect();
     assert_eq!(
-        fs::read_to_string(repo.join("hook.log")).expect("read no-verify hook log"),
-        before_no_verify,
-        "--no-verify must be a complete arbitrary-code escape valve"
+        no_verify_lines.len(),
+        2,
+        "--no-verify must skip pre-commit and commit-msg while still running prepare-commit-msg and post-commit: {no_verify_delta}"
+    );
+    assert!(
+        no_verify_lines[0].starts_with("prepare:")
+            && no_verify_lines[0].ends_with("/COMMIT_EDITMSG:message:"),
+        "expected prepare-commit-msg under --no-verify: {no_verify_delta}"
+    );
+    assert_eq!(no_verify_lines[1], "post-commit");
+
+    // `LIBRA_NO_HOOKS=1` remains the full zero-hook escape valve.
+    fixture.stage(&repo, "no-hooks.txt", "zero\n");
+    let before_env_disable = fs::read_to_string(repo.join("hook.log")).expect("read hook log");
+    let no_hooks_out = fixture.run_with_env(
+        &repo,
+        &["commit", "--no-gpg-sign", "-m", "zero hooks"],
+        &[("LIBRA_NO_HOOKS", "1")],
+    );
+    assert!(
+        no_hooks_out.status.success(),
+        "LIBRA_NO_HOOKS=1 must bypass all hooks: {}",
+        String::from_utf8_lossy(&no_hooks_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("hook.log")).expect("read LIBRA_NO_HOOKS hook log"),
+        before_env_disable,
+        "LIBRA_NO_HOOKS=1 must not run any repository hook"
     );
 
     write_hook(
@@ -177,6 +218,7 @@ fn commit_hooks_run_in_order_modify_the_message_and_honor_escape_valves() {
         "#!/bin/sh\nprintf 'commit-msg:%s\\n' \"$1\" >> \"$LIBRA_WORK_TREE/hook.log\"\nprintf '\\nHooked-by: commit-msg\\n' >> \"$1\"\n",
     );
     fixture.stage(&repo, "three.txt", "three\n");
+    let before_disable_pre = fs::read_to_string(repo.join("hook.log")).expect("read hook log");
     fixture.success(
         &repo,
         &[
@@ -187,15 +229,28 @@ fn commit_hooks_run_in_order_modify_the_message_and_honor_escape_valves() {
             "skip pre only",
         ],
     );
-    let tail = fs::read_to_string(repo.join("hook.log")).expect("read disable-pre hook log");
-    assert!(
-        tail.ends_with(&format!(
-            "prepare:{}:message:\ncommit-msg:{}\npost-commit\n",
-            message_path.display(),
-            message_path.display()
-        )),
-        "--disable-pre must skip only pre-commit: {tail}"
+    let after_disable_pre =
+        fs::read_to_string(repo.join("hook.log")).expect("read disable-pre hook log");
+    let disable_pre_delta = after_disable_pre
+        .strip_prefix(&before_disable_pre)
+        .expect("hook log only appends");
+    let disable_pre_lines: Vec<&str> = disable_pre_delta.lines().collect();
+    assert_eq!(
+        disable_pre_lines.len(),
+        3,
+        "--disable-pre must skip only pre-commit: {disable_pre_delta}"
     );
+    assert!(
+        disable_pre_lines[0].starts_with("prepare:")
+            && disable_pre_lines[0].ends_with("/COMMIT_EDITMSG:message:"),
+        "--disable-pre must still run prepare-commit-msg: {disable_pre_delta}"
+    );
+    assert!(
+        disable_pre_lines[1].starts_with("commit-msg:")
+            && disable_pre_lines[1].ends_with("/COMMIT_EDITMSG"),
+        "--disable-pre must still run commit-msg: {disable_pre_delta}"
+    );
+    assert_eq!(disable_pre_lines[2], "post-commit");
 }
 
 #[test]
@@ -628,10 +683,13 @@ fn merge_hooks_block_before_ref_update_and_post_merge_is_advisory() {
     );
     let before_bypass = fs::read_to_string(repo.join("hook.log")).expect("read blocked hook log");
     fixture.success(&repo, &["merge", "--no-ff", "--no-verify", "topic"]);
+    let after_bypass = fs::read_to_string(repo.join("hook.log")).expect("read bypassed hook log");
+    let bypass_delta = after_bypass
+        .strip_prefix(&before_bypass)
+        .expect("hook log only appends");
     assert_eq!(
-        fs::read_to_string(repo.join("hook.log")).expect("read bypassed hook log"),
-        before_bypass,
-        "merge --no-verify must skip both blocking and advisory hooks"
+        bypass_delta, "prepare:merge\npost-commit\npost-merge:0\n",
+        "merge --no-verify must skip pre-merge-commit and commit-msg while still running prepare-commit-msg and advisory hooks"
     );
 }
 
@@ -727,14 +785,15 @@ fn rebase_hooks_receive_upstream_and_complete_rewrite_map() {
 }
 
 #[test]
-fn git_hooks_bridge_stays_inert_with_gitcompatibility_config() {
-    // plan-20260714 PD-08 decision gate (2026-07-22): the opt-in Git hooks
-    // bridge (`hooks.gitCompatibility`, plan-20260708 P1-10 Option B) was
-    // evaluated and declined. `.git/hooks`, `core.hooksPath`, and the config
-    // key itself must never trigger hook execution, while the sandboxed
-    // `.libra/hooks` machinery stays active.
+fn hooks_resolution_honors_core_hooks_path_libra_hooks_and_git_hooks_sandboxed() {
+    // CSN-06 (#767 / DEFER-CS-01): Hook lookup follows Git's precedence:
+    // 1) cascaded `core.hooksPath` (repo-relative, absolute, or `~`; empty
+    //    disables hooks without falling back),
+    // 2) `.libra/hooks`,
+    // 3) `.git/hooks` compatibility fallback when `.libra/hooks` has no hook.
+    // All resolved hooks still run inside Libra's required sandbox.
     let fixture = Fixture::new();
-    let repo = fixture.init_repo("bridge-inert");
+    let repo = fixture.init_repo("hooks-resolution-order");
 
     let git_sentinel = repo.join("git-hook-ran");
     let git_hooks = repo.join(".git/hooks");
@@ -742,28 +801,60 @@ fn git_hooks_bridge_stays_inert_with_gitcompatibility_config() {
     let git_hook = git_hooks.join("pre-commit");
     fs::write(
         &git_hook,
-        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", git_sentinel.display()),
+        "#!/bin/sh\nprintf 'git\\n' >> \"$LIBRA_WORK_TREE/git-hook-ran\"\nexit 1\n",
     )
     .expect("write .git/hooks/pre-commit");
     fs::set_permissions(&git_hook, fs::Permissions::from_mode(0o755))
         .expect("make .git hook executable");
 
+    // Step 1: With `core.hooksPath` unset and no active `.libra/hooks/pre-commit`
+    // (only the shipped no-op template, if any), `.git/hooks/pre-commit` runs
+    // inside the sandbox and blocks the commit.
+    fixture.stage(&repo, "step1.txt", "step1\n");
+    let blocked_by_git = fixture.run(&repo, &["commit", "--no-gpg-sign", "-m", "git hook blocks"]);
+    assert!(
+        !blocked_by_git.status.success(),
+        ".git/hooks/pre-commit fallback must block commits when no .libra/hooks override exists"
+    );
+    assert!(
+        git_sentinel.exists(),
+        ".git/hooks/pre-commit fallback must run inside the sandbox"
+    );
+    fs::remove_file(&git_sentinel).expect("clean git sentinel");
+
+    // Step 2: Installing a `.libra/hooks/pre-commit` takes precedence over
+    // `.git/hooks/pre-commit` when `core.hooksPath` is unset.
+    write_hook(
+        &repo,
+        "pre-commit",
+        "#!/bin/sh\nprintf 'libra\\n' >> \"$LIBRA_WORK_TREE/libra-hook-ran\"\n",
+    );
+    fixture.success(&repo, &["commit", "--no-gpg-sign", "-m", "libra hook wins"]);
+    assert!(
+        repo.join("libra-hook-ran").exists(),
+        ".libra/hooks/pre-commit must run when present"
+    );
+    assert!(
+        !git_sentinel.exists(),
+        ".git/hooks/pre-commit must not run when .libra/hooks/pre-commit exists"
+    );
+    fs::remove_file(repo.join("libra-hook-ran")).expect("clean libra sentinel");
+
+    // Step 3: `core.hooksPath` takes precedence over both `.libra/hooks` and
+    // `.git/hooks`.
     let custom_sentinel = repo.join("custom-hook-ran");
     let custom_dir = repo.join("custom-hooks");
     fs::create_dir_all(&custom_dir).expect("create core.hooksPath dir");
     let custom_hook = custom_dir.join("pre-commit");
     fs::write(
         &custom_hook,
-        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", custom_sentinel.display()),
+        "#!/bin/sh\nprintf 'custom\\n' >> \"$LIBRA_WORK_TREE/custom-hook-ran\"\nexit 1\n",
     )
     .expect("write core.hooksPath pre-commit");
     fs::set_permissions(&custom_hook, fs::Permissions::from_mode(0o755))
         .expect("make core.hooksPath hook executable");
 
     fixture.success(&repo, &["config", "set", "core.hooksPath", "custom-hooks"]);
-    fixture.success(&repo, &["config", "set", "hooks.gitCompatibility", "true"]);
-    // Read both keys back so the guard cannot pass vacuously if `config set`
-    // ever starts dropping unsupported keys as a silent no-op.
     let hooks_path = String::from_utf8(
         fixture
             .success(&repo, &["config", "get", "core.hooksPath"])
@@ -771,40 +862,50 @@ fn git_hooks_bridge_stays_inert_with_gitcompatibility_config() {
     )
     .expect("core.hooksPath value is utf8");
     assert_eq!(hooks_path.trim(), "custom-hooks");
-    let bridge = String::from_utf8(
-        fixture
-            .success(&repo, &["config", "get", "hooks.gitCompatibility"])
-            .stdout,
-    )
-    .expect("hooks.gitCompatibility value is utf8");
-    assert_eq!(bridge.trim(), "true");
 
-    fixture.stage(&repo, "bridge.txt", "bridge stays inert\n");
-    fixture.success(&repo, &["commit", "-m", "bridge inert commit"]);
-    assert!(
-        !git_sentinel.exists(),
-        ".git/hooks/pre-commit must never run"
-    );
-    assert!(
-        !custom_sentinel.exists(),
-        "core.hooksPath pre-commit must never run"
-    );
-
-    // Control: the sandboxed `.libra/hooks` machinery is still active — a
-    // blocking pre-commit there rejects the next commit.
-    write_hook(
+    fixture.stage(&repo, "step3.txt", "step3\n");
+    let blocked_by_custom = fixture.run(
         &repo,
-        "pre-commit",
-        "#!/bin/sh\necho native hook blocks >&2\nexit 1\n",
-    );
-    fixture.stage(&repo, "blocked.txt", "native hook blocks\n");
-    let blocked = fixture.run(&repo, &["commit", "-m", "must be blocked"]);
-    assert!(
-        !blocked.status.success(),
-        ".libra/hooks pre-commit must still block commits"
+        &["commit", "--no-gpg-sign", "-m", "custom hooksPath blocks"],
     );
     assert!(
-        !git_sentinel.exists() && !custom_sentinel.exists(),
-        "bridge hooks must stay inert even when native hooks fire"
+        !blocked_by_custom.status.success(),
+        "core.hooksPath pre-commit must block commits"
+    );
+    assert!(
+        custom_sentinel.exists(),
+        "core.hooksPath pre-commit must execute"
+    );
+    assert!(
+        !repo.join("libra-hook-ran").exists() && !git_sentinel.exists(),
+        "core.hooksPath must override .libra/hooks and .git/hooks without fallback"
+    );
+    fs::remove_file(&custom_sentinel).expect("clean custom sentinel");
+
+    // Step 4: `LIBRA_NO_HOOKS=1` still bypasses `core.hooksPath`.
+    let bypassed = fixture.run_with_env(
+        &repo,
+        &["commit", "--no-gpg-sign", "-m", "libra no hooks"],
+        &[("LIBRA_NO_HOOKS", "1")],
+    );
+    assert!(
+        bypassed.status.success(),
+        "LIBRA_NO_HOOKS=1 must disable core.hooksPath hooks: {}",
+        String::from_utf8_lossy(&bypassed.stderr)
+    );
+    assert!(!custom_sentinel.exists());
+
+    // Step 5: Empty `core.hooksPath` disables hooks without falling back.
+    fixture.success(&repo, &["config", "set", "core.hooksPath", ""]);
+    fixture.stage(&repo, "step5.txt", "step5\n");
+    fixture.success(
+        &repo,
+        &["commit", "--no-gpg-sign", "-m", "empty hooksPath disables"],
+    );
+    assert!(
+        !custom_sentinel.exists()
+            && !repo.join("libra-hook-ran").exists()
+            && !git_sentinel.exists(),
+        "empty core.hooksPath must disable hook lookup without fallback"
     );
 }

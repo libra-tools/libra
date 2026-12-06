@@ -38,48 +38,37 @@ When `<oldvalue>` is omitted, the ref is created or overwritten unconditionally.
   - Detached `HEAD` updates only the current worktree's `HEAD` commit and
     writes its worktree-scoped `HEAD` reflog without affecting other worktrees.
   - `--no-deref HEAD`, stdin `option no-deref` on `HEAD`, `-d HEAD` / stdin
-    `delete HEAD`, and creating an `unborn` HEAD are explicitly rejected with
-    zero writes (`DEFER-UR-03`); use [`symbolic-ref`](symbolic-ref.md) or
-    [`switch`](switch.md).
+    `delete HEAD`, and creating an unborn `HEAD` target are supported (`RBT-02`,
+    closing `DEFER-UR-03`): `--no-deref HEAD <oid>` detaches `HEAD` directly
+    without moving the previously attached branch, `-d HEAD` / `delete HEAD`
+    dereferences attached `HEAD` (or deletes detached `HEAD` under `--no-deref`),
+    and updating an unborn `HEAD` creates its target branch.
 - **`refs/heads/<branch>`**: local branch commit CRUD/CAS with `protect`/
   `archive` and cross-worktree checkout guards.
 - **`refs/remotes/<remote>/<branch>`**: remote-tracking branch commit CRUD/CAS
   (argv and `--stdin`). Slash-containing branch names (for example
   `refs/remotes/slip-remote/slip/feature`) and unconfigured remotes are
   accepted; local branch `protect`/`archive`/checked-out guards do not apply.
-- **`refs/remotes/<remote>/HEAD`**: direct remote HEAD detached commit OID
-  CRUD/CAS (argv and `--stdin`). If a seeded symbolic `Head::Branch` row exists
-  for that remote, all `update`/`create`/`delete`/`verify` commands (default,
-  `--no-deref`, and `option no-deref`) are rejected with zero writes — manage
-  symbolic remote HEADs with [`symbolic-ref`](symbolic-ref.md) (`DEFER-UR-04`).
-  Database query or write errors fail closed with zero writes.
-  - **List-reader boundary (`DEFER-UR-06`)**: `rev-parse` reads direct Detached
-    remote HEAD rows, whereas `branch -r`/`-a`, `show-ref`, and `for-each-ref`
-    list readers currently render only symbolic `Head::Branch` arrow (`->`)
-    entries and do not list Detached remote HEAD rows.
+- **`refs/remotes/<remote>/HEAD`**: supports both direct detached remote `HEAD`
+  CRUD/CAS and dereferencing / `--no-deref` operations on symbolic remote
+  `HEAD` rows (`RBT-02`, closing `DEFER-UR-04` and `DEFER-UR-06`). Direct
+  detached remote `HEAD` entries are also visible in `branch -r`/`-a`,
+  `show-ref`, and `for-each-ref`.
 - **`refs/tags/<tag>`** (including `refs/tags/HEAD`): CRUD/CAS (argv and
-  `--stdin`) pointing at any existing valid commit, annotated tag, tree, or
-  blob object while preserving the original object id verbatim (`cat-file -t`
-  retains the object's type). Annotated tag targets are strictly validated
-  (header order/syntax, target existence and type agreement, cycle/depth/size
-  limits: single tag `<= 1 MiB`, chain total `<= 4 MiB`, depth `<= 64`);
-  dangling or malformed tag objects are rejected with zero writes
-  (`DEFER-UR-07`).
-
-### Unsupported surfaces (explicitly deferred)
-
-- **Pseudo-refs (`DEFER-UR-01`)**: `CHERRY_PICK_HEAD`, `ORIG_HEAD`,
-  `MERGE_HEAD`, `REVERT_HEAD`, `FETCH_HEAD`, `AUTO_MERGE`, etc. remain a
-  `WorktreePseudoRefs` scoped projection (not a second writable ref store) and
-  are rejected by `update-ref`.
-- **Arbitrary namespaces (`DEFER-UR-02`)**: `refs/notes/*` (remains a readable
-  / specialized subsystem gap rather than a generic `update-ref` target),
-  `refs/prefetch/*`, `refs/rebase-merge/*`, `refs/bundle/*`, `refs/odd/*`, and
-  other custom namespaces are rejected with zero writes (`128` on argv,
-  `129` / `LBR-CLI-003` on `--stdin`).
-- **Stdin `symref-*` commands (`DEFER-UR-05`)**: `symref-update`,
-  `symref-create`, `symref-delete`, and `symref-verify` are not supported and
-  exit `129` (`LBR-CLI-003`) with zero writes.
+  `--stdin`) pointing at any existing object (commit, annotated tag, tree, or
+  blob) while preserving the original object id verbatim (`cat-file -t`
+  retains the object's type), including malformed or dangling tag objects when
+  the object itself exists in the object store (`RBT-02`, closing `DEFER-UR-07`).
+- **Arbitrary `refs/*` namespaces (`RBT-02`, closing `DEFER-UR-02`)**: custom
+  namespaces such as `refs/notes/*` (synchronized with notes storage),
+  `refs/prefetch/*`, `refs/bundle/*`, and `refs/odd/*` are supported for
+  argv and `--stdin` CRUD/CAS and enumerated by `for-each-ref`.
+- **Writable worktree-scoped pseudo-refs (`RBT-02`, closing `DEFER-UR-01`)**:
+  `ORIG_HEAD`, `CHERRY_PICK_HEAD`, `MERGE_HEAD`, `REVERT_HEAD`, `REBASE_HEAD`,
+  and `FETCH_HEAD` support atomic worktree-scoped create/update/delete/CAS.
+- **Stdin `symref-*` commands & C-style quoting (`RBT-02`, closing `DEFER-UR-05`)**:
+  `--stdin` supports `symref-update`, `symref-create`, `symref-delete`, and
+  `symref-verify` as well as Git C-style quoted tokens on non-`-z` input.
 
 Every successful update writes an `update-ref` reflog entry for the ref. The
 `<oldvalue>` you pass for the compare-and-swap is **never** recorded in the
@@ -211,12 +200,10 @@ libra update-ref --create-reflog -m "automated update" HEAD <oid>
 | Atomic batch transactions | `start`/`prepare`/`commit`/`abort` protocol | `start`/`prepare`/`commit`/`abort` protocol |
 | `--create-reflog` | Accepted compatibility no-op (always writes reflogs) | Forces reflog creation |
 
-#479 `DEFER-04` delivered items: `HEAD` (attached deref & detached CAS),
-`refs/tags/*`, `refs/remotes/*` (branches & direct Detached remote HEAD), and
-`--create-reflog`. Remaining deferred items: pseudo-refs (`CHERRY_PICK_HEAD`,
-`ORIG_HEAD` scoped projection — `DEFER-UR-01`), arbitrary namespaces
-(`refs/notes/*` — `DEFER-UR-02`), `no-deref` / `delete HEAD` / `unborn` HEAD
-(`DEFER-UR-03`), dereferencing symbolic remote HEAD (`DEFER-UR-04`),
-stdin `symref-*` commands (`129`, `DEFER-UR-05`), list rendering of direct
-Detached remote HEAD (`DEFER-UR-06`), and writing dangling/malformed tag
-objects (`DEFER-UR-07`).
+Wave AC (`RBT-02`) closed all #479 `DEFER-04` and `DEFER-UR-01..07` items:
+writable worktree-scoped pseudo-refs, arbitrary `refs/*` namespaces (including
+`refs/notes/*` sync), `HEAD` edge operations (`--no-deref HEAD`, `-d HEAD`,
+unborn `HEAD`), symbolic remote `HEAD` deref/`--no-deref`, `--stdin`
+`symref-*` commands and C-style quoting, direct detached remote `HEAD`
+visibility across `branch`/`show-ref`/`for-each-ref`, and malformed/dangling
+tag refs whose object exists in the store.

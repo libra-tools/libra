@@ -834,6 +834,108 @@ impl Head {
         }
     }
 
+    /// List ALL remote HEAD rows (`kind = Head AND remote IS NOT NULL`) across
+    /// every remote present in the ref store (configured or unconfigured),
+    /// returning `(remote_name, Head)` sorted by remote name (`RBT-02`, `RBT-03`, `RBT-06`).
+    pub async fn list_all_remote_heads_result_with_conn<C>(
+        db: &C,
+    ) -> Result<Vec<(String, Head)>, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        let rows = reference::Entity::find()
+            .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
+            .filter(reference::Column::Remote.is_not_null())
+            .all(db)
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for head in rows {
+            let Some(remote) = head.remote else {
+                continue;
+            };
+            let decoded = match head.name {
+                Some(name) if name.trim().is_empty() => {
+                    return Err(BranchStoreError::Corrupt {
+                        name: format!("refs/remotes/{remote}/HEAD"),
+                        detail: "symbolic remote HEAD branch name is empty".to_string(),
+                    });
+                }
+                Some(name) => Head::Branch(name),
+                None => {
+                    let commit_hash = head.commit.ok_or_else(|| BranchStoreError::Corrupt {
+                        name: format!("refs/remotes/{remote}/HEAD"),
+                        detail: "detached remote HEAD is missing commit hash".to_string(),
+                    })?;
+                    let commit_hash = parse_ref_commit(
+                        commit_hash.as_str(),
+                        &format!("refs/remotes/{remote}/HEAD"),
+                        "detached remote HEAD commit hash",
+                    )?;
+                    Head::Detached(commit_hash)
+                }
+            };
+            out.push((remote, decoded));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// List ALL remote HEAD rows across every remote from a [`crate::storage::GitStore`].
+    pub async fn list_all_remote_heads_result_with_store(
+        store: &dyn crate::storage::GitStore,
+    ) -> Result<Vec<(String, Head)>, BranchStoreError> {
+        let records = store
+            .list_refs(None)
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        let mut out = Vec::new();
+        for rec in records {
+            let crate::storage::RefKey::RemoteHead { remote } = rec.key else {
+                continue;
+            };
+            let decoded = match rec.target {
+                crate::storage::RefTarget::Symbolic(name) if name.trim().is_empty() => {
+                    return Err(BranchStoreError::Corrupt {
+                        name: format!("refs/remotes/{remote}/HEAD"),
+                        detail: "symbolic remote HEAD branch name is empty".to_string(),
+                    });
+                }
+                crate::storage::RefTarget::Symbolic(name) => Head::Branch(name),
+                crate::storage::RefTarget::Direct(commit_hash) => {
+                    let commit_hash = parse_ref_commit(
+                        commit_hash.as_str(),
+                        &format!("refs/remotes/{remote}/HEAD"),
+                        "detached remote HEAD commit hash",
+                    )?;
+                    Head::Detached(commit_hash)
+                }
+            };
+            out.push((remote, decoded));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// List ALL remote HEAD rows across every remote (configured or
+    /// unconfigured) across both SQLite and Redb.
+    pub async fn list_all_remote_heads_result() -> Result<Vec<(String, Head)>, BranchStoreError> {
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = get_db_conn_instance().await;
+                Self::list_all_remote_heads_result_with_conn(&db_conn).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                Self::list_all_remote_heads_result_with_store(store.as_ref()).await
+            }
+        }
+    }
+
     pub async fn remote_current_result_with_conn<C>(
         db: &C,
         remote: &str,

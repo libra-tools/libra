@@ -121,3 +121,9 @@ libra am --abort
 尚未达到完整 Git `am` parity。当前不公开 Git 的完整 flag 集（`--keep`、`--scissors`、`--empty` 等），`--whitespace` 当前仅支持 `fix`，`--quoted-cr` / `mailinfo.quotedCr` 当前仅支持 `strip`（未设置时原样保留解码后的 CRLF 且不告警，而非 Git 默认的 `warn`）。共享 parser 也通过独立的 [`libra mailinfo`](mailinfo.md) 命令公开。
 
 am applies mail series to an unborn branch.
+
+
+## 字符集解码与 NUL 诊断（Wave AC `SAA-02`）
+
+- `am` 通过 `encoding_rs` 支持通用 ICONV/WHATWG 字符集解码（覆盖原始 8-bit 正文与 RFC 2047 头部，保留精确 Latin-1 `U+0000..=U+00FF` 映射并对未知字符集 fail-closed 拒绝）。
+- 提交消息或头部含 NUL 字节时保留可恢复的 `am` 会话状态（`t4254#3/#4`），便于通过 `libra am --abort` 或 `libra am --skip` 干净清理或跳过。

@@ -22,15 +22,15 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 | `DFP-06` | `#807` | `P2` | `verify_and_test` | DFP-16 | `done / locally-accepted` | Verify and test diff --dirstat=0 --cumulative [-M] and --dirstat-by-file --cumulative [-M] (t4047#13/#24 / #807) |
 | `DFP-07` | `#809` | `P1` | `implementation` | - | `pending` | Implement libra mktree plumbing and verify 4-tree & 40-tree diff --cc --raw (t4038#7-#9 / #809) |
 | `DFP-08` | `#810` | `P1` | `implementation` | DFP-09 | `pending` | Implement diff-tree -c/--combined-all-paths/-z/funny-names/-C and libra diff-pairs plumbing (#810) |
-| `DFP-09` | `#813` | `P0` | `implementation` | - | `pending` | Implement diff -C/-C -C copy detection and Git C-style path quoting (core.quotePath) (#813) |
-| `DFP-10` | `#818` | `P1` | `implementation` | - | `pending` | Validate core.whitespace tab-in-indent + indent-with-non-tab conflict and test t4015#86-#89 (#818) |
+| `DFP-09` | `#813` | `P0` | `implementation` | - | `done / locally-accepted` | Implement diff -C/-C -C copy detection and Git C-style path quoting (core.quotePath) (#813) |
+| `DFP-10` | `#818` | `P1` | `implementation` | - | `done / locally-accepted` | Validate core.whitespace tab-in-indent + indent-with-non-tab conflict and test t4015#86-#89 (#818) |
 | `DFP-11` | `#822` | `P1` | `implementation` | - | `pending` | Support FIFO orderfiles and combine-diff -O ordering in libra diff (#822) |
-| `DFP-12` | `#827` | `P1` | `implementation` | DFP-09 | `pending` | Wire -l rename/copy limit and warning into -C -C copy detection (t4001#15 / #827) |
+| `DFP-12` | `#827` | `P1` | `implementation` | DFP-09 | `done / locally-accepted` | Wire -l rename/copy limit and warning into -C -C copy detection (t4001#15 / #827) |
 | `DFP-13` | `#830` | `P1` | `implementation` | - | `done / locally-accepted` | Preserve index OID for clean worktree entries in diff HEAD so binary mode-only --stat prints bare Bin (t4006#6 / #830) |
-| `DFP-14` | `#840` | `P1` | `implementation` | - | `pending` | Implement core.whitespace incomplete-line rule for diff --ws-error-highlight and --check (t4015#106 / #840) |
+| `DFP-14` | `#840` | `P1` | `implementation` | - | `done / locally-accepted` | Implement core.whitespace incomplete-line rule for diff --ws-error-highlight and --check (t4015#106 / #840) |
 | `DFP-15` | `#841` | `P1` | `implementation` | - | `pending` | Complete --color-moved blocks, dimmed-zebra, diff.colorMoved config, and MIN_ALNUM_COUNT rewind (#841) |
-| `DFP-16` | `#846` | `P1` | `implementation` | DFP-09 | `pending` | Accumulate repeated --dirstat flags left-to-right and align --dirstat with -M and -C -C (t4047 / #846) |
-| `DFP-17` | `#847` | `P2` | `verify_and_test` | DFP-09, DFP-16 | `in_progress — plain & -M verified; -C -C blocked on DFP-09` | Verify and test attached -X<param> dirstat options with -M and -C -C (t4047#7/#11/#15 / #847) |
+| `DFP-16` | `#846` | `P1` | `implementation` | DFP-09 | `done / locally-accepted` | Accumulate repeated --dirstat flags left-to-right and align --dirstat with -M and -C -C (t4047 / #846) |
+| `DFP-17` | `#847` | `P2` | `verify_and_test` | DFP-09, DFP-16 | `done / locally-accepted` | Verify and test attached -X<param> dirstat options with -M and -C -C (t4047#7/#11/#15 / #847) |
 | `DFP-18` | `#849` | `P0` | `implementation` | - | `done / locally-accepted` | Auto-route outside-repo two-path libra diff to --no-index and honor GIT_CEILING_DIRECTORIES (#849) |
 | `DFP-19` | `#850` | `P1` | `verify_and_test` | DFP-18 | `done / locally-accepted` | Verify and test outside-repo diff --quiet --ignore-all-space under GIT_CEILING_DIRECTORIES (t4035#21 / #850) |
 | `DFP-20` | `#853` | `P1` | `implementation` | - | `pending` | Fix rm -f on tracked file replaced by directory to complete diff -I t4013#216 (#853) |
@@ -357,7 +357,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-09] Issue #813: Implement diff -C/-C -C copy detection and Git C-style path quoting (core.quotePath) (#813)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P0` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AC, 2026-12-06) | **Priority**: `P0` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`DIFF-15` fixed bare `-M` not consuming the following revision argument (`src/command/diff.rs:559`). Still missing on `bf950be`: (1) `DiffArgs` in `src/command/diff.rs` has NO `find_copies` (`-C`/`--find-copies`) or `--find-copies-harder` flags at all, and `src/command/diff/compare.rs` has no copy-detection pass (`DEFER-DIFF-04`, blocking Comments #1 and #4-#12); (2) `src/command/diff/render.rs` (`format_numstat_output:981-1004`, `format_diff_stat_output_with_options:1075-1276`, `summary_line:621-667`, `format_diff_raw:693-768`, `rename_display:769-820`) outputs raw unquoted `file.path` with zero C-style quoting for HT/LF paths (`DEFER-DIFF-09`, blocking Body AC #3 TC-1082 and Comments #2-#3 TC-1129/1166).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Acceptance #3 & `DEFER-DIFF-09`: TC-1082 (`t/t4016-diff-quote.sh#4`) C-style quoting for paths containing HT/LF in `diff --numstat -M HEAD`.
@@ -382,11 +382,11 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   4. Wire C-style quoting into `format_numstat_output` (`render.rs:981-1004`), `format_diff_stat_output_with_options` (`render.rs:1088-1113`), `summary_line` (`render.rs:621-667`), `format_diff_raw` (`render.rs:693-768`, non-`-z` only), and `--name-only`/`--name-status` (non-`-z` only).
   5. Add integration tests in `tests/command/diff_test.rs` covering `t4016#3/#4/#5` (HT/LF C-quoted `--summary -M`, `--numstat -M`, `--stat -M`) and `t4047#2/#18/#19/#25/#27/#29/#32/#33/#34/#36` (`--numstat`, `--dirstat-by-file`, `--dirstat=files/lines[,cumulative][,<pct>]` with `-C -C HEAD^..HEAD`), and sync `COMPATIBILITY.md:260`, `docs/commands/diff.md` (EN + zh-CN), and `../libra-backend`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra diff` accepts `-C[<n>]` / `--find-copies[=<n>]` (repeatable: single `-C` checks modified files as copy sources; `-C -C` or `--find-copies-harder` checks all unmodified old-tree files as copy sources) WITHOUT consuming the following revision argument (`-C -C HEAD^..HEAD` keeps `HEAD^..HEAD` positional; closes `DEFER-DIFF-04`).
-  - [ ] AC2: Copy detection emits `status = "copied"`, `similarity index N%`, `copy from`/`copy to`, `C<score>` in `--raw`/`--name-status`, `copy ... (N%)` in `--summary`, `{old => new}` in `--stat`/`--numstat`, and exact unchanged-copy 0-damage accounting in `--dirstat`.
-  - [ ] AC3: Git C-style quoting (`core.quotePath`, default `true`) quotes paths containing HT (`\t`), LF (`\n`), backslash, `"`, or high bytes across `--numstat`, `--stat`, `--summary`, `--raw` (non-`-z`), `--name-only`, and `--name-status` (including `pprint_rename` `{old => new}` quoting), closing `DEFER-DIFF-09`.
-  - [ ] AC4: `t4016-diff-quote.sh#3/#4/#5` (`diff --summary -M HEAD`, `--numstat -M HEAD`, `--stat -M HEAD`; Body TC-1082 & Comments #2-#3 TC-1129/1166) and `t4047-diff-dirstat.sh#2/#18/#19/#25/#27/#29/#32/#33/#34/#36` (Comments #1 & #4-#12 TC-1085, 1225..1226, 1230..1236 with `-C -C HEAD^..HEAD`) pass.
-  - [ ] AC5: Both SQLite and pure-Redb nextest suites pass, and `COMPATIBILITY.md:260`, `docs/commands/diff.md` (EN + zh-CN), and `../libra-backend` are synced.
+  - [x] AC1: `libra diff` accepts `-C[<n>]` / `--find-copies[=<n>]` (repeatable: single `-C` checks modified files as copy sources; `-C -C` or `--find-copies-harder` checks all unmodified old-tree files as copy sources) WITHOUT consuming the following revision argument (`-C -C HEAD^..HEAD` keeps `HEAD^..HEAD` positional; closes `DEFER-DIFF-04`).
+  - [x] AC2: Copy detection emits `status = "copied"`, `similarity index N%`, `copy from`/`copy to`, `C<score>` in `--raw`/`--name-status`, `copy ... (N%)` in `--summary`, `{old => new}` in `--stat`/`--numstat`, and exact unchanged-copy 0-damage accounting in `--dirstat`.
+  - [x] AC3: Git C-style quoting (`core.quotePath`, default `true`) quotes paths containing HT (`\t`), LF (`\n`), backslash, `"`, or high bytes across `--numstat`, `--stat`, `--summary`, `--raw` (non-`-z`), `--name-only`, and `--name-status` (including `pprint_rename` `{old => new}` quoting), closing `DEFER-DIFF-09`.
+  - [x] AC4: `t4016-diff-quote.sh#3/#4/#5` (`diff --summary -M HEAD`, `--numstat -M HEAD`, `--stat -M HEAD`; Body TC-1082 & Comments #2-#3 TC-1129/1166) and `t4047-diff-dirstat.sh#2/#18/#19/#25/#27/#29/#32/#33/#34/#36` (Comments #1 & #4-#12 TC-1085, 1225..1226, 1230..1236 with `-C -C HEAD^..HEAD`) pass.
+  - [x] AC5: Both SQLite and pure-Redb nextest suites pass, and `COMPATIBILITY.md:260`, `docs/commands/diff.md` (EN + zh-CN), and `../libra-backend` are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_test`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_test`
@@ -394,7 +394,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-10] Issue #818: Validate core.whitespace tab-in-indent + indent-with-non-tab conflict and test t4015#86-#89 (#818)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AC, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：Partially landed beyond `DIFF-33`! On `bf950be`, `tab_in_indent` IS ALREADY parsed in `src/command/diff/options.rs:27,71` and checked in `whitespace_problems` (`src/command/diff.rs:7665,7678-7680,7693-7695`) and `emit_colored_hunk_line` (`src/command/diff/render.rs:2036-2039`). However, two concrete gaps remain: (1) `parse_whitespace_rule` (`src/command/diff/options.rs:51-85`) and `resolve_whitespace_rule_for_path` (`options.rs:89-125`) NEVER reject the conflicting combination `tab_in_indent && indent_with_non_tab` (Comment #6 TC-1120 / `t4015#89` still exits 0 on `"foo ();"` instead of failing fatally); (2) `tests/command/diff_test.rs` has ZERO tests for `tab-in-indent` (Comments #3-#6: TC-1117..TC-1120) and `DEFER-DIFF-12` was never closed.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Comment #3 & `DEFER-DIFF-12`: TC-1117 (`t/t4015-diff-whitespace.sh#86`) `core.whitespace=tab-in-indent` on tabs indentation (needs test verification & `DEFER-DIFF-12` closure).
@@ -413,10 +413,10 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   3. Verify `whitespace_problems` (`src/command/diff.rs:7663-7696`) against `t4015#86-#88`: tabs-only (`\tfoo ();`), tabs+spaces (`\t                foo ();`), and `tab-in-indent,tabwidth=1` all report `tab in indent` and exit non-zero under `diff --check`.
   4. Add integration tests in `tests/command/diff_test.rs` covering Comments #3-#6 (TC-1117 `t4015#86`, TC-1118 `t4015#87`, TC-1119 `t4015#88`, TC-1120 `t4015#89`) plus negated non-conflict controls, and update `COMPATIBILITY.md:260` / `docs/commands/diff.md` (EN + zh-CN) / `../libra-backend` if `tab-in-indent` was still listed as deferred.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `core.whitespace="tab-in-indent"` causes `libra diff --check` to flag tab-indented lines (`\tfoo ();` and `\t                foo ();`) with `tab in indent.` and exit non-zero (Comments #3 & #4: TC-1117 / `t4015#86`, TC-1118 / `t4015#87`).
-  - [ ] AC2: `core.whitespace="tab-in-indent,tabwidth=1"` continues flagging tab indentation (`tabwidth` is irrelevant to `tab-in-indent`; Comment #5: TC-1119 / `t4015#88`).
-  - [ ] AC3: `core.whitespace="tab-in-indent,indent-with-non-tab"` (or conflicting `.gitattributes` `whitespace=...`) fails `libra diff --check` (and colored diff) with Git's fatal error `cannot enforce both tab-in-indent and indent-with-non-tab` (exit 128) even when the added line has no leading whitespace (`foo ();`; Comment #6: TC-1120 / `t4015#89`).
-  - [ ] AC4: Existing `indent-with-non-tab` cases (Body TC-1111, Comments #1-#2 TC-1113/1114) remain green across both SQLite and pure-Redb nextest runs.
+  - [x] AC1: `core.whitespace="tab-in-indent"` causes `libra diff --check` to flag tab-indented lines (`\tfoo ();` and `\t                foo ();`) with `tab in indent.` and exit non-zero (Comments #3 & #4: TC-1117 / `t4015#86`, TC-1118 / `t4015#87`).
+  - [x] AC2: `core.whitespace="tab-in-indent,tabwidth=1"` continues flagging tab indentation (`tabwidth` is irrelevant to `tab-in-indent`; Comment #5: TC-1119 / `t4015#88`).
+  - [x] AC3: `core.whitespace="tab-in-indent,indent-with-non-tab"` (or conflicting `.gitattributes` `whitespace=...`) fails `libra diff --check` (and colored diff) with Git's fatal error `cannot enforce both tab-in-indent and indent-with-non-tab` (exit 128) even when the added line has no leading whitespace (`foo ();`; Comment #6: TC-1120 / `t4015#89`).
+  - [x] AC4: Existing `indent-with-non-tab` cases (Body TC-1111, Comments #1-#2 TC-1113/1114) remain green across both SQLite and pure-Redb nextest runs.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_test::diff_check`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_test::diff_check`
@@ -450,7 +450,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-12] Issue #827: Wire -l rename/copy limit and warning into -C -C copy detection (t4001#15 / #827)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: `DFP-09`
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AC, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: `DFP-09`
 - **基线现状（`bf950be`）**：`DIFF-17` implemented `-l <N>` parsing (`src/command/diff.rs:575`, `src/command/diff/options.rs:350-358, 425`) and per-side limit enforcement + warning for rename detection (`-M`) in `src/command/diff/compare.rs:738-748, 2072-2120` (tested in `tests/command/diff_rename_limit_test.rs`). Still missing on `bf950be`: copy detection (`-C -C` / `--find-copies-harder`, implemented in DFP-09) has no `-l <N>` limit enforcement, exact-copy fallback, or stderr warning integration for `t4001-diff-rename.sh#15` (TC-1150).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body & `DEFER-DIFF-04`: TC-1150 (`t/t4001-diff-rename.sh#15`) `git diff -l 4 -C -C --cached --name-status` requires `-C -C` copy detection with `-l <n>` limit enforcement, `C\tpath1\tnew-path` / `M\tpath1` output, and stderr `warning`.
@@ -467,9 +467,9 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   3. Add an integration test in `tests/command/diff_rename_limit_test.rs` reproducing `t4001-diff-rename.sh#15` (TC-1150): create many rename/copy source candidates, run `libra diff -l 4 -C -C --cached --name-status`, verify `C<score>\tpath1\tnew-path` + `M\tpath1` on stdout and `warning:` on stderr.
   4. Update `COMPATIBILITY.md:260`, `docs/commands/diff.md` (EN + zh-CN), and `../libra-backend` (`--only diff`) to reflect `-l` covering both `-M` and `-C`/`-C -C`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra diff -l <n> -C -C --cached --name-status` limits inexact copy candidate pairs (using `-l <n>` / `diff.renameLimit` per-side cap), still detects exact/cheap copies (`C100\tpath1\tnew-path`), leaves uncopied modified paths as `M\tpath1`, and emits the Git-compatible stderr `warning:` when the candidate count exceeds `<n>` (Body TC-1150 / `t4001-diff-rename.sh#15`).
-  - [ ] AC2: `-l 0` disables the copy/rename limit, and invalid `-l` arguments continue exiting 129 (`LBR-CLI-002`).
-  - [ ] AC3: Both SQLite and pure-Redb nextest runs pass for `diff_rename_limit_test` and `diff_test`.
+  - [x] AC1: `libra diff -l <n> -C -C --cached --name-status` limits inexact copy candidate pairs (using `-l <n>` / `diff.renameLimit` per-side cap), still detects exact/cheap copies (`C100\tpath1\tnew-path`), leaves uncopied modified paths as `M\tpath1`, and emits the Git-compatible stderr `warning:` when the candidate count exceeds `<n>` (Body TC-1150 / `t4001-diff-rename.sh#15`).
+  - [x] AC2: `-l 0` disables the copy/rename limit, and invalid `-l` arguments continue exiting 129 (`LBR-CLI-002`).
+  - [x] AC3: Both SQLite and pure-Redb nextest runs pass for `diff_rename_limit_test` and `diff_test`.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_rename_limit_test`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_rename_limit_test`
@@ -502,7 +502,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-14] Issue #840: Implement core.whitespace incomplete-line rule for diff --ws-error-highlight and --check (t4015#106 / #840)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AC, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`DIFF-36` implemented `--ws-error-highlight=default,old|all|none` in `src/command/diff/options.rs:362` and `src/command/diff/render.rs:2020-2266`, verified only with `core.whitespace=blank-at-eol`. Still missing on `bf950be`: `WhitespaceRule` (`src/command/diff/options.rs:21-85`) has NO `incomplete_line` field/parser (`DEFER-DIFF-07`), and neither `check_whitespace_in_file` (`src/command/diff.rs:7790-7846`) nor `colorize_diff_output` (`src/command/diff/render.rs:2068-2285`) detects or highlights lines immediately followed by `\ No newline at end of file`, leaving `t4015-diff-whitespace.sh#106` (TC-1190) incomplete.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body & `DEFER-DIFF-07`: `core.whitespace` `incomplete-line` rule required by `t/t4015-diff-whitespace.sh#106` (TC-1190) setup `git config core.whitespace blank-at-eol,incomplete-line` with `--color --ws-error-highlight=default,old|all|none`.
@@ -520,10 +520,10 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   3. In `src/command/diff/render.rs:2068-2295` (`colorize_diff_output` and `emit_colored_hunk_line`), track per-`FlatDiffLine` whether it is followed by `\ No newline at end of file` (`is_incomplete_line: bool`), and when `!rule.disabled && rule.incomplete_line` and the line's kind (`Old`/`New`/`Context`) is enabled in `ws_error_highlight`, highlight the incomplete line using Git's `ws_check_emit_1` whitespace-error coloring (matching `t4015#106` ANSI output for `default,old`, `all`, and `none`).
   4. Add integration tests in `tests/command/diff_test.rs` mirroring `t4015-diff-whitespace.sh#106` (TC-1190: `core.whitespace="blank-at-eol,incomplete-line"` with `--color --ws-error-highlight=default,old`, `=all`, `=none`, plus `diff --check`), and sync `COMPATIBILITY.md:260`, `docs/commands/diff.md` (EN + zh-CN), and `../libra-backend` (`--only diff`).
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `core.whitespace` and `.gitattributes` `whitespace` parse `incomplete-line` and `-incomplete-line` (off by default, matching Git; closes `DEFER-DIFF-07`).
-  - [ ] AC2: With `core.whitespace=blank-at-eol,incomplete-line`, a line missing its trailing newline (`\ No newline at end of file`) is flagged by `diff --check` (`incomplete line.`) and highlighted in colored diff output according to `--ws-error-highlight=default,old|all|none` (Body TC-1190 / `t4015-diff-whitespace.sh#106`).
-  - [ ] AC3: Under `--ws-error-highlight=default,old`, both added (`+`) and removed (`-`) lines highlight `blank-at-eol` and `incomplete-line`; under `all`, context lines are also highlighted; under `none`, no whitespace errors are highlighted.
-  - [ ] AC4: Both SQLite and pure-Redb nextest runs pass, and `COMPATIBILITY.md:260`, `docs/commands/diff.md` (EN + zh-CN), and `../libra-backend` are synced.
+  - [x] AC1: `core.whitespace` and `.gitattributes` `whitespace` parse `incomplete-line` and `-incomplete-line` (off by default, matching Git; closes `DEFER-DIFF-07`).
+  - [x] AC2: With `core.whitespace=blank-at-eol,incomplete-line`, a line missing its trailing newline (`\ No newline at end of file`) is flagged by `diff --check` (`incomplete line.`) and highlighted in colored diff output according to `--ws-error-highlight=default,old|all|none` (Body TC-1190 / `t4015-diff-whitespace.sh#106`).
+  - [x] AC3: Under `--ws-error-highlight=default,old`, both added (`+`) and removed (`-`) lines highlight `blank-at-eol` and `incomplete-line`; under `all`, context lines are also highlighted; under `none`, no whitespace errors are highlighted.
+  - [x] AC4: Both SQLite and pure-Redb nextest runs pass, and `COMPATIBILITY.md:260`, `docs/commands/diff.md` (EN + zh-CN), and `../libra-backend` are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_test::ws_error_highlight`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_test::ws_error_highlight`
@@ -570,7 +570,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-16] Issue #846: Accumulate repeated --dirstat flags left-to-right and align --dirstat with -M and -C -C (t4047 / #846)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: `DFP-09`
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AC, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: `DFP-09`
 - **基线现状（`bf950be`）**：`DIFF-30` fixed `--dirstat` noncumulative leaf rollup and percentage math (`crates/libra-core/src/utils/diff_format.rs:58-285`) for vanilla `--dirstat`. Still missing/broken on `bf950be`: (1) `DiffArgs.dirstat` (`src/command/diff.rs:365-373`) uses `overrides_with = "dirstat"` on a single `Option<String>`, so repeated `--dirstat=files --dirstat=10 --dirstat=cumulative ... -X3` (Comment #3 TC-1219 / `t4047#8`) discards earlier parameters instead of merging left-to-right; (2) `--dirstat` has never been verified or aligned with `-M` and `-C -C` (copy detection added by DFP-09, `DEFER-DIFF-04`), specifically checking `is_exact_rename_without_hunks` (`diff_format.rs:181`) for exact copies (`copy from`/`copy to`, similarity 100%) and `files` mode counting of unchanged renames/copies across all 8 `t4047` cases.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body & `DEFER-DIFF-04`: TC-1215 (`t/t4047-diff-dirstat.sh#4`) `diff --dirstat -M HEAD^..HEAD` and `diff --dirstat -C -C HEAD^..HEAD`.
@@ -593,9 +593,9 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   3. Add a reusable `t4047-diff-dirstat` fixture in `tests/command/diff_test.rs` verifying Body (TC-1215 `#4`) and all 7 comments (TC-1216 `#5`, TC-1217 `#6`, TC-1219 `#8`, TC-1220 `#10`, TC-1223 `#14`, TC-1227 `#21`, TC-1228 `#22`), each across all three invocations (plain, `-M`, `-C -C`).
   4. Update `COMPATIBILITY.md:260` and `docs/commands/diff.md` (EN + zh-CN) if needed, and sync `../libra-backend` (`--only diff`).
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: Repeated `--dirstat` / `-X` options accumulate left-to-right (e.g. `--dirstat=files --dirstat=10 --dirstat=cumulative --dirstat=changes --dirstat=noncumulative -X3` merges into `files,10,cumulative,changes,noncumulative,3` instead of dropping earlier flags; Comment #3 TC-1219 / `t4047#8`).
-  - [ ] AC2: `--dirstat` / `-X` / `--dirstat-by-file` combine accurately with `-M` (rename detection) and `-C -C` (copy detection from DFP-09): unchanged exact renames/copies contribute 0 damage (`changes`/`lines`) and Git-exact file count rules (`files`), matching Git percentages across all 8 `t4047` cases (Body #4 + Comments #1-#7: #5, #6, #8, #10, #14, #21, #22).
-  - [ ] AC3: `t4047` fixture tests for TC-1215 (`#4`), TC-1216 (`#5`), TC-1217 (`#6`), TC-1219 (`#8`), TC-1220 (`#10`), TC-1223 (`#14`), TC-1227 (`#21`), and TC-1228 (`#22`) pass for plain, `-M`, and `-C -C` variants on both SQLite and pure-Redb.
+  - [x] AC1: Repeated `--dirstat` / `-X` options accumulate left-to-right (e.g. `--dirstat=files --dirstat=10 --dirstat=cumulative --dirstat=changes --dirstat=noncumulative -X3` merges into `files,10,cumulative,changes,noncumulative,3` instead of dropping earlier flags; Comment #3 TC-1219 / `t4047#8`).
+  - [x] AC2: `--dirstat` / `-X` / `--dirstat-by-file` combine accurately with `-M` (rename detection) and `-C -C` (copy detection from DFP-09): unchanged exact renames/copies contribute 0 damage (`changes`/`lines`) and Git-exact file count rules (`files`), matching Git percentages across all 8 `t4047` cases (Body #4 + Comments #1-#7: #5, #6, #8, #10, #14, #21, #22).
+  - [x] AC3: `t4047` fixture tests for TC-1215 (`#4`), TC-1216 (`#5`), TC-1217 (`#6`), TC-1219 (`#8`), TC-1220 (`#10`), TC-1223 (`#14`), TC-1227 (`#21`), and TC-1228 (`#22`) pass for plain, `-M`, and `-C -C` variants on both SQLite and pure-Redb.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_test::dirstat`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_test::dirstat`
@@ -604,7 +604,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-17] Issue #847: Verify and test attached -X<param> dirstat options with -M and -C -C (t4047#7/#11/#15 / #847)
 
-- **Lifecycle**: `in_progress` | **Acceptance**: `partial` (Wave AB, 2026-12-05 — plain and `-M` attached `-X<param>` cases verified; `-C -C` sub-cases blocked on unlanded `DFP-09`; keep open until `DFP-09` lands) | **Priority**: `P2` | **Kind**: `verify_and_test` | **Depends on**: `DFP-09`, `DFP-16`
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AC, 2026-12-06 — unblocked by `DFP-09`/`DFP-16`; plain, `-M`, and `-C -C` attached `-X<param>` dirstat sub-cases all verified and closed) | **Priority**: `P2` | **Kind**: `verify_and_test` | **Depends on**: `DFP-09`, `DFP-16`
 - **基线现状（`bf950be`）**：`DIFF-31` already landed attached `-X<param>` parsing (`-Xchanges,noncumulative,3`, `-X0`, `-X0,cumulative`) in `src/command/diff.rs:365-373` and `crates/libra-core/src/utils/diff_format.rs:58-95`. Only verification and regression test coverage for the `-M` and `-C -C` combinations across `t4047#7/#11/#15` (Body TC-1218 and Comments #1-#2 TC-1221/1224) remain once DFP-09 (`-C -C`) and DFP-16 (`--dirstat` `-M`/`-C -C` parity) land.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body & `DEFER-DIFF-04`: TC-1218 (`t/t4047-diff-dirstat.sh#7`) `diff -Xchanges,noncumulative,3 -M HEAD^..HEAD` and `-Xchanges,noncumulative,3 -C -C HEAD^..HEAD`.
@@ -618,10 +618,10 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   2. Add regression tests in `tests/command/diff_test.rs` reusing the `t4047` fixture to verify Body (TC-1218 `t4047#7`), Comment #1 (TC-1221 `t4047#11`), and Comment #2 (TC-1224 `t4047#15`) across plain, `-M`, and `-C -C` invocations.
   3. Confirm `COMPATIBILITY.md:260` and `docs/commands/diff.md` accurately describe attached `-X<param>` syntax.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra diff -Xchanges,noncumulative,3 HEAD^..HEAD`, `-Xchanges,noncumulative,3 -M HEAD^..HEAD`, and `-Xchanges,noncumulative,3 -C -C HEAD^..HEAD` emit Git-exact leaf dirstat rows (Body TC-1218 / `t4047#7`; Wave AB: plain & `-M` verified, `-C -C` blocked on `DFP-09`).
-  - [ ] AC2: `libra diff -X0`, `-X0 -M`, and `-X0 -C -C` emit Git-exact 0%-threshold dirstat rows (Comment #1 TC-1221 / `t4047#11`; Wave AB: plain & `-M` verified, `-C -C` blocked on `DFP-09`).
-  - [ ] AC3: `libra diff -X0,cumulative`, `-X0,cumulative -M`, and `-X0,cumulative -C -C` emit Git-exact cumulative 0%-threshold dirstat rows (Comment #2 TC-1224 / `t4047#15`; Wave AB: plain & `-M` verified, `-C -C` blocked on `DFP-09`).
-  - [ ] AC4: Both SQLite and pure-Redb nextest runs pass cleanly (Wave AB: plain & `-M` cases green on both backends; pending `-C -C` completion after `DFP-09`).
+  - [x] AC1: `libra diff -Xchanges,noncumulative,3 HEAD^..HEAD`, `-Xchanges,noncumulative,3 -M HEAD^..HEAD`, and `-Xchanges,noncumulative,3 -C -C HEAD^..HEAD` emit Git-exact leaf dirstat rows (Body TC-1218 / `t4047#7`; Wave AC: plain, `-M`, and `-C -C` all verified).
+  - [x] AC2: `libra diff -X0`, `-X0 -M`, and `-X0 -C -C` emit Git-exact 0%-threshold dirstat rows (Comment #1 TC-1221 / `t4047#11`; Wave AC: plain, `-M`, and `-C -C` all verified).
+  - [x] AC3: `libra diff -X0,cumulative`, `-X0,cumulative -M`, and `-X0,cumulative -C -C` emit Git-exact cumulative 0%-threshold dirstat rows (Comment #2 TC-1224 / `t4047#15`; Wave AC: plain, `-M`, and `-C -C` all verified).
+  - [x] AC4: Both SQLite and pure-Redb nextest runs pass cleanly across plain, `-M`, and `-C -C` variants.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_test::dirstat`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_test::dirstat`

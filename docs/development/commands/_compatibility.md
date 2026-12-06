@@ -119,29 +119,10 @@ unsupported 子面。
 
 ### D3：Git hooks bridge 作为核心特性
 
-- 状态：stock Git bridge 延后/拒绝作为核心默认能力。Libra 不读取 `.git/hooks`
-  或 `core.hooksPath`；P1-10 选择 Option A，在 `.libra/hooks` 支持
-  `pre-commit`、`prepare-commit-msg`、`commit-msg`、`post-commit`、
-  `post-checkout`、`pre-rebase`、`pre-merge-commit`、`post-merge` 和
-  `post-rewrite`。无扩展名 canonical 文件优先于 Unix `.sh` / Windows `.ps1`；
-  symlink、非普通文件和 Unix 非可执行文件均 fail-closed，不会回落低优先级候选。
-  hook 从私有副本经强制 workspace-only、禁网 sandbox 运行；`.git`、`.libra`、
-  `.codex`、`.agents` 受保护，仅消息 hook 可写 `.libra/COMMIT_EDITMSG`；调用方
-  环境先清空，只透传显式 process/locale allowlist 与 Libra hook/temp 变量。
-  自动 merge commit 运行 message/post-commit hooks，pull 复用所选 merge/rebase
-  lifecycle。blocking hook 在历史变更前中止，post hook 为 advisory；人类模式
-  重放输出，quiet/JSON/machine 保持静默。逃逸阀为 `commit --no-verify`、
-  `merge --no-verify` 与 `LIBRA_NO_HOOKS=1`。Windows 自定义 hook 在 restricted-token
-  backend 落地前 fail-closed，内置原样空操作模板会跳过。用户契约见
-  [`repository-hooks.md`](../../commands/repository-hooks.md)。
-- 重启条件：出现必须与 stock Git 在同一工作树共享 hook policy 的生产场景，
-  且完成 opt-in `hooks.gitCompatibility=true` 的信任边界、路径竞态与 sandbox RFC。
-- 2026-07-22 决策（plan-20260714 Part D **PD-08** 决策门）：评估后**维持不桥接**——
-  无生产场景要求与 stock Git 共享 hook policy；`hooks.gitCompatibility` 保持未实现，
-  设置后为惰性普通 config 键。守卫
-  `compat_libra_hooks_lifecycle::git_hooks_bridge_stays_inert_with_gitcompatibility_config`
-  钉住 `.git/hooks`、`core.hooksPath` 与该键均不触发执行且 `.libra/hooks` 机制不受影响。
-  重启条件保持上一条不变。
+- 状态：**已于 2026-12-06（Wave AC `CSN-06`）修订为有界沙箱级联**。仓库钩子按 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 优先级解析（`core.hooksPath` 支持相对路径、绝对路径与 `~/` 展开，空值 `core.hooksPath=""` 显式禁用钩子且不回退；所有目录均受限于 workspace-only、禁网沙箱）。支持 `pre-commit`、`prepare-commit-msg`、`commit-msg`、`post-commit`、`post-checkout`、`pre-rebase`、`pre-merge-commit`、`post-merge` 和 `post-rewrite`；无扩展名 canonical 文件优先于 Unix `.sh` / Windows `.ps1`，symlink、非普通文件和 Unix 非可执行文件均 fail-closed，不会回落低优先级候选。
+- 沙箱与消息边界：hook 从私有副本在强制 workspace-only、禁网 sandbox 中运行；`.git`、`.libra`、`.codex`、`.agents` 受保护，消息钩子通过原子 `$1` 暂存读写提交/合并消息（合并场景下 `prepare-commit-msg` 先于编辑器作用于 `MERGE_MSG`）；透传 `GIT_EDITOR` 及显式 allowlist 变量与 Libra hook/temp 变量，剥离调用方敏感环境。blocking hook 在历史变更前中止，post hook 为 advisory；人类模式重放输出，quiet/JSON/machine 保持静默。`commit --no-verify` 与 `merge --no-verify` 对齐 Git 仅跳过验证类钩子（仍运行 `prepare-commit-msg`），而 `LIBRA_NO_HOOKS=1` 跳过全部钩子。Windows 自定义 hook 在 restricted-token backend 落地前 fail-closed，内置原样空操作模板会跳过。用户契约见 [`repository-hooks.md`](../../commands/repository-hooks.md)。
+- 历史记录：2026-07-22（PD-08）曾暂缓 `.git/hooks` / `core.hooksPath` 桥接；`CSN-06` 在维持同一强沙箱与私有副本执行边界的前提下开放 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 级联，`hooks.gitCompatibility` 保持惰性普通配置键。
+- 证据：`compat_libra_hooks_lifecycle` 与 `command_test::commit_test` hooks 矩阵覆盖级联优先级、空 `core.hooksPath`、`GIT_EDITOR`、原子 `$1`、`MERGE_MSG` 与 `--no-verify` / `LIBRA_NO_HOOKS=1`。
 
 ### D4：`clone --recurse-submodules`
 
@@ -230,10 +211,10 @@ unsupported 子面。
 
 ### D20：本地 Libra remote 的 shallow 协商
 
-- 状态：2026-07-23 决策（plan-20260714 Part D **PD-06** 决策门）——**维持 fail-closed，不实现**。本地 Libra 源的 `fetch --depth` 无法像 Git upload-pack 一样应答 `shallow <oid>` 边界，历史实现会截断 commit walk 产出缺父提交且无 `.libra/shallow` 的 broken 仓库；P0-03（plan-20260708，v0.18.37）起在对象传输前拒绝（`FetchError::UnsupportedShallowLocalLibra` → `LBR-REPO-002`），`clone`/`pull` 继承且失败清理不留 initialized target。本地 Git / 网络 Git 的 shallow 协商路径不受影响；`rev-parse --is-shallow-repository` 可查询边界。`fetch --unshallow`（issues/480 HP-05）对本地 Libra 源同样 fail-closed（同一 `UnsupportedShallowLocalLibra`），对本地 Git 源则补全完整历史并清除 `.libra/shallow` 边界记录。
-- 原因：需求面小（本地 Libra 源通常整仓可直读，浅化收益趋近于零），而实现完整协商需要 shallow 边界生成、`.libra/shallow` 写入、deepen/unshallow 往返与 GC 边界（`shallow_repo_gc_stops_at_boundary`）联动，成本远超收益；fail-closed 已消除数据损坏风险。
-- 测试证据：`compat_clone_shallow_integrity` 钉死本地 Libra `--depth` 的 clone/fetch fail-closed 与 shallow 布尔查询。
-- 重启条件：出现真实的本地 Libra 浅克隆需求（如超大仓库 CI 本地缓存源），并完成 shallow 边界协议、deepen/unshallow 语义与 GC/fsck 联动设计后重启。
+- 状态：**已于 2026-12-06（Wave AC `CFP-08`）重开并交付**（解除 2026-07-23 `PD-06` 本地 Libra 源 fail-closed 限制，同时关闭 `DEFER-CL-06`）。本地 Libra 源现已支持 `clone --depth`、`fetch --depth`、`pull --depth`、`fetch --unshallow` 以及 `clone --revision <rev>`（含完整 OID `--revision` 与 Git 精确的 `fatal: remote revision '<rev>' not found` 诊断）：在发布 ref 前计算真实深度截断边界并持久化 `.libra/shallow`，`fetch --unshallow` 补齐完整历史并清理 `.libra/shallow`，`rev-parse --is-shallow-repository` 准确反映边界状态。
+- 历史原因：P0-03（v0.18.37）与 PD-06（2026-07-23）曾因旧本地传输会产出缺父提交且无 `.libra/shallow` 的损坏仓库而采用 `UnsupportedShallowLocalLibra` fail-closed；`CFP-08` 落地真实边界计算与 `.libra/shallow` 同步后，数据损坏风险已根除。
+- 测试证据：`compat_clone_shallow_integrity` 与 `command_test::clone_test` / `fetch_test` 覆盖本地 Libra `--depth`/`--unshallow`/`--revision` 边界与 `rev-parse --is-shallow-repository`。
+- 后续状态：本决策已闭环；保留 `### D20` 标题供历史账本与引文解析。
 
 ### D21：上游测试语料中的外部 VCS / 服务桥接族
 
@@ -288,7 +269,7 @@ D-empty-message 已由 HF-06 实现
 - **DEFER-01**（部分承接，2026-12-01）`update-index --again` 已由 [`issues/540.md`](../plan/issues/540.md) UX-04 交付（含局部 `HEAD` 树比较、CWD 相对 pathspec 与 fail-closed 诊断）；`update-index --unresolve`（以及 `--again` 短名 `-g`）继续延后，由 #540 的 `DEFER-UX-02` / `DEFER-UX-03` 承接。
 - **DEFER-02** `update-index --assume-unchanged` / `--no-assume-unchanged` 及其在 `status` / `diff` / `add` / `refresh` 中的生效面：index v2 已有 `assume_valid` 位，但生效面横跨多个命令，属独立行为轴。重启条件：用户需求或用例移植，另立计划后再开放。
 - **DEFER-03**（已撤销，2026-11-01 起生效）`update-index --skip-worktree` / `--no-skip-worktree`：原判断为需要 index v3 扩展标志位，实测已生效——`ls-files -v` 输出 `S`、`status --porcelain` 与 `diff-files` 忽略该路径、`--no-skip-worktree` 可清除。保留本条只作历史判断更正，不再是延后项。
-- **DEFER-04**（部分承接，2026-12-03，[`issues/541.md`](../plan/issues/541.md) & [`issues/556.md`](../plan/issues/556.md)）#479 `DEFER-04` delivered：`update-ref` 已交付 `HEAD`（attached 解引用与 detached CAS、双 reflog、stdin 规范别名去重）、`refs/tags/*`（有效 commit/tag/tree/blob 原对象 id 与有界流式 tag 校验）、`refs/remotes/<remote>/<branch>`、direct Detached `refs/remotes/<remote>/HEAD` 与 `--create-reflog` 兼容 no-op；`symbolic-ref` 与 `branch` 已完整交付 [`issues/556.md`](../plan/issues/556.md)（`SY-01..SY-14`）：通用非 `HEAD` 符号引用（`refs/*` 共享与大写根级 worktree 隔离）CRUD、远端 `HEAD` 符号读写删（与 direct remote HEAD 双向隔离）、`--no-recurse`、统一 `RefHop` 32 跳/环检测、完整 Git `--short` 缩写规则与 `--json`、`branch -d/-D` 符号引用分支删除以及 `branch -m` 符号源拒绝/坏符号目标替换（SQLite + Redb 双后端对等）。仍延后项：`update-ref` 侧为伪引用（`CHERRY_PICK_HEAD`、`ORIG_HEAD` —— `DEFER-UR-01`）、任意命名空间（`refs/notes/*` —— `DEFER-UR-02`）、`no-deref`/`delete HEAD`/`unborn` HEAD（`DEFER-UR-03`）、经符号 remote HEAD 更新（`DEFER-UR-04`）、stdin `symref-*`（`DEFER-UR-05`）、direct remote HEAD 在 `branch`/`show-ref`/`for-each-ref` 渲染限制（`DEFER-UR-06`）与悬空/畸形 tag 对象（`DEFER-UR-07`）；`symbolic-ref` 侧为 `HEAD` 嵌套符号引用链附着、跨远端/任意目标 `refs/remotes/<r>/HEAD` 写入及 `git update-ref --stdin symref-*`（`DEFER-SY-01..03`）。
+- **DEFER-04**（已于 2026-12-06 Wave AC `RBT-02` 全量闭环，[`issues/541.md`](../plan/issues/541.md) & [`issues/556.md`](../plan/issues/556.md)）#479 `DEFER-04` 与 `DEFER-UR-01..07` 全部交付：`update-ref` 完整支持 `HEAD`（含 `--no-deref HEAD`、`-d HEAD` 与 unborn `HEAD`）、`refs/heads/*`、`refs/tags/*`（含悬空/畸形但对象存在的 tag ref）、`refs/remotes/<r>/*`、symbolic 与 direct detached `refs/remotes/<r>/HEAD`（含解引用与 `--no-deref` 以及在 `branch`/`show-ref`/`for-each-ref` 中可见）、任意 `refs/*` 命名空间（含 `refs/notes/*` 同步）、worktree 作用域可写伪引用（`ORIG_HEAD`/`CHERRY_PICK_HEAD` 等）以及 `--stdin [-z]` `symref-update`/`symref-create`/`symref-delete`/`symref-verify` 与 C 风格引号解码；`symbolic-ref` 与 `branch` 已完整交付 [`issues/556.md`](../plan/issues/556.md)（`SY-01..SY-14`）。`symbolic-ref` 侧仅余 `DEFER-SY-01..02`（`HEAD` 嵌套符号引用链附着、跨远端/任意目标 `refs/remotes/<r>/HEAD` 写入）。
 
 ### D25: `init` 的 Git 布局与引用存储选项（issue #473）
 
@@ -371,6 +352,7 @@ D-empty-message 已由 HF-06 实现
 | `read-tree` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `update-index` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `update-ref` | 拒绝（`LBR-UNSUPPORTED-001`） |
+| `verify-commit` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `verify-pack` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `count-objects` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `commit` | 拒绝（`LBR-UNSUPPORTED-001`） |

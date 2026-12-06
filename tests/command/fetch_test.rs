@@ -228,6 +228,13 @@ async fn setup_local_fetch_cli_fixture() -> (TempDir, PathBuf, String, String) {
     ConfigKv::set("remote.origin.url", &remote_path, false)
         .await
         .unwrap();
+    ConfigKv::set(
+        "remote.origin.fetch",
+        "refs/heads/*:refs/remotes/origin/*",
+        false,
+    )
+    .await
+    .unwrap();
 
     (temp_root, repo_dir, current_branch, pushed_commit)
 }
@@ -721,6 +728,13 @@ async fn test_fetch_ssh_remote_via_fake_ssh() {
     ConfigKv::set("remote.origin.url", &ssh_remote, false)
         .await
         .unwrap();
+    ConfigKv::set(
+        "remote.origin.fetch",
+        "refs/heads/*:refs/remotes/origin/*",
+        false,
+    )
+    .await
+    .unwrap();
 
     let fetch_out = libra_command(&repo_dir)
         .env("LIBRA_SSH_COMMAND", &ssh_script)
@@ -858,6 +872,13 @@ async fn test_fetch_ssh_respects_strict_host_key_checking_config_casing() {
     ConfigKv::set("remote.origin.url", &ssh_remote, false)
         .await
         .unwrap();
+    ConfigKv::set(
+        "remote.origin.fetch",
+        "refs/heads/*:refs/remotes/origin/*",
+        false,
+    )
+    .await
+    .unwrap();
     ConfigKv::set("ssh.strictHostKeyChecking", "accept-new", false)
         .await
         .unwrap();
@@ -1954,6 +1975,13 @@ async fn setup_local_fetch_with_tags_fixture() -> (TempDir, PathBuf, String) {
         ConfigKv::set("remote.origin.url", remote_dir.to_str().unwrap(), false)
             .await
             .unwrap();
+        ConfigKv::set(
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+            false,
+        )
+        .await
+        .unwrap();
     }
 
     (temp_root, repo_dir, current_branch)
@@ -2539,6 +2567,13 @@ async fn setup_multi_branch_remote_and_fetch() -> (TempDir, PathBuf, String, Cha
     ConfigKv::set("remote.origin.url", &remote_path, false)
         .await
         .unwrap();
+    ConfigKv::set(
+        "remote.origin.fetch",
+        "refs/heads/*:refs/remotes/origin/*",
+        false,
+    )
+    .await
+    .unwrap();
 
     // Initial fetch establishes the `refs/remotes/origin/*` tracking refs.
     fetch::fetch_repository(
@@ -3343,6 +3378,13 @@ async fn test_fetch_prune_tags_matrix() {
     ConfigKv::set("remote.origin.url", remote_dir.to_str().unwrap(), false)
         .await
         .expect("set remote url");
+    ConfigKv::set(
+        "remote.origin.fetch",
+        "refs/heads/*:refs/remotes/origin/*",
+        false,
+    )
+    .await
+    .expect("set remote fetch");
 
     // Initial fetch auto-follows the reachable annotated tag into refs/tags/v1.
     assert_cli_success(
@@ -3509,6 +3551,13 @@ async fn test_fetch_atomic_all_or_nothing_on_non_fast_forward() {
     ConfigKv::set("remote.origin.url", remote_dir.to_str().unwrap(), false)
         .await
         .expect("set remote url");
+    ConfigKv::set(
+        "remote.origin.fetch",
+        "refs/heads/*:refs/remotes/origin/*",
+        false,
+    )
+    .await
+    .expect("set remote fetch");
     // Establish refs/remotes/origin/main so non-fast-forward detection works.
     assert_cli_success(
         &run_libra_command(&["fetch", "origin"], &repo_dir),
@@ -3614,6 +3663,13 @@ async fn test_fetch_atomic_success_and_metadata() {
     ConfigKv::set("remote.origin.url", remote_dir.to_str().unwrap(), false)
         .await
         .expect("set remote url");
+    ConfigKv::set(
+        "remote.origin.fetch",
+        "refs/heads/*:refs/remotes/origin/*",
+        false,
+    )
+    .await
+    .expect("set remote fetch");
     assert_cli_success(
         &run_libra_command(&["fetch", "origin"], &repo_dir),
         "seed fetch",
@@ -3793,40 +3849,102 @@ async fn test_fetch_unshallow_non_shallow_errors() {
 
 #[tokio::test]
 #[serial(cwd)]
-async fn test_fetch_unshallow_local_libra_fail_closed() {
+async fn test_fetch_depth_and_unshallow_local_libra() {
     let temp_root = tempdir().unwrap();
     let remote = temp_root.path().join("libra_remote");
     fs::create_dir_all(&remote).expect("mkdir remote");
     assert_cli_success(&run_libra_command(&["init"], &remote), "init libra remote");
     configure_identity_via_cli(&remote);
-    fs::write(remote.join("f.txt"), "x").expect("write");
-    assert_cli_success(&run_libra_command(&["add", "f.txt"], &remote), "add");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "c", "--no-verify"], &remote),
-        "commit",
-    );
+    for (idx, content) in ["c1\n", "c2\n", "c3\n"].iter().enumerate() {
+        fs::write(remote.join("f.txt"), content).expect("write");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], &remote), "add");
+        assert_cli_success(
+            &run_libra_command(
+                &["commit", "-m", &format!("c{}", idx + 1), "--no-verify"],
+                &remote,
+            ),
+            "commit",
+        );
+    }
 
     let local = temp_root.path().join("local");
     fs::create_dir_all(&local).expect("mkdir local");
     assert_cli_success(&run_libra_command(&["init"], &local), "init local");
-    {
-        let _guard = ChangeDirGuard::new(&local);
-        ConfigKv::set("remote.origin.url", remote.to_str().unwrap(), false)
-            .await
-            .unwrap();
-    }
-    let out = run_libra_command(&["fetch", "--unshallow", "origin"], &local);
-    assert!(
-        !out.status.success(),
-        "G4: local Libra --unshallow must fail"
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+            &local,
+        ),
+        "remote add origin",
     );
-    let (human, report) = parse_cli_error_stderr(&out.stderr);
-    assert_eq!(report.error_code, "LBR-REPO-002");
+
+    // Non-shallow local repo still refuses `--unshallow`.
+    let non_shallow = run_libra_command(&["fetch", "--unshallow", "origin"], &local);
     assert!(
-        human.contains("local Libra remotes do not support --depth"),
-        "{human}"
+        !non_shallow.status.success(),
+        "--unshallow on a non-shallow repo must fail"
     );
-    assert!(human.contains("omit --depth"), "{human}");
+
+    // CFP-08 AC2: `--depth 1` against a local Libra remote creates a valid
+    // shallow repo with 1 reachable commit and records `.libra/shallow`.
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--depth", "1", "origin"], &local),
+        "fetch --depth 1 from local Libra remote",
+    );
+    let shallow_after_d1 = fs::read_to_string(local.join(".libra").join("shallow"))
+        .expect("shallow file after depth 1");
+    assert!(
+        !shallow_after_d1.trim().is_empty(),
+        "CFP-08: depth 1 must record shallow boundary"
+    );
+    let rev_list_d1 = run_libra_command(&["rev-list", "refs/remotes/origin/main"], &local);
+    assert_cli_success(&rev_list_d1, "rev-list after depth 1");
+    assert_eq!(
+        String::from_utf8_lossy(&rev_list_d1.stdout).lines().count(),
+        1,
+        "CFP-08: depth 1 must yield exactly 1 commit"
+    );
+    assert_cli_success(&run_libra_command(&["fsck"], &local), "fsck after depth 1");
+
+    // Deepen to depth 2 -> 2 commits and updated boundary.
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--depth", "2", "origin"], &local),
+        "fetch --depth 2 from local Libra remote",
+    );
+    let rev_list_d2 = run_libra_command(&["rev-list", "refs/remotes/origin/main"], &local);
+    assert_cli_success(&rev_list_d2, "rev-list after depth 2");
+    assert_eq!(
+        String::from_utf8_lossy(&rev_list_d2.stdout).lines().count(),
+        2,
+        "CFP-08: depth 2 must yield exactly 2 commits"
+    );
+    assert_cli_success(&run_libra_command(&["fsck"], &local), "fsck after depth 2");
+
+    // `--unshallow` completes the full 3-commit history and removes boundaries.
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--unshallow", "origin"], &local),
+        "fetch --unshallow from local Libra remote",
+    );
+    let rev_list_full = run_libra_command(&["rev-list", "refs/remotes/origin/main"], &local);
+    assert_cli_success(&rev_list_full, "rev-list after unshallow");
+    assert_eq!(
+        String::from_utf8_lossy(&rev_list_full.stdout)
+            .lines()
+            .count(),
+        3,
+        "CFP-08: unshallow must restore all 3 commits"
+    );
+    let is_shallow = run_libra_command(&["rev-parse", "--is-shallow-repository"], &local);
+    assert_cli_success(&is_shallow, "rev-parse --is-shallow-repository");
+    assert_eq!(
+        String::from_utf8_lossy(&is_shallow.stdout).trim(),
+        "false",
+        "CFP-08: unshallow clears shallow repository state"
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], &local),
+        "fsck after unshallow",
+    );
 }
 
 #[tokio::test]
@@ -9645,5 +9763,374 @@ fn local_mirror_fetch_past_busy_budget_never_reports_storage_type() {
     assert!(
         stderr.contains("repository database is busy") && stderr.contains("object-index repair"),
         "past-budget fetch error must name busy DB and pending repair queue:\n{stderr}"
+    );
+}
+
+/// CFP-06 (Issue #722 / TC-1384 / `t/t5510-fetch.sh#46`):
+/// - `fetch --prune --refmap="" origin "+refs/heads/*:refs/hidden/*"` prunes
+///   stale `refs/hidden/*` refs while leaving `refs/remotes/origin/*` untouched.
+/// - `--dry-run --prune --refmap=""` reports the stale `refs/hidden/*` ref
+///   without deleting it; real `--prune` removes it transactionally with a
+///   reflog entry on both SQLite and pure-Redb.
+/// - Configured unconventional `remote.<name>.fetch` namespaces (`refs/repo_d/*`,
+///   `refs/remotes/extra_dir/repo_c/extra_dir/*`) prune strictly within their
+///   active destination namespaces without over-pruning overlapping or other
+///   namespaces.
+#[test]
+fn test_fetch_custom_namespace_prune_refmap_empty_tc1384() {
+    let work = tempdir().expect("work dir");
+    let src = work.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    init_repo_via_cli(&src);
+    configure_identity_via_cli(&src);
+    fs::write(src.join("f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &src),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "foo/otherbranch"], &src),
+        "branch foo/otherbranch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "keepbranch"], &src),
+        "branch keepbranch",
+    );
+
+    let dst = work.path().join("dst");
+    assert_cli_success(
+        &run_libra_command(&["clone", "./src", "dst"], work.path()),
+        "clone dst",
+    );
+    configure_identity_via_cli(&dst);
+
+    // Populate custom namespace `refs/hidden/*` using `--refmap=""`.
+    let init_hidden = run_libra_command(
+        &[
+            "fetch",
+            "--refmap=",
+            "origin",
+            "+refs/heads/*:refs/hidden/*",
+        ],
+        &dst,
+    );
+    assert_cli_success(&init_hidden, "populate refs/hidden/* with --refmap=");
+    let show_before =
+        String::from_utf8_lossy(&run_libra_command(&["show-ref"], &dst).stdout).into_owned();
+    assert!(
+        show_before.contains("refs/hidden/foo/otherbranch"),
+        "refs/hidden/foo/otherbranch must exist before prune:\n{show_before}"
+    );
+    assert!(
+        show_before.contains("refs/remotes/origin/foo/otherbranch"),
+        "refs/remotes/origin/foo/otherbranch must exist before prune:\n{show_before}"
+    );
+
+    // Delete `foo/otherbranch` on source.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "foo/otherbranch"], &src),
+        "delete foo/otherbranch on src",
+    );
+
+    // AC3: `--dry-run --prune --refmap=""` reports pruned custom ref without deleting.
+    let dry = run_libra_command(
+        &[
+            "fetch",
+            "--dry-run",
+            "--prune",
+            "--refmap=",
+            "origin",
+            "+refs/heads/*:refs/hidden/*",
+        ],
+        &dst,
+    );
+    assert_cli_success(&dry, "dry-run prune custom namespace");
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry_err.contains("[deleted]") && dry_err.contains("refs/hidden/foo/otherbranch"),
+        "AC3: dry-run stderr must report refs/hidden/foo/otherbranch:\n{dry_err}"
+    );
+    let dry_porcelain = run_libra_command(
+        &[
+            "fetch",
+            "--dry-run",
+            "--porcelain",
+            "--prune",
+            "--refmap=",
+            "origin",
+            "+refs/heads/*:refs/hidden/*",
+        ],
+        &dst,
+    );
+    assert_cli_success(&dry_porcelain, "dry-run porcelain prune custom namespace");
+    let dry_porcelain_out = String::from_utf8_lossy(&dry_porcelain.stdout);
+    assert!(
+        dry_porcelain_out
+            .lines()
+            .any(|line| line.starts_with("- ") && line.ends_with(" refs/hidden/foo/otherbranch")),
+        "AC3: porcelain output must report stale custom ref:\n{dry_porcelain_out}"
+    );
+    let show_after_dry =
+        String::from_utf8_lossy(&run_libra_command(&["show-ref"], &dst).stdout).into_owned();
+    assert!(
+        show_after_dry.contains("refs/hidden/foo/otherbranch"),
+        "AC3: dry-run must not delete refs/hidden/foo/otherbranch"
+    );
+
+    // AC1: real `--prune --refmap=""` deletes stale `refs/hidden/foo/otherbranch`
+    // while leaving `refs/remotes/origin/foo/otherbranch` completely untouched.
+    let real = run_libra_command(
+        &[
+            "fetch",
+            "--prune",
+            "--refmap=",
+            "origin",
+            "+refs/heads/*:refs/hidden/*",
+        ],
+        &dst,
+    );
+    assert_cli_success(&real, "real prune custom namespace");
+    let show_after =
+        String::from_utf8_lossy(&run_libra_command(&["show-ref"], &dst).stdout).into_owned();
+    assert!(
+        !show_after.contains("refs/hidden/foo/otherbranch"),
+        "AC1: refs/hidden/foo/otherbranch must be pruned:\n{show_after}"
+    );
+    assert!(
+        show_after.contains("refs/hidden/keepbranch") && show_after.contains("refs/hidden/main"),
+        "AC1: live refs/hidden/* branches must survive:\n{show_after}"
+    );
+    assert!(
+        show_after.contains("refs/remotes/origin/foo/otherbranch"),
+        "AC1: refs/remotes/origin/foo/otherbranch must remain untouched:\n{show_after}"
+    );
+    let reflog_exists =
+        run_libra_command(&["reflog", "exists", "refs/hidden/foo/otherbranch"], &dst);
+    assert_cli_success(
+        &reflog_exists,
+        "AC3: prune must leave non-lossy delete reflog entry",
+    );
+
+    // AC2: configured unconventional `remote.rd.fetch` namespaces prune
+    // strictly within their own namespaces and respect overlapping refspecs.
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "rd", "../src"], &dst),
+        "remote add rd",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "remote.rd.fetch",
+                "+refs/heads/*:refs/repo_d/*",
+            ],
+            &dst,
+        ),
+        "set remote.rd.fetch refs/repo_d/*",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "--add",
+                "remote.rd.fetch",
+                "+refs/heads/*:refs/remotes/extra_dir/repo_c/extra_dir/*",
+            ],
+            &dst,
+        ),
+        "add remote.rd.fetch extra_dir",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "--add",
+                "remote.rd.fetch",
+                "+refs/heads/main:refs/repo_d/pinned",
+            ],
+            &dst,
+        ),
+        "add overlapping remote.rd.fetch",
+    );
+    assert_cli_success(&run_libra_command(&["fetch", "rd"], &dst), "fetch rd");
+    let before_rd_prune =
+        String::from_utf8_lossy(&run_libra_command(&["show-ref"], &dst).stdout).into_owned();
+    for expected in [
+        "refs/repo_d/main",
+        "refs/repo_d/keepbranch",
+        "refs/repo_d/pinned",
+        "refs/remotes/extra_dir/repo_c/extra_dir/main",
+        "refs/remotes/extra_dir/repo_c/extra_dir/keepbranch",
+    ] {
+        assert!(
+            before_rd_prune.contains(expected),
+            "expected {expected} before rd prune:\n{before_rd_prune}"
+        );
+    }
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "keepbranch"], &src),
+        "delete keepbranch on src",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prune", "rd"], &dst),
+        "fetch --prune rd",
+    );
+    let after_rd_prune =
+        String::from_utf8_lossy(&run_libra_command(&["show-ref"], &dst).stdout).into_owned();
+    assert!(
+        !after_rd_prune.contains("refs/repo_d/keepbranch"),
+        "AC2: refs/repo_d/keepbranch must be pruned:\n{after_rd_prune}"
+    );
+    assert!(
+        !after_rd_prune.contains("refs/remotes/extra_dir/repo_c/extra_dir/keepbranch"),
+        "AC2: extra_dir/keepbranch must be pruned:\n{after_rd_prune}"
+    );
+    for survived in [
+        "refs/repo_d/main",
+        "refs/repo_d/pinned",
+        "refs/remotes/extra_dir/repo_c/extra_dir/main",
+        "refs/hidden/keepbranch",
+        "refs/remotes/origin/foo/otherbranch",
+    ] {
+        assert!(
+            after_rd_prune.contains(survived),
+            "AC2: {survived} must survive rd prune:\n{after_rd_prune}"
+        );
+    }
+}
+
+/// CFP-16 AC2: a configured remote with no `remote.<name>.fetch` refspecs
+/// fetches only remote `HEAD` into `FETCH_HEAD` and creates no
+/// `refs/remotes/<name>/*` tracking refs (Git parity).
+#[test]
+fn test_fetch_empty_remote_fetch_config_fetches_head_only() {
+    let work = tempdir().expect("work dir");
+    let src = work.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    init_repo_via_cli(&src);
+    configure_identity_via_cli(&src);
+    fs::write(src.join("f.txt"), "hello\n").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &src),
+        "commit",
+    );
+    let src_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+
+    let dst = work.path().join("dst");
+    fs::create_dir_all(&dst).expect("mkdir dst");
+    init_repo_via_cli(&dst);
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "remote.origin.url", src.to_str().unwrap()],
+            &dst,
+        ),
+        "set remote.origin.url without remote.origin.fetch",
+    );
+
+    let out = run_libra_command(&["fetch", "origin"], &dst);
+    assert_cli_success(&out, "fetch origin with empty remote.origin.fetch");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("HEAD") && stderr.contains("-> FETCH_HEAD"),
+        "expected HEAD -> FETCH_HEAD on stderr:\n{stderr}"
+    );
+    let remotes_refs =
+        String::from_utf8_lossy(&run_libra_command(&["for-each-ref", "refs/remotes"], &dst).stdout)
+            .into_owned();
+    assert!(
+        remotes_refs.trim().is_empty(),
+        "empty remote.origin.fetch must not create refs/remotes/*:\n{remotes_refs}"
+    );
+    let fetch_head =
+        fs::read_to_string(dst.join(".libra").join("FETCH_HEAD")).expect("read FETCH_HEAD");
+    assert!(
+        fetch_head.contains(&src_head),
+        "FETCH_HEAD must record remote HEAD {src_head}:\n{fetch_head}"
+    );
+}
+
+/// CFP-12 AC2/AC3: argumentless `libra fetch` and `libra fetch --prune` inside
+/// a `--mirror` clone created with `--single-branch --branch side --mirror`
+/// update and prune verbatim `refs/*` without inventing `refs/remotes/origin/*`.
+#[test]
+fn test_fetch_mirror_clone_tracks_updates_and_deletions() {
+    let work = tempdir().expect("work dir");
+    let src = work.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    init_repo_via_cli(&src);
+    configure_identity_via_cli(&src);
+    fs::write(src.join("a.txt"), "c1\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &src), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &src),
+        "commit c1",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "-c", "side"], &src), "side");
+    fs::write(src.join("b.txt"), "c2\n").expect("write b");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], &src), "add b");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &src),
+        "commit c2",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], &src), "back main");
+
+    let mir = work.path().join("dir_mirror_side");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--single-branch",
+                "--branch",
+                "side",
+                "--mirror",
+                ".",
+                mir.to_str().unwrap(),
+            ],
+            &src,
+        ),
+        "clone --single-branch --branch side --mirror",
+    );
+
+    // Add a new branch and delete `side` on source, then advance `main`.
+    assert_cli_success(
+        &run_libra_command(&["branch", "extra"], &src),
+        "branch extra",
+    );
+    fs::write(src.join("a.txt"), "c3\n").expect("write c3");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &src), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], &src),
+        "commit c3",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "side"], &src),
+        "delete side",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prune"], &mir),
+        "mirror argumentless fetch --prune",
+    );
+    let src_refs =
+        String::from_utf8_lossy(&run_libra_command(&["for-each-ref", "refs"], &src).stdout)
+            .into_owned();
+    let mir_refs =
+        String::from_utf8_lossy(&run_libra_command(&["for-each-ref", "refs"], &mir).stdout)
+            .into_owned();
+    assert_eq!(
+        mir_refs, src_refs,
+        "CFP-12: mirror for-each-ref refs must equal source byte-for-byte after fetch --prune"
+    );
+    assert!(
+        !mir_refs.contains("refs/remotes/"),
+        "CFP-12: mirror must never contain refs/remotes/*:\n{mir_refs}"
     );
 }

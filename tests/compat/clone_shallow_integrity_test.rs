@@ -89,33 +89,14 @@ impl CliFixture {
     }
 }
 
-fn assert_lbr_repo_002(output: &Output, context: &str) {
-    assert_eq!(
-        output.status.code(),
-        Some(128),
-        "{context} should fail closed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("Error-Code: LBR-REPO-002"),
-        "{context} should be classified as repository integrity failure:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("local Libra remotes do not support --depth"),
-        "{context} should explain the unsupported shallow boundary source:\n{stderr}"
-    );
-}
-
 #[test]
-fn clone_depth_from_local_libra_source_fails_without_broken_target() {
+fn clone_depth_from_local_libra_source_creates_valid_shallow_repo() {
     let fixture = CliFixture::new();
     let source = fixture.create_source_repo();
     let dest = fixture.path("clone-depth");
     let remote = format!("file://{}", source.display());
 
-    let output = fixture.run(
+    fixture.success(
         &fixture.root,
         &[
             "clone",
@@ -126,15 +107,23 @@ fn clone_depth_from_local_libra_source_fails_without_broken_target() {
         ],
     );
 
-    assert_lbr_repo_002(&output, "clone --depth from local Libra source");
     assert!(
-        !dest.join(".libra").exists(),
-        "failed shallow clone must not leave an initialized target"
+        dest.join(".libra").join("shallow").exists(),
+        "shallow clone from local Libra source must record shallow metadata"
     );
+    let shallow = fixture.success(&dest, &["rev-parse", "--is-shallow-repository"]);
+    assert_eq!(String::from_utf8_lossy(&shallow.stdout), "true\n");
+    let revs = fixture.success(&dest, &["rev-list", "HEAD"]);
+    let rev_lines: Vec<&str> = std::str::from_utf8(&revs.stdout)
+        .expect("utf8 rev-list")
+        .lines()
+        .collect();
+    assert_eq!(rev_lines.len(), 1, "depth-1 clone must contain 1 commit");
+    fixture.success(&dest, &["fsck"]);
 }
 
 #[test]
-fn fetch_depth_from_local_libra_remote_fails_before_shallow_metadata() {
+fn fetch_depth_from_local_libra_remote_records_valid_shallow_metadata() {
     let fixture = CliFixture::new();
     let source = fixture.create_source_repo();
     let repo = fixture.path("fetch-target");
@@ -150,15 +139,15 @@ fn fetch_depth_from_local_libra_remote_fails_before_shallow_metadata() {
         ],
     );
 
-    let output = fixture.run(&repo, &["fetch", "origin", "--depth", "1"]);
+    fixture.success(&repo, &["fetch", "origin", "--depth", "1"]);
 
-    assert_lbr_repo_002(&output, "fetch --depth from local Libra remote");
     assert!(
-        !repo.join(".libra").join("shallow").exists(),
-        "failed shallow fetch must not write shallow metadata"
+        repo.join(".libra").join("shallow").exists(),
+        "shallow fetch from local Libra remote must write shallow metadata"
     );
     let shallow = fixture.success(&repo, &["rev-parse", "--is-shallow-repository"]);
-    assert_eq!(String::from_utf8_lossy(&shallow.stdout), "false\n");
+    assert_eq!(String::from_utf8_lossy(&shallow.stdout), "true\n");
+    fixture.success(&repo, &["fsck"]);
 }
 
 #[test]

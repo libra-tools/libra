@@ -402,3 +402,11 @@ See the user-facing command page for capability-first discovery, `object-format=
 ## B3-12 local Git sha256 reject
 
 See the user-facing `clone` page for the local-path Git `objectformat=sha256` reject (`LBR-CLI-002`), unknown/corrupt (`LBR-REPO-002`), and unreadable (`LBR-IO-001`) mappings. Network Git sha256 remains DEFER-B3-10. Named tests: `clone_rejects_sha256_git_source`, `clone_rejects_unknown_git_source_format`.
+
+
+## Wave AC（2026-12-06，`CFP-08` / `CFP-12` / `CFP-15` / `CFP-16`）
+
+- `CFP-08`（关闭 `DEFER-CL-06`、重开并闭环 D20/PD-06）：本地 Libra 源支持 `--depth`/`--unshallow`/`--revision`（含完整 OID `--revision` 与 `fatal: remote revision '<rev>' not found`），写入准确 `.libra/shallow` 边界。
+- `CFP-12`：支持 `clone --single-branch [--branch] --mirror`。
+- `CFP-15`：支持 `clone -c remote.<name>.fetch=<refspec>` 生效并持久化。
+- `CFP-16`：分离 HEAD 源 `clone --single-branch` 不再生成 `_detached/*` 引用；空 `remote.<name>.fetch` 仅拉取 `HEAD`。

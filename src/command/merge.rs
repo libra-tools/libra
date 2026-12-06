@@ -45,7 +45,8 @@ use crate::{
         merge_base,
         reflog::{ReflogAction, ReflogContext, with_reflog},
         repo_hooks::{
-            RepoHook, replay_repo_hook_output, run_advisory_repo_hook, run_repo_hook_with_io,
+            RepoHook, replay_repo_hook_output, run_advisory_repo_hook,
+            run_repo_hook_with_io_and_env,
         },
         tree_plumbing,
     },
@@ -2225,12 +2226,23 @@ async fn run_blocking_merge_hook(
     writable_message_file: Option<&Path>,
     output: &OutputConfig,
 ) -> Result<(), PullMergeError> {
-    let Some(hook_output) = run_repo_hook_with_io(hook, args, None, writable_message_file)
-        .await
-        .map_err(|error| PullMergeError::RepositoryHook {
-            hook: hook.as_str(),
-            detail: error.to_string(),
-        })?
+    run_blocking_merge_hook_with_env(hook, args, writable_message_file, &[], output).await
+}
+
+async fn run_blocking_merge_hook_with_env(
+    hook: RepoHook,
+    args: &[String],
+    writable_message_file: Option<&Path>,
+    extra_env: &[(&str, &str)],
+    output: &OutputConfig,
+) -> Result<(), PullMergeError> {
+    let Some(hook_output) =
+        run_repo_hook_with_io_and_env(hook, args, None, writable_message_file, extra_env)
+            .await
+            .map_err(|error| PullMergeError::RepositoryHook {
+                hook: hook.as_str(),
+                detail: error.to_string(),
+            })?
     else {
         return Ok(());
     };
@@ -2262,12 +2274,23 @@ async fn run_blocking_merge_hook(
     Ok(())
 }
 
-async fn run_merge_message_hooks(
-    message: &str,
+/// Run the Git merge message lifecycle in exact order:
+/// 1. Write initial merge message to `MERGE_MSG`.
+/// 2. Run `prepare-commit-msg <MERGE_MSG> merge` (even with `--no-verify`;
+///    skipped only by `LIBRA_NO_HOOKS=1`), passing `GIT_EDITOR=:` when `!edit`
+///    or the resolved editor command when `edit`.
+/// 3. If `edit`, open the editor on the hook-prepared `MERGE_MSG`.
+/// 4. Run cleanup (`finalize_merge_message`) and persist the finalized message.
+/// 5. Unless `skip_commit_msg_hook` (`--no-verify`), run `commit-msg <MERGE_MSG>`.
+async fn run_merge_message_lifecycle(
+    initial_message: &str,
+    cleanup: Option<&str>,
+    edit: bool,
+    skip_commit_msg_hook: bool,
     output: &OutputConfig,
 ) -> Result<String, PullMergeError> {
     let message_path = merge_message_path()?;
-    write_merge_message(&message_path, message)?;
+    write_merge_message(&message_path, initial_message)?;
     let message_path_arg = message_path
         .to_str()
         .ok_or_else(|| PullMergeError::RepositoryHook {
@@ -2278,28 +2301,55 @@ async fn run_merge_message_hooks(
             ),
         })?
         .to_string();
-    run_blocking_merge_hook(
+
+    let resolved_editor = if edit {
+        editor::resolve_editor().await
+    } else {
+        None
+    };
+    let mut prepare_env: Vec<(&str, &str)> = Vec::new();
+    if edit {
+        if let Some(cmd) = resolved_editor.as_deref() {
+            prepare_env.push(("GIT_EDITOR", cmd));
+        }
+    } else {
+        prepare_env.push(("GIT_EDITOR", ":"));
+    }
+
+    run_blocking_merge_hook_with_env(
         RepoHook::PrepareCommitMsg,
         &[message_path_arg.clone(), "merge".to_string()],
         Some(&message_path),
+        &prepare_env,
         output,
     )
     .await?;
-    run_blocking_merge_hook(
-        RepoHook::CommitMsg,
-        &[message_path_arg],
-        Some(&message_path),
-        output,
-    )
-    .await?;
-    let message = read_merge_message(&message_path)?;
-    if message.trim().is_empty() {
-        return Err(PullMergeError::RepositoryHook {
-            hook: RepoHook::CommitMsg.as_str(),
-            detail: "hook left the merge commit message empty".to_string(),
-        });
+    let prepared = read_merge_message(&message_path)?;
+    let edited = if edit {
+        edit_merge_message(&prepared).await?
+    } else {
+        prepared
+    };
+    let cleaned = finalize_merge_message(&edited, cleanup, edit)?;
+    write_merge_message(&message_path, &cleaned)?;
+    if !skip_commit_msg_hook {
+        run_blocking_merge_hook(
+            RepoHook::CommitMsg,
+            &[message_path_arg],
+            Some(&message_path),
+            output,
+        )
+        .await?;
+        let final_msg = read_merge_message(&message_path)?;
+        if final_msg.trim().is_empty() {
+            return Err(PullMergeError::RepositoryHook {
+                hook: RepoHook::CommitMsg.as_str(),
+                detail: "hook left the merge commit message empty".to_string(),
+            });
+        }
+        return Ok(final_msg);
     }
-    Ok(message)
+    Ok(cleaned)
 }
 
 /// Verify `commit`'s OpenPGP or SSH signature for a `--verify-signatures`
@@ -2486,13 +2536,10 @@ async fn run_octopus_merge(
     let head_name = current_head_name().await?;
     let target_refs: Vec<String> = targets.iter().map(|(name, _)| name.clone()).collect();
     let upstream = target_refs.join(", ");
-    let resolved_message = resolve_octopus_message(
-        &current,
-        &resolved_targets,
-        &head_name,
-        MergeMessageSettings::from_pull_options(&options),
-    )
-    .await?;
+    let message_settings = MergeMessageSettings::from_pull_options(&options);
+    let initial_message =
+        build_initial_octopus_message(&current, &resolved_targets, &head_name, message_settings)
+            .await?;
 
     let tree_outcome = if options.strategy == Some(MergeStrategy::Ours) {
         let (mut items, gitlinks) = commit_tree_split_for_merge(&current)?;
@@ -2631,6 +2678,8 @@ async fn run_octopus_merge(
             create_tree_from_items_map(&tree.items).map_err(PullMergeError::TreeCreate)?;
 
         if options.squash {
+            let resolved_message =
+                finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
             reset_index_and_workdir_to_tree(&tree_id)?;
             record_squash_message(&resolved_message)?;
             let summary = PullMergeSummary {
@@ -2660,6 +2709,8 @@ async fn run_octopus_merge(
         parent_ids.push(current.id);
         parent_ids.extend(target_ids.iter().copied());
         if options.no_commit {
+            let resolved_message =
+                finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
             reset_index_and_workdir_to_tree(&tree_id)?;
             MergeState {
                 head_name: head_name.clone(),
@@ -2701,7 +2752,7 @@ async fn run_octopus_merge(
             return Ok(summary);
         }
 
-        let message = if !options.skip_hooks {
+        if !options.skip_hooks {
             run_pre_merge_commit_hook(output).await?;
             ensure_no_staged_changes_before_merge(Some(octopus_strategy)).await?;
             let hooked_index = Index::load(path::index())
@@ -2715,23 +2766,27 @@ async fn run_octopus_merge(
             )?;
             ensure_no_untracked_conflicts(&hooked_index, &paths_to_write, &gitlink_paths)?;
             refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &removals)?;
-            let message = run_merge_message_hooks(&resolved_message, output).await?;
-            ensure_no_staged_changes_before_merge(Some(octopus_strategy)).await?;
-            let hooked_index = Index::load(path::index())
-                .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
-            ensure_no_overlapping_unstaged(
-                &hooked_index,
-                &tree.items,
-                &removals,
-                &[],
-                Some(octopus_strategy),
-            )?;
-            ensure_no_untracked_conflicts(&hooked_index, &paths_to_write, &gitlink_paths)?;
-            refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &removals)?;
-            message
-        } else {
-            resolved_message
-        };
+        }
+        let message = run_merge_message_lifecycle(
+            &initial_message,
+            message_settings.cleanup,
+            message_settings.edit,
+            options.skip_hooks,
+            output,
+        )
+        .await?;
+        ensure_no_staged_changes_before_merge(Some(octopus_strategy)).await?;
+        let hooked_index = Index::load(path::index())
+            .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+        ensure_no_overlapping_unstaged(
+            &hooked_index,
+            &tree.items,
+            &removals,
+            &[],
+            Some(octopus_strategy),
+        )?;
+        ensure_no_untracked_conflicts(&hooked_index, &paths_to_write, &gitlink_paths)?;
+        refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &removals)?;
         let merge_commit = build_merge_commit(
             tree_id,
             parent_ids.clone(),
@@ -2755,9 +2810,7 @@ async fn run_octopus_merge(
         )
         .await?;
         reset_index_and_workdir_to_tree(&tree_id)?;
-        if !options.skip_hooks {
-            run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
-        }
+        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
 
         Ok(PullMergeSummary {
             strategy: strategy.to_string(),
@@ -2781,7 +2834,7 @@ async fn run_octopus_merge(
     match result {
         Ok(mut summary) => {
             summary.autostash = autostash;
-            if !options.skip_hooks && merge_completed_for_post_hook(&summary) {
+            if merge_completed_for_post_hook(&summary) {
                 let squash = if summary.strategy == "squash" {
                     "1"
                 } else {
@@ -2796,12 +2849,17 @@ async fn run_octopus_merge(
     }
 }
 
-async fn resolve_octopus_message(
+async fn build_initial_octopus_message(
     current: &Commit,
     targets: &[(MergeTarget, Commit)],
     head_name: &str,
     settings: MergeMessageSettings<'_>,
 ) -> Result<String, PullMergeError> {
+    if let Some(raw) = settings.cleanup
+        && parse_cleanup_mode(raw).is_none()
+    {
+        return Err(MergeError::InvalidCleanup(raw.to_string()));
+    }
     let names = if targets.len() >= 2
         && targets
             .iter()
@@ -2846,12 +2904,7 @@ async fn resolve_octopus_message(
         )
         .map_err(PullMergeError::History)?;
     }
-    let message = if settings.edit {
-        edit_merge_message(&message).await?
-    } else {
-        message
-    };
-    finalize_merge_message(&message, settings.cleanup, settings.edit)
+    Ok(message)
 }
 
 fn commit_tree_items_with_gitlinks(
@@ -3064,7 +3117,6 @@ pub(crate) async fn run_merge_for_pull_with_options(
         }),
         ..options
     };
-    let skip_hooks = options.skip_hooks;
     if MergeState::load_optional_sync()
         .map_err(PullMergeError::StateLoad)?
         .is_some()
@@ -3218,7 +3270,7 @@ pub(crate) async fn run_merge_for_pull_with_options(
     match result {
         Ok(mut summary) => {
             summary.autostash = autostash_outcome;
-            if !skip_hooks && merge_completed_for_post_hook(&summary) {
+            if merge_completed_for_post_hook(&summary) {
                 let squash = if summary.strategy == "squash" {
                     "1"
                 } else {
@@ -4021,13 +4073,18 @@ fn finalize_merge_message(
     Ok(cleaned)
 }
 
-async fn resolve_merge_message(
+async fn build_initial_merge_message(
     current: ObjectHash,
     target: &MergeTarget,
     head_name: &str,
     settings: MergeMessageSettings<'_>,
 ) -> Result<String, PullMergeError> {
-    let message = match settings.message_override {
+    if let Some(raw) = settings.cleanup
+        && parse_cleanup_mode(raw).is_none()
+    {
+        return Err(MergeError::InvalidCleanup(raw.to_string()));
+    }
+    match settings.message_override {
         Some(message) => crate::command::merge_message::append_shortlog(
             message.clone(),
             current,
@@ -4046,13 +4103,7 @@ async fn resolve_merge_message(
             )
             .map_err(PullMergeError::History)
         }
-    }?;
-    let message = if settings.edit {
-        edit_merge_message(&message).await?
-    } else {
-        message
-    };
-    finalize_merge_message(&message, settings.cleanup, settings.edit)
+    }
 }
 
 async fn merge_should_suppress_destination(
@@ -4101,15 +4152,19 @@ async fn perform_ours_merge(
     }
 
     let head_name = current_head_name().await?;
-    let resolved_message = resolve_merge_message(
+    let message_settings = MergeMessageSettings::from_three_way_options(&options);
+    let initial_message = build_initial_merge_message(
         current_commit.id,
         resolved_target,
         &head_name,
-        MergeMessageSettings::from_three_way_options(&options),
+        message_settings,
     )
     .await?;
 
     if options.dry_run {
+        if !message_settings.edit {
+            let _ = finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
+        }
         return Ok(PullMergeSummary {
             strategy: "ours".to_string(),
             selected_strategy: None,
@@ -4149,6 +4204,8 @@ async fn perform_ours_merge(
     }
 
     if options.no_commit {
+        let resolved_message =
+            finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
         MergeState {
             head_name: head_name.clone(),
             orig_head: current_commit.id.to_string(),
@@ -4188,15 +4245,19 @@ async fn perform_ours_merge(
         });
     }
 
-    let message = if !options.skip_hooks {
+    if !options.skip_hooks {
         run_pre_merge_commit_hook(options.output).await?;
         ensure_no_staged_changes_before_merge(Some("ours")).await?;
-        let message = run_merge_message_hooks(&resolved_message, options.output).await?;
-        ensure_no_staged_changes_before_merge(Some("ours")).await?;
-        message
-    } else {
-        resolved_message
-    };
+    }
+    let message = run_merge_message_lifecycle(
+        &initial_message,
+        message_settings.cleanup,
+        message_settings.edit,
+        options.skip_hooks,
+        options.output,
+    )
+    .await?;
+    ensure_no_staged_changes_before_merge(Some("ours")).await?;
     let merge_commit = build_merge_commit(
         current_commit.tree_id,
         vec![current_commit.id, target_commit.id],
@@ -4209,9 +4270,7 @@ async fn perform_ours_merge(
         .map_err(|error| PullMergeError::CommitSave(error.to_string()))?;
     update_head_with_reflog(&head_name, merge_commit.id, upstream, "ours").await?;
     reset_index_and_workdir_to_tree(&current_commit.tree_id)?;
-    if !options.skip_hooks {
-        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
-    }
+    run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
 
     Ok(PullMergeSummary {
         strategy: "ours".to_string(),
@@ -4507,83 +4566,22 @@ async fn perform_three_way_merge(
         });
     }
 
-    // Resolve the final merge message ONCE, up front — `-m` override or the
-    // generated default including the `merge.log` shortlog — so the conflict
-    // and `--no-commit` states persist it and `merge --continue` replays it
-    // instead of regenerating a plain message (which would drop `-m` and the
-    // configured shortlog).
+    // Build the initial merge message up front (`-m` override or default +
+    // `merge.log` shortlog) and validate `--cleanup`; hooks and optional
+    // `--edit` execute only on the committing path in Git order
+    // (`pre-merge-commit` -> `prepare-commit-msg` -> editor -> cleanup -> `commit-msg`).
     let message_settings = MergeMessageSettings::from_three_way_options(&options);
-    let resolved_message = match resolve_merge_message(
+    let initial_message = build_initial_merge_message(
         current_commit.id,
         resolved_target,
         &head_name,
         message_settings,
     )
-    .await
-    {
-        Ok(message) => message,
-        Err(error @ PullMergeError::Editor(_)) => {
-            // Git applies the merge to the index/worktree before it opens the
-            // editor. If the editor fails on a clean, non-squash merge, leave
-            // that result plus merge state behind so `commit`, `--continue`,
-            // or `--abort` can finish it.
-            if merge_result.conflicts.is_empty() && !options.squash && !options.no_commit {
-                let current_index = Index::load(path::index())
-                    .map_err(|err| PullMergeError::IndexLoad(err.to_string()))?;
-                let flat_removals: Vec<PathBuf> = current_index
-                    .tracked_files()
-                    .into_iter()
-                    .filter(|path| !merge_result.merged_items.contains_key(path))
-                    .filter(|path| !is_gitlink_index_path(&current_index, path).unwrap_or(false))
-                    .collect();
-                ensure_no_overlapping_unstaged(
-                    &current_index,
-                    &merge_result.merged_items,
-                    &flat_removals,
-                    &[],
-                    strategy_name,
-                )?;
-                let fallback = resolve_merge_message(
-                    current_commit.id,
-                    resolved_target,
-                    &head_name,
-                    MergeMessageSettings {
-                        edit: false,
-                        ..message_settings
-                    },
-                )
-                .await?;
-                let tree_id = create_tree_from_items_map(&merge_result.merged_items)
-                    .map_err(PullMergeError::TreeCreate)?;
-                reset_index_and_workdir_to_tree(&tree_id)?;
-                MergeState {
-                    head_name: head_name.clone(),
-                    orig_head: current_commit.id.to_string(),
-                    target: target_commit.id.to_string(),
-                    target_ref: upstream.to_string(),
-                    targets: Vec::new(),
-                    target_refs: Vec::new(),
-                    base: recorded_merge_base(&base_commits).map(|base| base.to_string()),
-                    strategy: options.strategy,
-                    allow_unrelated_histories: options.allow_unrelated_histories,
-                    skip_hooks: options.skip_hooks,
-                    signing_policy: Some(options.signing_policy),
-                    signoff: options.signoff,
-                    show_stat: options.show_stat,
-                    rerere_autoupdate: options.rerere_autoupdate,
-                    conflicted_paths: Vec::new(),
-                    message: Some(fallback),
-                    external_strategy: None,
-                    auto_merge: None,
-                }
-                .save()?;
-            }
-            return Err(error);
-        }
-        Err(error) => return Err(error),
-    };
+    .await?;
 
     if !merge_result.conflicts.is_empty() {
+        let resolved_message =
+            finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
         if let Some(error) = deferred_conflict_style_error.take() {
             return Err(pull_conflict_style_error(error));
         }
@@ -4722,6 +4720,8 @@ async fn perform_three_way_merge(
     }
 
     if options.no_commit {
+        let resolved_message =
+            finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
         // `--no-commit`: stage the (conflict-free) merged tree but stop before
         // committing, recording a MergeState with no conflicted paths so
         // `libra merge --continue` finalizes the two-parent commit. (Unlike Git,
@@ -4744,7 +4744,7 @@ async fn perform_three_way_merge(
             show_stat: options.show_stat,
             rerere_autoupdate: options.rerere_autoupdate,
             conflicted_paths: Vec::new(),
-            message: Some(resolved_message.clone()),
+            message: Some(resolved_message),
             external_strategy: None,
             auto_merge: None,
         }
@@ -4767,7 +4767,7 @@ async fn perform_three_way_merge(
         });
     }
 
-    let message = if !options.skip_hooks {
+    if !options.skip_hooks {
         run_pre_merge_commit_hook(options.output).await?;
         ensure_no_staged_changes_before_merge(strategy_name).await?;
         let hooked_index = Index::load(path::index())
@@ -4787,23 +4787,67 @@ async fn perform_three_way_merge(
         // A hook may also plant an IGNORED symlink (invisible to the untracked
         // scan) where the merge writes: recheck the traversal too, before HEAD.
         refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &flat_removals)?;
-        let message = run_merge_message_hooks(&resolved_message, options.output).await?;
-        ensure_no_staged_changes_before_merge(strategy_name).await?;
-        let hooked_index = Index::load(path::index())
-            .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
-        ensure_no_overlapping_unstaged(
-            &hooked_index,
-            &merge_result.merged_items,
-            &flat_removals,
-            &[],
-            strategy_name,
-        )?;
-        ensure_no_untracked_conflicts(&hooked_index, &paths_to_write, &gitlink_paths)?;
-        refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &flat_removals)?;
-        message
-    } else {
-        resolved_message
+    }
+    let message = match run_merge_message_lifecycle(
+        &initial_message,
+        message_settings.cleanup,
+        message_settings.edit,
+        options.skip_hooks,
+        options.output,
+    )
+    .await
+    {
+        Ok(message) => message,
+        Err(error @ PullMergeError::Editor(_)) => {
+            // Git applies the merge to the index/worktree before it opens the
+            // editor. If the editor fails on a clean, non-squash merge, leave
+            // that result plus merge state behind so `commit`, `--continue`,
+            // or `--abort` can finish it.
+            let prepared_fallback = merge_message_path()
+                .ok()
+                .and_then(|p| read_merge_message(&p).ok())
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| initial_message.clone());
+            let fallback =
+                finalize_merge_message(&prepared_fallback, message_settings.cleanup, false)?;
+            reset_index_and_workdir_to_tree(&tree_id)?;
+            MergeState {
+                head_name: head_name.clone(),
+                orig_head: current_commit.id.to_string(),
+                target: target_commit.id.to_string(),
+                target_ref: upstream.to_string(),
+                targets: Vec::new(),
+                target_refs: Vec::new(),
+                base: recorded_merge_base(&base_commits).map(|base| base.to_string()),
+                strategy: options.strategy,
+                allow_unrelated_histories: options.allow_unrelated_histories,
+                skip_hooks: options.skip_hooks,
+                signing_policy: Some(options.signing_policy),
+                signoff: options.signoff,
+                show_stat: options.show_stat,
+                rerere_autoupdate: options.rerere_autoupdate,
+                conflicted_paths: Vec::new(),
+                message: Some(fallback),
+                external_strategy: None,
+                auto_merge: None,
+            }
+            .save()?;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
     };
+    ensure_no_staged_changes_before_merge(strategy_name).await?;
+    let hooked_index =
+        Index::load(path::index()).map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    ensure_no_overlapping_unstaged(
+        &hooked_index,
+        &merge_result.merged_items,
+        &flat_removals,
+        &[],
+        strategy_name,
+    )?;
+    ensure_no_untracked_conflicts(&hooked_index, &paths_to_write, &gitlink_paths)?;
+    refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &flat_removals)?;
     let merge_commit = build_merge_commit(
         tree_id,
         vec![current_commit.id, target_commit.id],
@@ -4822,9 +4866,7 @@ async fn perform_three_way_merge(
     )
     .await?;
     reset_index_and_workdir_to_tree(&tree_id)?;
-    if !options.skip_hooks {
-        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
-    }
+    run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
 
     Ok(PullMergeSummary {
         strategy: "three-way".to_string(),
@@ -5503,7 +5545,7 @@ async fn run_merge_continue(
     // message resolved at merge start (including its source/cleanup result);
     // states written by older binaries carry no message and keep the plain
     // form. `--edit` may then replace either starting point.
-    let message = match message_override.or_else(|| state.message.clone()) {
+    let initial_message = match message_override.or_else(|| state.message.clone()) {
         Some(existing) => existing,
         None => {
             let fallback_target = match resolve_merge_target(&state.target_ref).await {
@@ -5524,21 +5566,24 @@ async fn run_merge_continue(
             )
         }
     };
-    let message = if edit {
-        edit_merge_message(&message).await?
-    } else {
-        message
-    };
-    let message = finalize_merge_message(&message, cleanup.as_deref(), edit)?;
-    let message = if !skip_hooks {
+    if let Some(raw) = cleanup.as_deref()
+        && parse_cleanup_mode(raw).is_none()
+    {
+        return Err(MergeError::InvalidCleanup(raw.to_string()));
+    }
+    if !skip_hooks {
         run_pre_merge_commit_hook(output).await?;
         ensure_no_unstaged_changes_for_continue()?;
-        let message = run_merge_message_hooks(&message, output).await?;
-        ensure_no_unstaged_changes_for_continue()?;
-        message
-    } else {
-        message
-    };
+    }
+    let message = run_merge_message_lifecycle(
+        &initial_message,
+        cleanup.as_deref(),
+        edit,
+        skip_hooks,
+        output,
+    )
+    .await?;
+    ensure_no_unstaged_changes_for_continue()?;
     let mut parent_ids = Vec::with_capacity(targets.len() + 1);
     parent_ids.push(orig_head);
     parent_ids.extend(targets.iter().copied());
@@ -5577,9 +5622,7 @@ async fn run_merge_continue(
         Some(snapshot) => resolve_pending_autostash_with(output, snapshot, false).await,
         None => None,
     };
-    if !skip_hooks {
-        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
-    }
+    run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
 
     let summary = PullMergeSummary {
         strategy: strategy.to_string(),
@@ -5597,9 +5640,7 @@ async fn run_merge_continue(
         conflict_kinds: Vec::new(),
         autostash,
     };
-    if !skip_hooks {
-        run_advisory_repo_hook(RepoHook::PostMerge, &["0".to_string()], None, output).await;
-    }
+    run_advisory_repo_hook(RepoHook::PostMerge, &["0".to_string()], None, output).await;
     Ok((summary, show_stat))
 }
 
@@ -11167,67 +11208,17 @@ async fn perform_incremental_three_way_merge(
 
     let strategy_name = Some(options.strategy.unwrap_or(MergeStrategy::Ort).name());
     let message_settings = MergeMessageSettings::from_three_way_options(&options);
-    let resolved_message = match resolve_merge_message(
+    let initial_message = build_initial_merge_message(
         current_commit.id,
         resolved_target,
         &head_name,
         message_settings,
     )
-    .await
-    {
-        Ok(message) => message,
-        Err(error @ PullMergeError::Editor(_)) => {
-            if conflicts.is_empty() && !options.squash && !options.no_commit {
-                let current_index = Index::load(path::index())
-                    .map_err(|err| PullMergeError::IndexLoad(err.to_string()))?;
-                ensure_no_overlapping_unstaged_incremental(
-                    &mut source,
-                    &current_index,
-                    &merged_items,
-                    &[],
-                    strategy_name,
-                )?;
-                let fallback = resolve_merge_message(
-                    current_commit.id,
-                    resolved_target,
-                    &head_name,
-                    MergeMessageSettings {
-                        edit: false,
-                        ..message_settings
-                    },
-                )
-                .await?;
-                let tree_id = create_tree_from_items_map(&merged_items)
-                    .map_err(PullMergeError::TreeCreate)?;
-                reset_index_and_workdir_to_tree(&tree_id)?;
-                MergeState {
-                    head_name: head_name.clone(),
-                    orig_head: current_commit.id.to_string(),
-                    target: target_commit.id.to_string(),
-                    target_ref: upstream.to_string(),
-                    targets: Vec::new(),
-                    target_refs: Vec::new(),
-                    base: recorded_base.map(|base| base.to_string()),
-                    strategy: options.strategy,
-                    allow_unrelated_histories: options.allow_unrelated_histories,
-                    skip_hooks: options.skip_hooks,
-                    signing_policy: Some(options.signing_policy),
-                    signoff: options.signoff,
-                    show_stat: options.show_stat,
-                    rerere_autoupdate: options.rerere_autoupdate,
-                    conflicted_paths: Vec::new(),
-                    message: Some(fallback),
-                    external_strategy: None,
-                    auto_merge: None,
-                }
-                .save()?;
-            }
-            return Err(error);
-        }
-        Err(error) => return Err(error),
-    };
+    .await?;
 
     if !conflicts.is_empty() {
+        let resolved_message =
+            finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
         // The conflict path writes per-file index entries and worktree files,
         // so EVERY carried subtree is expanded here — the conflicted index
         // lists every file. Reads here are O(tree), as the flattening path's
@@ -11418,6 +11409,8 @@ async fn perform_incremental_three_way_merge(
     }
 
     if options.no_commit {
+        let resolved_message =
+            finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
         report_incremental_walk_stats();
         reset_index_and_workdir_to_tree(&tree_id)?;
         MergeState {
@@ -11436,7 +11429,7 @@ async fn perform_incremental_three_way_merge(
             show_stat: options.show_stat,
             rerere_autoupdate: options.rerere_autoupdate,
             conflicted_paths: Vec::new(),
-            message: Some(resolved_message.clone()),
+            message: Some(resolved_message),
             external_strategy: None,
             auto_merge: None,
         }
@@ -11459,7 +11452,7 @@ async fn perform_incremental_three_way_merge(
         }));
     }
 
-    let message = if !options.skip_hooks {
+    if !options.skip_hooks {
         run_pre_merge_commit_hook(options.output).await?;
         ensure_no_staged_changes_before_merge(strategy_name).await?;
         let hooked_index = Index::load(path::index())
@@ -11478,26 +11471,66 @@ async fn perform_incremental_three_way_merge(
             &adopted_aware_write_paths(&mut source, &merged_items, &introduced, &hooked_index)?,
             &gitlink_paths,
         )?;
-        let message = run_merge_message_hooks(&resolved_message, options.output).await?;
-        ensure_no_staged_changes_before_merge(strategy_name).await?;
-        let hooked_index = Index::load(path::index())
-            .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
-        ensure_no_overlapping_unstaged_incremental(
-            &mut source,
-            &hooked_index,
-            &merged_items,
-            &[],
-            strategy_name,
-        )?;
-        ensure_no_untracked_conflicts(
-            &hooked_index,
-            &adopted_aware_write_paths(&mut source, &merged_items, &introduced, &hooked_index)?,
-            &gitlink_paths,
-        )?;
-        message
-    } else {
-        resolved_message
+    }
+    let message = match run_merge_message_lifecycle(
+        &initial_message,
+        message_settings.cleanup,
+        message_settings.edit,
+        options.skip_hooks,
+        options.output,
+    )
+    .await
+    {
+        Ok(message) => message,
+        Err(error @ PullMergeError::Editor(_)) => {
+            let prepared_fallback = merge_message_path()
+                .ok()
+                .and_then(|p| read_merge_message(&p).ok())
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| initial_message.clone());
+            let fallback =
+                finalize_merge_message(&prepared_fallback, message_settings.cleanup, false)?;
+            reset_index_and_workdir_to_tree(&tree_id)?;
+            MergeState {
+                head_name: head_name.clone(),
+                orig_head: current_commit.id.to_string(),
+                target: target_commit.id.to_string(),
+                target_ref: upstream.to_string(),
+                targets: Vec::new(),
+                target_refs: Vec::new(),
+                base: recorded_base.map(|base| base.to_string()),
+                strategy: options.strategy,
+                allow_unrelated_histories: options.allow_unrelated_histories,
+                skip_hooks: options.skip_hooks,
+                signing_policy: Some(options.signing_policy),
+                signoff: options.signoff,
+                show_stat: options.show_stat,
+                rerere_autoupdate: options.rerere_autoupdate,
+                conflicted_paths: Vec::new(),
+                message: Some(fallback),
+                external_strategy: None,
+                auto_merge: None,
+            }
+            .save()?;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
     };
+    ensure_no_staged_changes_before_merge(strategy_name).await?;
+    let hooked_index =
+        Index::load(path::index()).map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    ensure_no_overlapping_unstaged_incremental(
+        &mut source,
+        &hooked_index,
+        &merged_items,
+        &[],
+        strategy_name,
+    )?;
+    ensure_no_untracked_conflicts(
+        &hooked_index,
+        &adopted_aware_write_paths(&mut source, &merged_items, &introduced, &hooked_index)?,
+        &gitlink_paths,
+    )?;
     let merge_commit = build_merge_commit(
         tree_id,
         vec![current_commit.id, target_commit.id],
@@ -11529,9 +11562,7 @@ async fn perform_incremental_three_way_merge(
         options.strategy.map_or("three-way", MergeStrategy::name),
     )
     .await?;
-    if !options.skip_hooks {
-        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
-    }
+    run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
 
     Ok(Some(PullMergeSummary {
         strategy: "three-way".to_string(),

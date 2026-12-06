@@ -213,3 +213,9 @@ The shared parser is also available as the standalone
 [`libra mailinfo`](mailinfo.md) command.
 
 am applies mail series to an unborn branch.
+
+
+## Charset Decoding & NUL Diagnostics (Wave AC `SAA-02`)
+
+- `am` decodes general ICONV/WHATWG charsets via `encoding_rs` for raw 8-bit bodies and RFC 2047 headers (preserving exact Latin-1 `U+0000..=U+00FF` mapping and failing closed on unknown charsets).
+- NUL-byte rejections in commit messages or headers preserve an active `am` session (`t4254#3/#4`) so `libra am --abort` and `libra am --skip` clean up cleanly.

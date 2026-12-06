@@ -438,7 +438,7 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | 数字统计 | `--numstat` | `--numstat` | `--stat`（组合） |
 | Stat 摘要 | `--stat`（`Bin`、`Unmerged`、`--stat-count=<N>`、`--stat-name-width=<N>`） | `--stat`、`--stat-count`、`--stat-name-width` | `--stat` |
 | 短统计 | `--shortstat`（Git 零项规则；可与 `--dirstat` 组合） | `--shortstat` | N/A |
-| 目录统计 | `-X[<param>,...]` / `--dirstat[=<param>,...]`（`changes`/`lines`/`files`、`noncumulative` 归并、`cumulative`） | `-X` / `--dirstat` | N/A |
+| 目录统计 | `-X[<param>,...]` / `--dirstat[=<param>,...]` / `--dirstat-by-file[=<param>,...]` / `--cumulative`（重复选项从左到右累加 `changes`/`lines`/`files`、`noncumulative`/`cumulative`，支持 `-M` 与 `-C -C`） | `-X` / `--dirstat` / `--dirstat-by-file` / `--cumulative` | N/A |
 | Summary | `--summary` | `--summary` | `--summary` |
 | Raw 元数据 | `--raw`（支持 `-z`） | `--raw`（支持 `-z`） | N/A |
 | 变更过滤 | `--diff-filter=<FILTER>` | `--diff-filter=<FILTER>` | N/A |
@@ -450,7 +450,7 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | 抑制 patch | `-s` / `--no-patch` | `-s` / `--no-patch` | N/A |
 | 退出码 | `--exit-code` | `--exit-code` | N/A |
 | NUL 终止输出 | `-z` / `--null`（raw/name/numstat） | `-z` | N/A |
-| 空白检查 | `--check`（尾随空白 / space-before-tab / 冲突标记 / blank-at-eof） | `--check` | N/A |
+| 空白检查 | `--check` 与 `--ws-error-highlight`（`trailing-space`、`space-before-tab`、`indent-with-non-tab`、`tab-in-indent`、`incomplete-line`/`-incomplete-line` 输出 `<path>:<line>: no newline at the end of file.`、`cr-at-eol`、`blank-at-eof`、冲突标记；`tab-in-indent` 与 `indent-with-non-tab` 冲突退出 128） | `--check` / `core.whitespace` | N/A |
 | 反向 diff | `-R` / `--reverse` | `-R` | N/A |
 | 按文本处理 | `-a` / `--text`（强制二进制文件按内容 diff） | `-a` / `--text` | N/A |
 | Word diff | `--word-diff[=<mode>]` / `--word-diff-regex=<regex>` / `--color-words[=<regex>]`（Rust regex） | `--word-diff` / `--word-diff-regex` / `--color-words` | N/A |
@@ -472,7 +472,7 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | 输出排序 | `-O <orderfile>`、`--rotate-to=<file>`、`--skip-to=<file>`（`diff.orderFile` 暂未实现；rotate/skip 目标缺失返回 `LBR-CLI-002`） | `-O <orderfile>`、`diff.orderFile`、`--rotate-to=<file>`、`--skip-to=<file>` | N/A |
 | 移动行着色 | `--color-moved[=<mode>]` / `--no-color-moved`（plain 语义；块模式以 plain 近似） | `--color-moved[=<mode>]` | N/A |
 | Textconv | `--textconv` / `--no-textconv`（默认开启；Git/Libra attributes 的 `diff=<driver>` + `diff.<driver>.textconv`） | `--textconv` / `--no-textconv` | N/A |
-| Copy 检测 | 不支持 | `-C` / `--find-copies` | N/A |
+| Copy 检测 | `-C[<n>]` / `--find-copies[=<n>]`、`-C -C` / `--find-copies-harder` 与 `diff.renames=copies\|copy`（`-l <n>` / `diff.renameLimit` 对 `-C -C` 降级为仅修改源或跳过穷举并输出 Git 警告）；路径按 `core.quotePath`（默认 `true`）执行 Git C 风格引号转义 | `-C` / `--find-copies` / `--find-copies-harder` | N/A |
 | Three-dot diff | `<A>...<B>`（从 merge base 起） | `<A>...<B>`（merge base） | N/A |
 
 ## 错误处理

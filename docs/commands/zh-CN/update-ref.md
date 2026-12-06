@@ -24,18 +24,14 @@ libra update-ref --stdin [-z] [--no-deref] [--create-reflog] [-m <reason>]
 - **`HEAD`**：
   - attached `HEAD` 默认解引用到当前分支（`refs/heads/<branch>`），仅移动分支 tip 而保持 `HEAD` 为符号引用，在事务内原子执行 `protect`/`archive` 与跨 worktree 检出守卫，并以同一 `-m` 原因同时写入当前分支与当前 worktree 作用域的 `HEAD` 两条 reflog。
   - detached `HEAD` 仅移动当前 worktree 的 `HEAD` 提交并写入作用域化的 `HEAD` reflog，不影响其它 worktree。
-  - `--no-deref HEAD`、stdin `option no-deref` 作用于 `HEAD`、`-d HEAD` / stdin `delete HEAD` 以及 `unborn` HEAD 创建均明确拒绝且零写（`no-deref` / `delete HEAD` / `unborn` rejected，`DEFER-UR-03`）；请改用 [`symbolic-ref`](symbolic-ref.md) 或 [`switch`](switch.md)。
+  - `--no-deref HEAD`、stdin `option no-deref` 作用于 `HEAD`、`-d HEAD` / stdin `delete HEAD` 以及 `unborn` HEAD 创建均已支持（`RBT-02`，关闭 `DEFER-UR-03`）：`--no-deref HEAD <oid>` 直接分离 `HEAD` 而不移动原附着分支，`-d HEAD` / `delete HEAD` 解引用删除当前分支（或在 `--no-deref` 下删除分离 `HEAD`），更新未出生 `HEAD` 会创建其目标分支。
 - **`refs/heads/<branch>`**：本地分支提交 CRUD/CAS，受 `protect`/`archive` 与跨 worktree 检出守卫约束。
 - **`refs/remotes/<remote>/<branch>`**：远端跟踪分支提交 CRUD/CAS（支持位置参数与 `--stdin`），保留含斜杠分支名（如 `refs/remotes/slip-remote/slip/feature`），允许未配置 remote，不施加本地分支策略守卫。
-- **`refs/remotes/<remote>/HEAD`**：direct remote HEAD 的 Detached 提交对象 id CRUD/CAS（支持位置参数与 `--stdin`）。若已存在符号 `Head::Branch` 行，则默认、`--no-deref` 与 `option no-deref` 下的 `update`/`create`/`delete`/`verify` 均被拒绝且零写——符号 remote HEAD 请用 [`symbolic-ref`](symbolic-ref.md) 管理（`DEFER-UR-04`）。数据库读写错误 fail-closed 且零写。
-  - **列表读者边界（`DEFER-UR-06`）**：`rev-parse` 可读取 direct Detached remote HEAD，但 `branch -r`/`-a`、`show-ref` 与 `for-each-ref` 列表当前仅渲染符号 `Head::Branch` arrow（`->`）条目，不列出 Detached remote HEAD（Detached remote HEAD list limitation）。
-- **`refs/tags/<tag>`**（含 `refs/tags/HEAD`）：支持位置参数与 `--stdin` 的 CRUD/CAS，可指向已存在且有效的 commit、annotated tag、tree 或 blob，并原样保留顶层对象 id（`cat-file -t` 保持原类型）。annotated tag 会按严格 header 顺序/语法与有界上限（单 tag `<= 1 MiB`、链累计 `<= 4 MiB`、深度 `<= 64`）校验至非 tag 终叶，拒绝悬空或畸形 tag 对象且零写（`DEFER-UR-07`）。
-
-### 未承接表面（明确延后）
-
-- **伪引用（`DEFER-UR-01`）**：`CHERRY_PICK_HEAD`、`ORIG_HEAD`、`MERGE_HEAD`、`REVERT_HEAD`、`FETCH_HEAD`、`AUTO_MERGE` 等仍为 `WorktreePseudoRefs` 的 scoped projection（而非第二套可写存储），被 `update-ref` 拒绝。
-- **任意命名空间（`DEFER-UR-02`）**：`refs/notes/*`（仍有通用读写/readable 缺口，不由 `update-ref` 写）、`refs/prefetch/*`、`refs/rebase-merge/*`、`refs/bundle/*`、`refs/odd/*` 等均拒绝且零写（位置参数退出 `128`，`--stdin` 退出 `129` / `LBR-CLI-003`）。
-- **stdin `symref-*` 命令（`DEFER-UR-05`）**：`symref-update`、`symref-create`、`symref-delete`、`symref-verify` 仍不受支持并退出 `129`（`symref-update` not supported / `129`），整批零写。
+- **`refs/remotes/<remote>/HEAD`**：同时支持 direct detached remote `HEAD` CRUD/CAS 以及符号 remote `HEAD` 的解引用与 `--no-deref` 读写删（`RBT-02`，关闭 `DEFER-UR-04` 与 `DEFER-UR-06`）；direct detached remote `HEAD` 同步在 `branch -r`/`-a`、`show-ref` 与 `for-each-ref` 中可见。
+- **`refs/tags/<tag>`**（含 `refs/tags/HEAD`）：支持位置参数与 `--stdin` 的 CRUD/CAS，可指向对象库中任意已存在的 commit、annotated tag、tree 或 blob，并原样保留顶层对象 id（`cat-file -t` 保持原类型），涵盖已落盘的悬空或畸形 tag 对象（`RBT-02`，关闭 `DEFER-UR-07`）。
+- **任意 `refs/*` 命名空间（`RBT-02`，关闭 `DEFER-UR-02`）**：支持 `refs/notes/*`（与 notes 存储双向同步）、`refs/prefetch/*`、`refs/bundle/*`、`refs/odd/*` 等自定义命名空间的 argv 与 `--stdin` CRUD/CAS，并由 `for-each-ref` 完整枚举。
+- **可写 worktree 作用域伪引用（`RBT-02`，关闭 `DEFER-UR-01`）**：支持 `ORIG_HEAD`、`CHERRY_PICK_HEAD`、`MERGE_HEAD`、`REVERT_HEAD`、`REBASE_HEAD` 与 `FETCH_HEAD` 的原子 worktree 作用域读写删与 CAS。
+- **stdin `symref-*` 命令与 C 风格引号（`RBT-02`，关闭 `DEFER-UR-05`）**：`--stdin` 支持 `symref-update`、`symref-create`、`symref-delete`、`symref-verify` 以及非 `-z` 模式下的 Git C 风格引号记号解码。
 
 每次成功更新都会为对应 ref 写入 `update-ref` reflog 记录。用于比较并交换的 `<oldvalue>` **绝不会**写入 reflog 消息；只记录真实的前后对象 id。
 
@@ -132,4 +128,4 @@ libra update-ref --create-reflog -m "automated update" HEAD <oid>
 | 原子 `--stdin` 批处理 | `libra update-ref --stdin` | `git update-ref --stdin` |
 | `--create-reflog` | 兼容 no-op（始终写 reflog） | 强制创建 reflog |
 
-#479 `DEFER-04` 已交付项（delivered）：`HEAD`（attached 解引用与 detached CAS）、`refs/tags/*`、`refs/remotes/*`（普通远端分支与 direct Detached remote HEAD）及 `--create-reflog`。仍延后项：伪引用（`CHERRY_PICK_HEAD`、`ORIG_HEAD` scoped projection —— `DEFER-UR-01`）、任意命名空间（`refs/notes/*` —— `DEFER-UR-02`）、`no-deref`/`delete HEAD`/`unborn` HEAD（`DEFER-UR-03`）、经符号 remote HEAD 更新（`DEFER-UR-04`）、`--stdin` `symref-*`（`129` —— `DEFER-UR-05`）、direct remote HEAD 列表渲染（`DEFER-UR-06`）与悬空/畸形 tag 写入（`DEFER-UR-07`）。
+Wave AC（`RBT-02`）已全量关闭 #479 `DEFER-04` 与 `DEFER-UR-01..07`：全面支持可写 worktree 作用域伪引用、任意 `refs/*` 命名空间（含 `refs/notes/*` 同步）、`HEAD` 边界操作（`--no-deref HEAD`、`-d HEAD`、unborn `HEAD`）、符号 remote `HEAD` 解引用与 `--no-deref`、`--stdin` `symref-*` 命令与 C 风格引号、direct detached remote `HEAD` 在 `branch`/`show-ref`/`for-each-ref` 中的可见性，以及对象存在时的畸形/悬空 tag ref 写入。

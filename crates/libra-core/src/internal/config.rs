@@ -2402,6 +2402,29 @@ pub fn parse_git_config_int(value: &str) -> Option<i64> {
     digits.parse::<i64>().ok()?.checked_mul(multiplier)
 }
 
+tokio::task_local! {
+    static USE_STANDALONE_REPO_READER: bool;
+}
+
+fn use_standalone_repo_reader() -> bool {
+    USE_STANDALONE_REPO_READER
+        .try_with(|flag| *flag)
+        .unwrap_or(false)
+}
+
+/// Like [`read_cascaded_config_value_strict`], but opens a fresh standalone
+/// read-only repository connection instead of borrowing the process-wide cached
+/// pool. Use from helper threads spawned inside synchronous callers that may be
+/// invoked from a single-threaded Tokio runtime.
+pub async fn read_cascaded_config_value_strict_standalone(
+    local_target: LocalIdentityTarget<'_>,
+    key: &str,
+) -> Result<Option<String>> {
+    USE_STANDALONE_REPO_READER
+        .scope(true, read_cascaded_config_value_strict(local_target, key))
+        .await
+}
+
 /// Read a Git-compatible default value across all config scopes.
 ///
 /// Unlike [`read_cascaded_config_value`], this helper preserves a present empty
@@ -4063,9 +4086,21 @@ async fn open_scoped_config_reader(
             db_path.display()
         )),
         crate::storage::StorageBackendKind::Sqlite => match role {
-            DatabaseRole::Repository => get_db_conn_instance_for_path(db_path)
-                .await
-                .map_err(Into::into),
+            DatabaseRole::Repository => {
+                if use_standalone_repo_reader() {
+                    schema::open_readonly_connection_for_role(
+                        db_path,
+                        std::time::Duration::from_secs(30),
+                        role,
+                    )
+                    .await
+                    .map_err(Into::into)
+                } else {
+                    get_db_conn_instance_for_path(db_path)
+                        .await
+                        .map_err(Into::into)
+                }
+            }
             DatabaseRole::GlobalConfig | DatabaseRole::SystemConfig => {
                 let conn = schema::open_readonly_connection_for_role(
                     db_path,

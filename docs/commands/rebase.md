@@ -510,3 +510,8 @@ predecessor edge; no Change ID header is injected into the Git commit.
 ## Issue #477 notes
 
 remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`
+
+
+## Symmetric `--onto <rev>...` Context (Wave AC `CSR2-10`)
+
+- `rebase [-i] --onto <rev>... [<upstream>] [<branch>]` resolves the symmetric three-dot merge base in `<branch>` context (when `<branch>` is provided) and fails closed with `"need exactly one merge base"` when zero or multiple merge bases exist.

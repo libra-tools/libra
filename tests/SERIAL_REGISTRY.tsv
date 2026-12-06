@@ -1318,10 +1318,10 @@ test_config_upgrade_channel_config_list_regexp	lane:cwd+env+hash_kind	classifier
 test_config_validation_exit_codes_matrix	lane:cwd	classifier-derived cwd lane for serial test
 test_config_validation_json_envelope	lane:cwd	classifier-derived cwd lane for serial test
 test_fetch_atomic_success_and_metadata	lane:cwd	classifier-derived cwd lane for serial test
+test_fetch_depth_and_unshallow_local_libra	lane:cwd	classifier-derived cwd lane for serial test
 test_fetch_negotiation_tip_have_glob_abbrev_and_missing_ref	lane:cwd	classifier-derived cwd lane for serial test
 test_fetch_set_upstream_invalid_url_and_url_remote	lane:cwd	classifier-derived cwd lane for serial test
 test_fetch_unshallow_combined_with_depth	lane:cwd	classifier-derived cwd lane for serial test
-test_fetch_unshallow_local_libra_fail_closed	lane:cwd	classifier-derived cwd lane for serial test
 test_file_include_not_followed	lane:cwd+env	classifier-derived cwd/env lane for serial test
 test_file_read_matrix	lane:cwd	classifier-derived cwd lane for serial test
 test_get_regexp_reserved_rule_scoped	lane:cwd	classifier-derived cwd lane for serial test

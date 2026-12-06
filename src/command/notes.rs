@@ -261,23 +261,49 @@ pub struct NotesRemovedEntry {
     pub note_hash: String,
 }
 
-/// Bare `libra notes` lists notes. [`execute_safe`] and the census share this
-/// default; a missing subcommand is not a usage error.
-/// Resolve the effective notes ref: explicit `--ref` (normalized) wins, then
-/// `core.notesRef` (local → global → system, case-insensitive), then the
-/// default. A configured value is used verbatim, so every subcommand except
-/// `get-ref` rejects a value outside `refs/notes/` before any I/O.
-async fn resolve_notes_ref(args: &NotesArgs, is_get_ref: bool) -> CliResult<String> {
-    let resolved = if let Some(raw) = &args.ref_ {
-        notes::normalize_notes_ref(raw).map_err(|e| CliError::from(NotesCliError::from(e)))?
-    } else if let Some(env_ref) = std::env::var("GIT_NOTES_REF")
+/// Resolved notes ref target for one invocation.
+enum ResolvedNotesRef {
+    /// Normal validated `refs/notes/*` reference (valid for both reads and writes).
+    Standard(String),
+    /// Read-only tree-ish or reflog notes expression (e.g. `commits^{tree}`,
+    /// `commits@{1}`), permitted only for `show` and `list` (`CSN-14` / `TC-2059`).
+    Treeish(String),
+}
+
+impl ResolvedNotesRef {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Standard(s) | Self::Treeish(s) => s.as_str(),
+        }
+    }
+}
+
+/// Resolve the effective notes ref: explicit `--ref` (expanded per Git's
+/// `expand_notes_ref`) wins, then `GIT_NOTES_REF`, then `core.notesRef`
+/// (local → global → system, case-insensitive), then `refs/notes/commits`.
+async fn resolve_notes_ref(
+    args: &NotesArgs,
+    is_get_ref: bool,
+    allow_treeish: bool,
+) -> CliResult<ResolvedNotesRef> {
+    if let Some(raw) = &args.ref_ {
+        if allow_treeish && notes::is_treeish_or_reflog_notes_spec(raw) {
+            return Ok(ResolvedNotesRef::Treeish(raw.clone()));
+        }
+        let expanded =
+            notes::normalize_notes_ref(raw).map_err(|e| CliError::from(NotesCliError::from(e)))?;
+        if !is_get_ref {
+            notes::validate_notes_ref(&expanded)
+                .map_err(|e| CliError::from(NotesCliError::from(e)))?;
+        }
+        return Ok(ResolvedNotesRef::Standard(expanded));
+    }
+
+    let raw = if let Some(env_ref) = std::env::var("GIT_NOTES_REF")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
     {
-        // Git precedence: `--ref` > `GIT_NOTES_REF` > `core.notesRef`. The env
-        // value is used verbatim (get-ref echoes it; other subcommands reject a
-        // value outside refs/notes/).
         env_ref
     } else {
         let configured = crate::internal::config::read_cascaded_config_value_strict(
@@ -294,10 +320,20 @@ async fn resolve_notes_ref(args: &NotesArgs, is_get_ref: bool) -> CliResult<Stri
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_NOTES_REF.to_string())
     };
-    if !is_get_ref {
-        notes::validate_notes_ref(&resolved).map_err(|e| CliError::from(NotesCliError::from(e)))?;
+
+    if is_get_ref {
+        return Ok(ResolvedNotesRef::Standard(raw));
     }
-    Ok(resolved)
+    if notes::validate_notes_ref(&raw).is_ok() {
+        return Ok(ResolvedNotesRef::Standard(raw));
+    }
+    if allow_treeish
+        && (raw.contains("^{") || raw.contains("@{") || raw.contains('~') || raw.contains('^'))
+    {
+        return Ok(ResolvedNotesRef::Treeish(raw));
+    }
+    notes::validate_notes_ref(&raw).map_err(|e| CliError::from(NotesCliError::from(e)))?;
+    Ok(ResolvedNotesRef::Standard(raw))
 }
 
 /// Reject mixed `notes merge` control forms and arguments (`LBR-CLI-002`).
@@ -378,7 +414,12 @@ pub async fn execute_safe(
     argv: &[String],
 ) -> CliResult<()> {
     let is_get_ref = matches!(args.subcommand, Some(NotesSubcommand::GetRef));
-    let notes_ref = &resolve_notes_ref(&args, is_get_ref).await?;
+    let allow_treeish = matches!(
+        args.subcommand,
+        None | Some(NotesSubcommand::Show { .. } | NotesSubcommand::List { .. })
+    );
+    let resolved_ref = resolve_notes_ref(&args, is_get_ref, allow_treeish).await?;
+    let notes_ref = resolved_ref.as_str();
     let subcommand = args.subcommand.unwrap_or_else(default_notes_subcommand);
 
     match subcommand {
@@ -391,12 +432,8 @@ pub async fn execute_safe(
             force,
         } => {
             let target = object.as_deref().unwrap_or("HEAD");
-            // Without `-m`/`-F`, compose the note in an editor. Like Git, the
-            // existing note (if any) pre-fills the buffer; if one exists and `-f`
-            // was not given, abort early (before opening the editor) just as the
-            // `-m` path would.
-            let content = if note_content_parts_present(argv) {
-                build_note_content(argv).await?
+            let content_bytes = if note_content_parts_present(argv) {
+                build_note_content_bytes(argv).await?
             } else {
                 let initial = match notes::show(notes_ref, Some(target)).await {
                     Ok((_, object, note)) => {
@@ -412,9 +449,11 @@ pub async fn execute_safe(
                     Err(notes::NotesError::NotFound { .. }) => String::new(),
                     Err(err) => return Err(NotesCliError::from(err).into()),
                 };
-                compose_note_via_editor(&initial, target).await?
+                compose_note_via_editor(&initial, target)
+                    .await?
+                    .into_bytes()
             };
-            let result = notes::add(notes_ref, target, &content, force)
+            let result = notes::add_bytes(notes_ref, target, &content_bytes, force)
                 .await
                 .map_err(NotesCliError::from)?;
             let out = NotesOutput::Add {
@@ -432,23 +471,28 @@ pub async fn execute_safe(
             reedit_message: _,
         } => {
             let target = object.as_deref().unwrap_or("HEAD");
-            // Without `-m`/`-F`, compose the appended text in an editor.
-            let new_content = if note_content_parts_present(argv) {
-                build_note_content(argv).await?
+            let new_bytes = if note_content_parts_present(argv) {
+                build_note_content_bytes(argv).await?
             } else {
-                compose_note_via_editor("", target).await?
+                compose_note_via_editor("", target).await?.into_bytes()
             };
-            // Concatenate after the existing note (separated by a blank line),
-            // or create a fresh note when the object has none — matching Git.
-            let content = match notes::show(notes_ref, Some(target)).await {
-                Ok((_, _, existing)) if !existing.trim().is_empty() => {
-                    format!("{}\n\n{}", existing.trim_end_matches('\n'), new_content)
+            let content_bytes = match notes::show_bytes(notes_ref, Some(target)).await {
+                Ok((_, _, existing))
+                    if !existing.is_empty()
+                        && !existing.iter().all(|b| b.is_ascii_whitespace()) =>
+                {
+                    let mut combined = existing;
+                    while combined.last() == Some(&b'\n') {
+                        combined.pop();
+                    }
+                    combined.extend_from_slice(b"\n\n");
+                    combined.extend_from_slice(&new_bytes);
+                    combined
                 }
-                Ok(_) | Err(notes::NotesError::NotFound { .. }) => new_content,
+                Ok(_) | Err(notes::NotesError::NotFound { .. }) => new_bytes,
                 Err(err) => return Err(NotesCliError::from(err).into()),
             };
-            // `force` overwrites the ref with the concatenated note.
-            let result = notes::add(notes_ref, target, &content, true)
+            let result = notes::add_bytes(notes_ref, target, &content_bytes, true)
                 .await
                 .map_err(NotesCliError::from)?;
             let out = NotesOutput::Append {
@@ -463,21 +507,20 @@ pub async fn execute_safe(
             message: _,
             file: _,
         } => {
-            // `edit` sets (replaces) the note unconditionally, creating it if
-            // absent — distinct from `add`, which fails when one exists. Without
-            // `-m`/`-F`, open an editor pre-filled with the existing note.
             let target = object.as_deref().unwrap_or("HEAD");
-            let content = if note_content_parts_present(argv) {
-                build_note_content(argv).await?
+            let content_bytes = if note_content_parts_present(argv) {
+                build_note_content_bytes(argv).await?
             } else {
                 let existing = match notes::show(notes_ref, Some(target)).await {
                     Ok((_, _, note)) => note,
                     Err(notes::NotesError::NotFound { .. }) => String::new(),
                     Err(err) => return Err(NotesCliError::from(err).into()),
                 };
-                compose_note_via_editor(&existing, target).await?
+                compose_note_via_editor(&existing, target)
+                    .await?
+                    .into_bytes()
             };
-            let result = notes::add(notes_ref, target, &content, true)
+            let result = notes::add_bytes(notes_ref, target, &content_bytes, true)
                 .await
                 .map_err(NotesCliError::from)?;
             let out = NotesOutput::Edit {
@@ -492,13 +535,10 @@ pub async fn execute_safe(
             to_object,
             force,
         } => {
-            // Read the source note (errors if the source object has none),
-            // then write it onto the target (`force` overwrites an existing
-            // target note) — matching `git notes copy`.
-            let (_, _, text) = notes::show(notes_ref, Some(&from_object))
+            let (_, _, raw_bytes) = notes::show_bytes(notes_ref, Some(&from_object))
                 .await
                 .map_err(NotesCliError::from)?;
-            let result = notes::add(notes_ref, &to_object, &text, force)
+            let result = notes::add_bytes(notes_ref, &to_object, &raw_bytes, force)
                 .await
                 .map_err(NotesCliError::from)?;
             let out = NotesOutput::Copy {
@@ -510,9 +550,13 @@ pub async fn execute_safe(
             render_output(&out, output)?;
         }
         NotesSubcommand::List { object } => {
-            let entries = notes::list(notes_ref, object.as_deref())
-                .await
-                .map_err(NotesCliError::from)?;
+            let entries = match &resolved_ref {
+                ResolvedNotesRef::Standard(r) => notes::list(r, object.as_deref()).await,
+                ResolvedNotesRef::Treeish(spec) => {
+                    notes::list_from_treeish(spec, object.as_deref()).await
+                }
+            }
+            .map_err(NotesCliError::from)?;
             let out = NotesOutput::List {
                 notes_ref: notes_ref.to_string(),
                 notes: entries
@@ -527,16 +571,29 @@ pub async fn execute_safe(
             render_output(&out, output)?;
         }
         NotesSubcommand::Show { object } => {
-            let (obj_hash, note_hash, text) = notes::show(notes_ref, object.as_deref())
-                .await
-                .map_err(NotesCliError::from)?;
-            let out = NotesOutput::Show {
-                notes_ref: notes_ref.to_string(),
-                object: obj_hash,
-                note_hash,
-                text,
-            };
-            render_output(&out, output)?;
+            let (obj_hash, note_hash, raw_bytes) = match &resolved_ref {
+                ResolvedNotesRef::Standard(r) => notes::show_bytes(r, object.as_deref()).await,
+                ResolvedNotesRef::Treeish(spec) => {
+                    notes::show_bytes_from_treeish(spec, object.as_deref()).await
+                }
+            }
+            .map_err(NotesCliError::from)?;
+            if output.is_json() {
+                let out = NotesOutput::Show {
+                    notes_ref: notes_ref.to_string(),
+                    object: obj_hash,
+                    note_hash,
+                    text: String::from_utf8_lossy(&raw_bytes).into_owned(),
+                };
+                render_output(&out, output)?;
+            } else if !output.quiet {
+                use std::io::Write;
+                let mut stdout = std::io::stdout().lock();
+                stdout
+                    .write_all(&raw_bytes)
+                    .and_then(|()| stdout.flush())
+                    .map_err(|e| CliError::io(format!("failed to write note output: {e}")))?;
+            }
         }
         NotesSubcommand::Remove { objects } => {
             let to_remove = if objects.is_empty() {
@@ -705,7 +762,7 @@ fn ordered_content_parts(argv: &[String]) -> Vec<ContentPart> {
     parts
 }
 
-async fn reused_blob_text(object: &str) -> CliResult<String> {
+async fn reused_blob_bytes(object: &str) -> CliResult<Vec<u8>> {
     let hash = crate::utils::util::resolve_object_spec_typed(object)
         .await
         .map_err(|error| {
@@ -717,28 +774,37 @@ async fn reused_blob_text(object: &str) -> CliResult<String> {
             CliError::fatal(format!("failed to load object '{object}': {error}"))
                 .with_stable_code(StableErrorCode::RepoCorrupt)
         })?;
-    Ok(String::from_utf8_lossy(&blob.data).into_owned())
+    Ok(blob.data)
 }
 
-async fn build_note_content(argv: &[String]) -> CliResult<String> {
-    let ordered = ordered_content_parts(argv);
+async fn build_note_content_bytes(argv: &[String]) -> CliResult<Vec<u8>> {
+    use std::io::Read;
 
-    let mut parts: Vec<String> = Vec::new();
+    let ordered = ordered_content_parts(argv);
+    let mut parts: Vec<Vec<u8>> = Vec::new();
 
     for part in &ordered {
         match part {
-            ContentPart::Message(msg) => parts.push(msg.clone()),
-            ContentPart::Reuse(object) => parts.push(reused_blob_text(object).await?),
+            ContentPart::Message(msg) => parts.push(msg.as_bytes().to_vec()),
+            ContentPart::Reuse(object) => parts.push(reused_blob_bytes(object).await?),
             ContentPart::Reedit(object) => {
-                let initial = reused_blob_text(object).await?;
-                parts.push(compose_note_via_editor(&initial, object).await?);
+                let raw = reused_blob_bytes(object).await?;
+                let initial = String::from_utf8_lossy(&raw);
+                parts.push(
+                    compose_note_via_editor(&initial, object)
+                        .await?
+                        .into_bytes(),
+                );
             }
             ContentPart::File(file_path) => {
                 let data = if file_path == "-" {
-                    std::io::read_to_string(std::io::stdin())
-                        .map_err(|e| CliError::io(format!("failed to read stdin: {e}")))?
+                    let mut buf = Vec::new();
+                    std::io::stdin()
+                        .read_to_end(&mut buf)
+                        .map_err(|e| CliError::io(format!("failed to read stdin: {e}")))?;
+                    buf
                 } else {
-                    std::fs::read_to_string(file_path)
+                    std::fs::read(file_path)
                         .map_err(|e| CliError::io(format!("failed to read '{file_path}': {e}")))?
                 };
                 parts.push(data);
@@ -753,8 +819,15 @@ async fn build_note_content(argv: &[String]) -> CliResult<String> {
         );
     }
 
-    let content = parts.join("\n\n");
-    if content.trim().is_empty() {
+    let mut content: Vec<u8> = Vec::new();
+    for (idx, part) in parts.into_iter().enumerate() {
+        if idx > 0 {
+            content.extend_from_slice(b"\n\n");
+        }
+        content.extend_from_slice(&part);
+    }
+
+    if content.is_empty() || content.iter().all(|b| b.is_ascii_whitespace()) {
         return Err(CliError::command_usage(
             "empty note content is not allowed. Provide non-empty text with '-m' or a non-empty file with '-F'.",
         )

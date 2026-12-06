@@ -169,6 +169,13 @@ impl WorktreePseudoRefs {
     /// `--continue` that treats an unreadable sequence as "nothing in
     /// progress" would start a second one over the first.
     pub async fn resolve(&self, which: PseudoRef) -> Result<Option<ResolvedPseudoRef>, String> {
+        if let Some(oid) = read_explicit_pseudo_ref_for_scope(&self.scope, which).await? {
+            return Ok(Some(ResolvedPseudoRef {
+                name: which.name(),
+                oid,
+                source: "pseudo_reference",
+            }));
+        }
         match which {
             PseudoRef::OrigHead => self.orig_head().await,
             PseudoRef::MergeHead => Ok(self.merge_head()?),
@@ -209,11 +216,17 @@ impl WorktreePseudoRefs {
         // it is the only answer that cannot mislead a `--continue`.
         let mut found: Vec<ResolvedPseudoRef> = Vec::new();
         if let Some(state) = crate::internal::sequencer::load_for_scope(&self.scope).await? {
-            found.push(ResolvedPseudoRef {
-                name: PseudoRef::OrigHead.name(),
-                oid: state.head_orig,
-                source: "sequence_state",
-            });
+            let trimmed = state.head_orig.trim();
+            // SAA-06: an unborn-start sequence encodes `head_orig = None` as
+            // an all-zero OID; suppress it so `ORIG_HEAD` never projects a
+            // synthetic null object id.
+            if !trimmed.is_empty() && !trimmed.bytes().all(|b| b == b'0') {
+                found.push(ResolvedPseudoRef {
+                    name: PseudoRef::OrigHead.name(),
+                    oid: state.head_orig,
+                    source: "sequence_state",
+                });
+            }
         }
         if let Some(oid) = read_rebase_row_for_scope(&self.scope)
             .await?
@@ -520,6 +533,47 @@ fn read_revert_state_for_pseudo_refs(
     let state: PseudoRefRevertState = serde_json::from_str(&data)
         .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
     Ok(Some((state.orig_head, state.reverted_commit)))
+}
+
+async fn read_explicit_pseudo_ref_for_scope(
+    scope: &WorktreeScope,
+    which: PseudoRef,
+) -> Result<Option<String>, String> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|e| e.to_string())? {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|e| format!("failed to open git store: {e}"))?;
+            store
+                .get_pseudo_ref(which.name(), scope.worktree_id())
+                .await
+                .map_err(|e| format!("failed to load pseudo_reference: {e}"))
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::sequencer::request_db_checked().await?;
+            let stmt = Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT target_oid FROM pseudo_reference WHERE name = ? AND COALESCE(worktree_id, '') = ? LIMIT 1;",
+                [which.name().into(), scope.storage_key().into()],
+            );
+            let row = match db.query_one_raw(stmt).await {
+                Ok(row) => row,
+                Err(err) if err.to_string().contains("no such table: pseudo_reference") => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(format!("failed to load pseudo_reference: {err}")),
+            };
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let target_oid: String = row
+                .try_get_by_index(0)
+                .map_err(|e| format!("failed to read pseudo_reference target_oid: {e}"))?;
+            Ok(Some(target_oid))
+        }
+    }
 }
 
 async fn read_rebase_row_for_scope(

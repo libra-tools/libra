@@ -60,3 +60,10 @@ libra diff main...feature
 | 祖先测试 | `libra merge-base --is-ancestor a b` | `git merge-base --is-ancestor a b` |
 
 `--octopus` 支持多个提交且可与 `--all` 组合；`--independent` 保留不被其它给定提交到达的 tip；`--fork-point <ref> [<commit>]` 按 `<ref>` reflog 查找 fork point（`<commit>` 默认 `HEAD`）。三模式彼此互斥、与 `--is-ancestor` 互斥。`merge`、`rebase`、`am` 与 `diff A...B` 均经该共享 LCA 计算；只剩 `log A...B` 仍有自己的可达集实现，其迁移是已记录的后续项。
+
+
+## 多提交与选项对齐（Wave AC `CSR2-10`）
+
+- 支持 `-a` / `--all` 与 3 个及以上提交的 `merge-base <commit1> <commit2> <commit3>...`（求首个提交与其余提交集合的最佳共同祖先）。
+- `--is-ancestor` 严格校验 2 参元数与 Git 退出码（`0` 是祖先、`1` 非祖先、`128` 参数/修订错误）。
+- 单参数 `--fork-point <ref>` 自动以 `HEAD` 作为 `<commit>`。

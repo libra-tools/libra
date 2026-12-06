@@ -7,7 +7,7 @@
 //! semantics across [`SqliteGitStore`] and [`RedbGitStore`].
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
 };
 
@@ -533,10 +533,21 @@ pub enum UpdateRefBatchTarget {
     Tag { name: String },
     /// Worktree-scoped `HEAD` (dereferences attached branch or updates detached HEAD).
     Head,
+    /// Arbitrary `refs/*` namespace outside `refs/heads/*`, `refs/tags/*`, and
+    /// `refs/remotes/*` (e.g. `refs/odd/*`, `refs/pull/42/head`, `refs/notes/*`,
+    /// `refs/replace/*`, `refs/prefetch/*`, `refs/rebase-merge/*`, `refs/bundle/*`).
+    Generic { name: String },
+    /// Worktree-scoped writable pseudo-ref (`ORIG_HEAD`, `CHERRY_PICK_HEAD`,
+    /// `MERGE_HEAD`, `REVERT_HEAD`, `REBASE_HEAD`, `FETCH_HEAD`, `AUTO_MERGE`,
+    /// `MERGE_AUTOSTASH`).
+    PseudoRef { name: String },
+    /// Worktree-scoped root-level symbolic reference (e.g. `DANGLING_HEAD`),
+    /// valid for `symref-*` commands.
+    RootSymref { name: String },
 }
 
 impl UpdateRefBatchTarget {
-    /// Canonical full ref name (`HEAD`, `refs/heads/*`, `refs/remotes/*`, or `refs/tags/*`).
+    /// Canonical full ref name (`HEAD`, `refs/*`, or worktree root/pseudo-ref).
     #[must_use]
     pub fn full_ref_name(&self) -> String {
         match self {
@@ -545,6 +556,9 @@ impl UpdateRefBatchTarget {
             Self::RemoteBranch { remote, name } => format!("refs/remotes/{remote}/{name}"),
             Self::Tag { name } => format!("refs/tags/{name}"),
             Self::Head => REFLOG_HEAD_REF_NAME.to_string(),
+            Self::Generic { name } | Self::PseudoRef { name } | Self::RootSymref { name } => {
+                name.clone()
+            }
         }
     }
 }
@@ -556,6 +570,17 @@ pub enum UpdateRefExpected {
     MustNotExist,
     /// The ref must currently point to this exact OID.
     Exact(String),
+}
+
+/// Expected prior value for an atomic `symref-*` compare-and-swap check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateRefSymrefExpected {
+    /// The ref must not currently exist (neither symbolic nor direct).
+    MustNotExist,
+    /// The ref must currently be a symbolic ref pointing to this exact target refname.
+    Symref(String),
+    /// The ref must currently be a direct ref pointing to this exact OID.
+    Oid(String),
 }
 
 /// Operation executed for one target inside an atomic `update-ref` batch.
@@ -572,6 +597,41 @@ pub enum UpdateRefBatchOp {
     Delete { expected: Option<UpdateRefExpected> },
     /// Read-only verification (`None` => must exist; `Some(exp)` => must match `exp`).
     Verify { expected: Option<UpdateRefExpected> },
+    /// Create a symbolic ref pointing to `new_target` only if it does not already exist.
+    SymrefCreate { new_target: String },
+    /// Update/create a symbolic ref pointing to `new_target`, optionally verifying `expected`.
+    SymrefUpdate {
+        new_target: String,
+        expected: Option<UpdateRefSymrefExpected>,
+    },
+    /// Delete a symbolic ref, optionally verifying `expected`.
+    SymrefDelete {
+        expected: Option<UpdateRefSymrefExpected>,
+    },
+    /// Read-only verification of a symbolic ref (`None` => must not exist; `Some(exp)` => must match `exp`).
+    SymrefVerify {
+        expected: Option<UpdateRefSymrefExpected>,
+    },
+}
+
+impl UpdateRefBatchOp {
+    /// Returns `true` for `symref-create`, `symref-update`, `symref-delete`, and `symref-verify`.
+    #[must_use]
+    pub const fn is_symref(&self) -> bool {
+        matches!(
+            self,
+            Self::SymrefCreate { .. }
+                | Self::SymrefUpdate { .. }
+                | Self::SymrefDelete { .. }
+                | Self::SymrefVerify { .. }
+        )
+    }
+
+    /// Returns `true` for read-only verification commands (`verify` and `symref-verify`).
+    #[must_use]
+    pub const fn is_verify(&self) -> bool {
+        matches!(self, Self::Verify { .. } | Self::SymrefVerify { .. })
+    }
 }
 
 /// One command inside [`UpdateRefBatchRequest`].
@@ -581,6 +641,8 @@ pub struct UpdateRefBatchCommand {
     pub target: UpdateRefBatchTarget,
     /// Operation to execute.
     pub op: UpdateRefBatchOp,
+    /// When `true`, do not dereference symbolic refs (`--no-deref` / `option no-deref`).
+    pub no_deref: bool,
 }
 
 /// Reflog identity and message metadata applied to mutating commands in
@@ -601,6 +663,52 @@ pub struct UpdateRefLogMeta {
     pub message: String,
 }
 
+/// Single `notes` table mutation applied atomically inside
+/// [`GitStore::apply_update_ref_batch_atomic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateRefNoteOp {
+    /// Insert or replace `(notes_ref, object) -> blob` unconditionally (`notes add -f`).
+    Upsert { object: String, blob: String },
+    /// Insert `(notes_ref, object) -> blob` only when absent (`notes add` without `-f`, `notes merge`).
+    InsertIfAbsent { object: String, blob: String },
+    /// Update `(notes_ref, object)` to `new_blob` only when current blob matches `expected_blob`.
+    UpdateIfMatches {
+        object: String,
+        expected_blob: String,
+        new_blob: String,
+    },
+    /// Delete `(notes_ref, object)` only when current blob matches `expected_blob`.
+    DeleteIfMatches {
+        object: String,
+        expected_blob: String,
+    },
+    /// Delete `(notes_ref, object)` unconditionally if present.
+    Delete { object: String },
+}
+
+/// Declarative `notes` table synchronization applied inside the SAME database
+/// write transaction as [`GitStore::apply_update_ref_batch_atomic`] so
+/// `refs/notes/*` ref updates, reflogs, and `notes` table rows commit or roll
+/// back together with zero post-commit drift window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateRefNotesSync {
+    /// Replace all `notes` rows for `notes_ref` with `entries` (`object -> blob`).
+    /// Used by `update-ref refs/notes/*`.
+    ReplaceAll {
+        notes_ref: String,
+        entries: BTreeMap<String, String>,
+    },
+    /// Apply compare-and-swap note row mutations for `notes_ref` atomically
+    /// alongside the materialized `refs/notes/*` ref commit.
+    CasBatch {
+        notes_ref: String,
+        ops: Vec<UpdateRefNoteOp>,
+        /// When `true` (used by `notes prune`), a `DeleteIfMatches` whose row
+        /// changed concurrently is skipped instead of aborting the batch.
+        best_effort_deletes: bool,
+    },
+}
+
 /// Request payload for an atomic single-transaction `update-ref` execution
 /// (both single argv updates and multi-command `--stdin` batches).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -613,6 +721,9 @@ pub struct UpdateRefBatchRequest {
     pub reflog_meta: UpdateRefLogMeta,
     /// Ordered list of commands to validate and apply atomically.
     pub commands: Vec<UpdateRefBatchCommand>,
+    /// Optional same-transaction `notes` table sync mutations applied atomically
+    /// with `commands` before committing.
+    pub notes_sync: Vec<UpdateRefNotesSync>,
 }
 
 /// Per-command outcome returned in command order on successful commit.
@@ -668,6 +779,11 @@ pub enum UpdateRefBatchRejection {
     NamespaceConflict {
         ref_name: String,
         conflicting: String,
+    },
+    NotesConflict {
+        notes_ref: String,
+        object: String,
+        actual_blob: Option<String>,
     },
     Storage(String),
 }
@@ -1218,6 +1334,20 @@ pub(crate) fn validate_update_ref_batch_commands(
                 validate_non_empty_identifier(name, "tag name")?;
             }
             UpdateRefBatchTarget::Head => {}
+            UpdateRefBatchTarget::Generic { name } => {
+                validate_non_empty_identifier(name, "generic ref name")?;
+                if !name.starts_with("refs/") {
+                    return Err(StorageBackendError::BackendInternal {
+                        detail: format!("generic ref name '{name}' must start with 'refs/'"),
+                    });
+                }
+            }
+            UpdateRefBatchTarget::PseudoRef { name } => {
+                validate_non_empty_identifier(name, "pseudo-ref name")?;
+            }
+            UpdateRefBatchTarget::RootSymref { name } => {
+                validate_non_empty_identifier(name, "root symref name")?;
+            }
         }
         match &cmd.op {
             UpdateRefBatchOp::Update { new_oid, expected } => {
@@ -1232,6 +1362,82 @@ pub(crate) fn validate_update_ref_batch_commands(
             UpdateRefBatchOp::Delete { expected } | UpdateRefBatchOp::Verify { expected } => {
                 if let Some(UpdateRefExpected::Exact(old_oid)) = expected {
                     validate_non_empty_identifier(old_oid, "expected ref commit OID")?;
+                }
+            }
+            UpdateRefBatchOp::SymrefCreate { new_target } => {
+                validate_non_empty_identifier(new_target, "symbolic ref target")?;
+            }
+            UpdateRefBatchOp::SymrefUpdate {
+                new_target,
+                expected,
+            } => {
+                validate_non_empty_identifier(new_target, "symbolic ref target")?;
+                match expected {
+                    Some(UpdateRefSymrefExpected::Symref(old_target)) => {
+                        validate_non_empty_identifier(old_target, "expected symbolic ref target")?;
+                    }
+                    Some(UpdateRefSymrefExpected::Oid(old_oid)) => {
+                        validate_non_empty_identifier(old_oid, "expected ref commit OID")?;
+                    }
+                    Some(UpdateRefSymrefExpected::MustNotExist) | None => {}
+                }
+            }
+            UpdateRefBatchOp::SymrefDelete { expected }
+            | UpdateRefBatchOp::SymrefVerify { expected } => match expected {
+                Some(UpdateRefSymrefExpected::Symref(old_target)) => {
+                    validate_non_empty_identifier(old_target, "expected symbolic ref target")?;
+                }
+                Some(UpdateRefSymrefExpected::Oid(old_oid)) => {
+                    validate_non_empty_identifier(old_oid, "expected ref commit OID")?;
+                }
+                Some(UpdateRefSymrefExpected::MustNotExist) | None => {}
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Validate declarative same-transaction `notes_sync` entries carried by an
+/// [`UpdateRefBatchRequest`] before opening a database write transaction.
+pub(crate) fn validate_update_ref_notes_sync(syncs: &[UpdateRefNotesSync]) -> StorageResult<()> {
+    for sync in syncs {
+        match sync {
+            UpdateRefNotesSync::ReplaceAll { notes_ref, entries } => {
+                validate_notes_ref(notes_ref)?;
+                for (obj, blob) in entries {
+                    validate_non_empty_identifier(obj, "note object OID")?;
+                    validate_non_empty_identifier(blob, "note blob OID")?;
+                }
+            }
+            UpdateRefNotesSync::CasBatch { notes_ref, ops, .. } => {
+                validate_notes_ref(notes_ref)?;
+                for op in ops {
+                    match op {
+                        UpdateRefNoteOp::Upsert { object, blob }
+                        | UpdateRefNoteOp::InsertIfAbsent { object, blob } => {
+                            validate_non_empty_identifier(object, "note object OID")?;
+                            validate_non_empty_identifier(blob, "note blob OID")?;
+                        }
+                        UpdateRefNoteOp::UpdateIfMatches {
+                            object,
+                            expected_blob,
+                            new_blob,
+                        } => {
+                            validate_non_empty_identifier(object, "note object OID")?;
+                            validate_non_empty_identifier(expected_blob, "expected note blob OID")?;
+                            validate_non_empty_identifier(new_blob, "new note blob OID")?;
+                        }
+                        UpdateRefNoteOp::DeleteIfMatches {
+                            object,
+                            expected_blob,
+                        } => {
+                            validate_non_empty_identifier(object, "note object OID")?;
+                            validate_non_empty_identifier(expected_blob, "expected note blob OID")?;
+                        }
+                        UpdateRefNoteOp::Delete { object } => {
+                            validate_non_empty_identifier(object, "note object OID")?;
+                        }
+                    }
                 }
             }
         }
@@ -1341,6 +1547,9 @@ enum BatchCanonicalRef {
     RemoteHead(String),
     RemoteBranch(String, String),
     Tag(String),
+    Generic(String),
+    PseudoRef(String),
+    RootSymref(String),
 }
 
 impl BatchCanonicalRef {
@@ -1351,41 +1560,276 @@ impl BatchCanonicalRef {
             Self::RemoteHead(remote) => format!("refs/remotes/{remote}/HEAD"),
             Self::RemoteBranch(remote, name) => format!("refs/remotes/{remote}/{name}"),
             Self::Tag(name) => format!("refs/tags/{name}"),
+            Self::Generic(name) | Self::PseudoRef(name) | Self::RootSymref(name) => name.clone(),
         }
     }
 }
 
+/// Maximum symbolic-ref dereference depth inside an atomic `update-ref` batch.
+pub(crate) const MAX_BATCH_SYMREF_DEPTH: usize = 32;
+
+/// Observed live state of one ref inside an atomic `update-ref` batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BatchRefState {
+    Absent,
+    Direct(String),
+    Symbolic(String),
+}
+
+/// Convert a stored `LocalHead` symbolic target (`"main"` or `"refs/foo"`) to
+/// its full canonical ref name (`"refs/heads/main"` or `"refs/foo"`).
+pub(crate) fn head_symbolic_display_target(stored: &str) -> String {
+    if stored.starts_with("refs/") {
+        stored.to_string()
+    } else {
+        format!("refs/heads/{stored}")
+    }
+}
+
+/// Convert a full canonical target (`"refs/heads/main"` or `"refs/foo"`) to
+/// the stored `LocalHead` representation (`"main"` or `"refs/foo"`).
+pub(crate) fn head_symbolic_stored_target(full_target: &str) -> String {
+    full_target
+        .strip_prefix("refs/heads/")
+        .unwrap_or(full_target)
+        .to_string()
+}
+
+/// Convert a stored `RemoteHead` symbolic target to its full canonical ref name.
+pub(crate) fn remote_head_symbolic_display_target(remote: &str, stored: &str) -> String {
+    if stored.starts_with("refs/") {
+        stored.to_string()
+    } else {
+        format!("refs/remotes/{remote}/{stored}")
+    }
+}
+
+/// Convert a full canonical target to the stored `RemoteHead` representation.
+pub(crate) fn remote_head_symbolic_stored_target(remote: &str, full_target: &str) -> String {
+    let prefix = format!("refs/remotes/{remote}/");
+    full_target
+        .strip_prefix(&prefix)
+        .unwrap_or(full_target)
+        .to_string()
+}
+
+/// Parse a canonical full ref name (e.g. from a symbolic target) into an
+/// [`UpdateRefBatchTarget`] for dereferencing.
+pub(crate) fn update_ref_target_from_full_ref(full_ref: &str) -> Option<UpdateRefBatchTarget> {
+    if full_ref == REFLOG_HEAD_REF_NAME {
+        return Some(UpdateRefBatchTarget::Head);
+    }
+    if let Some(name) = full_ref.strip_prefix("refs/heads/") {
+        if !name.is_empty() {
+            return Some(UpdateRefBatchTarget::LocalBranch {
+                name: name.to_string(),
+            });
+        }
+        return None;
+    }
+    if let Some(rest) = full_ref.strip_prefix("refs/remotes/") {
+        let (remote, tail) = rest.split_once('/')?;
+        if remote.is_empty() || tail.is_empty() {
+            return None;
+        }
+        if tail == REFLOG_HEAD_REF_NAME {
+            return Some(UpdateRefBatchTarget::RemoteHead {
+                remote: remote.to_string(),
+            });
+        }
+        return Some(UpdateRefBatchTarget::RemoteBranch {
+            remote: remote.to_string(),
+            name: tail.to_string(),
+        });
+    }
+    if let Some(name) = full_ref.strip_prefix("refs/tags/") {
+        if !name.is_empty() {
+            return Some(UpdateRefBatchTarget::Tag {
+                name: name.to_string(),
+            });
+        }
+        return None;
+    }
+    if full_ref.starts_with("refs/") && full_ref.len() > "refs/".len() {
+        return Some(UpdateRefBatchTarget::Generic {
+            name: full_ref.to_string(),
+        });
+    }
+    None
+}
+
+/// Verify an optional [`UpdateRefSymrefExpected`] precondition against a live
+/// [`BatchRefState`].
+pub(crate) fn update_ref_check_symref_expected(
+    full_ref: &str,
+    expected: Option<&UpdateRefSymrefExpected>,
+    current: &BatchRefState,
+    hash_kind: HashKind,
+) -> Result<(), UpdateRefBatchRejection> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    match (expected, current) {
+        (UpdateRefSymrefExpected::MustNotExist, BatchRefState::Absent) => Ok(()),
+        (UpdateRefSymrefExpected::MustNotExist, BatchRefState::Direct(actual)) => {
+            Err(UpdateRefBatchRejection::MustNotExist {
+                ref_name: full_ref.to_string(),
+                actual: actual.clone(),
+            })
+        }
+        (UpdateRefSymrefExpected::MustNotExist, BatchRefState::Symbolic(actual)) => {
+            Err(UpdateRefBatchRejection::MustNotExist {
+                ref_name: full_ref.to_string(),
+                actual: format!("ref:{actual}"),
+            })
+        }
+        (UpdateRefSymrefExpected::Symref(want), BatchRefState::Symbolic(actual))
+            if actual == want =>
+        {
+            Ok(())
+        }
+        (UpdateRefSymrefExpected::Symref(want), BatchRefState::Symbolic(actual)) => {
+            Err(UpdateRefBatchRejection::Storage(format!(
+                "cannot lock ref '{full_ref}': is at ref:{actual} but expected ref:{want}"
+            )))
+        }
+        (UpdateRefSymrefExpected::Symref(want), BatchRefState::Direct(_)) => {
+            Err(UpdateRefBatchRejection::Storage(format!(
+                "cannot lock ref '{full_ref}': expected symref with target '{want}': but is a regular ref"
+            )))
+        }
+        (UpdateRefSymrefExpected::Symref(want), BatchRefState::Absent) => {
+            Err(UpdateRefBatchRejection::Storage(format!(
+                "cannot lock ref '{full_ref}': unable to resolve reference '{full_ref}': expected symref '{want}'"
+            )))
+        }
+        (UpdateRefSymrefExpected::Oid(want), BatchRefState::Direct(actual)) if actual == want => {
+            Ok(())
+        }
+        (UpdateRefSymrefExpected::Oid(want), BatchRefState::Direct(actual)) => {
+            Err(UpdateRefBatchRejection::CasMismatch {
+                ref_name: full_ref.to_string(),
+                expected: want.clone(),
+                actual: actual.clone(),
+            })
+        }
+        (UpdateRefSymrefExpected::Oid(want), BatchRefState::Absent) => {
+            Err(UpdateRefBatchRejection::CasMismatch {
+                ref_name: full_ref.to_string(),
+                expected: want.clone(),
+                actual: ObjectHash::zero_str(hash_kind),
+            })
+        }
+        (UpdateRefSymrefExpected::Oid(want), BatchRefState::Symbolic(actual)) => {
+            Err(UpdateRefBatchRejection::Storage(format!(
+                "cannot lock ref '{full_ref}': expected oid {want} but is a symref pointing to '{actual}'"
+            )))
+        }
+    }
+}
+
+/// Normalize a symbolic remote HEAD target (short name or `refs/remotes/<r>/<name>`)
+/// to its short remote-tracking branch name when it stays inside `remote`.
+pub(crate) fn remote_head_symbolic_target_short<'a>(
+    remote: &str,
+    raw_target: &'a str,
+) -> Option<&'a str> {
+    if let Some(rest) = raw_target.strip_prefix("refs/remotes/") {
+        let (target_remote, tail) = rest.split_once('/')?;
+        if target_remote == remote && !tail.is_empty() {
+            Some(tail)
+        } else {
+            None
+        }
+    } else if raw_target.starts_with("refs/") {
+        None
+    } else if !raw_target.is_empty() {
+        Some(raw_target)
+    } else {
+        None
+    }
+}
+
 /// Check that no two commands in `commands` alias the same underlying canonical
-/// ref (including `HEAD` aliasing `refs/heads/<current>` under attached HEAD).
+/// ref (including `HEAD` aliasing `refs/heads/<current>` under attached HEAD
+/// and symbolic `refs/remotes/<r>/HEAD` aliasing `refs/remotes/<r>/<branch>`).
 pub(crate) fn update_ref_check_canonical_aliases(
     commands: &[UpdateRefBatchCommand],
     scoped_head: Option<&RefTarget>,
+    remote_heads: &HashMap<String, RefTarget>,
 ) -> Result<(), UpdateRefBatchRejection> {
     let mut seen: HashMap<BatchCanonicalRef, bool> = HashMap::new();
     for cmd in commands {
+        let direct_symref_target = cmd.no_deref
+            || matches!(
+                cmd.op,
+                UpdateRefBatchOp::SymrefCreate { .. }
+                    | UpdateRefBatchOp::SymrefDelete { .. }
+                    | UpdateRefBatchOp::SymrefVerify { .. }
+            );
         let (canonical, via_head) = match &cmd.target {
             UpdateRefBatchTarget::LocalBranch { name } => {
                 (BatchCanonicalRef::LocalBranch(name.clone()), false)
             }
             UpdateRefBatchTarget::RemoteHead { remote } => {
-                (BatchCanonicalRef::RemoteHead(remote.clone()), false)
+                if !direct_symref_target
+                    && let Some(RefTarget::Symbolic(sym_target)) = remote_heads.get(remote)
+                {
+                    if let Some(short) = remote_head_symbolic_target_short(remote, sym_target) {
+                        (
+                            BatchCanonicalRef::RemoteBranch(remote.clone(), short.to_string()),
+                            false,
+                        )
+                    } else if let Some(local) = sym_target.strip_prefix("refs/heads/") {
+                        (BatchCanonicalRef::LocalBranch(local.to_string()), false)
+                    } else if let Some(rest) = sym_target.strip_prefix("refs/remotes/")
+                        && let Some((other_remote, tail)) = rest.split_once('/')
+                    {
+                        (
+                            BatchCanonicalRef::RemoteBranch(
+                                other_remote.to_string(),
+                                tail.to_string(),
+                            ),
+                            false,
+                        )
+                    } else {
+                        (BatchCanonicalRef::Generic(sym_target.clone()), false)
+                    }
+                } else {
+                    (BatchCanonicalRef::RemoteHead(remote.clone()), false)
+                }
             }
             UpdateRefBatchTarget::RemoteBranch { remote, name } => (
                 BatchCanonicalRef::RemoteBranch(remote.clone(), name.clone()),
                 false,
             ),
             UpdateRefBatchTarget::Tag { name } => (BatchCanonicalRef::Tag(name.clone()), false),
-            UpdateRefBatchTarget::Head => match scoped_head {
-                Some(RefTarget::Symbolic(branch_name)) => {
-                    (BatchCanonicalRef::LocalBranch(branch_name.clone()), true)
+            UpdateRefBatchTarget::Generic { name } => {
+                (BatchCanonicalRef::Generic(name.clone()), false)
+            }
+            UpdateRefBatchTarget::PseudoRef { name } => {
+                (BatchCanonicalRef::PseudoRef(name.clone()), false)
+            }
+            UpdateRefBatchTarget::RootSymref { name } => {
+                (BatchCanonicalRef::RootSymref(name.clone()), false)
+            }
+            UpdateRefBatchTarget::Head => {
+                if direct_symref_target {
+                    (BatchCanonicalRef::DetachedHead, false)
+                } else {
+                    match scoped_head {
+                        Some(RefTarget::Symbolic(branch_name)) => {
+                            let short = branch_name
+                                .strip_prefix("refs/heads/")
+                                .unwrap_or(branch_name);
+                            (BatchCanonicalRef::LocalBranch(short.to_string()), true)
+                        }
+                        Some(RefTarget::Direct(_)) | None => {
+                            (BatchCanonicalRef::DetachedHead, false)
+                        }
+                    }
                 }
-                Some(RefTarget::Direct(_)) => (BatchCanonicalRef::DetachedHead, false),
-                None => {
-                    return Err(UpdateRefBatchRejection::Storage(
-                        "missing HEAD snapshot for canonical alias check".to_string(),
-                    ));
-                }
-            },
+            }
         };
         if let Some(prev_via_head) = seen.insert(canonical.clone(), via_head) {
             let canonical_ref = canonical.display_name();
@@ -1566,6 +2010,44 @@ pub trait GitStore: Send + Sync + fmt::Debug {
         &self,
         req: &UpdateRefBatchRequest,
     ) -> StorageResult<UpdateRefBatchOutcome>;
+
+    /// Look up one worktree-scoped writable pseudo-reference (`ORIG_HEAD`,
+    /// `CHERRY_PICK_HEAD`, `MERGE_HEAD`, `REVERT_HEAD`, `REBASE_HEAD`,
+    /// `FETCH_HEAD`, `AUTO_MERGE`, `MERGE_AUTOSTASH`) stored via `update-ref`.
+    async fn get_pseudo_ref(
+        &self,
+        name: &str,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<Option<String>>;
+
+    /// List all explicitly stored writable pseudo-references for `worktree_id`
+    /// (`None` = main worktree, `Some(id)` = linked worktree), sorted by `name ASC`.
+    async fn list_pseudo_refs(
+        &self,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<Vec<(String, String)>>;
+
+    /// Delete every `pseudo_reference` row scoped to linked `worktree_id`,
+    /// returning the count of deleted rows (used by worktree GC).
+    async fn delete_worktree_pseudo_refs(&self, worktree_id: &str) -> StorageResult<usize>;
+
+    /// List all generic `symbolic_reference` entries visible to `worktree_id`
+    /// (all shared `refs/*` rows with `worktree_id IS NULL` plus root symbolic
+    /// refs belonging to `worktree_id`), sorted deterministically by `name ASC`.
+    async fn list_symbolic_refs(
+        &self,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<Vec<(String, String)>>;
+
+    /// Look up one repository-scoped generic direct ref (`refs/*` outside
+    /// `refs/heads/*`, `refs/tags/*`, `refs/remotes/*`), stored isolated from
+    /// local branches so a local branch named `refs/foo` can never collide with
+    /// generic ref `refs/foo`.
+    async fn get_generic_ref(&self, name: &str) -> StorageResult<Option<String>>;
+
+    /// List all repository-scoped generic direct refs (`refs/*` outside
+    /// `refs/heads/*`, `refs/tags/*`, `refs/remotes/*`), sorted by `name ASC`.
+    async fn list_generic_refs(&self) -> StorageResult<Vec<(String, String)>>;
 
     /// Atomically verify scoped `HEAD` (`expected_head_ref`) and parent/unborn
     /// (`expected_parent`) preconditions, advance either the attached local branch
@@ -5567,6 +6049,7 @@ mod tests {
                             new_oid: c2.clone(),
                             expected: Some(UpdateRefExpected::Exact(c1.clone())),
                         },
+                        no_deref: false,
                     },
                     UpdateRefBatchCommand {
                         target: UpdateRefBatchTarget::LocalBranch {
@@ -5575,6 +6058,7 @@ mod tests {
                         op: UpdateRefBatchOp::Create {
                             new_oid: c2.clone(),
                         },
+                        no_deref: false,
                     },
                     UpdateRefBatchCommand {
                         target: UpdateRefBatchTarget::LocalBranch {
@@ -5583,6 +6067,7 @@ mod tests {
                         op: UpdateRefBatchOp::Delete {
                             expected: Some(UpdateRefExpected::Exact(c1.clone())),
                         },
+                        no_deref: false,
                     },
                     UpdateRefBatchCommand {
                         target: UpdateRefBatchTarget::LocalBranch {
@@ -5591,8 +6076,10 @@ mod tests {
                         op: UpdateRefBatchOp::Verify {
                             expected: Some(UpdateRefExpected::Exact(c2.clone())),
                         },
+                        no_deref: false,
                     },
                 ],
+                notes_sync: Vec::new(),
             };
             let outcome = git
                 .apply_update_ref_batch_atomic(&failing_cas)
@@ -5682,6 +6169,7 @@ mod tests {
                             op: UpdateRefBatchOp::Create {
                                 new_oid: c2.clone(),
                             },
+                            no_deref: false,
                         },
                         UpdateRefBatchCommand {
                             target: UpdateRefBatchTarget::LocalBranch {
@@ -5691,8 +6179,10 @@ mod tests {
                                 new_oid: c2.clone(),
                                 expected: Some(UpdateRefExpected::Exact(c1.clone())),
                             },
+                            no_deref: false,
                         },
                     ],
+                    notes_sync: Vec::new(),
                 };
                 let val_rej = git
                     .validate_update_ref_batch(None, HashKind::Sha1, &req.commands)
@@ -5756,6 +6246,7 @@ mod tests {
                             new_oid: c2.clone(),
                             expected: Some(UpdateRefExpected::Exact(c1.clone())),
                         },
+                        no_deref: false,
                     },
                     UpdateRefBatchCommand {
                         target: UpdateRefBatchTarget::LocalBranch {
@@ -5764,6 +6255,7 @@ mod tests {
                         op: UpdateRefBatchOp::Delete {
                             expected: Some(UpdateRefExpected::Exact(c1.clone())),
                         },
+                        no_deref: false,
                     },
                     UpdateRefBatchCommand {
                         target: UpdateRefBatchTarget::Tag {
@@ -5772,8 +6264,10 @@ mod tests {
                         op: UpdateRefBatchOp::Create {
                             new_oid: c3.clone(),
                         },
+                        no_deref: false,
                     },
                 ],
+                notes_sync: Vec::new(),
             };
             assert_eq!(
                 git.validate_update_ref_batch(None, HashKind::Sha1, &ok_req.commands)
@@ -5973,6 +6467,7 @@ mod tests {
                             new_oid: next_oid.clone(),
                             expected: Some(UpdateRefExpected::Exact(cur_oid.clone())),
                         },
+                        no_deref: false,
                     },
                     UpdateRefBatchCommand {
                         target: UpdateRefBatchTarget::LocalBranch {
@@ -5981,6 +6476,7 @@ mod tests {
                         op: UpdateRefBatchOp::Create {
                             new_oid: next_oid.clone(),
                         },
+                        no_deref: false,
                     },
                     UpdateRefBatchCommand {
                         target: UpdateRefBatchTarget::LocalBranch {
@@ -5990,8 +6486,10 @@ mod tests {
                             new_oid: next_oid.clone(),
                             expected: Some(UpdateRefExpected::Exact(oid(9999))),
                         },
+                        no_deref: false,
                     },
                 ],
+                notes_sync: Vec::new(),
             };
             assert!(matches!(
                 writer
@@ -6024,6 +6522,7 @@ mod tests {
                             new_oid: next_oid.clone(),
                             expected: Some(UpdateRefExpected::Exact(cur_oid.clone())),
                         },
+                        no_deref: false,
                     },
                     UpdateRefBatchCommand {
                         target: UpdateRefBatchTarget::LocalBranch {
@@ -6033,8 +6532,10 @@ mod tests {
                             new_oid: next_oid.clone(),
                             expected: Some(UpdateRefExpected::Exact(cur_oid.clone())),
                         },
+                        no_deref: false,
                     },
                 ],
+                notes_sync: Vec::new(),
             };
             assert!(matches!(
                 writer
@@ -6152,7 +6653,9 @@ mod tests {
                             new_oid: c2_cl,
                             expected: Some(UpdateRefExpected::Exact(c1_cl)),
                         },
+                        no_deref: false,
                     }],
+                    notes_sync: Vec::new(),
                 };
                 g.apply_update_ref_batch_atomic(&req)
                     .await
@@ -6206,7 +6709,9 @@ mod tests {
                         new_oid: c3.clone(),
                         expected: None,
                     },
+                    no_deref: false,
                 }],
+                notes_sync: Vec::new(),
             };
             assert!(matches!(
                 git.apply_update_ref_batch_atomic(&followup)
@@ -6267,7 +6772,9 @@ mod tests {
                             new_oid: c2_cl,
                             expected: Some(UpdateRefExpected::Exact(c1_cl)),
                         },
+                        no_deref: false,
                     }],
+                    notes_sync: Vec::new(),
                 };
                 g2.apply_update_ref_batch_atomic(&req)
                     .await
@@ -6315,7 +6822,9 @@ mod tests {
                         new_oid: c3.clone(),
                         expected: None,
                     },
+                    no_deref: false,
                 }],
+                notes_sync: Vec::new(),
             };
             assert!(matches!(
                 git.apply_update_ref_batch_atomic(&followup)
@@ -6348,6 +6857,7 @@ mod tests {
                 name: "main".to_string(),
             },
             op: UpdateRefBatchOp::Create { new_oid: c1 },
+            no_deref: false,
         };
         let val = store
             .validate_update_ref_batch(None, HashKind::Sha1, std::slice::from_ref(&cmd))
@@ -6373,6 +6883,7 @@ mod tests {
                 message: "must-fail".to_string(),
             },
             commands: vec![cmd],
+            notes_sync: Vec::new(),
         };
         let app = store
             .apply_update_ref_batch_atomic(&req)
@@ -7505,5 +8016,291 @@ mod tests {
                 "expected SY-14 UPDATE trigger error for remote '{bad_remote}', got: {update_trigger_err}"
             );
         }
+    }
+
+    async fn assert_generic_ref_branch_isolation_and_atomic_notes_sync(
+        label: &str,
+        git: &dyn GitStore,
+    ) {
+        let c1 = oid(101);
+        let c2 = oid(102);
+        let c3 = oid(103);
+        let c4 = oid(104);
+        let b1 = oid(201);
+        let b2 = oid(202);
+        let log_meta = |msg: &str| UpdateRefLogMeta {
+            committer_name: Some("Tester".to_string()),
+            committer_email: Some("tester@example.com".to_string()),
+            timestamp: 1_795_360_200,
+            action: "update-ref".to_string(),
+            message: msg.to_string(),
+        };
+
+        // 1. P1 #1: Local branch literally named `refs/foo` (`refs/heads/refs/foo`)
+        //    and generic ref `refs/foo` MUST coexist independently without colliding.
+        let create_both = UpdateRefBatchRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            reflog_meta: log_meta("seed both"),
+            commands: vec![
+                UpdateRefBatchCommand {
+                    target: UpdateRefBatchTarget::LocalBranch {
+                        name: "refs/foo".to_string(),
+                    },
+                    op: UpdateRefBatchOp::Create {
+                        new_oid: c1.clone(),
+                    },
+                    no_deref: false,
+                },
+                UpdateRefBatchCommand {
+                    target: UpdateRefBatchTarget::Generic {
+                        name: "refs/foo".to_string(),
+                    },
+                    op: UpdateRefBatchOp::Create {
+                        new_oid: c2.clone(),
+                    },
+                    no_deref: false,
+                },
+            ],
+            notes_sync: Vec::new(),
+        };
+        assert!(
+            matches!(
+                git.apply_update_ref_batch_atomic(&create_both)
+                    .await
+                    .expect("create both"),
+                UpdateRefBatchOutcome::Applied(_)
+            ),
+            "{label}: local branch refs/heads/refs/foo and generic ref refs/foo must coexist"
+        );
+        assert_eq!(
+            git.get_ref(&RefKey::LocalBranch {
+                name: "refs/foo".to_string(),
+            })
+            .await
+            .expect("get local branch"),
+            Some(RefTarget::Direct(c1.clone())),
+            "{label}: local branch must point to c1"
+        );
+        assert_eq!(
+            git.get_generic_ref("refs/foo")
+                .await
+                .expect("get generic ref"),
+            Some(c2.clone()),
+            "{label}: generic ref must point to c2"
+        );
+        assert_eq!(
+            git.list_generic_refs().await.expect("list generic refs"),
+            vec![("refs/foo".to_string(), c2.clone())],
+            "{label}: list_generic_refs must contain only generic ref"
+        );
+
+        // Updating generic `refs/foo` leaves local branch `refs/heads/refs/foo` untouched.
+        let upd_generic = UpdateRefBatchRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            reflog_meta: log_meta("update generic"),
+            commands: vec![UpdateRefBatchCommand {
+                target: UpdateRefBatchTarget::Generic {
+                    name: "refs/foo".to_string(),
+                },
+                op: UpdateRefBatchOp::Update {
+                    new_oid: c3.clone(),
+                    expected: Some(UpdateRefExpected::Exact(c2.clone())),
+                },
+                no_deref: false,
+            }],
+            notes_sync: Vec::new(),
+        };
+        assert!(matches!(
+            git.apply_update_ref_batch_atomic(&upd_generic)
+                .await
+                .expect("update generic"),
+            UpdateRefBatchOutcome::Applied(_)
+        ));
+        assert_eq!(
+            git.get_ref(&RefKey::LocalBranch {
+                name: "refs/foo".to_string(),
+            })
+            .await
+            .expect("get local after generic update"),
+            Some(RefTarget::Direct(c1.clone()))
+        );
+        assert_eq!(
+            git.get_generic_ref("refs/foo")
+                .await
+                .expect("get generic after update"),
+            Some(c3.clone())
+        );
+
+        // Deleting generic `refs/foo` leaves local branch `refs/heads/refs/foo` intact.
+        let del_generic = UpdateRefBatchRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            reflog_meta: log_meta("delete generic"),
+            commands: vec![UpdateRefBatchCommand {
+                target: UpdateRefBatchTarget::Generic {
+                    name: "refs/foo".to_string(),
+                },
+                op: UpdateRefBatchOp::Delete {
+                    expected: Some(UpdateRefExpected::Exact(c3.clone())),
+                },
+                no_deref: false,
+            }],
+            notes_sync: Vec::new(),
+        };
+        assert!(matches!(
+            git.apply_update_ref_batch_atomic(&del_generic)
+                .await
+                .expect("delete generic"),
+            UpdateRefBatchOutcome::Applied(_)
+        ));
+        assert_eq!(
+            git.get_generic_ref("refs/foo")
+                .await
+                .expect("get generic after delete"),
+            None
+        );
+        assert_eq!(
+            git.get_ref(&RefKey::LocalBranch {
+                name: "refs/foo".to_string(),
+            })
+            .await
+            .expect("local branch still intact"),
+            Some(RefTarget::Direct(c1.clone()))
+        );
+
+        // 2. P1 #2 / #3: Same-transaction `notes_sync` commits and rolls back atomically
+        //    with `refs/notes/*` ref + reflog updates.
+        let mut initial_notes = std::collections::BTreeMap::new();
+        initial_notes.insert(c1.clone(), b1.clone());
+        let seed_notes = UpdateRefBatchRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            reflog_meta: log_meta("seed notes"),
+            commands: vec![UpdateRefBatchCommand {
+                target: UpdateRefBatchTarget::Generic {
+                    name: "refs/notes/commits".to_string(),
+                },
+                op: UpdateRefBatchOp::Update {
+                    new_oid: c2.clone(),
+                    expected: Some(UpdateRefExpected::MustNotExist),
+                },
+                no_deref: false,
+            }],
+            notes_sync: vec![UpdateRefNotesSync::ReplaceAll {
+                notes_ref: "refs/notes/commits".to_string(),
+                entries: initial_notes,
+            }],
+        };
+        assert!(matches!(
+            git.apply_update_ref_batch_atomic(&seed_notes)
+                .await
+                .expect("seed notes atomically"),
+            UpdateRefBatchOutcome::Applied(_)
+        ));
+        assert_eq!(
+            git.get_generic_ref("refs/notes/commits")
+                .await
+                .expect("read refs/notes/commits"),
+            Some(c2.clone())
+        );
+        assert_eq!(
+            git.get_note("refs/notes/commits", &c1)
+                .await
+                .expect("read seeded note")
+                .map(|r| r.blob),
+            Some(b1.clone())
+        );
+        let pre_logs = git
+            .list_reflog("refs/notes/commits", None, None)
+            .await
+            .expect("list notes reflog");
+        assert_eq!(pre_logs.len(), 1);
+
+        // A batch whose `notes_sync` hits a CAS conflict MUST roll back the ref + reflog!
+        let conflicting_notes = UpdateRefBatchRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            reflog_meta: log_meta("must-rollback-notes-conflict"),
+            commands: vec![UpdateRefBatchCommand {
+                target: UpdateRefBatchTarget::Generic {
+                    name: "refs/notes/commits".to_string(),
+                },
+                op: UpdateRefBatchOp::Update {
+                    new_oid: c4.clone(),
+                    expected: Some(UpdateRefExpected::Exact(c2.clone())),
+                },
+                no_deref: false,
+            }],
+            notes_sync: vec![UpdateRefNotesSync::CasBatch {
+                notes_ref: "refs/notes/commits".to_string(),
+                ops: vec![UpdateRefNoteOp::InsertIfAbsent {
+                    object: c1.clone(),
+                    blob: b2.clone(),
+                }],
+                best_effort_deletes: false,
+            }],
+        };
+        let outcome = git
+            .apply_update_ref_batch_atomic(&conflicting_notes)
+            .await
+            .expect("apply conflicting notes batch");
+        assert!(
+            matches!(
+                outcome,
+                UpdateRefBatchOutcome::Rejected {
+                    rejection: UpdateRefBatchRejection::NotesConflict { .. },
+                    ..
+                }
+            ),
+            "{label}: expected NotesConflict rejection, got {outcome:?}"
+        );
+        assert_eq!(
+            git.get_generic_ref("refs/notes/commits")
+                .await
+                .expect("notes ref unchanged after rollback"),
+            Some(c2.clone()),
+            "{label}: refs/notes/commits must roll back when notes_sync fails"
+        );
+        assert_eq!(
+            git.get_note("refs/notes/commits", &c1)
+                .await
+                .expect("note unchanged after rollback")
+                .map(|r| r.blob),
+            Some(b1.clone()),
+            "{label}: notes row must stay unchanged"
+        );
+        let post_logs = git
+            .list_reflog("refs/notes/commits", None, None)
+            .await
+            .expect("list notes reflog after rollback");
+        assert_eq!(
+            post_logs.len(),
+            1,
+            "{label}: reflog must roll back when notes_sync fails"
+        );
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn sqlite_generic_ref_branch_isolation_and_atomic_notes_sync() {
+        let dir = tempfile::tempdir().expect("create sqlite generic ref test dir");
+        let db_path = dir.path().join("libra.db");
+        let git = SqliteGitStore::create(&db_path)
+            .await
+            .expect("create sqlite git store");
+        assert_generic_ref_branch_isolation_and_atomic_notes_sync("sqlite", &git).await;
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn redb_generic_ref_branch_isolation_and_atomic_notes_sync() {
+        let dir = tempfile::tempdir().expect("create redb generic ref test dir");
+        let paths = crate::storage::runtime::init_redb_repository_storage(dir.path())
+            .await
+            .expect("init redb repo");
+        let git = RedbGitStore::open_read_write(&paths.git_db_path).expect("open redb git store");
+        assert_generic_ref_branch_isolation_and_atomic_notes_sync("redb", &git).await;
     }
 }

@@ -12865,3 +12865,353 @@ fn branch_sort_type_propagates_missing_object_error() {
         "expected contextual object read error, got:\n{stderr}"
     );
 }
+
+// ===========================================================================
+// RBT-06 (#680) + RBT-02 DEFER-UR-06: unconfigured-remote refs & remote HEADs
+// in `branch -a/-r`, `color.branch` > `color.ui` cascade, `NO_COLOR`/`TERM=dumb`/
+// `--machine`, `color.branch.{upstream,plain}`, detached/unborn/`--column` color
+// ===========================================================================
+
+#[test]
+fn rbt06_t3205_unconfigured_remote_refs_and_heads() {
+    let repo = tempdir().expect("rbt06 t3205 repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "x"], root), "branch x");
+
+    // Seed `refs/remotes/origin/main` WITHOUT configuring `remote.origin.url`
+    // (exact upstream `t3205#3` TC-0197 & `t3205#4` TC-0163 fixture).
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", "HEAD"], root),
+        "update-ref refs/remotes/origin/main HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.current", "cyan"], root),
+        "color.branch.current=cyan",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.local", "blue"], root),
+        "color.branch.local=blue",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.remote", "yellow"], root),
+        "color.branch.remote=yellow",
+    );
+
+    // TC-0197 (`t3205#3`): `branch --color -a` lists unconfigured remote with yellow slot.
+    let all = run_libra_command(&["branch", "--color=always", "-a"], root);
+    assert_cli_success(&all, "branch --color=always -a");
+    assert_eq!(
+        all.stdout,
+        b"* \x1b[36mmain\x1b[m\n  \x1b[34mx\x1b[m\n  \x1b[33mremotes/origin/main\x1b[m\n",
+        "TC-0197 stdout: {:?}",
+        String::from_utf8_lossy(&all.stdout)
+    );
+
+    // `branch --color -r` lists unconfigured remote without `remotes/` prefix.
+    let rem = run_libra_command(&["branch", "--color=always", "-r"], root);
+    assert_cli_success(&rem, "branch --color=always -r");
+    assert_eq!(
+        rem.stdout,
+        b"  \x1b[33morigin/main\x1b[m\n",
+        "branch -r stdout: {:?}",
+        String::from_utf8_lossy(&rem.stdout)
+    );
+
+    // TC-0163 (`t3205#4`): `branch --color -v -a` pads to longest displayed name.
+    let short = libra_stdout(&["rev-parse", "--short", "HEAD"], root)
+        .trim()
+        .to_string();
+    let verbose = run_libra_command(&["branch", "--color=always", "-v", "-a"], root);
+    assert_cli_success(&verbose, "branch --color=always -v -a");
+    let expected_v = format!(
+        "* \x1b[36mmain               \x1b[m {short} one\n  \x1b[34mx                  \x1b[m {short} one\n  \x1b[33mremotes/origin/main\x1b[m {short} one\n"
+    );
+    assert_eq!(
+        verbose.stdout,
+        expected_v.as_bytes(),
+        "TC-0163 stdout: {:?}",
+        String::from_utf8_lossy(&verbose.stdout)
+    );
+
+    // AC4: unconfigured remote symbolic HEAD (`symbolic-ref refs/remotes/origin/HEAD ...`)
+    // AND direct detached remote HEAD (`DEFER-UR-06`: `update-ref --no-deref refs/remotes/unconf/HEAD HEAD`).
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            root,
+        ),
+        "symbolic-ref refs/remotes/origin/HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-ref",
+                "--no-deref",
+                "refs/remotes/unconf/HEAD",
+                "HEAD",
+            ],
+            root,
+        ),
+        "detached refs/remotes/unconf/HEAD",
+    );
+
+    let r_plain = run_libra_command(&["branch", "-r"], root);
+    assert_cli_success(
+        &r_plain,
+        "branch -r with unconfigured symref & detached HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&r_plain.stdout),
+        "  origin/HEAD -> origin/main\n  origin/main\n  unconf/HEAD\n"
+    );
+
+    let r_color_v = run_libra_command(&["branch", "--color=always", "-r", "-v"], root);
+    assert_cli_success(&r_color_v, "branch --color=always -r -v");
+    let expected_rv = format!(
+        "  \x1b[33morigin/HEAD\x1b[m -> origin/main\n  \x1b[33morigin/main\x1b[m {short} one\n  \x1b[33munconf/HEAD\x1b[m {short} one\n"
+    );
+    assert_eq!(
+        r_color_v.stdout,
+        expected_rv.as_bytes(),
+        "branch -r -v color stdout: {:?}",
+        String::from_utf8_lossy(&r_color_v.stdout)
+    );
+}
+
+#[test]
+fn rbt06_color_cascade_env_slots_and_column_alignment() {
+    let repo = tempdir().expect("rbt06 color cascade repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    // 1. Unborn HEAD respects color config & `color.branch.current` (not hardcoded `.green()`).
+    let unborn_plain = run_libra_command(&["branch"], root);
+    assert_cli_success(&unborn_plain, "unborn branch plain");
+    assert_eq!(unborn_plain.stdout, b"* main\n");
+
+    let unborn_colored = run_libra_command(
+        &[
+            "-c",
+            "color.branch=always",
+            "-c",
+            "color.branch.current=magenta",
+            "branch",
+        ],
+        root,
+    );
+    assert_cli_success(&unborn_colored, "unborn branch color.branch=always");
+    assert_eq!(unborn_colored.stdout, b"* \x1b[35mmain\x1b[m\n");
+
+    // Seed commits, a second branch, and an upstream tracking relationship.
+    fs::write(root.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "feat"], root), "branch feat");
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", "HEAD"], root),
+        "seed origin/main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "origin"], root),
+        "branch.main.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/main"], root),
+        "branch.main.merge",
+    );
+
+    // 2. Cascade: `color.ui=always` enables color when `color.branch` is unset.
+    let via_ui = run_libra_command(&["-c", "color.ui=always", "branch"], root);
+    assert_cli_success(&via_ui, "color.ui=always");
+    assert!(
+        via_ui.stdout.contains(&0x1b),
+        "expected ANSI under color.ui=always: {:?}",
+        String::from_utf8_lossy(&via_ui.stdout)
+    );
+
+    // `color.branch=never` overrides `color.ui=always`.
+    let branch_never = run_libra_command(
+        &[
+            "-c",
+            "color.ui=always",
+            "-c",
+            "color.branch=never",
+            "branch",
+        ],
+        root,
+    );
+    assert_cli_success(
+        &branch_never,
+        "color.branch=never overrides color.ui=always",
+    );
+    assert!(!branch_never.stdout.contains(&0x1b));
+
+    // Explicit `--color=auto` (piped) overrides `color.branch=always`.
+    let explicit_auto = run_libra_command(
+        &["-c", "color.branch=always", "branch", "--color=auto"],
+        root,
+    );
+    assert_cli_success(&explicit_auto, "--color=auto overrides color.branch=always");
+    assert!(!explicit_auto.stdout.contains(&0x1b));
+
+    // Explicit `--no-color` overrides `color.branch=always`.
+    let explicit_no_color =
+        run_libra_command(&["-c", "color.branch=always", "--no-color", "branch"], root);
+    assert_cli_success(
+        &explicit_no_color,
+        "--no-color overrides color.branch=always",
+    );
+    assert!(!explicit_no_color.stdout.contains(&0x1b));
+
+    // `NO_COLOR=1` and `TERM=dumb` suppress non-explicit `color.branch=always`,
+    // while explicit `--color=always` still wins; `--machine` never emits ANSI.
+    let no_color_env = run_libra_command_with_env(
+        &["-c", "color.branch=always", "branch"],
+        root,
+        &[("NO_COLOR", "1")],
+    );
+    assert_cli_success(&no_color_env, "NO_COLOR=1 suppresses config color");
+    assert!(!no_color_env.stdout.contains(&0x1b));
+
+    let dumb_env = run_libra_command_with_env(
+        &["-c", "color.branch=always", "branch"],
+        root,
+        &[("TERM", "dumb")],
+    );
+    assert_cli_success(&dumb_env, "TERM=dumb suppresses config color");
+    assert!(!dumb_env.stdout.contains(&0x1b));
+
+    let explicit_over_env = run_libra_command_with_env(
+        &["branch", "--color=always"],
+        root,
+        &[("NO_COLOR", "1"), ("TERM", "dumb")],
+    );
+    assert_cli_success(&explicit_over_env, "explicit --color=always wins over env");
+    assert!(explicit_over_env.stdout.contains(&0x1b));
+
+    let machine_out =
+        run_libra_command(&["--machine", "-c", "color.branch=always", "branch"], root);
+    assert_cli_success(&machine_out, "--machine suppresses ANSI");
+    assert!(!machine_out.stdout.contains(&0x1b));
+
+    // Invalid `color.branch` or `color.branch.plain` fails closed with exit 128.
+    let bad_mode = run_libra_command(&["-c", "color.branch=bogus", "branch"], root);
+    assert_eq!(bad_mode.status.code(), Some(128));
+    let bad_plain = run_libra_command(
+        &[
+            "-c",
+            "color.branch=never",
+            "-c",
+            "color.branch.plain=bogus",
+            "branch",
+        ],
+        root,
+    );
+    assert_eq!(bad_plain.status.code(), Some(128));
+
+    // 3. `color.branch.upstream` styles `[<upstream>]` in `-vv` (default blue, custom green).
+    let short = libra_stdout(&["rev-parse", "--short", "HEAD"], root)
+        .trim()
+        .to_string();
+    let vv_default = run_libra_command(&["-c", "color.branch=always", "branch", "-vv"], root);
+    assert_cli_success(&vv_default, "branch -vv default upstream color");
+    let vv_default_str = String::from_utf8_lossy(&vv_default.stdout);
+    assert!(
+        vv_default_str.contains(&format!(
+            "* \x1b[32mmain\x1b[m {short} [\x1b[34morigin/main\x1b[m] one"
+        )),
+        "expected default blue upstream color, got: {vv_default_str:?}"
+    );
+
+    let vv_custom = run_libra_command(
+        &[
+            "-c",
+            "color.branch=always",
+            "-c",
+            "color.branch.upstream=green",
+            "-c",
+            "color.branch.plain=magenta",
+            "branch",
+            "-vv",
+        ],
+        root,
+    );
+    assert_cli_success(&vv_custom, "branch -vv custom upstream color");
+    let vv_custom_str = String::from_utf8_lossy(&vv_custom.stdout);
+    assert!(
+        vv_custom_str.contains("[\x1b[32morigin/main\x1b[m]"),
+        "expected custom green upstream color, got: {vv_custom_str:?}"
+    );
+
+    // 4. `--column` renders configured colors AND aligns columns by ANSI-stripped width.
+    let col_plain = run_libra_command_with_env(
+        &["branch", "--column=always", "--color=never"],
+        root,
+        &[("COLUMNS", "80")],
+    );
+    assert_cli_success(&col_plain, "branch --column plain");
+    let col_color = run_libra_command_with_env(
+        &[
+            "-c",
+            "color.branch=always",
+            "-c",
+            "color.branch.current=yellow",
+            "-c",
+            "color.branch.local=blue",
+            "branch",
+            "--column=always",
+        ],
+        root,
+        &[("COLUMNS", "80")],
+    );
+    assert_cli_success(&col_color, "branch --column color");
+    assert_eq!(
+        col_color.stdout,
+        b"  \x1b[34mfeat\x1b[m * \x1b[33mmain\x1b[m\n",
+        "column colored output mismatch: {:?}",
+        String::from_utf8_lossy(&col_color.stdout)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&col_plain.stdout),
+        "  feat * main\n"
+    );
+
+    // 5. Detached HEAD uses `color.branch.current` (not hardcoded green).
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "HEAD"], root),
+        "switch --detach",
+    );
+    let det_colored = run_libra_command(
+        &[
+            "-c",
+            "color.branch=always",
+            "-c",
+            "color.branch.current=yellow",
+            "branch",
+        ],
+        root,
+    );
+    assert_cli_success(&det_colored, "detached HEAD color.branch.current=yellow");
+    let det_str = String::from_utf8_lossy(&det_colored.stdout);
+    assert!(
+        det_str.starts_with(&format!("* \x1b[33m(HEAD detached at {short})\x1b[m\n")),
+        "expected yellow detached HEAD line, got: {det_str:?}"
+    );
+}

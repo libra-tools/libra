@@ -675,3 +675,8 @@ An external strategy exiting 1 keeps the strategy's index result and writes merg
 A rename/rename whose destinations collide with the other side’s directories is materialized as `one~HEAD` / `two~<branch>` with file/directory conflict reports; empty destination files remain at the original directories.
 
 The squash conflict comment block uses `core.commentChar` (single-character values; default `#`).
+
+
+## Repository Hooks (Wave AC `CSN-06`)
+
+- Merge commits resolve hooks via sandboxed `core.hooksPath` -> `.libra/hooks` -> `.git/hooks` precedence (empty `core.hooksPath` disables hooks without fallback), export `GIT_EDITOR`, run `prepare-commit-msg` before the merge editor on `MERGE_MSG` with atomic `$1` staging, and align `--no-verify` with Git (skipping `pre-merge-commit` and `commit-msg` while still running `prepare-commit-msg`; `LIBRA_NO_HOOKS=1` skips all hooks). See [Repository hooks](repository-hooks.md).

@@ -5707,6 +5707,8 @@ mod tests {
             SQLITE_ONLY_SYMBOLIC_REF,
             "symbolic_reference",
             "namespace_reference",
+            "pseudo_reference",
+            "generic_reference",
             "agent_mcp_session",
             "agent_mcp_operation",
             "agent_mcp_checkpoint",

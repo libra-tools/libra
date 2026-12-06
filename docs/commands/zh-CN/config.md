@@ -1121,3 +1121,12 @@ legacy and subcommand config entries match.
 explicit system list on a missing store exits 128.
 
 仓库格式校验适用于打开仓库的命令，但 `config` 自身豁免，便于修复 `core.repositoryformatversion` 与 `extensions.*`。
+
+
+## Wave AC 新增配置键
+
+- `advice.checkoutAmbiguousRemoteBranchName`（`CFP-05`）：控制 `checkout`/`switch` 多远端 DWIM 歧义时的 `hint:` 建议输出。
+- `blame.showEmail`（`CSN-01`）：控制 `libra blame` 默认是否显示作者邮箱（可由 `-e`/`--show-email` 与 `--no-show-email` 覆盖）。
+- `core.hooksPath`（`CSN-06`）：沙箱化钩子目录覆写（优先级 `core.hooksPath` → `.libra/hooks` → `.git/hooks`；支持相对/绝对/`~/` 路径；空值禁用钩子且不回退）。
+- `log.showSignature`（`CSN-10`）：控制 `libra log` 与 `libra show` 默认是否输出签名校验（可由 `--show-signature`/`--no-show-signature` 覆盖）。
+- `diff.renames=copies|copy`（`DFP-09`）、`core.whitespace`（`tab-in-indent` 与 `indent-with-non-tab` 冲突退出 128，以及 `incomplete-line`/`-incomplete-line`；`DFP-14`/`16`）、`color.branch.{upstream,plain}` 与 `color.branch` > `color.ui` 级联（`RBT-06`）、`core.pager` 分页器优先级（`LSD-11`）。

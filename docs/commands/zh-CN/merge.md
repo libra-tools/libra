@@ -522,3 +522,8 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 rename/rename 的目标与另一侧目录冲突时，落盘为 `one~HEAD` / `two~<branch>` 并报告 file/directory 冲突；原目录下的空文件保留。
 
 冲突 squash 的注释段使用 `core.commentChar`（单字符，默认 `#`）。
+
+
+## 仓库 Hooks（Wave AC `CSN-06`）
+
+- 合并提交按沙箱化 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 优先级解析钩子（空 `core.hooksPath` 禁用不回退），导出 `GIT_EDITOR`，在合并编辑器之前于 `MERGE_MSG` 上以原子 `$1` 暂存运行 `prepare-commit-msg`，且 `--no-verify` 对齐 Git（跳过 `pre-merge-commit` 与 `commit-msg`，仍运行 `prepare-commit-msg`；`LIBRA_NO_HOOKS=1` 跳过全部钩子）。详见[仓库 hooks](repository-hooks.md)。

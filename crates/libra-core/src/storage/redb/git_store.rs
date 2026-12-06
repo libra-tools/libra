@@ -13,7 +13,7 @@
 //! cache, `MultiWriter`, zero write upgrades).
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -38,26 +38,31 @@ use crate::{
         codec::{decode_versioned, encode_versioned},
         error::{StorageBackendError, StorageResult},
         git_store::{
-            BridgePublicationPhase, BridgePublicationRecord, FencedCommitOutcome,
+            BatchRefState, BridgePublicationPhase, BridgePublicationRecord, FencedCommitOutcome,
             FencedCommitRequest, FencedExpectedHeadRef, FencedExpectedParent, GitStore,
-            NoteBatchOutcome, NoteCasOp, NoteRecord, NoteWriteOutcome, ObjectHashKind,
-            ObjectIndexRecord, ObjectObliterationRecord, ObliterationRequest, ObliterationState,
-            REFLOG_HEAD_REF_NAME, RefBatchCasOutcome, RefCasBatchOp, RefCasOutcome, RefKey,
-            RefRecord, RefTarget, ReflogEntry, ReflogWrite, RenameBranchOutcome,
-            RenameBranchRequest, RevisionOrdinalAppendOutcome, RevisionOrdinalMeta,
-            UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
+            MAX_BATCH_SYMREF_DEPTH, NoteBatchOutcome, NoteCasOp, NoteRecord, NoteWriteOutcome,
+            ObjectHashKind, ObjectIndexRecord, ObjectObliterationRecord, ObliterationRequest,
+            ObliterationState, REFLOG_HEAD_REF_NAME, RefBatchCasOutcome, RefCasBatchOp,
+            RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry, ReflogWrite,
+            RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
+            RevisionOrdinalMeta, UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
             UpdateRefBatchRejection, UpdateRefBatchRequest, UpdateRefBatchTarget,
-            UpdateRefCommandOutcome, UpdateRefExpected, is_valid_bridge_operation_id,
-            metadata_flag_truthy_fail_closed, missing_local_head_detail,
-            obliteration_fenced_read_error, obliteration_fenced_write_error,
-            should_promote_object_index_type, update_ref_check_canonical_aliases,
-            update_ref_check_cas, update_ref_check_verify, validate_bridge_publication_binding,
+            UpdateRefCommandOutcome, UpdateRefExpected, UpdateRefNoteOp, UpdateRefNotesSync,
+            UpdateRefSymrefExpected, head_symbolic_display_target, head_symbolic_stored_target,
+            is_valid_bridge_operation_id, metadata_flag_truthy_fail_closed,
+            missing_local_head_detail, obliteration_fenced_read_error,
+            obliteration_fenced_write_error, remote_head_symbolic_display_target,
+            remote_head_symbolic_stored_target, should_promote_object_index_type,
+            update_ref_check_canonical_aliases, update_ref_check_cas,
+            update_ref_check_symref_expected, update_ref_check_verify,
+            update_ref_target_from_full_ref, validate_bridge_publication_binding,
             validate_fenced_commit_request, validate_hex_oid, validate_non_empty_identifier,
             validate_note_cas_op, validate_notes_ref, validate_object_index_record,
             validate_obliteration_request, validate_oid_for_hash_kind, validate_ref_key,
             validate_ref_target, validate_reflog_writes_for_key, validate_revision_ordinal_append,
             validate_revision_ordinal_entries, validate_stored_head_oid,
-            validate_update_ref_batch_commands, validate_worktree_filter,
+            validate_update_ref_batch_commands, validate_update_ref_notes_sync,
+            validate_worktree_filter,
         },
         manifest::fsync_dir,
         meta::{begin_checked_read, begin_checked_write_blocking, init_meta_schema},
@@ -103,6 +108,10 @@ pub const GIT_REVISION_ORDINAL_META_CODEC_VERSION: u16 = 1;
 pub const GIT_META_GENERATION_CODEC_VERSION: u16 = 1;
 /// Current postcard codec version for `symbolic_reference` rows (`SY-01`/`SY-02`).
 pub const GIT_SYMBOLIC_REF_CODEC_VERSION: u16 = 1;
+/// Current postcard codec version for `pseudo_reference` rows (`RBT-02`).
+pub const GIT_PSEUDO_REF_CODEC_VERSION: u16 = 1;
+/// Current postcard codec version for `generic_reference` rows (`RBT-02`).
+pub const GIT_GENERIC_REF_CODEC_VERSION: u16 = 1;
 
 /// Default bounded write-lock timeout for [`RedbGitStore`] (`30s`).
 pub const DEFAULT_GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -122,6 +131,8 @@ const REVISION_ORDINAL_META_TABLE_NAME: &str = "revision_ordinal_meta";
 const META_GENERATION_TABLE_NAME: &str = "meta_generation";
 const META_CROSS_STORE_INTENT_TABLE_NAME: &str = "meta_cross_store_intent";
 const SYMBOLIC_REFERENCE_TABLE_NAME: &str = "symbolic_reference";
+const PSEUDO_REFERENCE_TABLE_NAME: &str = "pseudo_reference";
+const GENERIC_REFERENCE_TABLE_NAME: &str = "generic_reference";
 
 const SEQ_KEY_REFLOG: &str = "reflog";
 const SEQ_KEY_REF_GEN_PREFIX: &str = "ref_gen\0";
@@ -209,6 +220,23 @@ pub const META_CROSS_STORE_INTENT_TABLE: TableDefinition<'static, u64, &[u8]> =
 pub const SYMBOLIC_REFERENCE_TABLE: TableDefinition<'static, (&str, &str), &[u8]> =
     TableDefinition::new(SYMBOLIC_REFERENCE_TABLE_NAME);
 
+/// Worktree-scoped writable pseudo-references (`(name, worktree_scope) -> versioned
+/// PseudoRefStoredRow`, Issue #541 / RBT-02).
+///
+/// Created lazily on first pseudo-reference write so freshly created `git.redb`
+/// files keep exact 61-table repository manifest parity.
+pub const PSEUDO_REFERENCE_TABLE: TableDefinition<'static, (&str, &str), &[u8]> =
+    TableDefinition::new(PSEUDO_REFERENCE_TABLE_NAME);
+
+/// Generic `refs/*` references outside `refs/heads/*`, `refs/remotes/*`, and `refs/tags/*`
+/// (`name -> versioned GenericRefStoredRow`, Issue #541 / RBT-02).
+///
+/// Stored in its own lazy table so generic refs like `refs/foo` never collide with
+/// local branches literally named `refs/foo` (`refs/heads/refs/foo`) in `REFERENCE_TABLE`,
+/// while keeping exact 61-table repository manifest parity on freshly created stores.
+pub const GENERIC_REFERENCE_TABLE: TableDefinition<'static, &str, &[u8]> =
+    TableDefinition::new(GENERIC_REFERENCE_TABLE_NAME);
+
 /// Outcome of an atomic symbolic mutation on `refs/remotes/<remote>/HEAD` (`SY-03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedbRemoteHeadSymbolicOutcome {
@@ -243,6 +271,24 @@ pub enum RedbSymbolicResolveError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SymbolicRefStoredRow {
     target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PseudoRefStoredRow {
+    target_oid: String,
+}
+
+fn decode_pseudo_ref_row(bytes: &[u8]) -> StorageResult<PseudoRefStoredRow> {
+    decode_versioned(bytes, GIT_PSEUDO_REF_CODEC_VERSION)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct GenericRefStoredRow {
+    target_oid: String,
+}
+
+fn decode_generic_ref_row(bytes: &[u8]) -> StorageResult<GenericRefStoredRow> {
+    decode_versioned(bytes, GIT_GENERIC_REF_CODEC_VERSION)
 }
 
 static GIT_STORE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -768,13 +814,13 @@ fn bump_ref_gen_in_wtx(wtx: &WriteTransaction, key: &RefKey) -> StorageResult<u6
     Ok(next)
 }
 
-fn read_scoped_head_in_ref_table<
+fn read_scoped_head_opt_in_ref_table<
     T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
 >(
     ref_table: &T,
     worktree_id: Option<&str>,
     hash_kind: HashKind,
-) -> StorageResult<Result<RefTarget, UpdateRefBatchRejection>> {
+) -> StorageResult<Result<Option<RefTarget>, UpdateRefBatchRejection>> {
     let head_key = RefKey::LocalHead {
         worktree_id: worktree_id.map(str::to_string),
     };
@@ -782,9 +828,7 @@ fn read_scoped_head_in_ref_table<
         .get(encode_ref_key(&head_key))
         .map_err(|err| map_redb_storage_err(err, "read scoped HEAD in batch"))?
     else {
-        return Ok(Err(UpdateRefBatchRejection::Storage(
-            missing_local_head_detail(worktree_id),
-        )));
+        return Ok(Ok(None));
     };
     let target = decode_ref_target(guard.value())?;
     match target {
@@ -794,7 +838,7 @@ fn read_scoped_head_in_ref_table<
                     "corrupt reference 'HEAD': symbolic HEAD branch name is empty".to_string(),
                 )));
             }
-            Ok(Ok(RefTarget::Symbolic(name)))
+            Ok(Ok(Some(RefTarget::Symbolic(name))))
         }
         RefTarget::Direct(oid) => {
             if let Err(rej) = validate_stored_head_oid(
@@ -805,8 +849,24 @@ fn read_scoped_head_in_ref_table<
             ) {
                 return Ok(Err(rej));
             }
-            Ok(Ok(RefTarget::Direct(oid)))
+            Ok(Ok(Some(RefTarget::Direct(oid))))
         }
+    }
+}
+
+fn read_scoped_head_in_ref_table<
+    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+>(
+    ref_table: &T,
+    worktree_id: Option<&str>,
+    hash_kind: HashKind,
+) -> StorageResult<Result<RefTarget, UpdateRefBatchRejection>> {
+    match read_scoped_head_opt_in_ref_table(ref_table, worktree_id, hash_kind)? {
+        Ok(Some(head)) => Ok(Ok(head)),
+        Ok(None) => Ok(Err(UpdateRefBatchRejection::Storage(
+            missing_local_head_detail(worktree_id),
+        ))),
+        Err(rej) => Ok(Err(rej)),
     }
 }
 
@@ -960,17 +1020,250 @@ fn resolve_remote_branch_in_ref_table<
     }
 }
 
-fn read_target_current_in_ref_table<
-    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+fn read_symbolic_ref_in_opt_table<
+    TSym: ReadableTable<(&'static str, &'static str), &'static [u8]>,
 >(
-    ref_table: &T,
+    sym_table: Option<&TSym>,
+    name: &str,
+    worktree_id: Option<&str>,
+) -> StorageResult<Option<String>> {
+    let Some(table) = sym_table else {
+        return Ok(None);
+    };
+    let scope_key = symbolic_scope_key(name, worktree_id);
+    let Some(guard) = table
+        .get((name, scope_key))
+        .map_err(|err| map_redb_storage_err(err, "read symbolic_reference row in batch"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(decode_symbolic_ref_row(guard.value())?.target))
+}
+
+fn read_pseudo_ref_in_opt_table<
+    TPseudo: ReadableTable<(&'static str, &'static str), &'static [u8]>,
+>(
+    pseudo_table: Option<&TPseudo>,
+    name: &str,
+    worktree_id: Option<&str>,
+) -> StorageResult<Option<String>> {
+    let Some(table) = pseudo_table else {
+        return Ok(None);
+    };
+    let scope_key = worktree_id.unwrap_or("");
+    let Some(guard) = table
+        .get((name, scope_key))
+        .map_err(|err| map_redb_storage_err(err, "read pseudo_reference row in batch"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(decode_pseudo_ref_row(guard.value())?.target_oid))
+}
+
+fn read_generic_ref_in_opt_table<TGen: ReadableTable<&'static str, &'static [u8]>>(
+    generic_table: Option<&TGen>,
+    name: &str,
+) -> StorageResult<Option<String>> {
+    let Some(table) = generic_table else {
+        return Ok(None);
+    };
+    let Some(guard) = table
+        .get(name)
+        .map_err(|err| map_redb_storage_err(err, "read generic_reference row"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(decode_generic_ref_row(guard.value())?.target_oid))
+}
+
+fn apply_notes_sync_in_wtx(
+    wtx: &WriteTransaction,
+    syncs: &[UpdateRefNotesSync],
+) -> StorageResult<Result<(), UpdateRefBatchRejection>> {
+    let mut table = wtx
+        .open_table(NOTES_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open notes table for atomic batch sync"))?;
+    for sync in syncs {
+        match sync {
+            UpdateRefNotesSync::ReplaceAll { notes_ref, entries } => {
+                let mut existing_objects: Vec<String> = Vec::new();
+                {
+                    let range = table
+                        .range((notes_ref.as_str(), "")..)
+                        .map_err(|err| map_redb_storage_err(err, "scan notes table for sync"))?;
+                    for entry in range {
+                        let (k, _) = entry.map_err(|err| {
+                            map_redb_storage_err(err, "read note key during batch sync")
+                        })?;
+                        let (found_ref, found_obj) = k.value();
+                        if found_ref != notes_ref.as_str() {
+                            break;
+                        }
+                        existing_objects.push(found_obj.to_string());
+                    }
+                }
+                for obj in &existing_objects {
+                    let _ = table
+                        .remove((notes_ref.as_str(), obj.as_str()))
+                        .map_err(|err| {
+                            map_redb_storage_err(err, "remove old note row during batch sync")
+                        })?;
+                }
+                for (object, blob) in entries {
+                    let encoded = encode_versioned(
+                        GIT_NOTES_CODEC_VERSION,
+                        &NoteStoredRow { blob: blob.clone() },
+                    )?;
+                    table
+                        .insert((notes_ref.as_str(), object.as_str()), encoded.as_slice())
+                        .map_err(|err| {
+                            map_redb_storage_err(err, "insert synced note row in atomic batch")
+                        })?;
+                }
+            }
+            UpdateRefNotesSync::CasBatch {
+                notes_ref,
+                ops,
+                best_effort_deletes,
+            } => {
+                for op in ops {
+                    match op {
+                        UpdateRefNoteOp::Upsert { object, blob } => {
+                            let encoded = encode_versioned(
+                                GIT_NOTES_CODEC_VERSION,
+                                &NoteStoredRow { blob: blob.clone() },
+                            )?;
+                            table
+                                .insert((notes_ref.as_str(), object.as_str()), encoded.as_slice())
+                                .map_err(|err| {
+                                    map_redb_storage_err(err, "upsert note row in atomic batch")
+                                })?;
+                        }
+                        UpdateRefNoteOp::InsertIfAbsent { object, blob } => {
+                            let actual = match table
+                                .get((notes_ref.as_str(), object.as_str()))
+                                .map_err(|err| {
+                                    map_redb_storage_err(err, "read note for insert CAS in batch")
+                                })? {
+                                Some(guard) => Some(decode_note_row(guard.value())?),
+                                None => None,
+                            };
+                            if let Some(actual_blob) = actual {
+                                return Ok(Err(UpdateRefBatchRejection::NotesConflict {
+                                    notes_ref: notes_ref.clone(),
+                                    object: object.clone(),
+                                    actual_blob: Some(actual_blob),
+                                }));
+                            }
+                            let encoded = encode_versioned(
+                                GIT_NOTES_CODEC_VERSION,
+                                &NoteStoredRow { blob: blob.clone() },
+                            )?;
+                            table
+                                .insert((notes_ref.as_str(), object.as_str()), encoded.as_slice())
+                                .map_err(|err| {
+                                    map_redb_storage_err(err, "insert note CAS in atomic batch")
+                                })?;
+                        }
+                        UpdateRefNoteOp::UpdateIfMatches {
+                            object,
+                            expected_blob,
+                            new_blob,
+                        } => {
+                            let actual = match table
+                                .get((notes_ref.as_str(), object.as_str()))
+                                .map_err(|err| {
+                                    map_redb_storage_err(err, "read note for update CAS in batch")
+                                })? {
+                                Some(guard) => Some(decode_note_row(guard.value())?),
+                                None => None,
+                            };
+                            if actual.as_deref() != Some(expected_blob.as_str()) {
+                                return Ok(Err(UpdateRefBatchRejection::NotesConflict {
+                                    notes_ref: notes_ref.clone(),
+                                    object: object.clone(),
+                                    actual_blob: actual,
+                                }));
+                            }
+                            let encoded = encode_versioned(
+                                GIT_NOTES_CODEC_VERSION,
+                                &NoteStoredRow {
+                                    blob: new_blob.clone(),
+                                },
+                            )?;
+                            table
+                                .insert((notes_ref.as_str(), object.as_str()), encoded.as_slice())
+                                .map_err(|err| {
+                                    map_redb_storage_err(err, "update note CAS in atomic batch")
+                                })?;
+                        }
+                        UpdateRefNoteOp::DeleteIfMatches {
+                            object,
+                            expected_blob,
+                        } => {
+                            let actual = match table
+                                .get((notes_ref.as_str(), object.as_str()))
+                                .map_err(|err| {
+                                    map_redb_storage_err(err, "read note for delete CAS in batch")
+                                })? {
+                                Some(guard) => Some(decode_note_row(guard.value())?),
+                                None => None,
+                            };
+                            if actual.as_deref() != Some(expected_blob.as_str()) {
+                                if !*best_effort_deletes {
+                                    return Ok(Err(UpdateRefBatchRejection::NotesConflict {
+                                        notes_ref: notes_ref.clone(),
+                                        object: object.clone(),
+                                        actual_blob: actual,
+                                    }));
+                                }
+                            } else {
+                                let _ = table
+                                    .remove((notes_ref.as_str(), object.as_str()))
+                                    .map_err(|err| {
+                                        map_redb_storage_err(err, "delete note CAS in atomic batch")
+                                    })?;
+                            }
+                        }
+                        UpdateRefNoteOp::Delete { object } => {
+                            let _ = table
+                                .remove((notes_ref.as_str(), object.as_str()))
+                                .map_err(|err| {
+                                    map_redb_storage_err(err, "delete note in atomic batch")
+                                })?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn read_ref_state_in_tables<
+    TRef: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+    TSym: ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    TPseudo: ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    TGen: ReadableTable<&'static str, &'static [u8]>,
+>(
+    ref_table: &TRef,
+    sym_table: Option<&TSym>,
+    pseudo_table: Option<&TPseudo>,
+    generic_table: Option<&TGen>,
     target: &UpdateRefBatchTarget,
-    scoped_head: Option<&RefTarget>,
+    worktree_id: Option<&str>,
     hash_kind: HashKind,
-) -> StorageResult<Result<Option<String>, UpdateRefBatchRejection>> {
+) -> StorageResult<Result<BatchRefState, UpdateRefBatchRejection>> {
     match target {
-        UpdateRefBatchTarget::LocalBranch { name } => {
-            read_local_branch_oid_in_ref_table(ref_table, name)
+        UpdateRefBatchTarget::Head => {
+            match read_scoped_head_opt_in_ref_table(ref_table, worktree_id, hash_kind)? {
+                Ok(None) => Ok(Ok(BatchRefState::Absent)),
+                Ok(Some(RefTarget::Direct(oid))) => Ok(Ok(BatchRefState::Direct(oid))),
+                Ok(Some(RefTarget::Symbolic(sym))) => Ok(Ok(BatchRefState::Symbolic(
+                    head_symbolic_display_target(&sym),
+                ))),
+                Err(rej) => Ok(Err(rej)),
+            }
         }
         UpdateRefBatchTarget::RemoteHead { remote } => {
             let full_ref = target.full_ref_name();
@@ -981,7 +1274,7 @@ fn read_target_current_in_ref_table<
                 .get(encode_ref_key(&key))
                 .map_err(|err| map_redb_storage_err(err, "read remote HEAD in batch"))?
             else {
-                return Ok(Ok(None));
+                return Ok(Ok(BatchRefState::Absent));
             };
             match decode_ref_target(guard.value())? {
                 RefTarget::Symbolic(sym) if sym.trim().is_empty() => {
@@ -989,12 +1282,9 @@ fn read_target_current_in_ref_table<
                         "corrupt reference '{full_ref}': symbolic remote HEAD branch name is empty"
                     ))))
                 }
-                RefTarget::Symbolic(sym) => Ok(Err(
-                    UpdateRefBatchRejection::SymbolicRemoteHeadUnsupported {
-                        ref_name: full_ref,
-                        target: sym,
-                    },
-                )),
+                RefTarget::Symbolic(sym) => Ok(Ok(BatchRefState::Symbolic(
+                    remote_head_symbolic_display_target(remote, &sym),
+                ))),
                 RefTarget::Direct(oid) => {
                     if let Err(rej) = validate_stored_head_oid(
                         &oid,
@@ -1004,39 +1294,260 @@ fn read_target_current_in_ref_table<
                     ) {
                         return Ok(Err(rej));
                     }
-                    Ok(Ok(Some(oid)))
+                    Ok(Ok(BatchRefState::Direct(oid)))
                 }
             }
         }
+        UpdateRefBatchTarget::PseudoRef { name } => {
+            match read_pseudo_ref_in_opt_table(pseudo_table, name, worktree_id)? {
+                Some(oid) => Ok(Ok(BatchRefState::Direct(oid))),
+                None => Ok(Ok(BatchRefState::Absent)),
+            }
+        }
+        UpdateRefBatchTarget::RootSymref { name } => {
+            match read_symbolic_ref_in_opt_table(sym_table, name, worktree_id)? {
+                Some(sym) => Ok(Ok(BatchRefState::Symbolic(sym))),
+                None => Ok(Ok(BatchRefState::Absent)),
+            }
+        }
+        UpdateRefBatchTarget::LocalBranch { name } => {
+            let full_ref = target.full_ref_name();
+            if let Some(sym) = read_symbolic_ref_in_opt_table(sym_table, &full_ref, None)? {
+                return Ok(Ok(BatchRefState::Symbolic(sym)));
+            }
+            match read_local_branch_oid_in_ref_table(ref_table, name)? {
+                Ok(Some(oid)) => Ok(Ok(BatchRefState::Direct(oid))),
+                Ok(None) => Ok(Ok(BatchRefState::Absent)),
+                Err(rej) => Ok(Err(rej)),
+            }
+        }
         UpdateRefBatchTarget::RemoteBranch { remote, name } => {
+            let full_ref = target.full_ref_name();
+            if let Some(sym) = read_symbolic_ref_in_opt_table(sym_table, &full_ref, None)? {
+                return Ok(Ok(BatchRefState::Symbolic(sym)));
+            }
             match resolve_remote_branch_in_ref_table(ref_table, remote, name)? {
-                Ok((_, current)) => Ok(Ok(current)),
+                Ok((_, Some(oid))) => Ok(Ok(BatchRefState::Direct(oid))),
+                Ok((_, None)) => Ok(Ok(BatchRefState::Absent)),
                 Err(rej) => Ok(Err(rej)),
             }
         }
         UpdateRefBatchTarget::Tag { .. } => {
-            let key = RefKey::Tag {
-                name: target.full_ref_name(),
-            };
+            let full_ref = target.full_ref_name();
+            if let Some(sym) = read_symbolic_ref_in_opt_table(sym_table, &full_ref, None)? {
+                return Ok(Ok(BatchRefState::Symbolic(sym)));
+            }
+            let key = RefKey::Tag { name: full_ref };
             let Some(guard) = ref_table
                 .get(encode_ref_key(&key))
                 .map_err(|err| map_redb_storage_err(err, "read tag ref in batch"))?
             else {
-                return Ok(Ok(None));
+                return Ok(Ok(BatchRefState::Absent));
             };
             match decode_ref_target(guard.value())? {
-                RefTarget::Direct(oid) | RefTarget::Symbolic(oid) => Ok(Ok(Some(oid))),
+                RefTarget::Direct(oid) | RefTarget::Symbolic(oid) => {
+                    Ok(Ok(BatchRefState::Direct(oid)))
+                }
             }
         }
-        UpdateRefBatchTarget::Head => match scoped_head {
-            Some(RefTarget::Symbolic(branch_name)) => {
-                read_local_branch_oid_in_ref_table(ref_table, branch_name)
+        UpdateRefBatchTarget::Generic { name } => {
+            if let Some(sym) = read_symbolic_ref_in_opt_table(sym_table, name, None)? {
+                return Ok(Ok(BatchRefState::Symbolic(sym)));
             }
-            Some(RefTarget::Direct(oid)) => Ok(Ok(Some(oid.clone()))),
-            None => Ok(Err(UpdateRefBatchRejection::Storage(
-                "missing HEAD snapshot".to_string(),
-            ))),
+            match read_generic_ref_in_opt_table(generic_table, name)? {
+                Some(oid) => Ok(Ok(BatchRefState::Direct(oid))),
+                None => Ok(Ok(BatchRefState::Absent)),
+            }
+        }
+    }
+}
+
+type DerefTargetOutcome =
+    Result<(UpdateRefBatchTarget, Option<String>, bool), UpdateRefBatchRejection>;
+
+fn deref_target_in_tables<
+    TRef: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+    TSym: ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    TPseudo: ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    TGen: ReadableTable<&'static str, &'static [u8]>,
+>(
+    ref_table: &TRef,
+    sym_table: Option<&TSym>,
+    pseudo_table: Option<&TPseudo>,
+    generic_table: Option<&TGen>,
+    target: &UpdateRefBatchTarget,
+    worktree_id: Option<&str>,
+    hash_kind: HashKind,
+) -> StorageResult<DerefTargetOutcome> {
+    let mut cur_target = target.clone();
+    let mut via_head = false;
+    let mut visited: HashSet<String> = HashSet::new();
+    for _ in 0..=MAX_BATCH_SYMREF_DEPTH {
+        let cur_name = cur_target.full_ref_name();
+        if !visited.insert(cur_name.clone()) {
+            return Ok(Err(UpdateRefBatchRejection::Storage(format!(
+                "symbolic ref loop detected at '{cur_name}'"
+            ))));
+        }
+        let state = match read_ref_state_in_tables(
+            ref_table,
+            sym_table,
+            pseudo_table,
+            generic_table,
+            &cur_target,
+            worktree_id,
+            hash_kind,
+        )? {
+            Ok(s) => s,
+            Err(rej) => return Ok(Err(rej)),
+        };
+        match state {
+            BatchRefState::Absent => return Ok(Ok((cur_target, None, via_head))),
+            BatchRefState::Direct(oid) => return Ok(Ok((cur_target, Some(oid), via_head))),
+            BatchRefState::Symbolic(next_full) => {
+                if cur_target == UpdateRefBatchTarget::Head {
+                    via_head = true;
+                }
+                let Some(next_target) = update_ref_target_from_full_ref(&next_full) else {
+                    return Ok(Err(UpdateRefBatchRejection::Storage(format!(
+                        "symbolic ref '{cur_name}' points to unsupported target '{next_full}'"
+                    ))));
+                };
+                cur_target = next_target;
+            }
+        }
+    }
+    Ok(Err(UpdateRefBatchRejection::Storage(format!(
+        "symbolic ref depth exceeded for '{}'",
+        target.full_ref_name()
+    ))))
+}
+
+fn load_remote_heads_in_ref_table<
+    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+>(
+    ref_table: &T,
+    commands: &[UpdateRefBatchCommand],
+) -> StorageResult<HashMap<String, RefTarget>> {
+    let mut map = HashMap::new();
+    for cmd in commands {
+        if let UpdateRefBatchTarget::RemoteHead { remote } = &cmd.target
+            && !map.contains_key(remote)
+        {
+            let key = RefKey::RemoteHead {
+                remote: remote.clone(),
+            };
+            if let Some(guard) = ref_table
+                .get(encode_ref_key(&key))
+                .map_err(|err| map_redb_storage_err(err, "read remote HEAD for alias check"))?
+            {
+                map.insert(remote.clone(), decode_ref_target(guard.value())?);
+            }
+        }
+    }
+    Ok(map)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_target_current_in_tables<
+    TRef: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+    TSym: ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    TPseudo: ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    TGen: ReadableTable<&'static str, &'static [u8]>,
+>(
+    ref_table: &TRef,
+    sym_table: Option<&TSym>,
+    pseudo_table: Option<&TPseudo>,
+    generic_table: Option<&TGen>,
+    target: &UpdateRefBatchTarget,
+    no_deref: bool,
+    worktree_id: Option<&str>,
+    hash_kind: HashKind,
+) -> StorageResult<Result<Option<String>, UpdateRefBatchRejection>> {
+    if !no_deref {
+        if *target == UpdateRefBatchTarget::Head {
+            match read_scoped_head_opt_in_ref_table(ref_table, worktree_id, hash_kind)? {
+                Ok(None) => {
+                    return Ok(Err(UpdateRefBatchRejection::Storage(
+                        missing_local_head_detail(worktree_id),
+                    )));
+                }
+                Ok(Some(_)) => {}
+                Err(rej) => return Ok(Err(rej)),
+            }
+        }
+        return match deref_target_in_tables(
+            ref_table,
+            sym_table,
+            pseudo_table,
+            generic_table,
+            target,
+            worktree_id,
+            hash_kind,
+        )? {
+            Ok((_, oid, _)) => Ok(Ok(oid)),
+            Err(rej) => Ok(Err(rej)),
+        };
+    }
+    match read_ref_state_in_tables(
+        ref_table,
+        sym_table,
+        pseudo_table,
+        generic_table,
+        target,
+        worktree_id,
+        hash_kind,
+    )? {
+        Ok(BatchRefState::Absent) => Ok(Ok(None)),
+        Ok(BatchRefState::Direct(oid)) => Ok(Ok(Some(oid))),
+        Ok(BatchRefState::Symbolic(_)) => match deref_target_in_tables(
+            ref_table,
+            sym_table,
+            pseudo_table,
+            generic_table,
+            target,
+            worktree_id,
+            hash_kind,
+        )? {
+            Ok((_, oid, _)) => Ok(Ok(oid)),
+            Err(rej) => Ok(Err(rej)),
         },
+        Err(rej) => Ok(Err(rej)),
+    }
+}
+
+fn direct_ref_key_for_target<
+    TRef: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+>(
+    ref_table: &TRef,
+    target: &UpdateRefBatchTarget,
+    worktree_id: Option<&str>,
+) -> StorageResult<Option<RefKey>> {
+    match target {
+        UpdateRefBatchTarget::Head => Ok(Some(RefKey::LocalHead {
+            worktree_id: worktree_id.map(str::to_string),
+        })),
+        UpdateRefBatchTarget::RemoteHead { remote } => Ok(Some(RefKey::RemoteHead {
+            remote: remote.clone(),
+        })),
+        UpdateRefBatchTarget::LocalBranch { name } => {
+            Ok(Some(RefKey::LocalBranch { name: name.clone() }))
+        }
+        UpdateRefBatchTarget::RemoteBranch { remote, name } => {
+            match resolve_remote_branch_in_ref_table(ref_table, remote, name)? {
+                Ok((key, _)) => Ok(Some(key)),
+                Err(_) => Ok(Some(RefKey::RemoteBranch {
+                    remote: remote.clone(),
+                    name: name.clone(),
+                })),
+            }
+        }
+        UpdateRefBatchTarget::Tag { .. } => Ok(Some(RefKey::Tag {
+            name: target.full_ref_name(),
+        })),
+        UpdateRefBatchTarget::Generic { .. }
+        | UpdateRefBatchTarget::PseudoRef { .. }
+        | UpdateRefBatchTarget::RootSymref { .. } => Ok(None),
     }
 }
 
@@ -3828,9 +4339,21 @@ impl GitStore for RedbGitStore {
                     })?
                     .is_some()
                 {
+                    let generic_table_opt = if has_table_in_wtx(wtx, GENERIC_REFERENCE_TABLE_NAME)?
+                    {
+                        Some(wtx.open_table(GENERIC_REFERENCE_TABLE).map_err(|err| {
+                            map_redb_table_err(
+                                err,
+                                "open generic_reference table for branch rename",
+                            )
+                        })?)
+                    } else {
+                        None
+                    };
                     let is_live = is_symref_live_in_tables(
                         &ref_table,
                         &sym_table,
+                        generic_table_opt.as_ref(),
                         &dst_symref_full,
                         req_owned.current_worktree_id.as_deref(),
                     )?;
@@ -4146,105 +4669,243 @@ impl GitStore for RedbGitStore {
             let ref_table = rtx.open_table(REFERENCE_TABLE).map_err(|err| {
                 map_redb_table_err(err, "open reference table for batch validate")
             })?;
+            let sym_table = open_optional_read_table(
+                rtx,
+                SYMBOLIC_REFERENCE_TABLE,
+                "open symbolic_reference table for batch validate",
+            )?;
+            let pseudo_table = open_optional_read_table(
+                rtx,
+                PSEUDO_REFERENCE_TABLE,
+                "open pseudo_reference table for batch validate",
+            )?;
+            let generic_table = open_optional_read_table(
+                rtx,
+                GENERIC_REFERENCE_TABLE,
+                "open generic_reference table for batch validate",
+            )?;
+            let zero_oid = ObjectHash::zero_str(hash_kind);
+
             let has_head = commands_owned
                 .iter()
                 .any(|cmd| cmd.target == UpdateRefBatchTarget::Head);
             let scoped_head = if has_head {
-                match read_scoped_head_in_ref_table(&ref_table, wt_owned.as_deref(), hash_kind)? {
-                    Ok(head) => Some(head),
+                match read_scoped_head_opt_in_ref_table(&ref_table, wt_owned.as_deref(), hash_kind)?
+                {
+                    Ok(head) => head,
                     Err(rej) => return Ok(Some((None, rej))),
                 }
             } else {
                 None
             };
-            if let Err(rej) =
-                update_ref_check_canonical_aliases(&commands_owned, scoped_head.as_ref())
-            {
+            let remote_heads = load_remote_heads_in_ref_table(&ref_table, &commands_owned)?;
+            if let Err(rej) = update_ref_check_canonical_aliases(
+                &commands_owned,
+                scoped_head.as_ref(),
+                &remote_heads,
+            ) {
                 return Ok(Some((None, rej)));
             }
 
             let mut created_or_updated_local: Vec<(usize, String)> = Vec::new();
             let mut deleted_local: HashSet<String> = HashSet::new();
+            let mut created_or_updated_generic: Vec<(usize, String)> = Vec::new();
+            let mut deleted_generic: HashSet<String> = HashSet::new();
 
             for (idx, cmd) in commands_owned.iter().enumerate() {
                 let full_ref = cmd.target.full_ref_name();
-                let is_verify = matches!(cmd.op, UpdateRefBatchOp::Verify { .. });
 
-                match &cmd.target {
-                    UpdateRefBatchTarget::LocalBranch { name } if !is_verify => {
-                        if let Some(other) = find_checked_out_elsewhere_in_ref_table(
-                            &ref_table,
-                            name,
-                            wt_owned.as_deref(),
-                        )? {
-                            return Ok(Some((
-                                Some(idx),
-                                UpdateRefBatchRejection::CheckedOutElsewhere {
-                                    ref_name: full_ref,
-                                    branch: name.clone(),
-                                    worktree: other,
-                                },
-                            )));
-                        }
-                        if let Err(rej) = check_branch_policy_in_rtx(rtx, name) {
-                            return Ok(Some((Some(idx), rej)));
-                        }
+                if cmd.op.is_symref() {
+                    if matches!(
+                        cmd.op,
+                        UpdateRefBatchOp::SymrefDelete { .. }
+                            | UpdateRefBatchOp::SymrefVerify { .. }
+                    ) && !cmd.no_deref
+                    {
+                        let kw = if matches!(cmd.op, UpdateRefBatchOp::SymrefDelete { .. }) {
+                            "symref-delete"
+                        } else {
+                            "symref-verify"
+                        };
+                        return Ok(Some((
+                            Some(idx),
+                            UpdateRefBatchRejection::Storage(format!(
+                                "{kw}: cannot operate with deref mode"
+                            )),
+                        )));
                     }
-                    UpdateRefBatchTarget::Head if !is_verify => {
-                        if matches!(cmd.op, UpdateRefBatchOp::Delete { .. }) {
-                            return Ok(Some((
-                                Some(idx),
-                                UpdateRefBatchRejection::Storage(
-                                    "cannot delete HEAD via update-ref".to_string(),
-                                ),
-                            )));
-                        }
-                        if let Some(RefTarget::Symbolic(branch_name)) = &scoped_head {
-                            let current_branch =
-                                read_local_branch_oid_in_ref_table(&ref_table, branch_name)?;
-                            let current_branch = match current_branch {
-                                Ok(v) => v,
+                    let effective_target =
+                        if matches!(cmd.op, UpdateRefBatchOp::SymrefUpdate { .. }) && !cmd.no_deref
+                        {
+                            match deref_target_in_tables(
+                                &ref_table,
+                                sym_table.as_ref(),
+                                pseudo_table.as_ref(),
+                                generic_table.as_ref(),
+                                &cmd.target,
+                                wt_owned.as_deref(),
+                                hash_kind,
+                            )? {
+                                Ok((t, _, _)) => t,
                                 Err(rej) => return Ok(Some((Some(idx), rej))),
-                            };
-                            if current_branch.is_none() {
-                                return Ok(Some((
-                                    Some(idx),
-                                    UpdateRefBatchRejection::UnbornHeadUnsupported {
-                                        branch: branch_name.clone(),
-                                    },
-                                )));
                             }
+                        } else {
+                            cmd.target.clone()
+                        };
+                    let eff_name = effective_target.full_ref_name();
+                    let state = match read_ref_state_in_tables(
+                        &ref_table,
+                        sym_table.as_ref(),
+                        pseudo_table.as_ref(),
+                        generic_table.as_ref(),
+                        &effective_target,
+                        wt_owned.as_deref(),
+                        hash_kind,
+                    )? {
+                        Ok(s) => s,
+                        Err(rej) => return Ok(Some((Some(idx), rej))),
+                    };
+                    let check_res = match &cmd.op {
+                        UpdateRefBatchOp::SymrefCreate { .. } => update_ref_check_symref_expected(
+                            &eff_name,
+                            Some(&UpdateRefSymrefExpected::MustNotExist),
+                            &state,
+                            hash_kind,
+                        ),
+                        UpdateRefBatchOp::SymrefUpdate { expected, .. } => {
+                            update_ref_check_symref_expected(
+                                &eff_name,
+                                expected.as_ref(),
+                                &state,
+                                hash_kind,
+                            )
+                        }
+                        UpdateRefBatchOp::SymrefDelete { expected } => {
+                            if let BatchRefState::Direct(_) = &state
+                                && !matches!(expected, Some(UpdateRefSymrefExpected::Oid(_)))
+                            {
+                                Err(UpdateRefBatchRejection::Storage(format!(
+                                    "cannot lock ref '{eff_name}': expected symref, found regular ref"
+                                )))
+                            } else {
+                                update_ref_check_symref_expected(
+                                    &eff_name,
+                                    expected.as_ref(),
+                                    &state,
+                                    hash_kind,
+                                )
+                            }
+                        }
+                        UpdateRefBatchOp::SymrefVerify { expected } => {
+                            let exp = expected
+                                .as_ref()
+                                .unwrap_or(&UpdateRefSymrefExpected::MustNotExist);
+                            update_ref_check_symref_expected(&eff_name, Some(exp), &state, hash_kind)
+                        }
+                        _ => Ok(()),
+                    };
+                    if let Err(rej) = check_res {
+                        return Ok(Some((Some(idx), rej)));
+                    }
+                    continue;
+                }
+
+                let is_verify = cmd.op.is_verify();
+                let (effective_target, current) = if cmd.no_deref {
+                    let cur = match read_target_current_in_tables(
+                        &ref_table,
+                        sym_table.as_ref(),
+                        pseudo_table.as_ref(),
+                        generic_table.as_ref(),
+                        &cmd.target,
+                        true,
+                        wt_owned.as_deref(),
+                        hash_kind,
+                    )? {
+                        Ok(v) => v,
+                        Err(rej) => return Ok(Some((Some(idx), rej))),
+                    };
+                    (cmd.target.clone(), cur)
+                } else {
+                    if cmd.target == UpdateRefBatchTarget::Head && scoped_head.is_none() {
+                        return Ok(Some((
+                            Some(idx),
+                            UpdateRefBatchRejection::Storage(missing_local_head_detail(
+                                wt_owned.as_deref(),
+                            )),
+                        )));
+                    }
+                    match deref_target_in_tables(
+                        &ref_table,
+                        sym_table.as_ref(),
+                        pseudo_table.as_ref(),
+                        generic_table.as_ref(),
+                        &cmd.target,
+                        wt_owned.as_deref(),
+                        hash_kind,
+                    )? {
+                        Ok((eff, cur, _)) => (eff, cur),
+                        Err(rej) => return Ok(Some((Some(idx), rej))),
+                    }
+                };
+
+                let eff_full_ref = effective_target.full_ref_name();
+                if cmd.no_deref
+                    && matches!(cmd.op, UpdateRefBatchOp::Create { .. })
+                    && !matches!(
+                        effective_target,
+                        UpdateRefBatchTarget::Head
+                            | UpdateRefBatchTarget::RemoteHead { .. }
+                            | UpdateRefBatchTarget::PseudoRef { .. }
+                    )
+                    && read_symbolic_ref_in_opt_table(
+                        sym_table.as_ref(),
+                        &eff_full_ref,
+                        wt_owned.as_deref(),
+                    )?
+                    .is_some()
+                {
+                    return Ok(Some((
+                        Some(idx),
+                        UpdateRefBatchRejection::MustNotExist {
+                            ref_name: full_ref,
+                            actual: current.unwrap_or(zero_oid),
+                        },
+                    )));
+                }
+
+                if !is_verify {
+                    match &effective_target {
+                        UpdateRefBatchTarget::LocalBranch { name } => {
                             if let Some(other) = find_checked_out_elsewhere_in_ref_table(
                                 &ref_table,
-                                branch_name,
+                                name,
                                 wt_owned.as_deref(),
                             )? {
                                 return Ok(Some((
                                     Some(idx),
                                     UpdateRefBatchRejection::CheckedOutElsewhere {
-                                        ref_name: format!("refs/heads/{branch_name}"),
-                                        branch: branch_name.clone(),
+                                        ref_name: eff_full_ref,
+                                        branch: name.clone(),
                                         worktree: other,
                                     },
                                 )));
                             }
-                            if let Err(rej) = check_branch_policy_in_rtx(rtx, branch_name) {
+                            if let Err(rej) = check_branch_policy_in_rtx(rtx, name) {
                                 return Ok(Some((Some(idx), rej)));
                             }
                         }
+                        UpdateRefBatchTarget::RootSymref { name } => {
+                            return Ok(Some((
+                                Some(idx),
+                                UpdateRefBatchRejection::Storage(format!(
+                                    "cannot write direct OID to root symbolic ref '{name}'"
+                                )),
+                            )));
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-
-                let current = match read_target_current_in_ref_table(
-                    &ref_table,
-                    &cmd.target,
-                    scoped_head.as_ref(),
-                    hash_kind,
-                )? {
-                    Ok(v) => v,
-                    Err(rej) => return Ok(Some((Some(idx), rej))),
-                };
 
                 let check_res = match &cmd.op {
                     UpdateRefBatchOp::Update { expected, .. } => {
@@ -4262,12 +4923,13 @@ impl GitStore for RedbGitStore {
                     UpdateRefBatchOp::Verify { expected } => {
                         update_ref_check_verify(&full_ref, expected.as_ref(), &current, hash_kind)
                     }
+                    _ => Ok(()),
                 };
                 if let Err(rej) = check_res {
                     return Ok(Some((Some(idx), rej)));
                 }
 
-                match (&cmd.target, &cmd.op) {
+                match (&effective_target, &cmd.op) {
                     (
                         UpdateRefBatchTarget::LocalBranch { name },
                         UpdateRefBatchOp::Update { .. } | UpdateRefBatchOp::Create { .. },
@@ -4281,12 +4943,16 @@ impl GitStore for RedbGitStore {
                         deleted_local.insert(name.clone());
                     }
                     (
-                        UpdateRefBatchTarget::Head,
+                        UpdateRefBatchTarget::Generic { name },
                         UpdateRefBatchOp::Update { .. } | UpdateRefBatchOp::Create { .. },
                     ) => {
-                        if let Some(RefTarget::Symbolic(branch_name)) = &scoped_head {
-                            created_or_updated_local.push((idx, branch_name.clone()));
-                        }
+                        created_or_updated_generic.push((idx, name.clone()));
+                    }
+                    (
+                        UpdateRefBatchTarget::Generic { name },
+                        UpdateRefBatchOp::Delete { .. },
+                    ) => {
+                        deleted_generic.insert(name.clone());
                     }
                     _ => {}
                 }
@@ -4331,6 +4997,51 @@ impl GitStore for RedbGitStore {
                 }
             }
 
+            // Enforce post-batch D/F namespace exclusivity for generic refs independently
+            // of local branches so `refs/foo` and `refs/heads/refs/foo` never collide.
+            if !created_or_updated_generic.is_empty() {
+                let mut projected_names: Vec<String> = Vec::new();
+                if let Some(g_table) = generic_table.as_ref() {
+                    for entry in g_table
+                        .iter()
+                        .map_err(|err| {
+                            map_redb_storage_err(err, "scan generic refs for validate D/F check")
+                        })?
+                    {
+                        let (k, _) = entry.map_err(|err| {
+                            map_redb_storage_err(
+                                err,
+                                "read generic ref key during validate D/F check",
+                            )
+                        })?;
+                        let existing_name = k.value();
+                        if !deleted_generic.contains(existing_name) {
+                            projected_names.push(existing_name.to_string());
+                        }
+                    }
+                }
+                for (_, name) in &created_or_updated_generic {
+                    if !projected_names.iter().any(|n| n == name) {
+                        projected_names.push(name.clone());
+                    }
+                }
+                for (idx, generic_name) in &created_or_updated_generic {
+                    if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                        generic_name,
+                        projected_names.iter().map(String::as_str),
+                        Some(generic_name.as_str()),
+                    ) {
+                        return Ok(Some((
+                            Some(*idx),
+                            UpdateRefBatchRejection::NamespaceConflict {
+                                ref_name: generic_name.clone(),
+                                conflicting,
+                            },
+                        )));
+                    }
+                }
+            }
+
             Ok(None)
         })
         .await
@@ -4341,7 +5052,8 @@ impl GitStore for RedbGitStore {
         req: &UpdateRefBatchRequest,
     ) -> StorageResult<UpdateRefBatchOutcome> {
         validate_update_ref_batch_commands(req.worktree_id.as_deref(), &req.commands)?;
-        if req.commands.is_empty() {
+        validate_update_ref_notes_sync(&req.notes_sync)?;
+        if req.commands.is_empty() && req.notes_sync.is_empty() {
             let _ = self.writable_db()?;
             return Ok(UpdateRefBatchOutcome::Applied(Vec::new()));
         }
@@ -4363,18 +5075,39 @@ impl GitStore for RedbGitStore {
             let mut ref_table = wtx
                 .open_table(REFERENCE_TABLE)
                 .map_err(|err| map_redb_table_err(err, "open reference table for batch update"))?;
+            let sym_table_opt = if has_table_in_wtx(wtx, SYMBOLIC_REFERENCE_TABLE_NAME)? {
+                Some(wtx.open_table(SYMBOLIC_REFERENCE_TABLE).map_err(|err| {
+                    map_redb_table_err(err, "open symbolic_reference table for batch read")
+                })?)
+            } else {
+                None
+            };
+            let pseudo_table_opt = if has_table_in_wtx(wtx, PSEUDO_REFERENCE_TABLE_NAME)? {
+                Some(wtx.open_table(PSEUDO_REFERENCE_TABLE).map_err(|err| {
+                    map_redb_table_err(err, "open pseudo_reference table for batch read")
+                })?)
+            } else {
+                None
+            };
+            let generic_table_opt = if has_table_in_wtx(wtx, GENERIC_REFERENCE_TABLE_NAME)? {
+                Some(wtx.open_table(GENERIC_REFERENCE_TABLE).map_err(|err| {
+                    map_redb_table_err(err, "open generic_reference table for batch read")
+                })?)
+            } else {
+                None
+            };
 
             let has_head = req_owned
                 .commands
                 .iter()
                 .any(|cmd| cmd.target == UpdateRefBatchTarget::Head);
             let scoped_head = if has_head {
-                match read_scoped_head_in_ref_table(
+                match read_scoped_head_opt_in_ref_table(
                     &ref_table,
                     req_owned.worktree_id.as_deref(),
                     req_owned.hash_kind,
                 )? {
-                    Ok(head) => Some(head),
+                    Ok(head) => head,
                     Err(rejection) => {
                         return Ok((
                             false,
@@ -4388,10 +5121,13 @@ impl GitStore for RedbGitStore {
             } else {
                 None
             };
+            let remote_heads = load_remote_heads_in_ref_table(&ref_table, &req_owned.commands)?;
 
-            if let Err(rejection) =
-                update_ref_check_canonical_aliases(&req_owned.commands, scoped_head.as_ref())
-            {
+            if let Err(rejection) = update_ref_check_canonical_aliases(
+                &req_owned.commands,
+                scoped_head.as_ref(),
+                &remote_heads,
+            ) {
                 return Ok((
                     false,
                     UpdateRefBatchOutcome::Rejected {
@@ -4402,7 +5138,12 @@ impl GitStore for RedbGitStore {
             }
 
             let mut ref_mutations: Vec<(RefKey, Option<RefTarget>, bool)> = Vec::new();
+            let mut symref_mutations: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+            let mut pseudo_ref_mutations: Vec<(String, Option<String>, Option<String>)> =
+                Vec::new();
+            let mut generic_ref_mutations: Vec<(String, Option<String>)> = Vec::new();
             let mut created_or_updated_local: Vec<(usize, String)> = Vec::new();
+            let mut created_or_updated_generic: Vec<(usize, String)> = Vec::new();
             let mut branch_metadata_deletes: Vec<String> = Vec::new();
             let mut reflog_writes: Vec<ReflogWrite> = Vec::new();
             let mut outcomes: Vec<UpdateRefCommandOutcome> =
@@ -4426,11 +5167,267 @@ impl GitStore for RedbGitStore {
             for (idx, cmd) in req_owned.commands.iter().enumerate() {
                 let full_ref = cmd.target.full_ref_name();
 
-                if let UpdateRefBatchOp::Verify { expected } = &cmd.op {
-                    let current = match read_target_current_in_ref_table(
+                // 1. Symbolic-ref commands (`symref-create`, `symref-update`, `symref-delete`, `symref-verify`).
+                if cmd.op.is_symref() {
+                    if matches!(
+                        cmd.op,
+                        UpdateRefBatchOp::SymrefDelete { .. }
+                            | UpdateRefBatchOp::SymrefVerify { .. }
+                    ) && !cmd.no_deref
+                    {
+                        let kw = if matches!(cmd.op, UpdateRefBatchOp::SymrefDelete { .. }) {
+                            "symref-delete"
+                        } else {
+                            "symref-verify"
+                        };
+                        return Ok((
+                            false,
+                            UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection: UpdateRefBatchRejection::Storage(format!(
+                                    "{kw}: cannot operate with deref mode"
+                                )),
+                            },
+                        ));
+                    }
+                    let effective_target =
+                        if matches!(cmd.op, UpdateRefBatchOp::SymrefUpdate { .. }) && !cmd.no_deref
+                        {
+                            match deref_target_in_tables(
+                                &ref_table,
+                                sym_table_opt.as_ref(),
+                                pseudo_table_opt.as_ref(),
+                                generic_table_opt.as_ref(),
+                                &cmd.target,
+                                req_owned.worktree_id.as_deref(),
+                                req_owned.hash_kind,
+                            )? {
+                                Ok((t, _, _)) => t,
+                                Err(rejection) => {
+                                    return Ok((
+                                        false,
+                                        UpdateRefBatchOutcome::Rejected {
+                                            failed_index: Some(idx),
+                                            rejection,
+                                        },
+                                    ));
+                                }
+                            }
+                        } else {
+                            cmd.target.clone()
+                        };
+                    let eff_name = effective_target.full_ref_name();
+                    let state = match read_ref_state_in_tables(
                         &ref_table,
+                        sym_table_opt.as_ref(),
+                        pseudo_table_opt.as_ref(),
+                        generic_table_opt.as_ref(),
+                        &effective_target,
+                        req_owned.worktree_id.as_deref(),
+                        req_owned.hash_kind,
+                    )? {
+                        Ok(s) => s,
+                        Err(rejection) => {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                },
+                            ));
+                        }
+                    };
+                    match &cmd.op {
+                        UpdateRefBatchOp::SymrefVerify { expected } => {
+                            let exp = expected
+                                .as_ref()
+                                .unwrap_or(&UpdateRefSymrefExpected::MustNotExist);
+                            if let Err(rejection) = update_ref_check_symref_expected(
+                                &eff_name,
+                                Some(exp),
+                                &state,
+                                req_owned.hash_kind,
+                            ) {
+                                return Ok((
+                                    false,
+                                    UpdateRefBatchOutcome::Rejected {
+                                        failed_index: Some(idx),
+                                        rejection,
+                                    },
+                                ));
+                            }
+                            let old_val = match state {
+                                BatchRefState::Absent => None,
+                                BatchRefState::Direct(o) => Some(o),
+                                BatchRefState::Symbolic(t) => Some(format!("ref:{t}")),
+                            };
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: old_val.clone(),
+                                new: old_val,
+                            });
+                        }
+                        UpdateRefBatchOp::SymrefDelete { expected } => {
+                            if let BatchRefState::Direct(_) = &state
+                                && !matches!(expected, Some(UpdateRefSymrefExpected::Oid(_)))
+                            {
+                                return Ok((
+                                    false,
+                                    UpdateRefBatchOutcome::Rejected {
+                                        failed_index: Some(idx),
+                                        rejection: UpdateRefBatchRejection::Storage(format!(
+                                            "cannot lock ref '{eff_name}': expected symref, found regular ref"
+                                        )),
+                                    },
+                                ));
+                            }
+                            if let Err(rejection) = update_ref_check_symref_expected(
+                                &eff_name,
+                                expected.as_ref(),
+                                &state,
+                                req_owned.hash_kind,
+                            ) {
+                                return Ok((
+                                    false,
+                                    UpdateRefBatchOutcome::Rejected {
+                                        failed_index: Some(idx),
+                                        rejection,
+                                    },
+                                ));
+                            }
+                            match &effective_target {
+                                UpdateRefBatchTarget::Head => {
+                                    if !matches!(state, BatchRefState::Absent) {
+                                        ref_mutations.push((
+                                            RefKey::LocalHead {
+                                                worktree_id: req_owned.worktree_id.clone(),
+                                            },
+                                            None,
+                                            true,
+                                        ));
+                                    }
+                                }
+                                UpdateRefBatchTarget::RemoteHead { remote } => {
+                                    if !matches!(state, BatchRefState::Absent) {
+                                        ref_mutations.push((
+                                            RefKey::RemoteHead {
+                                                remote: remote.clone(),
+                                            },
+                                            None,
+                                            true,
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    if matches!(state, BatchRefState::Symbolic(_)) {
+                                        symref_mutations.push((
+                                            eff_name,
+                                            None,
+                                            req_owned.worktree_id.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+                            let old_val = match state {
+                                BatchRefState::Symbolic(t) => Some(format!("ref:{t}")),
+                                BatchRefState::Direct(o) => Some(o),
+                                BatchRefState::Absent => None,
+                            };
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: old_val,
+                                new: None,
+                            });
+                        }
+                        UpdateRefBatchOp::SymrefCreate { new_target }
+                        | UpdateRefBatchOp::SymrefUpdate { new_target, .. } => {
+                            let expected_opt = match &cmd.op {
+                                UpdateRefBatchOp::SymrefCreate { .. } => {
+                                    Some(UpdateRefSymrefExpected::MustNotExist)
+                                }
+                                UpdateRefBatchOp::SymrefUpdate { expected, .. } => expected.clone(),
+                                _ => None,
+                            };
+                            if let Err(rejection) = update_ref_check_symref_expected(
+                                &eff_name,
+                                expected_opt.as_ref(),
+                                &state,
+                                req_owned.hash_kind,
+                            ) {
+                                return Ok((
+                                    false,
+                                    UpdateRefBatchOutcome::Rejected {
+                                        failed_index: Some(idx),
+                                        rejection,
+                                    },
+                                ));
+                            }
+                            match &effective_target {
+                                UpdateRefBatchTarget::Head => {
+                                    let stored = head_symbolic_stored_target(new_target);
+                                    ref_mutations.push((
+                                        RefKey::LocalHead {
+                                            worktree_id: req_owned.worktree_id.clone(),
+                                        },
+                                        Some(RefTarget::Symbolic(stored)),
+                                        true,
+                                    ));
+                                }
+                                UpdateRefBatchTarget::RemoteHead { remote } => {
+                                    let stored =
+                                        remote_head_symbolic_stored_target(remote, new_target);
+                                    ref_mutations.push((
+                                        RefKey::RemoteHead {
+                                            remote: remote.clone(),
+                                        },
+                                        Some(RefTarget::Symbolic(stored)),
+                                        true,
+                                    ));
+                                }
+                                _ => {
+                                    if matches!(state, BatchRefState::Direct(_)) {
+                                        if let UpdateRefBatchTarget::Generic { name } =
+                                            &effective_target
+                                        {
+                                            generic_ref_mutations.push((name.clone(), None));
+                                        } else if let Some(direct_key) = direct_ref_key_for_target(
+                                            &ref_table,
+                                            &effective_target,
+                                            req_owned.worktree_id.as_deref(),
+                                        )? {
+                                            ref_mutations.push((direct_key, None, true));
+                                        }
+                                    }
+                                    symref_mutations.push((
+                                        eff_name,
+                                        Some(new_target.clone()),
+                                        req_owned.worktree_id.clone(),
+                                    ));
+                                }
+                            }
+                            let old_val = match state {
+                                BatchRefState::Symbolic(t) => Some(format!("ref:{t}")),
+                                BatchRefState::Direct(o) => Some(o),
+                                BatchRefState::Absent => None,
+                            };
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: old_val,
+                                new: Some(format!("ref:{new_target}")),
+                            });
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                // 2. Direct verify command.
+                if let UpdateRefBatchOp::Verify { expected } = &cmd.op {
+                    let current = match read_target_current_in_tables(
+                        &ref_table,
+                        sym_table_opt.as_ref(),
+                        pseudo_table_opt.as_ref(),
+                        generic_table_opt.as_ref(),
                         &cmd.target,
-                        scoped_head.as_ref(),
+                        cmd.no_deref,
+                        req_owned.worktree_id.as_deref(),
                         req_owned.hash_kind,
                     )? {
                         Ok(v) => v,
@@ -4465,6 +5462,7 @@ impl GitStore for RedbGitStore {
                     continue;
                 }
 
+                // 3. Direct update / create / delete command.
                 let (new_value, expected_owned): (Option<&str>, Option<UpdateRefExpected>) =
                     match &cmd.op {
                         UpdateRefBatchOp::Update { new_oid, expected } => {
@@ -4475,10 +5473,136 @@ impl GitStore for RedbGitStore {
                             Some(UpdateRefExpected::MustNotExist),
                         ),
                         UpdateRefBatchOp::Delete { expected } => (None, expected.clone()),
-                        UpdateRefBatchOp::Verify { .. } => continue,
+                        _ => continue,
                     };
 
-                match &cmd.target {
+                let (effective_target, current_for_cas, via_attached_head) = if cmd.no_deref {
+                    let cur = match read_target_current_in_tables(
+                        &ref_table,
+                        sym_table_opt.as_ref(),
+                        pseudo_table_opt.as_ref(),
+                        generic_table_opt.as_ref(),
+                        &cmd.target,
+                        true,
+                        req_owned.worktree_id.as_deref(),
+                        req_owned.hash_kind,
+                    )? {
+                        Ok(v) => v,
+                        Err(rejection) => {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                },
+                            ));
+                        }
+                    };
+                    (cmd.target.clone(), cur, false)
+                } else {
+                    if cmd.target == UpdateRefBatchTarget::Head && scoped_head.is_none() {
+                        return Ok((
+                            false,
+                            UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection: UpdateRefBatchRejection::Storage(
+                                    missing_local_head_detail(req_owned.worktree_id.as_deref()),
+                                ),
+                            },
+                        ));
+                    }
+                    match deref_target_in_tables(
+                        &ref_table,
+                        sym_table_opt.as_ref(),
+                        pseudo_table_opt.as_ref(),
+                        generic_table_opt.as_ref(),
+                        &cmd.target,
+                        req_owned.worktree_id.as_deref(),
+                        req_owned.hash_kind,
+                    )? {
+                        Ok(triple) => triple,
+                        Err(rejection) => {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                },
+                            ));
+                        }
+                    }
+                };
+
+                let eff_full_ref = effective_target.full_ref_name();
+
+                // If `--no-deref` targets a ref that is currently a `symbolic_reference` row:
+                // verify CAS against dereferenced OID, schedule symref removal, and either
+                // finish (delete) or fall through to insert the direct ref.
+                let mut cas_already_checked = false;
+                if cmd.no_deref
+                    && !matches!(
+                        effective_target,
+                        UpdateRefBatchTarget::Head
+                            | UpdateRefBatchTarget::RemoteHead { .. }
+                            | UpdateRefBatchTarget::PseudoRef { .. }
+                    )
+                    && read_symbolic_ref_in_opt_table(
+                        sym_table_opt.as_ref(),
+                        &eff_full_ref,
+                        req_owned.worktree_id.as_deref(),
+                    )?
+                    .is_some()
+                {
+                    if matches!(cmd.op, UpdateRefBatchOp::Create { .. }) {
+                        return Ok((
+                            false,
+                            UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection: UpdateRefBatchRejection::MustNotExist {
+                                    ref_name: full_ref,
+                                    actual: current_for_cas.unwrap_or_else(|| zero_oid.clone()),
+                                },
+                            },
+                        ));
+                    }
+                    if let Err(rejection) = update_ref_check_cas(
+                        &full_ref,
+                        expected_owned.as_ref(),
+                        &current_for_cas,
+                        req_owned.hash_kind,
+                    ) {
+                        return Ok((
+                            false,
+                            UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection,
+                            },
+                        ));
+                    }
+                    cas_already_checked = true;
+                    symref_mutations.push((
+                        eff_full_ref.clone(),
+                        None,
+                        req_owned.worktree_id.clone(),
+                    ));
+                    if new_value.is_none() {
+                        let old_for_log =
+                            current_for_cas.clone().unwrap_or_else(|| zero_oid.clone());
+                        reflog_writes.push(make_log(
+                            eff_full_ref,
+                            old_for_log,
+                            zero_oid.clone(),
+                            None,
+                        ));
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: current_for_cas,
+                            new: None,
+                        });
+                        continue;
+                    }
+                }
+
+                match &effective_target {
                     UpdateRefBatchTarget::LocalBranch { name } => {
                         if let Some(other) = find_checked_out_elsewhere_in_ref_table(
                             &ref_table,
@@ -4490,7 +5614,7 @@ impl GitStore for RedbGitStore {
                                 UpdateRefBatchOutcome::Rejected {
                                     failed_index: Some(idx),
                                     rejection: UpdateRefBatchRejection::CheckedOutElsewhere {
-                                        ref_name: full_ref,
+                                        ref_name: eff_full_ref,
                                         branch: name.clone(),
                                         worktree: other,
                                     },
@@ -4506,24 +5630,32 @@ impl GitStore for RedbGitStore {
                                 },
                             ));
                         }
-                        let current = match read_local_branch_oid_in_ref_table(&ref_table, name)? {
-                            Ok(v) => v,
-                            Err(rejection) => {
-                                return Ok((
-                                    false,
-                                    UpdateRefBatchOutcome::Rejected {
-                                        failed_index: Some(idx),
-                                        rejection,
-                                    },
-                                ));
-                            }
+                        let direct_current =
+                            match read_local_branch_oid_in_ref_table(&ref_table, name)? {
+                                Ok(v) => v,
+                                Err(rejection) => {
+                                    return Ok((
+                                        false,
+                                        UpdateRefBatchOutcome::Rejected {
+                                            failed_index: Some(idx),
+                                            rejection,
+                                        },
+                                    ));
+                                }
+                            };
+                        let current = if cas_already_checked {
+                            current_for_cas.clone()
+                        } else {
+                            direct_current.clone()
                         };
-                        if let Err(rejection) = update_ref_check_cas(
-                            &full_ref,
-                            expected_owned.as_ref(),
-                            &current,
-                            req_owned.hash_kind,
-                        ) {
+                        if !cas_already_checked
+                            && let Err(rejection) = update_ref_check_cas(
+                                &full_ref,
+                                expected_owned.as_ref(),
+                                &current,
+                                req_owned.hash_kind,
+                            )
+                        {
                             return Ok((
                                 false,
                                 UpdateRefBatchOutcome::Rejected {
@@ -4535,7 +5667,7 @@ impl GitStore for RedbGitStore {
 
                         let key = RefKey::LocalBranch { name: name.clone() };
                         if let Some(new_oid) = new_value {
-                            let changed = current.as_deref() != Some(new_oid);
+                            let changed = direct_current.as_deref() != Some(new_oid);
                             ref_mutations.push((
                                 key,
                                 Some(RefTarget::Direct(new_oid.to_string())),
@@ -4544,7 +5676,81 @@ impl GitStore for RedbGitStore {
                             created_or_updated_local.push((idx, name.clone()));
                             let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
                             reflog_writes.push(make_log(
-                                full_ref,
+                                eff_full_ref,
+                                old_for_log.clone(),
+                                new_oid.to_string(),
+                                None,
+                            ));
+                            if via_attached_head {
+                                reflog_writes.push(make_log(
+                                    REFLOG_HEAD_REF_NAME.to_string(),
+                                    old_for_log,
+                                    new_oid.to_string(),
+                                    req_owned.worktree_id.clone(),
+                                ));
+                            }
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: current,
+                                new: Some(new_oid.to_string()),
+                            });
+                        } else if let Some(old_oid) = current {
+                            ref_mutations.push((key, None, true));
+                            branch_metadata_deletes.push(name.clone());
+                            reflog_writes.push(make_log(
+                                eff_full_ref,
+                                old_oid.clone(),
+                                zero_oid.clone(),
+                                None,
+                            ));
+                            if via_attached_head {
+                                reflog_writes.push(make_log(
+                                    REFLOG_HEAD_REF_NAME.to_string(),
+                                    old_oid.clone(),
+                                    zero_oid.clone(),
+                                    req_owned.worktree_id.clone(),
+                                ));
+                            }
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: Some(old_oid),
+                                new: None,
+                            });
+                        } else {
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: None,
+                                new: None,
+                            });
+                        }
+                    }
+                    UpdateRefBatchTarget::Generic { name } => {
+                        let direct_current =
+                            read_generic_ref_in_opt_table(generic_table_opt.as_ref(), name)?;
+                        let current = if cas_already_checked {
+                            current_for_cas.clone()
+                        } else {
+                            direct_current.clone()
+                        };
+                        if !cas_already_checked
+                            && let Err(rejection) = update_ref_check_cas(
+                                &full_ref,
+                                expected_owned.as_ref(),
+                                &current,
+                                req_owned.hash_kind,
+                            )
+                        {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                },
+                            ));
+                        }
+                        if let Some(new_oid) = new_value {
+                            generic_ref_mutations.push((name.clone(), Some(new_oid.to_string())));
+                            created_or_updated_generic.push((idx, name.clone()));
+                            let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
+                            reflog_writes.push(make_log(
+                                eff_full_ref,
                                 old_for_log,
                                 new_oid.to_string(),
                                 None,
@@ -4554,10 +5760,9 @@ impl GitStore for RedbGitStore {
                                 new: Some(new_oid.to_string()),
                             });
                         } else if let Some(old_oid) = current {
-                            ref_mutations.push((key, None, true));
-                            branch_metadata_deletes.push(name.clone());
+                            generic_ref_mutations.push((name.clone(), None));
                             reflog_writes.push(make_log(
-                                full_ref,
+                                eff_full_ref,
                                 old_oid.clone(),
                                 zero_oid.clone(),
                                 None,
@@ -4573,24 +5778,12 @@ impl GitStore for RedbGitStore {
                             });
                         }
                     }
-                    UpdateRefBatchTarget::RemoteHead { remote } => {
-                        let current = match read_target_current_in_ref_table(
-                            &ref_table,
-                            &cmd.target,
-                            scoped_head.as_ref(),
-                            req_owned.hash_kind,
-                        )? {
-                            Ok(v) => v,
-                            Err(rejection) => {
-                                return Ok((
-                                    false,
-                                    UpdateRefBatchOutcome::Rejected {
-                                        failed_index: Some(idx),
-                                        rejection,
-                                    },
-                                ));
-                            }
-                        };
+                    UpdateRefBatchTarget::PseudoRef { name } => {
+                        let current = read_pseudo_ref_in_opt_table(
+                            pseudo_table_opt.as_ref(),
+                            name,
+                            req_owned.worktree_id.as_deref(),
+                        )?;
                         if let Err(rejection) = update_ref_check_cas(
                             &full_ref,
                             expected_owned.as_ref(),
@@ -4605,31 +5798,88 @@ impl GitStore for RedbGitStore {
                                 },
                             ));
                         }
-                        let key = RefKey::RemoteHead {
-                            remote: remote.clone(),
-                        };
                         if let Some(new_oid) = new_value {
-                            let changed = current.as_deref() != Some(new_oid);
-                            ref_mutations.push((
-                                key,
-                                Some(RefTarget::Direct(new_oid.to_string())),
-                                changed,
-                            ));
-                            let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
-                            reflog_writes.push(make_log(
-                                full_ref,
-                                old_for_log,
-                                new_oid.to_string(),
-                                None,
+                            pseudo_ref_mutations.push((
+                                name.clone(),
+                                Some(new_oid.to_string()),
+                                req_owned.worktree_id.clone(),
                             ));
                             outcomes.push(UpdateRefCommandOutcome {
                                 old: current,
                                 new: Some(new_oid.to_string()),
                             });
                         } else if let Some(old_oid) = current {
+                            pseudo_ref_mutations.push((
+                                name.clone(),
+                                None,
+                                req_owned.worktree_id.clone(),
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: Some(old_oid),
+                                new: None,
+                            });
+                        } else {
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: None,
+                                new: None,
+                            });
+                        }
+                    }
+                    UpdateRefBatchTarget::RootSymref { name } => {
+                        return Ok((
+                            false,
+                            UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection: UpdateRefBatchRejection::Storage(format!(
+                                    "cannot write direct OID to root symbolic ref '{name}'"
+                                )),
+                            },
+                        ));
+                    }
+                    UpdateRefBatchTarget::RemoteHead { remote } => {
+                        if let Err(rejection) = update_ref_check_cas(
+                            &full_ref,
+                            expected_owned.as_ref(),
+                            &current_for_cas,
+                            req_owned.hash_kind,
+                        ) {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                },
+                            ));
+                        }
+                        let key = RefKey::RemoteHead {
+                            remote: remote.clone(),
+                        };
+                        let existing_row = ref_table
+                            .get(encode_ref_key(&key))
+                            .map_err(|err| map_redb_storage_err(err, "read remote HEAD in batch"))?
+                            .map(|g| decode_ref_target(g.value()))
+                            .transpose()?;
+                        if let Some(new_oid) = new_value {
+                            let new_target = RefTarget::Direct(new_oid.to_string());
+                            let changed = existing_row.as_ref() != Some(&new_target);
+                            ref_mutations.push((key, Some(new_target), changed));
+                            let old_for_log =
+                                current_for_cas.clone().unwrap_or_else(|| zero_oid.clone());
+                            reflog_writes.push(make_log(
+                                eff_full_ref,
+                                old_for_log,
+                                new_oid.to_string(),
+                                None,
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: current_for_cas,
+                                new: Some(new_oid.to_string()),
+                            });
+                        } else if existing_row.is_some() {
+                            let old_oid = current_for_cas.unwrap_or_else(|| zero_oid.clone());
                             ref_mutations.push((key, None, true));
                             reflog_writes.push(make_log(
-                                full_ref,
+                                eff_full_ref,
                                 old_oid.clone(),
                                 zero_oid.clone(),
                                 None,
@@ -4646,7 +5896,7 @@ impl GitStore for RedbGitStore {
                         }
                     }
                     UpdateRefBatchTarget::RemoteBranch { remote, name } => {
-                        let (key, current) =
+                        let (key, direct_current) =
                             match resolve_remote_branch_in_ref_table(&ref_table, remote, name)? {
                                 Ok(pair) => pair,
                                 Err(rejection) => {
@@ -4659,12 +5909,19 @@ impl GitStore for RedbGitStore {
                                     ));
                                 }
                             };
-                        if let Err(rejection) = update_ref_check_cas(
-                            &full_ref,
-                            expected_owned.as_ref(),
-                            &current,
-                            req_owned.hash_kind,
-                        ) {
+                        let current = if cas_already_checked {
+                            current_for_cas.clone()
+                        } else {
+                            direct_current.clone()
+                        };
+                        if !cas_already_checked
+                            && let Err(rejection) = update_ref_check_cas(
+                                &full_ref,
+                                expected_owned.as_ref(),
+                                &current,
+                                req_owned.hash_kind,
+                            )
+                        {
                             return Ok((
                                 false,
                                 UpdateRefBatchOutcome::Rejected {
@@ -4674,7 +5931,7 @@ impl GitStore for RedbGitStore {
                             ));
                         }
                         if let Some(new_oid) = new_value {
-                            let changed = current.as_deref() != Some(new_oid);
+                            let changed = direct_current.as_deref() != Some(new_oid);
                             ref_mutations.push((
                                 key,
                                 Some(RefTarget::Direct(new_oid.to_string())),
@@ -4682,7 +5939,7 @@ impl GitStore for RedbGitStore {
                             ));
                             let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
                             reflog_writes.push(make_log(
-                                full_ref,
+                                eff_full_ref,
                                 old_for_log,
                                 new_oid.to_string(),
                                 None,
@@ -4694,7 +5951,7 @@ impl GitStore for RedbGitStore {
                         } else if let Some(old_oid) = current {
                             ref_mutations.push((key, None, true));
                             reflog_writes.push(make_log(
-                                full_ref,
+                                eff_full_ref,
                                 old_oid.clone(),
                                 zero_oid.clone(),
                                 None,
@@ -4712,9 +5969,9 @@ impl GitStore for RedbGitStore {
                     }
                     UpdateRefBatchTarget::Tag { .. } => {
                         let key = RefKey::Tag {
-                            name: full_ref.clone(),
+                            name: eff_full_ref.clone(),
                         };
-                        let current = match ref_table
+                        let direct_current = match ref_table
                             .get(encode_ref_key(&key))
                             .map_err(|err| map_redb_storage_err(err, "read tag ref in batch"))?
                         {
@@ -4723,12 +5980,19 @@ impl GitStore for RedbGitStore {
                             },
                             None => None,
                         };
-                        if let Err(rejection) = update_ref_check_cas(
-                            &full_ref,
-                            expected_owned.as_ref(),
-                            &current,
-                            req_owned.hash_kind,
-                        ) {
+                        let current = if cas_already_checked {
+                            current_for_cas.clone()
+                        } else {
+                            direct_current.clone()
+                        };
+                        if !cas_already_checked
+                            && let Err(rejection) = update_ref_check_cas(
+                                &full_ref,
+                                expected_owned.as_ref(),
+                                &current,
+                                req_owned.hash_kind,
+                            )
+                        {
                             return Ok((
                                 false,
                                 UpdateRefBatchOutcome::Rejected {
@@ -4738,7 +6002,7 @@ impl GitStore for RedbGitStore {
                             ));
                         }
                         if let Some(new_oid) = new_value {
-                            let changed = current.as_deref() != Some(new_oid);
+                            let changed = direct_current.as_deref() != Some(new_oid);
                             ref_mutations.push((
                                 key,
                                 Some(RefTarget::Direct(new_oid.to_string())),
@@ -4746,7 +6010,7 @@ impl GitStore for RedbGitStore {
                             ));
                             let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
                             reflog_writes.push(make_log(
-                                full_ref,
+                                eff_full_ref,
                                 old_for_log,
                                 new_oid.to_string(),
                                 None,
@@ -4758,7 +6022,7 @@ impl GitStore for RedbGitStore {
                         } else if let Some(old_oid) = current {
                             ref_mutations.push((key, None, true));
                             reflog_writes.push(make_log(
-                                full_ref,
+                                eff_full_ref,
                                 old_oid.clone(),
                                 zero_oid.clone(),
                                 None,
@@ -4775,173 +6039,132 @@ impl GitStore for RedbGitStore {
                         }
                     }
                     UpdateRefBatchTarget::Head => {
-                        let Some(new_oid) = new_value else {
+                        if let Err(rejection) = update_ref_check_cas(
+                            REFLOG_HEAD_REF_NAME,
+                            expected_owned.as_ref(),
+                            &current_for_cas,
+                            req_owned.hash_kind,
+                        ) {
                             return Ok((
                                 false,
                                 UpdateRefBatchOutcome::Rejected {
                                     failed_index: Some(idx),
-                                    rejection: UpdateRefBatchRejection::Storage(
-                                        "cannot delete HEAD via update-ref".to_string(),
-                                    ),
+                                    rejection,
                                 },
                             ));
+                        }
+                        let key = RefKey::LocalHead {
+                            worktree_id: req_owned.worktree_id.clone(),
                         };
-                        match &scoped_head {
-                            Some(RefTarget::Symbolic(branch_name)) => {
-                                let branch_full_ref = format!("refs/heads/{branch_name}");
-                                let current = match read_local_branch_oid_in_ref_table(
-                                    &ref_table,
-                                    branch_name,
-                                )? {
-                                    Ok(v) => v,
-                                    Err(rejection) => {
-                                        return Ok((
-                                            false,
-                                            UpdateRefBatchOutcome::Rejected {
-                                                failed_index: Some(idx),
-                                                rejection,
-                                            },
-                                        ));
-                                    }
-                                };
-                                let Some(old_oid) = current.clone() else {
-                                    return Ok((
-                                        false,
-                                        UpdateRefBatchOutcome::Rejected {
-                                            failed_index: Some(idx),
-                                            rejection:
-                                                UpdateRefBatchRejection::UnbornHeadUnsupported {
-                                                    branch: branch_name.clone(),
-                                                },
-                                        },
-                                    ));
-                                };
-                                if let Some(other) = find_checked_out_elsewhere_in_ref_table(
-                                    &ref_table,
-                                    branch_name,
-                                    req_owned.worktree_id.as_deref(),
-                                )? {
-                                    return Ok((
-                                        false,
-                                        UpdateRefBatchOutcome::Rejected {
-                                            failed_index: Some(idx),
-                                            rejection:
-                                                UpdateRefBatchRejection::CheckedOutElsewhere {
-                                                    ref_name: branch_full_ref,
-                                                    branch: branch_name.clone(),
-                                                    worktree: other,
-                                                },
-                                        },
-                                    ));
-                                }
-                                if let Err(rejection) = check_branch_policy_in_wtx(wtx, branch_name)
-                                {
-                                    return Ok((
-                                        false,
-                                        UpdateRefBatchOutcome::Rejected {
-                                            failed_index: Some(idx),
-                                            rejection,
-                                        },
-                                    ));
-                                }
-                                if let Err(rejection) = update_ref_check_cas(
-                                    REFLOG_HEAD_REF_NAME,
-                                    expected_owned.as_ref(),
-                                    &current,
-                                    req_owned.hash_kind,
-                                ) {
-                                    return Ok((
-                                        false,
-                                        UpdateRefBatchOutcome::Rejected {
-                                            failed_index: Some(idx),
-                                            rejection,
-                                        },
-                                    ));
-                                }
-                                let key = RefKey::LocalBranch {
-                                    name: branch_name.clone(),
-                                };
-                                let changed = old_oid.as_str() != new_oid;
-                                ref_mutations.push((
-                                    key,
-                                    Some(RefTarget::Direct(new_oid.to_string())),
-                                    changed,
-                                ));
-                                created_or_updated_local.push((idx, branch_name.clone()));
-                                reflog_writes.push(make_log(
-                                    branch_full_ref,
-                                    old_oid.clone(),
-                                    new_oid.to_string(),
-                                    None,
-                                ));
-                                reflog_writes.push(make_log(
-                                    REFLOG_HEAD_REF_NAME.to_string(),
-                                    old_oid.clone(),
-                                    new_oid.to_string(),
-                                    req_owned.worktree_id.clone(),
-                                ));
-                                outcomes.push(UpdateRefCommandOutcome {
-                                    old: Some(old_oid),
-                                    new: Some(new_oid.to_string()),
-                                });
-                            }
-                            Some(RefTarget::Direct(cur_oid)) => {
-                                let current = Some(cur_oid.clone());
-                                if let Err(rejection) = update_ref_check_cas(
-                                    REFLOG_HEAD_REF_NAME,
-                                    expected_owned.as_ref(),
-                                    &current,
-                                    req_owned.hash_kind,
-                                ) {
-                                    return Ok((
-                                        false,
-                                        UpdateRefBatchOutcome::Rejected {
-                                            failed_index: Some(idx),
-                                            rejection,
-                                        },
-                                    ));
-                                }
-                                let key = RefKey::LocalHead {
-                                    worktree_id: req_owned.worktree_id.clone(),
-                                };
-                                let changed = cur_oid.as_str() != new_oid;
-                                ref_mutations.push((
-                                    key,
-                                    Some(RefTarget::Direct(new_oid.to_string())),
-                                    changed,
-                                ));
-                                reflog_writes.push(make_log(
-                                    REFLOG_HEAD_REF_NAME.to_string(),
-                                    cur_oid.clone(),
-                                    new_oid.to_string(),
-                                    req_owned.worktree_id.clone(),
-                                ));
-                                outcomes.push(UpdateRefCommandOutcome {
-                                    old: Some(cur_oid.clone()),
-                                    new: Some(new_oid.to_string()),
-                                });
-                            }
-                            None => {
-                                return Ok((
-                                    false,
-                                    UpdateRefBatchOutcome::Rejected {
-                                        failed_index: Some(idx),
-                                        rejection: UpdateRefBatchRejection::Storage(
-                                            missing_local_head_detail(
-                                                req_owned.worktree_id.as_deref(),
-                                            ),
-                                        ),
-                                    },
-                                ));
-                            }
+                        let existing_row = ref_table
+                            .get(encode_ref_key(&key))
+                            .map_err(|err| map_redb_storage_err(err, "read HEAD in batch"))?
+                            .map(|g| decode_ref_target(g.value()))
+                            .transpose()?;
+                        if let Some(new_oid) = new_value {
+                            let new_target = RefTarget::Direct(new_oid.to_string());
+                            let changed = existing_row.as_ref() != Some(&new_target);
+                            ref_mutations.push((key, Some(new_target), changed));
+                            let old_for_log =
+                                current_for_cas.clone().unwrap_or_else(|| zero_oid.clone());
+                            reflog_writes.push(make_log(
+                                REFLOG_HEAD_REF_NAME.to_string(),
+                                old_for_log,
+                                new_oid.to_string(),
+                                req_owned.worktree_id.clone(),
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: current_for_cas,
+                                new: Some(new_oid.to_string()),
+                            });
+                        } else if existing_row.is_some() {
+                            let old_oid = current_for_cas.unwrap_or_else(|| zero_oid.clone());
+                            ref_mutations.push((key, None, true));
+                            reflog_writes.push(make_log(
+                                REFLOG_HEAD_REF_NAME.to_string(),
+                                old_oid.clone(),
+                                zero_oid.clone(),
+                                req_owned.worktree_id.clone(),
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: Some(old_oid),
+                                new: None,
+                            });
+                        } else {
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: None,
+                                new: None,
+                            });
                         }
                     }
                 }
             }
 
-            // Phase 2: Enforce SY-14 cross-table exclusivity against
-            // `SYMBOLIC_REFERENCE_TABLE` BEFORE applying any ref mutations so
-            // conflicts abort the entire batch with zero partial writes.
+            // Release read handles on optional tables before Phase 2 mutations and
+            // SY-14 conflict checks (which open `SYMBOLIC_REFERENCE_TABLE` on `wtx`).
+            drop(sym_table_opt);
+            drop(pseudo_table_opt);
+            drop(generic_table_opt);
+
+            // Phase 2a: Apply ALL deletions first so direct<->symbolic replacements
+            // and parent/child swaps within a single batch never hit stale conflicts.
+            for (key, new_target, changed) in &ref_mutations {
+                if *changed && new_target.is_none() {
+                    let encoded_key = encode_ref_key(key);
+                    let _ = ref_table.remove(encoded_key).map_err(|err| {
+                        map_redb_storage_err(err, "delete reference in atomic batch")
+                    })?;
+                }
+            }
+            if symref_mutations.iter().any(|(_, t, _)| t.is_none())
+                && has_table_in_wtx(wtx, SYMBOLIC_REFERENCE_TABLE_NAME)?
+            {
+                let mut sym_table = wtx.open_table(SYMBOLIC_REFERENCE_TABLE).map_err(|err| {
+                    map_redb_table_err(err, "open symbolic_reference table for batch delete")
+                })?;
+                for (name, new_target, wt) in &symref_mutations {
+                    if new_target.is_none() {
+                        let scope_str = symbolic_scope_key(name, wt.as_deref());
+                        let _ = sym_table.remove((name.as_str(), scope_str)).map_err(|err| {
+                            map_redb_storage_err(err, "delete symbolic_reference in atomic batch")
+                        })?;
+                    }
+                }
+            }
+            if pseudo_ref_mutations.iter().any(|(_, o, _)| o.is_none())
+                && has_table_in_wtx(wtx, PSEUDO_REFERENCE_TABLE_NAME)?
+            {
+                let mut pseudo_table = wtx.open_table(PSEUDO_REFERENCE_TABLE).map_err(|err| {
+                    map_redb_table_err(err, "open pseudo_reference table for batch delete")
+                })?;
+                for (name, new_oid, wt) in &pseudo_ref_mutations {
+                    if new_oid.is_none() {
+                        let scope_str = wt.as_deref().unwrap_or("");
+                        let _ = pseudo_table
+                            .remove((name.as_str(), scope_str))
+                            .map_err(|err| {
+                                map_redb_storage_err(err, "delete pseudo_reference in atomic batch")
+                            })?;
+                    }
+                }
+            }
+            if generic_ref_mutations.iter().any(|(_, o)| o.is_none())
+                && has_table_in_wtx(wtx, GENERIC_REFERENCE_TABLE_NAME)?
+            {
+                let mut generic_table = wtx.open_table(GENERIC_REFERENCE_TABLE).map_err(|err| {
+                    map_redb_table_err(err, "open generic_reference table for batch delete")
+                })?;
+                for (name, new_oid) in &generic_ref_mutations {
+                    if new_oid.is_none() {
+                        let _ = generic_table.remove(name.as_str()).map_err(|err| {
+                            map_redb_storage_err(err, "delete generic_reference in atomic batch")
+                        })?;
+                    }
+                }
+            }
+
+            // Phase 2b: Enforce SY-14 cross-table exclusivity for direct ref writes
+            // against `SYMBOLIC_REFERENCE_TABLE`, then apply direct insertions/updates.
             if has_table_in_wtx(wtx, SYMBOLIC_REFERENCE_TABLE_NAME)? {
                 for (key, new_target, changed) in &ref_mutations {
                     if *changed
@@ -4958,37 +6181,126 @@ impl GitStore for RedbGitStore {
                     }
                 }
             }
-
-            // Phase 2: Apply ALL reference mutations inside the SAME WriteTransaction.
             for (key, new_target, changed) in &ref_mutations {
                 if !changed {
                     continue;
                 }
-                let encoded_key = encode_ref_key(key);
-                match new_target {
-                    Some(target) => {
-                        let encoded_val = encode_versioned(
-                            GIT_REF_CODEC_VERSION,
-                            &RefTargetStored {
+                if let Some(target) = new_target {
+                    let encoded_key = encode_ref_key(key);
+                    let encoded_val = encode_versioned(
+                        GIT_REF_CODEC_VERSION,
+                        &RefTargetStored {
+                            target: target.clone(),
+                        },
+                    )?;
+                    ref_table
+                        .insert(encoded_key, encoded_val.as_slice())
+                        .map_err(|err| {
+                            map_redb_storage_err(err, "write reference in atomic batch")
+                        })?;
+                }
+            }
+
+            // Phase 2c: Apply symbolic_reference insertions/updates with SY-14 checks.
+            if symref_mutations.iter().any(|(_, t, _)| t.is_some()) {
+                let mut sym_table = wtx.open_table(SYMBOLIC_REFERENCE_TABLE).map_err(|err| {
+                    map_redb_table_err(err, "open symbolic_reference table for batch write")
+                })?;
+                for (name, new_target, wt) in &symref_mutations {
+                    if let Some(target) = new_target {
+                        let scope_str = symbolic_scope_key(name, wt.as_deref());
+                        if let Err(err) = check_symbolic_ref_conflicts_in_wtx(
+                            &ref_table, &sym_table, name, scope_str,
+                        )
+                        .and_then(|()| {
+                            check_symbolic_ref_against_generic_table_in_wtx(wtx, name)
+                        }) {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: None,
+                                    rejection: UpdateRefBatchRejection::Storage(err.to_string()),
+                                },
+                            ));
+                        }
+                        let encoded = encode_versioned(
+                            GIT_SYMBOLIC_REF_CODEC_VERSION,
+                            &SymbolicRefStoredRow {
                                 target: target.clone(),
                             },
                         )?;
-                        ref_table
-                            .insert(encoded_key, encoded_val.as_slice())
+                        sym_table
+                            .insert((name.as_str(), scope_str), encoded.as_slice())
                             .map_err(|err| {
-                                map_redb_storage_err(err, "write reference in atomic batch")
+                                map_redb_storage_err(
+                                    err,
+                                    "write symbolic_reference in atomic batch",
+                                )
                             })?;
                     }
-                    None => {
-                        let _ = ref_table.remove(encoded_key).map_err(|err| {
-                            map_redb_storage_err(err, "delete reference in atomic batch")
-                        })?;
+                }
+            }
+
+            // Phase 2d: Apply pseudo_reference insertions/updates.
+            if pseudo_ref_mutations.iter().any(|(_, o, _)| o.is_some()) {
+                let mut pseudo_table = wtx.open_table(PSEUDO_REFERENCE_TABLE).map_err(|err| {
+                    map_redb_table_err(err, "open pseudo_reference table for batch write")
+                })?;
+                for (name, new_oid, wt) in &pseudo_ref_mutations {
+                    if let Some(oid) = new_oid {
+                        let scope_str = wt.as_deref().unwrap_or("");
+                        let encoded = encode_versioned(
+                            GIT_PSEUDO_REF_CODEC_VERSION,
+                            &PseudoRefStoredRow {
+                                target_oid: oid.clone(),
+                            },
+                        )?;
+                        pseudo_table
+                            .insert((name.as_str(), scope_str), encoded.as_slice())
+                            .map_err(|err| {
+                                map_redb_storage_err(err, "write pseudo_reference in atomic batch")
+                            })?;
+                    }
+                }
+            }
+
+            // Phase 2e: Apply generic_reference insertions/updates with SY-14 symref checks.
+            if generic_ref_mutations.iter().any(|(_, o)| o.is_some()) {
+                for (name, new_oid) in &generic_ref_mutations {
+                    if new_oid.is_some()
+                        && let Err(err) = check_generic_ref_against_symbolic_table_in_wtx(wtx, name)
+                    {
+                        return Ok((
+                            false,
+                            UpdateRefBatchOutcome::Rejected {
+                                failed_index: None,
+                                rejection: UpdateRefBatchRejection::Storage(err.to_string()),
+                            },
+                        ));
+                    }
+                }
+                let mut generic_table = wtx.open_table(GENERIC_REFERENCE_TABLE).map_err(|err| {
+                    map_redb_table_err(err, "open generic_reference table for batch write")
+                })?;
+                for (name, new_oid) in &generic_ref_mutations {
+                    if let Some(oid) = new_oid {
+                        let encoded = encode_versioned(
+                            GIT_GENERIC_REF_CODEC_VERSION,
+                            &GenericRefStoredRow {
+                                target_oid: oid.clone(),
+                            },
+                        )?;
+                        generic_table
+                            .insert(name.as_str(), encoded.as_slice())
+                            .map_err(|err| {
+                                map_redb_storage_err(err, "write generic_reference in atomic batch")
+                            })?;
                     }
                 }
             }
 
             // Verify post-batch D/F namespace exclusivity against live post-mutation
-            // local branches before committing; any conflict aborts the entire batch.
+            // local branches before committing.
             if !created_or_updated_local.is_empty() {
                 let mut live_names = Vec::new();
                 let range = ref_table
@@ -5025,6 +6337,46 @@ impl GitStore for RedbGitStore {
                 }
             }
             drop(ref_table);
+
+            // Verify post-batch D/F namespace exclusivity for generic refs independently
+            // of local branches so `refs/foo` and `refs/heads/refs/foo` coexist cleanly.
+            if !created_or_updated_generic.is_empty()
+                && has_table_in_wtx(wtx, GENERIC_REFERENCE_TABLE_NAME)?
+            {
+                let generic_table = wtx.open_table(GENERIC_REFERENCE_TABLE).map_err(|err| {
+                    map_redb_table_err(err, "open generic_reference table for atomic batch D/F")
+                })?;
+                let mut live_generic = Vec::new();
+                for entry in generic_table.iter().map_err(|err| {
+                    map_redb_storage_err(err, "scan generic_reference for atomic batch D/F")
+                })? {
+                    let (k, _) = entry.map_err(|err| {
+                        map_redb_storage_err(
+                            err,
+                            "read generic_reference key during atomic batch D/F",
+                        )
+                    })?;
+                    live_generic.push(k.value().to_string());
+                }
+                for (idx, generic_name) in &created_or_updated_generic {
+                    if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                        generic_name,
+                        live_generic.iter().map(String::as_str),
+                        Some(generic_name.as_str()),
+                    ) {
+                        return Ok((
+                            false,
+                            UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(*idx),
+                                rejection: UpdateRefBatchRejection::NamespaceConflict {
+                                    ref_name: generic_name.clone(),
+                                    conflicting,
+                                },
+                            },
+                        ));
+                    }
+                }
+            }
 
             // Bump per-ref generation counters for every changed ref key.
             for (key, _, changed) in &ref_mutations {
@@ -5079,7 +6431,192 @@ impl GitStore for RedbGitStore {
                 }
             }
 
+            if !req_owned.notes_sync.is_empty()
+                && let Err(rejection) = apply_notes_sync_in_wtx(wtx, &req_owned.notes_sync)?
+            {
+                return Ok((
+                    false,
+                    UpdateRefBatchOutcome::Rejected {
+                        failed_index: None,
+                        rejection,
+                    },
+                ));
+            }
+
             Ok((true, UpdateRefBatchOutcome::Applied(outcomes)))
+        })
+        .await
+    }
+
+    async fn get_pseudo_ref(
+        &self,
+        name: &str,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<Option<String>> {
+        validate_non_empty_identifier(name, "pseudo-ref name")?;
+        validate_worktree_filter(worktree_id)?;
+        let name_owned = name.to_string();
+        let wt_owned = worktree_id.map(str::to_string);
+        self.run_read(move |rtx| {
+            let pseudo_table = open_optional_read_table(
+                rtx,
+                PSEUDO_REFERENCE_TABLE,
+                "open pseudo_reference table for read",
+            )?;
+            read_pseudo_ref_in_opt_table(pseudo_table.as_ref(), &name_owned, wt_owned.as_deref())
+        })
+        .await
+    }
+
+    async fn list_pseudo_refs(
+        &self,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<Vec<(String, String)>> {
+        validate_worktree_filter(worktree_id)?;
+        let wt_owned = worktree_id.unwrap_or("").to_string();
+        self.run_read(move |rtx| {
+            let Some(pseudo_table) = open_optional_read_table(
+                rtx,
+                PSEUDO_REFERENCE_TABLE,
+                "open pseudo_reference table for list",
+            )?
+            else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::new();
+            for entry in pseudo_table
+                .iter()
+                .map_err(|err| map_redb_storage_err(err, "iterate pseudo_reference rows"))?
+            {
+                let (k, v) =
+                    entry.map_err(|err| map_redb_storage_err(err, "read pseudo_reference row"))?;
+                let (name, scope) = k.value();
+                if scope == wt_owned.as_str() {
+                    let row = decode_pseudo_ref_row(v.value())?;
+                    out.push((name.to_string(), row.target_oid));
+                }
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn delete_worktree_pseudo_refs(&self, worktree_id: &str) -> StorageResult<usize> {
+        validate_non_empty_identifier(worktree_id, "worktree_id")?;
+        let wt_owned = worktree_id.to_string();
+        self.run_write_conditional(move |wtx| {
+            if !has_table_in_wtx(wtx, PSEUDO_REFERENCE_TABLE_NAME)? {
+                return Ok((false, 0));
+            }
+            let mut pseudo_table = wtx.open_table(PSEUDO_REFERENCE_TABLE).map_err(|err| {
+                map_redb_table_err(err, "open pseudo_reference table for worktree cleanup")
+            })?;
+            let mut to_remove: Vec<String> = Vec::new();
+            {
+                for entry in pseudo_table
+                    .iter()
+                    .map_err(|err| map_redb_storage_err(err, "scan pseudo_reference for GC"))?
+                {
+                    let (k, _) = entry.map_err(|err| {
+                        map_redb_storage_err(err, "read pseudo_reference key for GC")
+                    })?;
+                    let (name, scope) = k.value();
+                    if scope == wt_owned.as_str() {
+                        to_remove.push(name.to_string());
+                    }
+                }
+            }
+            let removed = to_remove.len();
+            for name in &to_remove {
+                let _ = pseudo_table
+                    .remove((name.as_str(), wt_owned.as_str()))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "delete worktree pseudo_reference row")
+                    })?;
+            }
+            Ok((removed > 0, removed))
+        })
+        .await
+    }
+
+    async fn list_symbolic_refs(
+        &self,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<Vec<(String, String)>> {
+        validate_worktree_filter(worktree_id)?;
+        let wt_owned = worktree_id.map(str::to_string);
+        self.run_read(move |rtx| {
+            let Some(sym_table) = open_optional_read_table(
+                rtx,
+                SYMBOLIC_REFERENCE_TABLE,
+                "open symbolic_reference table for list",
+            )?
+            else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::new();
+            for entry in sym_table
+                .iter()
+                .map_err(|err| map_redb_storage_err(err, "iterate symbolic_reference rows"))?
+            {
+                let (k, v) = entry
+                    .map_err(|err| map_redb_storage_err(err, "read symbolic_reference row"))?;
+                let (name, scope) = k.value();
+                let include = match wt_owned.as_deref() {
+                    None => scope.is_empty(),
+                    Some(wt) => {
+                        (name.starts_with("refs/") && scope.is_empty())
+                            || (!name.starts_with("refs/") && scope == wt)
+                    }
+                };
+                if include {
+                    let row = decode_symbolic_ref_row(v.value())?;
+                    out.push((name.to_string(), row.target));
+                }
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn get_generic_ref(&self, name: &str) -> StorageResult<Option<String>> {
+        validate_non_empty_identifier(name, "generic ref name")?;
+        let name_owned = name.to_string();
+        self.run_read(move |rtx| {
+            let generic_table = open_optional_read_table(
+                rtx,
+                GENERIC_REFERENCE_TABLE,
+                "open generic_reference table for read",
+            )?;
+            read_generic_ref_in_opt_table(generic_table.as_ref(), &name_owned)
+        })
+        .await
+    }
+
+    async fn list_generic_refs(&self) -> StorageResult<Vec<(String, String)>> {
+        self.run_read(move |rtx| {
+            let Some(generic_table) = open_optional_read_table(
+                rtx,
+                GENERIC_REFERENCE_TABLE,
+                "open generic_reference table for list",
+            )?
+            else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::new();
+            for entry in generic_table
+                .iter()
+                .map_err(|err| map_redb_storage_err(err, "iterate generic_reference rows"))?
+            {
+                let (k, v) =
+                    entry.map_err(|err| map_redb_storage_err(err, "read generic_reference row"))?;
+                let row = decode_generic_ref_row(v.value())?;
+                out.push((k.value().to_string(), row.target_oid));
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(out)
         })
         .await
     }
@@ -7034,6 +8571,142 @@ fn check_ref_key_against_symbolic_table_in_wtx(
     Ok(())
 }
 
+fn check_generic_ref_against_symbolic_table_in_wtx(
+    wtx: &WriteTransaction,
+    name: &str,
+) -> StorageResult<()> {
+    if !has_table_in_wtx(wtx, SYMBOLIC_REFERENCE_TABLE_NAME)? {
+        return Ok(());
+    }
+    let sym_table = wtx.open_table(SYMBOLIC_REFERENCE_TABLE).map_err(|err| {
+        map_redb_table_err(err, "open symbolic_reference table for generic ref check")
+    })?;
+    if sym_table
+        .get((name, ""))
+        .map_err(|err| {
+            map_redb_storage_err(
+                err,
+                "check exact generic ref conflict vs symbolic_reference",
+            )
+        })?
+        .is_some()
+    {
+        return Err(StorageBackendError::BackendInternal {
+            detail: format!(
+                "SY-14 guard: generic reference '{name}' conflicts with existing symbolic_reference row"
+            ),
+        });
+    }
+    for anc in ref_ancestors(name) {
+        if sym_table
+            .get((anc, ""))
+            .map_err(|err| {
+                map_redb_storage_err(
+                    err,
+                    "check parent generic ref conflict vs symbolic_reference",
+                )
+            })?
+            .is_some()
+        {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: generic reference '{name}' conflicts with parent symbolic_reference '{anc}'"
+                ),
+            });
+        }
+    }
+    let child_lo = format!("{name}/");
+    let child_hi = format!("{name}0");
+    let range = sym_table
+        .range((child_lo.as_str(), "")..(child_hi.as_str(), ""))
+        .map_err(|err| {
+            map_redb_storage_err(
+                err,
+                "check child generic ref conflict vs symbolic_reference",
+            )
+        })?;
+    if let Some(entry) = range.into_iter().next() {
+        let (k, _) = entry.map_err(|err| {
+            map_redb_storage_err(err, "read child symbolic_reference during generic check")
+        })?;
+        return Err(StorageBackendError::BackendInternal {
+            detail: format!(
+                "SY-14 guard: generic reference '{name}' conflicts with child symbolic_reference '{}'",
+                k.value().0
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn check_symbolic_ref_against_generic_table_in_wtx(
+    wtx: &WriteTransaction,
+    name: &str,
+) -> StorageResult<()> {
+    if !name.starts_with("refs/") || !has_table_in_wtx(wtx, GENERIC_REFERENCE_TABLE_NAME)? {
+        return Ok(());
+    }
+    let generic_table = wtx.open_table(GENERIC_REFERENCE_TABLE).map_err(|err| {
+        map_redb_table_err(err, "open generic_reference table for symbolic ref check")
+    })?;
+    if generic_table
+        .get(name)
+        .map_err(|err| {
+            map_redb_storage_err(
+                err,
+                "check exact symbolic ref conflict vs generic_reference",
+            )
+        })?
+        .is_some()
+    {
+        return Err(StorageBackendError::BackendInternal {
+            detail: format!(
+                "SY-14 guard: symbolic_reference '{name}' conflicts with generic_reference row"
+            ),
+        });
+    }
+    for anc in ref_ancestors(name) {
+        if generic_table
+            .get(anc)
+            .map_err(|err| {
+                map_redb_storage_err(
+                    err,
+                    "check parent symbolic ref conflict vs generic_reference",
+                )
+            })?
+            .is_some()
+        {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: symbolic_reference '{name}' conflicts with parent generic_reference '{anc}'"
+                ),
+            });
+        }
+    }
+    let child_lo = format!("{name}/");
+    let child_hi = format!("{name}0");
+    let mut range = generic_table
+        .range(child_lo.as_str()..child_hi.as_str())
+        .map_err(|err| {
+            map_redb_storage_err(
+                err,
+                "check child symbolic ref conflict vs generic_reference",
+            )
+        })?;
+    if let Some(entry) = range.next() {
+        let (k, _) = entry.map_err(|err| {
+            map_redb_storage_err(err, "read child generic_reference during symbolic check")
+        })?;
+        return Err(StorageBackendError::BackendInternal {
+            detail: format!(
+                "SY-14 guard: symbolic_reference '{name}' conflicts with child generic_reference '{}'",
+                k.value()
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn check_symbolic_ref_conflicts_in_wtx(
     ref_table: &redb::Table<'_, (u8, &'static str, &'static str), &'static [u8]>,
     sym_table: &redb::Table<'_, (&'static str, &'static str), &'static [u8]>,
@@ -7469,9 +9142,14 @@ fn check_symbolic_ref_conflicts_in_wtx(
     Ok(())
 }
 
-fn direct_ref_exists_in_table<T>(ref_table: &T, name: &str) -> StorageResult<bool>
+fn direct_ref_exists_in_table<T, G>(
+    ref_table: &T,
+    generic_table: Option<&G>,
+    name: &str,
+) -> StorageResult<bool>
 where
     T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+    G: ReadableTable<&'static str, &'static [u8]>,
 {
     if let Some(branch) = name.strip_prefix("refs/heads/") {
         if branch.is_empty() {
@@ -7512,6 +9190,14 @@ where
             .is_some());
     }
     if name.starts_with("refs/") {
+        if let Some(g_tbl) = generic_table
+            && g_tbl
+                .get(name)
+                .map_err(|err| map_redb_storage_err(err, "read direct generic ref in snapshot"))?
+                .is_some()
+        {
+            return Ok(true);
+        }
         return Ok(ref_table
             .get((REF_TAG_LOCAL_BRANCH, "", name))
             .map_err(|err| map_redb_storage_err(err, "read direct custom ref in snapshot"))?
@@ -7527,15 +9213,17 @@ enum RedbInternalHop {
     Missing,
 }
 
-fn inspect_hop_in_tables<R, S>(
+fn inspect_hop_in_tables<R, S, G>(
     ref_table: &R,
     sym_table: Option<&S>,
+    generic_table: Option<&G>,
     name: &str,
     worktree_id: Option<&str>,
 ) -> Result<RedbInternalHop, RedbSymbolicResolveError>
 where
     R: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
     S: ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    G: ReadableTable<&'static str, &'static [u8]>,
 {
     if name == "HEAD" {
         let key = RefKey::LocalHead {
@@ -7610,22 +9298,26 @@ where
         }
     }
 
-    if direct_ref_exists_in_table(ref_table, name).map_err(RedbSymbolicResolveError::Storage)? {
+    if direct_ref_exists_in_table(ref_table, generic_table, name)
+        .map_err(RedbSymbolicResolveError::Storage)?
+    {
         return Ok(RedbInternalHop::Direct);
     }
 
     Ok(RedbInternalHop::Missing)
 }
 
-fn is_symref_live_in_tables<R, S>(
+fn is_symref_live_in_tables<R, S, G>(
     ref_table: &R,
     sym_table: &S,
+    generic_table: Option<&G>,
     start_name: &str,
     worktree_id: Option<&str>,
 ) -> StorageResult<bool>
 where
     R: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
     S: ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    G: ReadableTable<&'static str, &'static [u8]>,
 {
     let mut visited: HashSet<(String, String)> = HashSet::new();
     let mut current = start_name.to_string();
@@ -7634,7 +9326,13 @@ where
         if !visited.insert((scope, current.clone())) {
             return Ok(false);
         }
-        match inspect_hop_in_tables(ref_table, Some(sym_table), &current, worktree_id) {
+        match inspect_hop_in_tables(
+            ref_table,
+            Some(sym_table),
+            generic_table,
+            &current,
+            worktree_id,
+        ) {
             Ok(RedbInternalHop::Symbolic(next)) => current = next,
             Ok(RedbInternalHop::Direct) => return Ok(true),
             Ok(RedbInternalHop::Missing | RedbInternalHop::DetachedHead) => return Ok(false),
@@ -7700,6 +9398,7 @@ impl RedbGitStore {
             })?;
             let scope_key = symbolic_scope_key(&name_owned, wt_owned.as_deref());
             check_symbolic_ref_conflicts_in_wtx(&ref_table, &sym_table, &name_owned, scope_key)?;
+            check_symbolic_ref_against_generic_table_in_wtx(wtx, &name_owned)?;
             let encoded = encode_versioned(
                 GIT_SYMBOLIC_REF_CODEC_VERSION,
                 &SymbolicRefStoredRow {
@@ -7910,10 +9609,16 @@ impl RedbGitStore {
                     SYMBOLIC_REFERENCE_TABLE,
                     "open symbolic_reference table for symbolic ref resolution",
                 )?;
+                let generic_table = open_optional_read_table(
+                    rtx,
+                    GENERIC_REFERENCE_TABLE,
+                    "open generic_reference table for symbolic ref resolution",
+                )?;
 
                 let first_target = match inspect_hop_in_tables(
                     &ref_table,
                     sym_table.as_ref(),
+                    generic_table.as_ref(),
                     &start_name,
                     wt_owned.as_deref(),
                 ) {
@@ -7958,6 +9663,7 @@ impl RedbGitStore {
                     match inspect_hop_in_tables(
                         &ref_table,
                         sym_table.as_ref(),
+                        generic_table.as_ref(),
                         &current,
                         wt_owned.as_deref(),
                     ) {

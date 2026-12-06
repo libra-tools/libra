@@ -1,7 +1,8 @@
 //! Applies commits onto the current branch by replaying their changes into the index/worktree and emitting new commits or conflict notices.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fs,
     io::IsTerminal,
     path::{Path, PathBuf},
@@ -453,6 +454,12 @@ enum CherryPickSingleError {
     /// A pick would overwrite an untracked working tree file; raised before the
     /// index or worktree is written (ADR-HF-04 U8-U10).
     UntrackedOverwrite(String),
+    /// SA-05c / SAA-06: an unborn branch `--ff` refused because the index has
+    /// staged entries.
+    UnbornFfStaged,
+    /// SAA-06 (`DEFER-SA-22`): a born-branch `--ff` refused because staged
+    /// entries or dirty touched working-tree files would be overwritten.
+    LocalChangesWouldBeOverwritten,
     LoadObject(String),
     SaveFailed(String),
     /// Unsupported `merge.conflictStyle` value — raised BEFORE the conflicted
@@ -747,28 +754,28 @@ pub struct CherryPickArgs {
     /// Resume the in-progress cherry-pick after resolving conflicts
     #[clap(
         long = "continue",
-        conflicts_with_all = ["commits", "skip", "abort", "quit", "no_commit", "keep_redundant_commits", "rerere_autoupdate", "no_rerere_autoupdate"]
+        conflicts_with_all = ["commits", "skip", "abort", "quit", "no_commit", "keep_redundant_commits", "empty", "rerere_autoupdate", "no_rerere_autoupdate"]
     )]
     pub continue_pick: bool,
 
     /// Skip the current conflicted commit and continue the sequence
     #[clap(
         long = "skip",
-        conflicts_with_all = ["commits", "continue_pick", "abort", "quit", "no_commit", "keep_redundant_commits"]
+        conflicts_with_all = ["commits", "continue_pick", "abort", "quit", "no_commit", "keep_redundant_commits", "empty", "rerere_autoupdate", "no_rerere_autoupdate"]
     )]
     pub skip: bool,
 
     /// Abort the in-progress cherry-pick and restore the original HEAD
     #[clap(
         long = "abort",
-        conflicts_with_all = ["commits", "continue_pick", "skip", "quit", "no_commit", "keep_redundant_commits"]
+        conflicts_with_all = ["commits", "continue_pick", "skip", "quit", "no_commit", "keep_redundant_commits", "empty", "rerere_autoupdate", "no_rerere_autoupdate"]
     )]
     pub abort: bool,
 
     /// Forget the in-progress cherry-pick without changing the working tree
     #[clap(
         long = "quit",
-        conflicts_with_all = ["commits", "continue_pick", "skip", "abort", "no_commit", "keep_redundant_commits"]
+        conflicts_with_all = ["commits", "continue_pick", "skip", "abort", "no_commit", "keep_redundant_commits", "empty", "rerere_autoupdate", "no_rerere_autoupdate"]
     )]
     pub quit: bool,
 
@@ -965,6 +972,10 @@ fn map_single_error(err: CherryPickSingleError, commit_label: &str) -> CherryPic
             path,
             stop: UntrackedStop::BeforeAnyWrite,
         },
+        CherryPickSingleError::UnbornFfStaged => CherryPickError::UnbornFfStaged,
+        CherryPickSingleError::LocalChangesWouldBeOverwritten => {
+            CherryPickError::LocalChangesWouldBeOverwritten
+        }
         CherryPickSingleError::Conflicted(paths) => CherryPickError::Conflict {
             commit: commit_label.to_string(),
             reason: format!("conflicts in {} path(s)", paths.len()),
@@ -1148,6 +1159,12 @@ async fn run_cherry_pick(
         return Err(CherryPickError::InvalidEmpty(raw.clone()));
     }
 
+    if args.mainline == Some(0) {
+        return Err(CherryPickError::InvalidMainline(
+            "option 'mainline' expects a number greater than zero".to_string(),
+        ));
+    }
+
     // Sequencer controls operate on the in-progress state and are dispatched
     // FIRST — they must never be rejected by the in-progress guard below.
     if args.continue_pick {
@@ -1184,42 +1201,11 @@ async fn run_cherry_pick(
         return Err(CherryPickError::UnmergedIndex(unmerged));
     }
 
-    // SA-02: expand `<A>..<B>` into the commits reachable from B but not from A,
-    // oldest first (Git's `rev-list --reverse A..B` for linear history). Every
-    // expanded commit carries its own label so a later stop never indexes the
-    // original (shorter) argument list.
-    // SA-05c: an unborn `--ff` fast-forward would check out the target tree and
-    // silently discard staged entries; refuse before any write.
-    if args.ff && Head::current_commit().await.is_none() {
-        let index = Index::load(path::index()).map_err(|error| {
-            CherryPickError::LoadObject(format!("failed to load index: {error}"))
-        })?;
-        if !index.tracked_files().is_empty() {
-            return Err(CherryPickError::UnbornFfStaged);
-        }
-    }
-
-    let mut commit_ids = Vec::new();
-    let mut labels: Vec<String> = Vec::new();
-    for commit_ref in &args.commits {
-        if let Some((from, to)) = commit_ref.split_once("..")
-            && !commit_ref.contains("...")
-        {
-            let expanded = expand_revision_range(from, to)
-                .await
-                .map_err(|_| CherryPickError::InvalidCommit(commit_ref.clone()))?;
-            for id in expanded {
-                commit_ids.push(id);
-                labels.push(id.to_string());
-            }
-        } else {
-            let id = resolve_commit(commit_ref)
-                .await
-                .map_err(|_| CherryPickError::InvalidCommit(commit_ref.clone()))?;
-            commit_ids.push(id);
-            labels.push(commit_ref.clone());
-        }
-    }
+    // SAA-04: expand ranges (`A..B`, `..B`, `A..`, `A...B`, `^A B`) with a
+    // Git-compatible `rev-list --reverse` commit-date priority queue, or
+    // resolve explicit commits in literal command-line order when no range or
+    // exclusion syntax is present.
+    let (commit_ids, labels) = expand_cherry_pick_commits(&args.commits).await?;
     if commit_ids.is_empty() {
         return Err(CherryPickError::InvalidCommit(args.commits.join(" ")));
     }
@@ -1248,24 +1234,21 @@ async fn run_cherry_pick(
     preflight_pick_gitlinks(&commit_ids, &args).await?;
 
     let mut acc = PickAccumulator::default();
-    // #477 HF-31 X1/X7: a commit-per-pick run of several commits claims its
-    // sequence row before the first pick writes anything (Git creates its
-    // sequencer directory before the first pick, too) and moves the row with
-    // every landing, so an interruption between two picks still leaves
+    // #477 HF-31 X1/X7 + SAA-06: a commit-per-pick run of several commits
+    // claims its sequence row before the first pick writes anything (even when
+    // starting on an unborn branch where `head_orig` is `None`) and moves the
+    // row with every landing, so an interruption between two picks still leaves
     // `--continue`/`--skip`/`--abort` a sequence to act on.
-    let sequence_anchor = match head_orig {
-        Some(orig) if commit_ids.len() > 1 && !args.no_commit => Some(orig),
-        _ => None,
-    };
-    let (opts_json, claim_needle) = if sequence_anchor.is_some() {
+    let track_sequence = commit_ids.len() > 1 && !args.no_commit;
+    let (opts_json, claim_needle) = if track_sequence {
         opts_json_with_claim_token(&opts_json)
     } else {
         (opts_json, None)
     };
-    if let Some(orig) = sequence_anchor {
+    if track_sequence {
         claim_sequence_start(&CherryPickState {
             head_name: head_name.clone(),
-            head_orig: orig,
+            head_orig,
             current_oid: commit_ids[0],
             stop_concluded: false,
             todo: commit_ids[1..].iter().copied().collect(),
@@ -1273,14 +1256,13 @@ async fn run_cherry_pick(
         })
         .await?;
     }
-    let row_exists = sequence_anchor.is_some();
+    let row_exists = track_sequence;
     for (i, commit_id) in commit_ids.iter().enumerate() {
-        let advance = match sequence_anchor {
-            Some(orig) => {
-                let rest: VecDeque<ObjectHash> = commit_ids[i + 1..].iter().copied().collect();
-                SequenceAdvance::after(&head_name, orig, commit_id, &rest, &opts_json)
-            }
-            None => SequenceAdvance::NoRow,
+        let advance = if track_sequence {
+            let rest: VecDeque<ObjectHash> = commit_ids[i + 1..].iter().copied().collect();
+            SequenceAdvance::after(&head_name, head_orig, commit_id, &rest, &opts_json)
+        } else {
+            SequenceAdvance::NoRow
         };
         match cherry_pick_single_commit(commit_id, &args, signing_resolved, output, &advance).await
         {
@@ -1308,9 +1290,6 @@ async fn run_cherry_pick(
                         stop: UntrackedStop::NoCommitPartial,
                     });
                 }
-                let head_orig = head_orig.ok_or_else(|| {
-                    CherryPickError::LoadObject("failed to resolve original HEAD".to_string())
-                })?;
                 let state = CherryPickState {
                     head_name: head_name.clone(),
                     head_orig,
@@ -1336,9 +1315,6 @@ async fn run_cherry_pick(
                 // stop: persist the sequencer row (current_oid = this commit) so
                 // `--abort` restores HEAD, then report Git's diagnostic with
                 // LBR-CONFLICT-001 and command-level exit code 1.
-                let head_orig = head_orig.ok_or_else(|| {
-                    CherryPickError::LoadObject("failed to resolve original HEAD".to_string())
-                })?;
                 let state = CherryPickState {
                     head_name: head_name.clone(),
                     head_orig,
@@ -1365,9 +1341,6 @@ async fn run_cherry_pick(
                         paths: paths.len(),
                     });
                 }
-                let head_orig = head_orig.ok_or_else(|| {
-                    CherryPickError::LoadObject("failed to resolve original HEAD".to_string())
-                })?;
                 let state = CherryPickState {
                     head_name: head_name.clone(),
                     head_orig,
@@ -1631,7 +1604,7 @@ async fn preflight_pick_gitlinks(
     // later pick is that tree, not the index we started from. A pick that
     // replays creates a new commit, after which no later pick can fast-forward.
     let mut simulated_head = Head::current_commit().await;
-    let index = Index::load(path::index())
+    let index = load_index_or_empty(&path::index())
         .map_err(|e| CherryPickError::LoadObject(format!("failed to load current index: {e}")))?;
     let mut simulated_ours = merge::index_gitlink_entries(&index);
     // Every early exit below stops modelling FURTHER picks — it must never
@@ -1648,14 +1621,15 @@ async fn preflight_pick_gitlinks(
             stop_modelling!();
         };
         let parent_count = commit.parent_commit_ids.len();
+        let can_ff = (parent_count == 0 && simulated_head.is_none())
+            || (parent_count == 1 && simulated_head == Some(commit.parent_commit_ids[0]));
         if args.ff
             && !args.no_commit
             && !args.append_source
             && !args.signoff
             && !args.edit
             && args.mainline.is_none()
-            && parent_count == 1
-            && simulated_head == Some(commit.parent_commit_ids[0])
+            && can_ff
         {
             let Ok(adopted) = merge::commit_gitlink_entries(&commit) else {
                 stop_modelling!();
@@ -1668,7 +1642,8 @@ async fn preflight_pick_gitlinks(
         // the pick would reject as a usage error leaves the preflight silent.
         let base_parent = match (parent_count, args.mainline) {
             (0, None) => None,
-            (1, None) => Some(commit.parent_commit_ids[0]),
+            (0, Some(m)) if m >= 1 => None,
+            (1, None) | (1, Some(1)) => Some(commit.parent_commit_ids[0]),
             (n, Some(m)) if n > 1 && m >= 1 && m <= n => Some(commit.parent_commit_ids[m - 1]),
             _ => stop_modelling!(),
         };
@@ -1729,7 +1704,7 @@ fn decide_pick_gitlinks(inputs: &[merge::GitlinkEntries]) -> Result<(), CherryPi
 #[allow(clippy::too_many_arguments)]
 async fn resume_picks(
     head_name: &str,
-    head_orig: ObjectHash,
+    head_orig: Option<ObjectHash>,
     mut todo: VecDeque<ObjectHash>,
     opts_args: &CherryPickArgs,
     signing_resolved: Option<bool>,
@@ -1869,7 +1844,7 @@ async fn run_cherry_pick_continue(
     }
 
     // The conflicted index must be fully resolved (no stage 1/2/3 left).
-    let index = Index::load(path::index())
+    let index = load_index_or_empty(&path::index())
         .map_err(|e| CherryPickError::LoadObject(format!("failed to load index: {e}")))?;
     // Same guard: `--continue` builds a commit from the current index.
     crate::internal::layer::reject_layer_owned_entries(&index, "to continue the cherry-pick")
@@ -1938,9 +1913,7 @@ async fn run_cherry_pick_continue(
     let original: Commit = load_object(&state.current_oid).map_err(|e| {
         CherryPickError::LoadObject(format!("failed to load conflicted commit: {e}"))
     })?;
-    let parent = Head::current_commit()
-        .await
-        .ok_or_else(|| CherryPickError::LoadObject("failed to resolve current HEAD".to_string()))?;
+    let parent = Head::current_commit().await;
     let tree_id = create_tree_from_index(&index).map_err(|e| map_single_error(e, ""))?;
     // The resolved commit lands and the row moves past it in one transaction.
     let advance = SequenceAdvance::after(
@@ -1952,7 +1925,7 @@ async fn run_cherry_pick_continue(
     );
     let new_commit = create_cherry_pick_commit(
         &original,
-        &parent,
+        parent.as_ref(),
         tree_id,
         &opts_args,
         signing_resolved,
@@ -2005,8 +1978,13 @@ async fn run_cherry_pick_skip(output: &OutputConfig) -> Result<CherryPickOutput,
     }
 
     // Drop the current conflicted commit: restore index+worktree to the last
-    // successful tip (current HEAD), discarding the conflict markers/stages.
-    reset_hard("HEAD", output).await?;
+    // successful tip (current HEAD), or to the empty unborn state if the
+    // branch still has no commits yet (SAA-06).
+    if Head::current_commit().await.is_some() {
+        reset_hard("HEAD", output).await?;
+    } else {
+        reset_unborn_index_and_worktree()?;
+    }
     after_control_reset_failpoint()?;
 
     let opts: CherryPickOpts = serde_json::from_str(&state.opts_json)
@@ -2048,8 +2026,32 @@ async fn run_cherry_pick_abort(output: &OutputConfig) -> Result<CherryPickOutput
         };
         marked.save().await.map_err(CherryPickError::SaveFailed)?;
     }
-    let restored = state.head_orig.to_string();
-    reset_hard(&restored, output).await?;
+    let restored_head = match state.head_orig {
+        Some(orig) => {
+            let restored = orig.to_string();
+            reset_hard(&restored, output).await?;
+            Some(restored)
+        }
+        None => {
+            // SAA-06: the sequence began on an unborn branch. Restore the
+            // empty index/worktree and delete the branch ref if an earlier
+            // pick in this sequence created it, leaving symbolic HEAD unborn.
+            reset_unborn_index_and_worktree()?;
+            if Head::current_commit().await.is_some()
+                && matches!(Head::current().await, Head::Branch(ref name) if name == &state.head_name)
+            {
+                Branch::delete_branch_result(&state.head_name, None)
+                    .await
+                    .map_err(|e| {
+                        CherryPickError::SaveFailed(format!(
+                            "failed to remove branch '{}' while aborting unborn cherry-pick: {e}",
+                            state.head_name
+                        ))
+                    })?;
+            }
+            None
+        }
+    };
     after_control_reset_failpoint()?;
     CherryPickState::clear()
         .await
@@ -2057,7 +2059,7 @@ async fn run_cherry_pick_abort(output: &OutputConfig) -> Result<CherryPickOutput
 
     Ok(CherryPickOutput {
         action: Some("abort".to_string()),
-        restored_head: Some(restored),
+        restored_head,
         ..Default::default()
     })
 }
@@ -2167,8 +2169,9 @@ async fn cherry_pick_single_commit(
         && args.mainline.is_none()
         && (unborn_ff || child_ff)
     {
-        // ADR-HF-04 U11: the fast-forward goes through `reset --hard`, so refuse
-        // an untracked overwrite before that reset rewrites anything.
+        // SAA-06 (`DEFER-SA-22`): protect local staged entries and dirty
+        // touched working-tree files before mutating the worktree, index, or
+        // branch ref (replacing the unconditional `reset --hard`).
         let target_tree: Tree = load_object(&commit_to_pick.tree_id).map_err(|e| {
             CherryPickSingleError::LoadObject(format!("failed to load fast-forward tree: {e}"))
         })?;
@@ -2176,15 +2179,37 @@ async fn cherry_pick_single_commit(
         crate::command::reset::rebuild_index_from_tree(&target_tree, &mut target_index, "")
             .map_err(CherryPickSingleError::LoadObject)?;
         let index_file = path::index();
-        let current_index = if index_file.exists() {
-            Index::load(&index_file).map_err(|e| {
-                CherryPickSingleError::LoadObject(format!("failed to load index: {e}"))
-            })?
-        } else {
-            Index::new()
+        let current_index = load_index_or_empty(&index_file)
+            .map_err(|e| CherryPickSingleError::LoadObject(format!("failed to load index: {e}")))?;
+        let head_index = match head_commit {
+            Some(head_oid) => {
+                let head_obj: Commit = load_object(&head_oid).map_err(|e| {
+                    CherryPickSingleError::LoadObject(format!(
+                        "failed to load current HEAD commit: {e}"
+                    ))
+                })?;
+                let head_tree: Tree = load_object(&head_obj.tree_id).map_err(|e| {
+                    CherryPickSingleError::LoadObject(format!(
+                        "failed to load current HEAD tree: {e}"
+                    ))
+                })?;
+                let mut idx = Index::new();
+                crate::command::reset::rebuild_index_from_tree(&head_tree, &mut idx, "")
+                    .map_err(CherryPickSingleError::LoadObject)?;
+                idx
+            }
+            None => Index::new(),
         };
+        if unborn_ff {
+            if !current_index.tracked_files().is_empty() {
+                return Err(CherryPickSingleError::UnbornFfStaged);
+            }
+        } else if index_differs_from_tree(&current_index, &head_index) {
+            return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
+        }
         ensure_no_untracked_overwrite(&current_index, &target_index)?;
-        // HF-31 X2: `reset --hard` moves HEAD outside the sequence row's
+        ensure_no_dirty_ff_overwrite(&head_index, &current_index, &target_index)?;
+        // HF-31 X2: fast-forward moves HEAD outside the sequence row's
         // transaction, so first write a row naming this commit with the
         // `ff_landing` marker; an interruption before the advance below leaves
         // HEAD at the marked commit, which `--continue` resumes after.
@@ -2193,31 +2218,10 @@ async fn cherry_pick_single_commit(
                 .await
                 .map_err(CherryPickSingleError::SaveFailed)?;
         }
-        if unborn_ff {
-            // SA-05: an unborn branch has no ref to reset, so create it at the
-            // target first; the hard reset below then checks out the tree.
-            let Head::Branch(name) = Head::current().await else {
-                return Err(CherryPickSingleError::LoadObject(
-                    "unborn HEAD is not attached to a branch".to_string(),
-                ));
-            };
-            let oid = commit_id.to_string();
-            let branch_exists = crate::internal::branch::Branch::exists_result(&name, None)
-                .await
-                .map_err(|e| CherryPickSingleError::SaveFailed(e.to_string()))?;
-            if branch_exists {
-                crate::internal::branch::Branch::update_branch(&name, &oid, None)
-                    .await
-                    .map_err(|e| CherryPickSingleError::SaveFailed(e.to_string()))?;
-            } else {
-                crate::internal::branch::Branch::create_branch_exclusive(&name, &oid, None, None)
-                    .await
-                    .map_err(|e| CherryPickSingleError::SaveFailed(e.to_string()))?;
-            }
-        }
-        reset_hard(&commit_id.to_string(), output)
-            .await
-            .map_err(|e| CherryPickSingleError::SaveFailed(e.to_string()))?;
+        checkout_fast_forward_worktree(&current_index, &target_index)?;
+        crate::utils::index_tx::publish(&target_index, &index_file)
+            .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to save index: {e}")))?;
+        fast_forward_head(head_commit.as_ref(), commit_id, &commit_to_pick.message).await?;
         after_head_move_failpoint()?;
         advance
             .apply_without_head_move()
@@ -2226,25 +2230,29 @@ async fn cherry_pick_single_commit(
         return Ok(PickOutcome::Committed(*commit_id));
     }
 
-    // Resolve the diff base parent, honoring `-m <n>` for merge commits.
+    if args.mainline == Some(0) {
+        return Err(CherryPickSingleError::InvalidMainline(
+            "option 'mainline' expects a number greater than zero".to_string(),
+        ));
+    }
+
+    // Resolve the diff base parent, honoring `-m <n>` per Git >= 2.21:
+    // root commits always diff against the empty tree, single-parent commits
+    // accept `-m 1` (rejecting `m > 1` with "does not have parent"), and merge
+    // commits require `1 <= m <= parent_count`.
     let base_parent: Option<ObjectHash> = match (parent_count, args.mainline) {
-        (0, None) => None,
-        (0, Some(_)) => {
+        (0, _) => None,
+        (1, None) | (1, Some(1)) => Some(commit_to_pick.parent_commit_ids[0]),
+        (1, Some(m)) => {
             return Err(CherryPickSingleError::InvalidMainline(format!(
-                "commit {short} is a root commit; -m/--mainline is invalid"
-            )));
-        }
-        (1, None) => Some(commit_to_pick.parent_commit_ids[0]),
-        (1, Some(_)) => {
-            return Err(CherryPickSingleError::InvalidMainline(format!(
-                "commit {short} is not a merge commit; -m/--mainline only applies to merge commits"
+                "commit {short} does not have parent {m}"
             )));
         }
         (_, None) => return Err(CherryPickSingleError::MergeCommitUnsupported),
         (n, Some(m)) => {
-            if m < 1 || m > n {
+            if m > n {
                 return Err(CherryPickSingleError::InvalidMainline(format!(
-                    "mainline {m} is out of range for merge commit {short} with {n} parents"
+                    "commit {short} does not have parent {m}"
                 )));
             }
             Some(commit_to_pick.parent_commit_ids[m - 1])
@@ -2283,10 +2291,10 @@ async fn cherry_pick_single_commit(
     }
 
     let index_file = path::index();
-    let current_index = Index::load(&index_file).map_err(|e| {
+    let current_index = load_index_or_empty(&index_file).map_err(|e| {
         CherryPickSingleError::LoadObject(format!("failed to load current index: {e}"))
     })?;
-    let mut index = Index::load(&index_file).map_err(|e| {
+    let mut index = load_index_or_empty(&index_file).map_err(|e| {
         CherryPickSingleError::LoadObject(format!("failed to load current index: {e}"))
     })?;
     // ── Three-way apply: base = parent tree, ours = current index stage 0,
@@ -2587,19 +2595,26 @@ async fn cherry_pick_single_commit(
         return Ok(PickOutcome::Staged);
     }
 
-    let current_head = Head::current_commit().await.ok_or_else(|| {
-        CherryPickSingleError::LoadObject("failed to resolve current HEAD".to_string())
-    })?;
+    let current_head = Head::current_commit().await;
 
     // (B) "Empty" class 2: the replayed change is redundant against the current
-    // HEAD (resulting tree is identical). Git's `--empty=<mode>` decides: `stop`
-    // (default) halts, `drop` skips the commit, `keep` records the empty commit.
+    // HEAD (resulting tree is identical, or matches the canonical empty tree
+    // when HEAD is unborn). Git's `--empty=<mode>` decides: `stop` (default)
+    // halts, `drop` skips the commit, `keep` records the empty commit.
     // An originally-empty commit that reached here has already passed `--allow-empty`,
     // so it is committed regardless (its emptiness is intentional, not redundant).
-    let head_commit: Commit = load_object(&current_head).map_err(|e| {
-        CherryPickSingleError::LoadObject(format!("failed to load current HEAD commit: {e}"))
-    })?;
-    if tree_id == head_commit.tree_id && !originally_empty {
+    let head_tree_id = match current_head {
+        Some(oid) => {
+            let head_commit: Commit = load_object(&oid).map_err(|e| {
+                CherryPickSingleError::LoadObject(format!(
+                    "failed to load current HEAD commit: {e}"
+                ))
+            })?;
+            head_commit.tree_id
+        }
+        None => ObjectHash::from_type_and_data(ObjectType::Tree, &[]),
+    };
+    if tree_id == head_tree_id && !originally_empty {
         match effective_empty_mode(args) {
             EmptyMode::Stop => {
                 return Err(CherryPickSingleError::RedundantCommit(
@@ -2626,7 +2641,7 @@ async fn cherry_pick_single_commit(
 
     let cherry_pick_commit_id = create_cherry_pick_commit(
         &commit_to_pick,
-        &current_head,
+        current_head.as_ref(),
         tree_id,
         args,
         signing_resolved,
@@ -2773,7 +2788,7 @@ async fn edit_cherry_pick_message(
 
 async fn create_cherry_pick_commit(
     original_commit: &Commit,
-    parent_id: &ObjectHash,
+    parent_id: Option<&ObjectHash>,
     tree_id: ObjectHash,
     args: &CherryPickArgs,
     signing_resolved: Option<bool>,
@@ -2794,7 +2809,7 @@ async fn create_cherry_pick_commit(
         ));
     }
 
-    let parents = vec![*parent_id];
+    let parents: Vec<ObjectHash> = parent_id.copied().into_iter().collect();
     let author = original_commit.author.clone();
     let (committer, _identity) = create_committer_signature()
         .await
@@ -2868,7 +2883,10 @@ async fn create_cherry_pick_commit(
         source_message: original_commit.message.clone(),
     };
     let context = ReflogContext {
-        old_oid: parent_id.to_string(),
+        old_oid: parent_id.map_or_else(
+            || ObjectHash::zero_str(git_internal::hash::get_hash_kind()),
+            ObjectHash::to_string,
+        ),
         new_oid: commit.id.to_string(),
         action,
     };
@@ -2926,12 +2944,10 @@ async fn create_cherry_pick_commit(
                 }
                 Head::Detached(_) => (RefKey::LocalHead { worktree_id: wt_id }, vec![head_log]),
             };
-            let existing = git_store.get_ref(&key).await.map_err(|e| {
-                CherryPickSingleError::SaveFailed(format!("failed to read ref: {e}"))
-            })?;
+            let expected = parent_id.map(|oid| RefTarget::Direct(oid.to_string()));
             let new_target = RefTarget::Direct(commit.id.to_string());
             match git_store
-                .update_ref_cas(&key, existing.as_ref(), Some(&new_target), &reflogs)
+                .update_ref_cas(&key, expected.as_ref(), Some(&new_target), &reflogs)
                 .await
                 .map_err(|e| {
                     CherryPickSingleError::SaveFailed(format!(
@@ -3379,53 +3395,517 @@ fn path_to_utf8(path: &Path) -> Result<&str, CherryPickSingleError> {
     })
 }
 
-/// Commits reachable from `to` but not from `from`, oldest first. Linear
-/// histories match `rev-list --reverse <from>..<to>`; merges are walked through
-/// both parents (their own pick then reports the existing merge diagnostic).
-async fn expand_revision_range(
-    from: &str,
-    to: &str,
+fn load_index_or_empty(index_file: &Path) -> Result<Index, String> {
+    if index_file.exists() {
+        Index::load(index_file).map_err(|e| e.to_string())
+    } else {
+        Ok(Index::new())
+    }
+}
+
+fn prune_empty_parents(path: &Path, workdir: &Path) {
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if dir == workdir || !dir.starts_with(workdir) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
+/// Restore the index and tracked/conflicted worktree entries to the canonical
+/// empty unborn state without removing unrelated untracked files (SAA-06).
+fn reset_unborn_index_and_worktree() -> Result<(), CherryPickError> {
+    let index_file = path::index();
+    let index = load_index_or_empty(&index_file)
+        .map_err(|e| CherryPickError::LoadObject(format!("failed to load index: {e}")))?;
+    let workdir = util::working_dir();
+    let mut tracked_paths: HashSet<String> = HashSet::new();
+    for stage in 0..=3u8 {
+        for entry in index.tracked_entries(stage) {
+            if !is_submodule_index_mode(entry.mode) {
+                tracked_paths.insert(entry.name.clone());
+            }
+        }
+    }
+    for rel in tracked_paths {
+        let full = workdir.join(&rel);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                fs::remove_file(&full).map_err(|e| {
+                    CherryPickError::SaveFailed(format!(
+                        "failed to remove '{}' while resetting unborn cherry-pick: {e}",
+                        full.display()
+                    ))
+                })?;
+                prune_empty_parents(&full, &workdir);
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(CherryPickError::SaveFailed(format!(
+                    "failed to inspect '{}' while resetting unborn cherry-pick: {err}",
+                    full.display()
+                )));
+            }
+        }
+    }
+    let empty = Index::new();
+    crate::utils::index_tx::publish(&empty, &index_file).map_err(|e| {
+        CherryPickError::SaveFailed(format!("failed to write empty index for unborn reset: {e}"))
+    })?;
+    Ok(())
+}
+
+/// True when `current_index` has any staged entry (added, removed, modified
+/// blob, or mode change) relative to `head_index` (SAA-06 / `DEFER-SA-22`).
+fn index_differs_from_tree(current_index: &Index, head_index: &Index) -> bool {
+    let current_files = current_index.tracked_files();
+    let head_files = head_index.tracked_files();
+    if current_files.len() != head_files.len() {
+        return true;
+    }
+    for path_buf in &current_files {
+        let Some(path_str) = path_buf.to_str() else {
+            return true;
+        };
+        let cur = current_index.get(path_str, 0);
+        let head = head_index.get(path_str, 0);
+        match (cur, head) {
+            (Some(c), Some(h)) if c.hash == h.hash && c.mode == h.mode => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Refuse a fast-forward when a path changed or deleted by `head_index ->
+/// target_index` has local unstaged working-tree edits (matching Git's
+/// `checkout_fast_forward`, while permitting unstaged edits on untouched files).
+fn ensure_no_dirty_ff_overwrite(
+    head_index: &Index,
+    current_index: &Index,
+    target_index: &Index,
+) -> Result<(), CherryPickSingleError> {
+    let workdir = util::working_dir();
+    for path_buf in head_index.tracked_files() {
+        let path_str = path_to_utf8(&path_buf)?;
+        let Some(head_entry) = head_index.get(path_str, 0) else {
+            continue;
+        };
+        if is_submodule_index_mode(head_entry.mode) {
+            continue;
+        }
+        let target_entry = target_index.get(path_str, 0);
+        let touched = match target_entry {
+            Some(target) => target.hash != head_entry.hash || target.mode != head_entry.mode,
+            None => true,
+        };
+        if !touched {
+            continue;
+        }
+        let Some(cur_entry) = current_index.get(path_str, 0) else {
+            return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
+        };
+        let full_path = workdir.join(path_str);
+        match fs::symlink_metadata(&full_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Locally deleted file on a path the fast-forward modifies.
+                if target_entry.is_some() {
+                    return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
+                }
+            }
+            Err(err) => {
+                return Err(CherryPickSingleError::LoadObject(format!(
+                    "failed to inspect '{}': {err}",
+                    full_path.display()
+                )));
+            }
+            Ok(meta) => {
+                let blob = Blob::load(&cur_entry.hash)?;
+                if cur_entry.mode & 0o170000 == 0o120000 {
+                    if !meta.file_type().is_symlink() {
+                        return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
+                    }
+                    let link_target = fs::read_link(&full_path).map_err(|e| {
+                        CherryPickSingleError::LoadObject(format!(
+                            "failed to read symlink '{}': {e}",
+                            full_path.display()
+                        ))
+                    })?;
+                    #[cfg(unix)]
+                    let link_bytes = {
+                        use std::os::unix::ffi::OsStrExt;
+                        link_target.as_os_str().as_bytes().to_vec()
+                    };
+                    #[cfg(not(unix))]
+                    let link_bytes = link_target.to_string_lossy().as_bytes().to_vec();
+                    if link_bytes != blob.data {
+                        return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
+                    }
+                } else {
+                    if !meta.is_file() {
+                        return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
+                    }
+                    let disk_bytes = fs::read(&full_path).map_err(|e| {
+                        CherryPickSingleError::LoadObject(format!(
+                            "failed to read '{}': {e}",
+                            full_path.display()
+                        ))
+                    })?;
+                    if disk_bytes != blob.data {
+                        return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Update ONLY working-tree files that changed or were removed between
+/// `current_index` and `target_index`, preserving unstaged edits on untouched
+/// files (Git `checkout_fast_forward` semantics).
+fn checkout_fast_forward_worktree(
+    current_index: &Index,
+    target_index: &Index,
+) -> Result<(), CherryPickSingleError> {
+    let workdir = util::working_dir();
+    let target_paths: HashSet<_> = target_index.tracked_files().into_iter().collect();
+
+    for path_buf in current_index.tracked_files() {
+        if !target_paths.contains(&path_buf) {
+            let path_str = path_to_utf8(&path_buf)?;
+            if is_gitlink_entry(current_index, path_str) {
+                continue;
+            }
+            let full_path = workdir.join(&path_buf);
+            if fs::symlink_metadata(&full_path).is_ok() {
+                fs::remove_file(&full_path).map_err(|e| {
+                    CherryPickSingleError::SaveFailed(format!(
+                        "failed to remove file '{}': {e}",
+                        full_path.display()
+                    ))
+                })?;
+                prune_empty_parents(&full_path, &workdir);
+            }
+        }
+    }
+
+    for path_buf in target_index.tracked_files() {
+        let path_str = path_to_utf8(&path_buf)?;
+        let Some(target_entry) = target_index.get(path_str, 0) else {
+            continue;
+        };
+        if is_submodule_index_mode(target_entry.mode) {
+            continue;
+        }
+        let target_path = workdir.join(path_str);
+        let unchanged = current_index.get(path_str, 0).is_some_and(|cur| {
+            cur.hash == target_entry.hash
+                && cur.mode == target_entry.mode
+                && fs::symlink_metadata(&target_path).is_ok()
+        });
+        if unchanged {
+            continue;
+        }
+        let blob = Blob::load(&target_entry.hash)?;
+        if target_entry.mode & 0o170000 == 0o120000 {
+            crate::utils::worktree_blob::write_worktree_symlink(&target_path, &blob.data).map_err(
+                |e| {
+                    CherryPickSingleError::SaveFailed(format!(
+                        "failed to write symlink '{}': {e}",
+                        target_path.display()
+                    ))
+                },
+            )?;
+        } else {
+            crate::utils::worktree_blob::write_worktree_blob(
+                &target_path,
+                &blob.data,
+                target_entry.mode & 0o111 != 0,
+            )
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!(
+                    "failed to write file '{}': {e}",
+                    target_path.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Fast-forward HEAD (attached branch — including unborn branch creation — or
+/// detached HEAD) to `target_id` with a reflog entry on both SQLite and Redb.
+async fn fast_forward_head(
+    parent_id: Option<&ObjectHash>,
+    target_id: &ObjectHash,
+    source_message: &str,
+) -> Result<(), CherryPickSingleError> {
+    let context = ReflogContext {
+        old_oid: parent_id.map_or_else(
+            || ObjectHash::zero_str(git_internal::hash::get_hash_kind()),
+            ObjectHash::to_string,
+        ),
+        new_oid: target_id.to_string(),
+        action: ReflogAction::CherryPick {
+            source_message: source_message.to_string(),
+        },
+    };
+    let target_oid = target_id.to_string();
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to detect backend: {e}")))?
+    {
+        crate::storage::StorageBackendKind::Redb => {
+            use crate::storage::git_store::{RefCasOutcome, RefKey, RefTarget};
+
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|e| {
+                    CherryPickSingleError::SaveFailed(format!("failed to open git store: {e}"))
+                })?;
+            let cfg_store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                .await
+                .map_err(|e| {
+                    CherryPickSingleError::SaveFailed(format!("failed to open config store: {e}"))
+                })?;
+            let current_head = Head::current_result_with_store(&*git_store)
+                .await
+                .map_err(|e| {
+                    CherryPickSingleError::SaveFailed(format!("failed to resolve HEAD: {e}"))
+                })?;
+            let wt_id = crate::utils::util::current_worktree_id();
+            let head_log = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                &*cfg_store,
+                &context,
+                "HEAD",
+            )
+            .await
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!("failed to build reflog: {e}"))
+            })?;
+            let (key, reflogs) = match &current_head {
+                Head::Branch(name) => {
+                    let branch_log =
+                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                            &*cfg_store,
+                            &context,
+                            &format!("refs/heads/{name}"),
+                        )
+                        .await
+                        .map_err(|e| {
+                            CherryPickSingleError::SaveFailed(format!(
+                                "failed to build reflog: {e}"
+                            ))
+                        })?;
+                    (
+                        RefKey::LocalBranch { name: name.clone() },
+                        vec![head_log, branch_log],
+                    )
+                }
+                Head::Detached(_) => (RefKey::LocalHead { worktree_id: wt_id }, vec![head_log]),
+            };
+            let expected = parent_id.map(|oid| RefTarget::Direct(oid.to_string()));
+            let new_target = RefTarget::Direct(target_oid);
+            match git_store
+                .update_ref_cas(&key, expected.as_ref(), Some(&new_target), &reflogs)
+                .await
+                .map_err(|e| {
+                    CherryPickSingleError::SaveFailed(format!(
+                        "failed to fast-forward branch and reflog: {e}"
+                    ))
+                })? {
+                RefCasOutcome::Applied { .. } => Ok(()),
+                RefCasOutcome::CasConflict { .. } => Err(CherryPickSingleError::SaveFailed(
+                    "concurrent modification while fast-forwarding branch during cherry-pick"
+                        .to_string(),
+                )),
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => with_reflog(
+            context,
+            move |txn| {
+                Box::pin(async move {
+                    update_head(txn, &target_oid).await?;
+                    Ok(())
+                })
+            },
+            true,
+        )
+        .await
+        .map_err(|e| {
+            CherryPickSingleError::SaveFailed(format!(
+                "failed to fast-forward branch and reflog: {e}"
+            ))
+        }),
+    }
+}
+
+/// Expand cherry-pick revision arguments:
+/// - Plain commit arguments without range (`..`/`...`) or negative (`^`) syntax
+///   are resolved literally in command-line order.
+/// - Any range (`A..B`, `..B`, `A..`, `A...B`, `...B`, `A...`) or exclusion
+///   (`^A B`) switches to Git's `rev-list --reverse` commit-date priority queue.
+async fn expand_cherry_pick_commits(
+    specs: &[String],
+) -> Result<(Vec<ObjectHash>, Vec<String>), CherryPickError> {
+    let uses_rev_walk = specs
+        .iter()
+        .any(|spec| spec.contains("..") || spec.starts_with('^'));
+    if !uses_rev_walk {
+        let mut commit_ids = Vec::with_capacity(specs.len());
+        let mut labels = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let id = resolve_commit(spec)
+                .await
+                .map_err(|_| CherryPickError::InvalidCommit(spec.clone()))?;
+            commit_ids.push(id);
+            labels.push(spec.clone());
+        }
+        return Ok((commit_ids, labels));
+    }
+
+    let mut positive: Vec<ObjectHash> = Vec::new();
+    let mut negative: Vec<ObjectHash> = Vec::new();
+    let mut symmetric_pairs: Vec<(ObjectHash, ObjectHash)> = Vec::new();
+
+    for spec in specs {
+        if let Some((left, right)) = spec.split_once("...") {
+            if left.contains("..") || right.starts_with('.') || right.contains("..") {
+                return Err(CherryPickError::InvalidCommit(spec.clone()));
+            }
+            let left_ref = if left.is_empty() { "HEAD" } else { left };
+            let right_ref = if right.is_empty() { "HEAD" } else { right };
+            let left_id = resolve_commit(left_ref)
+                .await
+                .map_err(|_| CherryPickError::InvalidCommit(spec.clone()))?;
+            let right_id = resolve_commit(right_ref)
+                .await
+                .map_err(|_| CherryPickError::InvalidCommit(spec.clone()))?;
+            positive.push(left_id);
+            positive.push(right_id);
+            symmetric_pairs.push((left_id, right_id));
+        } else if let Some((from, to)) = spec.split_once("..") {
+            if from.contains("..") || to.starts_with('.') || to.contains("..") {
+                return Err(CherryPickError::InvalidCommit(spec.clone()));
+            }
+            let from_ref = if from.is_empty() { "HEAD" } else { from };
+            let to_ref = if to.is_empty() { "HEAD" } else { to };
+            let from_id = resolve_commit(from_ref)
+                .await
+                .map_err(|_| CherryPickError::InvalidCommit(spec.clone()))?;
+            let to_id = resolve_commit(to_ref)
+                .await
+                .map_err(|_| CherryPickError::InvalidCommit(spec.clone()))?;
+            negative.push(from_id);
+            positive.push(to_id);
+        } else if let Some(neg) = spec.strip_prefix('^') {
+            if neg.is_empty() {
+                return Err(CherryPickError::InvalidCommit(spec.clone()));
+            }
+            let neg_id = resolve_commit(neg)
+                .await
+                .map_err(|_| CherryPickError::InvalidCommit(spec.clone()))?;
+            negative.push(neg_id);
+        } else {
+            let id = resolve_commit(spec)
+                .await
+                .map_err(|_| CherryPickError::InvalidCommit(spec.clone()))?;
+            positive.push(id);
+        }
+    }
+
+    let expanded = expand_rev_list_reverse(&positive, &negative, &symmetric_pairs)
+        .map_err(|e| map_single_error(e, ""))?;
+    let labels = expanded.iter().map(ObjectHash::to_string).collect();
+    Ok((expanded, labels))
+}
+
+fn collect_ancestors(
+    roots: &[ObjectHash],
+    cache: &mut HashMap<ObjectHash, Commit>,
+) -> Result<HashSet<ObjectHash>, CherryPickSingleError> {
+    let mut visited = HashSet::new();
+    let mut stack = roots.to_vec();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let commit = load_commit_cached(&id, cache)?;
+        for &parent in &commit.parent_commit_ids {
+            stack.push(parent);
+        }
+    }
+    Ok(visited)
+}
+
+fn load_commit_cached<'a>(
+    id: &ObjectHash,
+    cache: &'a mut HashMap<ObjectHash, Commit>,
+) -> Result<&'a Commit, CherryPickSingleError> {
+    if !cache.contains_key(id) {
+        let commit: Commit = load_object(id).map_err(|error| {
+            CherryPickSingleError::LoadObject(format!("failed to load commit {id}: {error}"))
+        })?;
+        cache.insert(*id, commit);
+    }
+    cache
+        .get(id)
+        .ok_or_else(|| CherryPickSingleError::LoadObject(format!("missing cached commit {id}")))
+}
+
+/// Git-compatible `rev-list --reverse` commit-date priority queue (SAA-04):
+/// walks reachable commits from `positive` tips excluding ancestors of
+/// `negative` tips (and common ancestors of any `A...B` symmetric pairs),
+/// popping highest committer timestamp first with FIFO insertion tie-breaking,
+/// then reversing so the oldest commit applies first.
+fn expand_rev_list_reverse(
+    positive: &[ObjectHash],
+    negative: &[ObjectHash],
+    symmetric_pairs: &[(ObjectHash, ObjectHash)],
 ) -> Result<Vec<ObjectHash>, CherryPickSingleError> {
-    use std::collections::HashSet;
-
-    let excluded_tip = resolve_commit(from)
-        .await
-        .map_err(CherryPickSingleError::LoadObject)?;
-    let include_tip = resolve_commit(to)
-        .await
-        .map_err(CherryPickSingleError::LoadObject)?;
-
-    let mut excluded = HashSet::new();
-    let mut stack = vec![excluded_tip];
-    while let Some(id) = stack.pop() {
-        if !excluded.insert(id) {
-            continue;
-        }
-        let commit: Commit = load_object(&id).map_err(|error| {
-            CherryPickSingleError::LoadObject(format!("failed to load commit {id}: {error}"))
-        })?;
-        for parent in &commit.parent_commit_ids {
-            stack.push(*parent);
+    let mut cache: HashMap<ObjectHash, Commit> = HashMap::new();
+    let mut excluded = collect_ancestors(negative, &mut cache)?;
+    for &(left, right) in symmetric_pairs {
+        let left_anc = collect_ancestors(&[left], &mut cache)?;
+        let right_anc = collect_ancestors(&[right], &mut cache)?;
+        for common in left_anc.intersection(&right_anc) {
+            excluded.insert(*common);
         }
     }
 
-    let mut included = Vec::new();
-    let mut seen = HashSet::new();
-    let mut stack = vec![include_tip];
-    while let Some(id) = stack.pop() {
-        if excluded.contains(&id) || !seen.insert(id) {
-            continue;
-        }
-        included.push(id);
-        let commit: Commit = load_object(&id).map_err(|error| {
-            CherryPickSingleError::LoadObject(format!("failed to load commit {id}: {error}"))
-        })?;
-        for parent in &commit.parent_commit_ids {
-            stack.push(*parent);
+    let mut heap: BinaryHeap<(usize, Reverse<u64>, ObjectHash)> = BinaryHeap::new();
+    let mut enqueued: HashSet<ObjectHash> = HashSet::new();
+    let mut seq: u64 = 0;
+
+    for &tip in positive {
+        if !excluded.contains(&tip) && enqueued.insert(tip) {
+            let ts = load_commit_cached(&tip, &mut cache)?.committer.timestamp;
+            heap.push((ts, Reverse(seq), tip));
+            seq = seq.saturating_add(1);
         }
     }
-    included.reverse();
-    Ok(included)
+
+    let mut walked = Vec::new();
+    while let Some((_, _, id)) = heap.pop() {
+        walked.push(id);
+        let parents = load_commit_cached(&id, &mut cache)?
+            .parent_commit_ids
+            .clone();
+        for parent in parents {
+            if !excluded.contains(&parent) && enqueued.insert(parent) {
+                let ts = load_commit_cached(&parent, &mut cache)?.committer.timestamp;
+                heap.push((ts, Reverse(seq), parent));
+                seq = seq.saturating_add(1);
+            }
+        }
+    }
+    walked.reverse();
+    Ok(walked)
 }
 
 async fn resolve_commit(reference: &str) -> Result<ObjectHash, String> {
@@ -3487,7 +3967,7 @@ impl SequenceAdvance {
     /// it), or no row.
     fn after(
         head_name: &str,
-        head_orig: ObjectHash,
+        head_orig: Option<ObjectHash>,
         landing: &ObjectHash,
         todo: &VecDeque<ObjectHash>,
         opts_json: &str,
@@ -3555,8 +4035,10 @@ const CHERRY_PICK_TODO_CAP: usize = 10_000;
 pub struct CherryPickState {
     /// Branch name HEAD pointed at when the sequence began.
     pub head_name: String,
-    /// That branch's commit at sequence start — the `--abort` rollback target.
-    pub head_orig: ObjectHash,
+    /// That branch's commit at sequence start — the `--abort` rollback target,
+    /// or `None` when the sequence started on an unborn branch (serialized as
+    /// the all-zero OID via `sequencer::encode_optional_oid`).
+    pub head_orig: Option<ObjectHash>,
     /// The commit whose application is currently conflicted.
     pub current_oid: ObjectHash,
     /// #477 HF-01: the stopped item was concluded from outside (a later
@@ -3578,7 +4060,10 @@ impl CherryPickState {
         SequenceState {
             kind: SequenceKind::CherryPick,
             head_name: self.head_name.clone(),
-            head_orig: self.head_orig.to_string(),
+            head_orig: sequencer::encode_optional_oid(
+                git_internal::hash::get_hash_kind(),
+                self.head_orig,
+            ),
             current_oid: self.current_oid.to_string(),
             todo: self.todo.iter().map(|oid| oid.to_string()).collect(),
             payload: self.opts_json.clone(),
@@ -3588,8 +4073,11 @@ impl CherryPickState {
     /// Rebuild from a unified sequencer row, re-validating the OIDs and the
     /// todo cap through the existing parser.
     fn from_sequence(state: SequenceState) -> Result<Self, String> {
-        let head_orig = crate::internal::object_format::parse_repo_oid(state.head_orig.trim())
-            .map_err(|e| format!("invalid head_orig hash: {e}"))?;
+        let head_orig = sequencer::decode_optional_oid(
+            git_internal::hash::get_hash_kind(),
+            state.head_orig.trim(),
+        )
+        .map_err(|e| format!("invalid head_orig hash: {e}"))?;
         let current_oid = crate::internal::object_format::parse_repo_oid(state.current_oid.trim())
             .map_err(|e| format!("invalid current_oid hash: {e}"))?;
         // #477 HF-01: the external-conclusion marker rides in the options, so
@@ -4007,7 +4495,7 @@ mod tests {
         opts.control_phase = Some(ControlPhase::Skip);
         let opts_json = serde_json::to_string(&opts).unwrap();
         let todo = VecDeque::from([oid('b'), oid('c')]);
-        let advance = SequenceAdvance::after("main", oid('a'), &oid('d'), &todo, &opts_json);
+        let advance = SequenceAdvance::after("main", Some(oid('a')), &oid('d'), &todo, &opts_json);
         match &advance {
             SequenceAdvance::Save(row) => {
                 assert_eq!(row.current_oid, oid('b').to_string());
@@ -4033,8 +4521,13 @@ mod tests {
             serde_json::from_str(&opts_json_with_conflict_flag(&landing.payload, false)).unwrap();
         assert_eq!(cleared.ff_landing, None);
 
-        let last =
-            SequenceAdvance::after("main", oid('a'), &oid('d'), &VecDeque::new(), &opts_json);
+        let last = SequenceAdvance::after(
+            "main",
+            Some(oid('a')),
+            &oid('d'),
+            &VecDeque::new(),
+            &opts_json,
+        );
         match &last {
             SequenceAdvance::Clear(row) => {
                 assert_eq!(row.current_oid, oid('d').to_string());

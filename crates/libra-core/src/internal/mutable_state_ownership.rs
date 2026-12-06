@@ -561,6 +561,16 @@ pub const MUTABLE_STATE_OWNERSHIP: &[MutableStateSurface] = &[
         owner: StateOwner::Repository,
         rationale: "I1048-05 (issues/1048): repository-scoped namespaced references keyed uniquely by (namespace, refname)",
     },
+    MutableStateSurface {
+        table: "pseudo_reference",
+        owner: StateOwner::Composite,
+        rationale: "RBT-02 (issues/541): worktree-scoped writable pseudo-references (worktree_id NULL for main worktree, non-NULL for linked worktrees)",
+    },
+    MutableStateSurface {
+        table: "generic_reference",
+        owner: StateOwner::Repository,
+        rationale: "RBT-02 (issues/541): repository-scoped arbitrary refs/* generic direct references isolated from local branches in reference",
+    },
 ];
 
 /// Tables a SINGLE migration creates and drops within its own transaction —
@@ -579,6 +589,8 @@ pub const MIGRATION_ONLY_TABLES: &[&str] = &[
     "_agent_tombstone_down_guard",
     "_ai_task_run_base_commit_ref_down_guard",
     "_ai_task_run_base_commit_ref_up_guard",
+    "_generic_reference_down_guard",
+    "_pseudo_reference_down_guard",
     "_symbolic_reference_canonical_down_guard",
     "_symbolic_reference_canonical_up_guard",
     "_symbolic_reference_down_guard",

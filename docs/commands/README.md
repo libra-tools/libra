@@ -177,7 +177,8 @@ Every Libra command accepts the following global flags:
 | `libra read-tree` | | Read a tree object into the index (index-only) | [read-tree.md](read-tree.md) |
 | `libra update-index` | | Modify the index directly (add/remove/cacheinfo) | [update-index.md](update-index.md) |
 | `libra var` | | Print `GIT_AUTHOR_IDENT` / `GIT_COMMITTER_IDENT` | [var.md](var.md) |
-| `libra update-ref` | | Safely update, create, or delete a `refs/heads/<branch>` ref | [update-ref.md](update-ref.md) |
+| `libra update-ref` | | Safely update, create, or delete refs, worktree-scoped pseudo-refs, and symbolic refs (`--stdin` supported) | [update-ref.md](update-ref.md) |
+| `libra verify-commit` | | Check the OpenPGP (GPG / repository vault) or SSH signature of commits | [verify-commit.md](verify-commit.md) |
 | `libra verify-pack` | | Validate pack index files against their pack archives | [verify-pack.md](verify-pack.md) |
 | `libra count-objects` | | Count unpacked objects and their disk consumption (`-v`, `-H`) | [count-objects.md](count-objects.md) |
 | `libra show-ref` | | List local refs (branches, tags, HEAD) and their object IDs | [show-ref.md](show-ref.md) |

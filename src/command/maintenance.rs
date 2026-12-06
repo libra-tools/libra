@@ -3001,6 +3001,18 @@ async fn collect_reachable_objects_redb(storage: &ClientStorage) -> CliResult<Ha
             walk_reachable(&hash, storage, boundaries, &mut reachable)?;
         }
     }
+    for (ref_name, oid) in git_store.list_generic_refs().await.map_err(|e| {
+        CliError::fatal(format!("failed to load generic refs: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        let hash = parse_object_hash(&oid).ok_or_else(|| {
+            CliError::fatal(format!(
+                "generic reference '{ref_name}' contains invalid object id '{oid}'"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        walk_reachable(&hash, storage, boundaries, &mut reachable)?;
+    }
 
     // 2. All reflogs.
     let is_null_oid = |oid: &str| oid.chars().all(|c| c == '0');
@@ -3577,6 +3589,15 @@ where
             ))
             .with_stable_code(StableErrorCode::RepoCorrupt)
         })?;
+        walk_reachable(&hash, storage, boundaries, &mut reachable)?;
+    }
+
+    // Include arbitrary `generic_reference` (`refs/*`) rows as GC roots so
+    // objects named by custom ref namespaces are never pruned after reflogs expire.
+    let generic_refs = crate::internal::branch::Branch::list_generic_refs_result_with_conn(db_conn)
+        .await
+        .map_err(|e| CliError::fatal(format!("failed to load generic refs: {e}")))?;
+    for (_ref_name, hash) in generic_refs {
         walk_reachable(&hash, storage, boundaries, &mut reachable)?;
     }
 

@@ -801,6 +801,23 @@ impl ObjectReadBudget {
         (self.remaining_total, self.remaining_objects)
     }
 
+    /// Account for bytes and object slots consumed outside this worker budget
+    /// (such as worktree or preview-cache reads sharing the same batch budget)
+    /// so subsequent worker reads are pre-bounded by the exact remaining total.
+    pub(crate) fn charge_external(&mut self, bytes: u64, objects: u32) {
+        self.remaining_total = self.remaining_total.saturating_sub(bytes);
+        self.remaining_objects = self.remaining_objects.saturating_sub(objects);
+    }
+
+    /// Drop cached blob bytes for `oid` after the caller has extracted a
+    /// compact summary (such as a `SpanhashEntry`), retaining only skipped
+    /// outcomes so raw blobs do not accumulate across a copy-detection batch.
+    pub(crate) fn evict_content(&mut self, oid: &ObjectHash) {
+        if matches!(self.cache.get(oid), Some(ContentSlot::Content(_))) {
+            self.cache.remove(oid);
+        }
+    }
+
     /// A budget resumed from a previous side's remaining amounts, keeping
     /// the ORIGINAL deadline and the OID cache. A fresh deadline would give
     /// the second side another full 5 s (the cap is per scoring BATCH), and

@@ -165,7 +165,7 @@ pub async fn execute_safe(args: MailinfoArgs, output: &OutputConfig) -> CliResul
     }
 
     let raw = read_mail_from_stdin()?;
-    let parsed = parse_mail_with_options("stdin", &raw, quoted_cr)?;
+    let parsed = parse_mail_bytes_with_options("stdin", &raw, quoted_cr)?;
     let message = if parsed.body_message.is_empty() {
         Vec::new()
     } else {
@@ -217,7 +217,7 @@ pub async fn execute_safe(args: MailinfoArgs, output: &OutputConfig) -> CliResul
         .map_err(|error| stdout_write_error("write mailinfo metadata", error))
 }
 
-fn read_mail_from_stdin() -> CliResult<String> {
+fn read_mail_from_stdin() -> CliResult<Vec<u8>> {
     let mut bytes = Vec::new();
     io::stdin()
         .take(MAX_PATCH_BYTES as u64 + 1)
@@ -233,10 +233,7 @@ fn read_mail_from_stdin() -> CliResult<String> {
         ))
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
-    String::from_utf8(bytes).map_err(|_| {
-        CliError::fatal("mail input from stdin is not valid UTF-8")
-            .with_stable_code(StableErrorCode::CliInvalidArguments)
-    })
+    Ok(bytes)
 }
 
 fn validate_output_path(path: &Path, label: &str) -> CliResult<(PathBuf, PathBuf)> {
@@ -324,45 +321,102 @@ pub(crate) fn parse_mail(source: &str, raw: &str) -> CliResult<ParsedMail> {
     parse_mail_with_options(source, raw, QuotedCrMode::Default)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_mail_with_options(
     source: &str,
     raw: &str,
     quoted_cr: QuotedCrMode,
 ) -> CliResult<ParsedMail> {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let without_envelope = normalized
-        .strip_prefix("From ")
-        .and_then(|text| text.split_once('\n').map(|(_, rest)| rest))
-        .unwrap_or(&normalized);
-    let (raw_headers, encoded_body) = without_envelope
-        .split_once("\n\n")
-        .ok_or_else(|| invalid_mail(source, "missing blank line after mail headers"))?;
-    let headers = parse_headers(raw_headers).map_err(|detail| invalid_mail(source, &detail))?;
+    parse_mail_bytes_with_options(source, raw.as_bytes(), quoted_cr)
+}
+
+/// Classification of a `mailinfo` failure for `am` session lifecycle handling
+/// (`SAA-02` / `t4254#3/#4`): NUL-byte rejections on a structurally valid mail
+/// must pause inside an active `am` session so follow-up `am --abort` exits 0,
+/// while malformed/non-UTF-8 non-mail inputs fail before claiming a session.
+pub(crate) enum AmMailParseError {
+    StartupReject(CliError),
+    SessionPause { detail: String },
+}
+
+pub(crate) fn parse_mail_bytes_with_options(
+    source: &str,
+    raw: &[u8],
+    quoted_cr: QuotedCrMode,
+) -> CliResult<ParsedMail> {
+    match parse_mail_bytes_for_am(source, raw, quoted_cr) {
+        Ok(parsed) => Ok(parsed),
+        Err(AmMailParseError::StartupReject(err)) => Err(err),
+        Err(AmMailParseError::SessionPause { detail }) => Err(invalid_mail(source, &detail)),
+    }
+}
+
+pub(crate) fn parse_mail_bytes_for_am(
+    source: &str,
+    raw: &[u8],
+    quoted_cr: QuotedCrMode,
+) -> Result<ParsedMail, AmMailParseError> {
+    let invalid_utf8 = || {
+        let msg = if source == "stdin" {
+            "mail input from stdin is not valid UTF-8".to_string()
+        } else {
+            format!("mail patch '{source}' is not valid UTF-8")
+        };
+        AmMailParseError::StartupReject(
+            CliError::fatal(msg).with_stable_code(StableErrorCode::CliInvalidArguments),
+        )
+    };
+    let (raw_headers_bytes, raw_body_bytes) =
+        split_envelope_and_headers_bytes(raw).ok_or_else(|| {
+            if std::str::from_utf8(raw).is_err() {
+                invalid_utf8()
+            } else {
+                AmMailParseError::StartupReject(invalid_mail(
+                    source,
+                    "missing blank line after mail headers",
+                ))
+            }
+        })?;
+    let headers_text = decode_headers_bytes(raw_headers_bytes).map_err(|err| match err {
+        HeaderBytesError::InvalidUtf8 => invalid_utf8(),
+        HeaderBytesError::Detail(detail) => {
+            AmMailParseError::StartupReject(invalid_mail(source, &detail))
+        }
+    })?;
+    let headers = parse_headers(&headers_text)
+        .map_err(|detail| AmMailParseError::StartupReject(invalid_mail(source, &detail)))?;
     let content_type = header(&headers, "content-type").unwrap_or("text/plain");
     let transfer = header(&headers, "content-transfer-encoding").unwrap_or("8bit");
-    let body = extract_text_body(content_type, transfer, encoded_body, 0, quoted_cr)
-        .map_err(|detail| invalid_mail(source, &detail))?;
+    let body = extract_text_body_bytes(content_type, transfer, raw_body_bytes, 0, quoted_cr)
+        .map_err(|detail| AmMailParseError::StartupReject(invalid_mail(source, &detail)))?;
     if body.contains('\0') {
-        return Err(invalid_mail(
-            source,
-            "a NUL byte in commit log message not allowed",
-        ));
+        return Err(AmMailParseError::SessionPause {
+            detail: "a NUL byte in commit log message not allowed".to_string(),
+        });
     }
 
-    let author = decode_encoded_words(required_header(&headers, "from", source)?)
-        .map_err(|detail| invalid_mail(source, &detail))?;
-    let date = required_header(&headers, "date", source)?
+    let raw_from =
+        required_header(&headers, "from", source).map_err(AmMailParseError::StartupReject)?;
+    let author = decode_encoded_words(raw_from)
+        .map_err(|detail| AmMailParseError::StartupReject(invalid_mail(source, &detail)))?;
+    let date = required_header(&headers, "date", source)
+        .map_err(AmMailParseError::StartupReject)?
         .trim()
         .to_string();
-    validate_decoded_header("Date", &date).map_err(|detail| invalid_mail(source, &detail))?;
-    let author_date =
-        normalize_author_date(&date).map_err(|detail| invalid_mail(source, &detail))?;
-    let subject = decode_encoded_words(required_header(&headers, "subject", source)?)
-        .map_err(|detail| invalid_mail(source, &detail))?;
-    validate_decoded_header("Subject", &subject).map_err(|detail| invalid_mail(source, &detail))?;
+    validate_decoded_header_for_am(source, "Date", &date)?;
+    let author_date = normalize_author_date(&date)
+        .map_err(|detail| AmMailParseError::StartupReject(invalid_mail(source, &detail)))?;
+    let raw_subject =
+        required_header(&headers, "subject", source).map_err(AmMailParseError::StartupReject)?;
+    let subject = decode_encoded_words(raw_subject)
+        .map_err(|detail| AmMailParseError::StartupReject(invalid_mail(source, &detail)))?;
+    validate_decoded_header_for_am(source, "Subject", &subject)?;
     let subject = clean_patch_subject(&subject);
     if subject.is_empty() {
-        return Err(invalid_mail(source, "patch subject is empty"));
+        return Err(AmMailParseError::StartupReject(invalid_mail(
+            source,
+            "patch subject is empty",
+        )));
     }
 
     // Split on LF only (never `str::lines()`, which silently strips `\r` before
@@ -377,11 +431,21 @@ pub(crate) fn parse_mail_with_options(
     let diff_start = lines
         .iter()
         .position(|line| line.starts_with("diff --git "))
-        .ok_or_else(|| invalid_mail(source, "mail body contains no 'diff --git' patch"))?;
+        .ok_or_else(|| {
+            AmMailParseError::StartupReject(invalid_mail(
+                source,
+                "mail body contains no 'diff --git' patch",
+            ))
+        })?;
     let separator = lines[..diff_start]
         .iter()
         .rposition(|line| line.strip_suffix('\r').unwrap_or(line) == "---")
-        .ok_or_else(|| invalid_mail(source, "mail patch is missing the '---' separator"))?;
+        .ok_or_else(|| {
+            AmMailParseError::StartupReject(invalid_mail(
+                source,
+                "mail patch is missing the '---' separator",
+            ))
+        })?;
     let mut message_start = lines[..separator]
         .iter()
         .position(|line| !line.strip_suffix('\r').unwrap_or(line).is_empty())
@@ -391,7 +455,7 @@ pub(crate) fn parse_mail_with_options(
         .and_then(|line| line.strip_prefix("From: "))
     {
         let decoded = decode_encoded_words(in_body_from.trim())
-            .map_err(|detail| invalid_mail(source, &detail))?;
+            .map_err(|detail| AmMailParseError::StartupReject(invalid_mail(source, &detail)))?;
         message_start += 1;
         if lines
             .get(message_start)
@@ -403,8 +467,9 @@ pub(crate) fn parse_mail_with_options(
     } else {
         author
     };
-    let (author_name, author_email) =
-        split_author(&author).map_err(|detail| invalid_mail(source, &detail))?;
+    validate_decoded_header_for_am(source, "From", &author)?;
+    let (author_name, author_email) = split_author(&author)
+        .map_err(|detail| AmMailParseError::StartupReject(invalid_mail(source, &detail)))?;
     let mut message_end = separator;
     while message_end > message_start
         && lines[message_end - 1]
@@ -434,6 +499,119 @@ pub(crate) fn parse_mail_with_options(
         mailinfo_patch,
         apply_patch,
     })
+}
+
+fn validate_decoded_header_for_am(
+    source: &str,
+    name: &str,
+    value: &str,
+) -> Result<(), AmMailParseError> {
+    if value.contains('\0') {
+        return Err(AmMailParseError::SessionPause {
+            detail: format!("a NUL byte in '{name}' is not allowed"),
+        });
+    }
+    validate_decoded_header(name, value)
+        .map_err(|detail| AmMailParseError::StartupReject(invalid_mail(source, &detail)))
+}
+
+enum HeaderBytesError {
+    InvalidUtf8,
+    Detail(String),
+}
+
+/// Normalize CRLF and standalone CR bytes to LF for ASCII-superset streams.
+fn normalize_line_endings_bytes(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut idx = 0usize;
+    while idx < input.len() {
+        match input[idx] {
+            b'\r' => {
+                out.push(b'\n');
+                if input.get(idx + 1) == Some(&b'\n') {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                idx += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Split an optional mbox `From ` envelope line and locate the first blank line
+/// separating headers from raw body bytes without requiring body bytes to be UTF-8.
+fn split_envelope_and_headers_bytes(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = if raw.starts_with(b"From ") {
+        let (_, after_first) = split_next_line_bytes(raw)?;
+        after_first
+    } else {
+        raw
+    };
+    split_part_header_and_body_bytes(rest)
+}
+
+/// Split one line (stripped of its trailing `\r\n`, `\n`, or `\r`) and the
+/// remaining bytes after its line terminator. Returns `None` if no line
+/// terminator exists in `input`.
+fn split_next_line_bytes(input: &[u8]) -> Option<(&[u8], &[u8])> {
+    for (idx, &byte) in input.iter().enumerate() {
+        if byte == b'\n' {
+            return Some((&input[..idx], &input[idx + 1..]));
+        }
+        if byte == b'\r' {
+            let next = if input.get(idx + 1) == Some(&b'\n') {
+                idx + 2
+            } else {
+                idx + 1
+            };
+            return Some((&input[..idx], &input[next..]));
+        }
+    }
+    None
+}
+
+/// Locate the blank line separating a header block from its body in raw bytes.
+fn split_part_header_and_body_bytes(input: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut offset = 0usize;
+    while offset < input.len() {
+        let (line, after) = split_next_line_bytes(&input[offset..])?;
+        if line.is_empty() {
+            return Some((&input[..offset], after));
+        }
+        offset = input.len() - after.len();
+    }
+    None
+}
+
+/// Decode a raw mail header block into UTF-8. ASCII/UTF-8 headers pass straight
+/// through; if raw 8-bit non-UTF-8 header bytes appear alongside an explicit
+/// supported non-UTF-8 `Content-Type` charset, transcode them with that charset.
+fn decode_headers_bytes(raw_headers: &[u8]) -> Result<String, HeaderBytesError> {
+    let normalized = normalize_line_endings_bytes(raw_headers);
+    if let Ok(text) = String::from_utf8(normalized.clone()) {
+        return Ok(text);
+    }
+    // Probe ASCII `Content-Type` header for an explicit non-UTF-8 charset.
+    let lossy = String::from_utf8_lossy(&normalized);
+    if let Ok(probed_headers) = parse_headers(&lossy)
+        && let Some(content_type) = header(&probed_headers, "content-type")
+        && let Some(charset) = content_type_parameter(content_type, "charset")
+    {
+        let trimmed = charset.trim().trim_matches('"');
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("utf-8")
+            && !trimmed.eq_ignore_ascii_case("utf8")
+            && is_supported_charset(trimmed)
+        {
+            return charset_bytes_to_utf8(normalized, trimmed).map_err(HeaderBytesError::Detail);
+        }
+    }
+    Err(HeaderBytesError::InvalidUtf8)
 }
 
 fn parse_headers(raw: &str) -> Result<Vec<(String, String)>, String> {
@@ -473,10 +651,10 @@ const MAX_MULTIPART_DEPTH: usize = 4;
 /// and `text/x-diff` (the attachment types `format-patch --attach`
 /// produces) — recursing into nested multiparts (bounded) and skipping
 /// non-text parts such as HTML alternatives or binary attachments.
-fn extract_text_body(
+fn extract_text_body_bytes(
     content_type: &str,
     transfer: &str,
-    encoded: &str,
+    encoded: &[u8],
     depth: usize,
     quoted_cr: QuotedCrMode,
 ) -> Result<String, String> {
@@ -487,7 +665,7 @@ fn extract_text_body(
     if !media.starts_with("multipart/") {
         validate_content_type(content_type)?;
         let charset = text_charset(content_type);
-        return decode_transfer(encoded, transfer, &charset, quoted_cr);
+        return decode_transfer_bytes_and_charset(encoded, transfer, &charset, quoted_cr);
     }
     // RFC 2045: a multipart container itself must use an identity
     // transfer encoding.
@@ -505,29 +683,36 @@ fn extract_text_body(
         return Err("multipart mail has an empty boundary parameter".to_string());
     }
     let mut collected = String::new();
-    for part in split_multipart(encoded, &boundary)? {
+    for part in split_multipart_bytes(encoded, &boundary)? {
         // RFC 2046: a part may have an EMPTY header section — its content
         // starts right after a leading blank line. Detect that before the
         // generic headers/body split so a body paragraph break is never
         // mis-read as the header separator.
-        let (raw_part_headers, part_body) = if let Some(body) = part.strip_prefix('\n') {
-            ("", body)
-        } else if let Some(body) = part.strip_prefix("\r\n") {
-            ("", body)
+        let (raw_part_headers, part_body) = if let Some(body) = part.strip_prefix(b"\n") {
+            (&[][..], body)
+        } else if let Some(body) = part.strip_prefix(b"\r\n") {
+            (&[][..], body)
         } else {
-            match part.split_once("\n\n") {
+            match split_part_header_and_body_bytes(&part) {
                 Some((headers, body)) => (headers, body),
                 // A headerless part is implicit text/plain.
-                None => ("", part.as_str()),
+                None => (&[][..], part.as_slice()),
             }
         };
-        let part_headers = parse_headers(raw_part_headers)?;
+        let part_headers_text =
+            decode_headers_bytes(raw_part_headers).map_err(|err| match err {
+                HeaderBytesError::InvalidUtf8 => {
+                    "multipart part headers are not valid UTF-8".to_string()
+                }
+                HeaderBytesError::Detail(detail) => detail,
+            })?;
+        let part_headers = parse_headers(&part_headers_text)?;
         let part_type = header(&part_headers, "content-type").unwrap_or("text/plain");
         let part_transfer = header(&part_headers, "content-transfer-encoding").unwrap_or("8bit");
         let part_media = media_type_of(part_type);
         if part_media.starts_with("multipart/") {
             let nested =
-                extract_text_body(part_type, part_transfer, part_body, depth + 1, quoted_cr)?;
+                extract_text_body_bytes(part_type, part_transfer, part_body, depth + 1, quoted_cr)?;
             push_text_part(&mut collected, &nested);
             continue;
         }
@@ -541,7 +726,8 @@ fn extract_text_body(
         }
         validate_text_charset(part_type)?;
         let charset = text_charset(part_type);
-        let decoded = decode_transfer(part_body, part_transfer, &charset, quoted_cr)?;
+        let decoded =
+            decode_transfer_bytes_and_charset(part_body, part_transfer, &charset, quoted_cr)?;
         push_text_part(&mut collected, &decoded);
     }
     if collected.trim().is_empty() {
@@ -602,40 +788,54 @@ fn content_type_parameter(value: &str, name: &str) -> Option<String> {
     None
 }
 
-/// Split a multipart body on its boundary lines. The preamble (before
+/// Split a raw-byte multipart body on its boundary lines. The preamble (before
 /// the first boundary) is discarded; the closing `--boundary--` ends the
 /// scan; an unterminated final part is tolerated (matching mail
 /// tooling). Each part's trailing delimiter newline is removed.
-fn split_multipart(body: &str, boundary: &str) -> Result<Vec<String>, String> {
+fn split_multipart_bytes(body: &[u8], boundary: &str) -> Result<Vec<Vec<u8>>, String> {
     let open = format!("--{boundary}");
     let close = format!("--{boundary}--");
-    let mut parts: Vec<String> = Vec::new();
-    let mut current: Option<String> = None;
-    for line in body.split_inclusive('\n') {
+    let open_bytes = open.as_bytes();
+    let close_bytes = close.as_bytes();
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut current: Option<Vec<u8>> = None;
+    for line in body.split_inclusive(|&b| b == b'\n') {
         // RFC 2046 §5.1.1: a boundary delimiter line may carry trailing
         // transport padding (spaces/tabs) before the CRLF.
-        let bare = line
-            .trim_end_matches(['\n', '\r'])
-            .trim_end_matches([' ', '\t']);
-        if bare == close {
+        let mut bare = line;
+        while let Some(&last) = bare.last() {
+            if matches!(last, b'\n' | b'\r') {
+                bare = &bare[..bare.len() - 1];
+            } else {
+                break;
+            }
+        }
+        while let Some(&last) = bare.last() {
+            if matches!(last, b' ' | b'\t') {
+                bare = &bare[..bare.len() - 1];
+            } else {
+                break;
+            }
+        }
+        if bare == close_bytes {
             if let Some(part) = current.take() {
-                parts.push(trim_part_delimiter_newline(part));
+                parts.push(trim_part_delimiter_newline_bytes(part));
             }
             break;
         }
-        if bare == open {
+        if bare == open_bytes {
             if let Some(part) = current.take() {
-                parts.push(trim_part_delimiter_newline(part));
+                parts.push(trim_part_delimiter_newline_bytes(part));
             }
-            current = Some(String::new());
+            current = Some(Vec::new());
             continue;
         }
         if let Some(part) = current.as_mut() {
-            part.push_str(line);
+            part.extend_from_slice(line);
         }
     }
     if let Some(part) = current.take() {
-        parts.push(trim_part_delimiter_newline(part));
+        parts.push(trim_part_delimiter_newline_bytes(part));
     }
     if parts.is_empty() {
         return Err("multipart mail has no parts for its declared boundary".to_string());
@@ -645,10 +845,10 @@ fn split_multipart(body: &str, boundary: &str) -> Result<Vec<String>, String> {
 
 /// The newline immediately before a boundary belongs to the delimiter,
 /// not to the part content (RFC 2046 §5.1.1).
-fn trim_part_delimiter_newline(mut part: String) -> String {
-    if part.ends_with('\n') {
+fn trim_part_delimiter_newline_bytes(mut part: Vec<u8>) -> Vec<u8> {
+    if part.last() == Some(&b'\n') {
         part.pop();
-        if part.ends_with('\r') {
+        if part.last() == Some(&b'\r') {
             part.pop();
         }
     }
@@ -744,12 +944,34 @@ fn required_header<'a>(
         .ok_or_else(|| invalid_mail(source, &format!("missing required {name} header")))
 }
 
-/// True for the charsets `mailinfo`/`am` can decode without iconv.
-fn is_supported_charset(charset: &str) -> bool {
+/// Resolve a WHATWG/ICONV charset label via `encoding_rs`, rejecting the
+/// synthetic `replacement` pseudo-encoding so unrecognized/forbidden labels
+/// remain fail-closed.
+fn resolve_encoding(charset: &str) -> Option<&'static encoding_rs::Encoding> {
+    let encoding = encoding_rs::Encoding::for_label(charset.trim().as_bytes())?;
+    if encoding == encoding_rs::REPLACEMENT {
+        return None;
+    }
+    Some(encoding)
+}
+
+fn is_utf16_charset(charset: &str) -> bool {
     matches!(
-        charset.to_ascii_lowercase().as_str(),
-        "utf-8" | "us-ascii" | "iso-8859-1" | "latin1" | "latin-1"
+        charset.trim().to_ascii_lowercase().as_str(),
+        "utf-16" | "utf-16le" | "utf-16be"
     )
+}
+
+/// True for the charsets `mailinfo`/`am` can decode to UTF-8.
+fn is_supported_charset(charset: &str) -> bool {
+    let trimmed = charset.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" | "us-ascii" | "ascii" | "iso-8859-1" | "latin1" | "latin-1" => true,
+        _ => resolve_encoding(trimmed).is_some(),
+    }
 }
 
 /// Strip only the trailing CR from CRLF line endings produced by transfer
@@ -769,18 +991,46 @@ fn strip_quoted_cr_line_endings(text: &str) -> String {
     out
 }
 
-/// Decode transfer encoding to raw bytes, then transcode `charset` to UTF-8.
+/// Decode raw transfer-encoded bytes and transcode `charset` to UTF-8.
 /// When `quoted_cr` is [`QuotedCrMode::Strip`] and `encoding` is `base64` or
 /// `quoted-printable`, strips line-ending CRLF CRs after decoding.
-fn decode_transfer(
-    body: &str,
+fn decode_transfer_bytes_and_charset(
+    body: &[u8],
     encoding: &str,
     charset: &str,
     quoted_cr: QuotedCrMode,
 ) -> Result<String, String> {
     let normalized_encoding = encoding.trim().to_ascii_lowercase();
-    let bytes = decode_transfer_bytes(body, &normalized_encoding)?;
-    let decoded = charset_bytes_to_utf8(bytes, charset)?;
+    let decoded = match normalized_encoding.as_str() {
+        "" | "7bit" | "8bit" | "binary" => {
+            if is_utf16_charset(charset) {
+                charset_bytes_to_utf8(body.to_vec(), charset)?
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+            } else {
+                let normalized = normalize_line_endings_bytes(body);
+                charset_bytes_to_utf8(normalized, charset)?
+            }
+        }
+        "base64" => {
+            let text = std::str::from_utf8(body)
+                .map_err(|_| "invalid base64 mail body: non-UTF-8 bytes".to_string())?;
+            let compact: String = text
+                .chars()
+                .filter(|ch| !ch.is_ascii_whitespace())
+                .collect();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(compact)
+                .map_err(|error| format!("invalid base64 mail body: {error}"))?;
+            charset_bytes_to_utf8(bytes, charset)?
+        }
+        "quoted-printable" => {
+            let normalized = normalize_line_endings_bytes(body);
+            let bytes = decode_quoted_printable_bytes(&normalized)?;
+            charset_bytes_to_utf8(bytes, charset)?
+        }
+        other => return Err(format!("unsupported Content-Transfer-Encoding '{other}'")),
+    };
     if quoted_cr == QuotedCrMode::Strip
         && matches!(normalized_encoding.as_str(), "base64" | "quoted-printable")
     {
@@ -790,30 +1040,18 @@ fn decode_transfer(
     }
 }
 
-fn decode_transfer_bytes(body: &str, encoding: &str) -> Result<Vec<u8>, String> {
-    match encoding.trim().to_ascii_lowercase().as_str() {
-        "" | "7bit" | "8bit" | "binary" => Ok(body.as_bytes().to_vec()),
-        "base64" => {
-            let compact: String = body
-                .chars()
-                .filter(|ch| !ch.is_ascii_whitespace())
-                .collect();
-            base64::engine::general_purpose::STANDARD
-                .decode(compact)
-                .map_err(|error| format!("invalid base64 mail body: {error}"))
-        }
-        "quoted-printable" => decode_quoted_printable(body),
-        other => Err(format!("unsupported Content-Transfer-Encoding '{other}'")),
-    }
-}
-
 /// Transcode a single-part byte sequence from `charset` to UTF-8.
+/// Keeps strict `utf-8`/`us-ascii` validation and exact ISO-8859-1 byte-to-Unicode
+/// mapping (`U+0000..=U+00FF`), while resolving general ICONV/WHATWG charsets
+/// (`Shift_JIS`, `GB18030`, `windows-1252`, `EUC-JP`, `EUC-KR`, `KOI8-R`,
+/// `ISO-8859-2..16`, `UTF-16*`, etc.) via `encoding_rs`.
 fn charset_bytes_to_utf8(bytes: Vec<u8>, charset: &str) -> Result<String, String> {
-    match charset.to_ascii_lowercase().as_str() {
-        "utf-8" => {
+    let trimmed = charset.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" => {
             String::from_utf8(bytes).map_err(|_| "decoded mail body is not UTF-8".to_string())
         }
-        "us-ascii" => {
+        "us-ascii" | "ascii" => {
             if bytes.iter().all(u8::is_ascii) {
                 Ok(String::from_utf8_lossy(&bytes).into_owned())
             } else {
@@ -821,12 +1059,23 @@ fn charset_bytes_to_utf8(bytes: Vec<u8>, charset: &str) -> Result<String, String
             }
         }
         "iso-8859-1" | "latin1" | "latin-1" => Ok(bytes.into_iter().map(char::from).collect()),
-        other => Err(format!("unsupported text charset '{other}'")),
+        _ => {
+            let encoding = resolve_encoding(trimmed)
+                .ok_or_else(|| format!("unsupported text charset '{trimmed}'"))?;
+            let (decoded, had_errors) = encoding.decode_with_bom_removal(&bytes);
+            if had_errors {
+                return Err(format!("decoded mail content is not valid '{trimmed}'"));
+            }
+            Ok(decoded.into_owned())
+        }
     }
 }
 
 fn decode_quoted_printable(input: &str) -> Result<Vec<u8>, String> {
-    let bytes = input.as_bytes();
+    decode_quoted_printable_bytes(input.as_bytes())
+}
+
+fn decode_quoted_printable_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0usize;
     while index < bytes.len() {
@@ -1001,8 +1250,31 @@ libra 0.18.84\n";
     fn rejects_unsupported_content_types_and_header_injection() {
         assert!(validate_content_type("text/plain; charset=UTF-8").is_ok());
         assert!(validate_content_type("text/plain; charset=iso-8859-1").is_ok());
+        assert!(validate_content_type("text/plain; charset=shift_jis").is_ok());
+        assert!(validate_content_type("text/plain; charset=GB18030").is_ok());
+        assert!(validate_content_type("text/plain; charset=windows-1252").is_ok());
         assert!(validate_content_type("multipart/mixed; boundary=x").is_err());
-        assert!(validate_content_type("text/plain; charset=shift_jis").is_err());
+        assert!(validate_content_type("text/plain; charset=x-unknown-charset").is_err());
+
+        // Shift_JIS (あ = 0x82 0xA0) and GB18030 (中 = 0xD6 0xD0) transcode cleanly.
+        assert_eq!(
+            charset_bytes_to_utf8(vec![0x82, 0xA0], "Shift_JIS").expect("decode sjis"),
+            "あ"
+        );
+        assert_eq!(
+            charset_bytes_to_utf8(vec![0xD6, 0xD0], "GB18030").expect("decode gb18030"),
+            "中"
+        );
+        // ISO-8859-1 keeps strict 1:1 byte-to-Unicode mapping (0x80 -> U+0080, not €).
+        assert_eq!(
+            charset_bytes_to_utf8(vec![0x80, 0xE9], "ISO-8859-1").expect("decode latin1"),
+            "\u{0080}é"
+        );
+        // windows-1252 maps 0x80 -> €.
+        assert_eq!(
+            charset_bytes_to_utf8(vec![0x80], "windows-1252").expect("decode win1252"),
+            "€"
+        );
 
         let decoded = decode_encoded_words("=?UTF-8?B?QWxpY2UK?= <alice@example.com>")
             .expect("decode injected header");

@@ -613,6 +613,7 @@ async fn resolve_switch_branch_target(
     branch_name: &str,
     guess: bool,
     no_guess: bool,
+    output: &OutputConfig,
 ) -> Result<SwitchTarget, SwitchError> {
     if is_internal_switch_target(branch_name) {
         return Err(SwitchError::InternalBranchBlocked(branch_name.to_string()));
@@ -642,7 +643,8 @@ async fn resolve_switch_branch_target(
     // malformed `checkout.guess` value never blocks switching to a branch that
     // already exists locally.
     if resolve_guess_enabled(guess, no_guess).await?
-        && let Some(tracked) = find_guess_target(branch_name).await?
+        && let Some(tracked) =
+            find_guess_target(branch_name, NavigationCommand::Switch, output).await?
     {
         return Ok(SwitchTarget::GuessTracked(tracked));
     }
@@ -733,13 +735,49 @@ async fn read_checkout_default_remote() -> Result<Option<String>, SwitchError> {
     }
 }
 
+/// Read `advice.checkoutAmbiguousRemoteBranchName` (defaulting to `true` when
+/// unset) via case-insensitive cascaded config lookup (`-c` override -> local
+/// -> global -> system, identical on SQLite and Redb).
+async fn read_advice_checkout_ambiguous_remote() -> Result<bool, SwitchError> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "advice.checkoutAmbiguousRemoteBranchName",
+    )
+    .await
+    .map_err(|err| {
+        SwitchError::DelegatedCli(
+            CliError::fatal(format!(
+                "failed to read advice.checkoutAmbiguousRemoteBranchName: {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+    let Some(value) = raw else {
+        return Ok(true);
+    };
+    if value.trim().is_empty() {
+        return Ok(false);
+    }
+    crate::internal::config::parse_git_config_bool(&value).ok_or_else(|| {
+        SwitchError::DelegatedCli(
+            CliError::fatal(format!(
+                "bad boolean config value '{value}' for 'advice.checkoutAmbiguousRemoteBranchName'"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128),
+        )
+    })
+}
+
 /// Find the unique remote-tracking branch that a bare `branch_name` should DWIM
 /// into. Returns `Ok(None)` when no remote carries the name, the matching target
 /// when exactly one does (or `checkout.defaultRemote` resolves a tie), and
-/// [`SwitchError::AmbiguousGuessRemote`] when multiple remotes match with no
+/// [`SwitchError::DelegatedCli`] when multiple remotes match with no
 /// disambiguating default.
 async fn find_guess_target(
     branch_name: &str,
+    command: NavigationCommand,
+    output: &OutputConfig,
 ) -> Result<Option<ResolvedTrackedRemoteTarget>, SwitchError> {
     let remotes = ConfigKv::all_remote_configs().await.map_err(|err| {
         SwitchError::DelegatedCli(
@@ -788,30 +826,59 @@ async fn find_guess_target(
         .map(|remote| format!("{remote}/{branch_name}"))
         .collect::<Vec<_>>()
         .join(", ");
-    Err(SwitchError::DelegatedCli(
-        CliError::fatal(format!(
-            "'{branch_name}' matched multiple ({}) remote tracking branches: {remote_list}",
-            remotes.len()
-        ))
-        .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-        .with_hint(format!(
-            "use 'libra switch -t <remote>/{branch_name}' to choose a remote explicitly"
-        ))
-        .with_hint("or configure 'checkout.defaultRemote' to disambiguate")
-        .with_hint("or pass '--no-guess' to disable remote tracking branch matching"),
+    let advice_enabled = read_advice_checkout_ambiguous_remote().await?;
+    let cmd_name = match command {
+        NavigationCommand::Checkout => "checkout",
+        NavigationCommand::Switch => "switch",
+    };
+
+    let mut err = CliError::fatal(format!(
+        "'{branch_name}' matched multiple ({}) remote tracking branches: {remote_list}",
+        remotes.len()
     ))
+    .with_stable_code(StableErrorCode::ConflictOperationBlocked);
+
+    if advice_enabled {
+        if !output.quiet && !output.is_json() {
+            eprintln!("hint: Branch name '{branch_name}' appears in multiple remotes:");
+            for remote in &remotes {
+                eprintln!("hint:   {remote}");
+            }
+            eprintln!("hint: If you meant to check out a remote tracking branch on <remote>,");
+            eprintln!("hint: you can do so by fully qualifying the name with the --track option:");
+            eprintln!("hint:");
+            eprintln!("hint:     libra {cmd_name} --track <remote>/{branch_name}");
+            eprintln!("hint:");
+            eprintln!("hint: If you'd like to always have checkouts of an ambiguous name prefer");
+            eprintln!("hint: one remote, e.g. the 'origin' remote, consider setting");
+            eprintln!("hint: checkout.defaultRemote=origin in your config.");
+            eprintln!(
+                "hint: Disable this message with \"libra config set advice.checkoutAmbiguousRemoteBranchName false\""
+            );
+        } else if output.is_json() {
+            err = err
+                .with_hint(format!(
+                    "use 'libra {cmd_name} --track <remote>/{branch_name}' to choose a remote explicitly"
+                ))
+                .with_hint("or configure 'checkout.defaultRemote' to disambiguate")
+                .with_hint("or pass '--no-guess' to disable remote tracking branch matching");
+        }
+    }
+
+    Err(SwitchError::DelegatedCli(err))
 }
 
 /// Resolve a bare branch name for `checkout` DWIM using the exact same
 /// `checkout.guess`, all-remote scan, `checkout.defaultRemote`, and
-/// multi-remote ambiguity rules as `switch` (`CSR-17`, `CSR-19`, GC-02).
+/// multi-remote ambiguity rules as `switch` (`CSR-17`, `CSR-19`, `CSR2-11`, GC-02).
 pub(crate) async fn resolve_checkout_dwim_remote(
     branch_name: &str,
+    output: &OutputConfig,
 ) -> Result<Option<ResolvedTrackedRemoteTarget>, SwitchError> {
     if !resolve_guess_enabled(false, false).await? {
         return Ok(None);
     }
-    find_guess_target(branch_name).await
+    find_guess_target(branch_name, NavigationCommand::Checkout, output).await
 }
 
 fn parse_remote_switch_target(target: &str) -> Result<(String, String), SwitchError> {
@@ -1018,6 +1085,13 @@ async fn plan_two_way_switch(
     let head_tree = commit_tree_entry_map(&head_commit)?;
     let target_tree = commit_tree_entry_map(&target_commit)?;
 
+    let unstaged_dirty: HashSet<PathBuf> = unstaged
+        .modified
+        .iter()
+        .chain(unstaged.deleted.iter())
+        .cloned()
+        .collect();
+
     let mut dirty_paths: HashSet<PathBuf> = HashSet::new();
     for path in staged
         .new
@@ -1030,9 +1104,17 @@ async fn plan_two_way_switch(
         dirty_paths.insert(path.clone());
     }
 
+    let same_commit = head_commit == target_commit;
     let mut preserve_paths: HashSet<PathBuf> = HashSet::new();
     let mut conflicting_paths: Vec<PathBuf> = Vec::new();
     for dirty in dirty_paths {
+        if same_commit {
+            // CSR2-12 (#723): when `HEAD == target_commit`, the tree does not
+            // change at all — preserve every staged and unstaged modification
+            // (including staged D/F replacements) untouched.
+            preserve_paths.insert(dirty);
+            continue;
+        }
         let head_entry = head_tree.get(&dirty);
         let target_entry = target_tree.get(&dirty);
         let df_collision = target_tree.keys().any(|target_path| {
@@ -1040,9 +1122,31 @@ async fn plan_two_way_switch(
         });
         if head_entry == target_entry && !df_collision {
             preserve_paths.insert(dirty);
-        } else {
-            conflicting_paths.push(dirty);
+            continue;
         }
+        // Git 2-way merge rule: when worktree matches index and the staged
+        // index entry already equals `target_commit` (with no D/F collision),
+        // the change is cleanly absorbed into `target_commit` without conflict.
+        if !df_collision && !unstaged_dirty.contains(&dirty) {
+            let index_entry = dirty
+                .to_str()
+                .and_then(|s| current_index.get(s, 0))
+                .map(|entry| (entry.hash, entry.mode));
+            let target_normalized = target_entry.map(|(hash, mode)| {
+                let mode_bits = match mode {
+                    TreeItemMode::Blob => 0o100644u32,
+                    TreeItemMode::BlobExecutable => 0o100755u32,
+                    TreeItemMode::Link => 0o120000u32,
+                    TreeItemMode::Commit => 0o160000u32,
+                    TreeItemMode::Tree => 0o040000u32,
+                };
+                (*hash, mode_bits)
+            });
+            if index_entry == target_normalized {
+                continue;
+            }
+        }
+        conflicting_paths.push(dirty);
     }
 
     if !conflicting_paths.is_empty() {
@@ -1061,16 +1165,17 @@ async fn plan_two_way_switch(
         ));
     }
 
-    ensure_no_untracked_overwrite(target_commit)?;
+    ensure_no_untracked_overwrite_with_preserve(target_commit, &preserve_paths)?;
 
     Ok(SwitchTransitionPlan { preserve_paths })
 }
 
 /// Working-tree precondition before switching to `target_commit`. Without
-/// `--force`, when `HEAD` differs from `target_commit`, applies 2-way merge
-/// carry-over for non-conflicting local edits and rejects conflicting or
-/// untracked-overwrite paths (`CSR-15a`, `CSR-18`, `CSR-20`). With `--force`,
-/// local tracked changes and D/F-blocking entries may be replaced while exact
+/// `--force`, when `HEAD` points to a commit (whether identical to or
+/// different from `target_commit`), applies 2-way merge carry-over for
+/// non-conflicting local edits and rejects conflicting or untracked-overwrite
+/// paths (`CSR-15a`, `CSR-18`, `CSR-20`, `CSR2-12`). With `--force`, local
+/// tracked changes and D/F-blocking entries may be replaced while exact
 /// untracked file overwrites and non-empty gitlink directories remain guarded.
 pub(crate) async fn ensure_switch_clean_or_force_with_plan(
     force: bool,
@@ -1085,10 +1190,8 @@ pub(crate) async fn ensure_switch_clean_or_force_with_plan(
             .await
             .map_err(map_branch_store_error)?;
         match head_commit {
-            Some(head_oid) if head_oid != target_commit => {
-                plan_two_way_switch(head_oid, target_commit).await?
-            }
-            _ => {
+            Some(head_oid) => plan_two_way_switch(head_oid, target_commit).await?,
+            None => {
                 let current_index = Index::load(path::index())
                     .map_err(|err| SwitchError::StatusCheck(err.to_string()))?;
                 ensure_index_has_no_unmerged_entries(&current_index)?;
@@ -1109,11 +1212,24 @@ pub(crate) async fn ensure_switch_clean_or_force_with_plan(
 }
 
 pub(crate) fn ensure_no_untracked_overwrite(target_commit: ObjectHash) -> Result<(), SwitchError> {
+    let empty_preserve = HashSet::new();
+    ensure_no_untracked_overwrite_with_preserve(target_commit, &empty_preserve)
+}
+
+fn ensure_no_untracked_overwrite_with_preserve(
+    target_commit: ObjectHash,
+    preserve_paths: &HashSet<PathBuf>,
+) -> Result<(), SwitchError> {
     let current_index =
         Index::load(path::index()).map_err(|err| SwitchError::StatusCheck(err.to_string()))?;
     let untracked_paths =
         worktree::untracked_workdir_paths(&current_index).map_err(SwitchError::StatusCheck)?;
-    let target_index = target_index_for_commit(&target_commit)?;
+    let mut target_index = target_index_for_commit(&target_commit)?;
+    for path in preserve_paths {
+        if let Some(path_str) = path.to_str() {
+            target_index.remove(path_str, 0);
+        }
+    }
 
     if let Some(conflict) = worktree::untracked_overwrite_path(&untracked_paths, &target_index) {
         return Err(SwitchError::UntrackedOverwrite(
@@ -1478,7 +1594,7 @@ async fn run_switch(args: SwitchArgs, output: &OutputConfig) -> Result<SwitchOut
                 tracking: None,
             });
         }
-        None => resolve_switch_branch_target(&branch, guess, no_guess).await?,
+        None => resolve_switch_branch_target(&branch, guess, no_guess, output).await?,
     };
     match target {
         SwitchTarget::Local(target_branch) => {

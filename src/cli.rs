@@ -62,7 +62,7 @@ Command Groups:
   Commit And Branching    commit, branch, switch, checkout, tag, merge, mergetool, rebase, reset, cherry-pick, revert, am, rerere, metadata
   Remote And Cloud        remote, fetch, pull, push, open, cloud, cache, credential, bundle, auth, login, logout, whoami, mega2
   AI And Automation       automation, memory, sandbox, agent, review, investigate, service
-  Maintenance And Plumbing fsck, gc, maintenance, repack, logfile, upgrade, cat-file, hash-object, write-tree, read-tree, update-index, update-ref, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, fast-export, fast-import, replace, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
+  Maintenance And Plumbing fsck, gc, maintenance, repack, logfile, upgrade, cat-file, hash-object, write-tree, read-tree, update-index, update-ref, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
   Desktop                 ui
 
 Help Topics:
@@ -1392,6 +1392,11 @@ enum Commands {
         after_help = command::update_ref::UPDATE_REF_EXAMPLES
     )]
     UpdateRef(command::update_ref::UpdateRefArgs),
+    #[command(
+        about = "Check the GPG or SSH signature of commits",
+        after_help = command::verify_commit::VERIFY_COMMIT_EXAMPLES
+    )]
+    VerifyCommit(command::verify_commit::VerifyCommitArgs),
     #[command(about = "Validate pack index files against pack archives")]
     VerifyPack(command::verify_pack::VerifyPackArgs),
     #[command(about = "Count unpacked number of objects and their disk consumption")]
@@ -4413,6 +4418,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Archive(_)
         | Commands::FormatPatch(_)
         | Commands::Mailinfo(_)
+        | Commands::VerifyCommit(_)
         | Commands::VerifyPack(_)
         | Commands::CountObjects(_)
         | Commands::Completions(_)
@@ -4833,6 +4839,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::Archive(_)
         | Commands::FormatPatch(_)
         | Commands::Mailinfo(_)
+        | Commands::VerifyCommit(_)
         | Commands::VerifyPack(_)
         | Commands::CountObjects(_)
         | Commands::Completions(_)
@@ -7731,6 +7738,9 @@ async fn parse_async_scoped_inner(
                 }
                 Commands::HashObject(cmd_args) => {
                     command::hash_object::execute_safe(cmd_args, &output).await?
+                }
+                Commands::VerifyCommit(cmd_args) => {
+                    command::verify_commit::execute_safe(cmd_args, &output).await?
                 }
                 Commands::VerifyPack(cmd_args) => {
                     command::verify_pack::execute_safe(cmd_args, &output).await?

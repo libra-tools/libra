@@ -376,7 +376,7 @@ async fn worktree_layout_capability_upgrade_is_metadata_only_and_idempotent() {
             .unwrap(),
         SchemaCompatibility::UpgradeRequired {
             current_version: Some(2026101902),
-            latest_version: 2026120302,
+            latest_version: 2026120601,
         }
     ));
 }
@@ -432,7 +432,7 @@ async fn worktree_layout_capability_is_present_in_a_fresh_repository() {
         db::schema::current_schema_version_for_role(&conn, DatabaseRole::Repository)
             .await
             .unwrap(),
-        Some(2026120302)
+        Some(2026120601)
     );
     conn.close().await.unwrap();
     let reopened =
@@ -454,8 +454,8 @@ async fn agent_session_commit_schema_is_repository_only_and_forward_only() {
     assert!(commit.down.is_none(), "CX-11 stays forward-only");
     assert_eq!(
         repository.last().map(|migration| migration.version),
-        Some(2026120302),
-        "SY-14 symbolic_reference_triggers is the repository tip after SY-09"
+        Some(2026120601),
+        "RBT-02 pseudo_reference is the repository tip"
     );
     for role in [
         DatabaseRole::GlobalConfig,
@@ -489,7 +489,7 @@ async fn agent_session_commit_schema_is_repository_only_and_forward_only() {
         db::schema::current_schema_version_for_role(&conn, DatabaseRole::Repository)
             .await
             .unwrap(),
-        Some(2026120302)
+        Some(2026120601)
     );
     // Verify 2026102201 itself refuses rollback on a DB migrated up to 2026102201
     // (newer forward-only migrations like 2026120102 would otherwise reject first).
@@ -6451,7 +6451,7 @@ async fn pre_hermes_repository() -> CheckRebuildRepo {
         .expect("roll back reversible migrations above namespace_reference");
     assert_eq!(
         rolled_back_above_barrier,
-        vec![2026120302, 2026120301, 2026120201]
+        vec![2026120601, 2026120302, 2026120301, 2026120201]
     );
     check_rebuild_exec(&conn, "DROP TABLE IF EXISTS namespace_reference").await;
     check_rebuild_exec(
@@ -10769,4 +10769,74 @@ async fn sy14_conflict_query_plans_use_indexes() {
             "{label}: unexpected full table scan in plan: {joined}"
         );
     }
+}
+
+#[tokio::test]
+async fn rbt02_pseudo_reference_up_and_guarded_down() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner.run_pending(&conn).await.unwrap();
+    assert_eq!(
+        runner.current_version(&conn).await.unwrap(),
+        Some(2026120601)
+    );
+    assert!(table_exists(&conn, "pseudo_reference").await);
+    assert!(table_exists(&conn, "generic_reference").await);
+
+    // Non-empty pseudo_reference blocks rollback (fail-closed).
+    conn.execute_raw(Statement::from_string(
+        conn.get_database_backend(),
+        "INSERT INTO pseudo_reference (name, target_oid, worktree_id) VALUES ('CHERRY_PICK_HEAD', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NULL)",
+    ))
+    .await
+    .unwrap();
+    let err = runner
+        .rollback_to(&conn, SY14_VERSION)
+        .await
+        .expect_err("non-empty pseudo_reference must block rollback");
+    assert!(
+        err.to_string()
+            .contains("refusing to drop pseudo_reference"),
+        "unexpected rollback error: {err}"
+    );
+    assert!(table_exists(&conn, "pseudo_reference").await);
+    assert!(table_exists(&conn, "generic_reference").await);
+
+    // Empty pseudo_reference but non-empty generic_reference ALSO blocks rollback (fail-closed).
+    conn.execute_raw(Statement::from_string(
+        conn.get_database_backend(),
+        "DELETE FROM pseudo_reference",
+    ))
+    .await
+    .unwrap();
+    conn.execute_raw(Statement::from_string(
+        conn.get_database_backend(),
+        "INSERT INTO generic_reference (name, target_oid) VALUES ('refs/odd/spot', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')",
+    ))
+    .await
+    .unwrap();
+    let err = runner
+        .rollback_to(&conn, SY14_VERSION)
+        .await
+        .expect_err("non-empty generic_reference must block rollback");
+    assert!(
+        err.to_string()
+            .contains("refusing to drop generic_reference"),
+        "unexpected rollback error: {err}"
+    );
+    assert!(table_exists(&conn, "pseudo_reference").await);
+    assert!(table_exists(&conn, "generic_reference").await);
+
+    // Both tables empty rolls back cleanly.
+    conn.execute_raw(Statement::from_string(
+        conn.get_database_backend(),
+        "DELETE FROM generic_reference",
+    ))
+    .await
+    .unwrap();
+    let rolled = runner.rollback_to(&conn, SY14_VERSION).await.unwrap();
+    assert_eq!(rolled, vec![2026120601]);
+    assert!(!table_exists(&conn, "pseudo_reference").await);
+    assert!(!table_exists(&conn, "generic_reference").await);
 }

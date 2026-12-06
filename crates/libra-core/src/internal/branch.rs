@@ -557,6 +557,242 @@ impl Branch {
         Ok(resolved)
     }
 
+    /// List all arbitrary `refs/*` generic direct references stored in the
+    /// dedicated `generic_reference` table on an open SQLite connection/transaction
+    /// (`RBT-02`, `RBT-03`).
+    pub async fn list_generic_refs_result_with_conn<C>(
+        db: &C,
+    ) -> Result<Vec<(String, ObjectHash)>, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        let stmt = Statement::from_string(
+            db.get_database_backend(),
+            "SELECT name, target_oid FROM generic_reference ORDER BY name ASC".to_string(),
+        );
+        let rows = match db.query_all_raw(stmt).await {
+            Ok(rows) => rows,
+            Err(err) if err.to_string().contains("no such table: generic_reference") => {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(BranchStoreError::Query(err.to_string())),
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let name: String = row
+                .try_get_by_index(0)
+                .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+            let commit_str: String = row
+                .try_get_by_index(1)
+                .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+            let commit =
+                crate::internal::object_format::parse_repo_oid(&commit_str).map_err(|err| {
+                    BranchStoreError::Corrupt {
+                        name: name.clone(),
+                        detail: err.to_string(),
+                    }
+                })?;
+            out.push((name, commit));
+        }
+        Ok(out)
+    }
+
+    /// List all arbitrary `refs/*` generic direct references from a [`crate::storage::GitStore`].
+    pub async fn list_generic_refs_result_with_store(
+        store: &dyn crate::storage::GitStore,
+    ) -> Result<Vec<(String, ObjectHash)>, BranchStoreError> {
+        let rows = store
+            .list_generic_refs()
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (name, commit_str) in rows {
+            let commit =
+                crate::internal::object_format::parse_repo_oid(&commit_str).map_err(|err| {
+                    BranchStoreError::Corrupt {
+                        name: name.clone(),
+                        detail: err.to_string(),
+                    }
+                })?;
+            out.push((name, commit));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// List all arbitrary `refs/*` generic direct references across both SQLite and Redb.
+    pub async fn list_generic_refs_result() -> Result<Vec<(String, ObjectHash)>, BranchStoreError> {
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = get_db_conn_instance().await;
+                Self::list_generic_refs_result_with_conn(&db_conn).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                Self::list_generic_refs_result_with_store(store.as_ref()).await
+            }
+        }
+    }
+
+    /// Point-lookup one generic `refs/*` direct reference on an open SQLite connection.
+    pub async fn find_generic_ref_result_with_conn<C>(
+        db: &C,
+        name: &str,
+    ) -> Result<Option<ObjectHash>, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        let stmt = Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT target_oid FROM generic_reference WHERE name = ? LIMIT 1",
+            [name.into()],
+        );
+        let row = match db.query_one_raw(stmt).await {
+            Ok(row) => row,
+            Err(err) if err.to_string().contains("no such table: generic_reference") => {
+                return Ok(None);
+            }
+            Err(err) => return Err(BranchStoreError::Query(err.to_string())),
+        };
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let commit_str: String = row
+            .try_get_by_index(0)
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        let commit =
+            crate::internal::object_format::parse_repo_oid(&commit_str).map_err(|err| {
+                BranchStoreError::Corrupt {
+                    name: name.to_string(),
+                    detail: err.to_string(),
+                }
+            })?;
+        Ok(Some(commit))
+    }
+
+    /// Point-lookup one generic `refs/*` direct reference from a [`crate::storage::GitStore`].
+    pub async fn find_generic_ref_result_with_store(
+        store: &dyn crate::storage::GitStore,
+        name: &str,
+    ) -> Result<Option<ObjectHash>, BranchStoreError> {
+        let Some(commit_str) = store
+            .get_generic_ref(name)
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let commit =
+            crate::internal::object_format::parse_repo_oid(&commit_str).map_err(|err| {
+                BranchStoreError::Corrupt {
+                    name: name.to_string(),
+                    detail: err.to_string(),
+                }
+            })?;
+        Ok(Some(commit))
+    }
+
+    /// Point-lookup one generic `refs/*` direct reference across both SQLite and Redb.
+    pub async fn find_generic_ref_result(
+        name: &str,
+    ) -> Result<Option<ObjectHash>, BranchStoreError> {
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = get_db_conn_instance().await;
+                Self::find_generic_ref_result_with_conn(&db_conn, name).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                Self::find_generic_ref_result_with_store(store.as_ref(), name).await
+            }
+        }
+    }
+
+    /// List ALL remote-tracking branches across every remote present in the ref
+    /// store (including remotes that have no `remote.<name>.*` config entry,
+    /// e.g. created via `libra update-ref refs/remotes/<r>/<branch> <oid>`).
+    pub async fn list_all_remote_branches_result_with_conn<C>(
+        db: &C,
+    ) -> Result<Vec<Self>, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        let rows = reference::Entity::find()
+            .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
+            .filter(reference::Column::Remote.is_not_null())
+            .all(db)
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+
+        let mut resolved = Vec::new();
+        for row in rows {
+            if let Some(branch) = branch_from_model(row)? {
+                resolved.push(branch);
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// List ALL remote-tracking branches across every remote from a [`crate::storage::GitStore`].
+    pub async fn list_all_remote_branches_result_with_store(
+        store: &dyn crate::storage::GitStore,
+    ) -> Result<Vec<Self>, BranchStoreError> {
+        let records = store
+            .list_refs(None)
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        let mut out = Vec::new();
+        for rec in records {
+            let crate::storage::RefKey::RemoteBranch { remote, name } = rec.key else {
+                continue;
+            };
+            let crate::storage::RefTarget::Direct(commit_str) = rec.target else {
+                continue;
+            };
+            let commit =
+                crate::internal::object_format::parse_repo_oid(&commit_str).map_err(|err| {
+                    BranchStoreError::Corrupt {
+                        name: name.clone(),
+                        detail: err.to_string(),
+                    }
+                })?;
+            out.push(Self {
+                name,
+                commit,
+                remote: Some(remote),
+            });
+        }
+        Ok(out)
+    }
+
+    /// List ALL remote-tracking branches across every remote (configured or
+    /// unconfigured) across both SQLite and Redb.
+    pub async fn list_all_remote_branches_result() -> Result<Vec<Self>, BranchStoreError> {
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = get_db_conn_instance().await;
+                Self::list_all_remote_branches_result_with_conn(&db_conn).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                Self::list_all_remote_branches_result_with_store(store.as_ref()).await
+            }
+        }
+    }
+
     /// Check whether `candidate` has a D/F ref-namespace conflict with any
     /// existing branch in the same `(remote)` namespace on an open SQLite
     /// connection/transaction.
@@ -719,7 +955,9 @@ impl Branch {
                 let mut resolved = Vec::new();
                 for branch in branches {
                     match branch_from_model(branch) {
-                        Ok(Some(branch)) => resolved.push(branch),
+                        Ok(Some(branch)) => {
+                            resolved.push(branch);
+                        }
                         Ok(None) => {}
                         Err(error) => {
                             tracing::warn!(

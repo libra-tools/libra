@@ -1,10 +1,6 @@
 # 仓库 hooks
 
-Libra 可从 `.libra/hooks` 运行仓库级生命周期 hook。它与外部 AI agent
-集成所调用的隐藏命令 `libra hooks` 完全不同。Libra 有意不读取
-`.git/hooks` 或 `core.hooksPath`；`hooks.gitCompatibility` 配置键未实现，
-设置后无任何效果（opt-in Git hooks bridge 已于 2026-07-22 评估后维持
-不桥接，见开发兼容登记 D3）。
+Libra 按 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 沙箱化优先级运行仓库级生命周期 hook（Wave AC `CSN-06`）。它与外部 AI agent 集成所调用的隐藏命令 `libra hooks` 完全不同。`core.hooksPath` 支持相对路径、绝对路径与 `~/` 展开；将 `core.hooksPath` 设为空字符串（`""`）会显式禁用仓库 hook 而不回退到 `.libra/hooks` 或 `.git/hooks`。`hooks.gitCompatibility` 保持为惰性普通配置键。
 
 ## 发现顺序与信任边界
 
@@ -17,14 +13,12 @@ fail-closed，不会回落到另一个脚本。hooks 目录和 hook 文件都不
 
 hook 属于任意代码执行面。Libra 会把选中的文件复制到私有只读执行位置，
 使用结构化参数，并通过强制仓库 sandbox 启动。hook 可写当前 worktree 中的
-普通文件，但 `.git`、`.libra`、`.codex` 和 `.agents` 受保护。仅
-`prepare-commit-msg` 与 `commit-msg` 可写当前 worktree 的
-`.libra/COMMIT_EDITMSG`。sandbox 禁止写 worktree 外部和访问网络；运行时间
+普通文件，但 `.git`、`.libra`、`.codex` 和 `.agents` 受保护。仅 `prepare-commit-msg` 与 `commit-msg` 可写通过 `$1` 传入的原子暂存消息文件（完成后原子写回 `.libra/COMMIT_EDITMSG` 或 `.libra/MERGE_MSG`）。sandbox 禁止写 worktree 外部和访问网络；运行时间
 上限为 15 分钟，捕获输出上限为 1 MiB。若无法提供强制 sandbox backend，
 自定义 hook 会 fail-closed，绝不降级为无 sandbox 执行。
 
 hook 进程不会继承任意调用方环境变量。Libra 会先清空环境，再只传递当前已有的
-`PATH`、home/profile、locale、terminal/timezone、Windows 进程定位变量，以及
+`PATH`、home/profile、locale、terminal/timezone、`GIT_EDITOR`、Windows 进程定位变量，以及
 下列 hook 变量和命令私有临时目录变量。API token、云凭据、agent socket 等
 调用方专属变量不会进入仓库可控代码。
 
@@ -41,7 +35,7 @@ PowerShell 模板，因此普通已初始化仓库仍可使用；自定义 Windo
 | Hook | 时机与参数 | 失败行为 |
 |------|------------|----------|
 | `pre-commit` | 提交消息处理前；无参数。 | 阻止提交。 |
-| `prepare-commit-msg` | `commit` 的编辑器前，或自动 merge commit 的 `pre-merge-commit` 后；`<message-file> [source [commit]]`。source 为 `message`、`template`、`merge` 或 `commit`；可修改消息文件。 | 阻止提交。 |
+| `prepare-commit-msg` | `commit` 的编辑器前，或 merge 编辑器前作用于 `MERGE_MSG`（自动 merge commit 在 `pre-merge-commit` 后）；`<message-file> [source [commit]]`。source 为 `message`、`template`、`merge` 或 `commit`；可原子修改 `$1`。 | 阻止提交。 |
 | `commit-msg` | 编辑/trailers 后，或 merge 消息准备后；`<message-file>`；可修改消息文件。 | 阻止提交。 |
 | `post-commit` | `commit` 或自动 merge commit 成功后；无参数。amend 时先于 `post-rewrite`。 | advisory：警告但不回滚。 |
 | `post-checkout` | checkout/switch 真正改变状态后；`<old-oid> <new-oid> <branch-flag>`，分支/detached 为 `1`，路径恢复为 `0`。already-on/show-current 不运行。 | advisory。 |
@@ -58,12 +52,9 @@ post hook 观察的是已完成变更，因此失败只产生警告，绝不宣�
 
 ## 逃逸阀
 
-- `libra commit --no-verify` 跳过该提交的全部仓库 hook；`--disable-pre`
-  只跳过 `pre-commit`。
-- `libra merge --no-verify` 跳过本次 merge 的全部 hooks，包括消息 hooks、
-  `post-commit` 和 `--continue` 时待执行的 `pre-merge-commit`。
-- 对没有专用 flag 的命令可设 `LIBRA_NO_HOOKS=1`，包括 checkout、switch、
-  rebase 和 pull；也接受 `true`、`yes`、`on`。
+- `libra commit --no-verify` 对齐 Git：跳过 `pre-commit` 与 `commit-msg`，但仍执行 `prepare-commit-msg`；`--disable-pre` 只跳过 `pre-commit`。
+- `libra merge --no-verify` 跳过 `pre-merge-commit` 与 `commit-msg`，仍执行 `prepare-commit-msg`（及 `post-commit` / `post-merge`）。
+- `LIBRA_NO_HOOKS=1` 在所有命令中跳过全部仓库 hook（包括 `prepare-commit-msg`、`post-*`、checkout、switch、rebase 和 pull）；也接受 `true`、`yes`、`on`。
 
 这些控制会绕过仓库策略。应优先修复 hook 或 sandbox 配置。
 

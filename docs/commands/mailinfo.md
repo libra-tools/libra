@@ -80,6 +80,9 @@ libra --json mailinfo message.txt patch.diff < 0001-fix.patch
 The minimal P2-02 surface exposes no Git `mailinfo` options such as `-k`,
 `-b`, `-m`, `-u`, `--encoding`, or `--scissors`, and `--quoted-cr` /
 `mailinfo.quotedCr` currently accepts only `strip` (retaining decoded CRLF
-without warning when unset rather than Git's default `warn`). MIME
-multipart messages, attachments, charsets other than UTF-8/US-ASCII/ISO-8859-1, multi-message mboxes,
-binary patches, and patch text without a `diff --git` section are rejected.
+without warning when unset rather than Git's default `warn`). General ICONV /
+WHATWG charsets are decoded via `encoding_rs` for raw 8-bit bodies and RFC 2047
+headers (with exact Latin-1 `U+0000..=U+00FF` mapping and fail-closed unknown
+charset rejection; `SAA-02`). MIME multipart messages, attachments, unknown
+charsets, multi-message mboxes, binary patches, and patch text without a
+`diff --git` section are rejected.

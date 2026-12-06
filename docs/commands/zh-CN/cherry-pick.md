@@ -328,3 +328,10 @@ Cherry-pick revision 使用 sidecar Change ID 投影和类型化 predecessor 谱
 
 - `--continue` 不会重新提交已在序列外结束的停止项
 - 冲突标记以缩写提交与主题标注被 pick 的一侧
+
+
+## Wave AC 补充说明（`SAA-03`、`SAA-04`、`SAA-06`）
+
+- `--empty=<stop|drop|keep>` 拒绝与 sequencer 控制选项（`--continue`/`--skip`/`--abort`/`--quit`）组合，支持显式 `--empty=stop` 与多提交空提交停止恢复（`SAA-03`）。
+- 修订范围遵循 `rev-list --reverse` 非线性顺序并支持 `..B`、`A..`、`A...B`、`^A B`，对齐 Git >= 2.21 的 `-m` / `--mainline` 语义（`SAA-04`）。
+- `--rerere-autoupdate` / `--no-rerere-autoupdate` 校验互斥并跨多次冲突 `--continue` 持久化；支持常规 unborn `HEAD` cherry-pick（在 unborn `HEAD` 上抑制写入 `ORIG_HEAD`）以及 `--ff` 暂存条目保护（`SAA-06`）。

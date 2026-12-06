@@ -8,8 +8,8 @@ use serial_test::serial;
 use tempfile::{TempDir, tempdir};
 
 use super::{
-    assert_cli_success, parse_json_stdout, run_libra_command, run_libra_command_with_env,
-    run_libra_command_with_stdin,
+    assert_cli_success, configure_identity_via_cli, parse_cli_error_stderr, parse_json_stdout,
+    run_libra_command, run_libra_command_with_env, run_libra_command_with_stdin,
 };
 
 fn init_repo() -> TempDir {
@@ -3799,5 +3799,244 @@ fn apply_index_epoch_file_failure_keeps_worktree_synced_with_committed_index() {
     assert_eq!(
         fs::read_to_string(p.join("newdir/added.txt")).expect("newdir/added.txt stays added"),
         "added\n"
+    );
+}
+
+// ===========================================================================
+// SAA-09 (#831): corrupt patch <file>:<line>, binary/rename --stat --summary
+// ===========================================================================
+
+/// SAA-09 AC1 (`t/t4012-diff-binary.sh#7` / TC-1183): `apply --stat --summary broken`
+/// detects a corrupted hunk line (`xCIT`), exits 128, writes nothing, and prints
+/// `error: corrupt patch at broken:<line>` where `<line>` is the exact 1-based
+/// line of `xCIT` in `broken` (plus `<stdin>:<line>`, preamble offset, and JSON mode).
+#[test]
+fn saa09_t4012_7_corrupt_patch_reports_exact_file_and_line() {
+    let repo = init_repo();
+    let p = repo.path();
+    configure_identity_via_cli(p);
+    fs::write(p.join("a.txt"), "CIT\nline2\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    fs::write(p.join("a.txt"), "NEW\nline2\n").expect("edit a.txt");
+    let diff = run_libra_command(&["diff"], p);
+    assert_cli_success(&diff, "diff");
+    assert_cli_success(&run_libra_command(&["reset", "--hard", "HEAD"], p), "reset");
+
+    let broken_text = String::from_utf8_lossy(&diff.stdout).replace("-CIT", "xCIT");
+    let expected_line = broken_text
+        .lines()
+        .enumerate()
+        .find_map(|(idx, line)| (line == "xCIT").then_some(idx + 1))
+        .expect("xCIT line present in broken");
+    fs::write(p.join("broken"), &broken_text).expect("write broken");
+
+    // 1. Named file `broken`: human stderr matches `error.*broken:<line>$`.
+    let out = run_libra_command(&["apply", "--stat", "--summary", "broken"], p);
+    assert_eq!(out.status.code(), Some(128), "corrupt patch exits 128");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let trimmed = stderr.trim_end();
+    assert_eq!(
+        trimmed,
+        format!("error: corrupt patch at broken:{expected_line}"),
+        "exact Git diagnostic for t4012#7"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("a.txt")).expect("read a.txt"),
+        "CIT\nline2\n",
+        "worktree untouched"
+    );
+
+    // 2. Stdin: reports `<stdin>:<line>`.
+    let stdin_out =
+        run_libra_command_with_stdin(&["apply", "--stat", "--summary"], p, &broken_text);
+    assert_eq!(stdin_out.status.code(), Some(128));
+    assert_eq!(
+        String::from_utf8_lossy(&stdin_out.stderr).trim_end(),
+        format!("error: corrupt patch at <stdin>:{expected_line}")
+    );
+
+    // 3. Patch with a 3-line preamble before `diff --git` preserves exact 1-based line offset.
+    let preamble_text = format!("Subject: patch\n\npreamble line\n{broken_text}");
+    fs::write(p.join("with_preamble.patch"), &preamble_text).expect("write preamble patch");
+    let pre_out = run_libra_command(&["apply", "--stat", "--summary", "with_preamble.patch"], p);
+    assert_eq!(pre_out.status.code(), Some(128));
+    assert_eq!(
+        String::from_utf8_lossy(&pre_out.stderr).trim_end(),
+        format!(
+            "error: corrupt patch at with_preamble.patch:{}",
+            expected_line + 3
+        )
+    );
+
+    // 4. `--json` and `LIBRA_ERROR_JSON=1` emit structured JSON with exact file:line & LBR-CLI-002.
+    let json_out = run_libra_command(&["--json", "apply", "--stat", "--summary", "broken"], p);
+    assert_eq!(json_out.status.code(), Some(128));
+    let (_h, report) = parse_cli_error_stderr(&json_out.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-002");
+    assert_eq!(
+        report.message,
+        format!("corrupt patch at broken:{expected_line}")
+    );
+}
+
+/// SAA-09 AC2: corrupt binary patch payloads or unrecognized binary markers
+/// fail closed with `<file>:<line>` even in report-only modes (`--stat`,
+/// `--numstat`, `--summary`) rather than being silently skipped.
+#[test]
+fn saa09_corrupt_binary_patch_reports_file_and_line_in_report_modes() {
+    let repo = init_repo();
+    let p = repo.path();
+
+    // 1. Corrupt base85 line on line 6.
+    let bad_base85 = "\
+diff --git a/bin.dat b/bin.dat\n\
+new file mode 100644\n\
+index 0000000..1111111\n\
+GIT binary patch\n\
+literal 9\n\
+!!!!BAD!!!!\n\
+\n";
+    fs::write(p.join("bin_corrupt.patch"), bad_base85).expect("write bin_corrupt");
+    for mode in ["--stat", "--numstat", "--summary", "--check"] {
+        let out = run_libra_command(&["apply", mode, "bin_corrupt.patch"], p);
+        assert_eq!(out.status.code(), Some(128), "{mode} must exit 128");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).trim_end(),
+            "error: corrupt binary patch at bin_corrupt.patch:6: !!!!BAD!!!!",
+            "{mode} exact corrupt binary diagnostic"
+        );
+    }
+
+    // 2. Unrecognized binary patch kind (`bogus 9` after `GIT binary patch` on line 4).
+    let unrec = "\
+diff --git a/bin.dat b/bin.dat\n\
+new file mode 100644\n\
+index 0000000..1111111\n\
+GIT binary patch\n\
+bogus 9\n\
+\n";
+    fs::write(p.join("bin_unrec.patch"), unrec).expect("write bin_unrec");
+    let out = run_libra_command(&["apply", "--stat", "--summary", "bin_unrec.patch"], p);
+    assert_eq!(out.status.code(), Some(128));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim_end(),
+        "error: unrecognized binary patch at bin_unrec.patch:4"
+    );
+
+    // 3. Declared length mismatch (`literal 99` vs 5-byte payload).
+    let wrong_size_hunk = ap07_binary_hunk("literal", b"short").replace("literal 5", "literal 99");
+    let wrong_size = format!("diff --git a/bin.dat b/bin.dat\n{wrong_size_hunk}");
+    fs::write(p.join("bin_size.patch"), &wrong_size).expect("write bin_size");
+    let out = run_libra_command(&["apply", "--stat", "--summary", "bin_size.patch"], p);
+    assert_eq!(out.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("error: corrupt binary patch at bin_size.patch:"),
+        "wrong size must report file:line: {stderr}"
+    );
+}
+
+/// SAA-09 AC3 (`t/t4012-diff-binary.sh#10` / TC-1182): `diff --cached --binary`
+/// fed to `apply --stat --summary`, plus rename and copy summary formatting
+/// matching Git (`rename dir/sub/{old.txt => new.txt} (100%)`, `copy ...`).
+#[test]
+fn saa09_t4012_10_diff_cached_binary_and_rename_copy_summary() {
+    let repo = init_repo();
+    let p = repo.path();
+    configure_identity_via_cli(p);
+
+    // Commit initial binary + text files.
+    fs::write(p.join("bin.dat"), b"\x00\x01\x02init\x00").expect("write bin.dat");
+    fs::write(p.join("text.txt"), "hello\nworld\n").expect("write text.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "bin.dat", "text.txt"], p),
+        "add init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    // Stage binary update, new binary file, and text edit.
+    fs::write(p.join("bin.dat"), b"\x00\x01\x02updated\x00").expect("update bin.dat");
+    fs::write(p.join("newbin.dat"), b"\x00\xffnew\x00").expect("new bin");
+    fs::write(p.join("text.txt"), "hello\nlibra\n").expect("update text");
+    assert_cli_success(
+        &run_libra_command(&["add", "bin.dat", "newbin.dat", "text.txt"], p),
+        "stage changes",
+    );
+
+    // `libra diff --cached --binary > current && libra apply --stat --summary current`
+    let diff = run_libra_command(&["diff", "--cached", "--binary"], p);
+    assert_cli_success(&diff, "diff --cached --binary");
+    fs::write(p.join("current"), &diff.stdout).expect("write current");
+
+    let out = run_libra_command(&["apply", "--stat", "--summary", "current"], p);
+    assert_cli_success(&out, "apply --stat --summary current");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("bin.dat") && stdout.contains("Bin"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("newbin.dat") && stdout.contains("create mode 100644 newbin.dat"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("text.txt"), "{stdout}");
+
+    // Verify rename (shared prefix + disjoint prefix + mode change) and copy summaries.
+    let rc_patch = concat!(
+        "diff --git a/dir/sub/old.txt b/dir/sub/new.txt\n",
+        "similarity index 100%\n",
+        "rename from dir/sub/old.txt\n",
+        "rename to dir/sub/new.txt\n",
+        "diff --git a/a/b/orig.txt b/c/d/moved.txt\n",
+        "similarity index 70%\n",
+        "rename from a/b/orig.txt\n",
+        "rename to c/d/moved.txt\n",
+        "old mode 100644\n",
+        "new mode 100755\n",
+        "--- a/a/b/orig.txt\n",
+        "+++ b/c/d/moved.txt\n",
+        "@@ -1,2 +1,2 @@\n",
+        " line1\n",
+        "-old\n",
+        "+new\n",
+        "diff --git a/a/b/orig.txt b/a/b/copy.txt\n",
+        "similarity index 100%\n",
+        "copy from a/b/orig.txt\n",
+        "copy to a/b/copy.txt\n",
+        "diff --git a/gone.txt b/gone.txt\n",
+        "deleted file mode 100644\n",
+        "index e69de29..0000000\n",
+    );
+    fs::write(p.join("rc.patch"), rc_patch).expect("write rc.patch");
+    let rc_out = run_libra_command(&["apply", "--stat", "--summary", "rc.patch"], p);
+    assert_cli_success(&rc_out, "apply --stat --summary rc.patch");
+    let rc_stdout = String::from_utf8_lossy(&rc_out.stdout);
+    assert!(
+        rc_stdout.contains(" rename dir/sub/{old.txt => new.txt} (100%)\n"),
+        "shared-prefix rename: {rc_stdout}"
+    );
+    assert!(
+        rc_stdout.contains(" rename a/b/orig.txt => c/d/moved.txt (70%)\n"),
+        "disjoint-prefix rename: {rc_stdout}"
+    );
+    assert!(
+        rc_stdout.contains(" mode change 100644 => 100755 c/d/moved.txt\n"),
+        "rename with mode change: {rc_stdout}"
+    );
+    assert!(
+        rc_stdout.contains(" copy a/b/{orig.txt => copy.txt} (100%)\n"),
+        "shared-prefix copy: {rc_stdout}"
+    );
+    assert!(
+        rc_stdout.contains(" delete mode 100644 gone.txt\n"),
+        "delete mode: {rc_stdout}"
     );
 }

@@ -2437,18 +2437,14 @@ fn clean_branch_description(raw: &str) -> String {
 async fn load_remote_branches_with_conn<C: ConnectionTrait>(
     db: &C,
 ) -> Result<Vec<Branch>, BranchError> {
-    let remote_configs = ConfigKv::all_remote_configs_with_conn(db)
+    // Validate remote configuration readability so corrupted/unreadable config
+    // still surfaces `BranchError::ConfigReadFailed`.
+    let _ = ConfigKv::all_remote_configs_with_conn(db)
         .await
         .map_err(|e| branch_config_read_error("remote configuration", e))?;
-    let mut remote_branches = Vec::new();
-    for remote in remote_configs {
-        remote_branches.extend(
-            Branch::list_branches_result_with_conn(db, Some(&remote.name))
-                .await
-                .map_err(map_branch_store_error)?,
-        );
-    }
-    Ok(remote_branches)
+    Branch::list_all_remote_branches_result_with_conn(db)
+        .await
+        .map_err(map_branch_store_error)
 }
 
 /// Convenience wrapper around [`load_remote_branches_with_conn`] that uses
@@ -2458,21 +2454,15 @@ async fn load_remote_branches() -> Result<Vec<Branch>, BranchError> {
         .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
     {
         crate::storage::StorageBackendKind::Redb => {
-            let remote_configs = ConfigKv::all_remote_configs()
+            let _ = ConfigKv::all_remote_configs()
                 .await
                 .map_err(|e| branch_config_read_error("remote configuration", e))?;
             let git_store = crate::storage::runtime::open_current_git_store_read_only()
                 .await
                 .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
-            let mut remote_branches = Vec::new();
-            for remote in remote_configs {
-                remote_branches.extend(
-                    Branch::list_branches_result_with_store(&*git_store, Some(&remote.name))
-                        .await
-                        .map_err(map_branch_store_error)?,
-                );
-            }
-            Ok(remote_branches)
+            Branch::list_all_remote_branches_result_with_store(&*git_store)
+                .await
+                .map_err(map_branch_store_error)
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db = get_db_conn_instance().await;
@@ -6190,36 +6180,38 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
     }
 
     // Git `branch -a`/`-r` insert `[<remotes>/]<remote>/HEAD -> <remote>/<branch>`
-    // for each cached remote HEAD symref (issues/474 CL-15 / M-BRA D1–D2).
+    // for each cached remote HEAD symref AND `[<remotes>/]<remote>/HEAD` for direct
+    // (detached) remote HEAD refs (`DEFER-UR-06`), regardless of whether
+    // `remote.<name>.url` is configured (`RBT-06`).
     if matches!(list_mode, BranchListMode::Remote | BranchListMode::All)
         && forked_matchers.is_empty()
     {
-        let remote_configs = ConfigKv::all_remote_configs()
+        let _ = ConfigKv::all_remote_configs()
             .await
             .map_err(|e| branch_config_read_error("remote configuration", e))?;
         let backend = crate::storage::runtime::detect_current_repo_backend()
             .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
-        for remote in remote_configs {
-            let remote_head = match backend {
-                crate::storage::StorageBackendKind::Redb => {
-                    let store = crate::storage::runtime::open_current_git_store_read_only()
-                        .await
-                        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
-                    Head::remote_current_result_with_store(&*store, &remote.name)
-                        .await
-                        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))
-                }
-                crate::storage::StorageBackendKind::Sqlite => {
-                    let db = get_db_conn_instance().await;
-                    Head::remote_current_result_with_conn(&db, &remote.name)
-                        .await
-                        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))
-                }
-            };
+        let remote_heads = match backend {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+                Head::list_all_remote_heads_result_with_store(&*store)
+                    .await
+                    .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Head::list_all_remote_heads_result_with_conn(&db)
+                    .await
+                    .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+            }
+        };
+        for (remote_name, remote_head) in remote_heads {
             match remote_head {
-                Ok(Some(Head::Branch(target))) => {
+                Head::Branch(target) => {
                     if !list_patterns.is_empty() {
-                        let remote_head_short = format!("{}/HEAD", remote.name);
+                        let remote_head_short = format!("{remote_name}/HEAD");
                         if !matches_any_branch_pattern(
                             &remote_head_short,
                             &list_patterns,
@@ -6228,27 +6220,70 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
                             continue;
                         }
                     }
-                    let target_ref = remote_tracking_refname(&remote.name, &target);
+                    let target_ref = remote_tracking_refname(&remote_name, &target);
                     let Some(target_branch) = remote_branches.iter().find(|branch| {
-                        remote_tracking_refname(&remote.name, &branch.name) == target_ref
+                        branch.remote.as_deref() == Some(remote_name.as_str())
+                            && remote_tracking_refname(&remote_name, &branch.name) == target_ref
                     }) else {
                         // Target was filtered out (--contains/--points-at/…) or is missing.
                         continue;
                     };
                     let short_target = remote_tracking_short_name(&target);
                     let plain_name =
-                        remote_head_symlink_plain_name(list_mode, &remote.name, &short_target);
+                        remote_head_symlink_plain_name(list_mode, &remote_name, &short_target);
                     entries.push(BranchListEntry {
                         current: false,
                         checked_out_worktree: false,
                         commit: target_branch.commit.to_string(),
                         display_name: plain_name.clone().red().to_string(),
                         plain_name,
-                        name: format!("refs/remotes/{}/HEAD", remote.name),
+                        name: format!("refs/remotes/{remote_name}/HEAD"),
                     });
                 }
-                Ok(Some(Head::Detached(_)) | None) => {}
-                Err(error) => return Err(error),
+                Head::Detached(oid) => {
+                    if !list_patterns.is_empty() {
+                        let remote_head_short = format!("{remote_name}/HEAD");
+                        if !matches_any_branch_pattern(
+                            &remote_head_short,
+                            &list_patterns,
+                            args.ignore_case,
+                        ) {
+                            continue;
+                        }
+                    }
+                    if let Some(points_at) = points_at
+                        && oid != points_at
+                    {
+                        continue;
+                    }
+                    let mut synthetic = vec![Branch {
+                        name: "HEAD".to_string(),
+                        commit: oid,
+                        remote: Some(remote_name.clone()),
+                    }];
+                    filter_branches_result(&mut synthetic, &contains_set, &no_contains_set)?;
+                    if let Some(set) = &merged_set {
+                        synthetic.retain(|branch| set.contains(&branch.commit));
+                    }
+                    if let Some(set) = &no_merged_set {
+                        synthetic.retain(|branch| !set.contains(&branch.commit));
+                    }
+                    if synthetic.is_empty() {
+                        continue;
+                    }
+                    let plain_name = match list_mode {
+                        BranchListMode::All => format!("remotes/{remote_name}/HEAD"),
+                        _ => format!("{remote_name}/HEAD"),
+                    };
+                    entries.push(BranchListEntry {
+                        current: false,
+                        checked_out_worktree: false,
+                        commit: oid.to_string(),
+                        display_name: plain_name.clone().red().to_string(),
+                        plain_name,
+                        name: format!("refs/remotes/{remote_name}/HEAD"),
+                    });
+                }
             }
         }
     }
@@ -6432,10 +6467,37 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
     }
 }
 
+/// Strip ANSI CSI SGR escape sequences (`\x1b[...m`) so display-width
+/// calculations align colorized branch entries cleanly in `--column` mode.
+fn strip_ansi_sgr(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Lay out branch list entries (each already prefixed with the current-branch
 /// marker) in dense column-major order to fit `width`, matching
-/// `git branch --column`. Column mode uses plain (uncolored) names so the width
-/// calculation is accurate.
+/// `git branch --column`. Width is measured on ANSI-stripped text so colorized
+/// entries align identically to plain ones.
 fn format_branch_columns(entries: &[String], width: usize) -> String {
     use unicode_width::UnicodeWidthStr;
 
@@ -6443,13 +6505,13 @@ fn format_branch_columns(entries: &[String], width: usize) -> String {
         return String::new();
     }
     // Git's `--column=column` uses one padding space after the widest rendered
-    // entry (display width, so CJK/combining names align) and packs as many
-    // slots per line as fit in `COLUMNS`.
-    let max_len = entries
+    // entry (display width, so CJK/combining names and ANSI colors align) and
+    // packs as many slots per line as fit in `COLUMNS`.
+    let widths: Vec<usize> = entries
         .iter()
-        .map(|entry| UnicodeWidthStr::width(entry.as_str()))
-        .max()
-        .unwrap_or(0);
+        .map(|entry| UnicodeWidthStr::width(strip_ansi_sgr(entry).as_str()))
+        .collect();
+    let max_len = widths.iter().copied().max().unwrap_or(0);
     let col_width = max_len + 1;
     let cols = std::cmp::max(1, width / col_width).min(entries.len());
     let rows = entries.len().div_ceil(cols);
@@ -6465,7 +6527,7 @@ fn format_branch_columns(entries: &[String], width: usize) -> String {
             line.push_str(entry);
             let is_last_on_row = (c + 1 == cols) || (c + 1) * rows + r >= entries.len();
             if !is_last_on_row {
-                let pad = col_width.saturating_sub(UnicodeWidthStr::width(entry.as_str()));
+                let pad = col_width.saturating_sub(widths[idx]);
                 line.push_str(&" ".repeat(pad));
             }
         }
@@ -6573,6 +6635,7 @@ async fn branch_verbose_suffix(
     commit_hash: &str,
     verbose: u8,
     abbrev: BranchVerboseAbbrev,
+    upstream_color: Option<&str>,
 ) -> String {
     let short = format_branch_oid(commit_hash, abbrev);
     let subject = crate::internal::object_format::parse_repo_oid(commit_hash)
@@ -6588,9 +6651,9 @@ async fn branch_verbose_suffix(
         })
         .unwrap_or_default();
     let upstream = if verbose >= 2 {
-        branch_upstream_segment(branch_name, commit_hash, true).await
+        branch_upstream_segment(branch_name, commit_hash, true, upstream_color).await
     } else if verbose == 1 && !branch_name.is_empty() {
-        branch_upstream_segment(branch_name, commit_hash, false).await
+        branch_upstream_segment(branch_name, commit_hash, false, None).await
     } else {
         None
     };
@@ -6608,7 +6671,8 @@ async fn branch_verbose_suffix(
 
 /// Resolve the upstream-tracking segment for a local branch.
 /// - `include_upstream_name == true` (`-vv`): returns `[<upstream>: ahead N, behind M]`
-///   or `[<upstream>]` for any branch with a configured upstream.
+///   or `[<upstream>]` for any branch with a configured upstream, styling
+///   `<upstream>` with `upstream_color` (and `GIT_COLOR_RESET`) when active.
 /// - `include_upstream_name == false` (`-v`): returns `[ahead N]` / `[behind M]` /
 ///   `[ahead N, behind M]` only when the branch is ahead or behind its upstream
 ///   (matching `git branch -v`).
@@ -6616,6 +6680,7 @@ async fn branch_upstream_segment(
     branch_name: &str,
     branch_commit: &str,
     include_upstream_name: bool,
+    upstream_color: Option<&str>,
 ) -> Option<String> {
     let remote = ConfigKv::get(&format!("branch.{branch_name}.remote"))
         .await
@@ -6662,13 +6727,17 @@ async fn branch_upstream_segment(
             _ => None,
         };
     }
+    let formatted_upstream = match upstream_color {
+        Some(color) => format!("{color}{upstream_display}{GIT_COLOR_RESET}"),
+        None => upstream_display,
+    };
     let segment = match counts {
         Some((ahead, behind)) if ahead > 0 && behind > 0 => {
-            format!("[{upstream_display}: ahead {ahead}, behind {behind}]")
+            format!("[{formatted_upstream}: ahead {ahead}, behind {behind}]")
         }
-        Some((ahead, _)) if ahead > 0 => format!("[{upstream_display}: ahead {ahead}]"),
-        Some((_, behind)) if behind > 0 => format!("[{upstream_display}: behind {behind}]"),
-        _ => format!("[{upstream_display}]"),
+        Some((ahead, _)) if ahead > 0 => format!("[{formatted_upstream}: ahead {ahead}]"),
+        Some((_, behind)) if behind > 0 => format!("[{formatted_upstream}: behind {behind}]"),
+        _ => format!("[{formatted_upstream}]"),
     };
     Some(segment)
 }
@@ -6729,12 +6798,7 @@ async fn render_branch_output(
                 sort_entries_default_refname(&mut sorted, *ignore_case);
             }
 
-            use std::io::IsTerminal;
-            let color_enabled = match output.color {
-                crate::utils::output::ColorChoice::Always => true,
-                crate::utils::output::ColorChoice::Never => false,
-                crate::utils::output::ColorChoice::Auto => std::io::stdout().is_terminal(),
-            };
+            let color_enabled = resolve_branch_color_enabled(output).await?;
 
             let detached_label = match detached_head.as_deref() {
                 Some(oid) => Some(detached_head_label(oid).await),
@@ -6777,8 +6841,16 @@ async fn render_branch_output(
                 return Ok(());
             }
 
+            // Validate and load `color.branch.*` slots fail-closed even when
+            // coloring is disabled (matches Git's config validation behavior).
+            let branch_colors = load_branch_list_colors(color_enabled).await?;
+
             if *show_unborn_head && let Some(head_name) = head_name {
-                println!("* {}", head_name.green());
+                if let Some(colors) = &branch_colors {
+                    println!("* {}{head_name}{GIT_COLOR_RESET}", colors.current);
+                } else {
+                    println!("* {head_name}");
+                }
             }
             if branches.is_empty() && detached_label.is_none() {
                 return Ok(());
@@ -6792,18 +6864,38 @@ async fn render_branch_output(
                 None => false,
             };
             if column_enabled {
-                // Plain names (current branch marked `* `, other worktrees `+ `) laid out in columns.
+                // Entries (current branch marked `* `, other worktrees `+ `) laid out in columns.
                 let mut entries: Vec<String> = Vec::new();
                 if let Some(label) = detached_label.as_ref() {
-                    entries.push(format!("* {label}"));
+                    if let Some(colors) = &branch_colors {
+                        entries.push(format!("* {}{label}{GIT_COLOR_RESET}", colors.current));
+                    } else {
+                        entries.push(format!("* {label}"));
+                    }
                 }
                 entries.extend(sorted.iter().map(|branch| {
-                    if branch.current {
-                        format!("* {}", branch.plain_name)
+                    let prefix = if branch.current {
+                        "* "
                     } else if branch.checked_out_worktree {
-                        format!("+ {}", branch.plain_name)
+                        "+ "
                     } else {
-                        format!("  {}", branch.plain_name)
+                        "  "
+                    };
+                    if let Some(colors) = &branch_colors {
+                        if is_remote_head_symlink(branch)
+                            && let Some((head_part, arrow_target)) =
+                                branch.plain_name.split_once(" -> ")
+                        {
+                            format!(
+                                "{prefix}{}{head_part}{GIT_COLOR_RESET} -> {arrow_target}",
+                                colors.remote
+                            )
+                        } else {
+                            let slot = slot_for_branch_entry(colors, branch);
+                            format!("{prefix}{slot}{}{GIT_COLOR_RESET}", branch.plain_name)
+                        }
+                    } else {
+                        format!("{prefix}{}", branch.plain_name)
                     }
                 }));
                 let width = super::tag::column_layout_width();
@@ -6814,12 +6906,11 @@ async fn render_branch_output(
                 } else {
                     0
                 };
-                let branch_colors = load_branch_list_colors(color_enabled).await?;
                 if let Some(label) = detached_label.as_ref() {
                     let name = format_list_name_column(label, name_width, verbose >= 1);
                     let suffix = if verbose >= 1 {
                         if let Some(oid) = detached_head.as_ref() {
-                            branch_verbose_suffix("", oid, verbose, verbose_abbrev).await
+                            branch_verbose_suffix("", oid, verbose, verbose_abbrev, None).await
                         } else {
                             String::new()
                         }
@@ -6833,16 +6924,6 @@ async fn render_branch_output(
                     }
                 }
                 for branch in sorted {
-                    // Remote HEAD symlinks never carry `-v`/`-vv` tip metadata
-                    // (matches `git branch -a -v`: `remotes/origin/HEAD -> …`).
-                    let suffix = if verbose >= 1 && !is_remote_head_symlink(&branch) {
-                        branch_verbose_suffix(&branch.name, &branch.commit, verbose, verbose_abbrev)
-                            .await
-                    } else {
-                        String::new()
-                    };
-                    let name =
-                        format_list_name_column(&branch.plain_name, name_width, verbose >= 1);
                     let prefix = if branch.current {
                         "* "
                     } else if branch.checked_out_worktree {
@@ -6850,16 +6931,39 @@ async fn render_branch_output(
                     } else {
                         "  "
                     };
-                    if let Some(colors) = &branch_colors {
-                        let slot = if branch.current {
-                            &colors.current
-                        } else if branch.checked_out_worktree {
-                            &colors.worktree
-                        } else if is_remote_list_entry(&branch) {
-                            &colors.remote
+                    // Remote HEAD symlinks never carry `-v`/`-vv` tip metadata
+                    // (matches `git branch -a -v`: `remotes/origin/HEAD -> …`).
+                    if is_remote_head_symlink(&branch)
+                        && let Some((head_part, arrow_target)) =
+                            branch.plain_name.split_once(" -> ")
+                    {
+                        let name = format_list_name_column(head_part, name_width, verbose >= 1);
+                        if let Some(colors) = &branch_colors {
+                            println!(
+                                "{prefix}{}{name}{GIT_COLOR_RESET} -> {arrow_target}",
+                                colors.remote
+                            );
                         } else {
-                            &colors.local
-                        };
+                            println!("{prefix}{name} -> {arrow_target}");
+                        }
+                        continue;
+                    }
+                    let suffix = if verbose >= 1 {
+                        branch_verbose_suffix(
+                            &branch.name,
+                            &branch.commit,
+                            verbose,
+                            verbose_abbrev,
+                            branch_colors.as_ref().map(|c| c.upstream.as_str()),
+                        )
+                        .await
+                    } else {
+                        String::new()
+                    };
+                    let name =
+                        format_list_name_column(&branch.plain_name, name_width, verbose >= 1);
+                    if let Some(colors) = &branch_colors {
+                        let slot = slot_for_branch_entry(colors, &branch);
                         println!("{prefix}{slot}{name}{GIT_COLOR_RESET}{suffix}");
                     } else {
                         println!("{prefix}{name}{suffix}");
@@ -7161,12 +7265,97 @@ const DEFAULT_BRANCH_COLOR_CURRENT: &str = "\x1b[32m";
 const DEFAULT_BRANCH_COLOR_LOCAL: &str = "";
 const DEFAULT_BRANCH_COLOR_REMOTE: &str = "\x1b[31m";
 const DEFAULT_BRANCH_COLOR_WORKTREE: &str = "\x1b[36m";
+const DEFAULT_BRANCH_COLOR_UPSTREAM: &str = "\x1b[34m";
+const DEFAULT_BRANCH_COLOR_PLAIN: &str = "";
 
 struct BranchListColors {
     current: String,
     local: String,
     remote: String,
     worktree: String,
+    upstream: String,
+    plain: String,
+}
+
+fn slot_for_branch_entry<'a>(colors: &'a BranchListColors, branch: &BranchListEntry) -> &'a str {
+    if branch.current {
+        &colors.current
+    } else if branch.checked_out_worktree {
+        &colors.worktree
+    } else if is_remote_list_entry(branch) {
+        &colors.remote
+    } else if branch.name.starts_with("refs/") && !branch.name.starts_with("refs/heads/") {
+        &colors.plain
+    } else {
+        &colors.local
+    }
+}
+
+async fn read_branch_color_when(
+    key: &str,
+) -> CliResult<Option<crate::utils::git_color::GitColorWhen>> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        key,
+    )
+    .await
+    .map_err(|error| {
+        CliError::fatal(format!("failed to read config '{key}': {error:#}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    crate::utils::git_color::parse_git_color_when(&raw)
+        .map(Some)
+        .ok_or_else(|| {
+            CliError::fatal(format!("bad boolean config value '{raw}' for '{key}'"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128)
+        })
+}
+
+fn should_color_branch_with_tty(
+    output: &OutputConfig,
+    color_explicit: bool,
+    is_tty: bool,
+    color_branch: Option<crate::utils::git_color::GitColorWhen>,
+    color_ui: Option<crate::utils::git_color::GitColorWhen>,
+) -> bool {
+    use crate::utils::{git_color::GitColorWhen, output::ColorChoice};
+    if output.is_json() || output.quiet {
+        return false;
+    }
+    if color_explicit {
+        return match output.color {
+            ColorChoice::Always => true,
+            ColorChoice::Never => false,
+            ColorChoice::Auto => is_tty,
+        };
+    }
+    match output.color {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => match color_branch.or(color_ui) {
+            Some(GitColorWhen::Always) => true,
+            Some(GitColorWhen::Never) => false,
+            Some(GitColorWhen::Auto) | None => is_tty,
+        },
+    }
+}
+
+async fn resolve_branch_color_enabled(output: &OutputConfig) -> CliResult<bool> {
+    use std::io::IsTerminal;
+    let color_branch = read_branch_color_when("color.branch").await?;
+    let color_ui = read_branch_color_when("color.ui").await?;
+    let color_explicit = crate::utils::output::explicit_color_active();
+    Ok(should_color_branch_with_tty(
+        output,
+        color_explicit,
+        std::io::stdout().is_terminal(),
+        color_branch,
+        color_ui,
+    ))
 }
 
 async fn resolve_branch_color_slot(key: &str, default_ansi: &str) -> CliResult<String> {
@@ -7180,16 +7369,21 @@ async fn resolve_branch_color_slot(key: &str, default_ansi: &str) -> CliResult<S
             .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
     match raw {
-        Some(spec) => super::for_each_ref::color_spec_to_ansi(spec.trim()),
+        Some(spec) => super::for_each_ref::color_spec_to_ansi(spec.trim()).map_err(|err| {
+            CliError::fatal(format!(
+                "invalid color value '{}' for '{key}': {}",
+                spec.trim(),
+                err.message()
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128)
+        }),
         None => Ok(default_ansi.to_string()),
     }
 }
 
 async fn load_branch_list_colors(color_enabled: bool) -> CliResult<Option<BranchListColors>> {
-    if !color_enabled {
-        return Ok(None);
-    }
-    Ok(Some(BranchListColors {
+    let slots = BranchListColors {
         current: resolve_branch_color_slot("color.branch.current", DEFAULT_BRANCH_COLOR_CURRENT)
             .await?,
         local: resolve_branch_color_slot("color.branch.local", DEFAULT_BRANCH_COLOR_LOCAL).await?,
@@ -7197,7 +7391,14 @@ async fn load_branch_list_colors(color_enabled: bool) -> CliResult<Option<Branch
             .await?,
         worktree: resolve_branch_color_slot("color.branch.worktree", DEFAULT_BRANCH_COLOR_WORKTREE)
             .await?,
-    }))
+        upstream: resolve_branch_color_slot("color.branch.upstream", DEFAULT_BRANCH_COLOR_UPSTREAM)
+            .await?,
+        plain: resolve_branch_color_slot("color.branch.plain", DEFAULT_BRANCH_COLOR_PLAIN).await?,
+    };
+    if !color_enabled {
+        return Ok(None);
+    }
+    Ok(Some(slots))
 }
 
 async fn configured_branch_sort() -> Result<Option<String>, BranchError> {
@@ -7281,7 +7482,18 @@ fn sort_entries_default_refname(entries: &mut [BranchListEntry], ignore_case: bo
 fn list_name_column_width(detached_label: Option<&str>, branches: &[BranchListEntry]) -> usize {
     branches
         .iter()
-        .map(|branch| branch.plain_name.chars().count())
+        .map(|branch| {
+            let col_name = if is_remote_head_symlink(branch) {
+                branch
+                    .plain_name
+                    .split_once(" -> ")
+                    .map(|(head_part, _)| head_part)
+                    .unwrap_or(&branch.plain_name)
+            } else {
+                branch.plain_name.as_str()
+            };
+            col_name.chars().count()
+        })
         .chain(detached_label.map(|label| label.chars().count()))
         .max()
         .unwrap_or(0)

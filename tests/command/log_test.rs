@@ -12507,3 +12507,377 @@ fn log_output_inode_guard_follows_symlinked_metadata_dirs_and_fails_closed() {
         let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn log_tty_pty_matches_piped_without_no_pager_tc1730() {
+    use std::{
+        io::Read,
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    use super::{assert_cli_success, run_libra_command};
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    let home = work.path().join("iso-home");
+    let config_home = home.join(".config");
+    let libra_home = home.join(".libra");
+    let fake_bin = work.path().join("fake-bin");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    fs::create_dir_all(&config_home).expect("mkdir config_home");
+    fs::create_dir_all(&libra_home).expect("mkdir libra_home");
+    fs::create_dir_all(&fake_bin).expect("mkdir fake-bin");
+
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+    for index in 0..3 {
+        let name = format!("f{index}.txt");
+        fs::write(repo.join(&name), format!("line{index}\n")).expect("write");
+        assert_cli_success(&run_libra_command(&["add", &name], &repo), "add");
+        let message = format!("c{index}");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", &message, "--no-verify"], &repo),
+            "commit",
+        );
+    }
+
+    let run_pty = |args: &[&str], extra_env: &[(&str, &str)], path_env: &str| -> Vec<u8> {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_libra"));
+        for arg in args {
+            cmd.arg(arg);
+        }
+        cmd.cwd(&repo);
+        cmd.env_clear();
+        cmd.env("PATH", path_env);
+        cmd.env("HOME", &home);
+        cmd.env("USERPROFILE", &home);
+        cmd.env("XDG_CONFIG_HOME", &config_home);
+        cmd.env("LIBRA_CONFIG_GLOBAL_DB", libra_home.join("config.db"));
+        cmd.env(
+            "LIBRA_CONFIG_SYSTEM_DB",
+            libra_home.join("system-config.db"),
+        );
+        cmd.env("LANG", "C");
+        cmd.env("LC_ALL", "C");
+        cmd.env("TERM", "vt100");
+        if let Ok(backend) = std::env::var("LIBRA_STORAGE_BACKEND") {
+            cmd.env("LIBRA_STORAGE_BACKEND", backend);
+        }
+        // Explicitly do NOT set LIBRA_TEST and do NOT pass --no-pager.
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        let mut child = pair.slave.spawn_command(cmd).expect("spawn under pty");
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
+        let reader_thread = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PTY command timed out for args {args:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            status.success(),
+            "PTY command failed for args {args:?}: {status:?}"
+        );
+        drop(pair.master);
+        reader_thread.join().expect("join pty reader")
+    };
+
+    let to_onlcr = |bytes: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len() + 16);
+        for &b in bytes {
+            if b == b'\n' {
+                out.push(b'\r');
+            }
+            out.push(b);
+        }
+        out
+    };
+
+    let piped_colored = run_libra_command(&["log", "--color", "--oneline", "--decorate"], &repo);
+    assert_cli_success(&piped_colored, "piped --color --oneline --decorate");
+    let expected_colored_pty = to_onlcr(&piped_colored.stdout);
+
+    let default_path = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+    // AC1: Real PTY (TERM=vt100, without --no-pager, without LIBRA_TEST) with GIT_PAGER=cat
+    // and PAGER=cat matches piped `log --color --oneline --decorate` modulo ONLCR,
+    // with zero stray CR, ESC[m, or ESC[K.
+    for (label, env_vars) in [
+        ("GIT_PAGER=cat", vec![("GIT_PAGER", "cat")]),
+        ("PAGER=cat", vec![("PAGER", "cat")]),
+    ] {
+        let pty_out = run_pty(&["log", "--oneline"], &env_vars, default_path);
+        assert_eq!(
+            pty_out, expected_colored_pty,
+            "{label}: PTY bytes must match piped colored decorated output modulo ONLCR"
+        );
+        assert!(
+            !pty_out.windows(3).any(|w| w == b"\x1b[K"),
+            "{label}: PTY output must not contain ESC[K"
+        );
+    }
+
+    // AC3: `-c core.pager=cat` and persisted `core.pager=""` honor config on both SQLite & Redb.
+    let cli_cfg_pty = run_pty(
+        &["-c", "core.pager=cat", "log", "--oneline"],
+        &[],
+        default_path,
+    );
+    assert_eq!(
+        cli_cfg_pty, expected_colored_pty,
+        "-c core.pager=cat must disable less and match piped output modulo ONLCR"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.pager", ""], &repo),
+        "set core.pager empty",
+    );
+    let empty_cfg_pty = run_pty(&["log", "--oneline"], &[], default_path);
+    assert_eq!(
+        empty_cfg_pty, expected_colored_pty,
+        "core.pager='' must disable pager and match piped output modulo ONLCR"
+    );
+
+    // AC2: `--no-color` and `--color=never` on a real PTY emit zero ESC (0x1b) bytes.
+    for color_args in [
+        &["log", "--oneline", "--no-color"][..],
+        &["log", "--oneline", "--color=never"][..],
+    ] {
+        let pty_plain = run_pty(color_args, &[], default_path);
+        assert!(
+            !pty_plain.contains(&0x1b),
+            "{color_args:?} on PTY must emit zero ESC bytes, got: {:?}",
+            String::from_utf8_lossy(&pty_plain)
+        );
+        assert!(
+            !pty_plain.starts_with(b"\r"),
+            "{color_args:?} on PTY must not emit leading stray CR"
+        );
+    }
+
+    // Remove core.pager so default `less` is resolved, and verify via a fake `less`
+    // in PATH that LESS=FRX and LV=-c are injected when unset.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "core.pager"], &repo),
+        "unset core.pager",
+    );
+    let less_env_record = work.path().join("less-env.txt");
+    let fake_less = fake_bin.join("less");
+    fs::write(
+        &fake_less,
+        format!(
+            "#!/bin/sh\nprintf 'LESS=%s LV=%s' \"$LESS\" \"$LV\" > \"{}\"\nexec cat\n",
+            less_env_record.display()
+        ),
+    )
+    .expect("write fake less");
+    fs::set_permissions(&fake_less, fs::Permissions::from_mode(0o755)).expect("chmod fake less");
+    let fake_path = format!("{}:{default_path}", fake_bin.display());
+    let default_less_pty = run_pty(&["log", "--oneline"], &[], &fake_path);
+    assert_eq!(
+        default_less_pty, expected_colored_pty,
+        "default pager path must pass exact colored decorated output through less"
+    );
+    assert_eq!(
+        fs::read_to_string(&less_env_record).expect("read captured LESS/LV"),
+        "LESS=FRX LV=-c",
+        "default less pager must receive LESS=FRX and LV=-c"
+    );
+}
+
+/// CSN-10 (#783): `log --show-signature`, `--no-show-signature` last-flag-wins,
+/// `log.showSignature` config (including invalid bool `LBR-CLI-002`), `--oneline`,
+/// and `--json` signature metadata.
+#[cfg(unix)]
+#[test]
+fn log_show_signature_and_config_toggle() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    let fake_gpg = work.path().join("fake-gpg");
+    fs::write(
+        &fake_gpg,
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+         *--verify*)\n\
+             echo '[GNUPG:] NEWSIG'\n\
+             echo '[GNUPG:] GOODSIG 13B6F51ECDDE430D C O Mitter <committer@example.com>'\n\
+             echo '[GNUPG:] TRUST_ULTIMATE 0 pgp'\n\
+             echo 'gpg: Good signature from \"C O Mitter <committer@example.com>\" [ultimate]' >&2\n\
+             exit 0\n\
+             ;;\n\
+         *)\n\
+             echo '[GNUPG:] SIG_CREATED D 1 2 00 1234567890 13B6F51ECDDE430D' >&2\n\
+             echo '-----BEGIN PGP SIGNATURE-----'\n\
+             echo ''\n\
+             echo 'fake-sig'\n\
+             echo '-----END PGP SIGNATURE-----'\n\
+             exit 0\n\
+             ;;\n\
+         esac\n",
+    )
+    .expect("write fake-gpg");
+    fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).expect("chmod fake-gpg");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "gpg.program",
+                fake_gpg.to_str().expect("utf8"),
+            ],
+            &repo,
+        ),
+        "set gpg.program",
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--allow-empty", "--no-verify", "-m", "unsigned-1"],
+            &repo,
+        ),
+        "commit unsigned",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-S",
+                "--allow-empty",
+                "--no-verify",
+                "-m",
+                "signed-2",
+            ],
+            &repo,
+        ),
+        "commit signed",
+    );
+
+    let shown = run_libra_command(&["log", "--show-signature"], &repo);
+    assert_cli_success(&shown, "log --show-signature");
+    let shown_str = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        shown_str
+            .contains("gpg: Good signature from \"C O Mitter <committer@example.com>\" [ultimate]"),
+        "log --show-signature must display GPG output:\n{shown_str}"
+    );
+    // Unsigned parent commit must still appear cleanly without spurious signature lines.
+    assert!(shown_str.contains("unsigned-1"), "{shown_str}");
+
+    // Last flag wins: `--show-signature --no-show-signature` hides; `--no-show-signature --show-signature` shows.
+    let hidden = run_libra_command(&["log", "--show-signature", "--no-show-signature"], &repo);
+    assert_cli_success(&hidden, "log --show-signature --no-show-signature");
+    assert!(
+        !String::from_utf8_lossy(&hidden.stdout).contains("gpg: Good signature"),
+        "--no-show-signature must suppress signature output"
+    );
+
+    let reenabled = run_libra_command(&["log", "--no-show-signature", "--show-signature"], &repo);
+    assert_cli_success(&reenabled, "log --no-show-signature --show-signature");
+    assert!(
+        String::from_utf8_lossy(&reenabled.stdout).contains("gpg: Good signature"),
+        "later --show-signature must re-enable signature output"
+    );
+
+    // `log.showSignature=true` config (SQLite + Redb + `-c`).
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "log.showSignature", "true"], &repo),
+        "set log.showSignature=true",
+    );
+    let via_cfg = run_libra_command(&["log", "-1"], &repo);
+    assert_cli_success(&via_cfg, "log with log.showSignature=true");
+    assert!(
+        String::from_utf8_lossy(&via_cfg.stdout).contains("gpg: Good signature"),
+        "log.showSignature=true must enable signature verification"
+    );
+
+    let override_cfg = run_libra_command(&["log", "-1", "--no-show-signature"], &repo);
+    assert_cli_success(&override_cfg, "log --no-show-signature overrides config");
+    assert!(
+        !String::from_utf8_lossy(&override_cfg.stdout).contains("gpg: Good signature"),
+        "--no-show-signature must override log.showSignature=true"
+    );
+
+    // `--oneline --decorate --show-signature`.
+    let oneline = run_libra_command(
+        &[
+            "log",
+            "-1",
+            "--oneline",
+            "--decorate=short",
+            "--show-signature",
+        ],
+        &repo,
+    );
+    assert_cli_success(&oneline, "log --oneline --decorate --show-signature");
+    let oneline_str = String::from_utf8_lossy(&oneline.stdout);
+    assert!(
+        oneline_str.contains("gpg: Good signature") && oneline_str.contains("signed-2"),
+        "oneline --show-signature output: {oneline_str}"
+    );
+
+    // `--json --show-signature`.
+    let json_out = run_libra_command(&["--json", "log", "-2", "--show-signature"], &repo);
+    assert_cli_success(&json_out, "log --json --show-signature");
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON");
+    assert_eq!(json["data"]["commits"][0]["signature"]["status"], "good");
+    assert_eq!(
+        json["data"]["commits"][0]["signature"]["signer"],
+        "C O Mitter <committer@example.com>"
+    );
+    assert_eq!(
+        json["data"]["commits"][1]["signature"]["status"],
+        "unsigned"
+    );
+
+    // Invalid `log.showSignature=bogus` fails closed with `LBR-CLI-002`.
+    let bad =
+        run_libra_command_with_env(&["-c", "log.showSignature=bogus", "log", "-1"], &repo, &[]);
+    assert!(!bad.status.success(), "invalid log.showSignature must fail");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("LBR-CLI-002"),
+        "expected LBR-CLI-002: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}

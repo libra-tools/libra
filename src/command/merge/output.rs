@@ -89,9 +89,9 @@ pub(crate) fn signing_policy_from_options(
 
 pub(crate) fn merge_message_path() -> Result<PathBuf, PullMergeError> {
     util::try_get_worktree_gitdir(None)
-        .map(|gitdir| gitdir.join("COMMIT_EDITMSG"))
+        .map(|gitdir| gitdir.join("MERGE_MSG"))
         .map_err(|error| PullMergeError::MessageFileWrite {
-            path: ".libra/COMMIT_EDITMSG".to_string(),
+            path: ".libra/MERGE_MSG".to_string(),
             detail: format!("failed to locate the current worktree metadata directory: {error}"),
         })
 }

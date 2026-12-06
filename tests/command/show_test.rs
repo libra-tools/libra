@@ -325,6 +325,7 @@ async fn test_show_non_quiet_uses_forced_pager() {
         patience: false,
         anchored: Vec::new(),
         no_abbrev_commit: false,
+        show_signature: false,
         no_show_signature: false,
         no_expand_tabs: false,
         no_notes: false,
@@ -402,6 +403,7 @@ async fn test_show_quiet_still_validates_patch_generation() {
         patience: false,
         anchored: Vec::new(),
         no_abbrev_commit: false,
+        show_signature: false,
         no_show_signature: false,
         no_expand_tabs: false,
         no_notes: false,
@@ -480,6 +482,7 @@ async fn test_show_quiet_stat_succeeds_with_missing_blob_like_human_path() {
         patience: false,
         anchored: Vec::new(),
         no_abbrev_commit: false,
+        show_signature: false,
         no_show_signature: false,
         no_expand_tabs: false,
         no_notes: false,
@@ -971,6 +974,7 @@ async fn test_show_execute_safe_bad_ref_returns_cli_error() {
         patience: false,
         anchored: Vec::new(),
         no_abbrev_commit: false,
+        show_signature: false,
         no_show_signature: false,
         no_expand_tabs: false,
         no_notes: false,
@@ -1039,6 +1043,7 @@ async fn test_show_execute_safe_bad_rev_path_returns_cli_error() {
         patience: false,
         anchored: Vec::new(),
         no_abbrev_commit: false,
+        show_signature: false,
         no_show_signature: false,
         no_expand_tabs: false,
         no_notes: false,
@@ -3057,5 +3062,263 @@ fn show_defer_sa15_format_matrix_matches_git() {
         normalize_oids(&l_oneline_empty.stdout, &libra_main, &libra_head),
         normalize_oids(&g_oneline_empty.stdout, &git_main, &git_head),
         "DEFER-SA-15 empty --oneline must match Git byte-for-byte"
+    );
+}
+
+/// CSN-10 (#783 / `t/t7510-signed-commit.sh#28` `TC-0914`):
+/// `gpg.program` via absolute path, `~/fake-gpg`, and `$PATH`-resolved `fake-gpg`
+/// creates `sign.file` on `commit -S` and `verify.file` on `show --show-signature`,
+/// displays `gpg:` verification lines, honors `--no-show-signature` & `log.showSignature`,
+/// populates `--json` signature metadata, and propagates failing `gpg.program` stderr.
+#[cfg(unix)]
+#[test]
+fn show_signature_invokes_gpg_program_and_t7510_tc0914() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{
+        assert_cli_success, configure_identity_via_cli, init_repo_via_cli, run_libra_command,
+        run_libra_command_with_env,
+    };
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("repo");
+    let home = work.path().join("home");
+    let path_bin = work.path().join("bin");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&path_bin).expect("mkdir bin");
+
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+
+    let fake_gpg_script = "\
+#!/bin/sh
+case \"$*\" in
+*--verify*)
+    touch verify.file
+    echo '[GNUPG:] NEWSIG'
+    echo '[GNUPG:] GOODSIG 13B6F51ECDDE430D C O Mitter <committer@example.com>'
+    echo '[GNUPG:] VALIDSIG 13B6F51ECDDE430D13B6F51ECDDE430D13B6F51E 2020-01-01 1577836800 0 4 0 1 8 00 13B6F51ECDDE430D13B6F51ECDDE430D13B6F51E'
+    echo '[GNUPG:] TRUST_ULTIMATE 0 pgp'
+    echo 'gpg: Signature made Thu Jan  1 00:00:00 1970 UTC' >&2
+    echo 'gpg: Good signature from \"C O Mitter <committer@example.com>\" [ultimate]' >&2
+    exit 0
+    ;;
+*)
+    touch sign.file
+    echo '[GNUPG:] SIG_CREATED D 1 2 00 1234567890 13B6F51ECDDE430D' >&2
+    echo '-----BEGIN PGP SIGNATURE-----'
+    echo ''
+    echo 'fake-signature-body'
+    echo '-----END PGP SIGNATURE-----'
+    exit 0
+    ;;
+esac
+";
+
+    let abs_gpg = work.path().join("abs-fake-gpg");
+    let tilde_gpg = home.join("fake-gpg");
+    let path_gpg = path_bin.join("fake-gpg");
+    for script_path in [&abs_gpg, &tilde_gpg, &path_gpg] {
+        fs::write(script_path, fake_gpg_script).expect("write fake-gpg");
+        fs::set_permissions(script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake-gpg");
+    }
+
+    let failing_gpg = work.path().join("failing-gpg");
+    fs::write(
+        &failing_gpg,
+        "#!/bin/sh\necho 'zOMG signing failed!' >&2\nexit 1\n",
+    )
+    .expect("write failing-gpg");
+    fs::set_permissions(&failing_gpg, fs::Permissions::from_mode(0o755))
+        .expect("chmod failing-gpg");
+
+    let custom_path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", path_bin.display());
+    let home_str = home.to_str().expect("utf8 home").to_string();
+    let base_env = [("HOME", home_str.as_str()), ("PATH", custom_path.as_str())];
+
+    let abs_gpg_str = abs_gpg.to_str().expect("utf8 abs_gpg").to_string();
+    for (label, program_value) in [
+        ("absolute path", abs_gpg_str.as_str()),
+        ("tilde ~/fake-gpg", "~/fake-gpg"),
+        ("PATH-resolved fake-gpg", "fake-gpg"),
+    ] {
+        let _ = fs::remove_file(repo.join("sign.file"));
+        let _ = fs::remove_file(repo.join("verify.file"));
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "gpg.program", program_value], &repo),
+            &format!("set gpg.program ({label})"),
+        );
+
+        let commit_out = run_libra_command_with_env(
+            &[
+                "commit",
+                "-S",
+                "--allow-empty",
+                "--no-verify",
+                "-m",
+                "signed-commit",
+            ],
+            &repo,
+            &base_env,
+        );
+        assert_cli_success(&commit_out, &format!("commit -S ({label})"));
+        assert!(
+            repo.join("sign.file").exists(),
+            "{label}: commit -S must invoke gpg.program and create sign.file"
+        );
+
+        let show_out =
+            run_libra_command_with_env(&["show", "--show-signature", "HEAD"], &repo, &base_env);
+        assert_cli_success(&show_out, &format!("show --show-signature ({label})"));
+        assert!(
+            repo.join("verify.file").exists(),
+            "{label}: show --show-signature must invoke gpg.program and create verify.file"
+        );
+        let stdout = String::from_utf8_lossy(&show_out.stdout);
+        assert!(
+            stdout.contains("gpg: Signature made Thu Jan  1 00:00:00 1970 UTC")
+                && stdout.contains(
+                    "gpg: Good signature from \"C O Mitter <committer@example.com>\" [ultimate]"
+                ),
+            "{label}: show --show-signature must display GPG output, got:\n{stdout}"
+        );
+    }
+
+    // `--no-show-signature` countermands `--show-signature` and `log.showSignature=true`.
+    let _ = fs::remove_file(repo.join("verify.file"));
+    let suppressed = run_libra_command_with_env(
+        &[
+            "-c",
+            "log.showSignature=true",
+            "show",
+            "--show-signature",
+            "--no-show-signature",
+            "HEAD",
+        ],
+        &repo,
+        &base_env,
+    );
+    assert_cli_success(&suppressed, "show --no-show-signature");
+    assert!(
+        !repo.join("verify.file").exists(),
+        "--no-show-signature must not invoke gpg.program"
+    );
+    assert!(
+        !String::from_utf8_lossy(&suppressed.stdout).contains("gpg: Good signature"),
+        "--no-show-signature must omit signature lines"
+    );
+
+    // `log.showSignature=true` enables verification on `show` without flag.
+    let via_cfg = run_libra_command_with_env(
+        &["-c", "log.showSignature=true", "show", "HEAD"],
+        &repo,
+        &base_env,
+    );
+    assert_cli_success(&via_cfg, "show with log.showSignature=true");
+    assert!(
+        String::from_utf8_lossy(&via_cfg.stdout).contains("gpg: Good signature"),
+        "log.showSignature=true must render signature in show"
+    );
+
+    // `--oneline` and `--format=%s` with `--show-signature`.
+    let oneline = run_libra_command_with_env(
+        &[
+            "show",
+            "--show-signature",
+            "--oneline",
+            "--no-patch",
+            "HEAD",
+        ],
+        &repo,
+        &base_env,
+    );
+    assert_cli_success(&oneline, "show --show-signature --oneline");
+    assert!(
+        String::from_utf8_lossy(&oneline.stdout).contains("gpg: Good signature"),
+        "show --show-signature --oneline must include signature"
+    );
+
+    let custom_fmt = run_libra_command_with_env(
+        &[
+            "show",
+            "--show-signature",
+            "--format=%s",
+            "--no-patch",
+            "HEAD",
+        ],
+        &repo,
+        &base_env,
+    );
+    assert_cli_success(&custom_fmt, "show --show-signature --format=%s");
+    assert!(
+        String::from_utf8_lossy(&custom_fmt.stdout).contains("gpg: Good signature"),
+        "show --show-signature --format=%s must include signature"
+    );
+
+    // `--json` emits structured signature metadata when `--show-signature` is active.
+    let json_out = run_libra_command_with_env(
+        &["--json", "show", "--show-signature", "HEAD"],
+        &repo,
+        &base_env,
+    );
+    assert_cli_success(&json_out, "show --json --show-signature");
+    let json: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid JSON output");
+    assert_eq!(json["data"]["signature"]["status"], "good");
+    assert_eq!(
+        json["data"]["signature"]["signer"],
+        "C O Mitter <committer@example.com>"
+    );
+
+    // Invalid `log.showSignature=bogus` fails closed with `LBR-CLI-002`.
+    let bad_cfg = run_libra_command_with_env(
+        &["-c", "log.showSignature=bogus", "show", "HEAD"],
+        &repo,
+        &base_env,
+    );
+    assert!(
+        !bad_cfg.status.success(),
+        "invalid log.showSignature must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_cfg.stderr).contains("LBR-CLI-002"),
+        "expected LBR-CLI-002 for bad log.showSignature: {}",
+        String::from_utf8_lossy(&bad_cfg.stderr)
+    );
+
+    // Failing `gpg.program` propagates stderr (`zOMG signing failed!`) and leaves HEAD unchanged.
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+            .trim()
+            .to_string();
+    let fail_out = run_libra_command_with_env(
+        &[
+            "-c",
+            &format!("gpg.program={}", failing_gpg.display()),
+            "commit",
+            "-S",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "should-fail",
+        ],
+        &repo,
+        &base_env,
+    );
+    assert!(
+        !fail_out.status.success(),
+        "failing gpg.program must abort commit"
+    );
+    assert!(
+        String::from_utf8_lossy(&fail_out.stderr).contains("zOMG signing failed!"),
+        "failing gpg.program stderr must be propagated, got: {}",
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout).trim(),
+        head_before,
+        "HEAD must be unchanged after failed signing"
     );
 }

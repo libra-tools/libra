@@ -381,19 +381,140 @@ fn mailinfo_utf8_and_us_ascii_baselines_unchanged() {
     }
 }
 
-/// I672-01 AC19/AC20: Shift_JIS remains rejected with the existing diagnostic.
+/// SAA-02 AC1/AC2: general ICONV/WHATWG charsets decode to UTF-8 across QP,
+/// base64, raw 8-bit bodies, and RFC 2047 headers; truly unknown charsets fail closed.
 #[test]
-fn mailinfo_rejects_shift_jis_charset() {
+fn mailinfo_accepts_general_iconv_charsets_and_rejects_unknown() {
+    // 1. Shift_JIS QP body ("あ" = 0x82 0xA0) + RFC 2047 Shift_JIS Subject.
     let temp = tempdir().expect("tempdir");
-    let mail = latin1_mail("[PATCH] sjis", "plain body")
+    let message = temp.path().join("message");
+    let mail = latin1_mail("=?Shift_JIS?Q?=82=A0?=", "sjis =82=A0 body")
         .replace("charset=ISO-8859-1", "charset=Shift_JIS");
     let out = run_mailinfo(
         temp.path(),
         &["mailinfo", "message", "patch"],
         mail.as_bytes(),
     );
-    assert_failure(&out, "unsupported text charset 'Shift_JIS'");
-    assert_eq!(out.status.code(), Some(129), "Shift_JIS exit code");
+    assert_success(&out);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Subject: あ\n"),
+        "Shift_JIS Subject transcoded: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(&message).expect("read message"),
+        "sjis あ body\n"
+    );
+
+    // 2. GB18030 QP body ("中文" = 0xD6 0xD0 0xCE 0xC4) + RFC 2047 B-encoded Subject.
+    // base64([0xD6, 0xD0, 0xCE, 0xC4]) = "1tDOxA=="
+    let temp = tempdir().expect("tempdir");
+    let message = temp.path().join("message");
+    let mail = latin1_mail("=?GB18030?B?1tDOxA==?=", "gb =D6=D0=CE=C4 body")
+        .replace("charset=ISO-8859-1", "charset=GB18030");
+    let out = run_mailinfo(
+        temp.path(),
+        &["mailinfo", "message", "patch"],
+        mail.as_bytes(),
+    );
+    assert_success(&out);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Subject: 中文\n"),
+        "GB18030 Subject transcoded: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(&message).expect("read message"),
+        "gb 中文 body\n"
+    );
+
+    // 3. windows-1252 (0x80 -> €), ISO-8859-2 (0xB1 -> ą), KOI8-R (0xF0 -> П), EUC-JP (0xA4 0xA2 -> あ).
+    for (charset, qp, expected) in [
+        ("windows-1252", "price =8010", "price €10\n"),
+        ("ISO-8859-2", "pl =B1", "pl ą\n"),
+        ("KOI8-R", "ru =F0", "ru П\n"),
+        ("EUC-JP", "jp =A4=A2", "jp あ\n"),
+    ] {
+        let temp = tempdir().expect("tempdir");
+        let message = temp.path().join("message");
+        let mail = latin1_mail("[PATCH] charset", qp)
+            .replace("charset=ISO-8859-1", &format!("charset={charset}"));
+        let out = run_mailinfo(
+            temp.path(),
+            &["mailinfo", "message", "patch"],
+            mail.as_bytes(),
+        );
+        assert_success(&out);
+        assert_eq!(
+            fs::read_to_string(&message).expect("read message"),
+            expected,
+            "{charset} body decoded"
+        );
+    }
+
+    // 4. Raw 8-bit non-UTF-8 body bytes (ISO-8859-1 and Shift_JIS) without transfer encoding.
+    let temp = tempdir().expect("tempdir");
+    let message = temp.path().join("message");
+    let mut raw_sjis = Vec::new();
+    raw_sjis.extend_from_slice(
+        b"From 0123456789 Mon Sep 17 00:00:00 2001\n\
+From: Alice Example <alice@example.com>\n\
+Date: Tue, 14 Jul 2026 10:00:00 +0800\n\
+Subject: [PATCH] raw 8bit sjis\n\
+Content-Type: text/plain; charset=Shift_JIS\n\
+Content-Transfer-Encoding: 8bit\n\
+\n\
+raw ",
+    );
+    raw_sjis.extend_from_slice(&[0x82, 0xA0]); // あ in Shift_JIS
+    raw_sjis.extend_from_slice(
+        b"\n\n---\n file.txt | 1 +\n 1 file changed, 1 insertion(+)\n\n\
+diff --git a/file.txt b/file.txt\nnew file mode 100644\nindex 0000000..e69de29\n\
+--- /dev/null\n+++ b/file.txt\n@@ -0,0 +1 @@\n+hello\n",
+    );
+    let out = run_mailinfo(temp.path(), &["mailinfo", "message", "patch"], &raw_sjis);
+    assert_success(&out);
+    assert_eq!(
+        fs::read_to_string(&message).expect("read raw 8bit message"),
+        "raw あ\n"
+    );
+
+    // 5. Truly unknown charset stays fail-closed with exit 129.
+    let temp = tempdir().expect("tempdir");
+    let mail = latin1_mail("[PATCH] unknown", "plain body")
+        .replace("charset=ISO-8859-1", "charset=x-unknown-charset");
+    let out = run_mailinfo(
+        temp.path(),
+        &["mailinfo", "message", "patch"],
+        mail.as_bytes(),
+    );
+    assert_failure(&out, "unsupported text charset 'x-unknown-charset'");
+    assert_eq!(out.status.code(), Some(129), "unknown charset exit code");
+}
+
+/// SAA-02 AC3/AC4: NUL in body or Subject fails with Git diagnostics across non-Latin-1 charsets too.
+#[test]
+fn mailinfo_rejects_nul_in_non_latin1_charsets() {
+    let temp = tempdir().expect("tempdir");
+    let body_nul = latin1_mail("[PATCH] sjis nul", "=82=A0=00 tail")
+        .replace("charset=ISO-8859-1", "charset=Shift_JIS");
+    let out = run_mailinfo(
+        temp.path(),
+        &["mailinfo", "message", "patch"],
+        body_nul.as_bytes(),
+    );
+    assert_failure(&out, "a NUL byte in commit log message not allowed");
+    assert_eq!(out.status.code(), Some(129));
+
+    let subj_nul = latin1_mail("=?Shift_JIS?Q?=82=A0=00?=", "plain body")
+        .replace("charset=ISO-8859-1", "charset=Shift_JIS");
+    let out = run_mailinfo(
+        temp.path(),
+        &["mailinfo", "message", "patch"],
+        subj_nul.as_bytes(),
+    );
+    assert_failure(&out, "a NUL byte in 'Subject' is not allowed");
+    assert_eq!(out.status.code(), Some(129));
 }
 
 /// LG-25 (M-INTEROP I4): two-argument `mailinfo <msg> <patch>` matches Git's

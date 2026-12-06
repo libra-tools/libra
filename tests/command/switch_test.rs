@@ -3120,3 +3120,157 @@ fn switch_orphan_recovery_base_dir_has_owner_only_permissions() {
         "completed orphan switch must clean up its run recovery dir"
     );
 }
+
+/// CSR2-11 (#721 / TC-0407): `switch <name>` multi-remote DWIM honors
+/// `advice.checkoutAmbiguousRemoteBranchName`, emitting lowercase `^hint: `
+/// mentioning `switch --track` by default and suppressing all hint lines when
+/// disabled via `-c` or persistent config while keeping `--json` valid.
+#[test]
+fn dwim_ambiguous_remote_advice_config_tc0407() {
+    let root = tempdir().expect("csr2-11 sw root tempdir");
+    let o1_dir = root.path().join("repo_a");
+    let o2_dir = root.path().join("repo_b");
+    let r_dir = root.path().join("repo");
+    for d in [&o1_dir, &o2_dir, &r_dir] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+
+    for (dir, content) in [(&o1_dir, "a\n"), (&o2_dir, "b\n")] {
+        csr_sw_init_git(dir);
+        fs::write(dir.join("base.txt"), "base\n").expect("write base");
+        assert!(csr_sw_run_git(dir, &["add", "base.txt"]).status.success());
+        assert!(
+            csr_sw_run_git(dir, &["commit", "-q", "-m", "base"])
+                .status
+                .success()
+        );
+        assert!(
+            csr_sw_run_git(dir, &["checkout", "-q", "-b", "foo"])
+                .status
+                .success()
+        );
+        fs::write(dir.join("foo.txt"), content).expect("write foo");
+        assert!(csr_sw_run_git(dir, &["add", "foo.txt"]).status.success());
+        assert!(
+            csr_sw_run_git(dir, &["commit", "-q", "-m", "foo"])
+                .status
+                .success()
+        );
+        assert!(
+            csr_sw_run_git(dir, &["checkout", "-q", "main"])
+                .status
+                .success()
+        );
+    }
+
+    init_repo_via_cli(&r_dir);
+    configure_identity_via_cli(&r_dir);
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "repo_a", &o1_dir.to_string_lossy()],
+            &r_dir,
+        ),
+        "remote add repo_a",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "repo_b", &o2_dir.to_string_lossy()],
+            &r_dir,
+        ),
+        "remote add repo_b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "repo_a"], &r_dir),
+        "fetch repo_a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "repo_b"], &r_dir),
+        "fetch repo_b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "main", "repo_a/main"], &r_dir),
+        "checkout -b main repo_a/main",
+    );
+
+    let before = csr_sw_snapshot(&r_dir);
+
+    let out_default = run_libra_command(&["switch", "foo"], &r_dir);
+    assert!(
+        !out_default.status.success(),
+        "default switch foo must fail"
+    );
+    let stderr_default = String::from_utf8_lossy(&out_default.stderr);
+    assert!(stderr_default.contains("'foo' matched multiple (2) remote tracking branches"));
+    assert!(
+        stderr_default
+            .lines()
+            .any(|line| line.starts_with("hint: ") && line.contains("switch --track")),
+        "default switch must emit lowercase hint referencing 'switch --track':\n{stderr_default}"
+    );
+    assert_eq!(csr_sw_snapshot(&r_dir), before);
+
+    let out_disabled = run_libra_command(
+        &[
+            "-c",
+            "advice.checkoutAmbiguousRemoteBranchName=false",
+            "switch",
+            "foo",
+        ],
+        &r_dir,
+    );
+    assert!(!out_disabled.status.success());
+    let stderr_disabled = String::from_utf8_lossy(&out_disabled.stderr);
+    assert!(stderr_disabled.contains("'foo' matched multiple (2) remote tracking branches"));
+    assert!(
+        !stderr_disabled
+            .lines()
+            .any(|line| line.starts_with("hint: ") || line.starts_with("Hint:")),
+        "advice=false must suppress all hint lines:\n{stderr_disabled}"
+    );
+    assert_eq!(csr_sw_snapshot(&r_dir), before);
+
+    let out_json = run_libra_command(&["--json", "switch", "foo"], &r_dir);
+    assert!(!out_json.status.success());
+    assert!(out_json.stdout.is_empty());
+    let json_stderr = String::from_utf8_lossy(&out_json.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(json_stderr.trim())
+        .unwrap_or_else(|e| panic!("expected valid JSON on stderr:\n{json_stderr}\nerr={e}"));
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error_code"], "LBR-CONFLICT-002");
+}
+
+/// CSR2-12 (#723 / AC1): same-commit `switch <other>` preserves staged and
+/// unstaged changes identically to Git 2.56.0.
+#[test]
+fn switch_same_commit_preserves_staged_and_unstaged() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["branch", "other"], p), "branch other");
+
+    fs::write(p.join("tracked.txt"), "unstaged-edit\n").expect("dirty tracked.txt");
+    fs::write(p.join("staged.txt"), "staged-new\n").expect("write staged.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "staged.txt"], p),
+        "stage staged.txt",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "other"], p),
+        "same-commit switch other must preserve staged & unstaged edits",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], p).stdout).trim(),
+        "other"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("tracked.txt")).expect("read tracked.txt"),
+        "unstaged-edit\n"
+    );
+    let st = String::from_utf8_lossy(&run_libra_command(&["status", "--porcelain"], p).stdout)
+        .into_owned();
+    assert!(st.contains("A  staged.txt"), "staged.txt lost:\n{st}");
+    assert!(
+        st.contains(" M tracked.txt"),
+        "tracked.txt edit lost:\n{st}"
+    );
+}

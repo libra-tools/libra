@@ -2106,30 +2106,80 @@ fn am_accepts_latin1_subject() {
     assert_eq!(subject, "café", "AC8 latin1 Subject transcoded");
 }
 
-/// I672-01 AC9/AC10 + AC13/AC14: NUL in the decoded body or Subject is rejected.
+/// I672-01 / SAA-02 AC3/AC4/AC5/AC6 (t4254#3 TC-0119 & t4254#4 TC-0120):
+/// NUL in the decoded body or Subject is rejected with Git's diagnostic AND
+/// leaves an active `am` session so follow-up `libra am --abort` exits 0 and
+/// cleans up the session.
 #[test]
 fn am_rejects_nul_body_and_subject() {
-    // Body NUL.
+    // Body NUL (t4254#3 / TC-0119).
     let fixture = CliFixture::new();
     fixture.init_repo();
-    fixture.commit_file("base.txt", "base\n", "base");
+    let base = fixture.commit_file("base.txt", "base\n", "base");
     let out = apply_latin1_patch(
         &fixture,
         &latin1_patch("[PATCH] nul body", "caf=E9=00 body", "ISO-8859-1"),
     );
     assert_failure(&out, "a NUL byte in commit log message not allowed");
     assert_eq!(out.status.code(), Some(129), "AC9 exit code");
+    let abort = fixture.run(&fixture.repo, &["am", "--abort"]);
+    assert_success(&["am", "--abort"], &abort);
+    assert_eq!(fixture.rev_parse("HEAD"), base);
+    assert_no_am_state(&fixture);
 
-    // Subject NUL.
+    // Subject NUL (t4254#4 / TC-0120).
     let fixture = CliFixture::new();
     fixture.init_repo();
-    fixture.commit_file("base.txt", "base\n", "base");
+    let base = fixture.commit_file("base.txt", "base\n", "base");
     let out = apply_latin1_patch(
         &fixture,
         &latin1_patch("=?ISO-8859-1?Q?caf=E9=00?=", "plain body", "ISO-8859-1"),
     );
     assert_failure(&out, "a NUL byte in 'Subject' is not allowed");
     assert_eq!(out.status.code(), Some(129), "AC13 exit code");
+    // `--continue` while stopped on NUL still refuses with the NUL diagnostic.
+    let cont = fixture.run(&fixture.repo, &["am", "--continue"]);
+    assert_failure(&cont, "a NUL byte in 'Subject' is not allowed");
+    let abort = fixture.run(&fixture.repo, &["am", "--abort"]);
+    assert_success(&["am", "--abort"], &abort);
+    assert_eq!(fixture.rev_parse("HEAD"), base);
+    assert_no_am_state(&fixture);
+
+    // Non-Latin-1 charset (Shift_JIS) body NUL + multi-mail `--skip` recovery.
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("base.txt", "base\n", "base");
+    let bad_patch = fixture.root.join("0001-bad.patch");
+    let good_patch = fixture.root.join("0002-good.patch");
+    fs::write(
+        &bad_patch,
+        latin1_patch("[PATCH] sjis nul", "=82=A0=00 body", "Shift_JIS"),
+    )
+    .expect("write bad patch");
+    fs::write(
+        &good_patch,
+        latin1_patch("[PATCH] follow up", "clean body", "UTF-8"),
+    )
+    .expect("write good patch");
+    let out = fixture.run(
+        &fixture.repo,
+        &[
+            "am",
+            bad_patch.to_str().expect("bad path"),
+            good_patch.to_str().expect("good path"),
+        ],
+    );
+    assert_failure(&out, "a NUL byte in commit log message not allowed");
+    assert_eq!(out.status.code(), Some(129));
+    // Skipping the NUL mail applies the second mail cleanly and clears the session.
+    let skip = fixture.run(&fixture.repo, &["am", "--skip"]);
+    assert_success(&["am", "--skip"], &skip);
+    assert_ne!(fixture.rev_parse("HEAD"), base);
+    assert_eq!(
+        stdout_trim(&fixture.success(&fixture.repo, &["log", "-1", "--pretty=%s"])),
+        "follow up"
+    );
+    assert_no_am_state(&fixture);
 }
 
 /// I672-01 AC16/AC18: UTF-8 and us-ascii baselines keep their committed message.
@@ -2154,18 +2204,93 @@ fn am_utf8_and_us_ascii_baselines_unchanged() {
     }
 }
 
-/// I672-01 AC21/AC22: am still rejects Shift_JIS with the existing diagnostic.
+/// SAA-02 AC1/AC2: `am` decodes general ICONV/WHATWG charsets (`Shift_JIS`,
+/// `GB18030`, `windows-1252`, raw 8-bit bodies) and rejects truly unknown charsets.
 #[test]
-fn am_rejects_shift_jis_charset() {
+fn am_accepts_general_iconv_charsets_and_rejects_unknown() {
+    // 1. Shift_JIS QP body + RFC 2047 Subject.
     let fixture = CliFixture::new();
     fixture.init_repo();
     fixture.commit_file("base.txt", "base\n", "base");
     let out = apply_latin1_patch(
         &fixture,
-        &latin1_patch("[PATCH] sjis", "plain body", "Shift_JIS"),
+        &latin1_patch("=?Shift_JIS?Q?=82=A0?=", "sjis =82=A0 body", "Shift_JIS"),
     );
-    assert_failure(&out, "unsupported text charset 'Shift_JIS'");
-    assert_eq!(out.status.code(), Some(129), "Shift_JIS exit code");
+    assert_success(&["am"], &out);
+    let raw = String::from_utf8(
+        fixture
+            .success(&fixture.repo, &["cat-file", "-p", "HEAD"])
+            .stdout,
+    )
+    .expect("utf8 commit");
+    assert!(
+        raw.contains("あ\n\nsjis あ body"),
+        "Shift_JIS commit: {raw}"
+    );
+
+    // 2. GB18030 QP body + RFC 2047 Subject.
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("base.txt", "base\n", "base");
+    let out = apply_latin1_patch(
+        &fixture,
+        &latin1_patch("=?GB18030?B?1tDOxA==?=", "gb =D6=D0=CE=C4", "GB18030"),
+    );
+    assert_success(&["am"], &out);
+    let raw = String::from_utf8(
+        fixture
+            .success(&fixture.repo, &["cat-file", "-p", "HEAD"])
+            .stdout,
+    )
+    .expect("utf8 commit");
+    assert!(raw.contains("中文\n\ngb 中文"), "GB18030 commit: {raw}");
+
+    // 3. Raw 8-bit ISO-8859-1 body bytes (non-UTF-8 file on disk).
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("base.txt", "base\n", "base");
+    let mut raw_latin1 = Vec::new();
+    raw_latin1.extend_from_slice(
+        b"From 0123456789 Mon Sep 17 00:00:00 2001\n\
+From: Alice Example <alice@example.com>\n\
+Date: Tue, 14 Jul 2026 10:00:00 +0800\n\
+Subject: [PATCH] raw 8bit latin1\n\
+Content-Type: text/plain; charset=ISO-8859-1\n\
+Content-Transfer-Encoding: 8bit\n\
+\n\
+caf",
+    );
+    raw_latin1.push(0xE9); // é in ISO-8859-1
+    raw_latin1.extend_from_slice(
+        b" raw\n\n---\n latin1.txt | 1 +\n 1 file changed, 1 insertion(+)\n\n\
+diff --git a/latin1.txt b/latin1.txt\nnew file mode 100644\nindex 0000000..e69de29\n\
+--- /dev/null\n+++ b/latin1.txt\n@@ -0,0 +1 @@\n+hello\n",
+    );
+    let patch_path = fixture.root.join("raw-latin1.patch");
+    fs::write(&patch_path, &raw_latin1).expect("write raw 8bit patch");
+    let out = fixture.run(&fixture.repo, &["am", patch_path.to_str().expect("utf8")]);
+    assert_success(&["am"], &out);
+    let raw = String::from_utf8(
+        fixture
+            .success(&fixture.repo, &["cat-file", "-p", "HEAD"])
+            .stdout,
+    )
+    .expect("utf8 commit");
+    assert!(
+        raw.contains("café raw"),
+        "raw 8bit ISO-8859-1 commit: {raw}"
+    );
+
+    // 4. Truly unknown charset stays fail-closed with exit 129.
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("base.txt", "base\n", "base");
+    let out = apply_latin1_patch(
+        &fixture,
+        &latin1_patch("[PATCH] unknown", "plain body", "x-unknown-charset"),
+    );
+    assert_failure(&out, "unsupported text charset 'x-unknown-charset'");
+    assert_eq!(out.status.code(), Some(129), "unknown charset exit code");
 }
 
 // ---------------------------------------------------------------------------

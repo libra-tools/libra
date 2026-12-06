@@ -356,3 +356,9 @@ Git 的 `checkout` 被过度重载：它切换分支、恢复文件、detach HEA
 ## 同名 unborn orphan 边界
 
 switch --orphan 拒绝当前已检出的 unborn 分支，返回 `LBR-CONFLICT-002`（退出码 128）且不修改 `refs/heads`。如需重建当前已检出的同名 unborn 分支，请使用 `libra checkout [--force] --orphan <same>`。
+
+
+## Wave AC 补充说明（`CFP-05`、`CSR2-11`）
+
+- 远端跟踪分支 DWIM 歧义遵循 `advice.checkoutAmbiguousRemoteBranchName`（默认输出 `hint:` 提示；`CFP-05`）。
+- 同提交 `switch`、`switch -c`/`-C` 与 `switch --detach` 保留暂存与未暂存的本地改动（`CSR2-11`）。

@@ -22,7 +22,7 @@ use fixtures::{
 #[test]
 fn combined_registry_keeps_both_original_migrations_and_adds_a_forward_barrier() {
     let migrations = builtin_migrations();
-    assert_eq!(migrations.len(), 79);
+    assert_eq!(migrations.len(), 80);
     let tail: Vec<_> = migrations
         .iter()
         .filter(|migration| migration.version >= OPERATION_V2)
@@ -56,6 +56,7 @@ fn combined_registry_keeps_both_original_migrations_and_adds_a_forward_barrier()
             (2026120201, "agent_mcp_store"),
             (2026120301, "symbolic_reference_canonical"),
             (2026120302, "symbolic_reference_triggers"),
+            (2026120601, "pseudo_reference"),
         ]
     );
     let commit = migrations
@@ -68,7 +69,7 @@ fn combined_registry_keeps_both_original_migrations_and_adds_a_forward_barrier()
         .find(|migration| migration.version == 2026120102)
         .expect("namespace_reference migration");
     assert!(ns.down.is_none(), "I1048-05 stays forward-only");
-    assert_eq!(migrations.last().unwrap().version, 2026120302);
+    assert_eq!(migrations.last().unwrap().version, 2026120601);
     assert!(migrations.last().unwrap().down.is_some());
 }
 
@@ -116,6 +117,7 @@ async fn change_identity_prefix_index_repair_replays_after_old_receipt() {
             2026120201,
             2026120301,
             2026120302,
+            2026120601,
         ]
     );
 
@@ -170,7 +172,7 @@ async fn config_branch_ordinary_open_catches_up_operations_without_rewriting_rec
     assert_eq!(rows(&conn, "config").await, config);
     assert_eq!(rows(&conn, "config_kv").await, modern);
     let after = receipts(&conn).await;
-    assert_eq!(after.len(), 79);
+    assert_eq!(after.len(), 80);
     for (version, name) in [
         (OPERATION_V2, "operation_v2"),
         (CONVERGENCE, "operation_v2_branch_convergence"),
@@ -196,6 +198,7 @@ async fn config_branch_ordinary_open_catches_up_operations_without_rewriting_rec
         (2026120201, "agent_mcp_store"),
         (2026120301, "symbolic_reference_canonical"),
         (2026120302, "symbolic_reference_triggers"),
+        (2026120601, "pseudo_reference"),
     ] {
         assert_eq!(after.iter().find(|row| row.0 == version).unwrap().1, name);
     }
@@ -205,7 +208,7 @@ async fn config_branch_ordinary_open_catches_up_operations_without_rewriting_rec
             "changed original receipt {receipt:?}"
         );
     }
-    assert_eq!(after.last().unwrap().0, 2026120302);
+    assert_eq!(after.last().unwrap().0, 2026120601);
     let unchanged = snapshot(&conn).await;
     conn.close().await.unwrap();
     let reopened = db::establish_connection(path.to_str().unwrap())
@@ -267,6 +270,7 @@ async fn operation_v2_branch_keeps_modern_rows_without_recopying() {
             2026120201,
             2026120301,
             2026120302,
+            2026120601,
         ]
     );
     assert_eq!(operation_rows_without_boundary_columns(&conn).await, modern);
@@ -394,7 +398,8 @@ async fn concurrent_config_branch_upgraders_claim_the_copy_and_barrier_once() {
             2026120201,
             2026120301,
             2026120302,
+            2026120601,
         ]
     );
-    assert_eq!(receipts(&left).await.len(), 79);
+    assert_eq!(receipts(&left).await.len(), 80);
 }

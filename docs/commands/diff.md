@@ -500,7 +500,7 @@ Allowing `--new` without `--old` would create an ambiguous comparison (new compa
 | Numeric stats | `--numstat` | `--numstat` | `--stat` (combined) |
 | Stat summary | `--stat` (`Bin`, `Unmerged`, `--stat-count=<N>`, `--stat-name-width=<N>`) | `--stat`, `--stat-count`, `--stat-name-width` | `--stat` |
 | Short stat | `--shortstat` (Git zero-count rules; composes with `--dirstat`) | `--shortstat` | N/A |
-| Directory stat | `-X[<param>,...]` / `--dirstat[=<param>,...]` (`changes`/`lines`/`files`, `noncumulative` roll-up, `cumulative`) | `-X` / `--dirstat` | N/A |
+| Directory stat | `-X[<param>,...]` / `--dirstat[=<param>,...]` / `--dirstat-by-file[=<param>,...]` / `--cumulative` (repeated flags accumulate left-to-right across `changes`/`lines`/`files`, `noncumulative`/`cumulative`, `-M`, and `-C -C`) | `-X` / `--dirstat` / `--dirstat-by-file` / `--cumulative` | N/A |
 | Summary | `--summary` | `--summary` | `--summary` |
 | Raw metadata | `--raw` (`-z` supported) | `--raw` (`-z` supported) | N/A |
 | Change filter | `--diff-filter=<FILTER>` | `--diff-filter=<FILTER>` | N/A |
@@ -512,7 +512,7 @@ Allowing `--new` without `--old` would create an ambiguous comparison (new compa
 | Suppress patch | `-s` / `--no-patch` | `-s` / `--no-patch` | N/A |
 | Exit code | `--exit-code` | `--exit-code` | N/A |
 | NUL-terminated output | `-z` / `--null` (raw/name/numstat) | `-z` | N/A |
-| Whitespace check | `--check` (trailing-ws / space-before-tab / conflict markers / blank-at-eof) | `--check` | N/A |
+| Whitespace check | `--check` & `--ws-error-highlight` (`trailing-space`, `space-before-tab`, `indent-with-non-tab`, `tab-in-indent`, `incomplete-line`/`-incomplete-line` emitting `<path>:<line>: no newline at the end of file.`, `cr-at-eol`, `blank-at-eof`, conflict markers; `tab-in-indent` + `indent-with-non-tab` conflict exits 128) | `--check` / `core.whitespace` | N/A |
 | Reverse diff | `-R` / `--reverse` | `-R` | N/A |
 | Treat as text | `-a` / `--text` (force content diff of binary files) | `-a` / `--text` | N/A |
 | Word diff | `--word-diff[=<mode>]` / `--word-diff-regex=<regex>` / `--color-words[=<regex>]` (Rust regex dialect) | `--word-diff` / `--word-diff-regex` / `--color-words` | N/A |
@@ -533,7 +533,7 @@ Allowing `--new` without `--old` would create an ambiguous comparison (new compa
 | Output ordering | `-O <orderfile>`, `--rotate-to=<file>`, `--skip-to=<file>` (`diff.orderFile` not yet implemented; missing rotate/skip target returns `LBR-CLI-002`) | `-O <orderfile>`, `diff.orderFile`, `--rotate-to=<file>`, `--skip-to=<file>` | N/A |
 | Moved-line color | `--color-moved[=<mode>]` / `--no-color-moved` (`plain` semantics; block modes approximated) | `--color-moved[=<mode>]` | N/A |
 | Textconv | `--textconv` / `--no-textconv` (on by default; Git/Libra attributes `diff=<driver>` + `diff.<driver>.textconv`) | `--textconv` / `--no-textconv` | N/A |
-| Copy detection | Not supported | `-C` / `--find-copies` | N/A |
+| Copy detection | `-C[<n>]` / `--find-copies[=<n>]`, `-C -C` / `--find-copies-harder`, and `diff.renames=copies\|copy` (`-l <n>` / `diff.renameLimit` degrades `-C -C` to modified sources or skips exhaustive detection with Git warnings); Git C-style path quoting honors `core.quotePath` (default `true`) | `-C` / `--find-copies` / `--find-copies-harder` | N/A |
 | Three-dot diff | `<A>...<B>` (from merge base) | `<A>...<B>` (merge base) | N/A |
 
 ## Error Handling

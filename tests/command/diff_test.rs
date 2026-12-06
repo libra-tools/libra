@@ -13544,8 +13544,8 @@ fn dirstat_cumulative_and_by_file_t4047_and_no_patch_matrix() {
 }
 
 /// DFP-17 (#847; `t4047-diff-dirstat.sh#7/#11/#15`): verify attached `-X<param>`
-/// forms (`-Xchanges,noncumulative,3`, `-X0`, `-X0,cumulative`) for plain and `-M`
-/// invocations against Git byte-for-byte. (The `-C -C` sub-cases await DFP-09.)
+/// forms (`-Xchanges,noncumulative,3`, `-X0`, `-X0,cumulative`) for plain, `-M`,
+/// and `-C -C` invocations against Git byte-for-byte.
 #[test]
 fn dirstat_short_x_attached_params_with_renames_t4047() {
     let (libra_repo, git_repo) = setup_t4047_dirstat_repos();
@@ -13563,9 +13563,23 @@ fn dirstat_short_x_attached_params_with_renames_t4047() {
             "AC1 t4047#7 -Xchanges,noncumulative,3 -M",
             &["diff", "-Xchanges,noncumulative,3", "-M", "HEAD^..HEAD"],
         ),
+        (
+            "AC1 t4047#7 -Xchanges,noncumulative,3 -C -C",
+            &[
+                "diff",
+                "-Xchanges,noncumulative,3",
+                "-C",
+                "-C",
+                "HEAD^..HEAD",
+            ],
+        ),
         // AC2 (TC-1221 / t4047#11)
         ("AC2 t4047#11 -X0", &["diff", "-X0", "HEAD^..HEAD"]),
         ("AC2 t4047#11 -X0 -M", &["diff", "-X0", "-M", "HEAD^..HEAD"]),
+        (
+            "AC2 t4047#11 -X0 -C -C",
+            &["diff", "-X0", "-C", "-C", "HEAD^..HEAD"],
+        ),
         // AC3 (TC-1224 / t4047#15)
         (
             "AC3 t4047#15 -X0,cumulative",
@@ -13574,6 +13588,10 @@ fn dirstat_short_x_attached_params_with_renames_t4047() {
         (
             "AC3 t4047#15 -X0,cumulative -M",
             &["diff", "-X0,cumulative", "-M", "HEAD^..HEAD"],
+        ),
+        (
+            "AC3 t4047#15 -X0,cumulative -C -C",
+            &["diff", "-X0,cumulative", "-C", "-C", "HEAD^..HEAD"],
         ),
     ];
 
@@ -13591,4 +13609,882 @@ fn dirstat_short_x_attached_params_with_renames_t4047() {
     }
 
     assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+}
+
+/// DFP-16 (#846; `t4047-diff-dirstat.sh#4/#5/#6/#8/#10/#14/#21/#22`) and
+/// DFP-09 (#813; `t4047#2/#18/#19/#25/#27/#29/#32/#33/#34/#36`):
+/// verify repeated `--dirstat` left-to-right accumulation and full `--dirstat` /
+/// `--dirstat-by-file` / `--numstat` parity with plain, `-M`, and `-C -C`.
+#[test]
+fn dirstat_repeated_flags_and_copy_detection_t4047() {
+    let (libra_repo, git_repo) = setup_t4047_dirstat_repos();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    let snap = diff_p5_readonly_snapshot(lp);
+
+    // Every DFP-16 case across plain, `-M`, and `-C -C`.
+    let dfp16_prefixes: &[(&str, &[&str])] = &[
+        ("t4047#4 --dirstat", &["--dirstat"]),
+        ("t4047#5 -X", &["-X"]),
+        (
+            "t4047#6 --dirstat=changes,noncumulative,3",
+            &["--dirstat=changes,noncumulative,3"],
+        ),
+        (
+            "t4047#8 repeated --dirstat left-to-right",
+            &[
+                "--dirstat=files",
+                "--dirstat=10",
+                "--dirstat=cumulative",
+                "--dirstat=changes",
+                "--dirstat=noncumulative",
+                "-X3",
+            ],
+        ),
+        ("t4047#10 --dirstat=0", &["--dirstat=0"]),
+        (
+            "t4047#14 --dirstat=0,cumulative",
+            &["--dirstat=0,cumulative"],
+        ),
+        ("t4047#21 --dirstat-by-file=10", &["--dirstat-by-file=10"]),
+        ("t4047#22 --dirstat=files,10", &["--dirstat=files,10"]),
+    ];
+
+    let modes: &[(&str, &[&str])] = &[("plain", &[]), ("-M", &["-M"]), ("-C -C", &["-C", "-C"])];
+
+    for &(base_label, flag_args) in dfp16_prefixes {
+        for &(mode_label, mode_args) in modes {
+            let mut argv = vec!["diff"];
+            argv.extend_from_slice(flag_args);
+            argv.extend_from_slice(mode_args);
+            argv.push("HEAD^..HEAD");
+            let label = format!("DFP-16 {base_label} ({mode_label})");
+            let l_out = diff_p5_run_clean_env(&argv, lp);
+            let g_out = diff_p6_git(gp, &argv);
+            assert_cli_success(&l_out, &label);
+            assert!(g_out.status.success(), "{label} git failed");
+            assert!(
+                l_out.stderr.is_empty(),
+                "{label} libra stderr non-empty: {}",
+                String::from_utf8_lossy(&l_out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&l_out.stdout),
+                String::from_utf8_lossy(&g_out.stdout),
+                "{label} must match Git byte-for-byte"
+            );
+        }
+    }
+
+    // DFP-09 Comments #1 & #4-#12 (`t4047#2/#18/#19/#25/#27/#29/#32/#33/#34/#36`)
+    // with bare `-C -C HEAD^..HEAD` and `--find-copies-harder`.
+    let dfp09_t4047_cases: &[(&str, &[&str])] = &[
+        (
+            "t4047#2 --numstat -C -C",
+            &["diff", "--numstat", "-C", "-C", "HEAD^..HEAD"],
+        ),
+        (
+            "t4047#2 --numstat --find-copies-harder",
+            &["diff", "--numstat", "--find-copies-harder", "HEAD^..HEAD"],
+        ),
+        (
+            "t4047#18 --dirstat=lines,0 -C -C",
+            &["diff", "--dirstat=lines,0", "-C", "-C", "HEAD^..HEAD"],
+        ),
+        (
+            "t4047#19 --dirstat=lines,0,cumulative -C -C",
+            &[
+                "diff",
+                "--dirstat=lines,0,cumulative",
+                "-C",
+                "-C",
+                "HEAD^..HEAD",
+            ],
+        ),
+        (
+            "t4047#25 --dirstat=files,cumulative -C -C",
+            &[
+                "diff",
+                "--dirstat=files,cumulative",
+                "-C",
+                "-C",
+                "HEAD^..HEAD",
+            ],
+        ),
+        (
+            "t4047#27 --dirstat-by-file=0 -C -C",
+            &["diff", "--dirstat-by-file=0", "-C", "-C", "HEAD^..HEAD"],
+        ),
+        (
+            "t4047#29 --dirstat=files,0 -C -C",
+            &["diff", "--dirstat=files,0", "-C", "-C", "HEAD^..HEAD"],
+        ),
+        (
+            "t4047#32 --dirstat-by-file=0,cumulative -C -C",
+            &[
+                "diff",
+                "--dirstat-by-file=0,cumulative",
+                "-C",
+                "-C",
+                "HEAD^..HEAD",
+            ],
+        ),
+        (
+            "t4047#33 --dirstat=files,0,cumulative -C -C",
+            &[
+                "diff",
+                "--dirstat=files,0,cumulative",
+                "-C",
+                "-C",
+                "HEAD^..HEAD",
+            ],
+        ),
+        (
+            "t4047#34 --dirstat-by-file -C -C",
+            &["diff", "--dirstat-by-file", "-C", "-C", "HEAD^..HEAD"],
+        ),
+        (
+            "t4047#36 --dirstat=files -C -C",
+            &["diff", "--dirstat=files", "-C", "-C", "HEAD^..HEAD"],
+        ),
+        (
+            "t4047 --dirstat=lines -C -C",
+            &["diff", "--dirstat=lines", "-C", "-C", "HEAD^..HEAD"],
+        ),
+        (
+            "t4047 --dirstat=lines,cumulative -C -C",
+            &[
+                "diff",
+                "--dirstat=lines,cumulative",
+                "-C",
+                "-C",
+                "HEAD^..HEAD",
+            ],
+        ),
+    ];
+
+    for &(label, argv) in dfp09_t4047_cases {
+        let l_out = diff_p5_run_clean_env(argv, lp);
+        let g_out = diff_p6_git(gp, argv);
+        assert_cli_success(&l_out, label);
+        assert!(g_out.status.success(), "{label} git failed");
+        assert!(
+            l_out.stderr.is_empty(),
+            "{label} libra stderr non-empty: {}",
+            String::from_utf8_lossy(&l_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "DFP-09 {label} must match Git byte-for-byte"
+        );
+    }
+
+    assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+}
+
+/// DFP-09 (#813): verify `-C` (modified sources), `-C -C` / `--find-copies-harder`
+/// (unmodified sources), `-C<n>` threshold, `diff.renames=copies`, `-C`/`-M`/
+/// `--no-renames` precedence, invalid `-C` score rejection, AND `t4016-diff-quote.sh`
+/// #3/#4/#5 Git C-style path quoting (`core.quotePath` default `true` and `false`).
+#[test]
+fn diff_copy_detection_and_quote_path_t4016() {
+    // Part 1: Copy detection matrix (`-C`, `-C -C`, `--find-copies-harder`, `-C95%`,
+    // `diff.renames=copies`, `--stat`, `--summary`, `--raw`, `--name-status`, patch).
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        for root in [lp, gp] {
+            fs::write(
+                root.join("a.txt"),
+                "alpha 1\nalpha 2\nalpha 3\nalpha 4\nalpha 5\n",
+            )
+            .expect("write a.txt");
+            fs::write(
+                root.join("b.txt"),
+                "beta 1\nbeta 2\nbeta 3\nbeta 4\nbeta 5\n",
+            )
+            .expect("write b.txt");
+            fs::write(
+                root.join("c.txt"),
+                "gamma 1\ngamma 2\ngamma 3\ngamma 4\ngamma 5\n",
+            )
+            .expect("write c.txt");
+        }
+        diff_p7_commit_pair(lp, gp, "init");
+
+        for root in [lp, gp] {
+            // Exact copy of modified a.txt -> a_copy.txt
+            fs::copy(root.join("a.txt"), root.join("a_copy.txt")).expect("copy a");
+            fs::write(
+                root.join("a.txt"),
+                "alpha 1\nalpha 2\nalpha 3\nalpha 4\nalpha 5\nMODIFIED\n",
+            )
+            .expect("mod a");
+            // Exact and inexact copies of unmodified b.txt
+            fs::copy(root.join("b.txt"), root.join("b_copy.txt")).expect("copy b");
+            fs::write(
+                root.join("b_copy2.txt"),
+                "beta 1\nbeta 2\nbeta 3\nbeta 4\nbeta 5_chg\n",
+            )
+            .expect("copy b2");
+            // Deleted c.txt renamed to c_ren.txt
+            fs::copy(root.join("c.txt"), root.join("c_ren.txt")).expect("ren c");
+            fs::remove_file(root.join("c.txt")).expect("rm c");
+        }
+        assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add");
+        assert!(diff_p6_git(gp, &["add", "-A"]).status.success());
+
+        let snap = diff_p5_readonly_snapshot(lp);
+        let copy_cases: &[(&str, &[&str])] = &[
+            (
+                "-C --cached --name-status",
+                &["diff", "-C", "--cached", "--name-status"],
+            ),
+            (
+                "-C -C --cached --name-status",
+                &["diff", "-C", "-C", "--cached", "--name-status"],
+            ),
+            (
+                "--find-copies-harder --cached --name-status",
+                &["diff", "--find-copies-harder", "--cached", "--name-status"],
+            ),
+            (
+                "-C95% -C95% --cached --name-status",
+                &["diff", "-C95%", "-C95%", "--cached", "--name-status"],
+            ),
+            (
+                "-C --no-renames --cached --name-status",
+                &["diff", "-C", "--no-renames", "--cached", "--name-status"],
+            ),
+            (
+                "--no-renames -C --cached --name-status",
+                &["diff", "--no-renames", "-C", "--cached", "--name-status"],
+            ),
+            (
+                "-C -M --cached --name-status",
+                &["diff", "-C", "-M", "--cached", "--name-status"],
+            ),
+            (
+                "-M -C --cached --name-status",
+                &["diff", "-M", "-C", "--cached", "--name-status"],
+            ),
+            (
+                "-C -C --cached --stat --summary",
+                &["diff", "-C", "-C", "--cached", "--stat", "--summary"],
+            ),
+            (
+                "-C -C --cached --raw",
+                &["diff", "-C", "-C", "--cached", "--raw"],
+            ),
+            ("-C -C --cached patch", &["diff", "-C", "-C", "--cached"]),
+            (
+                "-c diff.renames=copies --cached --name-status",
+                &[
+                    "-c",
+                    "diff.renames=copies",
+                    "diff",
+                    "--cached",
+                    "--name-status",
+                ],
+            ),
+        ];
+
+        for &(label, argv) in copy_cases {
+            let l_out = diff_p5_run_clean_env(argv, lp);
+            let g_out = diff_p6_git(gp, argv);
+            assert_cli_success(&l_out, label);
+            assert!(g_out.status.success(), "{label} git failed");
+            assert!(l_out.stderr.is_empty(), "{label} stderr non-empty");
+            assert_eq!(
+                String::from_utf8_lossy(&l_out.stdout),
+                String::from_utf8_lossy(&g_out.stdout),
+                "DFP-09 copy {label} must match Git byte-for-byte"
+            );
+        }
+
+        // Invalid `-C` score must fail with exit 129 (`LBR-CLI-002`).
+        let bad = diff_p5_run_clean_env(&["diff", "-Cabc", "--cached"], lp);
+        assert_eq!(bad.status.code(), Some(129));
+        assert!(bad.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&bad.stderr).contains("find-copies"),
+            "invalid -C score stderr: {}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+
+    // Part 2: `t4016-diff-quote.sh` #3/#4/#5 C-style path quoting (HT, LF, UTF-8).
+    #[cfg(unix)]
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        let p0 = "pathname";
+        let p1 = "pathname\twith HT";
+        let p2 = "pathname\nwith LF";
+        let p3 = "pathname\twith HT and\nLF";
+        for root in [lp, gp] {
+            for ext in ["0", "1", "2", "3"] {
+                fs::write(
+                    root.join(format!("{p0}.{ext}")),
+                    format!("hello world {ext}\nline2\nline3\n"),
+                )
+                .expect("write seed");
+            }
+            fs::create_dir_all(root.join("dir")).expect("mkdir dir");
+            fs::write(root.join("dir/old_sub"), "renamed\nline2\n").expect("write old_sub");
+        }
+        diff_p7_commit_pair(lp, gp, "init");
+
+        for root in [lp, gp] {
+            fs::rename(root.join(format!("{p0}.0")), root.join(format!("{p1}.0"))).expect("mv 0");
+            fs::rename(root.join(format!("{p0}.1")), root.join(format!("{p2}.1"))).expect("mv 1");
+            fs::rename(root.join(format!("{p0}.2")), root.join(format!("{p3}.2"))).expect("mv 2");
+            fs::write(
+                root.join(format!("{p0}.3")),
+                "hello world 3\nline2\nline3\nextra\n",
+            )
+            .expect("mod 3");
+            fs::rename(root.join("dir/old_sub"), root.join("dir/new\tsub")).expect("mv sub");
+            fs::write(root.join("dir/sub\tfile"), "subfile\n").expect("write subfile");
+            fs::write(root.join("café.txt"), "utf8\n").expect("write utf8");
+        }
+        assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add");
+        assert!(diff_p6_git(gp, &["add", "-A"]).status.success());
+
+        let snap = diff_p5_readonly_snapshot(lp);
+        let quote_cases: &[(&str, &[&str])] = &[
+            (
+                "t4016#3 --summary -M HEAD",
+                &["diff", "--summary", "-M", "HEAD"],
+            ),
+            (
+                "t4016#4 --numstat -M HEAD",
+                &["diff", "--numstat", "-M", "HEAD"],
+            ),
+            ("t4016#5 --stat -M HEAD", &["diff", "--stat", "-M", "HEAD"]),
+            ("t4016 --raw -M HEAD", &["diff", "--raw", "-M", "HEAD"]),
+            (
+                "t4016 --name-only -M HEAD",
+                &["diff", "--name-only", "-M", "HEAD"],
+            ),
+            (
+                "t4016 --name-status -M HEAD",
+                &["diff", "--name-status", "-M", "HEAD"],
+            ),
+            ("t4016 patch -M HEAD", &["diff", "-M", "HEAD"]),
+            (
+                "t4016 -z --name-only -M HEAD (unquoted)",
+                &["diff", "-z", "--name-only", "-M", "HEAD"],
+            ),
+            (
+                "t4016 -z --name-status -M HEAD (unquoted)",
+                &["diff", "-z", "--name-status", "-M", "HEAD"],
+            ),
+            (
+                "t4016 -z --numstat -M HEAD (unquoted)",
+                &["diff", "-z", "--numstat", "-M", "HEAD"],
+            ),
+            (
+                "core.quotePath=false --name-only -M HEAD",
+                &[
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "--name-only",
+                    "-M",
+                    "HEAD",
+                ],
+            ),
+            (
+                "core.quotePath=false --stat -M HEAD",
+                &["-c", "core.quotePath=false", "diff", "--stat", "-M", "HEAD"],
+            ),
+            (
+                "core.quotePath=false --summary -M HEAD",
+                &[
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "--summary",
+                    "-M",
+                    "HEAD",
+                ],
+            ),
+        ];
+
+        for &(label, argv) in quote_cases {
+            let l_out = diff_p5_run_clean_env(argv, lp);
+            let g_out = diff_p6_git(gp, argv);
+            assert_cli_success(&l_out, label);
+            assert!(g_out.status.success(), "{label} git failed");
+            assert!(l_out.stderr.is_empty(), "{label} stderr non-empty");
+            assert_eq!(
+                l_out.stdout,
+                g_out.stdout,
+                "DFP-09 quote {label} must match Git byte-for-byte:\nlibra:\n{}\ngit:\n{}",
+                String::from_utf8_lossy(&l_out.stdout),
+                String::from_utf8_lossy(&g_out.stdout),
+            );
+        }
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+}
+
+/// DFP-12 (#827; `t4001-diff-rename.sh#15` / TC-1150): verify `-l <n>` rename/copy
+/// limit enforcement and Git-compatible stderr warnings in `-C -C` copy detection
+/// (exact copies always preserved; degradation to modified sources vs full skip;
+/// `-l 0` / `-l -1` unlimited; invalid `-l abc` rejected exit 129).
+#[test]
+fn diff_copy_detection_rename_limit_t4001() {
+    let (libra_repo, git_repo) = diff_p6_init_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    for root in [lp, gp] {
+        for i in 1..=5 {
+            fs::write(
+                root.join(format!("path{i}")),
+                format!("common header {i}\nline two {i}\nline three {i}\nline four {i}\nline five {i}\n"),
+            )
+            .expect("write pathN");
+        }
+    }
+    diff_p7_commit_pair(lp, gp, "init");
+
+    for root in [lp, gp] {
+        // Exact copy of path1 -> new-path while modifying path1
+        fs::copy(root.join("path1"), root.join("new-path")).expect("copy path1");
+        fs::write(
+            root.join("path1"),
+            "common header 1\nline two 1\nline three 1\nline four 1\nline five 1\nmodified\n",
+        )
+        .expect("modify path1");
+        // Inexact copies of unmodified path2..path5 (5 sources x 4 inexact dests = 20 > 4^2 = 16)
+        for i in 2..=5 {
+            fs::write(
+                root.join(format!("copy{i}")),
+                format!("common header {i}\nline two {i}\nline three {i}\nline four {i}\nchanged five {i}\n"),
+            )
+            .expect("write copyN");
+        }
+    }
+    assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add");
+    assert!(diff_p6_git(gp, &["add", "-A"]).status.success());
+
+    let snap = diff_p5_readonly_snapshot(lp);
+
+    // AC1a (`t4001#15`): `-l 4 -C -C --cached --name-status` degrades to modified
+    // sources, preserves exact `C100\tpath1\tnew-path` + `M\tpath1`, and warns on stderr.
+    let l_l4 = diff_p5_run_clean_env(
+        &["diff", "-l", "4", "-C", "-C", "--cached", "--name-status"],
+        lp,
+    );
+    let g_l4 = diff_p6_git(
+        gp,
+        &["diff", "-l", "4", "-C", "-C", "--cached", "--name-status"],
+    );
+    assert_cli_success(&l_l4, "DFP-12 -l 4 -C -C");
+    assert!(g_l4.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_l4.stdout),
+        String::from_utf8_lossy(&g_l4.stdout),
+        "DFP-12 -l 4 -C -C stdout must match Git byte-for-byte"
+    );
+    let l4_err = String::from_utf8_lossy(&l_l4.stderr);
+    assert!(
+        l4_err.contains("warning:") && l4_err.contains("diff.renameLimit"),
+        "DFP-12 -l 4 -C -C must warn with diff.renameLimit: {l4_err}"
+    );
+    assert_eq!(
+        l4_err,
+        String::from_utf8_lossy(&g_l4.stderr),
+        "DFP-12 -l 4 -C -C stderr must match Git"
+    );
+
+    // AC1b: `-l 1 -C -C` skips even modified-source inexact detection, still keeps
+    // exact `C100\tpath1\tnew-path`, and emits exhaustive skip warning.
+    let l_l1 = diff_p5_run_clean_env(
+        &["diff", "-l", "1", "-C", "-C", "--cached", "--name-status"],
+        lp,
+    );
+    let g_l1 = diff_p6_git(
+        gp,
+        &["diff", "-l", "1", "-C", "-C", "--cached", "--name-status"],
+    );
+    assert_cli_success(&l_l1, "DFP-12 -l 1 -C -C");
+    assert!(g_l1.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_l1.stdout),
+        String::from_utf8_lossy(&g_l1.stdout),
+        "DFP-12 -l 1 -C -C stdout must match Git byte-for-byte"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&l_l1.stderr),
+        String::from_utf8_lossy(&g_l1.stderr),
+        "DFP-12 -l 1 -C -C stderr must match Git"
+    );
+
+    // AC2: `-l 0` and `-l -1` disable the limit and detect all 5 copies with empty stderr.
+    let g_l0 = diff_p6_git(
+        gp,
+        &["diff", "-l", "0", "-C", "-C", "--cached", "--name-status"],
+    );
+    assert!(g_l0.status.success());
+    for limit_arg in ["0", "-1"] {
+        let l_unlim = diff_p5_run_clean_env(
+            &[
+                "diff",
+                "-l",
+                limit_arg,
+                "-C",
+                "-C",
+                "--cached",
+                "--name-status",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_unlim, &format!("DFP-12 -l {limit_arg} -C -C"));
+        assert!(
+            l_unlim.stderr.is_empty(),
+            "DFP-12 -l {limit_arg} stderr must be empty"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&l_unlim.stdout),
+            String::from_utf8_lossy(&g_l0.stdout),
+            "DFP-12 -l {limit_arg} -C -C stdout must match Git"
+        );
+    }
+
+    // Invalid `-l abc` still exits 129 (`LBR-CLI-002`).
+    let l_bad = diff_p5_run_clean_env(
+        &["diff", "-l", "abc", "-C", "-C", "--cached", "--name-status"],
+        lp,
+    );
+    assert_eq!(l_bad.status.code(), Some(129));
+    assert!(l_bad.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&l_bad.stderr).contains("LBR-CLI-002"),
+        "DFP-12 invalid -l stderr: {}",
+        String::from_utf8_lossy(&l_bad.stderr)
+    );
+
+    assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+}
+
+/// DFP-10 (#818; `t4015-diff-whitespace.sh#86-#89` / TC-1117..TC-1120):
+/// verify `core.whitespace=tab-in-indent` (tabs, tabs+spaces, `tabwidth=1`),
+/// fatal exit 128 on conflicting `tab-in-indent,indent-with-non-tab` (via both
+/// `core.whitespace` and `.gitattributes`, across `--check`, `--color`, and plain
+/// `diff`), and non-conflict negated controls.
+#[test]
+fn diff_check_tab_in_indent_and_conflict_t4015() {
+    let (libra_repo, git_repo) = diff_p6_init_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    for root in [lp, gp] {
+        fs::write(root.join("x"), "").expect("seed empty x");
+    }
+    diff_p7_commit_pair(lp, gp, "init");
+
+    // AC1 & AC2: t4015#86, #87, #88 (`tab-in-indent`, `tab-in-indent,tabwidth=1`).
+    let positive_cases: &[(&str, &str, &str)] = &[
+        ("TC-1117 t4015#86 tabs", "tab-in-indent", "\tfoo ();\n"),
+        (
+            "TC-1118 t4015#87 tabs+spaces",
+            "tab-in-indent",
+            "\t                foo ();\n",
+        ),
+        (
+            "TC-1119 t4015#88 tabwidth=1",
+            "tab-in-indent,tabwidth=1",
+            "\t                foo ();\n",
+        ),
+    ];
+
+    for &(label, cfg, content) in positive_cases {
+        for root in [lp, gp] {
+            fs::write(root.join("x"), content).expect("write x");
+        }
+        let l_out = diff_p5_run_clean_env(
+            &["-c", &format!("core.whitespace={cfg}"), "diff", "--check"],
+            lp,
+        );
+        let g_out = diff_p6_git(
+            gp,
+            &["-c", &format!("core.whitespace={cfg}"), "diff", "--check"],
+        );
+        assert_eq!(l_out.status.code(), Some(2), "{label} libra exit 2");
+        assert_eq!(g_out.status.code(), Some(2), "{label} git exit 2");
+        assert!(l_out.stderr.is_empty(), "{label} libra stderr empty");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "DFP-10 {label} must match Git byte-for-byte"
+        );
+    }
+
+    // AC3 (TC-1120 / t4015#89): conflicting `tab-in-indent,indent-with-non-tab`
+    // fails fatally with exit 128 even on clean line `"foo ();\n"`.
+    for root in [lp, gp] {
+        fs::write(root.join("x"), "foo ();\n").expect("write clean x");
+    }
+    let snap = diff_p5_readonly_snapshot(lp);
+    for diff_args in [
+        &["diff", "--check"][..],
+        &["diff", "--color=always"][..],
+        &["diff"][..],
+    ] {
+        let mut argv = vec!["-c", "core.whitespace=tab-in-indent,indent-with-non-tab"];
+        argv.extend_from_slice(diff_args);
+        let l_err = diff_p5_run_clean_env(&argv, lp);
+        let g_err = diff_p6_git(gp, &argv);
+        assert_eq!(l_err.status.code(), Some(128), "libra {argv:?} exit 128");
+        assert_eq!(g_err.status.code(), Some(128), "git {argv:?} exit 128");
+        assert!(l_err.stdout.is_empty(), "libra {argv:?} stdout empty");
+        let stderr = String::from_utf8_lossy(&l_err.stderr);
+        assert!(
+            stderr.contains("cannot enforce both tab-in-indent and indent-with-non-tab"),
+            "DFP-10 {argv:?} missing conflict message: {stderr}"
+        );
+    }
+
+    // Negated non-conflict controls must succeed with exit 0 on clean line.
+    for cfg in [
+        "-tab-in-indent,indent-with-non-tab",
+        "tab-in-indent,-indent-with-non-tab",
+        "tab-in-indent,indent-with-non-tab,-tab-in-indent",
+    ] {
+        let l_ok = diff_p5_run_clean_env(
+            &["-c", &format!("core.whitespace={cfg}"), "diff", "--check"],
+            lp,
+        );
+        assert_eq!(
+            l_ok.status.code(),
+            Some(0),
+            "DFP-10 non-conflict {cfg} must exit 0, stderr={}",
+            String::from_utf8_lossy(&l_ok.stderr)
+        );
+        assert!(l_ok.stdout.is_empty() && l_ok.stderr.is_empty());
+    }
+    assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+
+    // `.gitattributes` conflicting rule also fails exit 128 across check/color/plain.
+    for root in [lp, gp] {
+        fs::write(
+            root.join(".gitattributes"),
+            "x whitespace=tab-in-indent,indent-with-non-tab\n",
+        )
+        .expect("write conflicting .gitattributes");
+    }
+    for diff_args in [
+        &["diff", "--check"][..],
+        &["diff", "--color=always"][..],
+        &["diff"][..],
+    ] {
+        let l_err = diff_p5_run_clean_env(diff_args, lp);
+        let g_err = diff_p6_git(gp, diff_args);
+        assert_eq!(
+            l_err.status.code(),
+            Some(128),
+            "libra .gitattributes {diff_args:?} exit 128"
+        );
+        assert_eq!(g_err.status.code(), Some(128));
+        assert!(
+            String::from_utf8_lossy(&l_err.stderr)
+                .contains("cannot enforce both tab-in-indent and indent-with-non-tab"),
+            "DFP-10 .gitattributes {diff_args:?} stderr: {}",
+            String::from_utf8_lossy(&l_err.stderr)
+        );
+    }
+
+    // `.gitattributes` overriding `core.whitespace=tab-in-indent` with
+    // `whitespace=indent-with-non-tab` must NOT conflict.
+    for root in [lp, gp] {
+        fs::write(
+            root.join(".gitattributes"),
+            "x whitespace=indent-with-non-tab\n",
+        )
+        .expect("write override .gitattributes");
+    }
+    let l_ovr = diff_p5_run_clean_env(
+        &["-c", "core.whitespace=tab-in-indent", "diff", "--check"],
+        lp,
+    );
+    let g_ovr = diff_p6_git(
+        gp,
+        &["-c", "core.whitespace=tab-in-indent", "diff", "--check"],
+    );
+    assert_eq!(l_ovr.status.code(), Some(0));
+    assert_eq!(g_ovr.status.code(), Some(0));
+    assert!(l_ovr.stdout.is_empty() && l_ovr.stderr.is_empty());
+}
+
+/// DFP-14 (#840; `t4015-diff-whitespace.sh#106` / TC-1190): verify
+/// `core.whitespace` `incomplete-line` rule with `--color --ws-error-highlight`
+/// (`default,old`, `all`, `none`, `default`) and `diff --check`, including old,
+/// new, and context incomplete lines plus `-incomplete-line` and `.gitattributes`.
+#[test]
+fn ws_error_highlight_incomplete_line_t4015() {
+    let (libra_repo, git_repo) = diff_p6_init_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    for root in [lp, gp] {
+        fs::write(root.join("x"), "0. blank-at-eol \n1. blank-at-eol \n").expect("write x");
+    }
+    diff_p7_commit_pair(lp, gp, "init");
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "core.whitespace",
+                "blank-at-eol,incomplete-line",
+            ],
+            lp,
+        ),
+        "libra config core.whitespace",
+    );
+    assert!(
+        diff_p6_git(
+            gp,
+            &["config", "core.whitespace", "blank-at-eol,incomplete-line"]
+        )
+        .status
+        .success()
+    );
+
+    for root in [lp, gp] {
+        fs::write(
+            root.join("x"),
+            "0. blank-at-eol \n1. still-blank-at-eol \n2. and a new line \n3. and more",
+        )
+        .expect("edit x");
+    }
+
+    let snap = diff_p5_readonly_snapshot(lp);
+    for (label, mode) in [
+        ("t4015#106 default,old", "--ws-error-highlight=default,old"),
+        ("t4015#106 all", "--ws-error-highlight=all"),
+        ("t4015#106 none", "--ws-error-highlight=none"),
+        ("t4015#106 default", "--ws-error-highlight=default"),
+    ] {
+        let l_out = diff_p7_run_libra(&["diff", "--color=always", mode], lp, &[]);
+        let g_out = diff_p7_git(gp, &["diff", "--color=always", mode], &[]);
+        assert_cli_success(&l_out, label);
+        assert!(g_out.status.success());
+        assert!(l_out.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "DFP-14 {label} must match Git byte-for-byte"
+        );
+    }
+
+    // `diff --check` flags added incomplete line (`no newline at the end of file.`).
+    let l_chk = diff_p7_run_libra(&["diff", "--check"], lp, &[]);
+    let g_chk = diff_p7_git(gp, &["diff", "--check"], &[]);
+    assert_eq!(l_chk.status.code(), Some(2));
+    assert_eq!(g_chk.status.code(), Some(2));
+    assert!(l_chk.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&l_chk.stdout),
+        String::from_utf8_lossy(&g_chk.stdout),
+        "DFP-14 diff --check must match Git byte-for-byte"
+    );
+
+    // `-incomplete-line` suppresses incomplete-line checking & highlighting.
+    let l_neg = diff_p7_run_libra(
+        &[
+            "-c",
+            "core.whitespace=-blank-at-eol,-incomplete-line",
+            "diff",
+            "--check",
+        ],
+        lp,
+        &[],
+    );
+    assert_eq!(l_neg.status.code(), Some(0));
+    assert!(l_neg.stdout.is_empty() && l_neg.stderr.is_empty());
+    assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+
+    // Context-only and old+new incomplete lines under `default,old`, `all`, and `--check`.
+    for root in [lp, gp] {
+        fs::write(root.join("y"), "a\nb").expect("write y");
+    }
+    diff_p7_commit_pair(lp, gp, "add y");
+
+    // Context line is incomplete (`b` unchanged without trailing LF).
+    for root in [lp, gp] {
+        fs::write(root.join("y"), "a_changed\nb").expect("edit y context");
+    }
+    for mode in [
+        "--ws-error-highlight=all",
+        "--ws-error-highlight=default,old",
+    ] {
+        let l_out = diff_p7_run_libra(&["diff", "--color=always", mode, "--", "y"], lp, &[]);
+        let g_out = diff_p7_git(gp, &["diff", "--color=always", mode, "--", "y"], &[]);
+        assert_cli_success(&l_out, mode);
+        assert!(g_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "DFP-14 context incomplete {mode} must match Git"
+        );
+    }
+    let l_ctx_chk = diff_p7_run_libra(&["diff", "--check", "--", "y"], lp, &[]);
+    let g_ctx_chk = diff_p7_git(gp, &["diff", "--check", "--", "y"], &[]);
+    assert_eq!(l_ctx_chk.status.code(), Some(0));
+    assert_eq!(g_ctx_chk.status.code(), Some(0));
+
+    // Old + new lines both incomplete, with trailing space on new line.
+    for root in [lp, gp] {
+        fs::write(root.join("y"), "a\nb_changed ").expect("edit y old+new");
+    }
+    let l_on = diff_p7_run_libra(
+        &[
+            "diff",
+            "--color=always",
+            "--ws-error-highlight=default,old",
+            "--",
+            "y",
+        ],
+        lp,
+        &[],
+    );
+    let g_on = diff_p7_git(
+        gp,
+        &[
+            "diff",
+            "--color=always",
+            "--ws-error-highlight=default,old",
+            "--",
+            "y",
+        ],
+        &[],
+    );
+    assert_cli_success(&l_on, "old+new incomplete color");
+    assert!(g_on.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_on.stdout),
+        String::from_utf8_lossy(&g_on.stdout),
+        "DFP-14 old+new incomplete color must match Git"
+    );
+    let l_on_chk = diff_p7_run_libra(&["diff", "--check", "--", "y"], lp, &[]);
+    let g_on_chk = diff_p7_git(gp, &["diff", "--check", "--", "y"], &[]);
+    assert_eq!(l_on_chk.status.code(), Some(2));
+    assert_eq!(g_on_chk.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&l_on_chk.stdout),
+        String::from_utf8_lossy(&g_on_chk.stdout),
+        "DFP-14 old+new incomplete --check must match Git"
+    );
 }

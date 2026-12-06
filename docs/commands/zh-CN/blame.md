@@ -27,7 +27,7 @@ libra blame --reverse [--first-parent] [<options>] <start>[..<end>] [--] <file>
 | 修订 | | 位置参数（可选） | 可选的正起始修订（默认为 `HEAD`）以及/或最多一个排除边界修订（`^<rev>`）。支持 Git 顺序（`[<rev>] [^<rev>] [--] <file>`）与旧顺序（无 `^<rev>` 时的 `<file> <commit>`）。排除修订 `^<rev>` 会使遍历停在该提交及其祖先并保留边界标记（即使设置了 `--root`/`blame.showRoot`）。不含 `^<rev>` 且给出两个裸参数时，若首项可解析为合法修订（即使同时存在同名文件），按 Git `<rev> <file>` 顺序优先；使用 `-- <file>` 强制按路径解析。不支持的修订形式（多个 `^<rev>`、空 `^`、`<file> ^<rev>` 或 `A..B` 范围）以 `LBR-CLI-002` fail-closed 拒绝。 |
 | 文件 | | 位置参数（必需） | 要 blame 的文件。必须存在于指定修订中（或当未指定正修订且文件不在 `HEAD` 树中时，在 Unix 上存在于 index stage 0 且工作树普通文件字节完全一致）。可置于 `--` 之后以消除与修订名或 `-` 前缀的歧义。 |
 | Line range | `-L` | `-L <RANGE>` | 将 blame 限制到一个行范围。可重复传入并自动合并范围。格式见下方。 |
-| 显示 email | `-e` | `--show-email` | 默认输出中以 `<email>` 显示作者邮箱代替作者名。 |
+| 显示 email | `-e` | `--show-email` / `--no-show-email` | 在默认输出中以 `<email>` 显示（或抑制）作者邮箱代替作者名（末次生效，覆盖级联配置 `blame.showEmail`；`CSN-01`）。 |
 | 完整 hash | `-l` | | 显示完整提交 hash 取代缩写。 |
 | 禁用缩写 | | `--no-abbrev` | 显示完整提交 hash（覆盖更早的 `--abbrev`，等价于 `-l`）。 |
 | 隐藏作者/日期 | `-s` | | 隐藏作者名与时间戳列（仅保留 hash + 行号）。 |
@@ -221,7 +221,7 @@ Libra 的 `-L` 支持数字范围（`N`、`N,M`、`N,+C`、`N,-M` 相对 `N` 向
 | 行范围（正则） | `-L /regex/` / `-L /start/,/end/` | `-L /regex/` | N/A |
 | 行范围（函数名） | 不支持 | `-L :<funcname>` | N/A |
 | Reverse blame | `--reverse <start>[..<end>]`（线性历史与 `--first-parent` 合并链；支持默认人类、`--porcelain` 与 `--json` 双哈希；非首父合并图及 `-L`/`-M`/`-C`/`--incremental`/`--line-porcelain`/`--ignore-rev`/`--ignore-revs-file`/`-c`/`--root`/`-b` 一律 fail-closed） | `--reverse` | N/A |
-| 显示 email | `-e` / `--show-email`（默认人类格式与 `-c -e`） | `-e` / `--show-email` | N/A |
+| 显示 email | `-e` / `--show-email` / `--no-show-email` 与 `blame.showEmail`（默认人类格式与 `-c -e`） | `-e` / `--show-email` / `--no-show-email` 与 `blame.showEmail` | N/A |
 | Annotate 布局 | `-c`（制表符分隔布局，支持 `-c -e`） | `-c` | N/A |
 | 完整 hash | `-l` | `-l` | N/A |
 | 禁用缩写 | `--no-abbrev` | `--no-abbrev` | N/A |

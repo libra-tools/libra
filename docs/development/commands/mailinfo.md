@@ -58,7 +58,7 @@ body-only message 和从 `---` 开始的 patch，供 shell script 与 `am` 共�
 | 类别 | 未完成项 | 处理 |
 |---|---|---|
 | options | Git mailinfo 的 keep-subject、keep-non-patch-brackets、message-id、encoding、scissors 等 flags | P2 后续按真实互操作需求逐项加入。 |
-| MIME | multipart、attachment、UTF-8/US-ASCII/ISO-8859-1 之外的 charset | 明确错误，不 silent fallback。 |
+| MIME | multipart、attachment、未知 charset | 明确错误，不 silent fallback（`SAA-02` 已接入 `encoding_rs` 支持通用 ICONV/WHATWG 字符集及精确 Latin-1 映射）。 |
 | stream | 多消息 mbox 与输出 stdout target | 延后；当前严格一封 stdin、两个 file target。 |
 | transaction | 两个路径的一次原子 commit | filesystem 不提供通用 cross-file transaction；保持 staged-before-persist + per-file atomic。 |
 
@@ -71,3 +71,5 @@ body-only message 和从 `---` 开始的 patch，供 shell script 与 `am` 共�
 
 - 2026-11-25（I672-01 / #672）：`mailinfo`/`am` 共享解析层新增 `ISO-8859-1`（latin1）→ UTF-8 无损转换：正文按传输编码取出原始字节后按 charset 转换（`quoted-printable`/`base64`/8bit 均适用），RFC 2047 B/Q encoded-word 同样按 charset 转换；其它 charset（如 `Shift_JIS`）保持 `unsupported text charset` 拒绝。正文解码后含 NUL 时 `am` 以退出码 129 报 `a NUL byte in commit log message not allowed`，Subject 含 NUL 时 `mailinfo`/`am` 均以 129 报 `a NUL byte in 'Subject' is not allowed`。回归：`compat_mailinfo_basic`（latin1 正文/Subject、NUL、UTF-8/us-ascii 基线、Shift_JIS 拒绝）与 `compat_mail_am_basic`（latin1 正文/Subject、NUL、基线、Shift_JIS 拒绝），两 target 59/59。
 - 2026-12-05（issues/547 `AM-11`）：`mailinfo::execute_safe` 改为 `async` 并在 `src/cli.rs` 以 `.await?` 调度；新增 `--quoted-cr=strip` 与 `mailinfo.quotedCr=strip` 严格配置级联（仓内 `local → global → system`，仓外 `global → system`，CLI 优先，所有校验在暂存或写入 `<msg>`/`<patch>` 之前执行以保证非法配置零写入）；在 `quoted-printable` 与 `base64` 解码后仅删除行尾 CRLF 的 CR 并保留 LF 与行内独立 CR，同时将 `parse_mail_with_options` 改为按 LF 切行以确保未设置时原样保留解码后的 CRLF 且无额外警告（与 Git 默认 `warn` 的有意差异，见 `DEFER-AM-01`）。回归：`compat_mailinfo_basic::am11_*`（15 项）与 `compat_mail_am_basic::am11_*`（5 项）。
+
+- 2026-12-06（Wave AC `SAA-02`）：接入 `encoding_rs` 通用 ICONV/WHATWG 字符集解码（支持原始 8-bit 正文与 RFC 2047 头部、精确 Latin-1 `U+0000..=U+00FF` 映射、未知字符集 fail-closed 拒绝），并同步支持 `am` 的 session-backed NUL 诊断（`t4254#3/#4`）。

@@ -2,25 +2,25 @@
 
 > 计划日期：2026-12-05；基线：`main@bf950be`（`v0.30.806`）。
 > 来源：在历史 793/793 路线图任务卡 100% 闭环并发布 `v0.30.806`、关闭全部 212 个经两轮严格核验已解决的 Open Issues 之后，将剩余全部 **203 个未关闭 Open Issues**（含正文缺口、评论新问题、历史延后/未勾选偏差项与架构评估项）零遗漏归入本日期计划。
-> 当前总进度：**50/203 `done / locally-accepted`，1 `in_progress`（partial）**（Wave AA：25 张 `done`；Wave AB：25 张 `done` + 1 张 `in_progress` 部分推进 `DFP-17`——plain 与 `-M` 已验证，`-C -C` 阻塞于 `DFP-09`）。
+> 当前总进度：**80/203 `done / locally-accepted`，0 `in_progress`（partial），123 `pending`**（Wave AA：25 张 `done`；Wave AB：25 张 `done`；Wave AC：30 张 `done`，含 `DFP-17` 转 `done` 与新命令 `verify-commit` 落地）。
 
 ## 子计划清单（12 份领域计划，合计 203 张任务卡）
 
 | 计划文件 | 前缀 | 卡片数 | 已完成 | 编码实现 | 核验补测 | 领域范围 |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | [plan-20261205-global-init-config-infra.md](plan-20261205-global-init-config-infra.md) | `GIC` | **18** | 4 | 14 | 3 | Global CLI, Init, Config, Status, Tracing, Aliases, Extensions & Cloud Infra |
-| [plan-20261205-refs-branch-tag.md](plan-20261205-refs-branch-tag.md) | `RBT` | **13** | 6 | 13 | 0 | Refs, Branch, Tag, For-Each-Ref, Update-Ref & Symbolic-Ref |
-| [plan-20261205-checkout-switch-restore.md](plan-20261205-checkout-switch-restore.md) | `CSR2` | **15** | 1 | 14 | 1 | Checkout, Switch, Restore & Sparse-Checkout |
-| [plan-20261205-clone-fetch-push.md](plan-20261205-clone-fetch-push.md) | `CFP` | **26** | 5 | 26 | 0 | Clone, Partial-Clone, Fetch, Push & Remote |
+| [plan-20261205-refs-branch-tag.md](plan-20261205-refs-branch-tag.md) | `RBT` | **13** | 9 | 13 | 0 | Refs, Branch, Tag, For-Each-Ref, Update-Ref & Symbolic-Ref |
+| [plan-20261205-checkout-switch-restore.md](plan-20261205-checkout-switch-restore.md) | `CSR2` | **15** | 6 | 14 | 1 | Checkout, Switch, Restore & Sparse-Checkout |
+| [plan-20261205-clone-fetch-push.md](plan-20261205-clone-fetch-push.md) | `CFP` | **26** | 11 | 26 | 0 | Clone, Partial-Clone, Fetch, Push & Remote |
 | [plan-20261205-merge-pull.md](plan-20261205-merge-pull.md) | `MP2` | **21** | 9 | 21 | 0 | Merge, Pull, fmt-merge-msg, Conflicts & Strategies |
-| [plan-20261205-diff-format-patch.md](plan-20261205-diff-format-patch.md) | `DFP` | **28** | 8 (+1 partial) | 25 | 3 | Diff, Diff-Files, Diff-Tree & Format-Patch |
-| [plan-20261205-log-show-describe-blame.md](plan-20261205-log-show-describe-blame.md) | `LSD` | **27** | 7 | 27 | 0 | Log, Show, Describe & Blame |
-| [plan-20261205-commit-signing-notes.md](plan-20261205-commit-signing-notes.md) | `CSN` | **14** | 0 | 14 | 0 | Commit, Hooks, GPG/SSH Signing, Notes & Replace |
-| [plan-20261205-sequencer-am-apply.md](plan-20261205-sequencer-am-apply.md) | `SAA` | **10** | 1 | 9 | 1 | Cherry-Pick, Revert, Rebase, Am & Apply |
+| [plan-20261205-diff-format-patch.md](plan-20261205-diff-format-patch.md) | `DFP` | **28** | 14 | 25 | 3 | Diff, Diff-Files, Diff-Tree & Format-Patch |
+| [plan-20261205-log-show-describe-blame.md](plan-20261205-log-show-describe-blame.md) | `LSD` | **27** | 8 | 27 | 0 | Log, Show, Describe & Blame |
+| [plan-20261205-commit-signing-notes.md](plan-20261205-commit-signing-notes.md) | `CSN` | **14** | 4 | 14 | 0 | Commit, Hooks, GPG/SSH Signing, Notes & Replace |
+| [plan-20261205-sequencer-am-apply.md](plan-20261205-sequencer-am-apply.md) | `SAA` | **10** | 6 | 9 | 1 | Cherry-Pick, Revert, Rebase, Am & Apply |
 | [plan-20261205-grep-archive-worktree-reset-clean.md](plan-20261205-grep-archive-worktree-reset-clean.md) | `GAW` | **15** | 7 | 14 | 1 | Grep, Archive, Worktree, Reset, Clean, Rm, Mv & Submodule |
 | [plan-20261205-plumbing-misc.md](plan-20261205-plumbing-misc.md) | `PLM` | **13** | 2 | 12 | 1 | Plumbing (cat-file, rev-list, rev-parse, update-index, ls-files, read-tree, repack, check-ignore, fsck, var) |
 | [plan-20261205-bench-arch-tracking.md](plan-20261205-bench-arch-tracking.md) | `BAT` | **3** | 0 | 0 | 0 | Memory Benchmark Harness, FUSE Worktree Analysis & Meta Tracking Closeout |
-| **合计** | | **203** | **50 (+1 partial)** | **189** | **10** | 其余：`benchmark_or_analysis`=3, `tracking_closeout`=1 |
+| **合计** | | **203** | **80** | **189** | **10** | 其余：`benchmark_or_analysis`=3, `tracking_closeout`=1 |
 
 ## 执行与关单门禁
 

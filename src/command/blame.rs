@@ -100,8 +100,20 @@ pub struct BlameArgs {
     pub line_porcelain: bool,
 
     /// Show the author email instead of the author name in the default output.
-    #[clap(short = 'e', long = "show-email")]
+    #[clap(
+        short = 'e',
+        long = "show-email",
+        overrides_with_all = ["show_email", "no_show_email"]
+    )]
     pub show_email: bool,
+
+    /// Show the author name instead of the author email, countermanding
+    /// `-e`/`--show-email` and `blame.showEmail`.
+    #[clap(
+        long = "no-show-email",
+        overrides_with_all = ["show_email", "no_show_email"]
+    )]
+    pub no_show_email: bool,
 
     /// Show the long (full) commit hash instead of the abbreviated one.
     #[clap(short = 'l')]
@@ -556,6 +568,40 @@ async fn blame_config_bool(key: &str) -> bool {
     }
 }
 
+async fn resolve_blame_show_email(args: &BlameArgs) -> CliResult<bool> {
+    let config_default = match crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "blame.showEmail",
+    )
+    .await
+    {
+        Ok(Some(raw)) => match crate::internal::config::parse_git_config_bool(&raw) {
+            Some(flag) => flag,
+            None => {
+                return Err(CliError::command_usage(format!(
+                    "bad boolean config value '{raw}' for 'blame.showEmail'"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            }
+        },
+        Ok(None) => false,
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to read config 'blame.showEmail': {err:#}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+
+    if args.show_email {
+        Ok(true)
+    } else if args.no_show_email {
+        Ok(false)
+    } else {
+        Ok(config_default)
+    }
+}
+
 /// Display options for formatting the commit hash column in human output.
 struct HashColumnStyle {
     has_caret_boundary: bool,
@@ -657,6 +703,7 @@ fn format_human_date(blame: &BlameLine, raw_timestamp: bool, has_custom_date: bo
 }
 
 pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResult<()> {
+    let show_email = resolve_blame_show_email(&args).await?;
     let result = run_blame(&args).await.map_err(CliError::from)?;
 
     if out_config.is_json() {
@@ -737,7 +784,7 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
         .lines
         .iter()
         .map(|blame| {
-            if args.show_email {
+            if show_email {
                 format!("<{}>", blame.author_email)
             } else {
                 blame.author.clone()
@@ -8059,6 +8106,7 @@ mod tests {
             porcelain: false,
             line_porcelain: false,
             show_email: false,
+            no_show_email: false,
             long: false,
             no_abbrev: false,
             minimal: false,

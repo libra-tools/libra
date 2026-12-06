@@ -75,8 +75,8 @@ refspec 目标可位于任意 `refs/<命名空间>/...`（例如 `+refs/heads/*:
 | `<repository>` | 要从中 fetch 的远程名称或 URL。省略时使用当前分支的 upstream 远程。 | `libra fetch origin` |
 | `<refspec>` | 源引用或精确 `<src>:<dst>` 映射。需要 `<repository>`。省略时使用 `remote.<name>.fetch`，再回退为所有远程分支。 | `libra fetch origin refs/heads/main:refs/remotes/origin/release` |
 | `-a`, `--all` | 从每个已配置远程获取（跳过配置了 `remote.<name>.skipFetchAll = true` 的远程；显式 `libra fetch <remote>` 仍正常获取）。与 `<repository>` 冲突。 | `libra fetch --all` |
-| `--depth <N>` | 将获取限制为每个远程分支 tip 起的指定提交数量（shallow fetch）。网络 Git（`git://`）、HTTP(S) 和 SSH 服务端须通告 `shallow` 能力；进程内本地 Git 路径无需能力通告也支持 `--depth`。本地 Libra 远程以 `LBR-REPO-002` fail-closed（已决终态，D20）。 | `libra fetch origin --depth 1` |
-| `--unshallow` | 将浅仓库转换为完整仓库：抓取完整历史并删除浅边界记录。没有浅历史的仓库会报错，本地 Libra 源被拒绝（D20）。 | `libra fetch --unshallow origin main` |
+| `--depth <N>` | 将获取限制为每个远程分支 tip 起的指定提交数量（shallow fetch）。网络 Git（`git://`）、HTTP(S) 和 SSH 服务端须通告 `shallow` 能力；进程内本地 Git 路径与本地 Libra 远程均直接支持 `--depth` 并持久化 `.libra/shallow` 边界（`CFP-08`）。 | `libra fetch origin --depth 1` |
+| `--unshallow` | 将浅仓库转换为完整仓库：抓取完整历史并删除浅边界记录。同时支持 Git 源与本地 Libra 源（`CFP-08`）；非浅仓库会报错。 | `libra fetch --unshallow origin main` |
 | `--negotiation-tip <commit>` | 把协商 `have` 集限制为从给定提交或 ref 可达的提交（可重复）。本地传输同样生效（以限定集计算可达对象差集）。缺失/无法解析的 tip 会报错。 | `libra fetch --negotiation-tip <oid> origin main` |
 | `--tags` | 从远程获取每个标签到本地 `refs/tags/*`（覆盖默认的 auto-follow 和 `remote.<name>.tagOpt`）。 | `libra fetch origin --tags` |
 | `--no-tags` | 完全不获取标签，连从已获取提交可达的标签也不获取（覆盖默认的 auto-follow）。 | `libra fetch origin --no-tags` |
@@ -158,7 +158,7 @@ LIBRA_FETCH_IDLE_TIMEOUT_MS=120000 libra fetch origin
 
 智能 HTTP 还会在 upload-pack POST 后重新获取通告；若边界已变化，则在写入 pack 或引用之前报告 `NetworkProtocol` 错误并提示重试。
 
-本地 Libra 仓库不能（维持 fail-closed 为已决终态，D20），因此 `libra fetch <本地 Libra 远程> --depth <N>` 会在下载对象或写入 `.libra/shallow` 之前失败，归类为 `LBR-REPO-002`。该 fail-closed 行为避免 remote-tracking ref 指向一个父提交缺失且没有 shallow 标记的提交。
+本地 Libra 仓库现亦支持 `--depth <N>` 与 `--unshallow`（Wave AC `CFP-08`，解除早先 D20/PD-06 fail-closed 限制）：`fetch` 在更新引用前计算真实深度边界并写入 `.libra/shallow`，`--unshallow` 则补齐完整历史并清除浅边界记录。
 
 ## FETCH_HEAD
 
@@ -546,3 +546,10 @@ ext:: transports pass GIT_NAMESPACE and the working directory to the spawned com
 ext:: runs the command as an argument vector and does not use a shell
 
 默认情况下，`ext::` 远程 spec 会在 SSH spec 解析之前且不启动任何子进程时被拒绝。`fetch` 对被拒绝的 `ext::` 远程返回 `LBR-CLI-003` 与退出码 `129`（消息含 `transport 'ext' not allowed`），这是相对 Git `fatal` 退出码 `128` 的显式兼容差异。策略允许时（`protocol.ext.allow`、`protocol.allow` 或 `GIT_ALLOW_PROTOCOL`），`ext::` 按参数向量直接启动命令而不经过 shell：按未转义空格分词，展开 `% `（字面空格）、`%%`（字面 `%`）、`%s`（`upload-pack`/`receive-pack`）与 `%S`（`git-upload-pack`/`git-receive-pack`），在启动前拒绝不支持的 `%G`/`%V` 及未知或截断转义，设置 `GIT_EXT_SERVICE` 与 `GIT_EXT_SERVICE_NOPREFIX`，并经 stdio 完成 pkt-line 发现、fetch 与 push（子进程非 0 退出映射为退出码 `128`）。完整 Libra 服务端 TC-2198 验收仍依赖 I1048-05、I1048-06 与 I1048-08。
+
+
+## Wave AC 补充说明（`CFP-06`、`CFP-08`、`CFP-16`）
+
+- **自定义命名空间 `--prune` 与 `--refmap=""`（`CFP-06`）**：`--prune` 清理自定义映射命名空间下的陈旧引用，`--refmap=""` 抑制默认/配置 refmap 使显式 `<src>:<dst>` 按字面生效。
+- **本地 Libra 浅拉取与 `--unshallow`（`CFP-08`）**：本地 Libra 源支持 `--depth` 与 `--unshallow` 并维护准确 `.libra/shallow` 边界。
+- **空 `remote.<name>.fetch`（`CFP-16`）**：当 `remote.<name>.fetch` 显式为空时仅拉取 `HEAD`（写入 `FETCH_HEAD`），不回退至默认 `refs/heads/*:refs/remotes/<name>/*` 映射。

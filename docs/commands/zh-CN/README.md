@@ -168,7 +168,8 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra write-tree` | | 把当前 index 写成一个 tree object | [write-tree.md](write-tree.md) |
 | `libra read-tree` | | 把一个 tree object 读入 index（仅 index） | [read-tree.md](read-tree.md) |
 | `libra update-index` | | 直接修改 index（add/remove/cacheinfo） | [update-index.md](update-index.md) |
-| `libra update-ref` | | 安全地更新、创建或删除 refs/heads/<branch> ref | [update-ref.md](update-ref.md) |
+| `libra update-ref` | | 安全地更新、创建或删除引用、worktree 作用域伪引用及符号引用（支持 `--stdin`） | [update-ref.md](update-ref.md) |
+| `libra verify-commit` | | 校验提交的 OpenPGP（GPG / 仓库 Vault）或 SSH 签名 | [verify-commit.md](verify-commit.md) |
 | `libra verify-pack` | | 对照 pack archives 验证 pack index files | [verify-pack.md](verify-pack.md) |
 | `libra count-objects` | | 清点松散对象及磁盘占用（`-v`、`-H`） | [count-objects.md](count-objects.md) |
 | `libra show-ref` | | 列出本地 refs（branches、tags、HEAD）及其 object IDs | [show-ref.md](show-ref.md) |

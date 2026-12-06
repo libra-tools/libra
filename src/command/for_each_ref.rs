@@ -1,6 +1,9 @@
 //! Implements `for-each-ref` to enumerate refs with filtering and formatting.
 
-use std::{collections::HashMap, io::IsTerminal};
+use std::{
+    collections::{HashMap, HashSet},
+    io::IsTerminal,
+};
 
 use clap::Parser;
 use git_internal::{
@@ -339,87 +342,197 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
 
     let show_all = _args.all || (!_args.heads && !_args.tags && !_args.remotes);
     let mut entries = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
 
     if show_all || _args.heads {
         let branches = Branch::list_branches_result(None)
             .await
             .map_err(branch_error)?;
         for branch in branches {
-            entries.push(direct_ref_entry(
-                format!("refs/heads/{}", branch.name),
-                branch.commit.to_string(),
-                "commit",
-            ));
-        }
-    }
-
-    if show_all || _args.remotes {
-        let remotes = ConfigKv::all_remote_configs().await.map_err(|source| {
-            CliError::fatal(format!("failed to list remotes: {source}"))
-                .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
-        for remote in remotes {
-            let branches = Branch::list_branches_result(Some(&remote.name))
-                .await
-                .map_err(branch_error)?;
-            for branch in &branches {
-                let refname = if branch.name.starts_with("refs/remotes/") {
-                    branch.name.clone()
-                } else {
-                    format!("refs/remotes/{}/{}", remote.name, branch.name)
-                };
+            let refname = format!("refs/heads/{}", branch.name);
+            if seen.insert(refname.clone()) {
                 entries.push(direct_ref_entry(
                     refname,
                     branch.commit.to_string(),
                     "commit",
                 ));
             }
+        }
+    }
 
-            // A configured remote HEAD (`refs/remotes/<remote>/HEAD`, e.g. via
-            // `remote set-head`) is a symbolic ref. Git lists it with the object
-            // its target resolves to and exposes the target via `%(symref)`.
-            let remote_head = Head::remote_current_result(&remote.name)
-                .await
-                .map_err(|error| {
-                    CliError::fatal(format!(
-                        "failed to resolve remote HEAD for '{}': {error}",
-                        remote.name
-                    ))
+    if show_all || _args.remotes {
+        let remote_branches = Branch::list_all_remote_branches_result()
+            .await
+            .map_err(branch_error)?;
+        let mut remote_branch_map: HashMap<String, String> = HashMap::new();
+        for branch in &remote_branches {
+            let Some(remote) = branch.remote.as_deref() else {
+                continue;
+            };
+            let refname = if branch.name.starts_with("refs/remotes/") {
+                branch.name.clone()
+            } else {
+                format!("refs/remotes/{remote}/{}", branch.name)
+            };
+            let oid = branch.commit.to_string();
+            remote_branch_map.insert(refname.clone(), oid.clone());
+            if seen.insert(refname.clone()) {
+                entries.push(direct_ref_entry(refname, oid, "commit"));
+            }
+        }
+
+        // Resolve BOTH symbolic (`Head::Branch`) and direct detached
+        // (`Head::Detached`) remote HEADs across every remote present in the
+        // ref store (including unconfigured remotes).
+        let remote_heads = Head::list_all_remote_heads_result()
+            .await
+            .map_err(|error| {
+                CliError::fatal(format!("failed to list remote HEADs: {error}"))
                     .with_stable_code(StableErrorCode::RepoCorrupt)
-                })?;
-            if let Some(Head::Branch(target_branch)) = remote_head {
-                let target = if target_branch.starts_with("refs/") {
-                    target_branch
-                } else {
-                    format!("refs/remotes/{}/{}", remote.name, target_branch)
-                };
-                // Resolve the target's object from the branches just enumerated;
-                // skip a dangling HEAD whose target ref does not exist.
-                let target_short = target
-                    .strip_prefix(&format!("refs/remotes/{}/", remote.name))
-                    .unwrap_or(&target);
-                if let Some(b) = branches.iter().find(|b| {
-                    b.name == target_short
-                        || b.name == target
-                        || format!("refs/remotes/{}/{}", remote.name, b.name) == target
-                }) {
-                    entries.push(symbolic_ref_entry(
-                        format!("refs/remotes/{}/HEAD", remote.name),
-                        target,
-                        b.commit.to_string(),
-                    ));
+            })?;
+        for (remote, remote_head) in remote_heads {
+            let head_refname = format!("refs/remotes/{remote}/HEAD");
+            match remote_head {
+                Head::Branch(target_branch) => {
+                    let target = if target_branch.starts_with("refs/") {
+                        target_branch
+                    } else {
+                        format!("refs/remotes/{remote}/{target_branch}")
+                    };
+                    if let Some(oid) = remote_branch_map.get(&target)
+                        && seen.insert(head_refname.clone())
+                    {
+                        entries.push(symbolic_ref_entry(head_refname, target, oid.clone()));
+                    }
+                }
+                Head::Detached(oid) => {
+                    if seen.insert(head_refname.clone()) {
+                        entries.push(direct_ref_entry(head_refname, oid.to_string(), "commit"));
+                    }
                 }
             }
         }
     }
 
+    fn get_or_init_obj_storage(
+        slot: &mut Option<crate::utils::client_storage::ClientStorage>,
+    ) -> CliResult<&crate::utils::client_storage::ClientStorage> {
+        if slot.is_none() {
+            let initialized = util::try_objects_storage().map_err(|err| {
+                CliError::fatal(format!("failed to open object storage: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            *slot = Some(initialized);
+        }
+        slot.as_ref().ok_or_else(|| {
+            CliError::fatal("object storage was not initialized")
+                .with_stable_code(StableErrorCode::InternalInvariant)
+        })
+    }
+
+    let mut obj_storage: Option<crate::utils::client_storage::ClientStorage> = None;
+
     if show_all || _args.tags {
-        let tags = tag::list().await.map_err(|source| {
-            CliError::fatal(format!("failed to list tags: {source}"))
-                .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
-        for t in tags {
-            entries.push(tag_ref_entry(&t));
+        let raw_tags = crate::command::show_ref::list_raw_tag_refs_for_show_ref().await?;
+        for (refname, oid) in raw_tags {
+            if !seen.insert(refname.clone()) {
+                continue;
+            }
+            let storage = get_or_init_obj_storage(&mut obj_storage)?;
+            let objtype = probe_ref_object_type(storage, &refname, &oid)?;
+            let mut entry = direct_ref_entry(refname, oid.to_string(), objtype);
+            if objtype == "tag"
+                && let Ok(parsed_tag) = load_object::<GitTag>(&oid)
+            {
+                entry.points_at.push(parsed_tag.object_hash.to_string());
+            }
+            entries.push(entry);
+        }
+    }
+
+    if show_all {
+        let generic_refs = Branch::list_generic_refs_result()
+            .await
+            .map_err(branch_error)?;
+        for (refname, oid) in generic_refs {
+            if !seen.insert(refname.clone()) {
+                continue;
+            }
+            let storage = get_or_init_obj_storage(&mut obj_storage)?;
+            let objtype = probe_ref_object_type(storage, &refname, &oid)?;
+            let mut entry = direct_ref_entry(refname, oid.to_string(), objtype);
+            if objtype == "tag"
+                && let Ok(parsed_tag) = load_object::<GitTag>(&oid)
+            {
+                entry.points_at.push(parsed_tag.object_hash.to_string());
+            }
+            entries.push(entry);
+        }
+
+        // Include any loose `.libra/refs/replace/*` entries not already in DB.
+        if let Ok(storage_dir) = util::try_get_storage_path(None) {
+            let replace_dir = storage_dir.join("refs").join("replace");
+            if let Ok(read_dir) = std::fs::read_dir(&replace_dir) {
+                for dir_entry in read_dir.flatten() {
+                    let Ok(ft) = dir_entry.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_file() {
+                        continue;
+                    }
+                    let Some(name) = dir_entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    let refname = format!("refs/replace/{name}");
+                    if seen.contains(&refname) {
+                        continue;
+                    }
+                    if let Ok(raw) = std::fs::read_to_string(dir_entry.path()) {
+                        let trimmed = raw.trim();
+                        if let Ok(oid) = crate::internal::object_format::parse_repo_oid(trimmed) {
+                            seen.insert(refname.clone());
+                            let storage = get_or_init_obj_storage(&mut obj_storage)?;
+                            let objtype = probe_ref_object_type(storage, &refname, &oid)?;
+                            entries.push(direct_ref_entry(refname, oid.to_string(), objtype));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Enumerate resolved `refs/*` symbolic references matching the active scope
+    // (omitting dangling/cyclic symrefs).
+    let sym_rows = crate::command::show_ref::list_symbolic_refs_for_show_ref().await?;
+    if !sym_rows.is_empty() {
+        let direct_map: HashMap<String, (String, String)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.refname.clone(),
+                    (e.objectname.clone(), e.objecttype.clone()),
+                )
+            })
+            .collect();
+        let sym_map: HashMap<String, String> = sym_rows.iter().cloned().collect();
+        for (name, immediate_target) in &sym_rows {
+            if !name.starts_with("refs/") || seen.contains(name) {
+                continue;
+            }
+            let in_scope = show_all
+                || (_args.heads && name.starts_with("refs/heads/"))
+                || (_args.remotes && name.starts_with("refs/remotes/"))
+                || (_args.tags && name.starts_with("refs/tags/"));
+            if !in_scope {
+                continue;
+            }
+            if let Some((oid, objtype)) = resolve_symref_target_info(name, &sym_map, &direct_map)
+                && seen.insert(name.clone())
+            {
+                let mut entry = symbolic_ref_entry(name.clone(), immediate_target.clone(), oid);
+                entry.objecttype = objtype;
+                entries.push(entry);
+            }
         }
     }
 
@@ -729,7 +842,80 @@ fn branch_error(source: crate::internal::branch::BranchStoreError) -> CliError {
         .with_stable_code(StableErrorCode::IoReadFailed)
 }
 
+fn probe_ref_object_type(
+    storage: &crate::utils::client_storage::ClientStorage,
+    refname: &str,
+    oid: &ObjectHash,
+) -> CliResult<&'static str> {
+    match storage.get_object_type_bounded(oid) {
+        Ok(ObjectType::Commit) => Ok("commit"),
+        Ok(ObjectType::Tree) => Ok("tree"),
+        Ok(ObjectType::Blob) => Ok("blob"),
+        Ok(ObjectType::Tag) => Ok("tag"),
+        Ok(other) => Err(CliError::fatal(format!(
+            "ref '{refname}' points to unsupported object type '{other:?}'"
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt)),
+        Err(err) => Err(CliError::fatal(format!(
+            "failed to inspect object '{oid}' for ref '{refname}': {err}"
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt)),
+    }
+}
+
+fn resolve_symref_target_info(
+    start: &str,
+    sym_map: &HashMap<String, String>,
+    direct_map: &HashMap<String, (String, String)>,
+) -> Option<(String, String)> {
+    let mut cur = sym_map.get(start)?.as_str();
+    let mut visited = HashSet::new();
+    visited.insert(start);
+    for _ in 0..32 {
+        if !visited.insert(cur) {
+            return None;
+        }
+        if let Some(next) = sym_map.get(cur) {
+            cur = next.as_str();
+            continue;
+        }
+        return direct_map.get(cur).cloned();
+    }
+    None
+}
+
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 fn matches_ref_pattern(refname: &str, pattern: &str) -> bool {
+    if pattern.contains('*') || pattern.contains('?') {
+        return wildcard_matches(pattern, refname)
+            || wildcard_matches(&format!("{pattern}/*"), refname);
+    }
     refname == pattern || refname.ends_with(pattern) || refname.contains(pattern)
 }
 

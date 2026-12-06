@@ -675,3 +675,11 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 原因固定且不回显远端字节，不再误报为空仓库成功。重试前请核对远端 Git 服务或代理
 响应。合法空仓库、支持的 SHA-1/SHA-256 广告、既有命令 hint 和结构化错误字段保持
 原有行为。
+
+
+## Wave AC 补充说明（`CFP-08`、`CFP-12`、`CFP-15`、`CFP-16`）
+
+- **本地 Libra 浅克隆与 `--revision`（`CFP-08`，关闭 `DEFER-CL-06`）**：本地 Libra 源现支持 `--depth`、`--unshallow` 与 `--revision <rev>`（含完整 OID `--revision`），正确持久化 `.libra/shallow` 边界，并在修订缺失时输出 `fatal: remote revision '<rev>' not found`。
+- **`--single-branch [--branch] --mirror`（`CFP-12`）**：`--single-branch` 与 `--mirror`（无论是否搭配 `-b`/`--branch`）组合时仅镜像所选分支引用。
+- **`clone -c remote.<name>.fetch=<refspec>`（`CFP-15`）**：通过 `-c` 传入的 `remote.<name>.fetch` 会在首次克隆拉取中生效并持久化到目标仓库配置。
+- **分离 HEAD `--single-branch` 与空 `remote.<name>.fetch`（`CFP-16`）**：对分离 HEAD 源执行 `--single-branch` 克隆不再合成 `_detached/*` 引用；当 `remote.<name>.fetch` 为空时仅拉取 `HEAD`。

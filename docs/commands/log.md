@@ -877,13 +877,15 @@ recorded identities. (Git's opposite `--mailmap` is not implemented.)
 libra log --no-mailmap
 ```
 
-### `--no-show-signature`
+### `--show-signature` / `--no-show-signature`
 
-Do not display the GPG signature of signed commits. Accepted no-op for Git
-parity: Libra's log never displays commit signatures inline, so it already
-matches the default. (Git's opposite `--show-signature` is not implemented.)
+Verify and display the OpenPGP or SSH signature of signed commits (last-one-wins,
+overriding cascaded `log.showSignature`; `CSN-10`). When active under `--json`,
+each commit entry includes a structured `signature` object. See also
+[`libra verify-commit`](verify-commit.md).
 
 ```bash
+libra log --show-signature -n 5
 libra log --no-show-signature
 ```
 
@@ -1255,3 +1257,8 @@ flag only affects the human rendering layer.
 > `gitdir: <dir>` pointer file (created by `libra clone --separate-git-dir`), this
 > command resolves the real metadata directory and reads `<dir>/libra.db` and
 > `<dir>/objects` instead of `<worktree>/.libra`.
+
+
+## Pager Precedence (Wave AC `LSD-11`)
+
+- Interactive paging follows Git precedence `GIT_PAGER` > `core.pager` > `PAGER` > default `less`, setting `LESS=FRX` and `LV=-c` when unset and bypassing paging when resolved to `""` or `"cat"`.

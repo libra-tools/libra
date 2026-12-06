@@ -231,10 +231,20 @@ pub struct ShowArgs {
     #[clap(long = "no-mailmap")]
     pub no_mailmap: bool,
 
-    /// Do not display the GPG signature of signed commits. Accepted for Git
-    /// parity and is a no-op: Libra's show never displays commit signatures
-    /// inline. (Git's opposite `--show-signature` is not implemented.)
-    #[clap(long = "no-show-signature")]
+    /// Check the validity of a signed commit object and display the signature
+    /// verification output in the commit header.
+    #[clap(
+        long = "show-signature",
+        overrides_with_all = ["show_signature", "no_show_signature"]
+    )]
+    pub show_signature: bool,
+
+    /// Do not display the signature verification output for signed commits,
+    /// countermanding `--show-signature` and `log.showSignature`.
+    #[clap(
+        long = "no-show-signature",
+        overrides_with_all = ["show_signature", "no_show_signature"]
+    )]
     pub no_show_signature: bool,
 
     /// Limit output to matching paths.
@@ -278,6 +288,9 @@ pub struct ShowCommitData {
     /// Note text attached to the commit when `--notes` (or `%N`) is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// Signature verification metadata when `--show-signature` (or `log.showSignature`) is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<Box<crate::command::commit::CommitSignatureJson>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -399,6 +412,11 @@ pub async fn execute_safe(mut args: ShowArgs, output: &OutputConfig) -> CliResul
         args.date = Some(resolve_cli_date(&date)?);
     }
     validate_color_moved_args(&args)?;
+    let _ = crate::command::commit::resolve_log_show_signature(
+        args.show_signature,
+        args.no_show_signature,
+    )
+    .await?;
 
     if output.is_json() {
         let result = run_show(&args).await?;
@@ -670,8 +688,17 @@ async fn render_show_quiet_commit_header(
     } else {
         format!("{notes}\n")
     };
+    let sig_block = show_commit_signature_block(&commit, args).await?;
     let mut output = String::new();
-    display_commit_info(&mut output, &commit, args, color_enabled, &notes, true);
+    display_commit_info(
+        &mut output,
+        &commit,
+        args,
+        color_enabled,
+        &notes,
+        &sig_block,
+        true,
+    );
     Ok(output)
 }
 
@@ -769,7 +796,16 @@ async fn show_commit(
     } else {
         format!("{notes}\n")
     };
-    display_commit_info(&mut output, &commit, args, color_enabled, &notes, false);
+    let sig_block = show_commit_signature_block(&commit, args).await?;
+    display_commit_info(
+        &mut output,
+        &commit,
+        args,
+        color_enabled,
+        &notes,
+        &sig_block,
+        false,
+    );
     let custom_format = args.format.is_some()
         || args
             .pretty
@@ -1319,6 +1355,33 @@ async fn show_note_blocks(commit: &Commit, args: &ShowArgs) -> Vec<(String, Stri
     blocks
 }
 
+async fn verify_commit_for_show(
+    commit: &Commit,
+    args: &ShowArgs,
+) -> CliResult<Option<crate::command::commit::CommitSignatureVerification>> {
+    let show_signature = crate::command::commit::resolve_log_show_signature(
+        args.show_signature,
+        args.no_show_signature,
+    )
+    .await?;
+    if !show_signature {
+        return Ok(None);
+    }
+    let verification = crate::command::commit::verify_commit_signature_detailed(commit)
+        .await
+        .map_err(|err| CliError::fatal(err.to_string()))?;
+    Ok(Some(verification))
+}
+
+async fn show_commit_signature_block(commit: &Commit, args: &ShowArgs) -> CliResult<String> {
+    let Some(verification) = verify_commit_for_show(commit, args).await? else {
+        return Ok(String::new());
+    };
+    Ok(crate::command::commit::format_signature_verification_block(
+        &verification,
+    ))
+}
+
 /// Renders the commit header using the selected format.
 fn display_commit_info(
     output: &mut String,
@@ -1326,6 +1389,7 @@ fn display_commit_info(
     args: &ShowArgs,
     color_enabled: bool,
     notes: &str,
+    sig_block: &str,
     suppress_patch: bool,
 ) {
     // `--format` is Git's alias for `--pretty` (mutually exclusive in clap).
@@ -1350,7 +1414,13 @@ fn display_commit_info(
             extra_hashes: "",
             notes,
         };
-        output.push_str(&formatter.format(commit, &ctx));
+        let formatted = crate::command::log::splice_signature_into_formatted_commit(
+            formatter.format(commit, &ctx),
+            &format_type,
+            "",
+            sig_block,
+        );
+        output.push_str(&formatted);
         // ADR-I979-02 / SA-06 / SAA-07: `Terminator::None` (`format:`) and
         // `FormatType::Separator` never append their own trailing newline —
         // when a non-empty diff/stat block follows, `show_commit` emits the
@@ -1379,7 +1449,12 @@ fn display_commit_info(
         let short_hash = &commit.id.to_string()[..7];
         let (msg, _) = parse_commit_msg(&commit.message);
         let first_line = msg.lines().next().unwrap_or("");
-        output.push_str(&format!("{} {}\n", short_hash.yellow(), first_line));
+        output.push_str(&format!(
+            "{} {}{}\n",
+            short_hash.yellow(),
+            sig_block,
+            first_line
+        ));
     } else {
         // Full format matches the default `show` header layout. `--abbrev-commit`
         // shortens the object name to a 7-character prefix.
@@ -1390,6 +1465,9 @@ fn display_commit_info(
             full.as_str()
         };
         output.push_str(&format!("{} {}\n", "commit".yellow(), hash.yellow()));
+        if !sig_block.is_empty() {
+            output.push_str(sig_block);
+        }
         output.push_str(&format!(
             "Author: {} <{}>\n",
             commit.author.name.trim(),
@@ -1718,6 +1796,15 @@ async fn collect_commit_output(
         _ => get_changed_files_for_commit(&commit, paths).await?,
     };
 
+    let signature = verify_commit_for_show(&commit, args)
+        .await?
+        .as_ref()
+        .map(|verification| {
+            Box::new(crate::command::commit::CommitSignatureJson::from(
+                verification,
+            ))
+        });
+
     Ok(ShowOutput::Commit(ShowCommitData {
         hash: commit.id.to_string(),
         short_hash: commit.id.to_string()[..7].to_string(),
@@ -1739,6 +1826,7 @@ async fn collect_commit_output(
                 .join("\n");
             (!text.is_empty()).then(|| format!("{text}\n"))
         },
+        signature,
         parents: commit
             .parent_commit_ids
             .iter()

@@ -14,14 +14,14 @@
   - `refs/remotes/<remote>/HEAD`：direct remote HEAD 的 Detached commit OID CRUD/CAS（argv 与 `--stdin`）；seeded `Head::Branch` 符号行在默认、`--no-deref` 与 `option no-deref` 下均拒绝且零写（管理符号 remote HEAD 请用 `symbolic-ref`）。
   - `refs/tags/<tag>`（含 `refs/tags/HEAD`）：argv 与 `--stdin` CRUD/CAS，原样保留已存在有效 commit/tag/tree/blob 的对象 id；annotated tag 经严格 header 校验与有界上限（单 tag `<= 1 MiB`、链累计 `<= 4 MiB`、深度 `<= 64`、防环）校验至终叶。
   - `--create-reflog`：公开兼容 no-op（Libra 始终在成功更新 ref 时写 reflog，不引入独立 reflog 开关引擎）。
-- 仍延后边界（`DEFER-UR-01..07`）：
-  - `DEFER-UR-01`：伪引用（`CHERRY_PICK_HEAD`、`ORIG_HEAD`、`MERGE_HEAD`、`REVERT_HEAD`、`FETCH_HEAD`、`AUTO_MERGE`）继续作为 `WorktreePseudoRefs` 的 scoped projection，而非第二套可写存储，由 `update-ref` 拒绝。
-  - `DEFER-UR-02`：任意命名空间（`refs/notes/*` 仍有通用 readable/读写缺口，`refs/prefetch/*`、`refs/rebase-merge/*`、`refs/bundle/*`、`refs/odd/*` 等）拒绝（argv `128`，`--stdin` `129` / `LBR-CLI-003`）。
-  - `DEFER-UR-03`：`no-deref` 作用于 `HEAD`、`delete HEAD`（argv `-d HEAD` 与 stdin `delete HEAD`）与 `unborn` HEAD 创建均 rejected 且零写；`option deref` 仍按未知选项（`128`）拒绝。
-  - `DEFER-UR-04`：经符号 remote HEAD 更新目标（以及在符号 remote HEAD 行上执行 update/create/delete/verify）均拒绝且零写。
-  - `DEFER-UR-05`：`--stdin` `symref-update`/`symref-create`/`symref-delete`/`symref-verify` 仍 not supported（`129` / `LBR-CLI-003`），不因 #556 通用存储而被宣称交付。
-  - `DEFER-UR-06`：direct Detached remote HEAD 的列表渲染限制——`rev-parse` 可解析 direct Detached remote HEAD，但 `branch -r`/`-a`、`show-ref`、`for-each-ref` 列表目前仅渲染符号 `Head::Branch` arrow（`->`），不将 Detached remote HEAD 混同为已支持列表项（Detached remote HEAD list limitation）。
-  - `DEFER-UR-07`：TC-3062..3066 所需的写入悬空/畸形 tag 对象能力延后；当前仅允许指向已存在且有效的对象。
+- Wave AC（2026-12-06，`RBT-02`）全量关闭 `DEFER-UR-01..07`：
+  - `DEFER-UR-01`（已闭环）：可写 worktree 作用域伪引用（`ORIG_HEAD`、`CHERRY_PICK_HEAD`、`MERGE_HEAD`、`REVERT_HEAD`、`REBASE_HEAD`、`FETCH_HEAD`）。
+  - `DEFER-UR-02`（已闭环）：任意 `refs/*` 命名空间（含 `refs/notes/*` 同步、`refs/prefetch/*`、`refs/bundle/*`、`refs/odd/*` 等）。
+  - `DEFER-UR-03`（已闭环）：`--no-deref HEAD` / stdin `option no-deref` 直接分离 `HEAD`、`-d HEAD` / stdin `delete HEAD` 以及 unborn `HEAD` 创建。
+  - `DEFER-UR-04`（已闭环）：符号 `refs/remotes/<r>/HEAD` 的默认解引用与 `--no-deref` 读写删。
+  - `DEFER-UR-05`（已闭环）：`--stdin [-z]` `symref-update`/`symref-create`/`symref-delete`/`symref-verify` 与非 `-z` C 风格引号解码。
+  - `DEFER-UR-06`（已闭环）：direct detached remote `HEAD` 在 `branch -r`/`-a`、`show-ref` 与 `for-each-ref` 中可见。
+  - `DEFER-UR-07`（已闭环）：`refs/tags/*` 允许对象库中存在的悬空/畸形 tag 对象（每跳 tag `<= 1 MiB`）。
 
 ## 设计方案
 

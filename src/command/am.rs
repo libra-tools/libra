@@ -42,7 +42,8 @@ use crate::{
         },
         commit::{append_trailers, create_commit_signatures},
         mailinfo::{
-            QuotedCrMode, invalid_mail, parse_mail_with_options, resolve_quoted_cr, validate_author,
+            AmMailParseError, QuotedCrMode, invalid_mail, parse_mail_bytes_for_am,
+            resolve_quoted_cr, validate_author,
         },
         restore::RestoreArgs,
         save_object, status,
@@ -226,6 +227,11 @@ struct MailPatch {
     message: String,
     patch: String,
     targets: Vec<String>,
+    /// Deferred mailinfo rejection (such as a NUL byte in commit log message or
+    /// `Subject`, `SAA-02` / `t4254#3/#4`) persisted inside an active `am`
+    /// session so follow-up `libra am --abort` / `--skip` succeed cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mailinfo_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -374,6 +380,20 @@ impl AmState {
         }
         let mut total = 0usize;
         for mail in &payload.patches {
+            if let Some(detail) = &mail.mailinfo_error {
+                if detail.is_empty()
+                    || !mail.author.is_empty()
+                    || !mail.author_date.is_empty()
+                    || !mail.message.is_empty()
+                    || !mail.patch.is_empty()
+                    || !mail.targets.is_empty()
+                {
+                    return Err(am_state_error(
+                        "saved am state contains invalid mailinfo failure entry".to_string(),
+                    ));
+                }
+                continue;
+            }
             total = total
                 .checked_add(mail.patch.len())
                 .ok_or_else(|| am_state_error("saved am patch size overflow".to_string()))?;
@@ -616,6 +636,11 @@ async fn retry_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
         ));
     }
     let mail = state.payload.patches[state.payload.current].clone();
+    if let Some(detail) = &mail.mailinfo_error {
+        return Err(invalid_mail(&mail.source, detail).with_hint(
+            "run 'libra am --skip' to skip this patch, or 'libra am --abort' to cancel",
+        ));
+    }
     if !recovery_state_is_pristine(&mail.targets).await? {
         return Err(
             CliError::conflict("cannot retry am: working tree or index is not pristine")
@@ -649,6 +674,11 @@ async fn continue_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput
     ensure_expected_head(&state).await?;
     let one_shot_signoff = resume_signoff_override(args);
     let mail = state.payload.patches[state.payload.current].clone();
+    if let Some(detail) = &mail.mailinfo_error {
+        return Err(invalid_mail(&mail.source, detail).with_hint(
+            "run 'libra am --skip' to skip this patch, or 'libra am --abort' to cancel",
+        ));
+    }
     if !state.payload.paused_in_conflict && recovery_state_is_pristine(&mail.targets).await? {
         let applied = apply_remaining(&mut state, one_shot_signoff, None, output).await?;
         return Ok(AmOutput {
@@ -682,7 +712,11 @@ async fn skip_am(output: &OutputConfig) -> CliResult<AmOutput> {
     ensure_state_head(&state).await?;
     ensure_expected_head(&state).await?;
     let current_targets = state.payload.patches[state.payload.current].targets.clone();
-    reset_hard("HEAD", output).await?;
+    if state.expected_head.is_some() {
+        reset_hard("HEAD", output).await?;
+    } else {
+        restore_empty_worktree(output).await?;
+    }
     cleanup_untracked_patch_targets(&current_targets)?;
 
     state.payload.current += 1;
@@ -1342,6 +1376,11 @@ async fn apply_remaining(
     while state.payload.current < state.payload.patches.len() {
         ensure_expected_head(state).await?;
         let mut mail = state.payload.patches[state.payload.current].clone();
+        if let Some(detail) = &mail.mailinfo_error {
+            return Err(invalid_mail(&mail.source, detail).with_hint(
+                "run 'libra am --skip' to skip this patch, or 'libra am --abort' to cancel",
+            ));
+        }
         let effective_signoff = one_shot_signoff.take().unwrap_or(state.payload.signoff);
         let effective_three_way = one_shot_three_way.take().unwrap_or(state.payload.three_way);
         // PD-09 ③ (#9): pre-resolve every `index` old-blob id through the
@@ -2194,14 +2233,12 @@ fn read_mail_patches(
             ))
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
-        let text = String::from_utf8(bytes).map_err(|_| {
-            CliError::fatal(format!("mail patch '{source}' is not valid UTF-8"))
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-        })?;
         // PD-09 ①: an input whose first line is an mbox envelope carries a
         // whole message series; anything else stays one single mail
-        // (byte-identical to the pre-mbox behavior).
-        let messages = split_mbox(&text);
+        // (byte-identical to the pre-mbox behavior). Split raw bytes before
+        // UTF-8 decoding so 8-bit non-UTF-8 bodies with declared charsets
+        // (`ISO-8859-1`, `Shift_JIS`, `GB18030`, etc.) decode via `mailinfo`.
+        let messages = split_mbox_bytes(&bytes);
         let labelled = messages.len() > 1;
         for (index, message) in messages.iter().enumerate() {
             let label = if labelled {
@@ -2214,22 +2251,39 @@ fn read_mail_patches(
                     "am accepts at most {MAX_MAILS} mails per invocation"
                 )));
             }
-            let parsed = parse_mail_with_options(&label, message, quoted_cr)?;
-            let author = parsed.author();
-            let commit_message = parsed.commit_message();
-            let targets = patch_targets_with_directory(&parsed.apply_patch, strip, directory)
-                .map_err(|detail| invalid_mail(&label, &detail))?;
-            if targets.is_empty() {
-                return Err(invalid_mail(&label, "mail patch contains no file changes"));
+            match parse_mail_bytes_for_am(&label, message, quoted_cr) {
+                Ok(parsed) => {
+                    let author = parsed.author();
+                    let commit_message = parsed.commit_message();
+                    let targets =
+                        patch_targets_with_directory(&parsed.apply_patch, strip, directory)
+                            .map_err(|detail| invalid_mail(&label, &detail))?;
+                    if targets.is_empty() {
+                        return Err(invalid_mail(&label, "mail patch contains no file changes"));
+                    }
+                    patches.push(MailPatch {
+                        source: label,
+                        author,
+                        author_date: parsed.author_date,
+                        message: commit_message,
+                        patch: parsed.apply_patch,
+                        targets,
+                        mailinfo_error: None,
+                    });
+                }
+                Err(AmMailParseError::StartupReject(err)) => return Err(err),
+                Err(AmMailParseError::SessionPause { detail }) => {
+                    patches.push(MailPatch {
+                        source: label,
+                        author: String::new(),
+                        author_date: String::new(),
+                        message: String::new(),
+                        patch: String::new(),
+                        targets: Vec::new(),
+                        mailinfo_error: Some(detail),
+                    });
+                }
             }
-            patches.push(MailPatch {
-                source: label,
-                author,
-                author_date: parsed.author_date,
-                message: commit_message,
-                patch: parsed.apply_patch,
-                targets,
-            });
         }
     }
     Ok(patches)
@@ -2259,29 +2313,43 @@ fn read_mail_stdin(max_bytes: usize) -> CliResult<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Split raw mail text into individual messages (PD-09 ①). Only input
+/// Split raw mail bytes into individual messages (PD-09 ①). Only input
 /// whose FIRST line is an mbox `From ` envelope line is treated as an
 /// mbox: every later envelope line starts a new message. Body content is
 /// preserved byte-for-byte — like `git am`'s default (mboxo) reading, a
 /// quoted `>From ` line is NOT unquoted, and the strict ctime-shaped
 /// envelope test keeps prose `From …` lines inside their message.
-fn split_mbox(text: &str) -> Vec<String> {
-    let first_line = text.split_inclusive('\n').next().unwrap_or("");
-    if !is_mbox_from_line(first_line.trim_end_matches(['\n', '\r'])) {
-        return vec![text.to_string()];
+fn split_mbox_bytes(raw: &[u8]) -> Vec<&[u8]> {
+    let first_line = raw.split_inclusive(|&b| b == b'\n').next().unwrap_or(&[]);
+    if !is_mbox_from_line_bytes(first_line) {
+        return vec![raw];
     }
-    let mut messages: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for line in text.split_inclusive('\n') {
-        if is_mbox_from_line(line.trim_end_matches(['\n', '\r'])) && !current.is_empty() {
-            messages.push(std::mem::take(&mut current));
+    let mut messages: Vec<&[u8]> = Vec::new();
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        if pos > start && is_mbox_from_line_bytes(line) {
+            messages.push(&raw[start..pos]);
+            start = pos;
         }
-        current.push_str(line);
+        pos += line.len();
     }
-    if !current.is_empty() {
-        messages.push(current);
+    if start < raw.len() {
+        messages.push(&raw[start..]);
     }
     messages
+}
+
+fn is_mbox_from_line_bytes(line: &[u8]) -> bool {
+    let mut trimmed = line;
+    while let Some(&last) = trimmed.last() {
+        if matches!(last, b'\n' | b'\r') {
+            trimmed = &trimmed[..trimmed.len() - 1];
+        } else {
+            break;
+        }
+    }
+    std::str::from_utf8(trimmed).is_ok_and(is_mbox_from_line)
 }
 
 /// mbox envelope test matching `git mailsplit`'s `is_from_line` shape:
@@ -2642,6 +2710,7 @@ index abcdef01..0123456789abcdef0123456789abcdef01234567 100644
                 message: "m".to_string(),
                 patch: "diff --git a/f b/f\nnew file mode 100644\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+x\n".to_string(),
                 targets: vec!["f".to_string()],
+                mailinfo_error: None,
             }],
             current: 0,
             three_way: false,

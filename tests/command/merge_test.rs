@@ -20559,3 +20559,133 @@ fn fmt_merge_msg_rejects_oversized_suppress_dest_pattern_cleanly() {
         "expected actionable length diagnostic: {stderr}"
     );
 }
+
+/// CSN-06 AC3/AC5 (#767 / `t7505#14` `TC-0903` & `t7505#15` `TC-0904`):
+/// `merge --no-ff` and `merge --no-ff -e` run `prepare-commit-msg <MERGE_MSG> merge`
+/// BEFORE opening the editor (with `GIT_EDITOR=:` when `!edit` and the resolved editor
+/// when `-e`), support `.git/hooks` + atomic `mv "$1.tmp" "$1"`, and run `commit-msg`
+/// AFTER editing.
+#[cfg(unix)]
+#[test]
+fn merge_prepare_commit_msg_runs_before_editor_and_supports_git_hooks_t7505() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup_diverged = || {
+        let repo = create_diverged_repo_clean();
+        let p = repo.path();
+        let git_hooks = p.join(".git/hooks");
+        fs::create_dir_all(&git_hooks).expect("mkdir .git/hooks");
+        (repo, git_hooks)
+    };
+
+    // 1. `merge --no-ff` (`TC-0903`): `.git/hooks/prepare-commit-msg` gets `$2=merge`,
+    //    `GIT_EDITOR=:`, and atomic `mv "$1.tmp" "$1"` persists into the merge commit.
+    let (repo1, git_hooks1) = setup_diverged();
+    let p1 = repo1.path();
+    let hook1 = git_hooks1.join("prepare-commit-msg");
+    fs::write(
+        &hook1,
+        "#!/bin/sh\n\
+         printf 'MERGE_PREP:%s:%s\\n' \"$2\" \"$GIT_EDITOR\" > \"$1.tmp\"\n\
+         cat \"$1\" >> \"$1.tmp\"\n\
+         mv \"$1.tmp\" \"$1\"\n",
+    )
+    .expect("write prepare hook");
+    fs::set_permissions(&hook1, fs::Permissions::from_mode(0o755)).expect("chmod prepare hook");
+
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-ff", "feature"], p1),
+        "merge --no-ff with .git/hooks/prepare-commit-msg",
+    );
+    let msg1 = stdout_trimmed(&run_libra_command(&["log", "-1", "--format=%B"], p1));
+    assert!(
+        msg1.starts_with("MERGE_PREP:merge::\n"),
+        "TC-0903: prepare-commit-msg must receive source=merge and GIT_EDITOR=:, got:\n{msg1}"
+    );
+
+    // 2. `merge --no-ff -e` (`TC-0904`): `prepare-commit-msg` runs BEFORE editor, receives
+    //    resolved `GIT_EDITOR`, editor sees hook-prepared text, and `commit-msg` runs AFTER editor.
+    let (repo2, git_hooks2) = setup_diverged();
+    let p2 = repo2.path();
+    let prep2 = git_hooks2.join("prepare-commit-msg");
+    fs::write(
+        &prep2,
+        "#!/bin/sh\n\
+         printf '1-prepare:%s:%s\\n' \"$2\" \"$GIT_EDITOR\" >> \"$LIBRA_WORK_TREE/order.log\"\n\
+         printf 'PREPARED_BY_HOOK\\n' > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
+    )
+    .expect("write prepare hook");
+    fs::set_permissions(&prep2, fs::Permissions::from_mode(0o755)).expect("chmod prepare hook");
+
+    let cmsg2 = git_hooks2.join("commit-msg");
+    fs::write(
+        &cmsg2,
+        "#!/bin/sh\n\
+         printf '3-commit-msg:%s\\n' \"$(tr '\\n' '|' < \"$1\")\" >> \"$LIBRA_WORK_TREE/order.log\"\n\
+         printf 'VERIFIED_BY_COMMIT_MSG\\n' >> \"$1\"\n",
+    )
+    .expect("write commit-msg hook");
+    fs::set_permissions(&cmsg2, fs::Permissions::from_mode(0o755)).expect("chmod commit-msg hook");
+
+    let editor2 = p2.join("merge-ed.sh");
+    fs::write(
+        &editor2,
+        "#!/bin/sh\n\
+         printf '2-editor:%s\\n' \"$(tr '\\n' '|' < \"$1\")\" >> \"$PWD/order.log\"\n\
+         printf 'EDITED_AFTER_PREPARE\\n' >> \"$1\"\n",
+    )
+    .expect("write editor");
+    fs::set_permissions(&editor2, fs::Permissions::from_mode(0o755)).expect("chmod editor");
+    let editor2_str = editor2.to_str().expect("utf8 editor").to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "--no-ff", "-e", "feature"],
+            p2,
+            &[("GIT_EDITOR", &editor2_str)],
+        ),
+        "merge --no-ff -e",
+    );
+    let order = fs::read_to_string(p2.join("order.log")).expect("read order.log");
+    let order_lines: Vec<&str> = order.lines().collect();
+    assert_eq!(order_lines.len(), 3, "unexpected order log:\n{order}");
+    assert_eq!(
+        order_lines[0],
+        format!("1-prepare:merge:{editor2_str}"),
+        "prepare-commit-msg must run first with resolved GIT_EDITOR"
+    );
+    assert_eq!(
+        order_lines[1], "2-editor:PREPARED_BY_HOOK|",
+        "editor must receive the hook-prepared MERGE_MSG"
+    );
+    assert!(
+        order_lines[2].starts_with("3-commit-msg:PREPARED_BY_HOOK|EDITED_AFTER_PREPARE"),
+        "commit-msg must run after editor: {}",
+        order_lines[2]
+    );
+    let msg2 = stdout_trimmed(&run_libra_command(&["log", "-1", "--format=%B"], p2));
+    assert!(
+        msg2.contains("PREPARED_BY_HOOK")
+            && msg2.contains("EDITED_AFTER_PREPARE")
+            && msg2.contains("VERIFIED_BY_COMMIT_MSG"),
+        "final merge commit message must reflect prepare -> editor -> commit-msg:\n{msg2}"
+    );
+
+    // 3. Failing `prepare-commit-msg` aborts merge BEFORE mutating HEAD (even with `--no-verify`).
+    let (repo3, git_hooks3) = setup_diverged();
+    let p3 = repo3.path();
+    let head3_before = stdout_trimmed(&run_libra_command(&["rev-parse", "HEAD"], p3));
+    let prep3 = git_hooks3.join("prepare-commit-msg");
+    fs::write(&prep3, "#!/bin/sh\nexit 19\n").expect("write failing prepare hook");
+    fs::set_permissions(&prep3, fs::Permissions::from_mode(0o755)).expect("chmod failing hook");
+    let failed = run_libra_command(&["merge", "--no-ff", "--no-verify", "feature"], p3);
+    assert!(
+        !failed.status.success(),
+        "failing prepare-commit-msg must abort merge even with --no-verify"
+    );
+    assert_eq!(
+        stdout_trimmed(&run_libra_command(&["rev-parse", "HEAD"], p3)),
+        head3_before,
+        "HEAD must be untouched when prepare-commit-msg fails"
+    );
+}

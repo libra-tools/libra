@@ -227,6 +227,7 @@ impl From<RestoreError> for CliError {
                 .with_hint("use --conflict=merge (default) or --conflict=diff3"),
             RestoreError::InvalidPathspec(_) => CliError::fatal(message)
                 .with_stable_code(stable_code)
+                .with_exit_code(128)
                 .with_hint("use supported pathspec magic: top, exclude, icase, literal, glob"),
             RestoreError::NonEmptyWorktreeDirectory(_) => CliError::fatal(message)
                 .with_stable_code(stable_code)
@@ -347,7 +348,7 @@ pub struct RestoreArgs {
     #[clap(long = "pathspec-from-file", value_name = "FILE")]
     pub pathspec_from_file: Option<String>,
     /// Pathspecs read via --pathspec-from-file are separated by NUL, not newlines.
-    #[clap(long = "pathspec-file-nul", requires = "pathspec_from_file")]
+    #[clap(long = "pathspec-file-nul")]
     pub pathspec_file_nul: bool,
     /// Do not show a progress meter. Accepted for Git parity and is a no-op:
     /// Libra's restore never renders a progress meter, so there is nothing to
@@ -385,12 +386,36 @@ pub async fn execute(args: RestoreArgs) {
 /// Returns [`CliError`] when the repository is missing, the source revision or
 /// pathspecs cannot be resolved, object reads fail, or index/worktree writes
 /// fail.
+fn validate_restore_pathspec_from_file_args(args: &RestoreArgs) -> CliResult<()> {
+    if args.pathspec_file_nul && args.pathspec_from_file.is_none() {
+        return Err(CliError::command_usage(
+            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if args.pathspec_from_file.is_some() && !args.pathspec.is_empty() {
+        return Err(CliError::command_usage(
+            "'--pathspec-from-file' and pathspec arguments cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    Ok(())
+}
+
 pub async fn execute_cli_safe(cli_args: RestoreCliArgs, output: &OutputConfig) -> CliResult<()> {
+    if cli_args.inner.pathspec_file_nul && cli_args.inner.pathspec_from_file.is_none() {
+        return Err(CliError::command_usage(
+            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
     if cli_args.patch && cli_args.inner.pathspec_from_file.is_some() {
         return Err(CliError::command_usage(
             "options '--pathspec-from-file' and '--patch' cannot be used together",
-        ));
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
+    validate_restore_pathspec_from_file_args(&cli_args.inner)?;
     if !cli_args.patch
         && cli_args.inner.pathspec.is_empty()
         && cli_args.inner.pathspec_from_file.is_none()
@@ -412,6 +437,7 @@ pub async fn execute_cli_safe(cli_args: RestoreCliArgs, output: &OutputConfig) -
 }
 
 pub async fn execute_safe(args: RestoreArgs, output: &OutputConfig) -> CliResult<()> {
+    validate_restore_pathspec_from_file_args(&args)?;
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
     let result = run_restore(args).await.map_err(CliError::from)?;
     render_restore_output(&result, output)
@@ -899,6 +925,7 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
 }
 
 pub(crate) async fn execute_to_output(args: RestoreArgs) -> CliResult<RestoreOutput> {
+    validate_restore_pathspec_from_file_args(&args)?;
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
     run_restore(args).await.map_err(CliError::from)
 }
@@ -1002,41 +1029,42 @@ fn read_restore_pathspec_from_reader<R: io::Read>(
             }
         };
 
-        if let Some(text) = parse_restore_pathspec_entry(entry, !nul)? {
-            if pathspecs.len() >= max_entries {
-                return Err(format_err(format!(
-                    "pathspec input exceeds maximum of {max_entries} entries"
-                )));
-            }
-            pathspecs.push(text);
+        let text = parse_restore_pathspec_entry(entry, !nul)?;
+        if pathspecs.len() >= max_entries {
+            return Err(format_err(format!(
+                "pathspec input exceeds maximum of {max_entries} entries"
+            )));
         }
+        pathspecs.push(text);
     }
 
     Ok(pathspecs)
 }
 
-fn parse_restore_pathspec_entry(
-    entry: &[u8],
-    decode_quotes: bool,
-) -> Result<Option<String>, RestoreError> {
+fn parse_restore_pathspec_entry(entry: &[u8], decode_quotes: bool) -> Result<String, RestoreError> {
+    const EMPTY_PATHSPEC_MSG: &str = "empty string is not a valid pathspec. please use . instead if you meant to match all paths";
     if entry.is_empty() {
-        return Ok(None);
+        return Err(RestoreError::InvalidPathspec(
+            EMPTY_PATHSPEC_MSG.to_string(),
+        ));
     }
     let text = std::str::from_utf8(entry).map_err(|_| {
         RestoreError::PathspecFileRead("pathspec list contains a non-UTF-8 entry".to_string())
     })?;
     if !decode_quotes {
-        return Ok(Some(text.to_string()));
+        return Ok(text.to_string());
     }
     match crate::utils::text::decode_c_quoted(text) {
         Ok(Some(decoded)) => {
             if decoded.is_empty() {
-                Ok(None)
+                Err(RestoreError::InvalidPathspec(
+                    EMPTY_PATHSPEC_MSG.to_string(),
+                ))
             } else {
-                Ok(Some(decoded))
+                Ok(decoded)
             }
         }
-        Ok(None) => Ok(Some(text.to_string())),
+        Ok(None) => Ok(text.to_string()),
         Err(reason) => Err(RestoreError::PathspecFileRead(format!(
             "line is badly quoted in --pathspec-from-file: {reason}: {text}"
         ))),
@@ -1054,7 +1082,7 @@ async fn compile_restore_pathspecs_at(
 ) -> Result<PathspecSet, RestoreError> {
     if raw.is_empty() {
         return Err(RestoreError::InvalidPathspec(
-            "no pathspec was given".to_string(),
+            "you must specify path(s) to restore (no pathspec was given)".to_string(),
         ));
     }
     let current_dir = env::current_dir().map_err(|_| RestoreError::ReadWorktree)?;
@@ -5601,13 +5629,32 @@ mod tests {
     #[test]
     fn read_restore_pathspec_from_reader_preserves_crlf_quotes_and_nul_semantics() {
         // CRLF strips one CR before LF; unterminated trailing CR stays verbatim; C-quoted line decodes.
-        let input = b"a.txt\r\n\"dir/with space.txt\"\r\n\"\"\ntrail\r";
+        let input = b"a.txt\r\n\"dir/with space.txt\"\r\ntrail\r";
         let parsed = read_restore_pathspec_from_reader(&input[..], None, false, 1024, 16)
             .expect("valid newline pathspec input");
         assert_eq!(parsed, vec!["a.txt", "dir/with space.txt", "trail\r"]);
 
+        // Empty lines, quoted empty strings, and NUL-only entries fail closed matching Git.
+        for (label, payload, nul) in [
+            ("blank line", &b"\n"[..], false),
+            ("quoted empty", &b"\"\"\n"[..], false),
+            ("empty NUL entry", &b"\"quoted\"\0a\r\nb\0\0"[..], true),
+        ] {
+            let err = read_restore_pathspec_from_reader(payload, None, nul, 1024, 16)
+                .expect_err(&format!("{label} must be rejected"));
+            assert!(
+                matches!(err, RestoreError::InvalidPathspec(_)),
+                "{label} expected InvalidPathspec, got: {err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("empty string is not a valid pathspec"),
+                "{label} diagnostic mismatch: {err}"
+            );
+        }
+
         // NUL mode keeps CR/LF and quotes literally.
-        let nul_input = b"\"quoted\"\0a\r\nb\0\0";
+        let nul_input = b"\"quoted\"\0a\r\nb\0";
         let parsed_nul = read_restore_pathspec_from_reader(&nul_input[..], None, true, 1024, 16)
             .expect("valid NUL pathspec input");
         assert_eq!(parsed_nul, vec!["\"quoted\"", "a\r\nb"]);

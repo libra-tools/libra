@@ -1,12 +1,12 @@
 # Repository hooks
 
-Libra can run repository-local lifecycle hooks from `.libra/hooks`. These are
-separate from the hidden `libra hooks` command used by external AI-agent
-integrations. Libra deliberately does not read `.git/hooks` or
-`core.hooksPath`, and the `hooks.gitCompatibility` config key is not
-implemented — setting it is inert (an opt-in Git hooks bridge was evaluated
-and declined on 2026-07-22; see decision D3 in the development compatibility
-register).
+Libra runs repository-local lifecycle hooks using sandboxed directory precedence:
+`core.hooksPath` -> `.libra/hooks` -> `.git/hooks` (Wave AC `CSN-06`). These
+are separate from the hidden `libra hooks` command used by external AI-agent
+integrations. `core.hooksPath` supports repo-relative, absolute, and `~/` paths;
+setting an empty `core.hooksPath=""` disables repository hooks without falling
+back to `.libra/hooks` or `.git/hooks`. The `hooks.gitCompatibility` config key
+remains an inert ordinary config key.
 
 ## Discovery and trust boundary
 
@@ -23,16 +23,17 @@ Hooks are arbitrary code, so Libra copies the selected file into a private,
 read-only execution location and launches it with structured arguments inside
 the required repository sandbox. The hook may write ordinary files within the
 current worktree, but `.git`, `.libra`, `.codex`, and `.agents` are protected.
-Only `prepare-commit-msg` and `commit-msg` receive write access to the current
-worktree's `.libra/COMMIT_EDITMSG`. Writes outside the worktree and network
+Only `prepare-commit-msg` and `commit-msg` receive write access to the staged
+message file passed as `$1` (published atomically back to `.libra/COMMIT_EDITMSG`
+or `.libra/MERGE_MSG`). Writes outside the worktree and network
 access are denied. Runtime is limited to 15 minutes and captured output to 1
 MiB. If the required sandbox backend is unavailable, a customized hook fails
 closed rather than running unsandboxed.
 
 Hook processes do not inherit arbitrary caller environment variables. Libra
 clears the environment, then passes only present `PATH`, home/profile, locale,
-terminal/timezone, and Windows process-location variables, plus the hook
-variables below and command-private temp variables. API tokens, cloud
+terminal/timezone, `GIT_EDITOR`, and Windows process-location variables, plus
+the hook variables below and command-private temp variables. API tokens, cloud
 credentials, agent sockets, and other caller-specific variables are not
 forwarded to repository-controlled code.
 
@@ -51,7 +52,7 @@ metadata directory), `LIBRA_COMMON_DIR` (shared repository metadata),
 | Hook | Timing and arguments | Failure behavior |
 |------|----------------------|------------------|
 | `pre-commit` | Before commit message handling; no arguments. | Blocks the commit. |
-| `prepare-commit-msg` | Before the editor for `commit`, or after `pre-merge-commit` for an automatic merge commit; `<message-file> [source [commit]]`. Sources are `message`, `template`, `merge`, or `commit`. It may edit the message file. | Blocks the commit. |
+| `prepare-commit-msg` | Before the editor for `commit`, or before the merge editor on `MERGE_MSG` (and after `pre-merge-commit` for automatic merge commits); `<message-file> [source [commit]]`. Sources are `message`, `template`, `merge`, or `commit`. It may edit `$1` atomically. | Blocks the commit. |
 | `commit-msg` | After editing/trailers, or after merge-message preparation; `<message-file>`. It may edit the message file. | Blocks the commit. |
 | `post-commit` | After a successful `commit` or automatic merge commit; no arguments. On amend it runs before `post-rewrite`. | Advisory: warns but does not roll back. |
 | `post-checkout` | After a state-changing checkout or switch; `<old-oid> <new-oid> <branch-flag>`, where the flag is `1` for branch/detached checkout and `0` for path restoration. Already-on/show-current operations do not run it. | Advisory. |
@@ -70,13 +71,14 @@ complete.
 
 ## Escape valves
 
-- `libra commit --no-verify` skips all repository hooks for that commit;
-  `--disable-pre` skips only `pre-commit`.
-- `libra merge --no-verify` skips all hooks for that merge, including message
-  hooks, `post-commit`, and a pending `pre-merge-commit` during `--continue`.
-- `LIBRA_NO_HOOKS=1` skips repository hooks for commands without a dedicated
-  flag, including checkout, switch, rebase, and pull. The values `true`, `yes`,
-  and `on` are also accepted.
+- `libra commit --no-verify` aligns with Git: it skips `pre-commit` and
+  `commit-msg` while still running `prepare-commit-msg`; `--disable-pre` skips
+  only `pre-commit`.
+- `libra merge --no-verify` skips `pre-merge-commit` and `commit-msg` while
+  still running `prepare-commit-msg` (and `post-commit` / `post-merge`).
+- `LIBRA_NO_HOOKS=1` skips all repository hooks across every command (including
+  `prepare-commit-msg`, `post-*`, checkout, switch, rebase, and pull). The
+  values `true`, `yes`, and `on` are also accepted.
 
 These controls bypass repository policy. Prefer fixing the hook or sandbox
 configuration when possible.

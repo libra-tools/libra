@@ -360,3 +360,11 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 同名 unborn orphan 使用 -f 时清空索引。当前位于 unborn 分支 `<same>` 时，`checkout -f --orphan <same>` 退出 0，通过 `write_atomic` 原子清空索引（index 为符号链接时 fail-closed 拒绝），保持 `HEAD` unborn 且分支名不变，工作树文件字节完整保留并变为未跟踪。
 
 同名 unborn orphan 不使用 -f 时清空索引。当前位于 unborn 分支 `<same>` 时，`checkout --orphan <same>` 复用同一重建路径：退出 0、原子清空索引、保持 `HEAD` unborn 与原分支名、保留工作树文件。已提交同名分支仍以 `LBR-CONFLICT-002`（退出 128）拒绝，普通新名称 `checkout --orphan <new-name>` 继续保留原索引。
+
+
+## Wave AC 补充说明（`CSR2-04`、`CSR2-11`、`CSR2-12`、`CFP-05`）
+
+- `checkout -p` / `--patch` 跳过远端跟踪分支 DWIM 猜测，始终按 tree-ish 或 pathspec 解析参数（`CSR2-04`）。
+- 远端跟踪分支 DWIM 歧义遵循 `advice.checkoutAmbiguousRemoteBranchName`（默认输出 Git 风格 `hint:` 提示；`CFP-05`）。
+- 目标与当前提交相同时，`checkout -B`、`--detach` 与 `-b` 保留已暂存与未暂存的本地改动（`CSR2-11`）。
+- 在 unborn `HEAD` 上，当索引与 `<start-point>` 一致时允许执行 `checkout -b/-B <new> <start-point>`（`CSR2-12`）。

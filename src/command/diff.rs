@@ -586,6 +586,25 @@ pub struct DiffArgs {
     #[clap(long = "no-renames", overrides_with = "find_renames")]
     pub no_renames: bool,
 
+    /// Detect copies as well as renames (`-C[<n>]`, `--find-copies[=<n>]`).
+    /// Passing `-C` once inspects modified files as copy sources; passing `-C`
+    /// twice (`-C -C`) or `--find-copies-harder` inspects all unmodified files
+    /// as copy sources too.
+    #[clap(
+        short = 'C',
+        long = "find-copies",
+        value_name = "n",
+        num_args = 0..=1,
+        default_missing_value = "50",
+        action = clap::ArgAction::Append,
+    )]
+    pub find_copies: Vec<String>,
+
+    /// Inspect unmodified files as candidates for the source of copy
+    /// (equivalent to passing `-C` twice).
+    #[clap(long = "find-copies-harder")]
+    pub find_copies_harder: bool,
+
     /// Limit the number of rename candidates considered during exhaustive
     /// inexact rename detection, overriding `diff.renameLimit`. `0` and
     /// negative values disable the cap.
@@ -871,6 +890,9 @@ pub enum DiffError {
     #[error("invalid argument to find-renames: '{0}'")]
     InvalidRenameScore(String),
 
+    #[error("invalid argument to find-copies: '{0}'")]
+    InvalidCopyScore(String),
+
     #[error("invalid argument to -l: '{0}'")]
     InvalidRenameLimit(String),
 
@@ -890,6 +912,11 @@ pub enum DiffError {
     /// `core.fileMode`); the message is already user-facing.
     #[error("{0}")]
     InvalidConfig(String),
+
+    /// Contradictory whitespace rule combination (e.g. `tab-in-indent` +
+    /// `indent-with-non-tab`), matching Git's fatal exit 128 (`DFP-10` / `#818`).
+    #[error("{0}")]
+    InvalidWhitespaceRule(&'static str),
 
     #[error("failed to read config '{key}': {detail}")]
     DiffConfigRead { key: &'static str, detail: String },
@@ -980,6 +1007,11 @@ impl From<DiffError> for CliError {
                 .with_hint(
                     "use -M, -M<n> (e.g. -M90%), or --find-renames=<n>; a pathspec after a bare -M must follow '--'",
                 ),
+            DiffError::InvalidCopyScore(_) => CliError::command_usage(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint(
+                    "use -C, -C<n> (e.g. -C90%), -C -C, or --find-copies=<n>",
+                ),
             DiffError::InvalidRenameLimit(_) => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("pass an integer limit to -l (e.g. -l 100, or -l 0 for unlimited)"),
@@ -999,6 +1031,9 @@ impl From<DiffError> for CliError {
                 .with_hint(format!("fix the offending value with 'libra config {key} <value>'")),
             DiffError::InvalidConfig(_) => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
+            DiffError::InvalidWhitespaceRule(_) => CliError::fatal(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
             DiffError::DiffConfigRead { .. } => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::IoReadFailed),
             DiffError::InvalidColorMoved(_) => CliError::fatal(message)
@@ -1189,7 +1224,7 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
             output,
             io::stdout().is_terminal(),
         )?;
-        apply_diff_prefixes(&mut result, &config.prefixes);
+        apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
     }
     let palette = if !result.external_diff_applied
         && !output.is_json()
@@ -1207,6 +1242,7 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
         output,
         config.core_whitespace,
         config.ws_error_highlight,
+        config.quote_path,
         &palette,
     )
 }
@@ -2446,7 +2482,7 @@ impl NoIndexDiffProcessor<'_> {
 /// prefixes, and exits 1 when anything differs (Git's `--no-index` implies
 /// `--exit-code`).
 async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliResult<()> {
-    let (result, core_whitespace, ws_error_highlight, palette) =
+    let (result, core_whitespace, ws_error_highlight, quote_path, palette) =
         compute_no_index_diff_with_budget(args, output, NoIndexBudget::default()).await?;
     let mut local_args = args.clone();
     local_args.exit_code = true;
@@ -2456,6 +2492,7 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
         output,
         core_whitespace,
         ws_error_highlight,
+        quote_path,
         &palette,
     )
 }
@@ -2468,6 +2505,7 @@ async fn compute_no_index_diff_with_budget(
     DiffOutput,
     options::WhitespaceRule,
     options::WsErrorHighlight,
+    bool,
     options::DiffColorPalette,
 )> {
     let mut paths = args.pathspec.clone();
@@ -2496,6 +2534,13 @@ async fn compute_no_index_diff_with_budget(
             .map_err(CliError::from)?
     } else {
         options::WhitespaceRule::default()
+    };
+    let quote_path = if in_repo {
+        options::configured_core_quote_path()
+            .await
+            .map_err(CliError::from)?
+    } else {
+        true
     };
     let palette = if !output.is_json()
         && !output.quiet
@@ -3121,7 +3166,13 @@ async fn compute_no_index_diff_with_budget(
         apply_orderfile(&mut result, patterns).map_err(CliError::from)?;
     }
     apply_rotate_or_skip(args, &mut result).map_err(CliError::from)?;
-    Ok((result, core_whitespace, ws_error_highlight, palette))
+    Ok((
+        result,
+        core_whitespace,
+        ws_error_highlight,
+        quote_path,
+        palette,
+    ))
 }
 
 #[cfg(unix)]
@@ -3632,7 +3683,7 @@ pub(crate) async fn run_diff_for_service(mut args: DiffArgs) -> Result<DiffOutpu
         // Service callers (format-patch) need the same `--relative` strip as
         // the CLI before prefix rendering.
         apply_relative_filter(&args, &mut result);
-        apply_diff_prefixes(&mut result, &config.prefixes);
+        apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
     }
     // Same read-only sparse-view scoping as the CLI: only the pure-browsing
     // working-tree diff is filtered, never `--staged` or rev-vs-rev.
@@ -3695,6 +3746,7 @@ async fn run_diff_for_service_bounded_inner(
     // MC-31: bounded MCP diff always disables rename detection regardless of
     // `diff.renames` so there is no unbounded rename post-pass.
     config.rename_threshold = None;
+    config.copy_mode = options::CopyDetectMode::None;
     let bounded = compare::BoundedDiffOptions {
         max_file_bytes: compare::MCP_DIFF_MAX_FILE_BYTES,
         max_file_lines: compare::MCP_DIFF_MAX_FILE_LINES,
@@ -3706,7 +3758,7 @@ async fn run_diff_for_service_bounded_inner(
     };
     let mut result = compare::run_diff_bounded(&args, &config, &diff_algorithm, bounded).await?;
     apply_relative_filter(&args, &mut result);
-    apply_diff_prefixes(&mut result, &config.prefixes);
+    apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
     if !args.staged && args.new.is_none() && args.combined_revisions.is_empty() {
         apply_sparse_view_filter(&mut result).await;
     }
@@ -3762,7 +3814,7 @@ pub(crate) async fn run_diff_for_service_word_diff(
         if word_diff.mode.is_some() {
             apply_word_diff(&args, &word_diff, &mut result, &output, false)?;
         }
-        apply_diff_prefixes(&mut result, &config.prefixes);
+        apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
     }
     Ok(result)
 }
@@ -3859,48 +3911,83 @@ fn refresh_diff_totals(result: &mut DiffOutput) {
     result.total_deletions = result.files.iter().map(|file| file.deletions).sum();
 }
 
+#[cfg(test)]
 fn apply_diff_prefixes(result: &mut DiffOutput, prefixes: &DiffPrefixes) {
-    if prefixes.source == "a/" && prefixes.destination == "b/" {
+    apply_diff_prefixes_with_quote(result, prefixes, true);
+}
+
+fn replace_header_record(header: &mut String, from: &str, to: &str) {
+    if from == to || from.is_empty() {
         return;
     }
+    let mut search_start = 0usize;
+    while let Some(rel) = header[search_start..].find(from) {
+        let start = search_start + rel;
+        let end = start + from.len();
+        let before_ok = start == 0 || header.as_bytes()[start - 1] == b'\n';
+        let after_ok = end == header.len() || matches!(header.as_bytes()[end], b'\n' | b'\r');
+        if before_ok && after_ok {
+            header.replace_range(start..end, to);
+            search_start = start + to.len();
+        } else {
+            search_start = start + 1;
+            while search_start < header.len() && !header.is_char_boundary(search_start) {
+                search_start += 1;
+            }
+        }
+    }
+}
+
+fn apply_diff_prefixes_with_quote(
+    result: &mut DiffOutput,
+    prefixes: &DiffPrefixes,
+    quote_path: bool,
+) {
+    let default_prefixes = prefixes.source == "a/" && prefixes.destination == "b/";
     for file in &mut result.files {
         let old_path = file.rename_from.as_deref().unwrap_or(&file.path);
+        let q_old = quote_c_style_path(old_path, quote_path);
+        let q_new = quote_c_style_path(&file.path, quote_path);
+        let q_old_prefixed = quote_c_style_prefixed_path(&prefixes.source, old_path, quote_path);
+        let q_new_prefixed =
+            quote_c_style_prefixed_path(&prefixes.destination, &file.path, quote_path);
+        if default_prefixes && q_old == old_path && q_new == file.path {
+            continue;
+        }
         let mut replacements = vec![
             (
                 format!("diff --git a/{old_path} b/{}", file.path),
-                format!(
-                    "diff --git {}{old_path} {}{}",
-                    prefixes.source, prefixes.destination, file.path
-                ),
+                format!("diff --git {q_old_prefixed} {q_new_prefixed}"),
             ),
             (
-                format!("--- a/{old_path}"),
-                format!("--- {}{old_path}", prefixes.source),
+                format!("rename from {old_path}"),
+                format!("rename from {q_old}"),
             ),
+            (
+                format!("rename to {}", file.path),
+                format!("rename to {q_new}"),
+            ),
+            (
+                format!("copy from {old_path}"),
+                format!("copy from {q_old}"),
+            ),
+            (format!("copy to {}", file.path), format!("copy to {q_new}")),
+            (format!("--- a/{old_path}"), format!("--- {q_old_prefixed}")),
             (
                 format!("+++ b/{}", file.path),
-                format!("+++ {}{}", prefixes.destination, file.path),
+                format!("+++ {q_new_prefixed}"),
             ),
             (
                 format!("Binary files a/{old_path} and b/{} differ", file.path),
-                format!(
-                    "Binary files {}{old_path} and {}{} differ",
-                    prefixes.source, prefixes.destination, file.path
-                ),
+                format!("Binary files {q_old_prefixed} and {q_new_prefixed} differ"),
             ),
             (
                 format!("Binary files /dev/null and b/{} differ", file.path),
-                format!(
-                    "Binary files /dev/null and {}{} differ",
-                    prefixes.destination, file.path
-                ),
+                format!("Binary files /dev/null and {q_new_prefixed} differ"),
             ),
             (
                 format!("Binary files a/{old_path} and /dev/null differ"),
-                format!(
-                    "Binary files {}{old_path} and /dev/null differ",
-                    prefixes.source
-                ),
+                format!("Binary files {q_old_prefixed} and /dev/null differ"),
             ),
         ];
         if file.is_unmerged() {
@@ -3911,7 +3998,7 @@ fn apply_diff_prefixes(result: &mut DiffOutput, prefixes: &DiffPrefixes) {
                 ),
                 format!(
                     "--- {}",
-                    quote_unmerged_prefixed_path(&prefixes.source, Path::new(old_path))
+                    quote_c_style_prefixed_path(&prefixes.source, old_path, quote_path)
                 ),
             ));
             replacements.push((
@@ -3921,43 +4008,27 @@ fn apply_diff_prefixes(result: &mut DiffOutput, prefixes: &DiffPrefixes) {
                 ),
                 format!(
                     "+++ {}",
-                    quote_unmerged_prefixed_path(&prefixes.destination, Path::new(&file.path))
+                    quote_c_style_prefixed_path(&prefixes.destination, &file.path, quote_path)
                 ),
             ));
         }
-        let mut before_hunk = true;
-        let mut rewritten = String::with_capacity(file.raw_diff.len());
-        for segment in file.raw_diff.split_inclusive('\n') {
-            let (line, ending) = split_diff_line_ending(segment);
-            if line.starts_with("@@") {
-                before_hunk = false;
-            }
-            if before_hunk {
-                rewritten.push_str(&apply_diff_prefixes_to_line(line, &replacements));
-                rewritten.push_str(ending);
-            } else {
-                rewritten.push_str(segment);
-            }
+        // Separate the header section from hunk bodies. Using `replace_header_record`
+        // handles paths with embedded `\n` cleanly (a line-by-line split would tear
+        // `diff --git a/foo\nbar b/foo\nbar` across two lines).
+        let (header_end, body) = if file.raw_diff.starts_with("@@") {
+            (0, file.raw_diff.as_str())
+        } else if let Some(pos) = file.raw_diff.find("\n@@") {
+            (pos + 1, &file.raw_diff[pos + 1..])
+        } else {
+            (file.raw_diff.len(), "")
+        };
+        let mut header = file.raw_diff[..header_end].to_string();
+        for (from, to) in &replacements {
+            replace_header_record(&mut header, from, to);
         }
-        file.raw_diff = rewritten;
+        header.push_str(body);
+        file.raw_diff = header;
     }
-}
-
-fn split_diff_line_ending(segment: &str) -> (&str, &str) {
-    let Some(without_lf) = segment.strip_suffix('\n') else {
-        return (segment, "");
-    };
-    match without_lf.strip_suffix('\r') {
-        Some(line) => (line, "\r\n"),
-        None => (without_lf, "\n"),
-    }
-}
-
-fn apply_diff_prefixes_to_line(line: &str, replacements: &[(String, String)]) -> String {
-    replacements
-        .iter()
-        .find_map(|(from, to)| (line == from).then(|| to.clone()))
-        .unwrap_or_else(|| line.to_string())
 }
 
 /// Word-diff rendering mode (`--word-diff=<MODE>`), excluding `none` (which
@@ -4780,9 +4851,46 @@ enum DiffAlgorithmEvent {
 /// Git retains anchors across named/Myers/Histogram selectors, clears them only
 /// for the `--patience` shorthand, and reactivates the retained set if a later
 /// `--anchored` selects patience again.
+fn find_diff_subcommand_index(argv: &[String]) -> Option<usize> {
+    let mut idx = 1usize;
+    while idx < argv.len() {
+        let arg = argv[idx].as_str();
+        if arg == "diff" {
+            return Some(idx);
+        }
+        if arg == "--" {
+            return argv
+                .get(idx + 1)
+                .filter(|next| next.as_str() == "diff")
+                .map(|_| idx + 1);
+        }
+        if matches!(
+            arg,
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--max-connections"
+                | "--color"
+                | "--progress"
+                | "--json"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        // First non-option token is another subcommand, not `diff`.
+        return None;
+    }
+    None
+}
+
 pub(crate) fn record_algorithm_selector_events(args: &mut DiffArgs, argv: &[String]) {
     args.algorithm_events.clear();
-    let Some(diff_idx) = argv.iter().position(|arg| arg == "diff") else {
+    let Some(diff_idx) = find_diff_subcommand_index(argv) else {
         return;
     };
     let mut idx = diff_idx + 1;
@@ -4871,9 +4979,18 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
         false
     };
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CliRenameCopyMode {
+        None,
+        Rename,
+        Copy,
+    }
+
     let mut pos_cursor: usize = 0;
-    let mut saw_rename_flag = false;
-    let mut last_rename_value: Option<String> = None;
+    let mut saw_rename_copy_flag = false;
+    let mut rename_copy_mode = CliRenameCopyMode::None;
+    let mut last_rename_copy_score: Option<String> = None;
+    let mut saw_copies_harder = false;
     let mut saw_break_flag = false;
     let mut last_break_value: Option<String> = None;
     let mut saw_dirstat_flag = false;
@@ -4886,8 +5003,9 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
             break;
         }
         if arg == "-M" || arg == "--find-renames" {
-            saw_rename_flag = true;
-            last_rename_value = Some("50".to_string());
+            saw_rename_copy_flag = true;
+            rename_copy_mode = CliRenameCopyMode::Rename;
+            last_rename_copy_score = Some("50".to_string());
             if let Some(next) = diff_argv.get(idx + 1)
                 && next != "--"
                 && !next.starts_with('-')
@@ -4902,22 +5020,77 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
             continue;
         }
         if arg == "--no-renames" {
-            saw_rename_flag = true;
-            last_rename_value = None;
+            saw_rename_copy_flag = true;
+            rename_copy_mode = CliRenameCopyMode::None;
+            last_rename_copy_score = None;
             idx += 1;
             continue;
         }
         if let Some(val) = arg.strip_prefix("--find-renames=") {
-            saw_rename_flag = true;
-            last_rename_value = Some(val.to_string());
+            saw_rename_copy_flag = true;
+            rename_copy_mode = CliRenameCopyMode::Rename;
+            last_rename_copy_score = Some(val.to_string());
             idx += 1;
             continue;
         }
         if let Some(val) = arg.strip_prefix("-M")
             && !val.is_empty()
         {
-            saw_rename_flag = true;
-            last_rename_value = Some(val.strip_prefix('=').unwrap_or(val).to_string());
+            saw_rename_copy_flag = true;
+            rename_copy_mode = CliRenameCopyMode::Rename;
+            last_rename_copy_score = Some(val.strip_prefix('=').unwrap_or(val).to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--find-copies" {
+            saw_rename_copy_flag = true;
+            if rename_copy_mode == CliRenameCopyMode::Copy {
+                saw_copies_harder = true;
+            }
+            rename_copy_mode = CliRenameCopyMode::Copy;
+            last_rename_copy_score = Some("50".to_string());
+            if let Some(next) = diff_argv.get(idx + 1)
+                && next != "--"
+                && !next.starts_with('-')
+            {
+                let insert_at = pos_cursor.min(args.pathspec.len());
+                args.pathspec.insert(insert_at, next.clone());
+                pos_cursor += 1;
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        if arg == "--find-copies-harder" {
+            saw_rename_copy_flag = true;
+            saw_copies_harder = true;
+            rename_copy_mode = CliRenameCopyMode::Copy;
+            if last_rename_copy_score.is_none() {
+                last_rename_copy_score = Some("50".to_string());
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--find-copies=") {
+            saw_rename_copy_flag = true;
+            if rename_copy_mode == CliRenameCopyMode::Copy {
+                saw_copies_harder = true;
+            }
+            rename_copy_mode = CliRenameCopyMode::Copy;
+            last_rename_copy_score = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C")
+            && !val.is_empty()
+        {
+            saw_rename_copy_flag = true;
+            if rename_copy_mode == CliRenameCopyMode::Copy {
+                saw_copies_harder = true;
+            }
+            rename_copy_mode = CliRenameCopyMode::Copy;
+            last_rename_copy_score = Some(val.strip_prefix('=').unwrap_or(val).to_string());
             idx += 1;
             continue;
         }
@@ -5023,9 +5196,35 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
         idx += 1;
     }
 
-    if saw_rename_flag {
-        args.no_renames = last_rename_value.is_none();
-        args.find_renames = last_rename_value;
+    if saw_rename_copy_flag {
+        if saw_copies_harder {
+            args.no_renames = false;
+            args.find_renames = None;
+            args.find_copies = vec![last_rename_copy_score.unwrap_or_else(|| "50".to_string())];
+            args.find_copies_harder = true;
+        } else {
+            match rename_copy_mode {
+                CliRenameCopyMode::None => {
+                    args.no_renames = true;
+                    args.find_renames = None;
+                    args.find_copies.clear();
+                    args.find_copies_harder = false;
+                }
+                CliRenameCopyMode::Rename => {
+                    args.no_renames = false;
+                    args.find_renames = last_rename_copy_score;
+                    args.find_copies.clear();
+                    args.find_copies_harder = false;
+                }
+                CliRenameCopyMode::Copy => {
+                    args.no_renames = false;
+                    args.find_renames = None;
+                    args.find_copies =
+                        vec![last_rename_copy_score.unwrap_or_else(|| "50".to_string())];
+                    args.find_copies_harder = false;
+                }
+            }
+        }
     }
     if saw_break_flag {
         args.break_rewrites = last_break_value;
@@ -5675,6 +5874,101 @@ pub(crate) struct WorktreeContents {
 impl WorktreeContents {
     fn get(&self, path: &Path) -> Option<&ObjectHash> {
         self.entries.get(path)
+    }
+
+    /// Bounded worktree read for copy-detection scoring: enforces `max_bytes`
+    /// while reading from the opened file descriptor and returns
+    /// [`crate::utils::worktree_conversion::BoundedCleanBlobRead`] so even
+    /// skipped reads report any raw bytes streamed from disk.
+    fn read_bounded(
+        &self,
+        path: &Path,
+        expected: &ObjectHash,
+        max_bytes: u64,
+    ) -> Result<crate::utils::worktree_conversion::BoundedCleanBlobRead, DiffError> {
+        use crate::utils::worktree_conversion::BoundedCleanBlobRead;
+
+        let absolute = util::workdir_to_absolute(path);
+        if !self.clean {
+            let meta =
+                std::fs::symlink_metadata(&absolute).map_err(|error| DiffError::FileRead {
+                    path: absolute.display().to_string(),
+                    detail: error.to_string(),
+                })?;
+            if meta.file_type().is_symlink() {
+                let target =
+                    std::fs::read_link(&absolute).map_err(|error| DiffError::FileRead {
+                        path: absolute.display().to_string(),
+                        detail: error.to_string(),
+                    })?;
+                let bytes = target.as_os_str().as_encoded_bytes().to_vec();
+                let len = bytes.len() as u64;
+                return Ok(if len <= max_bytes {
+                    BoundedCleanBlobRead::Content {
+                        bytes,
+                        consumed: len,
+                    }
+                } else {
+                    BoundedCleanBlobRead::ExceededBudget { consumed: len }
+                });
+            }
+            if meta.len() > max_bytes {
+                return Ok(BoundedCleanBlobRead::ExceededBudget { consumed: 0 });
+            }
+            let file = std::fs::File::open(&absolute).map_err(|error| DiffError::FileRead {
+                path: absolute.display().to_string(),
+                detail: error.to_string(),
+            })?;
+            let mut limited = std::io::Read::take(file, max_bytes.saturating_add(1));
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut limited, &mut bytes).map_err(|error| {
+                DiffError::FileRead {
+                    path: absolute.display().to_string(),
+                    detail: error.to_string(),
+                }
+            })?;
+            let len = bytes.len() as u64;
+            if len > max_bytes {
+                return Ok(BoundedCleanBlobRead::ExceededBudget { consumed: len });
+            }
+            return Ok(BoundedCleanBlobRead::Content {
+                bytes,
+                consumed: len,
+            });
+        }
+
+        let outcome = crate::utils::worktree_conversion::read_clean_blob_bytes_bounded(
+            &absolute,
+            crate::utils::worktree_conversion::CleanMode::Normal,
+            max_bytes,
+            || {
+                crate::command::status_io_worker::index_has_text_crlf(
+                    self.selected_index.get(path).copied(),
+                )
+            },
+        )
+        .map_err(|error| DiffError::FileRead {
+            path: absolute.display().to_string(),
+            detail: error.to_string(),
+        })?;
+        match outcome {
+            BoundedCleanBlobRead::ExceededBudget { consumed } => {
+                Ok(BoundedCleanBlobRead::ExceededBudget { consumed })
+            }
+            BoundedCleanBlobRead::Content { bytes, consumed } => {
+                if *expected != ObjectHash::zero_for_kind(git_internal::hash::get_hash_kind())
+                    && calculate_object_hash(ObjectType::Blob, &bytes) != *expected
+                {
+                    return Err(DiffError::FileRead {
+                        path: absolute.display().to_string(),
+                        detail:
+                            "worktree content or attributes changed during diff; retry the command"
+                                .to_string(),
+                    });
+                }
+                Ok(BoundedCleanBlobRead::Content { bytes, consumed })
+            }
+        }
     }
 
     fn read(&self, path: &Path, expected: &ObjectHash) -> Result<Vec<u8>, DiffError> {
@@ -6714,6 +7008,12 @@ pub(crate) struct RenameDetectionSkips {
     /// `diff.renameComparisonBudget` was exhausted; every scored inexact
     /// edge was discarded (§B.4.2.5 触顶规则).
     inexact_discarded_by_budget: bool,
+    /// `-C -C` / `--find-copies-harder` degraded to modified sources only due to
+    /// `diff.renameLimit`; carries the minimum recommended `diff.renameLimit`.
+    copy_degraded_to_modified: Option<usize>,
+    /// Inexact copy detection was skipped completely due to `diff.renameLimit`;
+    /// carries the minimum recommended `diff.renameLimit`.
+    copy_skipped_by_limit: Option<usize>,
 }
 
 pub(super) const DEFAULT_RENAME_LIMIT: usize = 1000;
@@ -7868,7 +8168,8 @@ fn check_whitespace_in_file(
     let mut problems = Vec::new();
     let mut new_lineno = 0usize;
     let mut reported_blank_at_eof = false;
-    for segment in raw_diff.split_inclusive('\n') {
+    let mut segments = raw_diff.split_inclusive('\n').peekable();
+    while let Some(segment) = segments.next() {
         let line = segment.strip_suffix('\n').unwrap_or(segment);
         if line.starts_with("@@") {
             // `@@ -a,b +c,d @@`: the next added/context line is new-file line c.
@@ -7886,7 +8187,9 @@ fn check_whitespace_in_file(
             // Added line: check conflict markers unconditionally (even under
             // `-whitespace`), then whitespace warnings terminated with `.`
             // followed by the offending `+` line (matching Git's
-            // `checkdiff_consume`), then advance the new-file counter.
+            // `checkdiff_consume`), then `incomplete-line` when followed by
+            // `\ No newline at end of file`, then `blank-at-eof`, then advance
+            // the new-file counter.
             if is_leftover_conflict_marker(content, marker_size) {
                 problems.push(format!("{path}:{new_lineno}: leftover conflict marker"));
             }
@@ -7894,6 +8197,15 @@ fn check_whitespace_in_file(
             if !ws_errors.is_empty() {
                 problems.push(format!("{path}:{new_lineno}: {}.", ws_errors.join(", ")));
                 problems.push(format!("+{content}"));
+            }
+            let next_is_no_newline = segments
+                .peek()
+                .map(|next| next.strip_suffix('\n').unwrap_or(next))
+                .is_some_and(|next| next.starts_with("\\ No newline"));
+            if !rule.disabled && rule.incomplete_line && next_is_no_newline {
+                problems.push(format!(
+                    "{path}:{new_lineno}: no newline at the end of file."
+                ));
             }
             if !rule.disabled
                 && rule.blank_at_eof
@@ -10316,6 +10628,8 @@ async fn diff_text(
         no_color_moved: false,
         find_renames: None,
         no_renames: false,
+        find_copies: Vec::new(),
+        find_copies_harder: false,
         rename_limit: None,
         orderfile: None,
         rotate_to: None,
@@ -10341,7 +10655,7 @@ async fn diff_text(
         &DiffAlgorithm::Myers,
     )
     .await?;
-    apply_diff_prefixes(&mut result, &config.prefixes);
+    apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
     Ok(format_unified_diff(&result))
 }
 

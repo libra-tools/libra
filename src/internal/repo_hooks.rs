@@ -1,4 +1,5 @@
-//! Sandboxed repository-local hooks under `.libra/hooks`.
+//! Sandboxed repository-local hooks (`core.hooksPath`, `.libra/hooks`, and
+//! `.git/hooks` fallback).
 //!
 //! This is deliberately separate from [`crate::internal::ai::hooks`], which
 //! ingests lifecycle events emitted by external AI agents. Repository hooks
@@ -170,6 +171,10 @@ pub enum RepoHookError {
         #[source]
         source: std::io::Error,
     },
+    #[error("failed to stage repository hook message file '{path}': {detail}")]
+    MessageFileStage { path: PathBuf, detail: String },
+    #[error("failed to read repository hook configuration '{key}': {detail}")]
+    ConfigRead { key: &'static str, detail: String },
     #[error("sandboxed repository hook '{path}' could not run: {detail}")]
     Sandbox { path: PathBuf, detail: String },
     #[error("repository hook '{}' refused by active hook policy", hook.as_str())]
@@ -188,9 +193,13 @@ pub fn runnable_commit_hooks() -> Result<Vec<RepoHook>, RepoHookError> {
         RepoHook::CommitMsg,
         RepoHook::PostCommit,
     ];
+    if repo_hooks_disabled() {
+        return Ok(Vec::new());
+    }
+    let hooks_path_config = read_core_hooks_path_sync()?;
     let mut runnable = Vec::new();
     for hook in COMMIT_HOOKS {
-        if resolve_runnable_hook(hook)?.is_some() {
+        if resolve_runnable_hook_with_config(hook, hooks_path_config.as_deref())?.is_some() {
             runnable.push(hook);
         }
     }
@@ -203,41 +212,198 @@ struct ResolvedHookContext {
     hook_path: PathBuf,
 }
 
-fn resolve_runnable_hook(hook: RepoHook) -> Result<Option<ResolvedHookContext>, RepoHookError> {
-    if repo_hooks_disabled() {
-        return Ok(None);
+async fn read_core_hooks_path_async() -> Result<Option<String>, RepoHookError> {
+    crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "core.hooksPath",
+    )
+    .await
+    .map_err(|error| RepoHookError::ConfigRead {
+        key: "core.hooksPath",
+        detail: format!("{error:#}"),
+    })
+}
+
+async fn read_core_hooks_path_standalone_async() -> Result<Option<String>, RepoHookError> {
+    crate::internal::config::read_cascaded_config_value_strict_standalone(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "core.hooksPath",
+    )
+    .await
+    .map_err(|error| RepoHookError::ConfigRead {
+        key: "core.hooksPath",
+        detail: format!("{error:#}"),
+    })
+}
+
+fn read_core_hooks_path_sync() -> Result<Option<String>, RepoHookError> {
+    if let Some(entry) = crate::internal::config::current_cli_config_override_last("core.hooksPath")
+    {
+        return Ok(Some(entry.value));
     }
-    let repo_root = util::try_working_dir().map_err(RepoHookError::Repository)?;
-    let worktree_gitdir = util::try_get_worktree_gitdir(None).map_err(RepoHookError::Repository)?;
-    let hooks_dir = path::hooks();
-    let hooks_metadata = match fs::symlink_metadata(&hooks_dir) {
+    let override_lease = crate::internal::config::capture_cli_config_override_lease();
+    let request_scope = crate::internal::worktree_scope::WorktreeScope::request_scope();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| RepoHookError::ConfigRead {
+                key: "core.hooksPath",
+                detail: format!("failed to initialize runtime: {err}"),
+            })?;
+        let read_fut = crate::internal::config::with_cli_config_override_lease(
+            override_lease,
+            read_core_hooks_path_standalone_async(),
+        );
+        match request_scope {
+            Some(scope) => runtime.block_on(crate::internal::worktree_scope::with_request_scope(
+                Some(scope),
+                read_fut,
+            )),
+            None => runtime.block_on(read_fut),
+        }
+    })
+    .join()
+    .map_err(|_| RepoHookError::ConfigRead {
+        key: "core.hooksPath",
+        detail: "config reader thread panicked".to_string(),
+    })?
+}
+
+fn expand_hooks_path(raw: &str, repo_root: &Path) -> PathBuf {
+    if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        if let Some(home) = home
+            && !home.is_empty()
+        {
+            let home_path = PathBuf::from(home);
+            return if raw == "~" {
+                home_path
+            } else {
+                home_path.join(raw.trim_start_matches("~/"))
+            };
+        }
+    }
+    let candidate = PathBuf::from(raw);
+    if candidate.is_absolute() {
+        candidate
+    } else {
+        repo_root.join(candidate)
+    }
+}
+
+fn inspect_hooks_dir_for_hook(
+    hooks_dir: &Path,
+    hook: RepoHook,
+    ignore_shipped_noop: bool,
+) -> Result<Option<PathBuf>, RepoHookError> {
+    let hooks_metadata = match fs::symlink_metadata(hooks_dir) {
         Ok(metadata) => metadata,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(RepoHookError::HooksDirectory {
-                path: hooks_dir,
+                path: hooks_dir.to_path_buf(),
                 source,
             });
         }
     };
     if hooks_metadata.file_type().is_symlink() {
-        return Err(RepoHookError::SymlinkedHooksDirectory { path: hooks_dir });
+        return Err(RepoHookError::SymlinkedHooksDirectory {
+            path: hooks_dir.to_path_buf(),
+        });
     }
     if !hooks_metadata.is_dir() {
-        return Err(RepoHookError::HooksPathNotDirectory { path: hooks_dir });
+        return Err(RepoHookError::HooksPathNotDirectory {
+            path: hooks_dir.to_path_buf(),
+        });
     }
 
-    let Some(hook_path) = resolve_hook_path(&hooks_dir, hook)? else {
+    let Some(hook_path) = resolve_hook_path(hooks_dir, hook)? else {
         return Ok(None);
     };
-    if hook == RepoHook::PreCommit && is_shipped_noop_pre_commit_source(&hook_path)? {
+    if ignore_shipped_noop
+        && hook == RepoHook::PreCommit
+        && is_shipped_noop_pre_commit_source(&hook_path)?
+    {
         return Ok(None);
     }
-    Ok(Some(ResolvedHookContext {
-        repo_root,
-        worktree_gitdir,
-        hook_path,
-    }))
+    Ok(Some(hook_path))
+}
+
+async fn resolve_runnable_hook(
+    hook: RepoHook,
+) -> Result<Option<ResolvedHookContext>, RepoHookError> {
+    if repo_hooks_disabled() {
+        return Ok(None);
+    }
+    let hooks_path_config = read_core_hooks_path_async().await?;
+    resolve_runnable_hook_with_config(hook, hooks_path_config.as_deref())
+}
+
+fn resolve_runnable_hook_with_config(
+    hook: RepoHook,
+    hooks_path_config: Option<&str>,
+) -> Result<Option<ResolvedHookContext>, RepoHookError> {
+    if repo_hooks_disabled() {
+        return Ok(None);
+    }
+    let repo_root = util::try_working_dir().map_err(RepoHookError::Repository)?;
+    let worktree_gitdir = util::try_get_worktree_gitdir(None).map_err(RepoHookError::Repository)?;
+
+    if let Some(raw_hooks_path) = hooks_path_config {
+        // Explicit `core.hooksPath` overrides default hook directories without
+        // falling back; an empty value disables hooks (matching Git).
+        if raw_hooks_path.is_empty() {
+            return Ok(None);
+        }
+        let configured_dir = expand_hooks_path(raw_hooks_path, &repo_root);
+        let Some(hook_path) = inspect_hooks_dir_for_hook(&configured_dir, hook, true)? else {
+            return Ok(None);
+        };
+        return Ok(Some(ResolvedHookContext {
+            repo_root,
+            worktree_gitdir,
+            hook_path,
+        }));
+    }
+
+    // Default precedence: `.libra/hooks` first, then `.git/hooks` compatibility
+    // fallback when the requested hook is absent (or shipped no-op) in `.libra/hooks`.
+    let libra_hooks_dir = path::hooks();
+    if let Some(hook_path) = inspect_hooks_dir_for_hook(&libra_hooks_dir, hook, true)? {
+        return Ok(Some(ResolvedHookContext {
+            repo_root,
+            worktree_gitdir,
+            hook_path,
+        }));
+    }
+
+    let dot_git = repo_root.join(".git");
+    match fs::symlink_metadata(&dot_git) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(RepoHookError::SymlinkedHooksDirectory { path: dot_git });
+        }
+        Ok(meta) if meta.is_dir() => {
+            let git_hooks_dir = dot_git.join("hooks");
+            if let Some(hook_path) = inspect_hooks_dir_for_hook(&git_hooks_dir, hook, false)? {
+                return Ok(Some(ResolvedHookContext {
+                    repo_root,
+                    worktree_gitdir,
+                    hook_path,
+                }));
+            }
+        }
+        Ok(_) => {}
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(RepoHookError::HooksDirectory {
+                path: dot_git,
+                source,
+            });
+        }
+    }
+
+    Ok(None)
 }
 
 /// Run one repository hook if its canonical file exists.
@@ -253,17 +419,30 @@ pub async fn run_repo_hook(
     run_repo_hook_with_io(hook, args, None, None).await
 }
 
-/// Run one repository hook with optional stdin and a single writable commit
-/// message file. The exception is deliberately fixed to the current
-/// worktree's `COMMIT_EDITMSG`; callers cannot use this API to make arbitrary
-/// `.libra` metadata writable inside the hook sandbox.
+/// Run one repository hook with optional stdin and a single writable commit or
+/// merge message file (`COMMIT_EDITMSG` or `MERGE_MSG`). The message file is
+/// staged into a private per-invocation temp directory outside `.libra/` so
+/// hooks may rewrite it in-place or via atomic rename (`mv "$1.tmp" "$1"`)
+/// without making `.libra/` metadata writable inside the hook sandbox.
 pub async fn run_repo_hook_with_io(
     hook: RepoHook,
     args: &[String],
     stdin: Option<&[u8]>,
     writable_message_file: Option<&Path>,
 ) -> Result<Option<RepoHookOutput>, RepoHookError> {
-    let Some(resolved) = resolve_runnable_hook(hook)? else {
+    run_repo_hook_with_io_and_env(hook, args, stdin, writable_message_file, &[]).await
+}
+
+/// Like [`run_repo_hook_with_io`], plus explicit caller-selected environment
+/// variables (such as `GIT_EDITOR` for `prepare-commit-msg`).
+pub async fn run_repo_hook_with_io_and_env(
+    hook: RepoHook,
+    args: &[String],
+    stdin: Option<&[u8]>,
+    writable_message_file: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> Result<Option<RepoHookOutput>, RepoHookError> {
+    let Some(resolved) = resolve_runnable_hook(hook).await? else {
         return Ok(None);
     };
     if current_hook_policy() == HookPolicy::Refuse {
@@ -298,12 +477,22 @@ pub async fn run_repo_hook_with_io(
         })?;
 
     let mut writable_roots = vec![repo_root.clone()];
+    let mut staged_args = args.to_vec();
+    let mut staged_message: Option<(PathBuf, PathBuf, tempfile::TempDir)> = None;
     if let Some(message_file) = writable_message_file {
-        let expected = worktree_gitdir.join("COMMIT_EDITMSG");
-        if message_file != expected {
+        let expected_commit = worktree_gitdir.join("COMMIT_EDITMSG");
+        let expected_merge = worktree_gitdir.join("MERGE_MSG");
+        let expected_canonical = |p: &Path| fs::canonicalize(p).ok();
+        let matches_allowed = message_file == expected_commit
+            || message_file == expected_merge
+            || expected_canonical(message_file).is_some_and(|canon| {
+                expected_canonical(&expected_commit).as_ref() == Some(&canon)
+                    || expected_canonical(&expected_merge).as_ref() == Some(&canon)
+            });
+        if !matches_allowed {
             return Err(RepoHookError::UnexpectedMessageFile {
                 actual: message_file.to_path_buf(),
-                expected,
+                expected: expected_commit,
             });
         }
         let metadata = fs::symlink_metadata(message_file).map_err(|source| {
@@ -322,7 +511,58 @@ pub async fn run_repo_hook_with_io(
                 path: message_file.to_path_buf(),
             });
         }
-        writable_roots.push(message_file.to_path_buf());
+        if metadata.len() > HOOK_MAX_FILE_BYTES {
+            return Err(RepoHookError::MessageFileStage {
+                path: message_file.to_path_buf(),
+                detail: format!(
+                    "message file is {} bytes, exceeding the {HOOK_MAX_FILE_BYTES}-byte safety limit",
+                    metadata.len()
+                ),
+            });
+        }
+
+        let staging_dir = tempfile::Builder::new()
+            .prefix("libra-hook-msg-")
+            .tempdir()
+            .map_err(|source| RepoHookError::MessageFileStage {
+                path: message_file.to_path_buf(),
+                detail: source.to_string(),
+            })?;
+        let canonical_staging_dir = fs::canonicalize(staging_dir.path())
+            .unwrap_or_else(|_| staging_dir.path().to_path_buf());
+        let file_name =
+            message_file
+                .file_name()
+                .ok_or_else(|| RepoHookError::MessageFileStage {
+                    path: message_file.to_path_buf(),
+                    detail: "message file path has no filename".to_string(),
+                })?;
+        let staged_path = canonical_staging_dir.join(file_name);
+        let staged_path_str = staged_path
+            .to_str()
+            .ok_or_else(|| RepoHookError::MessageFileStage {
+                path: staged_path.clone(),
+                detail: "staged message path is not valid UTF-8".to_string(),
+            })?
+            .to_string();
+
+        let original_bytes = read_bounded_regular_file(message_file)?;
+        fs::write(&staged_path, &original_bytes).map_err(|source| {
+            RepoHookError::MessageFileStage {
+                path: staged_path.clone(),
+                detail: source.to_string(),
+            }
+        })?;
+
+        if let Some(orig_str) = message_file.to_str() {
+            for arg in &mut staged_args {
+                if arg == orig_str {
+                    *arg = staged_path_str.clone();
+                }
+            }
+        }
+        writable_roots.push(canonical_staging_dir);
+        staged_message = Some((message_file.to_path_buf(), staged_path, staging_dir));
     }
 
     let mut env = inherited_hook_environment();
@@ -343,6 +583,9 @@ pub async fn run_repo_hook_with_io(
         "LIBRA_WORK_TREE".to_string(),
         repo_root.to_string_lossy().into_owned(),
     );
+    for (key, value) in extra_env {
+        env.insert((*key).to_string(), (*value).to_string());
+    }
 
     #[cfg(target_os = "windows")]
     let (program, command_args) =
@@ -353,13 +596,13 @@ pub async fn run_repo_hook_with_io(
                 "-File".to_string(),
                 hook_program.to_string(),
             ];
-            command_args.extend_from_slice(args);
+            command_args.extend_from_slice(&staged_args);
             ("powershell".to_string(), command_args)
         } else {
-            (hook_program.to_string(), args.to_vec())
+            (hook_program.to_string(), staged_args)
         };
     #[cfg(not(target_os = "windows"))]
-    let (program, command_args) = (hook_program.to_string(), args.to_vec());
+    let (program, command_args) = (hook_program.to_string(), staged_args);
 
     let spec = CommandSpec {
         program,
@@ -402,6 +645,25 @@ pub async fn run_repo_hook_with_io(
         detail,
     })?;
 
+    if let Some((orig_path, staged_path, _staging_dir)) = staged_message
+        && !output.timed_out
+        && output.exit_code == 0
+    {
+        let updated_bytes = read_bounded_regular_file(&staged_path)?;
+        crate::utils::atomic_write::write_atomic(&orig_path, &updated_bytes, false).map_err(
+            |error| RepoHookError::MessageFileStage {
+                path: orig_path.clone(),
+                detail: error.to_string(),
+            },
+        )?;
+        crate::utils::shared_perm::reset_metadata_file_perm(&orig_path).map_err(|error| {
+            RepoHookError::MessageFileStage {
+                path: orig_path.clone(),
+                detail: error.to_string(),
+            }
+        })?;
+    }
+
     Ok(Some(RepoHookOutput {
         path: hook_path,
         exit_code: output.exit_code,
@@ -409,6 +671,55 @@ pub async fn run_repo_hook_with_io(
         stderr: output.stderr,
         timed_out: output.timed_out,
     }))
+}
+
+fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, RepoHookError> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|source| RepoHookError::MessageFileMetadata {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if metadata.file_type().is_symlink() {
+        return Err(RepoHookError::SymlinkedMessageFile {
+            path: path.to_path_buf(),
+        });
+    }
+    if !metadata.is_file() {
+        return Err(RepoHookError::MessageFileNotFile {
+            path: path.to_path_buf(),
+        });
+    }
+    if metadata.len() > HOOK_MAX_FILE_BYTES {
+        return Err(RepoHookError::MessageFileStage {
+            path: path.to_path_buf(),
+            detail: format!(
+                "message file is {} bytes, exceeding the {HOOK_MAX_FILE_BYTES}-byte safety limit",
+                metadata.len()
+            ),
+        });
+    }
+    let file = open_hook_without_following_symlinks(path).map_err(|source| {
+        RepoHookError::MessageFileMetadata {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    let mut bytes = Vec::new();
+    Read::take(file, HOOK_MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| RepoHookError::MessageFileMetadata {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() as u64 > HOOK_MAX_FILE_BYTES {
+        return Err(RepoHookError::MessageFileStage {
+            path: path.to_path_buf(),
+            detail: format!(
+                "message file exceeded the {HOOK_MAX_FILE_BYTES}-byte safety limit while reading"
+            ),
+        });
+    }
+    Ok(bytes)
 }
 
 /// Repository content controls hook code, so never pass through arbitrary

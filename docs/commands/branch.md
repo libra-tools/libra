@@ -357,6 +357,11 @@ invalid `-u` targets exit 129 (Git: 128)
 listed in refname order; the current branch is marked but not moved
 `branch -d` refusals exit with status 1
 
+## Color & Remote Listing Notes (Wave AC `RBT-06`)
+
+- `-a` / `-r` list unconfigured-remote tracking refs as well as both symbolic and direct detached remote `HEAD`s.
+- Color policy resolves `color.branch` > `color.ui` with CLI `--color`/`--no-color`, `NO_COLOR`/`CLICOLOR`/`CLICOLOR_FORCE`, and `--machine` precedence; supports `color.branch.{current,local,remote,worktree,upstream,plain}` as well as unborn/detached HEAD and `--column` color with ANSI-stripped display-width alignment.
+
 
 > `--separate-git-dir` pointer layouts are supported: when `<worktree>/.libra` is a
 > `gitdir: <dir>` pointer file (created by `libra clone --separate-git-dir`), this

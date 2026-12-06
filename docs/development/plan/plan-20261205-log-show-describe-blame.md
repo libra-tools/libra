@@ -42,7 +42,7 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
 | `LSD-08` | `#951` | `P1` | `implementation` | LSD-07 | `pending` | log.excludeDecoration: emit Git missing-value diagnostic for valueless keys (TC-1716 / t4202#63) |
 | `LSD-09` | `#953` | `P1` | `implementation` | LSD-10 | `pending` | libra log: implement --simplify-by-decoration parent rewriting, pre-limit filtering, and hidden-ref integration (TC-1724) |
 | `LSD-10` | `#954` | `P1` | `implementation` | - | `pending` | libra log & update-ref: support hidden ref namespaces, --clear-decorations order, and log.initialDecorationSet validation (TC-1727, TC-1728) |
-| `LSD-11` | `#955` | `P1` | `implementation` | - | `pending` | libra log/pager: eliminate TTY stray CR/ESC[m/ESC[K via less -R -F -X and GIT_PAGER/core.pager (TC-1730 / t4202#81) |
+| `LSD-11` | `#955` | `P1` | `implementation` | - | `done / locally-accepted` | libra log/pager: eliminate TTY stray CR/ESC[m/ESC[K via less -R -F -X and GIT_PAGER/core.pager (TC-1730 / t4202#81) |
 | `LSD-12` | `#956` | `P2` | `implementation` | - | `done / locally-accepted` | libra log: add --do-walk and --no-tags last-one-wins flags (TC-1731, TC-1732) |
 | `LSD-13` | `#957` | `P1` | `implementation` | - | `done / locally-accepted` | libra log: implement full Git human/relative date branches for %ah, %ch, and --date=human (I957-01 / TC-1733) |
 | `LSD-14` | `#959` | `P1` | `implementation` | - | `pending` | libra log: implement color.decorate.stash, color.decorate.grafted, and refs/stash & grafted decorations (TC-1734 / t4207) |
@@ -406,7 +406,7 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
 
 ### [LSD-11] Issue #955: libra log/pager: eliminate TTY stray CR/ESC[m/ESC[K via less -R -F -X and GIT_PAGER/core.pager (TC-1730 / t4202#81)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AC, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`LS-13` made zero production code changes and rewrote its regression test (`tty_output_no_stray_escape_sequences`) to pass `--no-pager`, bypassing `Pager::spawn_pager`. On `bf950be`, `crates/libra-core/src/utils/pager.rs:94-107` unconditionally spawns `less -R -F` (missing `-X` / `LESS=FRX`) and ignores `GIT_PAGER` / `core.pager` / `PAGER` (also deferred in `DEFER-PM-05`). On a real PTY (`TERM=vt100`) without `--no-pager`, `less -R -F` emits stray `\r`, `ESC[m`, and `\r ESC[K` sequences around `libra log --oneline` and even `--no-color`, failing TC-1730 (`t/t4202-log.sh#81`).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Expected behavior #1-#2 & AC #1-#2 & AC #4 (`t/t4202-log.sh#81` / TC-1730): `LS-13` made no production code fix (`Pager::spawn_pager` at `crates/libra-core/src/utils/pager.rs:94-107` still runs `less -R -F` without `-X`/`LESS=FRX` and ignores `GIT_PAGER`/`core.pager`, deferred in `DEFER-PM-05`), and its test passed `--no-pager`, leaving real-TTY `libra log --oneline` and `libra log --oneline --no-color` emitting stray `\r`, `ESC[m`, and `\r ESC[K` sequences.
@@ -426,10 +426,10 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
   3. 3. Add unit tests in `crates/libra-core/src/utils/pager.rs` for `GIT_PAGER`, `core.pager`, `LIBRA_PAGER`, and `LESS=FRX` defaults; add a real-PTY Unix integration test in `tests/command/log_test.rs` (`log_tty_pty_matches_piped_without_no_pager_tc1730`, explicitly unsetting `LIBRA_TEST` and NOT passing `--no-pager`, testing both default `TERM=vt100` and `GIT_PAGER=cat`, plus `--no-color` asserting zero `0x1b` bytes).
   4. 4. Update `CLAUDE.md:266`, `COMPATIBILITY.md:228`, `docs/commands/log.md`, `docs/commands/zh-CN/log.md`, `docs/development/commands/log.md`, and `../libra-backend/apps/tanstack-app/content/docs/commands/log.en.md` to reflect `less -R -F -X` (`LESS=FRX`) and `GIT_PAGER`/`core.pager` support.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: On a real raw PTY (`TERM=vt100`, without `--no-pager` and without `LIBRA_TEST=1`), `libra log --oneline` emits the exact same bytes as piped `libra log --color --oneline --decorate` (modulo PTY ONLCR), with zero stray leading `\r`, `ESC[m`, or `\r ESC[K` sequences (`t/t4202-log.sh#81` / TC-1730).
-  - [ ] AC2: On a real PTY, `libra log --oneline --no-color` and `libra log --oneline --color=never` emit zero `ESC` (`0x1b`) bytes.
-  - [ ] AC3: `crates/libra-core/src/utils/pager.rs` honors `LIBRA_PAGER` (`always`/`never`/`auto`), `GIT_PAGER` (including `GIT_PAGER=cat` or empty string = disable pager), and `core.pager` config (SQLite + Redb + `-c core.pager=...`), and defaults `less` to `LESS=FRX` (`less -R -F -X`, never clearing/initing alternate screen on exit, matching Git's `pager.c`).
-  - [ ] AC4: PTY integration test (without `--no-pager` and without `LIBRA_TEST=1`) passes on SQLite & pure-Redb; `CLAUDE.md:266`, `COMPATIBILITY.md:228`, `docs/commands/log.md` (EN/zh-CN/dev), and website `log.en.md` are synced.
+  - [x] AC1: On a real raw PTY (`TERM=vt100`, without `--no-pager` and without `LIBRA_TEST=1`), `libra log --oneline` emits the exact same bytes as piped `libra log --color --oneline --decorate` (modulo PTY ONLCR), with zero stray leading `\r`, `ESC[m`, or `\r ESC[K` sequences (`t/t4202-log.sh#81` / TC-1730).
+  - [x] AC2: On a real PTY, `libra log --oneline --no-color` and `libra log --oneline --color=never` emit zero `ESC` (`0x1b`) bytes.
+  - [x] AC3: `crates/libra-core/src/utils/pager.rs` honors `LIBRA_PAGER` (`always`/`never`/`auto`), `GIT_PAGER` (including `GIT_PAGER=cat` or empty string = disable pager), and `core.pager` config (SQLite + Redb + `-c core.pager=...`), and defaults `less` to `LESS=FRX` (`less -R -F -X`, never clearing/initing alternate screen on exit, matching Git's `pager.c`).
+  - [x] AC4: PTY integration test (without `--no-pager` and without `LIBRA_TEST=1`) passes on SQLite & pure-Redb; `CLAUDE.md:266`, `COMPATIBILITY.md:228`, `docs/commands/log.md` (EN/zh-CN/dev), and website `log.en.md` are synced.
 - **验证命令**：
   - `cargo nextest run --lib -p libra-core -E 'test(/^utils::pager::/)'`
   - `cargo nextest run --test command_test -E 'test(=command::log_test::log_tty_pty_matches_piped_without_no_pager_tc1730)'`

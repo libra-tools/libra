@@ -1466,29 +1466,6 @@ async fn fetch_remote_by_name(name: &str, output: &OutputConfig) -> Result<(), R
     Ok(())
 }
 
-/// Build the set of branch names a remote currently advertises, normalised into
-/// the local remote-tracking display form used by [`classify_stale_tracking_branches`]:
-/// `<branch>` for `refs/heads/<branch>` and `mr/<x>` for `refs/mr/<x>`. Peeled
-/// (`^{}`) and tag refs are ignored — they are not tracked under
-/// `refs/remotes/<name>/*`. Shared by `remote prune` and `fetch --prune` so both
-/// derive the live-branch set identically.
-pub(crate) fn remote_advertised_branch_names(refs: &[DiscRef]) -> HashSet<String> {
-    refs.iter()
-        .filter_map(|reference| {
-            reference
-                ._ref
-                .strip_prefix("refs/heads/")
-                .map(String::from)
-                .or_else(|| {
-                    reference
-                        ._ref
-                        .strip_prefix("refs/mr/")
-                        .map(|mr| format!("mr/{mr}"))
-                })
-        })
-        .collect()
-}
-
 /// Classify which locally-stored remote-tracking branches under
 /// `refs/remotes/<name>/*` are stale — i.e. the remote no longer advertises a
 /// matching `refs/heads/<branch>` (or `refs/mr/<x>`). The cached

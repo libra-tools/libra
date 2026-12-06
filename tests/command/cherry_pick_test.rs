@@ -1726,7 +1726,7 @@ async fn cherry_pick_state_roundtrip_persists_and_clears() {
     let next = ObjectHash::from_str(&"c".repeat(40)).unwrap();
     let state = CherryPickState {
         head_name: "main".to_string(),
-        head_orig: orig,
+        head_orig: Some(orig),
         current_oid: current,
         stop_concluded: false,
         todo: std::collections::VecDeque::from(vec![next]),
@@ -1740,10 +1740,28 @@ async fn cherry_pick_state_roundtrip_persists_and_clears() {
         .unwrap()
         .expect("state present after save");
     assert_eq!(loaded.head_name, "main");
-    assert_eq!(loaded.head_orig, orig);
+    assert_eq!(loaded.head_orig, Some(orig));
     assert_eq!(loaded.current_oid, current);
     assert_eq!(loaded.todo, std::collections::VecDeque::from(vec![next]));
     assert_eq!(loaded.opts_json, "{\"x\":true}");
+
+    // SAA-06: unborn-start state (`head_orig: None`) round-trips via all-zero OID.
+    let unborn_state = CherryPickState {
+        head_name: "unborn".to_string(),
+        head_orig: None,
+        current_oid: current,
+        stop_concluded: false,
+        todo: std::collections::VecDeque::from(vec![next]),
+        opts_json: "{\"stopped_on_conflict\":true}".to_string(),
+    };
+    unborn_state.save().await.unwrap();
+    let loaded_unborn = CherryPickState::load()
+        .await
+        .unwrap()
+        .expect("unborn state present after save");
+    assert_eq!(loaded_unborn.head_name, "unborn");
+    assert_eq!(loaded_unborn.head_orig, None);
+    assert_eq!(loaded_unborn.current_oid, current);
 
     CherryPickState::clear().await.unwrap();
     assert!(!CherryPickState::is_in_progress().await.unwrap());
@@ -2528,14 +2546,22 @@ fn cherry_pick_mainline_out_of_range_errors() {
     assert_eq!(report.error_code, "LBR-CLI-002");
 }
 
-/// `-m` on a non-merge commit is rejected (CliInvalidArguments / 129).
+/// SAA-04 / Git >= 2.21: `-m 2` on a single-parent commit is rejected
+/// (`LBR-CLI-002` / 129), whereas `-m 1` succeeds on single-parent commits.
 #[test]
 fn cherry_pick_mainline_on_non_merge_errors() {
     let (repo, feat) = repo_with_feature_commit("f.txt", "feat\n", "feature work");
-    let out = run_libra_command(&["cherry-pick", "-m", "1", &feat], repo.path());
+    let out = run_libra_command(&["cherry-pick", "-m", "2", &feat], repo.path());
     assert_eq!(out.status.code(), Some(129));
     let (_h, report) = parse_cli_error_stderr(&out.stderr);
     assert_eq!(report.error_code, "LBR-CLI-002");
+
+    let ok = run_libra_command(&["cherry-pick", "-m", "1", &feat], repo.path());
+    assert_cli_success(&ok, "-m 1 on single-parent commit succeeds per Git >= 2.21");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("f.txt")).unwrap(),
+        "feat\n"
+    );
 }
 
 /// `--ff` fast-forwards HEAD to a direct child without a new commit (no hash drift).
@@ -6739,5 +6765,893 @@ fn cherry_pick_empty_keep_show_message_matches_git() {
     assert_eq!(
         libra_show.stdout, git_show.stdout,
         "AC1 cherry-pick --empty=keep + show --no-patch --pretty=format:%B must match Git byte-for-byte"
+    );
+}
+
+// ===========================================================================
+// SAA-03 (#725): --empty mutual exclusion, explicit --empty=stop, multi-commit
+// ===========================================================================
+
+/// SAA-03 AC1 (t3505#14 / TC-0427): `--empty=<mode>` is mutually exclusive with
+/// `--continue`, `--skip`, `--abort`, and `--quit` at parse time (exit 129).
+#[test]
+fn saa03_empty_conflicts_with_sequencer_controls_tc0427() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    for mode in ["stop", "drop", "keep"] {
+        for control in ["--continue", "--skip", "--abort", "--quit"] {
+            let empty_arg = format!("--empty={mode}");
+            let out = run_libra_command(&["cherry-pick", &empty_arg, control], p);
+            assert_eq!(
+                out.status.code(),
+                Some(129),
+                "{empty_arg} {control} must fail at parse time with exit 129: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let (_h, report) = parse_cli_error_stderr(&out.stderr);
+            assert_eq!(report.error_code, "LBR-CLI-002", "{empty_arg} {control}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("cannot be used with")
+                    && stderr.contains("--empty")
+                    && stderr.contains(control),
+                "stderr must name both --empty and {control}: {stderr}"
+            );
+        }
+    }
+}
+
+/// SAA-03 AC2 (t3505#15 / TC-0522): explicit `cherry-pick --empty=stop <commit>`
+/// on detached `fork^0` stops with exit 1 (`LBR-CONFLICT-001`), preserves active
+/// sequencer state, and cleanly supports follow-up `--skip` and `--abort`.
+#[test]
+fn saa03_explicit_empty_stop_detached_fork_t3505_15_tc0522() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("file2"), "same\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file2"], p), "add main file2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add file2 on main", "--no-verify"], p),
+        "commit main file2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "fork", "HEAD~1"], p),
+        "checkout fork",
+    );
+    std::fs::write(p.join("file2"), "same\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file2"], p), "add fork file2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add file2 on the side", "--no-verify"], p),
+        "commit fork file2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "fork^0"], p),
+        "detach at fork^0",
+    );
+    let fork_oid = cp_rev_parse(p, "HEAD");
+
+    // 1. Stop and recover via `--skip`.
+    let stop1 = run_libra_command(&["cherry-pick", "--empty=stop", "main"], p);
+    assert_eq!(stop1.status.code(), Some(1), "empty=stop exits 1");
+    let (_h, report) = parse_cli_error_stderr(&stop1.stderr);
+    assert_eq!(report.error_code, "LBR-CONFLICT-001");
+    assert!(
+        String::from_utf8_lossy(&stop1.stderr).contains("The previous cherry-pick is now empty"),
+        "expected empty diagnostic: {}",
+        String::from_utf8_lossy(&stop1.stderr)
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--skip"], p),
+        "--skip after detached --empty=stop",
+    );
+    assert_eq!(cp_rev_parse(p, "HEAD"), fork_oid);
+
+    // 2. Stop again and recover via `--abort`.
+    let stop2 = run_libra_command(&["cherry-pick", "--empty=stop", "main"], p);
+    assert_eq!(stop2.status.code(), Some(1), "second empty=stop exits 1");
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--abort"], p),
+        "--abort after detached --empty=stop",
+    );
+    assert_eq!(cp_rev_parse(p, "HEAD"), fork_oid);
+}
+
+/// SAA-03 AC3/AC4 (`DEFER-SA-11`): multi-commit empty stop `cherry-pick <R> <V>`
+/// preserves `<V>` in `todo` and recovers cleanly via `--skip`,
+/// `commit --allow-empty && --continue`, and `--quit`.
+#[test]
+fn saa03_multi_commit_empty_stop_recovery_defer_sa_11() {
+    let setup = || {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "feature"], p),
+            "switch feature",
+        );
+        std::fs::write(p.join("r.txt"), "same\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "r.txt"], p), "add r");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "commit R", "--no-verify"], p),
+            "commit R",
+        );
+        let r_oid = cp_rev_parse(p, "HEAD");
+        std::fs::write(p.join("v.txt"), "value\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "v.txt"], p), "add v");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "commit V", "--no-verify"], p),
+            "commit V",
+        );
+        let v_oid = cp_rev_parse(p, "HEAD");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        std::fs::write(p.join("r.txt"), "same\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "r.txt"], p), "add main r");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "main already has R", "--no-verify"], p),
+            "commit main r",
+        );
+        let base_head = cp_rev_parse(p, "HEAD");
+        (repo, r_oid, v_oid, base_head)
+    };
+
+    // 1. `--skip` drops <R> and lands <V>.
+    let (repo, r_oid, v_oid, base_head) = setup();
+    let p = repo.path();
+    let stop = run_libra_command(&["cherry-pick", "--empty=stop", &r_oid, &v_oid], p);
+    assert_eq!(stop.status.code(), Some(1), "stops at redundant R");
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--skip"], p),
+        "--skip drops R and lands V",
+    );
+    assert_eq!(std::fs::read_to_string(p.join("v.txt")).unwrap(), "value\n");
+    let subjects = log_subjects(p);
+    assert_eq!(subjects[0], "commit V");
+    assert_eq!(subjects[1], "main already has R");
+    assert_ne!(cp_rev_parse(p, "HEAD"), base_head);
+
+    // 2. `commit --allow-empty --no-edit` followed by `--continue` keeps <R> and lands <V>.
+    let (repo, r_oid, v_oid, _) = setup();
+    let p = repo.path();
+    let stop = run_libra_command(&["cherry-pick", "--empty=stop", &r_oid, &v_oid], p);
+    assert_eq!(stop.status.code(), Some(1), "stops at redundant R");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--allow-empty", "--no-edit", "--no-verify"], p),
+        "commit --allow-empty keeps R",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--continue"], p),
+        "--continue lands V after commit --allow-empty",
+    );
+    let subjects = log_subjects(p);
+    assert_eq!(subjects[0], "commit V");
+    assert_eq!(subjects[1], "commit R");
+    assert_eq!(subjects[2], "main already has R");
+
+    // 3. `--quit` clears state without altering HEAD or index.
+    let (repo, r_oid, v_oid, base_head) = setup();
+    let p = repo.path();
+    let stop = run_libra_command(&["cherry-pick", "--empty=stop", &r_oid, &v_oid], p);
+    assert_eq!(stop.status.code(), Some(1));
+    assert_cli_success(&run_libra_command(&["cherry-pick", "--quit"], p), "--quit");
+    assert_eq!(cp_rev_parse(p, "HEAD"), base_head);
+    assert!(!p.join("v.txt").exists());
+    let after_quit = run_libra_command(&["cherry-pick", "--continue"], p);
+    assert!(!after_quit.status.success(), "no state left after --quit");
+}
+
+// ===========================================================================
+// SAA-04 (#726): non-linear A..B order, syntax, -m in range, rerere controls
+// ===========================================================================
+
+/// SAA-04 AC1: non-linear DAG commit order matches `git rev-list --reverse`
+/// (interleaved & equal timestamps) and supports `..B`, `A..`, `A...B`, `^A B`.
+#[test]
+fn saa04_non_linear_range_order_and_syntax_matches_git() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    let commit_at = |ts: &str, msg: &str, file: &str, content: &str| -> String {
+        std::fs::write(p.join(file), content).unwrap();
+        assert_cli_success(&run_libra_command(&["add", file], p), "add");
+        let date = format!("{ts} +0000");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", msg, "--no-verify"],
+                p,
+                &[("GIT_AUTHOR_DATE", &date), ("GIT_COMMITTER_DATE", &date)],
+            ),
+            msg,
+        );
+        cp_rev_parse(p, "HEAD")
+    };
+
+    let root = commit_at("1700000000", "root-base", "base.txt", "base\n");
+    let m1 = commit_at("1700000100", "m1", "m1.txt", "m1\n");
+    let m2 = commit_at("1700000300", "m2", "m2.txt", "m2\n");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side", &root], p),
+        "branch side",
+    );
+    let _s1 = commit_at("1700000200", "s1", "s1.txt", "s1\n");
+    let _s2 = commit_at("1700000300", "s2", "s2.txt", "s2\n");
+    let s3 = commit_at("1700000400", "s3", "s3.txt", "s3\n");
+
+    // 1. Symmetric difference `m2...s3`: expected reverse order matches Git 2.56:
+    //    m1 (100), s1 (200), s2 (300), m2 (300), s3 (400).
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "dest-sym", &root], p),
+        "dest-sym",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", &format!("{m2}...{s3}")], p),
+        "cherry-pick A...B",
+    );
+    let sym_subjects: Vec<String> = log_subjects(p)
+        .into_iter()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    assert_eq!(sym_subjects, vec!["m1", "s1", "s2", "m2", "s3"]);
+
+    // 2. Open-ended `..side` (HEAD=root..side => s1, s2, s3).
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "dest-open-left", &root], p),
+        "dest-open-left",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "..side"], p),
+        "cherry-pick ..side",
+    );
+    let open_left: Vec<String> = log_subjects(p)
+        .into_iter()
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    assert_eq!(open_left, vec!["s1", "s2", "s3"]);
+
+    // 3. Negative ref `^root side` (equivalent to root..side) and `A..` (m1..HEAD on m2).
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "dest-neg", &root], p),
+        "dest-neg",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", &format!("^{root}"), "side"], p),
+        "cherry-pick ^root side",
+    );
+    let neg_subjects: Vec<String> = log_subjects(p)
+        .into_iter()
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    assert_eq!(neg_subjects, vec!["s1", "s2", "s3"]);
+
+    // 4. Open-ended `A..` (from m1 to HEAD=m2 -> picks m2 onto m2 with --empty=keep).
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "dest-open-right", &m2], p),
+        "dest-open-right",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--empty=keep", &format!("{m1}..")], p),
+        "cherry-pick m1..",
+    );
+    assert_eq!(log_subjects(p)[0], "m2");
+}
+
+/// SAA-04 AC2: merge commits inside a range without `-m` stop mid-range with
+/// clean sequencer state (`--abort`/`--skip` work); passing `-m 1` on a mixed
+/// range containing single-parent and merge commits succeeds cleanly.
+#[test]
+fn saa04_merge_in_range_and_mixed_mainline() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let root = cp_rev_parse(p, "HEAD");
+
+    std::fs::write(p.join("m.txt"), "main\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "m.txt"], p), "add m");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main1", "--no-verify"], p),
+        "commit main1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side", &root], p),
+        "branch side",
+    );
+    std::fs::write(p.join("s.txt"), "side\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "s.txt"], p), "add s");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side1", "--no-verify"], p),
+        "commit side1",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-ff", "side", "-m", "merge_side"], p),
+        "merge side",
+    );
+    let merge_oid = cp_rev_parse(p, "HEAD");
+    std::fs::write(p.join("after.txt"), "after\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "after.txt"], p), "add after");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "after", "--no-verify"], p),
+        "commit after",
+    );
+    let after = cp_rev_parse(p, "HEAD");
+
+    // 1. Without `-m`: lands commits before the merge, fails on merge_side
+    //    keeping sequencer state active so `--abort` restores `root` cleanly.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "no-m-range", &root], p),
+        "no-m-range",
+    );
+    let fail = run_libra_command(&["cherry-pick", &format!("{root}..{after}")], p);
+    assert_eq!(fail.status.code(), Some(129), "merge in range fails");
+    assert_ne!(cp_rev_parse(p, "HEAD"), root, "earlier commits landed");
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--abort"], p),
+        "--abort rolls back mid-range merge stop",
+    );
+    assert_eq!(cp_rev_parse(p, "HEAD"), root);
+
+    // 2. With `-m 1` on mixed commits `[merge_oid, after]` (a merge + single-parent).
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "mixed-m1", &root], p),
+        "mixed-m1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "-m", "1", &merge_oid, &after], p),
+        "-m 1 applies merge + single-parent commit",
+    );
+    assert!(p.join("s.txt").exists(), "merge -m 1 brought s.txt");
+    assert!(
+        p.join("after.txt").exists(),
+        "single-parent brought after.txt"
+    );
+
+    // 3. `-m 0` is rejected immediately with exit 129.
+    let m0 = run_libra_command(&["cherry-pick", "-m", "0", &merge_oid], p);
+    assert_eq!(m0.status.code(), Some(129));
+}
+
+/// SAA-04 AC3 (`DEFER-SA-06`): `--rerere-autoupdate` and `--no-rerere-autoupdate`
+/// are mutually exclusive with ALL four sequencer controls (`--continue`,
+/// `--skip`, `--abort`, `--quit`).
+#[test]
+fn saa04_rerere_autoupdate_conflicts_with_all_controls() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    for flag in ["--rerere-autoupdate", "--no-rerere-autoupdate"] {
+        for control in ["--continue", "--skip", "--abort", "--quit"] {
+            let out = run_libra_command(&["cherry-pick", control, flag], p);
+            assert_eq!(
+                out.status.code(),
+                Some(129),
+                "{control} {flag} must fail with exit 129: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let (_h, report) = parse_cli_error_stderr(&out.stderr);
+            assert_eq!(report.error_code, "LBR-CLI-002", "{control} {flag}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("cannot be used with")
+                    && stderr.contains(control)
+                    && stderr.contains(flag),
+                "stderr must name {control} and {flag}: {stderr}"
+            );
+        }
+    }
+}
+
+/// SAA-04 AC4 (`DEFER-SA-16` / `t3504#4-#6` / TC-0442..TC-0444): full range
+/// `foo..bar-main` across TWO conflicts (`foo`, then `bar` after `--continue`)
+/// under `--rerere-autoupdate`, `rerere.autoUpdate=true`, and `--no-rerere-autoupdate`.
+#[test]
+fn saa04_rerere_range_t3504_4_5_6_tc0442_0444() {
+    let build_two_conflict_fixture = || {
+        let (repo, foo, _foo_main, bar_main) = rerere_range_fixture();
+        let p = repo.path();
+        // Also pre-record the second conflict (`bar` add/add) in rerere cache.
+        let _ = run_libra_command(&["cherry-pick", &bar_main], p);
+        std::fs::write(p.join("bar"), "bar-resolved\n").unwrap();
+        assert_cli_success(&run_libra_command(&["rerere"], p), "rerere record bar");
+        assert_cli_success(
+            &run_libra_command(&["cherry-pick", "--abort"], p),
+            "abort bar recording",
+        );
+        (repo, format!("{foo}..{bar_main}"))
+    };
+
+    let is_stage0_clean = |p: &std::path::Path, file: &str| -> bool {
+        let out = run_libra_command(&["ls-files", "--stage", "--", file], p);
+        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        lines.len() == 1 && lines[0].contains(&format!(" 0\t{file}"))
+    };
+
+    // t3504#4 (TC-0442): explicit `--rerere-autoupdate` stages BOTH foo and bar across `--continue`.
+    let (repo, range) = build_two_conflict_fixture();
+    let p = repo.path();
+    let stop1 = run_libra_command(&["cherry-pick", "--rerere-autoupdate", &range], p);
+    assert!(!stop1.status.success(), "t3504#4 stops on foo");
+    assert_eq!(
+        std::fs::read_to_string(p.join("foo")).unwrap(),
+        "foo-resolved\n"
+    );
+    assert!(is_stage0_clean(p, "foo"), "t3504#4 foo auto-staged");
+    let stop2 = run_libra_command(&["cherry-pick", "--continue"], p);
+    assert!(!stop2.status.success(), "t3504#4 stops on bar");
+    assert_eq!(
+        std::fs::read_to_string(p.join("bar")).unwrap(),
+        "bar-resolved\n"
+    );
+    assert!(
+        is_stage0_clean(p, "bar"),
+        "t3504#4 bar auto-staged after --continue"
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--continue"], p),
+        "t3504#4 final --continue completes",
+    );
+
+    // t3504#5 (TC-0443): `rerere.autoUpdate=true` stages BOTH foo and bar across `--continue`.
+    let (repo, range) = build_two_conflict_fixture();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "rerere.autoUpdate", "true"], p),
+        "set rerere.autoUpdate",
+    );
+    let stop1 = run_libra_command(&["cherry-pick", &range], p);
+    assert!(!stop1.status.success(), "t3504#5 stops on foo");
+    assert!(is_stage0_clean(p, "foo"), "t3504#5 foo auto-staged");
+    let stop2 = run_libra_command(&["cherry-pick", "--continue"], p);
+    assert!(!stop2.status.success(), "t3504#5 stops on bar");
+    assert!(is_stage0_clean(p, "bar"), "t3504#5 bar auto-staged");
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--continue"], p),
+        "t3504#5 final --continue completes",
+    );
+
+    // t3504#6 (TC-0444): `rerere.autoUpdate=true` + `--no-rerere-autoupdate`
+    // resolves BOTH foo and bar in worktree while leaving BOTH unstaged across `--continue`.
+    let (repo, range) = build_two_conflict_fixture();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "rerere.autoUpdate", "true"], p),
+        "set rerere.autoUpdate",
+    );
+    let stop1 = run_libra_command(&["cherry-pick", "--no-rerere-autoupdate", &range], p);
+    assert!(!stop1.status.success(), "t3504#6 stops on foo");
+    assert_eq!(
+        std::fs::read_to_string(p.join("foo")).unwrap(),
+        "foo-resolved\n"
+    );
+    assert!(
+        !is_stage0_clean(p, "foo"),
+        "t3504#6 foo must remain unstaged"
+    );
+    assert_cli_success(&run_libra_command(&["add", "foo"], p), "stage foo");
+    let stop2 = run_libra_command(&["cherry-pick", "--continue"], p);
+    assert!(!stop2.status.success(), "t3504#6 stops on bar");
+    assert_eq!(
+        std::fs::read_to_string(p.join("bar")).unwrap(),
+        "bar-resolved\n"
+    );
+    assert!(
+        !is_stage0_clean(p, "bar"),
+        "t3504#6 bar must remain unstaged after --continue"
+    );
+    assert_cli_success(&run_libra_command(&["add", "bar"], p), "stage bar");
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--continue"], p),
+        "t3504#6 final --continue completes",
+    );
+}
+
+/// SAA-04 AC5: `cherry-pick -n first..fourth` (TC-0482 / `t3508#9`),
+/// `cherry-pick --ff first..fourth` (TC-0514 / `t3508#8`), and `cherry-pick E..G`
+/// inside a `rebase --continue` flow (TC-2332 / `t3430#28`).
+#[test]
+fn saa04_range_combinations_t3508_8_9_and_t3430_28() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let first = cp_rev_parse(p, "HEAD");
+    for (name, content) in [
+        ("two.txt", "2\n"),
+        ("three.txt", "3\n"),
+        ("four.txt", "4\n"),
+    ] {
+        std::fs::write(p.join(name), content).unwrap();
+        assert_cli_success(&run_libra_command(&["add", name], p), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", name, "--no-verify"], p),
+            name,
+        );
+    }
+    let fourth = cp_rev_parse(p, "HEAD");
+
+    // 1. t3508#9 (TC-0482): `cherry-pick -n first..fourth` stages all changes without advancing HEAD.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "t3508-n", &first], p),
+        "switch t3508-n",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "-n", &format!("{first}..{fourth}")], p),
+        "cherry-pick -n first..fourth",
+    );
+    assert_eq!(cp_rev_parse(p, "HEAD"), first, "-n must not advance HEAD");
+    for name in ["two.txt", "three.txt", "four.txt"] {
+        assert!(p.join(name).exists(), "{name} staged by -n range");
+    }
+
+    // 2. t3508#8 (TC-0514): `cherry-pick --ff first..fourth` fast-forwards HEAD directly to fourth.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &first], p),
+        "reset to first",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--ff", &format!("{first}..{fourth}")], p),
+        "cherry-pick --ff first..fourth",
+    );
+    assert_eq!(
+        cp_rev_parse(p, "HEAD"),
+        fourth,
+        "--ff range fast-forwards directly to fourth without hash drift"
+    );
+
+    // 3. t3430#28 (TC-2332): `cherry-pick E..G` in a `rebase --continue` sequence
+    //    (verify cherry-pick range works cleanly before/after rebase conflict resolution).
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "base-rb", &first], p),
+        "base-rb",
+    );
+    std::fs::write(p.join("shared.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add shared");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "E", "--no-verify"], p),
+        "commit E",
+    );
+    let e_oid = cp_rev_parse(p, "HEAD");
+    std::fs::write(p.join("f.txt"), "F\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "F", "--no-verify"], p),
+        "commit F",
+    );
+    std::fs::write(p.join("g.txt"), "G\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "g.txt"], p), "add g");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "G", "--no-verify"], p),
+        "commit G",
+    );
+    let g_oid = cp_rev_parse(p, "HEAD");
+
+    // Diverge upstream & feature on shared.txt, rebase feature onto upstream,
+    // resolve conflict + rebase --continue, then cherry-pick E..G cleanly.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "up-rb", &e_oid], p),
+        "up-rb",
+    );
+    std::fs::write(p.join("shared.txt"), "upstream\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add up");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "up edit", "--no-verify"], p),
+        "up edit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "feat-rb", &e_oid], p),
+        "feat-rb",
+    );
+    std::fs::write(p.join("shared.txt"), "feature\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add feat");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "feat edit", "--no-verify"], p),
+        "feat edit",
+    );
+    let rb_stop = run_libra_command(&["rebase", "up-rb"], p);
+    assert!(!rb_stop.status.success(), "rebase stops on conflict");
+    std::fs::write(p.join("shared.txt"), "resolved\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "shared.txt"], p),
+        "stage resolved",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rebase", "--continue"], p),
+        "rebase --continue finishes",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", &format!("{e_oid}..{g_oid}")], p),
+        "cherry-pick E..G after rebase --continue",
+    );
+    assert_eq!(std::fs::read_to_string(p.join("f.txt")).unwrap(), "F\n");
+    assert_eq!(std::fs::read_to_string(p.join("g.txt")).unwrap(), "G\n");
+}
+
+// ===========================================================================
+// SAA-06 (#730): general unborn HEAD cherry-pick & --ff staged protection
+// ===========================================================================
+
+/// SAA-06 AC1/AC4: on an unborn branch, `--ff <root>`, `--ff <non-root>`,
+/// non-`--ff` `<root>`, non-`--ff` `<non-root>`, and `-n <commit>` all work.
+#[test]
+fn saa06_unborn_general_cherry_pick_modes() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let c1 = cp_rev_parse(p, "HEAD");
+    std::fs::write(p.join("f2.txt"), "two\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f2.txt"], p), "add f2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add f2", "--no-verify"], p),
+        "commit f2",
+    );
+    let c2 = cp_rev_parse(p, "HEAD");
+
+    // 1. Unborn `--ff <non-root>` replays c2 onto empty tree and creates a root commit.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "unborn-ff-nonroot"], p),
+        "orphan unborn-ff-nonroot",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--ff", &c2], p),
+        "unborn --ff non-root succeeds",
+    );
+    assert_eq!(std::fs::read_to_string(p.join("f2.txt")).unwrap(), "two\n");
+    assert!(!p.join("tracked.txt").exists(), "only f2.txt added");
+    let parents = run_libra_command(&["rev-list", "--parents", "-n", "1", "HEAD"], p);
+    assert_eq!(
+        String::from_utf8_lossy(&parents.stdout)
+            .split_whitespace()
+            .count(),
+        1,
+        "unborn --ff non-root creates a parentless root commit"
+    );
+
+    // 2. Unborn non-`--ff` `<root>` replays c1 and creates a root commit (t3501#8-#9 building block).
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "unborn-nonff-root"], p),
+        "orphan unborn-nonff-root",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", &c1], p),
+        "unborn non-ff root succeeds",
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("tracked.txt")).unwrap(),
+        "tracked\n"
+    );
+    let parents = run_libra_command(&["rev-list", "--parents", "-n", "1", "HEAD"], p);
+    assert_eq!(
+        String::from_utf8_lossy(&parents.stdout)
+            .split_whitespace()
+            .count(),
+        1,
+        "unborn non-ff root creates a parentless root commit"
+    );
+
+    // 3. Unborn `-n <non-root>` stages changes without creating a commit.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "unborn-nocommit"], p),
+        "orphan unborn-nocommit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "-n", &c2], p),
+        "unborn -n succeeds",
+    );
+    assert_eq!(std::fs::read_to_string(p.join("f2.txt")).unwrap(), "two\n");
+    assert!(
+        !run_libra_command(&["rev-parse", "HEAD"], p)
+            .status
+            .success(),
+        "HEAD remains unborn after -n"
+    );
+}
+
+/// SAA-06 AC2: multi-commit and conflict cherry-pick starting on an unborn
+/// branch supports `--continue`, `--skip`, `--abort`, `--quit`, suppresses
+/// `ORIG_HEAD` when `head_orig` is all-zero, and passes `libra gc` safely.
+#[test]
+fn saa06_unborn_conflict_lifecycle_orig_head_and_gc() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let c1 = cp_rev_parse(p, "HEAD");
+    std::fs::write(p.join("f2.txt"), "two\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f2.txt"], p), "add f2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "c2",
+    );
+    let c2 = cp_rev_parse(p, "HEAD");
+    std::fs::write(p.join("tracked.txt"), "modified\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], p), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], p),
+        "c3",
+    );
+    let c3 = cp_rev_parse(p, "HEAD");
+    std::fs::write(p.join("f2.txt"), "two-mod\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f2.txt"], p), "add c4");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c4", "--no-verify"], p),
+        "c4",
+    );
+    let c4 = cp_rev_parse(p, "HEAD");
+
+    // 1. Conflict on commit #1 (c3 modifies tracked.txt absent on unborn):
+    //    verify ORIG_HEAD is NOT a fake zero-OID, `libra gc` succeeds, and `--continue` creates root + lands c2.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "unborn-cont"], p),
+        "orphan unborn-cont",
+    );
+    let conflict = run_libra_command(&["cherry-pick", &c3, &c2], p);
+    assert!(!conflict.status.success(), "c3 conflicts on unborn");
+    let orig_head = run_libra_command(&["rev-parse", "--verify", "ORIG_HEAD"], p);
+    assert!(
+        !orig_head.status.success(),
+        "ORIG_HEAD must not resolve to a synthetic zero-OID on unborn cherry-pick: stdout={}",
+        String::from_utf8_lossy(&orig_head.stdout)
+    );
+    assert_cli_success(
+        &run_libra_command(&["gc"], p),
+        "libra gc succeeds while unborn cherry-pick is paused",
+    );
+    std::fs::write(p.join("tracked.txt"), "resolved\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], p),
+        "resolve conflict",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--continue"], p),
+        "unborn --continue creates root and lands c2",
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("tracked.txt")).unwrap(),
+        "resolved\n"
+    );
+    assert_eq!(std::fs::read_to_string(p.join("f2.txt")).unwrap(), "two\n");
+    assert_eq!(log_subjects(p), vec!["c2", "c3"]);
+
+    // 2. Conflict on commit #1 -> `--skip` skips c3 and lands c2 as root commit.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "unborn-skip"], p),
+        "orphan unborn-skip",
+    );
+    let conflict = run_libra_command(&["cherry-pick", &c3, &c2], p);
+    assert!(!conflict.status.success());
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--skip"], p),
+        "unborn --skip promotes c2 to root commit",
+    );
+    assert!(!p.join("tracked.txt").exists());
+    assert_eq!(std::fs::read_to_string(p.join("f2.txt")).unwrap(), "two\n");
+    assert_eq!(log_subjects(p), vec!["c2"]);
+
+    // 3. Conflict on commit #2 after commit #1 born the branch (`cherry-pick c1 c4`):
+    //    `--abort` deletes the created branch ref and restores unborn state cleanly.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "unborn-abort2"], p),
+        "orphan unborn-abort2",
+    );
+    std::fs::write(p.join("keep-untracked.txt"), "keep\n").unwrap();
+    let conflict = run_libra_command(&["cherry-pick", &c1, &c4], p);
+    assert!(!conflict.status.success(), "c4 conflicts after c1 lands");
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--abort"], p),
+        "unborn --abort restores branch back to unborn",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "HEAD"], p)
+            .status
+            .success(),
+        "HEAD is unborn again after --abort"
+    );
+    assert!(
+        !p.join("tracked.txt").exists(),
+        "files created during sequence cleaned up"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("keep-untracked.txt")).unwrap(),
+        "keep\n",
+        "unrelated untracked file preserved"
+    );
+
+    // 4. Conflict on commit #1 -> `--quit` clears state without touching worktree.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "unborn-quit"], p),
+        "orphan unborn-quit",
+    );
+    let conflict = run_libra_command(&["cherry-pick", &c3], p);
+    assert!(!conflict.status.success());
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--quit"], p),
+        "unborn --quit clears state",
+    );
+    assert!(
+        !run_libra_command(&["cherry-pick", "--abort"], p)
+            .status
+            .success()
+    );
+}
+
+/// SAA-06 AC3 (`DEFER-SA-22`): born-branch `cherry-pick --ff` refuses staged
+/// entries and dirty touched worktree files rather than discarding them via
+/// `reset --hard`, while preserving unstaged edits on untouched files.
+#[test]
+fn saa06_born_ff_protects_staged_entries_and_preserves_untouched_edits() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let c1 = cp_rev_parse(p, "HEAD");
+    std::fs::write(p.join("f2.txt"), "two\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f2.txt"], p), "add f2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "c2",
+    );
+    let c2 = cp_rev_parse(p, "HEAD");
+    std::fs::write(p.join("tracked.txt"), "tracked-v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], p), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], p),
+        "c3",
+    );
+    let c3 = cp_rev_parse(p, "HEAD");
+
+    // 1. Staged unrelated file must block born `--ff` without discarding it.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "ff-staged", &c1], p),
+        "switch ff-staged",
+    );
+    std::fs::write(p.join("extra.txt"), "keep-staged\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "extra.txt"], p), "stage extra");
+    let refused = run_libra_command(&["cherry-pick", "--ff", &c2], p);
+    assert!(
+        !refused.status.success(),
+        "born --ff must refuse staged entry"
+    );
+    let (_h, report) = parse_cli_error_stderr(&refused.stderr);
+    assert_eq!(report.error_code, "LBR-CONFLICT-001");
+    assert_eq!(cp_rev_parse(p, "HEAD"), c1, "HEAD unchanged");
+    assert_eq!(
+        std::fs::read_to_string(p.join("extra.txt")).unwrap(),
+        "keep-staged\n",
+        "staged file preserved"
+    );
+
+    // 2. Unstaged modification to an UNTOUCHED file (`tracked.txt` when c1->c2 only adds `f2.txt`)
+    //    must succeed AND preserve the local edit (Git `checkout_fast_forward`).
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "ff-untouched", &c1], p),
+        "switch ff-untouched",
+    );
+    assert_cli_success(&run_libra_command(&["reset", "--hard", &c1], p), "clean");
+    std::fs::write(p.join("tracked.txt"), "local-untouched-edit\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--ff", &c2], p),
+        "born --ff succeeds with unstaged edit on untouched file",
+    );
+    assert_eq!(cp_rev_parse(p, "HEAD"), c2);
+    assert_eq!(
+        std::fs::read_to_string(p.join("tracked.txt")).unwrap(),
+        "local-untouched-edit\n",
+        "unstaged edit on untouched file preserved"
+    );
+    assert_eq!(std::fs::read_to_string(p.join("f2.txt")).unwrap(), "two\n");
+
+    // 3. Unstaged modification to a TOUCHED file (`tracked.txt` when c2->c3 modifies `tracked.txt`)
+    //    must be refused without overwriting the worktree file.
+    let dirty_refused = run_libra_command(&["cherry-pick", "--ff", &c3], p);
+    assert!(
+        !dirty_refused.status.success(),
+        "born --ff must refuse dirty touched file"
+    );
+    assert_eq!(cp_rev_parse(p, "HEAD"), c2, "HEAD unchanged");
+    assert_eq!(
+        std::fs::read_to_string(p.join("tracked.txt")).unwrap(),
+        "local-untouched-edit\n",
+        "dirty touched file preserved"
     );
 }

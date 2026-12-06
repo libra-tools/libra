@@ -573,6 +573,78 @@ mod tests {
         assert_eq!(DEFAULT_PAGER, "less");
     }
 
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn resolve_pager_honors_cli_core_pager_and_pager_fallback() {
+        use std::sync::Arc;
+
+        use super::resolve_pager_command;
+        use crate::internal::config::{CliConfigOverrides, with_cli_config_overrides};
+
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let _cwd = crate::utils::test::ChangeDirGuard::new(empty_dir.path());
+        let missing_global = empty_dir.path().join("missing-global.db");
+        let missing_system = empty_dir.path().join("missing-system.db");
+        let _global_db = EnvGuard::set(
+            "LIBRA_CONFIG_GLOBAL_DB",
+            missing_global.to_str().expect("utf8 global path"),
+        );
+        let _system_db = EnvGuard::set(
+            "LIBRA_CONFIG_SYSTEM_DB",
+            missing_system.to_str().expect("utf8 system path"),
+        );
+        let _libra_pager = EnvGuard::remove(LIBRA_PAGER_ENV);
+        let _git_pager = EnvGuard::remove("GIT_PAGER");
+        let _pager = EnvGuard::set("PAGER", "more");
+
+        // `-c core.pager=...` beats `PAGER`.
+        let overrides =
+            Arc::new(CliConfigOverrides::parse_all(["core.pager=custom-pager -x"]).expect("parse"));
+        let resolved = with_cli_config_overrides(overrides, resolve_pager_command())
+            .await
+            .expect("resolve -c core.pager");
+        assert_eq!(resolved, "custom-pager -x");
+
+        // Empty `-c core.pager=` disables paging -> `"cat"`.
+        let empty_overrides =
+            Arc::new(CliConfigOverrides::parse_all(["core.pager="]).expect("parse"));
+        let resolved_empty = with_cli_config_overrides(empty_overrides, resolve_pager_command())
+            .await
+            .expect("resolve empty -c core.pager");
+        assert_eq!(resolved_empty, "cat");
+
+        // `GIT_PAGER` beats `-c core.pager`.
+        {
+            let _g = EnvGuard::set("GIT_PAGER", "env-pager");
+            let cli_overrides =
+                Arc::new(CliConfigOverrides::parse_all(["core.pager=cli-pager"]).expect("parse"));
+            let resolved_git = with_cli_config_overrides(cli_overrides, resolve_pager_command())
+                .await
+                .expect("resolve GIT_PAGER over -c core.pager");
+            assert_eq!(resolved_git, "env-pager");
+        }
+
+        // Without `GIT_PAGER` or `core.pager`, `PAGER` is used.
+        assert_eq!(
+            resolve_pager_command().await.expect("resolve PAGER"),
+            "more"
+        );
+
+        // `LIBRA_PAGER=always` / `never` / `auto` mode parsing.
+        {
+            let _always = EnvGuard::set(LIBRA_PAGER_ENV, "always");
+            assert_eq!(PagerMode::from_env(), PagerMode::Always);
+        }
+        {
+            let _never = EnvGuard::set(LIBRA_PAGER_ENV, "never");
+            assert_eq!(PagerMode::from_env(), PagerMode::Never);
+        }
+        {
+            let _auto = EnvGuard::set(LIBRA_PAGER_ENV, "auto");
+            assert_eq!(PagerMode::from_env(), PagerMode::Auto);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     #[serial(env)]

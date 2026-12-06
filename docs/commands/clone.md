@@ -1037,3 +1037,11 @@ reason that does not echo the remote bytes. It is no longer reported as a
 successful empty response. Check the remote Git service or proxy response before
 retrying. Valid empty repositories, supported SHA-1/SHA-256 advertisements,
 existing command hints and structured error fields retain their behavior.
+
+
+## Wave AC Notes (`CFP-08`, `CFP-12`, `CFP-15`, `CFP-16`)
+
+- **Local Libra shallow & `--revision` (`CFP-08`, closing `DEFER-CL-06`)**: local Libra sources now support `--depth`, `--unshallow`, and `--revision <rev>` (including full-OID `--revision`), writing accurate `.libra/shallow` boundaries and reporting `fatal: remote revision '<rev>' not found` on missing revisions.
+- **`--single-branch [--branch] --mirror` (`CFP-12`)**: `--single-branch` combined with `--mirror` (with or without `-b`/`--branch`) restricts the mirrored ref set to the selected branch.
+- **`clone -c remote.<name>.fetch=<refspec>` (`CFP-15`)**: configured fetch refspecs passed via `-c` apply to the initial clone fetch and persist to the cloned repository config.
+- **Detached-HEAD `--single-branch` & empty `remote.<name>.fetch` (`CFP-16`)**: cloning a detached-HEAD source with `--single-branch` no longer synthesizes `_detached/*` refs, and an empty `remote.<name>.fetch` fetches `HEAD` only.

@@ -103,3 +103,9 @@ apply --binary is a compatibility no-op for binary patches.
 apply rebuilds full-index binary patches without payload.
 
 配合 `--3way` 应用无载荷 full-index 二进制补丁且当前目标不匹配 preimage 时，若对象库同时包含 preimage 与 postimage blob，会触发三方回退：二进制内容冲突时退出 1、工作区保留 ours 版本，并在索引中写入 stage 1（pre）、stage 2（ours）、stage 3（post）；缺失 preimage 或 postimage blob 时直接拒绝且不修改工作区与索引。
+
+
+## 损坏补丁诊断与重命名/拷贝摘要（Wave AC `SAA-09`）
+
+- 畸形文本与二进制补丁输出与 Git 一致的 `error: corrupt patch at <file>:<line>`（包含 `<stdin>:<line>`，并覆盖 `--stat`/`--numstat`/`--summary`）。
+- `--summary` 按 Git 花括号前缀折叠规则（`{old => new}`）输出 `rename` / `copy` 摘要行。

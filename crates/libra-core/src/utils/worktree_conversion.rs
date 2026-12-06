@@ -190,6 +190,18 @@ pub fn clean_captured_bytes(
     Ok(clean_bytes(bytes, resolved))
 }
 
+/// Outcome of [`read_clean_blob_bytes_bounded`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedCleanBlobRead {
+    /// Clean blob bytes fit within `max_bytes`; `consumed` is the full byte
+    /// count read/produced (including raw LFS bytes hashed).
+    Content { bytes: Vec<u8>, consumed: u64 },
+    /// The file or its cleaned representation exceeded `max_bytes`; `consumed`
+    /// reports any bytes already read from disk so callers can still account
+    /// for I/O work against an aggregate budget.
+    ExceededBudget { consumed: u64 },
+}
+
 /// Read the representation to stage, retaining LFS and symlink semantics.
 /// Regular content is read from one no-follow descriptor; the initial length
 /// bounds the read, and a changed file is rejected before an index can be saved.
@@ -199,7 +211,34 @@ pub fn read_clean_blob_bytes(
     index_has_text_crlf: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<Vec<u8>> {
     let path = path.as_ref();
-    read_clean_blob_bytes_inner(path, mode, index_has_text_crlf).map_err(|error| {
+    match read_clean_blob_bytes_inner(path, mode, None, index_has_text_crlf).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "read worktree blob '{}' for line-ending conversion: {error}; check the file and its attribute sources",
+                path.display()
+            ),
+        )
+    })? {
+        BoundedCleanBlobRead::Content { bytes, .. } => Ok(bytes),
+        BoundedCleanBlobRead::ExceededBudget { .. } => Err(io::Error::other(format!(
+            "unbounded read of worktree blob '{}' unexpectedly exceeded budget",
+            path.display()
+        ))),
+    }
+}
+
+/// Bounded counterpart of [`read_clean_blob_bytes`]: checks raw file size and
+/// deterministic LFS pointer size BEFORE streaming, and always reports bytes
+/// consumed from disk even when returning [`BoundedCleanBlobRead::ExceededBudget`].
+pub fn read_clean_blob_bytes_bounded(
+    path: impl AsRef<Path>,
+    mode: CleanMode,
+    max_bytes: u64,
+    index_has_text_crlf: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<BoundedCleanBlobRead> {
+    let path = path.as_ref();
+    read_clean_blob_bytes_inner(path, mode, Some(max_bytes), index_has_text_crlf).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -213,8 +252,9 @@ pub fn read_clean_blob_bytes(
 fn read_clean_blob_bytes_inner(
     path: &Path,
     mode: CleanMode,
+    max_bytes: Option<u64>,
     index_has_text_crlf: impl FnOnce() -> io::Result<bool>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<BoundedCleanBlobRead> {
     let workdir = util::try_working_dir()?;
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -230,7 +270,15 @@ fn read_clean_blob_bytes_inner(
     let root = beneath::open_root(&workdir)?;
     let stat = beneath::lstat_beneath(&root, relative)?;
     if stat.is_symlink {
-        return beneath::read_symlink_beneath(&root, relative);
+        let target = beneath::read_symlink_beneath(&root, relative)?;
+        let len = target.len() as u64;
+        if max_bytes.is_some_and(|cap| len > cap) {
+            return Ok(BoundedCleanBlobRead::ExceededBudget { consumed: len });
+        }
+        return Ok(BoundedCleanBlobRead::Content {
+            bytes: target,
+            consumed: len,
+        });
     }
     let attributes = attributes::try_all_attribute_states_beneath(&workdir, &root, relative)?;
     let is_lfs = matches!(
@@ -239,6 +287,19 @@ fn read_clean_blob_bytes_inner(
     );
     let mut file = beneath::open_file_beneath(&root, relative)?;
     let before = RawLstat::from_metadata(&file.metadata()?)?;
+    if let Some(cap) = max_bytes {
+        if before.len > cap {
+            return Ok(BoundedCleanBlobRead::ExceededBudget { consumed: 0 });
+        }
+        if is_lfs {
+            // LFS pointer length depends solely on the 64-hex SHA-256 OID length
+            // and `before.len`, so reject before streaming if it exceeds `cap`.
+            let pointer_len = lfs::format_pointer_string(&"0".repeat(64), before.len).len() as u64;
+            if pointer_len > cap {
+                return Ok(BoundedCleanBlobRead::ExceededBudget { consumed: 0 });
+            }
+        }
+    }
     let mut bytes = Vec::new();
     let mut lfs_hash = is_lfs.then(|| ring::digest::Context::new(&ring::digest::SHA256));
     if !is_lfs {
@@ -275,7 +336,15 @@ fn read_clean_blob_bytes_inner(
     }
     if let Some(hash) = lfs_hash {
         let oid = hex::encode(hash.finish().as_ref());
-        return Ok(lfs::format_pointer_string(&oid, before.len).into_bytes());
+        let pointer = lfs::format_pointer_string(&oid, before.len).into_bytes();
+        let consumed = before.len.max(pointer.len() as u64);
+        if max_bytes.is_some_and(|cap| consumed > cap) {
+            return Ok(BoundedCleanBlobRead::ExceededBudget { consumed });
+        }
+        return Ok(BoundedCleanBlobRead::Content {
+            bytes: pointer,
+            consumed,
+        });
     }
     let policy = explicit_policy(&attributes);
     let stats = if policy == CleanPolicy::Auto {
@@ -284,7 +353,15 @@ fn read_clean_blob_bytes_inner(
         TextStats::default()
     };
     let resolved = resolve_policy(policy, &stats, mode, index_has_text_crlf)?;
-    Ok(clean_bytes(bytes, resolved))
+    let cleaned = clean_bytes(bytes, resolved);
+    let consumed = before.len.max(cleaned.len() as u64);
+    if max_bytes.is_some_and(|cap| consumed > cap) {
+        return Ok(BoundedCleanBlobRead::ExceededBudget { consumed });
+    }
+    Ok(BoundedCleanBlobRead::Content {
+        bytes: cleaned,
+        consumed,
+    })
 }
 
 pub(crate) fn same_file_snapshot(left: &RawLstat, right: &RawLstat) -> bool {

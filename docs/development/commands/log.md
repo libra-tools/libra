@@ -194,3 +194,5 @@ log --graph keeps topological order across interleaved dates
   - `LSD-17`（#962）：`--follow` 与 `--no-follow` 改为后出现优先（不再 clap 冲突），并将 `--follow` 路径数不为 1 的校验失败统一为退出码 `128`。
   - `LSD-18`（#963）：`log -q/--quiet --output=<file>` 抑制前置 diff 标志（如 `-p`/`--stat`），仍将提交头写入 `<file>` 且保持 stdout 为空。
   - `LSD-20`（#965）：`--since`/`--after` 与 `--until`/`--before` 改为后出现优先，且日期解析新增 RFC 2822、原始 `<ts> <tz>` 与 `@<ts>` 支持。
+
+- 2026-12-06（Wave AC `CSN-10` / `LSD-11`）：① `CSN-10` 新增 `--show-signature`（与 `--no-show-signature` 末次生效，覆盖 `log.showSignature`），人类输出展示 OpenPGP/SSH 验签信息，`--json` 附带结构化 `signature` 对象；② `LSD-11` 分页器对齐 `GIT_PAGER` > `core.pager` > `PAGER` > `less`、默认注入 `LESS=FRX`/`LV=-c` 与 `""`/`"cat"` 绕过。

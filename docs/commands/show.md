@@ -182,7 +182,8 @@ their terminating newline.
 | `--no-notes` | | Do not show commit notes, countermanding an earlier `--notes`. |
 | `--notes[=<ref>]` | | Show commit notes as a `Notes:` block (and through `%N` in `--format`). An optional `=<ref>` selects a notes ref; default `refs/notes/commits`. |
 | `--no-mailmap` | | Do not apply a `.mailmap`. Accepted no-op: Libra's show shows the raw recorded identities. |
-| `--no-show-signature` | | Do not display the GPG signature of signed commits. Accepted no-op: Libra's show never displays commit signatures inline. (Git's `--show-signature` is not implemented.) |
+| `--show-signature` | | Verify and display the OpenPGP or SSH signature of signed commits (overrides `--no-show-signature` and `log.showSignature`; also populates the `signature` object in `--json` output; `CSN-10`). |
+| `--no-show-signature` | | Do not display the signature verification output for signed commits, countermanding `--show-signature` and `log.showSignature` (last-one-wins; `CSN-10`). |
 | `<PATHS>...` | | Limit output to matching paths (pathspec filter for commit diffs). Matches through the shared pathspec engine (plain prefixes, wildcards, and `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)`); with `--` and no revision, `HEAD` is implied. |
 
 ### Examples
@@ -393,3 +394,9 @@ but I expected it" bugs in agent tooling.
 | Outside a repository | `LBR-REPO-001` | 128 |
 | Invalid revision or missing path | `LBR-CLI-003` | 129 |
 | Failed to read the object | `LBR-REPO-002` | 128 |
+
+
+## Signatures & Pager (Wave AC `CSN-10`, `LSD-11`)
+
+- `--show-signature` / `--no-show-signature` (last-one-wins) and cascaded `log.showSignature` verify OpenPGP/SSH commit signatures (sharing the same engine as [`libra verify-commit`](verify-commit.md)); `--json` includes a structured `signature` object when signature display is active (`CSN-10`).
+- Interactive paging follows Git precedence `GIT_PAGER` > `core.pager` > `PAGER` > default `less`, injecting `LESS=FRX` and `LV=-c` when unset and bypassing paging when the resolved pager is `""` or `"cat"` (`LSD-11`).

@@ -1214,3 +1214,9 @@ records a commit whose message is empty
 commit rejects -m with fixup amend or reword and unknown prefixes.
 
 Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+
+
+## Repository Hooks & Signature Verification (Wave AC `CSN-06`, `CSN-10`)
+
+- Repository hooks resolve in sandboxed `core.hooksPath` -> `.libra/hooks` -> `.git/hooks` precedence (empty `core.hooksPath` disables hooks without fallback), export `GIT_EDITOR`, stage `$1` atomically, and align `--no-verify` with Git (skipping `pre-commit` and `commit-msg` while still running `prepare-commit-msg`; use `LIBRA_NO_HOOKS=1` to skip all hooks). See [Repository hooks](repository-hooks.md).
+- Signed commits can be verified directly with [`libra verify-commit`](verify-commit.md) or displayed with [`libra log --show-signature`](log.md) / [`libra show --show-signature`](show.md).

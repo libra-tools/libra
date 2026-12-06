@@ -25,6 +25,7 @@ pub(crate) struct WhitespaceRule {
     pub(crate) blank_at_eof: bool,
     pub(crate) cr_at_eol: bool,
     pub(crate) tab_in_indent: bool,
+    pub(crate) incomplete_line: bool,
     pub(crate) tabwidth: usize,
     /// True when `.gitattributes` explicitly unsets `-whitespace`.
     pub(crate) disabled: bool,
@@ -39,10 +40,23 @@ impl Default for WhitespaceRule {
             blank_at_eof: true,
             cr_at_eol: false,
             tab_in_indent: false,
+            incomplete_line: false,
             tabwidth: 8,
             disabled: false,
         }
     }
+}
+
+/// Reject mutually contradictory whitespace rules (`tab-in-indent` +
+/// `indent-with-non-tab`), matching Git's `ws.c:parse_whitespace_rule`
+/// (`DFP-10` / `#818`, `t4015#89`).
+pub(crate) fn validate_whitespace_rule(rule: WhitespaceRule) -> Result<(), DiffError> {
+    if !rule.disabled && rule.tab_in_indent && rule.indent_with_non_tab {
+        return Err(DiffError::InvalidWhitespaceRule(
+            "cannot enforce both tab-in-indent and indent-with-non-tab",
+        ));
+    }
+    Ok(())
 }
 
 /// Parse Git's comma-separated `core.whitespace` / `whitespace=<rules>` value
@@ -70,6 +84,7 @@ pub(crate) fn parse_whitespace_rule(raw: &str) -> WhitespaceRule {
             "indent-with-non-tab" => rule.indent_with_non_tab = !negated,
             "tab-in-indent" => rule.tab_in_indent = !negated,
             "cr-at-eol" => rule.cr_at_eol = !negated,
+            "incomplete-line" => rule.incomplete_line = !negated,
             _ if !negated => {
                 if let Some(width_str) = name.strip_prefix("tabwidth=")
                     && let Ok(width) = width_str.parse::<usize>()
@@ -101,6 +116,7 @@ pub(crate) fn resolve_whitespace_rule_for_path(
             blank_at_eof: false,
             cr_at_eol: false,
             tab_in_indent: false,
+            incomplete_line: false,
             tabwidth: base.tabwidth,
             disabled: true,
         },
@@ -111,6 +127,7 @@ pub(crate) fn resolve_whitespace_rule_for_path(
             blank_at_eof: true,
             cr_at_eol: false,
             tab_in_indent: false,
+            incomplete_line: true,
             tabwidth: base.tabwidth,
             disabled: false,
         },
@@ -280,9 +297,25 @@ pub(crate) async fn load_diff_color_palette() -> DiffColorPalette {
     }
 }
 
+/// Which copy-detection candidate pool is active (`-C` / `-C -C` /
+/// `--find-copies-harder` / `diff.renames=copies`, `DFP-09` / `#813`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CopyDetectMode {
+    /// No copy detection (renames only if `rename_threshold.is_some()`).
+    #[default]
+    None,
+    /// Single `-C` / `--find-copies` / `diff.renames=copies`: check deleted and
+    /// modified old-tree paths as copy sources.
+    ModifiedSources,
+    /// `-C -C` / `--find-copies-harder`: check deleted, modified, and all
+    /// unmodified old-tree paths as copy sources.
+    AllSources,
+}
+
 pub(crate) struct ResolvedDiffConfig {
     pub(super) context: usize,
     pub(super) rename_threshold: Option<u32>,
+    pub(super) copy_mode: CopyDetectMode,
     /// `diff.renameLimit`: per-side inexact candidate cap; `0` disables the
     /// cap. Defaults to Git's 1000.
     pub(super) rename_limit: usize,
@@ -296,6 +329,7 @@ pub(crate) struct ResolvedDiffConfig {
     pub(super) color_moved_ws: ColorMovedWs,
     pub(super) core_whitespace: WhitespaceRule,
     pub(super) ws_error_highlight: WsErrorHighlight,
+    pub(super) quote_path: bool,
     pub(super) prefixes: DiffPrefixes,
 }
 
@@ -341,9 +375,9 @@ pub(super) async fn resolve_diff_config(args: &DiffArgs) -> Result<ResolvedDiffC
         Some(context) => context,
         None => configured_diff_context().await?.unwrap_or(DEFAULT_CONTEXT),
     };
-    let rename_threshold = match resolve_rename_threshold(args)? {
-        Some(threshold) => Some(threshold),
-        None if args.no_renames => None,
+    let (rename_threshold, copy_mode) = match resolve_cli_rename_copy_options(args)? {
+        Some(explicit) => explicit,
+        None if args.no_renames => (None, CopyDetectMode::None),
         None => configured_diff_renames().await?,
     };
     let prefixes = configured_diff_prefixes(args).await?;
@@ -358,17 +392,32 @@ pub(super) async fn resolve_diff_config(args: &DiffArgs) -> Result<ResolvedDiffC
     };
     let rename_comparison_budget = configured_diff_rename_comparison_budget().await?;
     let core_whitespace = configured_core_whitespace().await?;
+    let quote_path = configured_core_quote_path().await?;
     let color_moved_ws = parse_color_moved_ws(&args.color_moved_ws)?;
     let ws_error_highlight = parse_ws_error_highlight(&args.ws_error_highlight)?;
     Ok(ResolvedDiffConfig {
         context,
         rename_threshold,
+        copy_mode,
         rename_limit,
         rename_comparison_budget,
         color_moved_ws,
         core_whitespace,
         ws_error_highlight,
+        quote_path,
         prefixes,
+    })
+}
+
+/// `core.quotePath`: Git boolean (default `true`). When `true`, bytes `>= 0x80`
+/// are octal-escaped in addition to control chars, `"`, and `\`.
+pub(super) async fn configured_core_quote_path() -> Result<bool, DiffError> {
+    let Some(value) = read_diff_config("core.quotePath").await? else {
+        return Ok(true);
+    };
+    crate::internal::config::parse_git_config_bool(&value).ok_or(DiffError::InvalidDiffConfig {
+        key: "core.quotePath",
+        value,
     })
 }
 
@@ -378,7 +427,9 @@ pub(super) async fn configured_core_whitespace() -> Result<WhitespaceRule, DiffE
     let Some(value) = read_diff_config("core.whitespace").await? else {
         return Ok(WhitespaceRule::default());
     };
-    Ok(parse_whitespace_rule(&value))
+    let rule = parse_whitespace_rule(&value);
+    validate_whitespace_rule(rule)?;
+    Ok(rule)
 }
 
 /// Resolve prefixes for `--no-index` (which may run inside or outside a repo).
@@ -597,19 +648,19 @@ async fn configured_diff_context() -> Result<Option<usize>, DiffError> {
 }
 
 /// `diff.renames`: Git boolean or `copies`/`copy`. Unset and truthy values use
-/// Git's 50% default; false disables detection. Copy detection degrades to
-/// rename detection because Libra does not expose `-C`.
-async fn configured_diff_renames() -> Result<Option<u32>, DiffError> {
+/// Git's 50% default for renames; `copies`/`copy` also enables copy detection
+/// from modified sources (`-C`); false disables detection.
+async fn configured_diff_renames() -> Result<(Option<u32>, CopyDetectMode), DiffError> {
     let Some(value) = read_diff_config("diff.renames").await? else {
-        return Ok(Some(DEFAULT_RENAME_SCORE));
+        return Ok((Some(DEFAULT_RENAME_SCORE), CopyDetectMode::None));
     };
     let normalized = value.to_ascii_lowercase();
     if normalized == "copies" || normalized == "copy" {
-        return Ok(Some(DEFAULT_RENAME_SCORE));
+        return Ok((Some(DEFAULT_RENAME_SCORE), CopyDetectMode::ModifiedSources));
     }
     match crate::internal::config::parse_git_config_bool(&value) {
-        Some(true) => Ok(Some(DEFAULT_RENAME_SCORE)),
-        Some(false) => Ok(None),
+        Some(true) => Ok((Some(DEFAULT_RENAME_SCORE), CopyDetectMode::None)),
+        Some(false) => Ok((None, CopyDetectMode::None)),
         None => Err(DiffError::InvalidDiffConfig {
             key: "diff.renames",
             value,
@@ -617,7 +668,38 @@ async fn configured_diff_renames() -> Result<Option<u32>, DiffError> {
     }
 }
 
-fn resolve_rename_threshold(args: &DiffArgs) -> Result<Option<u32>, DiffError> {
+fn resolve_cli_rename_copy_options(
+    args: &DiffArgs,
+) -> Result<Option<(Option<u32>, CopyDetectMode)>, DiffError> {
+    let normalize_score = |score: u32| {
+        if score == 0 {
+            DEFAULT_RENAME_SCORE
+        } else {
+            score
+        }
+    };
+    if args.find_copies_harder || args.find_copies.len() >= 2 {
+        let score = match args.find_copies.last() {
+            Some(raw) => {
+                parse_rename_score(raw).map_err(|_| DiffError::InvalidCopyScore(raw.clone()))?
+            }
+            None => DEFAULT_RENAME_SCORE,
+        };
+        return Ok(Some((
+            Some(normalize_score(score)),
+            CopyDetectMode::AllSources,
+        )));
+    }
+    if !args.no_renames
+        && let Some(raw) = args.find_copies.last()
+    {
+        let score =
+            parse_rename_score(raw).map_err(|_| DiffError::InvalidCopyScore(raw.clone()))?;
+        return Ok(Some((
+            Some(normalize_score(score)),
+            CopyDetectMode::ModifiedSources,
+        )));
+    }
     if args.no_renames {
         return Ok(None);
     }
@@ -625,12 +707,7 @@ fn resolve_rename_threshold(args: &DiffArgs) -> Result<Option<u32>, DiffError> {
         return Ok(None);
     };
     let score = parse_rename_score(raw)?;
-    // Git treats a zero minimum score as the 50% default before pairing.
-    Ok(Some(if score == 0 {
-        DEFAULT_RENAME_SCORE
-    } else {
-        score
-    }))
+    Ok(Some((Some(normalize_score(score)), CopyDetectMode::None)))
 }
 
 /// Parse Git's `-M` score syntax onto the 0..60000 similarity scale.
@@ -686,7 +763,75 @@ pub(crate) fn parse_rename_score(raw: &str) -> Result<u32, DiffError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffArgs, parse_rename_score, resolve_cli_rename_limit};
+    use super::{
+        CopyDetectMode, DiffArgs, parse_rename_score, parse_whitespace_rule,
+        resolve_cli_rename_copy_options, resolve_cli_rename_limit, validate_whitespace_rule,
+    };
+
+    #[test]
+    fn whitespace_rule_parses_incomplete_line_and_rejects_tab_conflict() {
+        let default_rule = parse_whitespace_rule("");
+        assert!(!default_rule.incomplete_line);
+        assert!(validate_whitespace_rule(default_rule).is_ok());
+
+        let inc = parse_whitespace_rule("blank-at-eol,incomplete-line");
+        assert!(inc.incomplete_line);
+        assert!(inc.blank_at_eol);
+        assert!(validate_whitespace_rule(inc).is_ok());
+
+        let neg_inc = parse_whitespace_rule("incomplete-line,-incomplete-line");
+        assert!(!neg_inc.incomplete_line);
+
+        let conflict = parse_whitespace_rule("tab-in-indent,indent-with-non-tab");
+        let err = validate_whitespace_rule(conflict).expect_err("must reject conflicting rules");
+        assert!(
+            err.to_string()
+                .contains("cannot enforce both tab-in-indent and indent-with-non-tab")
+        );
+
+        let negated_a = parse_whitespace_rule("-tab-in-indent,indent-with-non-tab");
+        assert!(validate_whitespace_rule(negated_a).is_ok());
+        let negated_b = parse_whitespace_rule("tab-in-indent,-indent-with-non-tab");
+        assert!(validate_whitespace_rule(negated_b).is_ok());
+        let negated_c = parse_whitespace_rule("tab-in-indent,indent-with-non-tab,-tab-in-indent");
+        assert!(validate_whitespace_rule(negated_c).is_ok());
+    }
+
+    #[test]
+    fn cli_copy_options_resolve_single_double_harder_and_invalid() {
+        let single = DiffArgs {
+            find_copies: vec!["50".to_string()],
+            ..DiffArgs::default()
+        };
+        assert_eq!(
+            resolve_cli_rename_copy_options(&single).unwrap(),
+            Some((Some(30000), CopyDetectMode::ModifiedSources))
+        );
+
+        let double = DiffArgs {
+            find_copies: vec!["50".to_string(), "80%".to_string()],
+            ..DiffArgs::default()
+        };
+        assert_eq!(
+            resolve_cli_rename_copy_options(&double).unwrap(),
+            Some((Some(48000), CopyDetectMode::AllSources))
+        );
+
+        let harder = DiffArgs {
+            find_copies_harder: true,
+            ..DiffArgs::default()
+        };
+        assert_eq!(
+            resolve_cli_rename_copy_options(&harder).unwrap(),
+            Some((Some(30000), CopyDetectMode::AllSources))
+        );
+
+        let bad = DiffArgs {
+            find_copies: vec!["abc".to_string()],
+            ..DiffArgs::default()
+        };
+        assert!(resolve_cli_rename_copy_options(&bad).is_err());
+    }
 
     #[test]
     fn cli_rename_limit_parses_non_negative_negative_and_rejects_invalid() {

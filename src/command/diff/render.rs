@@ -197,23 +197,22 @@ pub(super) fn render_diff_check(
     result: &DiffOutput,
     core_whitespace: options::WhitespaceRule,
 ) -> CliResult<bool> {
-    let problems: Vec<String> = result
-        .files
-        .iter()
-        .flat_map(|file| {
-            let rule =
-                options::resolve_whitespace_rule_for_path(core_whitespace, Path::new(&file.path));
-            let marker_size =
-                crate::utils::attributes::conflict_marker_size_for_path(Path::new(&file.path));
-            check_whitespace_in_file(
-                &file.path,
-                &file.raw_diff,
-                file.check_trailing_blank_start,
-                rule,
-                marker_size,
-            )
-        })
-        .collect();
+    options::validate_whitespace_rule(core_whitespace).map_err(CliError::from)?;
+    let mut problems = Vec::new();
+    for file in &result.files {
+        let rule =
+            options::resolve_whitespace_rule_for_path(core_whitespace, Path::new(&file.path));
+        options::validate_whitespace_rule(rule).map_err(CliError::from)?;
+        let marker_size =
+            crate::utils::attributes::conflict_marker_size_for_path(Path::new(&file.path));
+        problems.extend(check_whitespace_in_file(
+            &file.path,
+            &file.raw_diff,
+            file.check_trailing_blank_start,
+            rule,
+            marker_size,
+        ));
+    }
     if problems.is_empty() {
         return Ok(false);
     }
@@ -258,11 +257,20 @@ pub(super) fn render_diff_output(
     output: &OutputConfig,
     core_whitespace: options::WhitespaceRule,
     ws_error_highlight: options::WsErrorHighlight,
+    quote_path: bool,
     palette: &options::DiffColorPalette,
 ) -> CliResult<()> {
     // Validate `--color-moved[=<mode>]` up front (even for non-colored paths, so a
     // bad mode is rejected like Git does at parse time).
     let moved_mode = resolve_color_moved_mode(args)?;
+    options::validate_whitespace_rule(core_whitespace).map_err(CliError::from)?;
+    if !args.no_index {
+        for file in &result.files {
+            let rule =
+                options::resolve_whitespace_rule_for_path(core_whitespace, Path::new(&file.path));
+            options::validate_whitespace_rule(rule).map_err(CliError::from)?;
+        }
+    }
     // `--check` replaces the normal diff output with whitespace-error warnings.
     // Its status is 2 when it finds damage, and `--exit-code` independently
     // contributes 1 when there is any difference at all. Git adds the two, so a
@@ -322,31 +330,52 @@ pub(super) fn render_diff_output(
     // `-z` NUL-terminates each record; `--name-status` then separates the
     // status and path with a NUL instead of a tab.
     let rendered = if args.raw && !(args.plumbing_raw_with_patch || args.patch_with_raw) {
-        format_diff_raw(result, args.null, args.plumbing_raw)
+        format_diff_raw_with_quote(result, args.null, args.plumbing_raw, quote_path)
     } else if args.name_only {
-        join_diff_records(result.files.iter().map(|file| file.path.clone()), args.null)
+        join_diff_records(
+            result.files.iter().map(|file| {
+                if args.null {
+                    file.path.clone()
+                } else {
+                    quote_c_style_path(&file.path, quote_path)
+                }
+            }),
+            args.null,
+        )
     } else if args.name_status {
         let field_sep = if args.null { '\0' } else { '\t' };
         join_diff_records(
             result.files.iter().map(|file| {
                 if file.status == "renamed" || file.status == "copied" {
                     let letter = if file.status == "copied" { 'C' } else { 'R' };
+                    let from = file.rename_from.as_deref().unwrap_or("");
+                    let (old_disp, new_disp) = if args.null {
+                        (from.to_string(), file.path.clone())
+                    } else {
+                        (
+                            quote_c_style_path(from, quote_path),
+                            quote_c_style_path(&file.path, quote_path),
+                        )
+                    };
                     // `R<score>` / `C<score>` then old + new paths (Git pads score to 3 digits).
                     format!(
-                        "{letter}{:03}{sep}{}{sep}{}",
+                        "{letter}{:03}{sep}{old_disp}{sep}{new_disp}",
                         file.similarity.unwrap_or(0),
-                        file.rename_from.as_deref().unwrap_or(""),
-                        file.path,
                         sep = field_sep,
                     )
                 } else {
-                    format!("{}{}{}", diff_status_code(file), field_sep, file.path)
+                    let path_disp = if args.null {
+                        file.path.clone()
+                    } else {
+                        quote_c_style_path(&file.path, quote_path)
+                    };
+                    format!("{}{}{}", diff_status_code(file), field_sep, path_disp)
                 }
             }),
             args.null,
         )
     } else if args.numstat {
-        format_numstat_output(result, args.null)
+        format_numstat_output_with_quote(result, args.null, quote_path)
     } else if stat_output_requested(args)
         && !(args.plumbing_stat_with_patch || args.patch_with_stat)
     {
@@ -356,6 +385,7 @@ pub(super) fn render_diff_output(
                 compact: args.compact_summary,
                 stat_count: args.stat_count,
                 stat_name_width: args.stat_name_width,
+                quote_path,
             },
         );
         if args.shortstat {
@@ -377,7 +407,7 @@ pub(super) fn render_diff_output(
             }
         }
         if args.summary {
-            let summary = format_diff_summary(result);
+            let summary = format_diff_summary_with_quote(result, quote_path);
             if !summary.is_empty() {
                 if !out.is_empty() {
                     out.push('\n');
@@ -398,7 +428,7 @@ pub(super) fn render_diff_output(
             }
         }
         if args.summary {
-            let summary = format_diff_summary(result);
+            let summary = format_diff_summary_with_quote(result, quote_path);
             if !summary.is_empty() {
                 if !out.is_empty() {
                     out.push('\n');
@@ -415,7 +445,7 @@ pub(super) fn render_diff_output(
                 out.push_str(&dirstat);
             }
         }
-        let summary = format_diff_summary(result);
+        let summary = format_diff_summary_with_quote(result, quote_path);
         if !summary.is_empty() {
             if !out.is_empty() {
                 out.push('\n');
@@ -448,7 +478,7 @@ pub(super) fn render_diff_output(
     // through the shared renderer.
     let rendered =
         if (args.raw && args.plumbing_raw_with_patch) || (args.patch_with_raw && !args.no_patch) {
-            let raw = format_diff_raw(result, args.null, args.plumbing_raw);
+            let raw = format_diff_raw_with_quote(result, args.null, args.plumbing_raw, quote_path);
             if raw.is_empty() {
                 rendered
             } else if rendered.is_empty() {
@@ -472,6 +502,7 @@ pub(super) fn render_diff_output(
                     compact: args.compact_summary,
                     stat_count: args.stat_count,
                     stat_name_width: args.stat_name_width,
+                    quote_path,
                 },
             );
             if stat.is_empty() {
@@ -561,7 +592,7 @@ pub(super) fn render_diff_output(
                 core_whitespace,
                 ws_error_highlight,
                 palette,
-            )
+            )?
         } else {
             rendered
         }
@@ -609,16 +640,76 @@ pub(crate) fn format_diff_dirstat(result: &DiffOutput, param: &str) -> CliResult
     })
 }
 
+/// Git C-style path quoting (`quote.c:quote_c_style_counted`, `core.quotePath`).
+/// Control bytes (`< 0x20`, `0x7f`), `"`, and `\` are always escaped (wrapping
+/// the whole path in `"..."`). Bytes `>= 0x80` are octal-escaped when
+/// `quote_path` is `true` (Git's default) and preserved as UTF-8 when `false`.
+pub(crate) fn quote_c_style_path(path: &str, quote_path: bool) -> String {
+    let bytes = path.as_bytes();
+    let needs_quote =
+        |b: u8| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\' || (quote_path && b >= 0x80);
+    if !bytes.iter().copied().any(needs_quote) {
+        return path.to_string();
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 8);
+    out.push(b'"');
+    for &b in bytes {
+        match b {
+            0x07 => out.extend_from_slice(b"\\a"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            0x0b => out.extend_from_slice(b"\\v"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            _ if b < 0x20 || b == 0x7f || (quote_path && b >= 0x80) => {
+                out.extend_from_slice(format!("\\{b:03o}").as_bytes());
+            }
+            _ => out.push(b),
+        }
+    }
+    out.push(b'"');
+    String::from_utf8(out).unwrap_or_else(|_| path.to_string())
+}
+
+/// Quote a prefixed patch path (e.g. `a/<path>` -> `"a/foo\tbar"`), matching
+/// Git's `quote_two_c_style`.
+pub(crate) fn quote_c_style_prefixed_path(prefix: &str, path: &str, quote_path: bool) -> String {
+    let mut combined = String::with_capacity(prefix.len() + path.len());
+    combined.push_str(prefix);
+    combined.push_str(path);
+    quote_c_style_path(&combined, quote_path)
+}
+
+/// Format a rename/copy path pair with Git's `pprint_rename` quoting rule:
+/// when either side requires C-style quoting, emit `<old> => <new>` without
+/// `{prefix}{old_mid => new_mid}{suffix}` factoring.
+pub(crate) fn rename_display_with_quote(old: &str, new: &str, quote_path: bool) -> String {
+    let quoted_old = quote_c_style_path(old, quote_path);
+    let quoted_new = quote_c_style_path(new, quote_path);
+    if quoted_old != old || quoted_new != new {
+        return format!("{quoted_old} => {quoted_new}");
+    }
+    rename_display(old, new)
+}
+
 pub(crate) fn format_diff_summary(result: &DiffOutput) -> String {
+    format_diff_summary_with_quote(result, true)
+}
+
+pub(crate) fn format_diff_summary_with_quote(result: &DiffOutput, quote_path: bool) -> String {
     result
         .files
         .iter()
-        .filter_map(summary_line)
+        .filter_map(|file| summary_line_with_quote(file, quote_path))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-pub(super) fn summary_line(file: &DiffFileStat) -> Option<String> {
+pub(super) fn summary_line_with_quote(file: &DiffFileStat, quote_path: bool) -> Option<String> {
+    let quoted_path = || quote_c_style_path(&file.path, quote_path);
     if file.status == "renamed" || file.status == "copied" {
         let verb = if file.status == "copied" {
             "copy"
@@ -627,7 +718,11 @@ pub(super) fn summary_line(file: &DiffFileStat) -> Option<String> {
         };
         let mut summary = format!(
             " {verb} {} ({}%)",
-            rename_display(file.rename_from.as_deref().unwrap_or(""), &file.path),
+            rename_display_with_quote(
+                file.rename_from.as_deref().unwrap_or(""),
+                &file.path,
+                quote_path,
+            ),
             file.similarity.unwrap_or(0),
         );
         if let (Some(old), Some(new)) = (file.old_mode, file.new_mode)
@@ -635,21 +730,24 @@ pub(super) fn summary_line(file: &DiffFileStat) -> Option<String> {
         {
             summary.push_str(&format!(
                 "\n mode change {old:06o} => {new:06o} {}",
-                file.path
+                quoted_path()
             ));
         }
         return Some(summary);
     }
     if let (None, Some(new)) = (file.old_mode, file.new_mode) {
-        return Some(format!(" create mode {new:06o} {}", file.path));
+        return Some(format!(" create mode {new:06o} {}", quoted_path()));
     }
     if let (Some(old), None) = (file.old_mode, file.new_mode) {
-        return Some(format!(" delete mode {old:06o} {}", file.path));
+        return Some(format!(" delete mode {old:06o} {}", quoted_path()));
     }
     if let (Some(old), Some(new)) = (file.old_mode, file.new_mode)
         && old != new
     {
-        return Some(format!(" mode change {old:06o} => {new:06o} {}", file.path));
+        return Some(format!(
+            " mode change {old:06o} => {new:06o} {}",
+            quoted_path()
+        ));
     }
     let find = |prefix: &str| {
         file.raw_diff
@@ -658,10 +756,10 @@ pub(super) fn summary_line(file: &DiffFileStat) -> Option<String> {
             .map(str::trim)
     };
     if let Some(mode) = find("new file mode ") {
-        return Some(format!(" create mode {} {}", mode, file.path));
+        return Some(format!(" create mode {} {}", mode, quoted_path()));
     }
     if let Some(mode) = find("deleted file mode ") {
-        return Some(format!(" delete mode {} {}", mode, file.path));
+        return Some(format!(" delete mode {} {}", mode, quoted_path()));
     }
     None
 }
@@ -691,6 +789,15 @@ pub(super) fn diff_status_code(file: &DiffFileStat) -> char {
 }
 
 pub(crate) fn format_diff_raw(result: &DiffOutput, null: bool, full_ids: bool) -> String {
+    format_diff_raw_with_quote(result, null, full_ids, true)
+}
+
+pub(crate) fn format_diff_raw_with_quote(
+    result: &DiffOutput,
+    null: bool,
+    full_ids: bool,
+    quote_path: bool,
+) -> String {
     let mut output = String::new();
     for file in &result.files {
         if let Some(parents) = &file.combined_parents {
@@ -715,7 +822,11 @@ pub(crate) fn format_diff_raw(result: &DiffOutput, null: bool, full_ids: bool) -
                 output.push_str(&file.path);
                 output.push('\0');
             } else {
-                let _ = writeln!(output, "{metadata}\t{}", file.path);
+                let _ = writeln!(
+                    output,
+                    "{metadata}\t{}",
+                    quote_c_style_path(&file.path, quote_path)
+                );
             }
             continue;
         }
@@ -728,11 +839,12 @@ pub(crate) fn format_diff_raw(result: &DiffOutput, null: bool, full_ids: bool) -
         // An intent-to-add entry has no old side; Git prints the null id in
         // its abbreviated form there, and Libra keeps that historical display
         // while full-width zero ids stay in place for ordinary records.
-        let (old_ident, new_ident) = if file.old_mode.is_none() && file.new_mode.is_some() {
-            ("0000000".to_string(), "0000000".to_string())
-        } else {
-            (raw_id(file.old_id, full_ids), raw_id(file.new_id, full_ids))
-        };
+        let (old_ident, new_ident) =
+            if file.old_mode.is_none() && file.new_mode.is_some() && file.new_id.is_none() {
+                ("0000000".to_string(), "0000000".to_string())
+            } else {
+                (raw_id(file.old_id, full_ids), raw_id(file.new_id, full_ids))
+            };
         let metadata = format!(
             ":{} {} {} {} {status_field}",
             raw_mode(file.old_mode),
@@ -753,11 +865,15 @@ pub(crate) fn format_diff_raw(result: &DiffOutput, null: bool, full_ids: bool) -
             let _ = writeln!(
                 output,
                 "{metadata}\t{}\t{}",
-                file.rename_from.as_deref().unwrap_or(""),
-                file.path
+                quote_c_style_path(file.rename_from.as_deref().unwrap_or(""), quote_path),
+                quote_c_style_path(&file.path, quote_path)
             );
         } else {
-            let _ = writeln!(output, "{metadata}\t{}", file.path);
+            let _ = writeln!(
+                output,
+                "{metadata}\t{}",
+                quote_c_style_path(&file.path, quote_path)
+            );
         }
     }
     if !null {
@@ -868,6 +984,7 @@ fn normalize_mode_only_patch(file: &DiffFileStat) -> &str {
         || trimmed.contains("Binary files ")
         || trimmed.contains("GIT binary patch")
         || trimmed.contains("\nrename from ")
+        || trimmed.contains("\ncopy from ")
         || !trimmed.contains("\nold mode ")
         || !trimmed.contains("\nnew mode ")
     {
@@ -913,11 +1030,23 @@ pub(crate) fn maybe_colorize_diff(
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct DiffStatOptions {
     pub(super) compact: bool,
     pub(super) stat_count: Option<usize>,
     pub(super) stat_name_width: Option<usize>,
+    pub(super) quote_path: bool,
+}
+
+impl Default for DiffStatOptions {
+    fn default() -> Self {
+        Self {
+            compact: false,
+            stat_count: None,
+            stat_name_width: None,
+            quote_path: true,
+        }
+    }
 }
 
 /// Format the trailing `--stat` / `--shortstat` summary line matching Git's
@@ -979,6 +1108,14 @@ pub(super) fn format_diff_shortstat_output(result: &DiffOutput) -> String {
 /// The numstat block (`<ins>\t<del>\t<path>`, renames as `{old => new}`, binary
 /// files as `-\t-`), shared by `libra diff` and `format-patch --numstat`.
 pub(crate) fn format_numstat_output(result: &DiffOutput, null: bool) -> String {
+    format_numstat_output_with_quote(result, null, true)
+}
+
+pub(crate) fn format_numstat_output_with_quote(
+    result: &DiffOutput,
+    null: bool,
+    quote_path: bool,
+) -> String {
     join_diff_records(
         result.files.iter().map(|file| {
             // Binary files report `-` for both counts (matching Git).
@@ -993,10 +1130,18 @@ pub(crate) fn format_numstat_output(result: &DiffOutput, null: bool) -> String {
                     // `<ins>\t<del>\t\0<old>\0<new>` (empty path column, then NUL-separated).
                     format!("{ins}\t{del}\t\0{from}\0{}", file.path)
                 } else {
-                    format!("{ins}\t{del}\t{}", rename_display(from, &file.path))
+                    format!(
+                        "{ins}\t{del}\t{}",
+                        rename_display_with_quote(from, &file.path, quote_path)
+                    )
                 }
-            } else {
+            } else if null {
                 format!("{ins}\t{del}\t{}", file.path)
+            } else {
+                format!(
+                    "{ins}\t{del}\t{}",
+                    quote_c_style_path(&file.path, quote_path)
+                )
             }
         }),
         null,
@@ -1089,17 +1234,21 @@ pub(super) fn format_diff_stat_output_with_options(
         .iter()
         .map(|file| {
             let mut name = if file.status == "renamed" || file.status == "copied" {
-                rename_display(file.rename_from.as_deref().unwrap_or(""), &file.path)
+                rename_display_with_quote(
+                    file.rename_from.as_deref().unwrap_or(""),
+                    &file.path,
+                    options.quote_path,
+                )
             } else if file.status == "deleted"
                 && let Some(old_path) = file.no_index_old_path.as_deref()
             {
-                rename_display(old_path, "/dev/null")
+                rename_display_with_quote(old_path, "/dev/null", options.quote_path)
             } else if let Some(old_path) = file.no_index_old_path.as_deref()
                 && old_path != file.path
             {
-                rename_display(old_path, &file.path)
+                rename_display_with_quote(old_path, &file.path, options.quote_path)
             } else {
-                file.path.clone()
+                quote_c_style_path(&file.path, options.quote_path)
             };
             if options.compact
                 && let Some(summary) = compact_summary_label(file)
@@ -2072,7 +2221,7 @@ fn colorize_diff_output(
     core_whitespace: options::WhitespaceRule,
     ws_error_highlight: options::WsErrorHighlight,
     palette: &options::DiffColorPalette,
-) -> String {
+) -> CliResult<String> {
     let mut flat: Vec<FlatDiffLine<'_>> = Vec::new();
     let mut file_rules: Vec<options::WhitespaceRule> = Vec::with_capacity(result.files.len());
     let mut file_trailing_new: Vec<Option<usize>> = Vec::with_capacity(result.files.len());
@@ -2081,6 +2230,7 @@ fn colorize_diff_output(
     for (file_idx, file) in result.files.iter().enumerate() {
         let rule =
             options::resolve_whitespace_rule_for_path(core_whitespace, Path::new(&file.path));
+        options::validate_whitespace_rule(rule).map_err(CliError::from)?;
         file_rules.push(rule);
         file_trailing_new.push(file.check_trailing_blank_start);
         file_trailing_old.push(file.check_old_trailing_blank_start);
@@ -2283,7 +2433,24 @@ fn colorize_diff_output(
             }
             DiffLineKind::Other => {
                 if line.raw.starts_with('\\') {
-                    output.push_str(&palette.context);
+                    let prev_kind = idx
+                        .checked_sub(1)
+                        .filter(|&prev| flat[prev].file_idx == line.file_idx)
+                        .map(|prev| flat[prev].kind);
+                    let highlight_incomplete = !rule.disabled
+                        && rule.incomplete_line
+                        && line.raw.starts_with("\\ No newline")
+                        && match prev_kind {
+                            Some(DiffLineKind::New) => ws_error_highlight.new,
+                            Some(DiffLineKind::Old) => ws_error_highlight.old,
+                            Some(DiffLineKind::Context) => ws_error_highlight.context,
+                            _ => false,
+                        };
+                    if highlight_incomplete {
+                        output.push_str(&palette.whitespace);
+                    } else {
+                        output.push_str(&palette.context);
+                    }
                     output.push_str(line.raw);
                     output.push_str(GIT_COLOR_RESET);
                 } else {
@@ -2292,7 +2459,7 @@ fn colorize_diff_output(
             }
         }
     }
-    output
+    Ok(output)
 }
 
 pub(super) fn colorize_diff(
@@ -3510,6 +3677,44 @@ mod zebra_tests {
                 MoveTag::OldMoved,
                 MoveTag::OldMoved
             ]
+        );
+    }
+
+    #[test]
+    fn c_style_path_quoting_and_rename_display_match_git() {
+        use super::{quote_c_style_path, quote_c_style_prefixed_path, rename_display_with_quote};
+
+        assert_eq!(quote_c_style_path("plain/file.txt", true), "plain/file.txt");
+        assert_eq!(
+            quote_c_style_path("with spaces.txt", true),
+            "with spaces.txt"
+        );
+        assert_eq!(quote_c_style_path("dir/a\tb\nc", true), "\"dir/a\\tb\\nc\"");
+        assert_eq!(
+            quote_c_style_path("ctrl\x07\x08\x0b\x0c\r\"\\", true),
+            "\"ctrl\\a\\b\\v\\f\\r\\\"\\\\\""
+        );
+        assert_eq!(
+            quote_c_style_path("café.txt", true),
+            "\"caf\\303\\251.txt\""
+        );
+        assert_eq!(quote_c_style_path("café.txt", false), "café.txt");
+        assert_eq!(quote_c_style_path("café\t.txt", false), "\"café\\t.txt\"");
+        assert_eq!(
+            quote_c_style_prefixed_path("a/", "dir/f\t1", true),
+            "\"a/dir/f\\t1\""
+        );
+        assert_eq!(
+            rename_display_with_quote("a/b/file", "a/b/f\tile", true),
+            "a/b/file => \"a/b/f\\tile\""
+        );
+        assert_eq!(
+            rename_display_with_quote("a/t\tb/file", "a/t\tb/other", true),
+            "\"a/t\\tb/file\" => \"a/t\\tb/other\""
+        );
+        assert_eq!(
+            rename_display_with_quote("src/copy/text", "dst/copy/text", true),
+            "{src => dst}/copy/text"
         );
     }
 }

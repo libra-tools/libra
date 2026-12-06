@@ -97,9 +97,15 @@ flowchart TD
   - `DFP-13`（#830）：`compare.rs::populate_diff_metadata` 对工作树与索引一致的干净条目保留索引 OID（`file.new_id = Some(index_entry.hash)`），使 `diff HEAD --stat` 在已暂存仅 mode 变更的二进制文件上输出裸 `Bin`（无字节数，匹配 `t4006#6`），同时保持修改态二进制与 `--raw` 行为不变。
   - `DFP-18` / `DFP-19`（#849 / #850）：`libra-core::utils::util::try_get_paths_full_with_storage_lookup` 遵循 `GIT_CEILING_DIRECTORIES` 终止向上 `.libra` 发现；`diff.rs::execute_safe` 在仓库外且无 `--old`/`--new`/`--staged` 时将双路径调用自动路由至 `execute_no_index_safe`（支持 `--quiet`/`--ignore-all-space`/`--ignore-space-at-eol`，覆盖 `t4035#17/#19/#21`），0/1 参及 `--staged` 在仓外继续退出 128。
   - `GIC-10`（#817）：端到端回归锁定 `config core.whitespace` 否定规则（`-trailing-space`、`-space-before-tab`、`-indent-with-non-tab`、`-tab-in-indent`）与 `diff --check`（`t4015#75/#77/#79/#85`），关闭 `DEFER-I817-06` 与 `DEFER-DIFF-12`。
-- 2026-12-05（Wave AB：`DFP-06` #807、`DFP-17` #847 部分）：
+- 2026-12-05（Wave AB：`DFP-06` #807）：
   - `DFP-06`（#807）：验证并锁定 `--dirstat=0 --cumulative [-M]`、`--dirstat-by-file --cumulative` 从左到右叠加语义，以及 `--no-patch` 11 格式矩阵的后出现优先行为。
-  - `DFP-17`（#847，部分 `in_progress`）：已验证普通与 `-M` 场景下粘连 `-X<param>` dirstat 行为；`-C -C` 拷贝检测子场景仍阻塞于未落地的 `DFP-09`。
+- 2026-12-06（Wave AC：`DFP-09`/`10`/`12`/`14`/`16`/`17`，关闭 `DEFER-DIFF-04`/`07`/`09`/`12`）：
+  - `DFP-09`：实现拷贝检测 `-C[<n>]`、`-C -C`、`--find-copies[=<n>]`、`--find-copies-harder` 及 `diff.renames=copies|copy`。
+  - `DFP-10`：所有 diff 输出路径遵循 Git C 风格引号转义与 `core.quotePath`（默认 `true`）。
+  - `DFP-12`：`-l <n>` / `diff.renameLimit` 接入拷贝检测（超限时将 `-C -C` 降级为已修改源或跳过穷举并输出 Git 风格警告）。
+  - `DFP-14`：`core.whitespace` 同时启用 `tab-in-indent` 与 `indent-with-non-tab` 时报冲突并退出 `128`。
+  - `DFP-16`：`core.whitespace` 支持 `incomplete-line`/`-incomplete-line`，供 `--ws-error-highlight` 与 `--check`（`<path>:<line>: no newline at the end of file.`）使用。
+  - `DFP-17`：完整闭环重复 `--dirstat`/`-X<param>`/`--dirstat-by-file`/`--cumulative` 从左到右累加语义，覆盖 plain、`-M` 与 `-C -C`。
 - 2026-11-13（#478 LG-08，ADR-LG-06 第 1 条）：`--dirstat` 收敛到共享 `utils::diff_format::format_dirstat`（Git `gather_dirstat` 的 `sources != 1`、非顶层、permille 阈值与 `cumulative` 归并规则；`changes` 默认按补丁正文的字节 damage、`lines` 按增删行数（二进制每 64 字节折算）、`files` 每文件 1；百分比默认 3%、截断一位小数）；新增独立 `--cumulative`（等价 `--dirstat=cumulative`，单独给出即启用）与 `--dirstat-by-file`→`files[,<param>]` 合并；`show --dirstat`/`log --dirstat` 经 `log::compute_commit_dirstat` 复用同一渲染。回归：`test_diff_dirstat_matrix`、`test_show_dirstat`、`utils::diff_format::dirstat_*` 单测。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
 

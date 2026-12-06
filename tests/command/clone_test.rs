@@ -1403,13 +1403,12 @@ fn test_clone_local_flag_accepted_for_local_source() {
     );
 }
 
-/// `--reject-shallow` allows a normal clone. Local Libra `--depth` is rejected
-/// before fetch because that source cannot advertise shallow boundaries (D20 end state); the
-/// pure post-fetch `clone_should_reject_shallow_only_for_unrequested_shallowness`
-/// unit test covers the remaining remote-shallow decision.
+/// `--reject-shallow` allows cloning a non-shallow source (even when `--depth`
+/// produces a shallow destination) and rejects cloning from a shallow local
+/// Libra source before creating the destination directory (CFP-08).
 #[test]
 fn test_clone_reject_shallow_rejects_local_libra_depth() {
-    use super::run_libra_command;
+    use super::{read_shallow_oids, run_libra_command};
 
     let source = tempdir().expect("source dir");
     let sp = source.path();
@@ -1453,8 +1452,9 @@ fn test_clone_reject_shallow_rejects_local_libra_depth() {
     );
     assert!(full.join(".libra").exists(), "full clone created");
 
-    // Local Libra sources cannot produce shallow boundary metadata (D20 end state), so
-    // `--depth` must fail closed rather than leaving a missing-parent clone.
+    // CFP-08: local Libra sources now support `--depth`, so `--reject-shallow
+    // --depth 2` against a non-shallow source succeeds and records `.libra/shallow`
+    // (matching Git 2.56.0).
     let shallow = dest_root.path().join("shallow");
     let out = run_libra_command(
         &[
@@ -1467,22 +1467,47 @@ fn test_clone_reject_shallow_rejects_local_libra_depth() {
         ],
         dest_root.path(),
     );
-    assert_eq!(
-        out.status.code(),
-        Some(128),
-        "--reject-shallow with local Libra --depth should fail closed: {}",
+    assert!(
+        out.status.success(),
+        "--reject-shallow --depth 2 from non-shallow local Libra source succeeds: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("Error-Code: LBR-REPO-002"), "{stderr}");
-    assert!(
-        stderr.contains("local Libra remotes do not support --depth"),
-        "{stderr}"
+    assert_eq!(
+        read_shallow_oids(&shallow).len(),
+        1,
+        "shallow local Libra clone must record one shallow boundary"
     );
-    assert!(
-        !shallow.join(".libra").exists(),
-        "failed depth clone must not initialize target"
-    );
+
+    // Cloning from that shallow local Libra source with `--reject-shallow` must
+    // fail closed and leave no destination directory behind (both `file://` and
+    // plain path).
+    for (label, src_arg) in [
+        ("file://", format!("file://{}", shallow.display())),
+        ("plain path", shallow.to_str().unwrap().to_string()),
+    ] {
+        let rejected = dest_root
+            .path()
+            .join(format!("rejected-{}", label.replace([':', '/', ' '], "_")));
+        let out = run_libra_command(
+            &[
+                "clone",
+                "--reject-shallow",
+                &src_arg,
+                rejected.to_str().unwrap(),
+            ],
+            dest_root.path(),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "--reject-shallow from shallow local Libra source ({label}) must fail: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !rejected.join(".libra").exists(),
+            "rejected shallow clone ({label}) must not leave a target behind"
+        );
+    }
 }
 
 /// `--reference`/`--shared`/`--reference-if-able`/`--dissociate` are accepted as
@@ -2393,6 +2418,17 @@ fn test_clone_local_path_ignores_shallow_options_matrix() {
     assert!(read_shallow_oids(&l3l).is_empty(), "L3 -l complete clone");
 
     let libra_src = create_committed_repo_via_cli();
+    // Add a second commit so `--depth 1` genuinely truncates history on transport.
+    fs::write(libra_src.path().join("second.txt"), "v2\n").expect("write second");
+    assert_cli_success(
+        &run_libra_command(&["add", "second.txt"], libra_src.path()),
+        "add second.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], libra_src.path()),
+        "commit second",
+    );
+
     let l4_path = dest_root.path().join("l4-path");
     let out = run_libra_command(
         &[
@@ -2404,15 +2440,22 @@ fn test_clone_local_path_ignores_shallow_options_matrix() {
         ],
         dest_root.path(),
     );
-    assert!(
-        !out.status.success(),
-        "L4 plain Libra --depth must fail closed"
-    );
+    assert_cli_success(&out, "L4 plain Libra --depth 1 uses local-clone semantics");
     let l4_err = String::from_utf8_lossy(&out.stderr);
-    assert!(l4_err.contains("LBR-REPO-002"), "L4 path D20: {l4_err}");
     assert!(
-        !l4_path.join(".libra").exists(),
-        "L4 must not leave a target"
+        l4_err.contains("warning: --depth is ignored in local clones; use file:// instead."),
+        "L4 path warning: {l4_err}"
+    );
+    assert!(
+        read_shallow_oids(&l4_path).is_empty(),
+        "L4 plain path must not write shallow"
+    );
+    let count = run_libra_command(&["rev-list", "--count", "HEAD"], &l4_path);
+    assert_cli_success(&count, "L4 path rev-list");
+    assert_eq!(
+        String::from_utf8_lossy(&count.stdout).trim(),
+        "2",
+        "L4 plain path keeps complete history"
     );
 
     let l4_file = dest_root.path().join("l4-file");
@@ -2426,10 +2469,18 @@ fn test_clone_local_path_ignores_shallow_options_matrix() {
         ],
         dest_root.path(),
     );
-    assert!(!out.status.success(), "L4 file:// Libra --depth must fail");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-002"),
-        "L4 file:// D20"
+    assert_cli_success(&out, "L4 file:// Libra --depth 1 (CFP-08)");
+    assert_eq!(
+        read_shallow_oids(&l4_file).len(),
+        1,
+        "L4 file:// Libra --depth 1 writes shallow boundary"
+    );
+    let count = run_libra_command(&["rev-list", "--count", "HEAD"], &l4_file);
+    assert_cli_success(&count, "L4 file:// rev-list");
+    assert_eq!(
+        String::from_utf8_lossy(&count.stdout).trim(),
+        "1",
+        "L4 file:// Libra --depth 1 truncates history to 1 commit"
     );
 
     let l5j = dest_root.path().join("l5-json");
@@ -4823,13 +4874,48 @@ fn test_clone_single_branch_from_detached_head() {
         "AC1 oid"
     );
     assert!(!has_tracking(&d), "AC2: no refs/remotes/origin/main");
+    let fetch_cfg = run_libra_command(&["config", "get", "--all", "remote.origin.fetch"], &d);
+    assert!(
+        String::from_utf8_lossy(&fetch_cfg.stdout).trim().is_empty(),
+        "CFP-16 AC1: no remote.origin.fetch (and no _detached/*) should be written: {}",
+        String::from_utf8_lossy(&fetch_cfg.stdout)
+    );
+    let origin_refs_before = run_libra_command(&["for-each-ref", "refs/remotes/origin"], &d);
+    assert_cli_success(&origin_refs_before, "for-each-ref refs/remotes/origin");
+    let non_head_before: Vec<&str> = std::str::from_utf8(&origin_refs_before.stdout)
+        .unwrap_or("")
+        .lines()
+        .filter(|line| !line.ends_with("HEAD"))
+        .collect();
+    assert!(
+        non_head_before.is_empty(),
+        "CFP-16 AC1: refs/remotes/origin must be empty after clone: {non_head_before:?}"
+    );
 
-    // AC3: a later fetch does not recreate it either.
+    // AC3 / CFP-16 AC2: a later fetch updates FETCH_HEAD and creates NO
+    // `refs/remotes/origin/*` refs (neither main nor _detached/*).
     let fetch = run_libra_command(&["fetch"], &d);
     assert_cli_success(&fetch, "AC3: fetch succeeds");
     assert!(
         !has_tracking(&d),
         "AC3: fetch must not invent the tracking ref"
+    );
+    let origin_refs_after = run_libra_command(&["for-each-ref", "refs/remotes/origin"], &d);
+    assert_cli_success(&origin_refs_after, "for-each-ref after fetch");
+    let non_head_after: Vec<&str> = std::str::from_utf8(&origin_refs_after.stdout)
+        .unwrap_or("")
+        .lines()
+        .filter(|line| !line.ends_with("HEAD"))
+        .collect();
+    assert!(
+        non_head_after.is_empty(),
+        "CFP-16 AC2: refs/remotes/origin must remain strictly empty after fetch: {non_head_after:?}"
+    );
+    let fetch_head = std::fs::read_to_string(d.join(".libra").join("FETCH_HEAD"))
+        .expect("CFP-16 AC2: fetch writes FETCH_HEAD");
+    assert!(
+        fetch_head.contains(&detached_oid),
+        "CFP-16 AC2: FETCH_HEAD must record remote HEAD {detached_oid}:\n{fetch_head}"
     );
 
     // AC4: the same query is positive when a branch is requested explicitly.
@@ -10752,4 +10838,537 @@ async fn urm01_remote_head_select_failure() {
         before,
         "clone setup SELECT failure must write zero refs/reflogs"
     );
+}
+
+/// CFP-12 (Issue #749 / TC-0632 & TC-0633 / `t/t5612-clone-refspec.sh#12`):
+/// `clone --single-branch --mirror` and `clone --single-branch --branch side --mirror`
+/// create zero `refs/remotes/origin/*` refs, mirror all `refs/*` verbatim,
+/// point `HEAD` at `refs/heads/side` when `--branch side` is passed, and
+/// maintain unfiltered `for-each-ref refs` equality with source after `fetch`.
+#[test]
+fn test_clone_mirror_single_branch_and_branch_side_tc0632_tc0633() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    let root = tempdir().expect("root dir");
+    let src = root.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(&run_libra_command(&["init"], &src), "init src");
+    run_libra_command(&["config", "set", "user.name", "t"], &src);
+    run_libra_command(&["config", "set", "user.email", "t@t"], &src);
+    fs::write(src.join("a.txt"), "main1\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &src), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main1", "--no-verify"], &src),
+        "commit main1",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "v1"], &src), "tag v1");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], &src),
+        "switch -c side",
+    );
+    fs::write(src.join("b.txt"), "side1\n").expect("write b");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], &src), "add b");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side1", "--no-verify"], &src),
+        "commit side1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &src),
+        "switch back to main",
+    );
+
+    let src_refs =
+        String::from_utf8_lossy(&run_libra_command(&["for-each-ref", "refs"], &src).stdout)
+            .into_owned();
+
+    // TC-0632: `clone --single-branch --mirror . dir_mirror`
+    let dir_mirror = root.path().join("dir_mirror");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--single-branch",
+                "--mirror",
+                ".",
+                dir_mirror.to_str().expect("dir_mirror"),
+            ],
+            &src,
+        ),
+        "clone --single-branch --mirror",
+    );
+    let head_mir = run_libra_command(&["symbolic-ref", "HEAD"], &dir_mirror);
+    assert_cli_success(&head_mir, "symbolic-ref HEAD in dir_mirror");
+    assert_eq!(
+        String::from_utf8_lossy(&head_mir.stdout).trim(),
+        "refs/heads/main"
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch"], &dir_mirror),
+        "fetch dir_mirror",
+    );
+    let mir_refs =
+        String::from_utf8_lossy(&run_libra_command(&["for-each-ref", "refs"], &dir_mirror).stdout)
+            .into_owned();
+    assert_eq!(mir_refs, src_refs, "TC-0632: mirror refs match source");
+
+    // TC-0633: `clone --single-branch --branch side --mirror . dir_mirror_side`
+    let dir_mirror_side = root.path().join("dir_mirror_side");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--single-branch",
+                "--branch",
+                "side",
+                "--mirror",
+                ".",
+                dir_mirror_side.to_str().expect("dir_mirror_side"),
+            ],
+            &src,
+        ),
+        "clone --single-branch --branch side --mirror",
+    );
+    let head_side = run_libra_command(&["symbolic-ref", "HEAD"], &dir_mirror_side);
+    assert_cli_success(&head_side, "symbolic-ref HEAD in dir_mirror_side");
+    assert_eq!(
+        String::from_utf8_lossy(&head_side.stdout).trim(),
+        "refs/heads/side",
+        "TC-0633 AC1: HEAD must point to refs/heads/side"
+    );
+    let side_refs_initial = String::from_utf8_lossy(
+        &run_libra_command(&["for-each-ref", "refs"], &dir_mirror_side).stdout,
+    )
+    .into_owned();
+    assert!(
+        !side_refs_initial.contains("refs/remotes/"),
+        "TC-0633 AC1: no refs/remotes/origin/* may be created:\n{side_refs_initial}"
+    );
+    assert_eq!(
+        side_refs_initial, src_refs,
+        "TC-0633 AC1: initial mirror refs match source verbatim"
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch"], &dir_mirror_side),
+        "TC-0633 AC2: argumentless fetch succeeds",
+    );
+    let side_refs_after = String::from_utf8_lossy(
+        &run_libra_command(&["for-each-ref", "refs"], &dir_mirror_side).stdout,
+    )
+    .into_owned();
+    assert_eq!(
+        side_refs_after, src_refs,
+        "TC-0633 AC2: for-each-ref refs equals source byte-for-byte after fetch"
+    );
+}
+
+/// CFP-15 (Issue #752 / TC-0674 / `t/t5611-clone-config.sh#8`):
+/// `clone --origin=upstream -c "remote.upstream.fetch=+refs/grab/*:refs/grab/*"
+/// -c "remote.origin.fetch=+refs/leave/*:refs/leave/*" . child` applies the
+/// matching `-c remote.upstream.fetch` override alongside the default mapping
+/// during the initial clone fetch and ignores non-matching `remote.origin.fetch`.
+#[test]
+fn test_clone_c_remote_fetch_override_initial_fetch_tc0674() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    let root = tempdir().expect("root dir");
+    let src = root.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(&run_libra_command(&["init"], &src), "init src");
+    run_libra_command(&["config", "set", "user.name", "t"], &src);
+    run_libra_command(&["config", "set", "user.email", "t@t"], &src);
+    fs::write(src.join("f.txt"), "hello\n").expect("write f");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &src),
+        "commit c1",
+    );
+    // Create custom refs `refs/grab/it` and `refs/leave/it` inside the Libra source.
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "+refs/heads/main:refs/grab/it"], &src),
+        "create refs/grab/it",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "+refs/heads/main:refs/leave/it"], &src),
+        "create refs/leave/it",
+    );
+
+    let child = root.path().join("child");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--origin=upstream",
+                "-c",
+                "remote.upstream.fetch=+refs/grab/*:refs/grab/*",
+                "-c",
+                "remote.origin.fetch=+refs/leave/*:refs/leave/*",
+                ".",
+                child.to_str().expect("child"),
+            ],
+            &src,
+        ),
+        "TC-0674: clone --origin=upstream -c remote.upstream.fetch=...",
+    );
+
+    let refs_out = run_libra_command(&["for-each-ref", "--format=%(refname)"], &child);
+    assert_cli_success(&refs_out, "for-each-ref in child");
+    let actual_refs: Vec<&str> = std::str::from_utf8(&refs_out.stdout)
+        .expect("utf8 refs")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        actual_refs,
+        vec![
+            "refs/grab/it",
+            "refs/heads/main",
+            "refs/remotes/upstream/HEAD",
+            "refs/remotes/upstream/main",
+        ],
+        "TC-0674 AC1/AC2: child refs must match exactly with no refs/leave/*"
+    );
+
+    let upstream_fetch =
+        run_libra_command(&["config", "get", "--all", "remote.upstream.fetch"], &child);
+    assert_cli_success(&upstream_fetch, "config get --all remote.upstream.fetch");
+    let fetch_specs: Vec<&str> = std::str::from_utf8(&upstream_fetch.stdout)
+        .expect("utf8 config")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        fetch_specs,
+        vec![
+            "+refs/heads/*:refs/remotes/upstream/*",
+            "+refs/grab/*:refs/grab/*",
+        ],
+        "TC-0674 AC2: remote.upstream.fetch retains default + override with no duplicates"
+    );
+}
+
+/// CFP-08 (Issue #741 / TC-0662 / `t/t5621-clone-revision.sh#3` & DEFER-CL-06):
+/// - `clone --no-local --depth=1 --revision=refs/heads/feature . dst` succeeds
+///   against a local Libra source, records `.libra/shallow`, checks out
+///   detached HEAD at `feature`, leaves `for-each-ref refs` empty, omits
+///   `remote.origin.fetch`, yields 1 commit in `rev-list HEAD`, and passes `fsck`.
+/// - Full-OID `--revision=<oid>` succeeds for both advertised tips and earlier
+///   commits in local Libra sources.
+/// - Missing `--revision=<nonexistent>` fails with `fatal: remote revision '<rev>' not found`
+///   and leaves no destination directory behind.
+#[test]
+fn test_clone_revision_depth_local_libra_and_full_oid_tc0662() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    let root = tempdir().expect("root dir");
+    let src = root.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(&run_libra_command(&["init"], &src), "init src");
+    run_libra_command(&["config", "set", "user.name", "t"], &src);
+    run_libra_command(&["config", "set", "user.email", "t@t"], &src);
+
+    fs::write(src.join("f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &src),
+        "commit c1",
+    );
+    let c1_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(src.join("f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &src),
+        "commit c2",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "feature"], &src),
+        "switch -c feature",
+    );
+    fs::write(src.join("feat.txt"), "f3\n").expect("write f3");
+    assert_cli_success(&run_libra_command(&["add", "feat.txt"], &src), "add f3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "f3", "--no-verify"], &src),
+        "commit f3",
+    );
+    let feature_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &src),
+        "switch back to main",
+    );
+
+    // AC1: `clone --no-local --depth=1 --revision=refs/heads/feature . dst`
+    let dst = root.path().join("dst");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--no-local",
+                "--depth=1",
+                "--revision=refs/heads/feature",
+                ".",
+                dst.to_str().expect("dst"),
+            ],
+            &src,
+        ),
+        "TC-0662 AC1: clone --no-local --depth=1 --revision=refs/heads/feature",
+    );
+    let dst_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dst).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(dst_head, feature_oid, "AC1: detached HEAD matches feature");
+    let sym = run_libra_command(&["symbolic-ref", "HEAD"], &dst);
+    assert!(!sym.status.success(), "AC1: HEAD must be detached");
+    let refs_out =
+        String::from_utf8_lossy(&run_libra_command(&["for-each-ref", "refs"], &dst).stdout)
+            .into_owned();
+    assert!(
+        refs_out.trim().is_empty(),
+        "AC1: for-each-ref refs must be empty:\n{refs_out}"
+    );
+    let fetch_cfg = run_libra_command(&["config", "get", "--all", "remote.origin.fetch"], &dst);
+    assert!(
+        String::from_utf8_lossy(&fetch_cfg.stdout).trim().is_empty(),
+        "AC1: remote.origin.fetch must be absent"
+    );
+    let shallow_contents =
+        fs::read_to_string(dst.join(".libra").join("shallow")).expect("AC1: .libra/shallow");
+    assert_eq!(
+        shallow_contents.trim(),
+        feature_oid,
+        "AC1: .libra/shallow records feature boundary"
+    );
+    let rev_list = run_libra_command(&["rev-list", "HEAD"], &dst);
+    assert_cli_success(&rev_list, "AC1: rev-list HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&rev_list.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec![feature_oid.as_str()],
+        "AC1: rev-list HEAD must output exactly 1 commit"
+    );
+    assert_cli_success(&run_libra_command(&["fsck"], &dst), "AC2: fsck passes");
+
+    // AC3: full-OID `--revision=<oid>` for both tip and non-tip commit
+    let dst_oid_tip = root.path().join("dst_oid_tip");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--no-local",
+                &format!("--revision={feature_oid}"),
+                ".",
+                dst_oid_tip.to_str().expect("dst_oid_tip"),
+            ],
+            &src,
+        ),
+        "AC3: clone --revision=<tip-oid>",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dst_oid_tip).stdout)
+            .trim(),
+        feature_oid
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], &dst_oid_tip),
+        "AC3: fsck passes for tip OID clone",
+    );
+
+    let dst_oid_mid = root.path().join("dst_oid_mid");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--no-local",
+                &format!("--revision={c1_oid}"),
+                ".",
+                dst_oid_mid.to_str().expect("dst_oid_mid"),
+            ],
+            &src,
+        ),
+        "AC3: clone --revision=<historical-oid>",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dst_oid_mid).stdout)
+            .trim(),
+        c1_oid
+    );
+    assert_eq!(
+        fs::read_to_string(dst_oid_mid.join("f.txt")).expect("read f.txt"),
+        "c1\n"
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], &dst_oid_mid),
+        "AC3: fsck passes for historical OID clone",
+    );
+
+    // AC3: missing `--revision` fails cleanly with Git-compatible diagnostic and no leftover dir
+    for missing in [
+        "refs/heads/nonexistent",
+        "0123456789abcdef0123456789abcdef01234567",
+    ] {
+        let missing_dst = root.path().join(format!("missing_{}", missing.len()));
+        let out = run_libra_command(
+            &[
+                "clone",
+                "--no-local",
+                &format!("--revision={missing}"),
+                ".",
+                missing_dst.to_str().expect("missing_dst"),
+            ],
+            &src,
+        );
+        assert!(
+            !out.status.success(),
+            "AC3: missing revision '{missing}' must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("remote revision '{missing}' not found")),
+            "AC3: stderr must match Git-compatible missing-revision diagnostic:\n{stderr}"
+        );
+        assert!(
+            !missing_dst.exists(),
+            "AC3: failed missing-revision clone must leave no destination directory"
+        );
+    }
+}
+
+/// CFP-16 extra edge case: `clone --single-branch` from a detached HEAD commit
+/// that is NOT reachable from `main` still fetches and checks out that commit
+/// with zero `refs/remotes/origin/*` refs and no `remote.origin.fetch`.
+#[test]
+fn test_clone_single_branch_detached_unreachable_from_main() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    let root = tempdir().expect("root dir");
+    let src = root.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(&run_libra_command(&["init"], &src), "init src");
+    run_libra_command(&["config", "set", "user.name", "t"], &src);
+    run_libra_command(&["config", "set", "user.email", "t@t"], &src);
+    fs::write(src.join("f.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &src),
+        "commit base",
+    );
+    let base_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", &base_oid], &src),
+        "detach at base",
+    );
+    fs::write(src.join("only_detached.txt"), "detached-tip\n").expect("write detached");
+    assert_cli_success(
+        &run_libra_command(&["add", "only_detached.txt"], &src),
+        "add detached",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "detached-only", "--no-verify"], &src),
+        "commit detached-only",
+    );
+    let detached_tip =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+            .trim()
+            .to_string();
+
+    let dst = root.path().join("dir_detached");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--single-branch",
+                ".",
+                dst.to_str().expect("dir_detached"),
+            ],
+            &src,
+        ),
+        "clone --single-branch from detached-only commit",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dst).stdout).trim(),
+        detached_tip
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("only_detached.txt")).expect("read detached file"),
+        "detached-tip\n"
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch"], &dst),
+        "fetch in dir_detached",
+    );
+    let origin_refs = String::from_utf8_lossy(
+        &run_libra_command(&["for-each-ref", "refs/remotes/origin"], &dst).stdout,
+    )
+    .into_owned();
+    assert!(
+        origin_refs.trim().is_empty(),
+        "refs/remotes/origin must remain empty:\n{origin_refs}"
+    );
+}
+
+/// Wave AC Codex Round 1 P1: `clone` must reject invalid `-c` keys (dotless,
+/// missing section, or missing variable) before creating or fetching into the
+/// destination repository.
+#[test]
+fn test_clone_propagates_config_write_error_before_fetch() {
+    use crate::command::{assert_cli_success, init_repo_via_cli, run_libra_command};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    init_repo_via_cli(&src);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Clone Cfg"], &src),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "cfg@example.com"], &src),
+        "user.email",
+    );
+    fs::write(src.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &src), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &src),
+        "commit initial",
+    );
+
+    for (idx, invalid_entry) in ["invalidkey=value", "foo.=bar", ".bar=1"]
+        .iter()
+        .enumerate()
+    {
+        let dst = dir.path().join(format!("dst-{idx}"));
+        let out = run_libra_command(
+            &[
+                "clone",
+                "-c",
+                invalid_entry,
+                src.to_str().expect("src"),
+                dst.to_str().expect("dst"),
+            ],
+            dir.path(),
+        );
+        assert!(
+            !out.status.success(),
+            "clone with invalid -c entry '{invalid_entry}' must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002") && stderr.contains(invalid_entry),
+            "expected LBR-CLI-002 invalid configuration entry for '{invalid_entry}', got:\n{stderr}"
+        );
+        assert!(
+            !dst.join(".libra").exists(),
+            "aborted clone for '{invalid_entry}' must not leave a destination repository"
+        );
+    }
 }

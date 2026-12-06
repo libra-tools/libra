@@ -832,6 +832,7 @@ async fn blame_runs_with_sha1() {
         porcelain: false,
         line_porcelain: false,
         show_email: false,
+        no_show_email: false,
         long: false,
         no_abbrev: false,
         suppress: false,
@@ -874,6 +875,7 @@ async fn blame_runs_with_sha256() {
         porcelain: false,
         line_porcelain: false,
         show_email: false,
+        no_show_email: false,
         long: false,
         no_abbrev: false,
         suppress: false,
@@ -998,6 +1000,7 @@ async fn blame_root_flag_is_accepted_noop() {
         porcelain: false,
         line_porcelain: false,
         show_email: false,
+        no_show_email: false,
         long: false,
         no_abbrev: false,
         suppress: false,
@@ -7445,4 +7448,139 @@ fn issue_548_reverse_newline_heavy_blob_rejects_line_limit() {
         stderr.contains("200005 lines") && stderr.contains("limit 200000"),
         "expected reverse line-limit diagnostic, got:\n{stderr}"
     );
+}
+
+/// CSN-01 (#673 / `t8002-blame.sh` #120/#122/#123/#124): `--show-email`, `-e`,
+/// `--no-show-email` last-flag-wins precedence, and `blame.showEmail` config
+/// (local, global, `-c` override, and invalid-bool fail-closed `LBR-CLI-002`).
+#[test]
+fn issue_673_blame_show_email_flags_and_config_t8002() {
+    let (libra_repo, git_repo) = init_paired_repos();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    let (libra_oid, git_oid) = commit_paired(
+        lp,
+        gp,
+        &[("file.txt", "first line\n")],
+        "First",
+        "2010-01-01 01:00:00 +0000",
+    );
+    assert_eq!(libra_oid, git_oid, "paired repos should share commit OID");
+    let env = [("TZ", "UTC")];
+
+    let parity_cases: &[(&str, &[&str])] = &[
+        ("default author name", &["blame", "file.txt"]),
+        ("-e shows email", &["blame", "-e", "file.txt"]),
+        ("--show-email", &["blame", "--show-email", "file.txt"]),
+        (
+            "-e --no-show-email last flag wins",
+            &["blame", "-e", "--no-show-email", "file.txt"],
+        ),
+        (
+            "--show-email --no-show-email last flag wins",
+            &["blame", "--show-email", "--no-show-email", "file.txt"],
+        ),
+        (
+            "--no-show-email -e last flag wins",
+            &["blame", "--no-show-email", "-e", "file.txt"],
+        ),
+        (
+            "--no-show-email --show-email last flag wins",
+            &["blame", "--no-show-email", "--show-email", "file.txt"],
+        ),
+        (
+            "-c blame.showEmail=true",
+            &["-c", "blame.showEmail=true", "blame", "file.txt"],
+        ),
+        (
+            "-c blame.showEmail=true --no-show-email",
+            &[
+                "-c",
+                "blame.showEmail=true",
+                "blame",
+                "--no-show-email",
+                "file.txt",
+            ],
+        ),
+        (
+            "-c blame.showEmail=false --show-email",
+            &[
+                "-c",
+                "blame.showEmail=false",
+                "blame",
+                "--show-email",
+                "file.txt",
+            ],
+        ),
+    ];
+
+    for (label, args) in parity_cases {
+        let g = run_isolated_git(args, gp, &env);
+        let l = run_libra_command_with_env(args, lp, &env);
+        assert_cli_success(&l, label);
+        assert_eq!(
+            l.stdout,
+            g.stdout,
+            "{label} mismatch:\nlibra: {:?}\ngit: {:?}",
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout)
+        );
+    }
+
+    // Local config `blame.showEmail=true` and `blame.showEmail=false` (SQLite + Redb).
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "blame.showEmail", "true"], lp),
+        "set blame.showEmail=true",
+    );
+    let cfg_true = run_libra_command_with_env(&["blame", "file.txt"], lp, &env);
+    assert_cli_success(&cfg_true, "blame with blame.showEmail=true");
+    let cfg_true_str = String::from_utf8_lossy(&cfg_true.stdout);
+    assert!(
+        cfg_true_str.contains("<author@example.com>"),
+        "expected email under blame.showEmail=true: {cfg_true_str}"
+    );
+
+    let cfg_true_override =
+        run_libra_command_with_env(&["blame", "--no-show-email", "file.txt"], lp, &env);
+    assert_cli_success(&cfg_true_override, "blame --no-show-email overrides config");
+    let cfg_true_override_str = String::from_utf8_lossy(&cfg_true_override.stdout);
+    assert!(
+        cfg_true_override_str.contains("A U Thor")
+            && !cfg_true_override_str.contains("<author@example.com>"),
+        "expected author name with --no-show-email: {cfg_true_override_str}"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "blame.showEmail", "false"], lp),
+        "set blame.showEmail=false",
+    );
+    let cfg_false = run_libra_command_with_env(&["blame", "file.txt"], lp, &env);
+    assert_cli_success(&cfg_false, "blame with blame.showEmail=false");
+    let cfg_false_str = String::from_utf8_lossy(&cfg_false.stdout);
+    assert!(
+        cfg_false_str.contains("A U Thor") && !cfg_false_str.contains("<author@example.com>"),
+        "expected author name under blame.showEmail=false: {cfg_false_str}"
+    );
+
+    // Invalid boolean fails closed with LBR-CLI-002 (both with and without --no-show-email).
+    for bad_args in [
+        &["-c", "blame.showEmail=notabool", "blame", "file.txt"][..],
+        &[
+            "-c",
+            "blame.showEmail=notabool",
+            "blame",
+            "--no-show-email",
+            "file.txt",
+        ][..],
+    ] {
+        let bad = run_libra_command_with_env(bad_args, lp, &env);
+        assert!(
+            !bad.status.success(),
+            "invalid blame.showEmail must fail for {bad_args:?}"
+        );
+        assert!(bad.stdout.is_empty(), "invalid config must emit no stdout");
+        let (_stderr, report) = parse_cli_error_stderr(&bad.stderr);
+        assert_eq!(report.error_code, "LBR-CLI-002");
+    }
 }

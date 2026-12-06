@@ -6,7 +6,7 @@
 //! inside single `BEGIN IMMEDIATE` write transactions (`begin_write_transaction`).
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -38,25 +38,30 @@ use crate::{
         backend::StorageBackendKind,
         error::{StorageBackendError, StorageResult},
         git_store::{
-            BridgePublicationPhase, BridgePublicationRecord, FencedCommitOutcome,
+            BatchRefState, BridgePublicationPhase, BridgePublicationRecord, FencedCommitOutcome,
             FencedCommitRequest, FencedExpectedHeadRef, FencedExpectedParent, GitStore,
-            NoteBatchOutcome, NoteCasOp, NoteRecord, NoteWriteOutcome, ObjectHashKind,
-            ObjectIndexRecord, ObjectObliterationRecord, ObliterationRequest, ObliterationState,
-            REFLOG_HEAD_REF_NAME, RefBatchCasOutcome, RefCasBatchOp, RefCasOutcome, RefKey,
-            RefRecord, RefTarget, ReflogEntry, ReflogWrite, RenameBranchOutcome,
-            RenameBranchRequest, RevisionOrdinalAppendOutcome, RevisionOrdinalMeta,
-            UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
+            MAX_BATCH_SYMREF_DEPTH, NoteBatchOutcome, NoteCasOp, NoteRecord, NoteWriteOutcome,
+            ObjectHashKind, ObjectIndexRecord, ObjectObliterationRecord, ObliterationRequest,
+            ObliterationState, REFLOG_HEAD_REF_NAME, RefBatchCasOutcome, RefCasBatchOp,
+            RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry, ReflogWrite,
+            RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
+            RevisionOrdinalMeta, UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
             UpdateRefBatchRejection, UpdateRefBatchRequest, UpdateRefBatchTarget,
-            UpdateRefCommandOutcome, UpdateRefExpected, is_valid_bridge_operation_id,
-            missing_local_head_detail, obliteration_fenced_read_error,
-            obliteration_fenced_write_error, update_ref_check_canonical_aliases,
-            update_ref_check_cas, update_ref_check_verify, validate_bridge_publication_binding,
+            UpdateRefCommandOutcome, UpdateRefExpected, UpdateRefNoteOp, UpdateRefNotesSync,
+            UpdateRefSymrefExpected, head_symbolic_display_target, head_symbolic_stored_target,
+            is_valid_bridge_operation_id, missing_local_head_detail,
+            obliteration_fenced_read_error, obliteration_fenced_write_error,
+            remote_head_symbolic_display_target, remote_head_symbolic_stored_target,
+            update_ref_check_canonical_aliases, update_ref_check_cas,
+            update_ref_check_symref_expected, update_ref_check_verify,
+            update_ref_target_from_full_ref, validate_bridge_publication_binding,
             validate_fenced_commit_request, validate_hex_oid, validate_non_empty_identifier,
             validate_note_cas_op, validate_notes_ref, validate_object_index_record,
             validate_obliteration_request, validate_oid_for_hash_kind, validate_ref_key,
             validate_ref_target, validate_reflog_writes_for_key, validate_revision_ordinal_append,
             validate_revision_ordinal_entries, validate_stored_head_oid,
-            validate_update_ref_batch_commands, validate_worktree_filter,
+            validate_update_ref_batch_commands, validate_update_ref_notes_sync,
+            validate_worktree_filter,
         },
         sqlite::map_sqlite_db_err,
     },
@@ -829,18 +834,16 @@ fn is_unborn_reserved_branch_model(model: &reference::Model) -> bool {
         )
 }
 
-async fn sqlite_read_scoped_head<C: ConnectionTrait>(
+async fn sqlite_read_scoped_head_opt<C: ConnectionTrait>(
     conn: &C,
     worktree_id: Option<&str>,
     hash_kind: HashKind,
-) -> StorageResult<Result<RefTarget, UpdateRefBatchRejection>> {
+) -> StorageResult<Result<Option<RefTarget>, UpdateRefBatchRejection>> {
     let head_key = RefKey::LocalHead {
         worktree_id: worktree_id.map(str::to_string),
     };
     let Some(model) = find_ref_model_in_conn(conn, &head_key).await? else {
-        return Ok(Err(UpdateRefBatchRejection::Storage(
-            missing_local_head_detail(worktree_id),
-        )));
+        return Ok(Ok(None));
     };
     let target = decode_target_from_model(&head_key, &model)?;
     match target {
@@ -850,7 +853,7 @@ async fn sqlite_read_scoped_head<C: ConnectionTrait>(
                     "corrupt reference 'HEAD': symbolic HEAD branch name is empty".to_string(),
                 )));
             }
-            Ok(Ok(RefTarget::Symbolic(name)))
+            Ok(Ok(Some(RefTarget::Symbolic(name))))
         }
         RefTarget::Direct(oid) => {
             if let Err(rej) = validate_stored_head_oid(
@@ -861,7 +864,832 @@ async fn sqlite_read_scoped_head<C: ConnectionTrait>(
             ) {
                 return Ok(Err(rej));
             }
-            Ok(Ok(RefTarget::Direct(oid)))
+            Ok(Ok(Some(RefTarget::Direct(oid))))
+        }
+    }
+}
+
+async fn sqlite_read_scoped_head<C: ConnectionTrait>(
+    conn: &C,
+    worktree_id: Option<&str>,
+    hash_kind: HashKind,
+) -> StorageResult<Result<RefTarget, UpdateRefBatchRejection>> {
+    match sqlite_read_scoped_head_opt(conn, worktree_id, hash_kind).await? {
+        Ok(Some(head)) => Ok(Ok(head)),
+        Ok(None) => Ok(Err(UpdateRefBatchRejection::Storage(
+            missing_local_head_detail(worktree_id),
+        ))),
+        Err(rej) => Ok(Err(rej)),
+    }
+}
+
+async fn sqlite_read_pseudo_ref_in_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    worktree_id: Option<&str>,
+) -> StorageResult<Option<String>> {
+    let wt_key = worktree_id.unwrap_or("");
+    let stmt = Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        "SELECT target_oid FROM pseudo_reference WHERE name = ? AND COALESCE(worktree_id, '') = ? LIMIT 1",
+        [name.into(), wt_key.into()],
+    );
+    let row = match conn.query_one_raw(stmt).await {
+        Ok(row) => row,
+        Err(err) if err.to_string().contains("no such table: pseudo_reference") => {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "read pseudo_reference row",
+                err,
+            ));
+        }
+    };
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let target_oid: String = row.try_get_by_index(0).map_err(|err| {
+        map_sqlite_db_err(
+            DatabaseRole::Repository,
+            "decode pseudo_reference target_oid",
+            err,
+        )
+    })?;
+    Ok(Some(target_oid))
+}
+
+async fn sqlite_upsert_pseudo_ref_in_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    target_oid: &str,
+    worktree_id: Option<&str>,
+) -> StorageResult<()> {
+    let backend = conn.get_database_backend();
+    let wt_key = worktree_id.unwrap_or("");
+    conn.execute_raw(Statement::from_sql_and_values(
+        backend,
+        "DELETE FROM pseudo_reference WHERE name = ? AND COALESCE(worktree_id, '') = ?",
+        [name.into(), wt_key.into()],
+    ))
+    .await
+    .map_err(|err| {
+        map_sqlite_db_err(
+            DatabaseRole::Repository,
+            "replace pseudo_reference row (delete)",
+            err,
+        )
+    })?;
+    let wt_val: Value = match worktree_id {
+        Some(wt) => wt.into(),
+        None => Value::String(None),
+    };
+    conn.execute_raw(Statement::from_sql_and_values(
+        backend,
+        "INSERT INTO pseudo_reference (name, target_oid, worktree_id) VALUES (?, ?, ?)",
+        [name.into(), target_oid.into(), wt_val],
+    ))
+    .await
+    .map_err(|err| {
+        map_sqlite_db_err(DatabaseRole::Repository, "insert pseudo_reference row", err)
+    })?;
+    Ok(())
+}
+
+async fn sqlite_delete_pseudo_ref_in_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    worktree_id: Option<&str>,
+) -> StorageResult<()> {
+    let wt_key = worktree_id.unwrap_or("");
+    let res = conn
+        .execute_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "DELETE FROM pseudo_reference WHERE name = ? AND COALESCE(worktree_id, '') = ?",
+            [name.into(), wt_key.into()],
+        ))
+        .await;
+    match res {
+        Ok(_) => Ok(()),
+        Err(err) if err.to_string().contains("no such table: pseudo_reference") => Ok(()),
+        Err(err) => Err(map_sqlite_db_err(
+            DatabaseRole::Repository,
+            "delete pseudo_reference row",
+            err,
+        )),
+    }
+}
+
+async fn sqlite_read_generic_ref_in_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+) -> StorageResult<Option<String>> {
+    let stmt = Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        "SELECT target_oid FROM generic_reference WHERE name = ? LIMIT 1",
+        [name.into()],
+    );
+    let row = match conn.query_one_raw(stmt).await {
+        Ok(row) => row,
+        Err(err) if err.to_string().contains("no such table: generic_reference") => {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "read generic_reference row",
+                err,
+            ));
+        }
+    };
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    row.try_get_by_index::<String>(0).map(Some).map_err(|err| {
+        map_sqlite_db_err(
+            DatabaseRole::Repository,
+            "decode generic_reference target_oid",
+            err,
+        )
+    })
+}
+
+async fn sqlite_list_generic_refs_in_conn<C: ConnectionTrait>(
+    conn: &C,
+) -> StorageResult<Vec<(String, String)>> {
+    let stmt = Statement::from_string(
+        conn.get_database_backend(),
+        "SELECT name, target_oid FROM generic_reference ORDER BY name ASC".to_string(),
+    );
+    let rows = match conn.query_all_raw(stmt).await {
+        Ok(rows) => rows,
+        Err(err) if err.to_string().contains("no such table: generic_reference") => {
+            return Ok(Vec::new());
+        }
+        Err(err) => {
+            return Err(map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "list generic_reference rows",
+                err,
+            ));
+        }
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let name: String = row.try_get_by_index(0).map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "decode generic_reference name",
+                err,
+            )
+        })?;
+        let target_oid: String = row.try_get_by_index(1).map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "decode generic_reference target_oid",
+                err,
+            )
+        })?;
+        out.push((name, target_oid));
+    }
+    Ok(out)
+}
+
+async fn sqlite_upsert_generic_ref_in_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    target_oid: &str,
+) -> StorageResult<()> {
+    conn.execute_raw(Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        "INSERT INTO generic_reference (name, target_oid) VALUES (?, ?) \
+         ON CONFLICT(name) DO UPDATE SET target_oid = excluded.target_oid",
+        [name.into(), target_oid.into()],
+    ))
+    .await
+    .map_err(|err| {
+        map_sqlite_db_err(
+            DatabaseRole::Repository,
+            "upsert generic_reference row",
+            err,
+        )
+    })?;
+    Ok(())
+}
+
+async fn sqlite_delete_generic_ref_in_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+) -> StorageResult<()> {
+    let res = conn
+        .execute_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "DELETE FROM generic_reference WHERE name = ?",
+            [name.into()],
+        ))
+        .await;
+    match res {
+        Ok(_) => Ok(()),
+        Err(err) if err.to_string().contains("no such table: generic_reference") => Ok(()),
+        Err(err) => Err(map_sqlite_db_err(
+            DatabaseRole::Repository,
+            "delete generic_reference row",
+            err,
+        )),
+    }
+}
+
+async fn sqlite_apply_notes_sync_in_conn<C: ConnectionTrait>(
+    conn: &C,
+    syncs: &[UpdateRefNotesSync],
+) -> StorageResult<Result<(), UpdateRefBatchRejection>> {
+    let backend = conn.get_database_backend();
+    for sync in syncs {
+        match sync {
+            UpdateRefNotesSync::ReplaceAll { notes_ref, entries } => {
+                conn.execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "DELETE FROM notes WHERE notes_ref = ?",
+                    [notes_ref.as_str().into()],
+                ))
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "clear notes rows in update-ref batch",
+                        err,
+                    )
+                })?;
+                for (object, blob) in entries {
+                    conn.execute_raw(Statement::from_sql_and_values(
+                        backend,
+                        "INSERT INTO notes (notes_ref, object, blob) VALUES (?, ?, ?)",
+                        [
+                            notes_ref.as_str().into(),
+                            object.as_str().into(),
+                            blob.as_str().into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|err| {
+                        map_sqlite_db_err(
+                            DatabaseRole::Repository,
+                            "insert synced note row in update-ref batch",
+                            err,
+                        )
+                    })?;
+                }
+            }
+            UpdateRefNotesSync::CasBatch {
+                notes_ref,
+                ops,
+                best_effort_deletes,
+            } => {
+                for op in ops {
+                    match op {
+                        UpdateRefNoteOp::Upsert { object, blob } => {
+                            conn.execute_raw(Statement::from_sql_and_values(
+                                backend,
+                                "INSERT INTO notes (notes_ref, object, blob) VALUES (?, ?, ?) \
+                                 ON CONFLICT(notes_ref, object) DO UPDATE SET blob = excluded.blob",
+                                [
+                                    notes_ref.as_str().into(),
+                                    object.as_str().into(),
+                                    blob.as_str().into(),
+                                ],
+                            ))
+                            .await
+                            .map_err(|err| {
+                                map_sqlite_db_err(
+                                    DatabaseRole::Repository,
+                                    "upsert note row in atomic batch",
+                                    err,
+                                )
+                            })?;
+                        }
+                        UpdateRefNoteOp::InsertIfAbsent { object, blob } => {
+                            let res = conn
+                                .execute_raw(Statement::from_sql_and_values(
+                                    backend,
+                                    "INSERT INTO notes (notes_ref, object, blob) VALUES (?, ?, ?) \
+                                     ON CONFLICT(notes_ref, object) DO NOTHING",
+                                    [
+                                        notes_ref.as_str().into(),
+                                        object.as_str().into(),
+                                        blob.as_str().into(),
+                                    ],
+                                ))
+                                .await
+                                .map_err(|err| {
+                                    map_sqlite_db_err(
+                                        DatabaseRole::Repository,
+                                        "insert note if absent in atomic batch",
+                                        err,
+                                    )
+                                })?;
+                            if res.rows_affected() == 0 {
+                                let actual = conn
+                                    .query_one_raw(Statement::from_sql_and_values(
+                                        backend,
+                                        "SELECT blob FROM notes WHERE notes_ref = ? AND object = ? LIMIT 1",
+                                        [notes_ref.as_str().into(), object.as_str().into()],
+                                    ))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|r| r.try_get_by_index::<String>(0).ok());
+                                return Ok(Err(UpdateRefBatchRejection::NotesConflict {
+                                    notes_ref: notes_ref.clone(),
+                                    object: object.clone(),
+                                    actual_blob: actual,
+                                }));
+                            }
+                        }
+                        UpdateRefNoteOp::UpdateIfMatches {
+                            object,
+                            expected_blob,
+                            new_blob,
+                        } => {
+                            let res = conn
+                                .execute_raw(Statement::from_sql_and_values(
+                                    backend,
+                                    "UPDATE notes SET blob = ? WHERE notes_ref = ? AND object = ? AND blob = ?",
+                                    [
+                                        new_blob.as_str().into(),
+                                        notes_ref.as_str().into(),
+                                        object.as_str().into(),
+                                        expected_blob.as_str().into(),
+                                    ],
+                                ))
+                                .await
+                                .map_err(|err| {
+                                    map_sqlite_db_err(
+                                        DatabaseRole::Repository,
+                                        "update note CAS in atomic batch",
+                                        err,
+                                    )
+                                })?;
+                            if res.rows_affected() == 0 {
+                                let actual = conn
+                                    .query_one_raw(Statement::from_sql_and_values(
+                                        backend,
+                                        "SELECT blob FROM notes WHERE notes_ref = ? AND object = ? LIMIT 1",
+                                        [notes_ref.as_str().into(), object.as_str().into()],
+                                    ))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|r| r.try_get_by_index::<String>(0).ok());
+                                return Ok(Err(UpdateRefBatchRejection::NotesConflict {
+                                    notes_ref: notes_ref.clone(),
+                                    object: object.clone(),
+                                    actual_blob: actual,
+                                }));
+                            }
+                        }
+                        UpdateRefNoteOp::DeleteIfMatches {
+                            object,
+                            expected_blob,
+                        } => {
+                            let res = conn
+                                .execute_raw(Statement::from_sql_and_values(
+                                    backend,
+                                    "DELETE FROM notes WHERE notes_ref = ? AND object = ? AND blob = ?",
+                                    [
+                                        notes_ref.as_str().into(),
+                                        object.as_str().into(),
+                                        expected_blob.as_str().into(),
+                                    ],
+                                ))
+                                .await
+                                .map_err(|err| {
+                                    map_sqlite_db_err(
+                                        DatabaseRole::Repository,
+                                        "delete note CAS in atomic batch",
+                                        err,
+                                    )
+                                })?;
+                            if res.rows_affected() == 0 && !best_effort_deletes {
+                                let actual = conn
+                                    .query_one_raw(Statement::from_sql_and_values(
+                                        backend,
+                                        "SELECT blob FROM notes WHERE notes_ref = ? AND object = ? LIMIT 1",
+                                        [notes_ref.as_str().into(), object.as_str().into()],
+                                    ))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|r| r.try_get_by_index::<String>(0).ok());
+                                return Ok(Err(UpdateRefBatchRejection::NotesConflict {
+                                    notes_ref: notes_ref.clone(),
+                                    object: object.clone(),
+                                    actual_blob: actual,
+                                }));
+                            }
+                        }
+                        UpdateRefNoteOp::Delete { object } => {
+                            conn.execute_raw(Statement::from_sql_and_values(
+                                backend,
+                                "DELETE FROM notes WHERE notes_ref = ? AND object = ?",
+                                [notes_ref.as_str().into(), object.as_str().into()],
+                            ))
+                            .await
+                            .map_err(|err| {
+                                map_sqlite_db_err(
+                                    DatabaseRole::Repository,
+                                    "delete note row in atomic batch",
+                                    err,
+                                )
+                            })?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
+async fn sqlite_read_symbolic_ref_in_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    worktree_id: Option<&str>,
+) -> StorageResult<Option<String>> {
+    let scope_key = if name.starts_with("refs/") {
+        ""
+    } else {
+        worktree_id.unwrap_or("")
+    };
+    let stmt = Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        "SELECT target FROM symbolic_reference WHERE name = ? AND COALESCE(worktree_id, '') = ? LIMIT 1",
+        [name.into(), scope_key.into()],
+    );
+    let row = match conn.query_one_raw(stmt).await {
+        Ok(row) => row,
+        Err(err)
+            if err
+                .to_string()
+                .contains("no such table: symbolic_reference") =>
+        {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "read symbolic_reference row",
+                err,
+            ));
+        }
+    };
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let target: String = row.try_get_by_index(0).map_err(|err| {
+        map_sqlite_db_err(
+            DatabaseRole::Repository,
+            "decode symbolic_reference target",
+            err,
+        )
+    })?;
+    Ok(Some(target))
+}
+
+async fn sqlite_upsert_symbolic_ref_in_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    target: &str,
+    worktree_id: Option<&str>,
+) -> StorageResult<()> {
+    let backend = conn.get_database_backend();
+    let effective_wt = if name.starts_with("refs/") {
+        None
+    } else {
+        worktree_id
+    };
+    let wt_key = effective_wt.unwrap_or("");
+    conn.execute_raw(Statement::from_sql_and_values(
+        backend,
+        "DELETE FROM symbolic_reference WHERE name = ? AND COALESCE(worktree_id, '') = ?",
+        [name.into(), wt_key.into()],
+    ))
+    .await
+    .map_err(|err| {
+        map_sqlite_db_err(
+            DatabaseRole::Repository,
+            "replace symbolic_reference row (delete)",
+            err,
+        )
+    })?;
+    let wt_val: Value = match effective_wt {
+        Some(wt) => wt.into(),
+        None => Value::String(None),
+    };
+    conn.execute_raw(Statement::from_sql_and_values(
+        backend,
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES (?, ?, ?)",
+        [name.into(), target.into(), wt_val],
+    ))
+    .await
+    .map_err(|err| {
+        map_sqlite_db_err(
+            DatabaseRole::Repository,
+            "insert symbolic_reference row",
+            err,
+        )
+    })?;
+    Ok(())
+}
+
+async fn sqlite_delete_symbolic_ref_in_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    worktree_id: Option<&str>,
+) -> StorageResult<bool> {
+    let wt_key = if name.starts_with("refs/") {
+        ""
+    } else {
+        worktree_id.unwrap_or("")
+    };
+    let res = conn
+        .execute_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "DELETE FROM symbolic_reference WHERE name = ? AND COALESCE(worktree_id, '') = ?",
+            [name.into(), wt_key.into()],
+        ))
+        .await;
+    match res {
+        Ok(exec) => Ok(exec.rows_affected() > 0),
+        Err(err)
+            if err
+                .to_string()
+                .contains("no such table: symbolic_reference") =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(map_sqlite_db_err(
+            DatabaseRole::Repository,
+            "delete symbolic_reference row",
+            err,
+        )),
+    }
+}
+
+async fn sqlite_read_ref_state<C: ConnectionTrait>(
+    conn: &C,
+    target: &UpdateRefBatchTarget,
+    worktree_id: Option<&str>,
+    hash_kind: HashKind,
+) -> StorageResult<Result<BatchRefState, UpdateRefBatchRejection>> {
+    match target {
+        UpdateRefBatchTarget::Head => {
+            match sqlite_read_scoped_head_opt(conn, worktree_id, hash_kind).await? {
+                Ok(None) => Ok(Ok(BatchRefState::Absent)),
+                Ok(Some(RefTarget::Direct(oid))) => Ok(Ok(BatchRefState::Direct(oid))),
+                Ok(Some(RefTarget::Symbolic(sym))) => Ok(Ok(BatchRefState::Symbolic(
+                    head_symbolic_display_target(&sym),
+                ))),
+                Err(rej) => Ok(Err(rej)),
+            }
+        }
+        UpdateRefBatchTarget::RemoteHead { remote } => {
+            let full_ref = target.full_ref_name();
+            let key = RefKey::RemoteHead {
+                remote: remote.clone(),
+            };
+            let Some(model) = find_ref_model_in_conn(conn, &key).await? else {
+                return Ok(Ok(BatchRefState::Absent));
+            };
+            match decode_target_from_model(&key, &model)? {
+                RefTarget::Symbolic(sym) if sym.trim().is_empty() => {
+                    Ok(Err(UpdateRefBatchRejection::Storage(format!(
+                        "corrupt reference '{full_ref}': symbolic remote HEAD branch name is empty"
+                    ))))
+                }
+                RefTarget::Symbolic(sym) => Ok(Ok(BatchRefState::Symbolic(
+                    remote_head_symbolic_display_target(remote, &sym),
+                ))),
+                RefTarget::Direct(oid) => {
+                    if let Err(rej) = validate_stored_head_oid(
+                        &oid,
+                        hash_kind,
+                        &full_ref,
+                        "detached remote HEAD commit hash",
+                    ) {
+                        return Ok(Err(rej));
+                    }
+                    Ok(Ok(BatchRefState::Direct(oid)))
+                }
+            }
+        }
+        UpdateRefBatchTarget::PseudoRef { name } => {
+            match sqlite_read_pseudo_ref_in_conn(conn, name, worktree_id).await? {
+                Some(oid) => Ok(Ok(BatchRefState::Direct(oid))),
+                None => Ok(Ok(BatchRefState::Absent)),
+            }
+        }
+        UpdateRefBatchTarget::RootSymref { name } => {
+            match sqlite_read_symbolic_ref_in_conn(conn, name, worktree_id).await? {
+                Some(sym) => Ok(Ok(BatchRefState::Symbolic(sym))),
+                None => Ok(Ok(BatchRefState::Absent)),
+            }
+        }
+        UpdateRefBatchTarget::LocalBranch { name } => {
+            let full_ref = target.full_ref_name();
+            if let Some(sym) = sqlite_read_symbolic_ref_in_conn(conn, &full_ref, None).await? {
+                return Ok(Ok(BatchRefState::Symbolic(sym)));
+            }
+            let key = RefKey::LocalBranch { name: name.clone() };
+            let model = find_ref_model_in_conn(conn, &key).await?;
+            match model
+                .filter(|m| !is_unborn_reserved_branch_model(m))
+                .and_then(|m| m.commit)
+            {
+                Some(oid) => Ok(Ok(BatchRefState::Direct(oid))),
+                None => Ok(Ok(BatchRefState::Absent)),
+            }
+        }
+        UpdateRefBatchTarget::RemoteBranch { remote, name } => {
+            let full_ref = target.full_ref_name();
+            if let Some(sym) = sqlite_read_symbolic_ref_in_conn(conn, &full_ref, None).await? {
+                return Ok(Ok(BatchRefState::Symbolic(sym)));
+            }
+            match sqlite_resolve_remote_branch(conn, remote, name).await? {
+                Ok((_, _, Some(oid))) => Ok(Ok(BatchRefState::Direct(oid))),
+                Ok((_, _, None)) => Ok(Ok(BatchRefState::Absent)),
+                Err(rej) => Ok(Err(rej)),
+            }
+        }
+        UpdateRefBatchTarget::Tag { .. } => {
+            let full_ref = target.full_ref_name();
+            if let Some(sym) = sqlite_read_symbolic_ref_in_conn(conn, &full_ref, None).await? {
+                return Ok(Ok(BatchRefState::Symbolic(sym)));
+            }
+            let key = RefKey::Tag { name: full_ref };
+            let model = find_ref_model_in_conn(conn, &key).await?;
+            match model.and_then(|m| m.commit) {
+                Some(oid) => Ok(Ok(BatchRefState::Direct(oid))),
+                None => Ok(Ok(BatchRefState::Absent)),
+            }
+        }
+        UpdateRefBatchTarget::Generic { name } => {
+            if let Some(sym) = sqlite_read_symbolic_ref_in_conn(conn, name, None).await? {
+                return Ok(Ok(BatchRefState::Symbolic(sym)));
+            }
+            match sqlite_read_generic_ref_in_conn(conn, name).await? {
+                Some(oid) => Ok(Ok(BatchRefState::Direct(oid))),
+                None => Ok(Ok(BatchRefState::Absent)),
+            }
+        }
+    }
+}
+
+/// Follow symbolic ref hops starting from `target` until reaching a non-symbolic
+/// target (`Direct` or `Absent`), returning `(effective_target, current_oid, via_head)`.
+async fn sqlite_deref_target<C: ConnectionTrait>(
+    conn: &C,
+    target: &UpdateRefBatchTarget,
+    worktree_id: Option<&str>,
+    hash_kind: HashKind,
+) -> StorageResult<Result<(UpdateRefBatchTarget, Option<String>, bool), UpdateRefBatchRejection>> {
+    let mut cur_target = target.clone();
+    let mut via_head = false;
+    let mut visited: HashSet<String> = HashSet::new();
+    for _ in 0..=MAX_BATCH_SYMREF_DEPTH {
+        let cur_name = cur_target.full_ref_name();
+        if !visited.insert(cur_name.clone()) {
+            return Ok(Err(UpdateRefBatchRejection::Storage(format!(
+                "symbolic ref loop detected at '{cur_name}'"
+            ))));
+        }
+        let state = match sqlite_read_ref_state(conn, &cur_target, worktree_id, hash_kind).await? {
+            Ok(s) => s,
+            Err(rej) => return Ok(Err(rej)),
+        };
+        match state {
+            BatchRefState::Absent => return Ok(Ok((cur_target, None, via_head))),
+            BatchRefState::Direct(oid) => return Ok(Ok((cur_target, Some(oid), via_head))),
+            BatchRefState::Symbolic(next_full) => {
+                if cur_target == UpdateRefBatchTarget::Head {
+                    via_head = true;
+                }
+                let Some(next_target) = update_ref_target_from_full_ref(&next_full) else {
+                    return Ok(Err(UpdateRefBatchRejection::Storage(format!(
+                        "symbolic ref '{cur_name}' points to unsupported target '{next_full}'"
+                    ))));
+                };
+                cur_target = next_target;
+            }
+        }
+    }
+    Ok(Err(UpdateRefBatchRejection::Storage(format!(
+        "symbolic ref depth exceeded for '{}'",
+        target.full_ref_name()
+    ))))
+}
+
+async fn sqlite_load_remote_heads_map<C: ConnectionTrait>(
+    conn: &C,
+    commands: &[UpdateRefBatchCommand],
+) -> StorageResult<HashMap<String, RefTarget>> {
+    let mut map = HashMap::new();
+    for cmd in commands {
+        if let UpdateRefBatchTarget::RemoteHead { remote } = &cmd.target
+            && !map.contains_key(remote)
+        {
+            let key = RefKey::RemoteHead {
+                remote: remote.clone(),
+            };
+            if let Some(model) = find_ref_model_in_conn(conn, &key).await? {
+                let target = decode_target_from_model(&key, &model)?;
+                map.insert(remote.clone(), target);
+            }
+        }
+    }
+    Ok(map)
+}
+
+async fn sqlite_delete_direct_row_if_exists<C: ConnectionTrait>(
+    conn: &C,
+    target: &UpdateRefBatchTarget,
+    worktree_id: Option<&str>,
+) -> StorageResult<Option<String>> {
+    match target {
+        UpdateRefBatchTarget::Head => {
+            let key = RefKey::LocalHead {
+                worktree_id: worktree_id.map(str::to_string),
+            };
+            if let Some(row) = find_ref_model_in_conn(conn, &key).await? {
+                let old = row.commit.clone();
+                row.delete(conn).await.map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "delete HEAD direct row", err)
+                })?;
+                return Ok(old);
+            }
+            Ok(None)
+        }
+        UpdateRefBatchTarget::RemoteHead { remote } => {
+            let key = RefKey::RemoteHead {
+                remote: remote.clone(),
+            };
+            if let Some(row) = find_ref_model_in_conn(conn, &key).await? {
+                let old = row.commit.clone();
+                row.delete(conn).await.map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "delete remote HEAD direct row",
+                        err,
+                    )
+                })?;
+                return Ok(old);
+            }
+            Ok(None)
+        }
+        UpdateRefBatchTarget::LocalBranch { name } => {
+            let key = RefKey::LocalBranch { name: name.clone() };
+            if let Some(row) = find_ref_model_in_conn(conn, &key).await? {
+                let old = row.commit.clone();
+                row.delete(conn).await.map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "delete local branch row", err)
+                })?;
+                return Ok(old);
+            }
+            Ok(None)
+        }
+        UpdateRefBatchTarget::RemoteBranch { remote, name } => {
+            if let Ok((_, Some(row), old)) =
+                sqlite_resolve_remote_branch(conn, remote, name).await?
+            {
+                row.delete(conn).await.map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "delete remote branch row", err)
+                })?;
+                return Ok(old);
+            }
+            Ok(None)
+        }
+        UpdateRefBatchTarget::Tag { .. } => {
+            let key = RefKey::Tag {
+                name: target.full_ref_name(),
+            };
+            if let Some(row) = find_ref_model_in_conn(conn, &key).await? {
+                let old = row.commit.clone();
+                row.delete(conn).await.map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "delete tag row", err)
+                })?;
+                return Ok(old);
+            }
+            Ok(None)
+        }
+        UpdateRefBatchTarget::Generic { name } => {
+            let old = sqlite_read_generic_ref_in_conn(conn, name).await?;
+            if old.is_some() {
+                sqlite_delete_generic_ref_in_conn(conn, name).await?;
+            }
+            Ok(old)
+        }
+        UpdateRefBatchTarget::PseudoRef { .. } | UpdateRefBatchTarget::RootSymref { .. } => {
+            Ok(None)
         }
     }
 }
@@ -960,78 +1788,39 @@ async fn sqlite_resolve_remote_branch<C: ConnectionTrait>(
 async fn sqlite_read_target_current<C: ConnectionTrait>(
     conn: &C,
     target: &UpdateRefBatchTarget,
-    scoped_head: Option<&RefTarget>,
+    no_deref: bool,
+    worktree_id: Option<&str>,
     hash_kind: HashKind,
 ) -> StorageResult<Result<Option<String>, UpdateRefBatchRejection>> {
-    match target {
-        UpdateRefBatchTarget::LocalBranch { name } => {
-            let key = RefKey::LocalBranch { name: name.clone() };
-            let model = find_ref_model_in_conn(conn, &key).await?;
-            Ok(Ok(model
-                .filter(|m| !is_unborn_reserved_branch_model(m))
-                .and_then(|m| m.commit)))
-        }
-        UpdateRefBatchTarget::RemoteHead { remote } => {
-            let full_ref = target.full_ref_name();
-            let key = RefKey::RemoteHead {
-                remote: remote.clone(),
-            };
-            let Some(model) = find_ref_model_in_conn(conn, &key).await? else {
-                return Ok(Ok(None));
-            };
-            match decode_target_from_model(&key, &model)? {
-                RefTarget::Symbolic(sym) if sym.trim().is_empty() => {
-                    Ok(Err(UpdateRefBatchRejection::Storage(format!(
-                        "corrupt reference '{full_ref}': symbolic remote HEAD branch name is empty"
-                    ))))
+    if !no_deref {
+        if *target == UpdateRefBatchTarget::Head {
+            match sqlite_read_scoped_head_opt(conn, worktree_id, hash_kind).await? {
+                Ok(None) => {
+                    return Ok(Err(UpdateRefBatchRejection::Storage(
+                        missing_local_head_detail(worktree_id),
+                    )));
                 }
-                RefTarget::Symbolic(sym) => Ok(Err(
-                    UpdateRefBatchRejection::SymbolicRemoteHeadUnsupported {
-                        ref_name: full_ref,
-                        target: sym,
-                    },
-                )),
-                RefTarget::Direct(oid) => {
-                    if let Err(rej) = validate_stored_head_oid(
-                        &oid,
-                        hash_kind,
-                        &full_ref,
-                        "detached remote HEAD commit hash",
-                    ) {
-                        return Ok(Err(rej));
-                    }
-                    Ok(Ok(Some(oid)))
-                }
+                Ok(Some(_)) => {}
+                Err(rej) => return Ok(Err(rej)),
             }
         }
-        UpdateRefBatchTarget::RemoteBranch { remote, name } => {
-            match sqlite_resolve_remote_branch(conn, remote, name).await? {
-                Ok((_, _, oid)) => Ok(Ok(oid)),
+        return match sqlite_deref_target(conn, target, worktree_id, hash_kind).await? {
+            Ok((_, oid, _)) => Ok(Ok(oid)),
+            Err(rej) => Ok(Err(rej)),
+        };
+    }
+    // `no_deref == true`: resolve current OID for CAS/verify (if currently
+    // symbolic, dereference for CAS comparison matching Git).
+    match sqlite_read_ref_state(conn, target, worktree_id, hash_kind).await? {
+        Ok(BatchRefState::Absent) => Ok(Ok(None)),
+        Ok(BatchRefState::Direct(oid)) => Ok(Ok(Some(oid))),
+        Ok(BatchRefState::Symbolic(_)) => {
+            match sqlite_deref_target(conn, target, worktree_id, hash_kind).await? {
+                Ok((_, oid, _)) => Ok(Ok(oid)),
                 Err(rej) => Ok(Err(rej)),
             }
         }
-        UpdateRefBatchTarget::Tag { .. } => {
-            let key = RefKey::Tag {
-                name: target.full_ref_name(),
-            };
-            let model = find_ref_model_in_conn(conn, &key).await?;
-            Ok(Ok(model.and_then(|m| m.commit)))
-        }
-        UpdateRefBatchTarget::Head => match scoped_head {
-            Some(RefTarget::Symbolic(branch_name)) => {
-                let key = RefKey::LocalBranch {
-                    name: branch_name.clone(),
-                };
-                let model = find_ref_model_in_conn(conn, &key).await?;
-                Ok(Ok(model
-                    .filter(|m| !is_unborn_reserved_branch_model(m))
-                    .and_then(|m| m.commit)))
-            }
-            Some(RefTarget::Direct(oid)) => Ok(Ok(Some(oid.clone()))),
-            None => Ok(Err(UpdateRefBatchRejection::Storage(
-                "missing HEAD snapshot".to_string(),
-            ))),
-        },
+        Err(rej) => Ok(Err(rej)),
     }
 }
 
@@ -1574,85 +2363,156 @@ impl GitStore for SqliteGitStore {
             .iter()
             .any(|cmd| cmd.target == UpdateRefBatchTarget::Head);
         let scoped_head = if has_head {
-            match sqlite_read_scoped_head(&self.conn, worktree_id, hash_kind).await? {
-                Ok(head) => Some(head),
+            match sqlite_read_scoped_head_opt(&self.conn, worktree_id, hash_kind).await? {
+                Ok(head) => head,
                 Err(rej) => return Ok(Some((None, rej))),
             }
         } else {
             None
         };
-        if let Err(rej) = update_ref_check_canonical_aliases(commands, scoped_head.as_ref()) {
+        let remote_heads = sqlite_load_remote_heads_map(&self.conn, commands).await?;
+        if let Err(rej) =
+            update_ref_check_canonical_aliases(commands, scoped_head.as_ref(), &remote_heads)
+        {
             return Ok(Some((None, rej)));
         }
 
         let mut created_or_updated_local: Vec<(usize, String)> = Vec::new();
         let mut deleted_local: HashSet<String> = HashSet::new();
+        let mut created_or_updated_generic: Vec<(usize, String)> = Vec::new();
+        let mut deleted_generic: HashSet<String> = HashSet::new();
 
         for (idx, cmd) in commands.iter().enumerate() {
             let full_ref = cmd.target.full_ref_name();
-            let is_verify = matches!(cmd.op, UpdateRefBatchOp::Verify { .. });
 
-            match &cmd.target {
-                UpdateRefBatchTarget::LocalBranch { name } if !is_verify => {
-                    if let Err(rej) =
-                        sqlite_check_local_branch_guards(&self.conn, name, &full_ref, worktree_id)
+            // Symbolic-ref operations (`symref-create` / `symref-update` / `symref-delete` / `symref-verify`).
+            if cmd.op.is_symref() {
+                if matches!(
+                    cmd.op,
+                    UpdateRefBatchOp::SymrefDelete { .. } | UpdateRefBatchOp::SymrefVerify { .. }
+                ) && !cmd.no_deref
+                {
+                    let kw = if matches!(cmd.op, UpdateRefBatchOp::SymrefDelete { .. }) {
+                        "symref-delete"
+                    } else {
+                        "symref-verify"
+                    };
+                    return Ok(Some((
+                        Some(idx),
+                        UpdateRefBatchRejection::Storage(format!(
+                            "{kw}: cannot operate with deref mode"
+                        )),
+                    )));
+                }
+                let effective_target =
+                    if matches!(cmd.op, UpdateRefBatchOp::SymrefUpdate { .. }) && !cmd.no_deref {
+                        match sqlite_deref_target(&self.conn, &cmd.target, worktree_id, hash_kind)
                             .await?
-                    {
-                        return Ok(Some((Some(idx), rej)));
-                    }
-                }
-                UpdateRefBatchTarget::Head if !is_verify => {
-                    if matches!(cmd.op, UpdateRefBatchOp::Delete { .. }) {
-                        return Ok(Some((
-                            Some(idx),
-                            UpdateRefBatchRejection::Storage(
-                                "cannot delete HEAD via update-ref".to_string(),
-                            ),
-                        )));
-                    }
-                    if let Some(RefTarget::Symbolic(branch_name)) = &scoped_head {
-                        let key = RefKey::LocalBranch {
-                            name: branch_name.clone(),
-                        };
-                        let existing = find_ref_model_in_conn(&self.conn, &key).await?;
-                        if existing
-                            .filter(|m| !is_unborn_reserved_branch_model(m))
-                            .and_then(|m| m.commit)
-                            .is_none()
                         {
-                            return Ok(Some((
-                                Some(idx),
-                                UpdateRefBatchRejection::UnbornHeadUnsupported {
-                                    branch: branch_name.clone(),
-                                },
-                            )));
+                            Ok((t, _, _)) => t,
+                            Err(rej) => return Ok(Some((Some(idx), rej))),
                         }
-                        if let Err(rej) = sqlite_check_local_branch_guards(
-                            &self.conn,
-                            branch_name,
-                            &format!("refs/heads/{branch_name}"),
-                            worktree_id,
+                    } else {
+                        cmd.target.clone()
+                    };
+                let eff_name = effective_target.full_ref_name();
+                let state = match sqlite_read_ref_state(
+                    &self.conn,
+                    &effective_target,
+                    worktree_id,
+                    hash_kind,
+                )
+                .await?
+                {
+                    Ok(s) => s,
+                    Err(rej) => return Ok(Some((Some(idx), rej))),
+                };
+                let check_res = match &cmd.op {
+                    UpdateRefBatchOp::SymrefCreate { .. } => update_ref_check_symref_expected(
+                        &eff_name,
+                        Some(&UpdateRefSymrefExpected::MustNotExist),
+                        &state,
+                        hash_kind,
+                    ),
+                    UpdateRefBatchOp::SymrefUpdate { expected, .. } => {
+                        update_ref_check_symref_expected(
+                            &eff_name,
+                            expected.as_ref(),
+                            &state,
+                            hash_kind,
                         )
-                        .await?
+                    }
+                    UpdateRefBatchOp::SymrefDelete { expected } => {
+                        if let BatchRefState::Direct(_) = &state
+                            && !matches!(expected, Some(UpdateRefSymrefExpected::Oid(_)))
                         {
-                            return Ok(Some((Some(idx), rej)));
+                            Err(UpdateRefBatchRejection::Storage(format!(
+                                "cannot lock ref '{eff_name}': expected symref, found regular ref"
+                            )))
+                        } else {
+                            update_ref_check_symref_expected(
+                                &eff_name,
+                                expected.as_ref(),
+                                &state,
+                                hash_kind,
+                            )
                         }
                     }
+                    UpdateRefBatchOp::SymrefVerify { expected } => {
+                        let exp = expected
+                            .as_ref()
+                            .unwrap_or(&UpdateRefSymrefExpected::MustNotExist);
+                        update_ref_check_symref_expected(&eff_name, Some(exp), &state, hash_kind)
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(rej) = check_res {
+                    return Ok(Some((Some(idx), rej)));
                 }
-                _ => {}
+                continue;
             }
 
-            let current = match sqlite_read_target_current(
-                &self.conn,
-                &cmd.target,
-                scoped_head.as_ref(),
-                hash_kind,
-            )
-            .await?
-            {
-                Ok(v) => v,
-                Err(rej) => return Ok(Some((Some(idx), rej))),
+            // Direct operations (`update` / `create` / `delete` / `verify`).
+            let is_verify = cmd.op.is_verify();
+            let (effective_target, current) = if cmd.no_deref {
+                let cur = match sqlite_read_target_current(
+                    &self.conn,
+                    &cmd.target,
+                    true,
+                    worktree_id,
+                    hash_kind,
+                )
+                .await?
+                {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(Some((Some(idx), rej))),
+                };
+                (cmd.target.clone(), cur)
+            } else {
+                if cmd.target == UpdateRefBatchTarget::Head && scoped_head.is_none() {
+                    return Ok(Some((
+                        Some(idx),
+                        UpdateRefBatchRejection::Storage(missing_local_head_detail(worktree_id)),
+                    )));
+                }
+                match sqlite_deref_target(&self.conn, &cmd.target, worktree_id, hash_kind).await? {
+                    Ok((eff, cur, _)) => (eff, cur),
+                    Err(rej) => return Ok(Some((Some(idx), rej))),
+                }
             };
+
+            if !is_verify
+                && let UpdateRefBatchTarget::LocalBranch { name } = &effective_target
+                && let Err(rej) = sqlite_check_local_branch_guards(
+                    &self.conn,
+                    name,
+                    &effective_target.full_ref_name(),
+                    worktree_id,
+                )
+                .await?
+            {
+                return Ok(Some((Some(idx), rej)));
+            }
 
             let check_res = match &cmd.op {
                 UpdateRefBatchOp::Update { expected, .. } => {
@@ -1670,12 +2530,13 @@ impl GitStore for SqliteGitStore {
                 UpdateRefBatchOp::Verify { expected } => {
                     update_ref_check_verify(&full_ref, expected.as_ref(), &current, hash_kind)
                 }
+                _ => Ok(()),
             };
             if let Err(rej) = check_res {
                 return Ok(Some((Some(idx), rej)));
             }
 
-            match (&cmd.target, &cmd.op) {
+            match (&effective_target, &cmd.op) {
                 (
                     UpdateRefBatchTarget::LocalBranch { name },
                     UpdateRefBatchOp::Update { .. } | UpdateRefBatchOp::Create { .. },
@@ -1684,12 +2545,11 @@ impl GitStore for SqliteGitStore {
                     deleted_local.insert(name.clone());
                 }
                 (
-                    UpdateRefBatchTarget::Head,
+                    UpdateRefBatchTarget::Generic { name },
                     UpdateRefBatchOp::Update { .. } | UpdateRefBatchOp::Create { .. },
-                ) => {
-                    if let Some(RefTarget::Symbolic(branch_name)) = &scoped_head {
-                        created_or_updated_local.push((idx, branch_name.clone()));
-                    }
+                ) => created_or_updated_generic.push((idx, name.clone())),
+                (UpdateRefBatchTarget::Generic { name }, UpdateRefBatchOp::Delete { .. }) => {
+                    deleted_generic.insert(name.clone());
                 }
                 _ => {}
             }
@@ -1732,6 +2592,35 @@ impl GitStore for SqliteGitStore {
             }
         }
 
+        if !created_or_updated_generic.is_empty() {
+            let generic_rows = sqlite_list_generic_refs_in_conn(&self.conn).await?;
+            let mut projected: Vec<String> = generic_rows
+                .into_iter()
+                .map(|(n, _)| n)
+                .filter(|n| !deleted_generic.contains(n))
+                .collect();
+            for (_, name) in &created_or_updated_generic {
+                if !projected.iter().any(|n| n == name) {
+                    projected.push(name.clone());
+                }
+            }
+            for (idx, generic_name) in &created_or_updated_generic {
+                if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                    generic_name,
+                    projected.iter().map(String::as_str),
+                    Some(generic_name.as_str()),
+                ) {
+                    return Ok(Some((
+                        Some(*idx),
+                        UpdateRefBatchRejection::NamespaceConflict {
+                            ref_name: generic_name.clone(),
+                            conflicting,
+                        },
+                    )));
+                }
+            }
+        }
+
         Ok(None)
     }
 
@@ -1741,7 +2630,8 @@ impl GitStore for SqliteGitStore {
     ) -> StorageResult<UpdateRefBatchOutcome> {
         self.ensure_writable()?;
         validate_update_ref_batch_commands(req.worktree_id.as_deref(), &req.commands)?;
-        if req.commands.is_empty() {
+        validate_update_ref_notes_sync(&req.notes_sync)?;
+        if req.commands.is_empty() && req.notes_sync.is_empty() {
             return Ok(UpdateRefBatchOutcome::Applied(Vec::new()));
         }
 
@@ -1788,8 +2678,10 @@ impl GitStore for SqliteGitStore {
             .iter()
             .any(|cmd| cmd.target == UpdateRefBatchTarget::Head);
         let scoped_head = if has_head {
-            match sqlite_read_scoped_head(&txn, req.worktree_id.as_deref(), req.hash_kind).await? {
-                Ok(head) => Some(head),
+            match sqlite_read_scoped_head_opt(&txn, req.worktree_id.as_deref(), req.hash_kind)
+                .await?
+            {
+                Ok(head) => head,
                 Err(rejection) => {
                     drop(txn);
                     return Ok(UpdateRefBatchOutcome::Rejected {
@@ -1801,9 +2693,10 @@ impl GitStore for SqliteGitStore {
         } else {
             None
         };
+        let remote_heads = sqlite_load_remote_heads_map(&txn, &req.commands).await?;
 
         if let Err(rejection) =
-            update_ref_check_canonical_aliases(&req.commands, scoped_head.as_ref())
+            update_ref_check_canonical_aliases(&req.commands, scoped_head.as_ref(), &remote_heads)
         {
             drop(txn);
             return Ok(UpdateRefBatchOutcome::Rejected {
@@ -1813,6 +2706,8 @@ impl GitStore for SqliteGitStore {
         }
 
         let mut created_or_updated_local: Vec<(usize, String)> = Vec::new();
+        let mut created_or_updated_generic: Vec<(usize, String)> = Vec::new();
+        let mut created_or_updated_symref_shared: Vec<(usize, String)> = Vec::new();
         let mut outcomes: Vec<UpdateRefCommandOutcome> = Vec::with_capacity(req.commands.len());
 
         let make_log = |ref_name: String,
@@ -1834,11 +2729,293 @@ impl GitStore for SqliteGitStore {
         for (idx, cmd) in req.commands.iter().enumerate() {
             let full_ref = cmd.target.full_ref_name();
 
+            // 1. Symbolic-ref commands (`symref-create`, `symref-update`, `symref-delete`, `symref-verify`).
+            if cmd.op.is_symref() {
+                if matches!(
+                    cmd.op,
+                    UpdateRefBatchOp::SymrefDelete { .. } | UpdateRefBatchOp::SymrefVerify { .. }
+                ) && !cmd.no_deref
+                {
+                    let kw = if matches!(cmd.op, UpdateRefBatchOp::SymrefDelete { .. }) {
+                        "symref-delete"
+                    } else {
+                        "symref-verify"
+                    };
+                    drop(txn);
+                    return Ok(UpdateRefBatchOutcome::Rejected {
+                        failed_index: Some(idx),
+                        rejection: UpdateRefBatchRejection::Storage(format!(
+                            "{kw}: cannot operate with deref mode"
+                        )),
+                    });
+                }
+                let effective_target =
+                    if matches!(cmd.op, UpdateRefBatchOp::SymrefUpdate { .. }) && !cmd.no_deref {
+                        match sqlite_deref_target(
+                            &txn,
+                            &cmd.target,
+                            req.worktree_id.as_deref(),
+                            req.hash_kind,
+                        )
+                        .await?
+                        {
+                            Ok((t, _, _)) => t,
+                            Err(rejection) => {
+                                drop(txn);
+                                return Ok(UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                });
+                            }
+                        }
+                    } else {
+                        cmd.target.clone()
+                    };
+                let eff_name = effective_target.full_ref_name();
+                let state = match sqlite_read_ref_state(
+                    &txn,
+                    &effective_target,
+                    req.worktree_id.as_deref(),
+                    req.hash_kind,
+                )
+                .await?
+                {
+                    Ok(s) => s,
+                    Err(rejection) => {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection,
+                        });
+                    }
+                };
+                match &cmd.op {
+                    UpdateRefBatchOp::SymrefVerify { expected } => {
+                        let exp = expected
+                            .as_ref()
+                            .unwrap_or(&UpdateRefSymrefExpected::MustNotExist);
+                        if let Err(rejection) = update_ref_check_symref_expected(
+                            &eff_name,
+                            Some(exp),
+                            &state,
+                            req.hash_kind,
+                        ) {
+                            drop(txn);
+                            return Ok(UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection,
+                            });
+                        }
+                        let old_val = match state {
+                            BatchRefState::Absent => None,
+                            BatchRefState::Direct(o) => Some(o),
+                            BatchRefState::Symbolic(t) => Some(format!("ref:{t}")),
+                        };
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: old_val.clone(),
+                            new: old_val,
+                        });
+                    }
+                    UpdateRefBatchOp::SymrefDelete { expected } => {
+                        if let BatchRefState::Direct(_) = &state
+                            && !matches!(expected, Some(UpdateRefSymrefExpected::Oid(_)))
+                        {
+                            drop(txn);
+                            return Ok(UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection: UpdateRefBatchRejection::Storage(format!(
+                                    "cannot lock ref '{eff_name}': expected symref, found regular ref"
+                                )),
+                            });
+                        }
+                        if let Err(rejection) = update_ref_check_symref_expected(
+                            &eff_name,
+                            expected.as_ref(),
+                            &state,
+                            req.hash_kind,
+                        ) {
+                            drop(txn);
+                            return Ok(UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection,
+                            });
+                        }
+                        match &effective_target {
+                            UpdateRefBatchTarget::Head => {
+                                let _ = sqlite_delete_direct_row_if_exists(
+                                    &txn,
+                                    &effective_target,
+                                    req.worktree_id.as_deref(),
+                                )
+                                .await?;
+                            }
+                            UpdateRefBatchTarget::RemoteHead { .. } => {
+                                let _ = sqlite_delete_direct_row_if_exists(
+                                    &txn,
+                                    &effective_target,
+                                    None,
+                                )
+                                .await?;
+                            }
+                            _ => {
+                                let _ = sqlite_delete_symbolic_ref_in_conn(
+                                    &txn,
+                                    &eff_name,
+                                    req.worktree_id.as_deref(),
+                                )
+                                .await?;
+                            }
+                        }
+                        let old_val = match state {
+                            BatchRefState::Symbolic(t) => Some(format!("ref:{t}")),
+                            BatchRefState::Direct(o) => Some(o),
+                            BatchRefState::Absent => None,
+                        };
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: old_val,
+                            new: None,
+                        });
+                    }
+                    UpdateRefBatchOp::SymrefCreate { new_target }
+                    | UpdateRefBatchOp::SymrefUpdate { new_target, .. } => {
+                        let expected_opt = match &cmd.op {
+                            UpdateRefBatchOp::SymrefCreate { .. } => {
+                                Some(UpdateRefSymrefExpected::MustNotExist)
+                            }
+                            UpdateRefBatchOp::SymrefUpdate { expected, .. } => expected.clone(),
+                            _ => None,
+                        };
+                        if let Err(rejection) = update_ref_check_symref_expected(
+                            &eff_name,
+                            expected_opt.as_ref(),
+                            &state,
+                            req.hash_kind,
+                        ) {
+                            drop(txn);
+                            return Ok(UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection,
+                            });
+                        }
+                        match &effective_target {
+                            UpdateRefBatchTarget::Head => {
+                                let key = RefKey::LocalHead {
+                                    worktree_id: req.worktree_id.clone(),
+                                };
+                                let stored = head_symbolic_stored_target(new_target);
+                                let target_val = RefTarget::Symbolic(stored);
+                                if let Some(row) = find_ref_model_in_conn(&txn, &key).await? {
+                                    let (name_col, commit_col) =
+                                        encode_columns_for_update(&key, &target_val);
+                                    let mut active: reference::ActiveModel = row.into();
+                                    active.name = Set(name_col);
+                                    active.commit = Set(commit_col);
+                                    active.update(&txn).await.map_err(|err| {
+                                        map_sqlite_db_err(
+                                            DatabaseRole::Repository,
+                                            "update HEAD symref in batch",
+                                            err,
+                                        )
+                                    })?;
+                                } else {
+                                    build_insert_model(&key, &target_val)
+                                        .insert(&txn)
+                                        .await
+                                        .map_err(|err| {
+                                            map_sqlite_db_err(
+                                                DatabaseRole::Repository,
+                                                "insert HEAD symref in batch",
+                                                err,
+                                            )
+                                        })?;
+                                }
+                            }
+                            UpdateRefBatchTarget::RemoteHead { remote } => {
+                                let key = RefKey::RemoteHead {
+                                    remote: remote.clone(),
+                                };
+                                let stored = remote_head_symbolic_stored_target(remote, new_target);
+                                let target_val = RefTarget::Symbolic(stored);
+                                if let Some(row) = find_ref_model_in_conn(&txn, &key).await? {
+                                    let (name_col, commit_col) =
+                                        encode_columns_for_update(&key, &target_val);
+                                    let mut active: reference::ActiveModel = row.into();
+                                    active.name = Set(name_col);
+                                    active.commit = Set(commit_col);
+                                    active.update(&txn).await.map_err(|err| {
+                                        map_sqlite_db_err(
+                                            DatabaseRole::Repository,
+                                            "update remote HEAD symref in batch",
+                                            err,
+                                        )
+                                    })?;
+                                } else {
+                                    build_insert_model(&key, &target_val)
+                                        .insert(&txn)
+                                        .await
+                                        .map_err(|err| {
+                                            map_sqlite_db_err(
+                                                DatabaseRole::Repository,
+                                                "insert remote HEAD symref in batch",
+                                                err,
+                                            )
+                                        })?;
+                                }
+                            }
+                            _ => {
+                                // Atomically clear any exact-name direct ref before inserting
+                                // into `symbolic_reference` so SY-14 triggers permit replacement.
+                                if matches!(state, BatchRefState::Direct(_)) {
+                                    let _ = sqlite_delete_direct_row_if_exists(
+                                        &txn,
+                                        &effective_target,
+                                        req.worktree_id.as_deref(),
+                                    )
+                                    .await?;
+                                }
+                                if let Err(err) = sqlite_upsert_symbolic_ref_in_conn(
+                                    &txn,
+                                    &eff_name,
+                                    new_target,
+                                    req.worktree_id.as_deref(),
+                                )
+                                .await
+                                {
+                                    drop(txn);
+                                    return Ok(UpdateRefBatchOutcome::Rejected {
+                                        failed_index: Some(idx),
+                                        rejection: UpdateRefBatchRejection::Storage(
+                                            err.to_string(),
+                                        ),
+                                    });
+                                }
+                                if eff_name.starts_with("refs/") {
+                                    created_or_updated_symref_shared.push((idx, eff_name.clone()));
+                                }
+                            }
+                        }
+                        let old_val = match state {
+                            BatchRefState::Symbolic(t) => Some(format!("ref:{t}")),
+                            BatchRefState::Direct(o) => Some(o),
+                            BatchRefState::Absent => None,
+                        };
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: old_val,
+                            new: Some(format!("ref:{new_target}")),
+                        });
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            // 2. Direct verify command.
             if let UpdateRefBatchOp::Verify { expected } = &cmd.op {
                 let current = match sqlite_read_target_current(
                     &txn,
                     &cmd.target,
-                    scoped_head.as_ref(),
+                    cmd.no_deref,
+                    req.worktree_id.as_deref(),
                     req.hash_kind,
                 )
                 .await?
@@ -1868,6 +3045,7 @@ impl GitStore for SqliteGitStore {
                 continue;
             }
 
+            // 3. Direct update / create / delete command.
             let (new_value, expected_owned): (Option<&str>, Option<UpdateRefExpected>) =
                 match &cmd.op {
                     UpdateRefBatchOp::Update { new_oid, expected } => {
@@ -1878,15 +3056,121 @@ impl GitStore for SqliteGitStore {
                         Some(UpdateRefExpected::MustNotExist),
                     ),
                     UpdateRefBatchOp::Delete { expected } => (None, expected.clone()),
-                    UpdateRefBatchOp::Verify { .. } => continue,
+                    _ => continue,
                 };
 
-            match &cmd.target {
+            let (effective_target, current_for_cas, via_attached_head) = if cmd.no_deref {
+                let cur = match sqlite_read_target_current(
+                    &txn,
+                    &cmd.target,
+                    true,
+                    req.worktree_id.as_deref(),
+                    req.hash_kind,
+                )
+                .await?
+                {
+                    Ok(v) => v,
+                    Err(rejection) => {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection,
+                        });
+                    }
+                };
+                (cmd.target.clone(), cur, false)
+            } else {
+                if cmd.target == UpdateRefBatchTarget::Head && scoped_head.is_none() {
+                    drop(txn);
+                    return Ok(UpdateRefBatchOutcome::Rejected {
+                        failed_index: Some(idx),
+                        rejection: UpdateRefBatchRejection::Storage(missing_local_head_detail(
+                            req.worktree_id.as_deref(),
+                        )),
+                    });
+                }
+                match sqlite_deref_target(
+                    &txn,
+                    &cmd.target,
+                    req.worktree_id.as_deref(),
+                    req.hash_kind,
+                )
+                .await?
+                {
+                    Ok(triple) => triple,
+                    Err(rejection) => {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection,
+                        });
+                    }
+                }
+            };
+
+            let eff_full_ref = effective_target.full_ref_name();
+
+            // If `--no-deref` targets a ref that is currently a `symbolic_reference` row:
+            // check CAS against the dereferenced OID, remove the symref row, and either
+            // stop (for delete) or fall through to insert the direct ref row!
+            let mut cas_already_checked = false;
+            if cmd.no_deref
+                && !matches!(
+                    effective_target,
+                    UpdateRefBatchTarget::Head
+                        | UpdateRefBatchTarget::RemoteHead { .. }
+                        | UpdateRefBatchTarget::PseudoRef { .. }
+                )
+                && sqlite_read_symbolic_ref_in_conn(&txn, &eff_full_ref, req.worktree_id.as_deref())
+                    .await?
+                    .is_some()
+            {
+                if matches!(cmd.op, UpdateRefBatchOp::Create { .. }) {
+                    drop(txn);
+                    return Ok(UpdateRefBatchOutcome::Rejected {
+                        failed_index: Some(idx),
+                        rejection: UpdateRefBatchRejection::MustNotExist {
+                            ref_name: full_ref,
+                            actual: current_for_cas.unwrap_or_else(|| zero_oid.clone()),
+                        },
+                    });
+                }
+                if let Err(rejection) = update_ref_check_cas(
+                    &full_ref,
+                    expected_owned.as_ref(),
+                    &current_for_cas,
+                    req.hash_kind,
+                ) {
+                    drop(txn);
+                    return Ok(UpdateRefBatchOutcome::Rejected {
+                        failed_index: Some(idx),
+                        rejection,
+                    });
+                }
+                cas_already_checked = true;
+                let _ = sqlite_delete_symbolic_ref_in_conn(
+                    &txn,
+                    &eff_full_ref,
+                    req.worktree_id.as_deref(),
+                )
+                .await?;
+                if new_value.is_none() {
+                    let old_for_log = current_for_cas.clone().unwrap_or_else(|| zero_oid.clone());
+                    reflog_writes.push(make_log(eff_full_ref, old_for_log, zero_oid.clone(), None));
+                    outcomes.push(UpdateRefCommandOutcome {
+                        old: current_for_cas,
+                        new: None,
+                    });
+                    continue;
+                }
+            }
+
+            match &effective_target {
                 UpdateRefBatchTarget::LocalBranch { name } => {
                     if let Err(rejection) = sqlite_check_local_branch_guards(
                         &txn,
                         name,
-                        &full_ref,
+                        &eff_full_ref,
                         req.worktree_id.as_deref(),
                     )
                     .await?
@@ -1899,16 +3183,22 @@ impl GitStore for SqliteGitStore {
                     }
                     let key = RefKey::LocalBranch { name: name.clone() };
                     let existing = find_ref_model_in_conn(&txn, &key).await?;
-                    let current = existing
-                        .as_ref()
-                        .filter(|m| !is_unborn_reserved_branch_model(m))
-                        .and_then(|m| m.commit.clone());
-                    if let Err(rejection) = update_ref_check_cas(
-                        &full_ref,
-                        expected_owned.as_ref(),
-                        &current,
-                        req.hash_kind,
-                    ) {
+                    let current = if cas_already_checked {
+                        current_for_cas.clone()
+                    } else {
+                        existing
+                            .as_ref()
+                            .filter(|m| !is_unborn_reserved_branch_model(m))
+                            .and_then(|m| m.commit.clone())
+                    };
+                    if !cas_already_checked
+                        && let Err(rejection) = update_ref_check_cas(
+                            &full_ref,
+                            expected_owned.as_ref(),
+                            &current,
+                            req.hash_kind,
+                        )
+                    {
                         drop(txn);
                         return Ok(UpdateRefBatchOutcome::Rejected {
                             failed_index: Some(idx),
@@ -1944,11 +3234,19 @@ impl GitStore for SqliteGitStore {
                         created_or_updated_local.push((idx, name.clone()));
                         let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
                         reflog_writes.push(make_log(
-                            full_ref,
-                            old_for_log,
+                            eff_full_ref,
+                            old_for_log.clone(),
                             new_oid.to_string(),
                             None,
                         ));
+                        if via_attached_head {
+                            reflog_writes.push(make_log(
+                                REFLOG_HEAD_REF_NAME.to_string(),
+                                old_for_log,
+                                new_oid.to_string(),
+                                req.worktree_id.clone(),
+                            ));
+                        }
                         outcomes.push(UpdateRefCommandOutcome {
                             old: current,
                             new: Some(new_oid.to_string()),
@@ -1976,7 +3274,77 @@ impl GitStore for SqliteGitStore {
                             });
                         }
                         reflog_writes.push(make_log(
-                            full_ref,
+                            eff_full_ref,
+                            old_oid.clone(),
+                            zero_oid.clone(),
+                            None,
+                        ));
+                        if via_attached_head {
+                            reflog_writes.push(make_log(
+                                REFLOG_HEAD_REF_NAME.to_string(),
+                                old_oid.clone(),
+                                zero_oid.clone(),
+                                req.worktree_id.clone(),
+                            ));
+                        }
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: Some(old_oid),
+                            new: None,
+                        });
+                    } else {
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: None,
+                            new: None,
+                        });
+                    }
+                }
+                UpdateRefBatchTarget::Generic { name } => {
+                    let existing = sqlite_read_generic_ref_in_conn(&txn, name).await?;
+                    let current = if cas_already_checked {
+                        current_for_cas.clone()
+                    } else {
+                        existing.clone()
+                    };
+                    if !cas_already_checked
+                        && let Err(rejection) = update_ref_check_cas(
+                            &full_ref,
+                            expected_owned.as_ref(),
+                            &current,
+                            req.hash_kind,
+                        )
+                    {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection,
+                        });
+                    }
+                    if let Some(new_oid) = new_value {
+                        if let Err(err) =
+                            sqlite_upsert_generic_ref_in_conn(&txn, name, new_oid).await
+                        {
+                            drop(txn);
+                            return Ok(UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection: UpdateRefBatchRejection::Storage(err.to_string()),
+                            });
+                        }
+                        created_or_updated_generic.push((idx, name.clone()));
+                        let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
+                        reflog_writes.push(make_log(
+                            eff_full_ref,
+                            old_for_log,
+                            new_oid.to_string(),
+                            None,
+                        ));
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: current,
+                            new: Some(new_oid.to_string()),
+                        });
+                    } else if let Some(old_oid) = existing {
+                        sqlite_delete_generic_ref_in_conn(&txn, name).await?;
+                        reflog_writes.push(make_log(
+                            eff_full_ref,
                             old_oid.clone(),
                             zero_oid.clone(),
                             None,
@@ -1992,32 +3360,66 @@ impl GitStore for SqliteGitStore {
                         });
                     }
                 }
+                UpdateRefBatchTarget::PseudoRef { name } => {
+                    let current =
+                        sqlite_read_pseudo_ref_in_conn(&txn, name, req.worktree_id.as_deref())
+                            .await?;
+                    if let Err(rejection) = update_ref_check_cas(
+                        &full_ref,
+                        expected_owned.as_ref(),
+                        &current,
+                        req.hash_kind,
+                    ) {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection,
+                        });
+                    }
+                    if let Some(new_oid) = new_value {
+                        sqlite_upsert_pseudo_ref_in_conn(
+                            &txn,
+                            name,
+                            new_oid,
+                            req.worktree_id.as_deref(),
+                        )
+                        .await?;
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: current,
+                            new: Some(new_oid.to_string()),
+                        });
+                    } else if let Some(old_oid) = current {
+                        sqlite_delete_pseudo_ref_in_conn(&txn, name, req.worktree_id.as_deref())
+                            .await?;
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: Some(old_oid),
+                            new: None,
+                        });
+                    } else {
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: None,
+                            new: None,
+                        });
+                    }
+                }
+                UpdateRefBatchTarget::RootSymref { name } => {
+                    drop(txn);
+                    return Ok(UpdateRefBatchOutcome::Rejected {
+                        failed_index: Some(idx),
+                        rejection: UpdateRefBatchRejection::Storage(format!(
+                            "cannot write direct OID to root symbolic ref '{name}'"
+                        )),
+                    });
+                }
                 UpdateRefBatchTarget::RemoteHead { remote } => {
                     let key = RefKey::RemoteHead {
                         remote: remote.clone(),
                     };
                     let existing = find_ref_model_in_conn(&txn, &key).await?;
-                    let current = match &existing {
-                        None => None,
-                        Some(model) => match decode_target_from_model(&key, model)? {
-                            RefTarget::Symbolic(sym) => {
-                                drop(txn);
-                                return Ok(UpdateRefBatchOutcome::Rejected {
-                                    failed_index: Some(idx),
-                                    rejection:
-                                        UpdateRefBatchRejection::SymbolicRemoteHeadUnsupported {
-                                            ref_name: full_ref,
-                                            target: sym,
-                                        },
-                                });
-                            }
-                            RefTarget::Direct(oid) => Some(oid),
-                        },
-                    };
                     if let Err(rejection) = update_ref_check_cas(
                         &full_ref,
                         expected_owned.as_ref(),
-                        &current,
+                        &current_for_cas,
                         req.hash_kind,
                     ) {
                         drop(txn);
@@ -2056,19 +3458,20 @@ impl GitStore for SqliteGitStore {
                                     })?;
                             }
                         }
-                        let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
+                        let old_for_log =
+                            current_for_cas.clone().unwrap_or_else(|| zero_oid.clone());
                         reflog_writes.push(make_log(
-                            full_ref,
+                            eff_full_ref,
                             old_for_log,
                             new_oid.to_string(),
                             None,
                         ));
                         outcomes.push(UpdateRefCommandOutcome {
-                            old: current,
+                            old: current_for_cas,
                             new: Some(new_oid.to_string()),
                         });
                     } else if let Some(row) = existing {
-                        let old_oid = current.unwrap_or_else(|| zero_oid.clone());
+                        let old_oid = current_for_cas.unwrap_or_else(|| zero_oid.clone());
                         row.delete(&txn).await.map_err(|err| {
                             map_sqlite_db_err(
                                 DatabaseRole::Repository,
@@ -2077,7 +3480,7 @@ impl GitStore for SqliteGitStore {
                             )
                         })?;
                         reflog_writes.push(make_log(
-                            full_ref,
+                            eff_full_ref,
                             old_oid.clone(),
                             zero_oid.clone(),
                             None,
@@ -2094,7 +3497,7 @@ impl GitStore for SqliteGitStore {
                     }
                 }
                 UpdateRefBatchTarget::RemoteBranch { remote, name } => {
-                    let (key, existing, current) =
+                    let (key, existing, direct_current) =
                         match sqlite_resolve_remote_branch(&txn, remote, name).await? {
                             Ok(v) => v,
                             Err(rejection) => {
@@ -2105,12 +3508,19 @@ impl GitStore for SqliteGitStore {
                                 });
                             }
                         };
-                    if let Err(rejection) = update_ref_check_cas(
-                        &full_ref,
-                        expected_owned.as_ref(),
-                        &current,
-                        req.hash_kind,
-                    ) {
+                    let current = if cas_already_checked {
+                        current_for_cas.clone()
+                    } else {
+                        direct_current
+                    };
+                    if !cas_already_checked
+                        && let Err(rejection) = update_ref_check_cas(
+                            &full_ref,
+                            expected_owned.as_ref(),
+                            &current,
+                            req.hash_kind,
+                        )
+                    {
                         drop(txn);
                         return Ok(UpdateRefBatchOutcome::Rejected {
                             failed_index: Some(idx),
@@ -2145,7 +3555,7 @@ impl GitStore for SqliteGitStore {
                         }
                         let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
                         reflog_writes.push(make_log(
-                            full_ref,
+                            eff_full_ref,
                             old_for_log,
                             new_oid.to_string(),
                             None,
@@ -2164,7 +3574,7 @@ impl GitStore for SqliteGitStore {
                             )
                         })?;
                         reflog_writes.push(make_log(
-                            full_ref,
+                            eff_full_ref,
                             old_oid.clone(),
                             zero_oid.clone(),
                             None,
@@ -2182,16 +3592,22 @@ impl GitStore for SqliteGitStore {
                 }
                 UpdateRefBatchTarget::Tag { .. } => {
                     let key = RefKey::Tag {
-                        name: full_ref.clone(),
+                        name: eff_full_ref.clone(),
                     };
                     let existing = find_ref_model_in_conn(&txn, &key).await?;
-                    let current = existing.as_ref().and_then(|m| m.commit.clone());
-                    if let Err(rejection) = update_ref_check_cas(
-                        &full_ref,
-                        expected_owned.as_ref(),
-                        &current,
-                        req.hash_kind,
-                    ) {
+                    let current = if cas_already_checked {
+                        current_for_cas.clone()
+                    } else {
+                        existing.as_ref().and_then(|m| m.commit.clone())
+                    };
+                    if !cas_already_checked
+                        && let Err(rejection) = update_ref_check_cas(
+                            &full_ref,
+                            expected_owned.as_ref(),
+                            &current,
+                            req.hash_kind,
+                        )
+                    {
                         drop(txn);
                         return Ok(UpdateRefBatchOutcome::Rejected {
                             failed_index: Some(idx),
@@ -2226,7 +3642,7 @@ impl GitStore for SqliteGitStore {
                         }
                         let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
                         reflog_writes.push(make_log(
-                            full_ref,
+                            eff_full_ref,
                             old_for_log,
                             new_oid.to_string(),
                             None,
@@ -2241,7 +3657,7 @@ impl GitStore for SqliteGitStore {
                             map_sqlite_db_err(DatabaseRole::Repository, "delete tag in batch", err)
                         })?;
                         reflog_writes.push(make_log(
-                            full_ref,
+                            eff_full_ref,
                             old_oid.clone(),
                             zero_oid.clone(),
                             None,
@@ -2258,146 +3674,86 @@ impl GitStore for SqliteGitStore {
                     }
                 }
                 UpdateRefBatchTarget::Head => {
-                    let Some(new_oid) = new_value else {
+                    // Reached for detached HEAD (deref or no-deref), `--no-deref HEAD`
+                    // on attached/unborn/absent HEAD, and `-d HEAD` on detached/no-deref HEAD.
+                    if let Err(rejection) = update_ref_check_cas(
+                        REFLOG_HEAD_REF_NAME,
+                        expected_owned.as_ref(),
+                        &current_for_cas,
+                        req.hash_kind,
+                    ) {
                         drop(txn);
                         return Ok(UpdateRefBatchOutcome::Rejected {
                             failed_index: Some(idx),
-                            rejection: UpdateRefBatchRejection::Storage(
-                                "cannot delete HEAD via update-ref".to_string(),
-                            ),
+                            rejection,
                         });
+                    }
+                    let key = RefKey::LocalHead {
+                        worktree_id: req.worktree_id.clone(),
                     };
-                    match &scoped_head {
-                        Some(RefTarget::Symbolic(branch_name)) => {
-                            let branch_full_ref = format!("refs/heads/{branch_name}");
-                            let key = RefKey::LocalBranch {
-                                name: branch_name.clone(),
-                            };
-                            let existing = find_ref_model_in_conn(&txn, &key).await?;
-                            let current = existing
-                                .as_ref()
-                                .filter(|m| !is_unborn_reserved_branch_model(m))
-                                .and_then(|m| m.commit.clone());
-                            let (Some(row), Some(old_oid)) = (existing, current.clone()) else {
-                                drop(txn);
-                                return Ok(UpdateRefBatchOutcome::Rejected {
-                                    failed_index: Some(idx),
-                                    rejection: UpdateRefBatchRejection::UnbornHeadUnsupported {
-                                        branch: branch_name.clone(),
-                                    },
-                                });
-                            };
-                            if let Err(rejection) = sqlite_check_local_branch_guards(
-                                &txn,
-                                branch_name,
-                                &branch_full_ref,
-                                req.worktree_id.as_deref(),
-                            )
-                            .await?
-                            {
-                                drop(txn);
-                                return Ok(UpdateRefBatchOutcome::Rejected {
-                                    failed_index: Some(idx),
-                                    rejection,
-                                });
+                    let existing = find_ref_model_in_conn(&txn, &key).await?;
+                    if let Some(new_oid) = new_value {
+                        let target = RefTarget::Direct(new_oid.to_string());
+                        match existing {
+                            Some(row) => {
+                                let (name_col, commit_col) =
+                                    encode_columns_for_update(&key, &target);
+                                let mut active: reference::ActiveModel = row.into();
+                                active.name = Set(name_col);
+                                active.commit = Set(commit_col);
+                                active.update(&txn).await.map_err(|err| {
+                                    map_sqlite_db_err(
+                                        DatabaseRole::Repository,
+                                        "update HEAD in batch",
+                                        err,
+                                    )
+                                })?;
                             }
-                            if let Err(rejection) = update_ref_check_cas(
-                                REFLOG_HEAD_REF_NAME,
-                                expected_owned.as_ref(),
-                                &current,
-                                req.hash_kind,
-                            ) {
-                                drop(txn);
-                                return Ok(UpdateRefBatchOutcome::Rejected {
-                                    failed_index: Some(idx),
-                                    rejection,
-                                });
+                            None => {
+                                build_insert_model(&key, &target)
+                                    .insert(&txn)
+                                    .await
+                                    .map_err(|err| {
+                                        map_sqlite_db_err(
+                                            DatabaseRole::Repository,
+                                            "insert HEAD in batch",
+                                            err,
+                                        )
+                                    })?;
                             }
-                            let mut active: reference::ActiveModel = row.into();
-                            active.commit = Set(Some(new_oid.to_string()));
-                            active.update(&txn).await.map_err(|err| {
-                                map_sqlite_db_err(
-                                    DatabaseRole::Repository,
-                                    "update attached HEAD branch in batch",
-                                    err,
-                                )
-                            })?;
-                            created_or_updated_local.push((idx, branch_name.clone()));
-                            reflog_writes.push(make_log(
-                                branch_full_ref,
-                                old_oid.clone(),
-                                new_oid.to_string(),
-                                None,
-                            ));
-                            reflog_writes.push(make_log(
-                                REFLOG_HEAD_REF_NAME.to_string(),
-                                old_oid.clone(),
-                                new_oid.to_string(),
-                                req.worktree_id.clone(),
-                            ));
-                            outcomes.push(UpdateRefCommandOutcome {
-                                old: Some(old_oid),
-                                new: Some(new_oid.to_string()),
-                            });
                         }
-                        Some(RefTarget::Direct(cur_oid)) => {
-                            let current = Some(cur_oid.clone());
-                            if let Err(rejection) = update_ref_check_cas(
-                                REFLOG_HEAD_REF_NAME,
-                                expected_owned.as_ref(),
-                                &current,
-                                req.hash_kind,
-                            ) {
-                                drop(txn);
-                                return Ok(UpdateRefBatchOutcome::Rejected {
-                                    failed_index: Some(idx),
-                                    rejection,
-                                });
-                            }
-                            let key = RefKey::LocalHead {
-                                worktree_id: req.worktree_id.clone(),
-                            };
-                            let Some(row) = find_ref_model_in_conn(&txn, &key).await? else {
-                                drop(txn);
-                                return Ok(UpdateRefBatchOutcome::Rejected {
-                                    failed_index: Some(idx),
-                                    rejection: UpdateRefBatchRejection::Storage(
-                                        missing_local_head_detail(req.worktree_id.as_deref()),
-                                    ),
-                                });
-                            };
-                            let target = RefTarget::Direct(new_oid.to_string());
-                            let (name_col, commit_col) = encode_columns_for_update(&key, &target);
-                            let mut active: reference::ActiveModel = row.into();
-                            active.name = Set(name_col);
-                            active.commit = Set(commit_col);
-                            active.update(&txn).await.map_err(|err| {
-                                map_sqlite_db_err(
-                                    DatabaseRole::Repository,
-                                    "update detached HEAD in batch",
-                                    err,
-                                )
-                            })?;
-                            reflog_writes.push(make_log(
-                                REFLOG_HEAD_REF_NAME.to_string(),
-                                cur_oid.clone(),
-                                new_oid.to_string(),
-                                req.worktree_id.clone(),
-                            ));
-                            outcomes.push(UpdateRefCommandOutcome {
-                                old: Some(cur_oid.clone()),
-                                new: Some(new_oid.to_string()),
-                            });
-                        }
-                        None => {
-                            drop(txn);
-                            return Ok(UpdateRefBatchOutcome::Rejected {
-                                failed_index: Some(idx),
-                                rejection: UpdateRefBatchRejection::Storage(
-                                    missing_local_head_detail(req.worktree_id.as_deref()),
-                                ),
-                            });
-                        }
+                        let old_for_log =
+                            current_for_cas.clone().unwrap_or_else(|| zero_oid.clone());
+                        reflog_writes.push(make_log(
+                            REFLOG_HEAD_REF_NAME.to_string(),
+                            old_for_log,
+                            new_oid.to_string(),
+                            req.worktree_id.clone(),
+                        ));
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: current_for_cas,
+                            new: Some(new_oid.to_string()),
+                        });
+                    } else if let Some(row) = existing {
+                        let old_oid = current_for_cas.unwrap_or_else(|| zero_oid.clone());
+                        row.delete(&txn).await.map_err(|err| {
+                            map_sqlite_db_err(DatabaseRole::Repository, "delete HEAD in batch", err)
+                        })?;
+                        reflog_writes.push(make_log(
+                            REFLOG_HEAD_REF_NAME.to_string(),
+                            old_oid.clone(),
+                            zero_oid.clone(),
+                            req.worktree_id.clone(),
+                        ));
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: Some(old_oid),
+                            new: None,
+                        });
+                    } else {
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: None,
+                            new: None,
+                        });
                     }
                 }
             }
@@ -2435,6 +3791,97 @@ impl GitStore for SqliteGitStore {
             }
         }
 
+        if !created_or_updated_generic.is_empty() || !created_or_updated_symref_shared.is_empty() {
+            let generic_rows = sqlite_list_generic_refs_in_conn(&txn).await?;
+            let live_generic: Vec<String> = generic_rows.into_iter().map(|(n, _)| n).collect();
+            let sym_rows = match txn
+                .query_all_raw(Statement::from_string(
+                    txn.get_database_backend(),
+                    "SELECT name FROM symbolic_reference WHERE worktree_id IS NULL AND substr(name, 1, 5) = 'refs/'"
+                        .to_string(),
+                ))
+                .await
+            {
+                Ok(rows) => rows,
+                Err(err)
+                    if err
+                        .to_string()
+                        .contains("no such table: symbolic_reference") =>
+                {
+                    Vec::new()
+                }
+                Err(err) => {
+                    drop(txn);
+                    return Err(map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "list symbolic_reference for generic ref D/F check",
+                        err,
+                    ));
+                }
+            };
+            let mut live_symrefs: Vec<String> = Vec::with_capacity(sym_rows.len());
+            for row in sym_rows {
+                let name: String = row.try_get_by_index(0).map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "decode symbolic_reference name for generic ref D/F check",
+                        err,
+                    )
+                })?;
+                live_symrefs.push(name);
+            }
+            for (idx, generic_name) in &created_or_updated_generic {
+                if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                    generic_name,
+                    live_generic.iter().map(String::as_str),
+                    Some(generic_name.as_str()),
+                ) {
+                    drop(txn);
+                    return Ok(UpdateRefBatchOutcome::Rejected {
+                        failed_index: Some(*idx),
+                        rejection: UpdateRefBatchRejection::NamespaceConflict {
+                            ref_name: generic_name.clone(),
+                            conflicting,
+                        },
+                    });
+                }
+                if live_symrefs.iter().any(|s| s == generic_name)
+                    || crate::internal::branch::find_df_conflict_branch(
+                        generic_name,
+                        live_symrefs.iter().map(String::as_str),
+                        None,
+                    )
+                    .is_some()
+                {
+                    drop(txn);
+                    return Ok(UpdateRefBatchOutcome::Rejected {
+                        failed_index: Some(*idx),
+                        rejection: UpdateRefBatchRejection::Storage(format!(
+                            "SY-14 guard: generic reference '{generic_name}' conflicts with symbolic_reference row"
+                        )),
+                    });
+                }
+            }
+            for (idx, sym_name) in &created_or_updated_symref_shared {
+                if live_generic.iter().any(|g| g == sym_name)
+                    || crate::internal::branch::find_df_conflict_branch(
+                        sym_name,
+                        live_generic.iter().map(String::as_str),
+                        None,
+                    )
+                    .is_some()
+                {
+                    drop(txn);
+                    return Ok(UpdateRefBatchOutcome::Rejected {
+                        failed_index: Some(*idx),
+                        rejection: UpdateRefBatchRejection::Storage(format!(
+                            "SY-14 guard: symbolic_reference '{sym_name}' conflicts with generic_reference row"
+                        )),
+                    });
+                }
+            }
+        }
+
         for entry in reflog_writes {
             let active = reflog::ActiveModel {
                 ref_name: Set(entry.ref_name),
@@ -2453,6 +3900,16 @@ impl GitStore for SqliteGitStore {
             })?;
         }
 
+        if !req.notes_sync.is_empty()
+            && let Err(rejection) = sqlite_apply_notes_sync_in_conn(&txn, &req.notes_sync).await?
+        {
+            drop(txn);
+            return Ok(UpdateRefBatchOutcome::Rejected {
+                failed_index: None,
+                rejection,
+            });
+        }
+
         txn.commit().await.map_err(|err| {
             map_sqlite_db_err(
                 DatabaseRole::Repository,
@@ -2462,6 +3919,148 @@ impl GitStore for SqliteGitStore {
         })?;
 
         Ok(UpdateRefBatchOutcome::Applied(outcomes))
+    }
+
+    async fn get_pseudo_ref(
+        &self,
+        name: &str,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<Option<String>> {
+        validate_non_empty_identifier(name, "pseudo-ref name")?;
+        validate_worktree_filter(worktree_id)?;
+        sqlite_read_pseudo_ref_in_conn(&self.conn, name, worktree_id).await
+    }
+
+    async fn list_pseudo_refs(
+        &self,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<Vec<(String, String)>> {
+        validate_worktree_filter(worktree_id)?;
+        let wt_key = worktree_id.unwrap_or("");
+        let stmt = Statement::from_sql_and_values(
+            self.conn.get_database_backend(),
+            "SELECT name, target_oid FROM pseudo_reference WHERE COALESCE(worktree_id, '') = ? ORDER BY name ASC",
+            [wt_key.into()],
+        );
+        let rows = match self.conn.query_all_raw(stmt).await {
+            Ok(rows) => rows,
+            Err(err) if err.to_string().contains("no such table: pseudo_reference") => {
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                return Err(map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "list pseudo_reference rows",
+                    err,
+                ));
+            }
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let name: String = row.try_get_by_index(0).map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "decode pseudo_reference name",
+                    err,
+                )
+            })?;
+            let target_oid: String = row.try_get_by_index(1).map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "decode pseudo_reference target_oid",
+                    err,
+                )
+            })?;
+            out.push((name, target_oid));
+        }
+        Ok(out)
+    }
+
+    async fn delete_worktree_pseudo_refs(&self, worktree_id: &str) -> StorageResult<usize> {
+        self.ensure_writable()?;
+        validate_non_empty_identifier(worktree_id, "worktree_id")?;
+        let stmt = Statement::from_sql_and_values(
+            self.conn.get_database_backend(),
+            "DELETE FROM pseudo_reference WHERE worktree_id = ?",
+            [worktree_id.into()],
+        );
+        match self.conn.execute_raw(stmt).await {
+            Ok(exec) => Ok(exec.rows_affected() as usize),
+            Err(err) if err.to_string().contains("no such table: pseudo_reference") => Ok(0),
+            Err(err) => Err(map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "delete worktree pseudo_reference rows",
+                err,
+            )),
+        }
+    }
+
+    async fn list_symbolic_refs(
+        &self,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<Vec<(String, String)>> {
+        validate_worktree_filter(worktree_id)?;
+        let backend = self.conn.get_database_backend();
+        let stmt = match worktree_id {
+            None => Statement::from_string(
+                backend,
+                "SELECT name, target FROM symbolic_reference WHERE worktree_id IS NULL ORDER BY name ASC"
+                    .to_string(),
+            ),
+            Some(wt) => Statement::from_sql_and_values(
+                backend,
+                "SELECT name, target FROM symbolic_reference \
+                 WHERE (substr(name, 1, 5) = 'refs/' AND worktree_id IS NULL) \
+                    OR (substr(name, 1, 5) <> 'refs/' AND worktree_id = ?) \
+                 ORDER BY name ASC",
+                [wt.into()],
+            ),
+        };
+        let rows = match self.conn.query_all_raw(stmt).await {
+            Ok(rows) => rows,
+            Err(err)
+                if err
+                    .to_string()
+                    .contains("no such table: symbolic_reference") =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                return Err(map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "list symbolic_reference rows",
+                    err,
+                ));
+            }
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let name: String = row.try_get_by_index(0).map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "decode symbolic_reference name",
+                    err,
+                )
+            })?;
+            let target: String = row.try_get_by_index(1).map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "decode symbolic_reference target",
+                    err,
+                )
+            })?;
+            out.push((name, target));
+        }
+        Ok(out)
+    }
+
+    async fn get_generic_ref(&self, name: &str) -> StorageResult<Option<String>> {
+        validate_non_empty_identifier(name, "generic ref name")?;
+        sqlite_read_generic_ref_in_conn(&self.conn, name).await
+    }
+
+    async fn list_generic_refs(&self) -> StorageResult<Vec<(String, String)>> {
+        sqlite_list_generic_refs_in_conn(&self.conn).await
     }
 
     async fn publish_commit_fenced_atomic(

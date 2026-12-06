@@ -586,3 +586,9 @@ cleanup 在该 fence 下重新核验精确候选 OID，并一直持有到 prune 
 commit rejects -m with fixup amend or reword and unknown prefixes.
 
 operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。
+
+
+## 仓库 Hooks 与签名校验（Wave AC `CSN-06`、`CSN-10`）
+
+- 仓库钩子按沙箱化 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 优先级解析（空 `core.hooksPath` 禁用钩子不回退），导出 `GIT_EDITOR`，原子暂存 `$1`，并将 `--no-verify` 对齐 Git（跳过 `pre-commit` 与 `commit-msg`，仍运行 `prepare-commit-msg`；跳过全部钩子请使用 `LIBRA_NO_HOOKS=1`）。详见[仓库 hooks](repository-hooks.md)。
+- 已签名提交可通过 [`libra verify-commit`](verify-commit.md) 直接验签，或通过 [`libra log --show-signature`](log.md) / [`libra show --show-signature`](show.md) 展示验签结果。

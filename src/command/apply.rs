@@ -992,6 +992,27 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
             .with_exit_code(128)
             .with_stable_code(StableErrorCode::CliInvalidArguments)
     };
+    let map_parse_error = |message: String| -> CliError {
+        let is_corrupt = message.starts_with("corrupt patch at ")
+            || message.starts_with("corrupt binary patch at ")
+            || message.starts_with("unrecognized binary patch at ");
+        if is_corrupt {
+            let json_forced = matches!(
+                std::env::var(crate::utils::error::LIBRA_ERROR_JSON_ENV).as_deref(),
+                Ok("1" | "true" | "yes" | "on" | "always")
+            );
+            if output.is_json() || json_forced {
+                CliError::failure(message)
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+            } else {
+                eprintln!("error: {message}");
+                CliError::silent_exit(128)
+            }
+        } else {
+            usage_error(message)
+        }
+    };
 
     if args.cached && args.index {
         return Err(usage_error(
@@ -1005,20 +1026,20 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
 
     let directory = normalize_optional_directory(args.directory.as_deref()).map_err(usage_error)?;
 
-    let mut patch_text = read_patch(&args.patches).map_err(usage_error)?;
-    patch_text = preprocess_patch_pipeline(
-        &patch_text,
+    let named_patches = read_patches(&args.patches).map_err(usage_error)?;
+    let mut patch_text = preprocess_named_patches_pipeline(
+        &named_patches,
         args.strip,
         args.recount,
         WhitespaceMode::Default,
     )
-    .map_err(usage_error)?;
+    .map_err(map_parse_error)?;
     let workdir = util::working_dir();
 
     let filter_rules = ordered_filter_rules();
     patch_text =
         filter_patch_sections(&patch_text, &filter_rules, args.strip, directory.as_deref())
-            .map_err(usage_error)?;
+            .map_err(map_parse_error)?;
 
     // Everything was filtered out: Git succeeds without output or writes.
     if patch_text.trim().is_empty() {
@@ -1041,12 +1062,12 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
     if args.index {
         let filemode = crate::internal::config::core_file_mode().await?;
         let targets = patch_targets_with_directory(&patch_text, args.strip, directory.as_deref())
-            .map_err(usage_error)?;
+            .map_err(map_parse_error)?;
         ensure_paths_match_index(&targets, filemode).map_err(usage_error)?;
     }
 
     if args.reverse {
-        patch_text = reverse_patch_text(&patch_text, args.strip).map_err(usage_error)?;
+        patch_text = reverse_patch_text(&patch_text, args.strip).map_err(map_parse_error)?;
     }
 
     let has_report = args.stat || args.numstat || args.summary;
@@ -1061,25 +1082,22 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
     let report = if has_report {
         let mut report = String::new();
         if args.stat {
-            report.push_str(&format_apply_stat(
-                &patch_text,
-                args.strip,
-                directory.as_deref(),
-            ));
+            report.push_str(
+                &format_apply_stat(&patch_text, args.strip, directory.as_deref())
+                    .map_err(map_parse_error)?,
+            );
         }
         if args.numstat {
-            report.push_str(&format_apply_numstat(
-                &patch_text,
-                args.strip,
-                directory.as_deref(),
-            ));
+            report.push_str(
+                &format_apply_numstat(&patch_text, args.strip, directory.as_deref())
+                    .map_err(map_parse_error)?,
+            );
         }
         if args.summary {
-            report.push_str(&format_apply_summary(
-                &patch_text,
-                args.strip,
-                directory.as_deref(),
-            ));
+            report.push_str(
+                &format_apply_summary(&patch_text, args.strip, directory.as_deref())
+                    .map_err(map_parse_error)?,
+            );
         }
         Some(report)
     } else {
@@ -1440,6 +1458,51 @@ fn normalize_section_header_crlf_for_diffy(section: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Source filename and 1-based starting line of a patch section for Git-style
+/// `corrupt patch at <file>:<line>` diagnostics (SAA-09).
+#[derive(Clone, Copy, Debug)]
+struct PatchSourceLoc<'a> {
+    source: &'a str,
+    start_line: usize,
+}
+
+impl<'a> PatchSourceLoc<'a> {
+    fn line_at(&self, zero_based_idx: usize) -> usize {
+        self.start_line + zero_based_idx
+    }
+
+    fn corrupt_patch(&self, zero_based_idx: usize) -> String {
+        format!(
+            "corrupt patch at {}:{}",
+            self.source,
+            self.line_at(zero_based_idx)
+        )
+    }
+
+    fn corrupt_binary_patch(&self, zero_based_idx: usize, detail: &str) -> String {
+        format!(
+            "corrupt binary patch at {}:{}: {detail}",
+            self.source,
+            self.line_at(zero_based_idx)
+        )
+    }
+
+    fn unrecognized_binary_patch(&self, zero_based_idx: usize) -> String {
+        format!(
+            "unrecognized binary patch at {}:{}",
+            self.source,
+            self.line_at(zero_based_idx)
+        )
+    }
+}
+
+fn format_corrupt_patch(loc: Option<PatchSourceLoc<'_>>, idx: usize, fallback: String) -> String {
+    match loc {
+        Some(loc) => loc.corrupt_patch(idx),
+        None => fallback,
+    }
+}
+
 /// Validate text hunk fragments and, when `recount` is enabled, rewrite each
 /// `@@` header with the actual old/new line counts from its hunk body
 /// (ADR-AP-03 / ADR-AP-04 / AP-12 / AP-06).
@@ -1459,8 +1522,13 @@ fn preprocess_section_hunks(
     strip: u32,
     recount: bool,
     budget: &mut PatchMemoryBudget,
+    loc: Option<PatchSourceLoc<'_>>,
 ) -> Result<String, String> {
-    let headers = parse_section_headers_metadata(section, strip, budget)?;
+    // When running from `apply` (`loc.is_some()`), fully validate binary
+    // payloads (base85 + bounded inflate + exact declared length) so even
+    // report-only modes (`--stat`/`--numstat`/`--summary`) report corrupt
+    // binary patches with exact `<file>:<line>` diagnostics (SAA-09 AC2).
+    let headers = parse_section_headers_inner(section, strip, budget, loc.is_some(), loc)?;
     if !headers.has_hunks {
         return Ok(section.to_string());
     }
@@ -1482,7 +1550,9 @@ fn preprocess_section_hunks(
                 idx += 1;
                 continue;
             }
-            let hdr = parse_hunk_header(line)?;
+            let hunk_hdr_idx = idx;
+            let hdr = parse_hunk_header(line)
+                .map_err(|detail| format_corrupt_patch(loc, hunk_hdr_idx, detail))?;
             let mut old_rem = hdr.old_count;
             let mut new_rem = hdr.new_count;
             let mut added = 0usize;
@@ -1490,34 +1560,56 @@ fn preprocess_section_hunks(
             idx += 1;
             while old_rem > 0 || new_rem > 0 {
                 let Some(&raw_body_line) = raw_lines.get(idx) else {
-                    return Err("corrupt patch: truncated hunk".to_string());
+                    return Err(format_corrupt_patch(
+                        loc,
+                        idx,
+                        "corrupt patch: truncated hunk".to_string(),
+                    ));
                 };
                 let body_line = split_line_eol(raw_body_line).0;
                 if body_line.starts_with("@@ ") {
-                    return Err("corrupt patch: truncated hunk".to_string());
+                    return Err(format_corrupt_patch(
+                        loc,
+                        idx,
+                        "corrupt patch: truncated hunk".to_string(),
+                    ));
                 } else if body_line.starts_with(' ') || body_line.is_empty() {
                     if old_rem == 0 || new_rem == 0 {
-                        return Err("corrupt patch: hunk line count mismatch".to_string());
+                        return Err(format_corrupt_patch(
+                            loc,
+                            idx,
+                            "corrupt patch: hunk line count mismatch".to_string(),
+                        ));
                     }
                     old_rem -= 1;
                     new_rem -= 1;
                 } else if body_line.starts_with('+') {
                     if new_rem == 0 {
-                        return Err("corrupt patch: hunk line count mismatch".to_string());
+                        return Err(format_corrupt_patch(
+                            loc,
+                            idx,
+                            "corrupt patch: hunk line count mismatch".to_string(),
+                        ));
                     }
                     new_rem -= 1;
                     added += 1;
                 } else if body_line.starts_with('-') {
                     if old_rem == 0 {
-                        return Err("corrupt patch: hunk line count mismatch".to_string());
+                        return Err(format_corrupt_patch(
+                            loc,
+                            idx,
+                            "corrupt patch: hunk line count mismatch".to_string(),
+                        ));
                     }
                     old_rem -= 1;
                     deleted += 1;
                 } else if body_line.starts_with('\\') {
                     // `\ No newline at end of file` does not consume line counts.
                 } else {
-                    return Err(format!(
-                        "corrupt patch: unexpected line in hunk: '{body_line}'"
+                    return Err(format_corrupt_patch(
+                        loc,
+                        idx,
+                        format!("corrupt patch: unexpected line in hunk: '{body_line}'"),
                     ));
                 }
                 idx += 1;
@@ -1529,7 +1621,11 @@ fn preprocess_section_hunks(
                 idx += 1;
             }
             if added == 0 && deleted == 0 {
-                return Err("corrupt patch: pure-context hunks require --recount".to_string());
+                return Err(format_corrupt_patch(
+                    loc,
+                    hunk_hdr_idx,
+                    "corrupt patch: pure-context hunks require --recount".to_string(),
+                ));
             }
             last_hunk_end = idx;
         }
@@ -1557,8 +1653,10 @@ fn preprocess_section_hunks(
 
     let mut idx = first_hunk_idx;
     while idx < raw_lines.len() {
+        let hunk_hdr_idx = idx;
         let (hdr_content, hdr_eol) = split_line_eol(raw_lines[idx]);
-        let hdr = parse_hunk_header(hdr_content)?;
+        let hdr = parse_hunk_header(hdr_content)
+            .map_err(|detail| format_corrupt_patch(loc, hunk_hdr_idx, detail))?;
         let hdr_eol = if hdr_eol.is_empty() { "\n" } else { hdr_eol };
         idx += 1;
         let mut actual_old = 0usize;
@@ -1597,20 +1695,28 @@ fn preprocess_section_hunks(
                 body.push(Cow::Borrowed(raw_line));
             } else if body_content.starts_with('\\') {
                 if !saw_body_line {
-                    return Err(
-                        "corrupt patch: unexpected '\\' without preceding hunk line".to_string()
-                    );
+                    return Err(format_corrupt_patch(
+                        loc,
+                        idx,
+                        "corrupt patch: unexpected '\\' without preceding hunk line".to_string(),
+                    ));
                 }
                 body.push(Cow::Borrowed(raw_line));
             } else {
-                return Err(format!(
-                    "corrupt patch: unexpected line in recounted hunk: '{body_content}'"
+                return Err(format_corrupt_patch(
+                    loc,
+                    idx,
+                    format!("corrupt patch: unexpected line in recounted hunk: '{body_content}'"),
                 ));
             }
             idx += 1;
         }
         if actual_old == 0 && actual_new == 0 {
-            return Err("corrupt patch: truncated or empty hunk".to_string());
+            return Err(format_corrupt_patch(
+                loc,
+                hunk_hdr_idx,
+                "corrupt patch: truncated or empty hunk".to_string(),
+            ));
         }
         out.push_str(&format!(
             "@@ -{},{} +{},{} @@{}{}",
@@ -1636,7 +1742,7 @@ fn preprocess_patch_hunks(patch_text: &str, strip: u32, recount: bool) -> Result
     let mut out = String::with_capacity(patch_text.len());
     let mut budget = PatchMemoryBudget::new(MAX_TOTAL_PATCH_DECODED_BYTES);
     for section in split_file_patches(patch_text) {
-        let processed = preprocess_section_hunks(&section, strip, recount, &mut budget)?;
+        let processed = preprocess_section_hunks(&section, strip, recount, &mut budget, None)?;
         out.push_str(&processed);
         if out.len() > MAX_PATCH_BYTES {
             return Err(format!(
@@ -1646,6 +1752,57 @@ fn preprocess_patch_hunks(patch_text: &str, strip: u32, recount: bool) -> Result
         }
     }
     Ok(out)
+}
+
+/// Shared ADR-AP-03 preprocessing pipeline with per-source `<file>:<line>`
+/// tracking for `libra apply` (SAA-09).
+fn preprocess_named_patches_pipeline(
+    inputs: &[NamedPatchInput],
+    strip: u32,
+    recount: bool,
+    whitespace: WhitespaceMode,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let mut budget = PatchMemoryBudget::new(MAX_TOTAL_PATCH_DECODED_BYTES);
+    for input in inputs {
+        if input.text.len() > MAX_PATCH_BYTES {
+            return Err(format!(
+                "patch exceeds the {} MiB limit",
+                MAX_PATCH_BYTES / (1024 * 1024)
+            ));
+        }
+        if input.text.trim().is_empty() {
+            continue;
+        }
+        for (start_line, section) in split_file_patches_with_lines(&input.text) {
+            let loc = PatchSourceLoc {
+                source: &input.source,
+                start_line,
+            };
+            let normalized = normalize_section_quoted_prefixes(&section)?;
+            let processed = preprocess_section_hunks(
+                normalized.as_ref(),
+                strip,
+                recount,
+                &mut budget,
+                Some(loc),
+            )?;
+            out.push_str(&processed);
+            if out.len() > MAX_PATCH_BYTES {
+                return Err(format!(
+                    "patch exceeds the {} MiB limit",
+                    MAX_PATCH_BYTES / (1024 * 1024)
+                ));
+            }
+        }
+    }
+    if out.trim().is_empty() {
+        return Ok(out);
+    }
+    match whitespace {
+        WhitespaceMode::Default => Ok(out),
+        WhitespaceMode::Fix => fix_patch_whitespace(&out, strip),
+    }
 }
 
 /// Shared ADR-AP-03 preprocessing pipeline (stages 1–4):
@@ -1920,7 +2077,11 @@ fn filter_patch_sections(
 /// Render a `--stat` summary for a patch without applying, matching Git's
 /// padded name/count columns and its omission of zero insertion/deletion
 /// clauses in the trailing summary line.
-fn format_apply_stat(patch_text: &str, strip: u32, directory: Option<&str>) -> String {
+fn format_apply_stat(
+    patch_text: &str,
+    strip: u32,
+    directory: Option<&str>,
+) -> Result<String, String> {
     struct Entry {
         target: String,
         insertions: usize,
@@ -1930,9 +2091,7 @@ fn format_apply_stat(patch_text: &str, strip: u32, directory: Option<&str>) -> S
     let mut entries = Vec::new();
     let mut budget = PatchMemoryBudget::new(MAX_TOTAL_PATCH_DECODED_BYTES);
     for section in split_file_patches(patch_text) {
-        let Ok(headers) = parse_section_headers_metadata(&section, strip, &mut budget) else {
-            continue;
-        };
+        let headers = parse_section_headers_metadata(&section, strip, &mut budget)?;
         let target = headers
             .single_target(&section, strip, directory)
             .unwrap_or_else(|_| headers.display_target(directory).unwrap_or_default());
@@ -1945,7 +2104,7 @@ fn format_apply_stat(patch_text: &str, strip: u32, directory: Option<&str>) -> S
         });
     }
     if entries.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let name_width = entries
         .iter()
@@ -2003,18 +2162,20 @@ fn format_apply_stat(patch_text: &str, strip: u32, directory: Option<&str>) -> S
         ));
     }
     out.push_str(&format!(" {}\n", clauses.join(", ")));
-    out
+    Ok(out)
 }
 
 /// Render `--numstat`: `insertions\tdeletions\tpath`, with `-\t-` for binary
 /// sections and the post-image path for renames.
-fn format_apply_numstat(patch_text: &str, strip: u32, directory: Option<&str>) -> String {
+fn format_apply_numstat(
+    patch_text: &str,
+    strip: u32,
+    directory: Option<&str>,
+) -> Result<String, String> {
     let mut out = String::new();
     let mut budget = PatchMemoryBudget::new(MAX_TOTAL_PATCH_DECODED_BYTES);
     for section in split_file_patches(patch_text) {
-        let Ok(headers) = parse_section_headers_metadata(&section, strip, &mut budget) else {
-            continue;
-        };
+        let headers = parse_section_headers_metadata(&section, strip, &mut budget)?;
         let target = headers
             .single_target(&section, strip, directory)
             .unwrap_or_else(|_| headers.display_target(directory).unwrap_or_default());
@@ -2026,21 +2187,74 @@ fn format_apply_numstat(patch_text: &str, strip: u32, directory: Option<&str>) -
             out.push_str(&format!("{ins}\t{del}\t{target}\n"));
         }
     }
-    out
+    Ok(out)
 }
 
-/// Render `--summary`: created and deleted files plus mode changes.
-fn format_apply_summary(patch_text: &str, strip: u32, directory: Option<&str>) -> String {
+/// Format a rename/copy path pair matching `git apply --summary`
+/// (`show_rename_copy` in Git `apply.c`): fold the longest shared directory
+/// prefix into `<prefix>{<old_rest> => <new_rest>}`, or emit `<old> => <new>`
+/// when no common directory prefix exists.
+fn format_rename_copy_path(old: &str, new: &str) -> String {
+    let mut prefix_end = 0usize;
+    let old_bytes = old.as_bytes();
+    let new_bytes = new.as_bytes();
+    let min_len = old_bytes.len().min(new_bytes.len());
+    for i in 0..min_len {
+        if old_bytes[i] != new_bytes[i] {
+            break;
+        }
+        if old_bytes[i] == b'/' {
+            prefix_end = i + 1;
+        }
+    }
+    if prefix_end > 0 {
+        format!(
+            "{}{{{} => {}}}",
+            &old[..prefix_end],
+            &old[prefix_end..],
+            &new[prefix_end..]
+        )
+    } else {
+        format!("{old} => {new}")
+    }
+}
+
+/// Render `--summary`: created, deleted, renamed, copied, and mode-changed files.
+fn format_apply_summary(
+    patch_text: &str,
+    strip: u32,
+    directory: Option<&str>,
+) -> Result<String, String> {
     let mut out = String::new();
     let mut budget = PatchMemoryBudget::new(MAX_TOTAL_PATCH_DECODED_BYTES);
     for section in split_file_patches(patch_text) {
-        let Ok(headers) = parse_section_headers_metadata(&section, strip, &mut budget) else {
-            continue;
-        };
+        let headers = parse_section_headers_metadata(&section, strip, &mut budget)?;
         let target = headers
             .single_target(&section, strip, directory)
             .unwrap_or_else(|_| headers.display_target(directory).unwrap_or_default());
-        if let Some(mode) = headers.new_file_mode {
+        if let (Some(from), Some(to)) = headers.rename_pair(directory) {
+            let pct = headers.similarity_index.unwrap_or(100);
+            out.push_str(&format!(
+                " rename {} ({pct}%)\n",
+                format_rename_copy_path(&from, &to)
+            ));
+            if let (Some(old), Some(new)) = (headers.old_mode, headers.new_mode)
+                && old != new
+            {
+                out.push_str(&format!(" mode change {old:06o} => {new:06o} {to}\n"));
+            }
+        } else if let (Some(from), Some(to)) = headers.copy_pair(directory) {
+            let pct = headers.similarity_index.unwrap_or(100);
+            out.push_str(&format!(
+                " copy {} ({pct}%)\n",
+                format_rename_copy_path(&from, &to)
+            ));
+            if let (Some(old), Some(new)) = (headers.old_mode, headers.new_mode)
+                && old != new
+            {
+                out.push_str(&format!(" mode change {old:06o} => {new:06o} {to}\n"));
+            }
+        } else if let Some(mode) = headers.new_file_mode {
             out.push_str(&format!(" create mode {mode:06o} {target}\n"));
         } else if let Some(mode) = headers.deleted_file_mode {
             out.push_str(&format!(" delete mode {mode:06o} {target}\n"));
@@ -2050,7 +2264,7 @@ fn format_apply_summary(patch_text: &str, strip: u32, directory: Option<&str>) -
             out.push_str(&format!(" mode change {old:06o} => {new:06o} {target}\n"));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Count `+`/`-` body lines in a section (excluding headers).
@@ -4393,37 +4607,71 @@ pub(crate) fn read_regular_file_bounded(
     Ok(bytes)
 }
 
-/// Read the patch from the given files (concatenated) or from stdin, enforcing
-/// non-blocking regular-file checks and the shared size cap.
-fn read_patch(patches: &[String]) -> Result<String, String> {
-    let mut buffer = Vec::new();
-    if patches.is_empty() {
+/// One named patch input source (either a CLI filename or `<stdin>`).
+struct NamedPatchInput {
+    source: String,
+    text: String,
+}
+
+/// Read patches from the given files (retaining each CLI path verbatim, or
+/// `<stdin>` for stdin/`-`), enforcing non-blocking regular-file checks and
+/// the shared cumulative size cap (SAA-09).
+fn read_patches(patches: &[String]) -> Result<Vec<NamedPatchInput>, String> {
+    let mut inputs = Vec::new();
+    let mut total_bytes = 0usize;
+    let read_stdin_bounded = |remaining: usize| -> Result<Vec<u8>, String> {
+        let mut buffer = Vec::new();
         io::stdin()
-            .take(MAX_PATCH_BYTES as u64 + 1)
+            .take(remaining as u64 + 1)
             .read_to_end(&mut buffer)
             .map_err(|err| format!("failed to read patch from stdin: {err}"))?;
+        if buffer.len() > remaining {
+            return Err(format!(
+                "patch exceeds the {} MiB limit",
+                MAX_PATCH_BYTES / (1024 * 1024)
+            ));
+        }
+        Ok(buffer)
+    };
+    if patches.is_empty() {
+        let buffer = read_stdin_bounded(MAX_PATCH_BYTES)?;
+        let text = String::from_utf8(buffer).map_err(|_| "patch is not valid UTF-8".to_string())?;
+        inputs.push(NamedPatchInput {
+            source: "<stdin>".to_string(),
+            text,
+        });
     } else {
         for path in patches {
-            let remaining = MAX_PATCH_BYTES.saturating_sub(buffer.len());
-            let bytes = read_regular_file_bounded(path, remaining).map_err(|err| match err {
-                BoundedFileReadError::Io(detail) | BoundedFileReadError::NotRegularFile(detail) => {
-                    format!("cannot read patch '{path}': {detail}")
-                }
-                BoundedFileReadError::TooLarge => format!(
+            let remaining = MAX_PATCH_BYTES.saturating_sub(total_bytes);
+            let (source, bytes) = if path == "-" {
+                ("<stdin>".to_string(), read_stdin_bounded(remaining)?)
+            } else {
+                let bytes =
+                    read_regular_file_bounded(path, remaining).map_err(|err| match err {
+                        BoundedFileReadError::Io(detail)
+                        | BoundedFileReadError::NotRegularFile(detail) => {
+                            format!("cannot read patch '{path}': {detail}")
+                        }
+                        BoundedFileReadError::TooLarge => format!(
+                            "patch exceeds the {} MiB limit",
+                            MAX_PATCH_BYTES / (1024 * 1024)
+                        ),
+                    })?;
+                (path.clone(), bytes)
+            };
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > MAX_PATCH_BYTES {
+                return Err(format!(
                     "patch exceeds the {} MiB limit",
                     MAX_PATCH_BYTES / (1024 * 1024)
-                ),
-            })?;
-            buffer.extend_from_slice(&bytes);
+                ));
+            }
+            let text =
+                String::from_utf8(bytes).map_err(|_| "patch is not valid UTF-8".to_string())?;
+            inputs.push(NamedPatchInput { source, text });
         }
     }
-    if buffer.len() > MAX_PATCH_BYTES {
-        return Err(format!(
-            "patch exceeds the {} MiB limit",
-            MAX_PATCH_BYTES / (1024 * 1024)
-        ));
-    }
-    String::from_utf8(buffer).map_err(|_| "patch is not valid UTF-8".to_string())
+    Ok(inputs)
 }
 
 /// PD-09 ②: parsed git extended headers of one file section.
@@ -4443,6 +4691,8 @@ pub(crate) struct SectionHeaders {
     rename_to: Option<String>,
     copy_from: Option<String>,
     copy_to: Option<String>,
+    /// Parsed `similarity index <N>%` value (0..=100) for rename/copy summaries.
+    similarity_index: Option<u8>,
     /// True whenever the section carries a `GIT binary patch` header, even
     /// when parsed in metadata-only mode without inflating the payload.
     has_binary: bool,
@@ -4682,7 +4932,7 @@ fn parse_section_headers_with_budget(
     strip: u32,
     budget: &mut PatchMemoryBudget,
 ) -> Result<SectionHeaders, String> {
-    parse_section_headers_inner(section, strip, budget, true)
+    parse_section_headers_inner(section, strip, budget, true, None)
 }
 
 /// Parse one file section's metadata headers without inflating binary payloads,
@@ -4693,7 +4943,7 @@ fn parse_section_headers_metadata(
     strip: u32,
     budget: &mut PatchMemoryBudget,
 ) -> Result<SectionHeaders, String> {
-    parse_section_headers_inner(section, strip, budget, false)
+    parse_section_headers_inner(section, strip, budget, false, None)
 }
 
 /// Parse one file section's git extended headers (`strip` applied to
@@ -4705,10 +4955,14 @@ fn parse_section_headers_inner(
     strip: u32,
     budget: &mut PatchMemoryBudget,
     decode_binary: bool,
+    loc: Option<PatchSourceLoc<'_>>,
 ) -> Result<SectionHeaders, String> {
     let mut headers = SectionHeaders::default();
     let bare_strip = strip.saturating_sub(1);
-    let all_lines: Vec<&str> = section.lines().collect();
+    let all_lines: Vec<&str> = section
+        .split_inclusive('\n')
+        .map(|raw| split_line_eol(raw).0)
+        .collect();
     let mut idx = 0usize;
     while idx < all_lines.len() {
         let line = all_lines[idx];
@@ -4746,10 +5000,16 @@ fn parse_section_headers_inner(
             headers.copy_from = Some(strip_bare_header_path(rest, bare_strip)?);
         } else if let Some(rest) = line.strip_prefix("copy to ") {
             headers.copy_to = Some(strip_bare_header_path(rest, bare_strip)?);
+        } else if let Some(rest) = line.strip_prefix("similarity index ") {
+            if let Some(pct_str) = rest.trim().strip_suffix('%')
+                && let Ok(pct) = pct_str.trim().parse::<u8>()
+                && pct <= 100
+            {
+                headers.similarity_index = Some(pct);
+            }
         } else if line == "GIT binary patch" {
             headers.has_binary = true;
-            let mut rest_iter = all_lines[idx + 1..].iter().copied().peekable();
-            headers.binary = parse_binary_hunk(&mut rest_iter, budget, decode_binary)?;
+            headers.binary = parse_binary_hunk(&all_lines, idx, budget, decode_binary, loc)?;
             break;
         } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
             headers.binary_marker = true;
@@ -4778,8 +5038,7 @@ fn parse_section_headers_inner(
                 headers.index_mode = Some(parsed_mode);
             }
         }
-        // `index`, `similarity index`, `dissimilarity index`, mail noise —
-        // ignored.
+        // `index`, `dissimilarity index`, mail noise — ignored.
         idx += 1;
     }
     if headers.rename_from.is_some() != headers.rename_to.is_some() {
@@ -4868,31 +5127,39 @@ fn parse_git_mode(rest: &str) -> Result<u32, String> {
     }
 }
 
-/// Decode the FORWARD hunk after a `GIT binary patch` line: a
-/// `literal <n>` / `delta <n>` marker followed by base85 lines up to a
-/// blank line. The reverse hunk (used by `apply -R`) is skipped.
-///
-/// Enforces the cumulative `budget` BEFORE decoding or inflating beyond the
-/// remaining allowance. When `decode_payload` is `false`, validates the header
-/// and charges the declared payload size against `budget` without inflating.
-fn parse_binary_hunk<'a, I: Iterator<Item = &'a str>>(
-    lines: &mut std::iter::Peekable<I>,
+/// Decode one binary hunk starting at `marker_idx` (tracking exact 0-based
+/// line indices within the section for `<file>:<line>` diagnostics). Returns
+/// `(decoded_hunk, next_line_idx)`.
+fn parse_single_binary_hunk(
+    all_lines: &[&str],
+    header_idx: usize,
+    marker_idx: usize,
     budget: &mut PatchMemoryBudget,
     decode_payload: bool,
-) -> Result<Option<BinaryHunk>, String> {
-    let marker = lines
-        .next()
-        .ok_or_else(|| "binary patch is missing its literal/delta marker".to_string())?;
-    let (kind, size) = marker
-        .split_once(' ')
-        .ok_or_else(|| format!("malformed binary patch marker '{marker}'"))?;
+    loc: Option<PatchSourceLoc<'_>>,
+) -> Result<(Option<BinaryHunk>, usize), String> {
+    let Some(&marker) = all_lines.get(marker_idx) else {
+        return Err(match loc {
+            Some(loc) => loc.unrecognized_binary_patch(header_idx),
+            None => "binary patch is missing its literal/delta marker".to_string(),
+        });
+    };
+    let Some((kind, size_str)) = marker.split_once(' ') else {
+        return Err(match loc {
+            Some(loc) => loc.unrecognized_binary_patch(header_idx),
+            None => format!("malformed binary patch marker '{marker}'"),
+        });
+    };
     if !matches!(kind, "literal" | "delta") {
-        return Err(format!("unsupported binary patch kind '{kind}'"));
+        return Err(match loc {
+            Some(loc) => loc.unrecognized_binary_patch(header_idx),
+            None => format!("unsupported binary patch kind '{kind}'"),
+        });
     }
-    let size: u64 = size
-        .trim()
-        .parse()
-        .map_err(|_| format!("malformed binary patch size in '{marker}'"))?;
+    let size: u64 = size_str.trim().parse().map_err(|_| match loc {
+        Some(loc) => loc.corrupt_binary_patch(marker_idx, marker),
+        None => format!("malformed binary patch size in '{marker}'"),
+    })?;
     if size > MAX_PATCH_BYTES as u64 {
         return Err(format!(
             "binary patch payload exceeds the {} MiB limit",
@@ -4902,23 +5169,89 @@ fn parse_binary_hunk<'a, I: Iterator<Item = &'a str>>(
     budget.check_decoded_fits(size, "cumulative binary patch payload")?;
     if !decode_payload {
         budget.charge_decoded(size, "cumulative binary patch payload")?;
-        return Ok(None);
+        return Ok((None, marker_idx + 1));
     }
     let mut deflated: Vec<u8> = Vec::new();
-    for line in lines.by_ref() {
+    let mut idx = marker_idx + 1;
+    let mut end_idx = idx;
+    let mut end_line = "";
+    while idx < all_lines.len() {
+        let line = all_lines[idx];
         if line.is_empty() {
+            end_idx = idx;
+            end_line = line;
+            idx += 1;
             break;
         }
-        decode_base85_line(line, &mut deflated)?;
+        decode_base85_line(line, &mut deflated).map_err(|detail| match loc {
+            Some(loc) => loc.corrupt_binary_patch(idx, line),
+            None => detail,
+        })?;
+        end_idx = idx;
+        end_line = line;
+        idx += 1;
     }
     let remaining = budget.remaining_decoded();
-    let data = inflate_bounded(&deflated, size, remaining, budget.limit)?;
+    let data = inflate_bounded(&deflated, size, remaining, budget.limit).map_err(|detail| {
+        if detail.contains("exceeds the") {
+            detail
+        } else {
+            match loc {
+                Some(loc) => loc.corrupt_binary_patch(end_idx, end_line),
+                None => detail,
+            }
+        }
+    })?;
     budget.charge_decoded(data.len() as u64, "cumulative binary patch payload")?;
-    match kind {
-        "literal" => Ok(Some(BinaryHunk::Literal { size, data })),
-        "delta" => Ok(Some(BinaryHunk::Delta { size, data })),
-        other => Err(format!("unsupported binary patch kind '{other}'")),
+    let hunk = match kind {
+        "literal" => BinaryHunk::Literal { size, data },
+        "delta" => BinaryHunk::Delta { size, data },
+        other => return Err(format!("unsupported binary patch kind '{other}'")),
+    };
+    Ok((Some(hunk), idx))
+}
+
+/// Decode the FORWARD hunk after a `GIT binary patch` line: a
+/// `literal <n>` / `delta <n>` marker followed by base85 lines up to a
+/// blank line. When `loc` is provided (`libra apply`), any trailing reverse
+/// binary hunk is also validated for syntax/base85/zlib integrity.
+///
+/// Enforces the cumulative `budget` BEFORE decoding or inflating beyond the
+/// remaining allowance. When `decode_payload` is `false`, validates the header
+/// and charges the declared payload size against `budget` without inflating.
+fn parse_binary_hunk(
+    all_lines: &[&str],
+    git_binary_idx: usize,
+    budget: &mut PatchMemoryBudget,
+    decode_payload: bool,
+    loc: Option<PatchSourceLoc<'_>>,
+) -> Result<Option<BinaryHunk>, String> {
+    let (forward, next_idx) = parse_single_binary_hunk(
+        all_lines,
+        git_binary_idx,
+        git_binary_idx + 1,
+        budget,
+        decode_payload,
+        loc,
+    )?;
+    if decode_payload
+        && loc.is_some()
+        && let Some(&next_line) = all_lines.get(next_idx)
+        && !next_line.is_empty()
+        && next_line != "-- "
+        && (next_line.starts_with("literal ") || next_line.starts_with("delta "))
+    {
+        let mut reverse_budget = PatchMemoryBudget::new(MAX_TOTAL_PATCH_DECODED_BYTES);
+        let _ = parse_single_binary_hunk(
+            all_lines,
+            git_binary_idx,
+            next_idx,
+            &mut reverse_budget,
+            true,
+            loc,
+        )?;
     }
+    Ok(forward)
 }
 
 /// Git's base85 alphabet (`base85.c`).
@@ -4992,6 +5325,9 @@ fn inflate_bounded(
         .map_err(|error| format!("binary patch payload does not inflate: {error}"))?;
     if data.len() as u64 > expected {
         return Err("binary patch payload is larger than declared".into());
+    }
+    if data.len() as u64 != expected {
+        return Err("binary patch payload is smaller than declared".into());
     }
     if data.len() > remaining_budget {
         return Err(format!(
@@ -6298,12 +6634,10 @@ fn normalize_patch_quoted_prefixes(patch_text: &str) -> Result<std::borrow::Cow<
     Ok(std::borrow::Cow::Owned(out))
 }
 
-/// Split a (possibly multi-file) unified diff into per-file sections while
-/// preserving exact line endings (`\r\n` vs `\n`) on every line. Git-style
-/// diffs split on `diff --git `; plain diffs split on a `--- ` line immediately
-/// followed by `+++ ` (so a `--- ...` content-removal line is not mistaken for a
-/// file header).
-fn split_file_patches(patch: &str) -> Vec<String> {
+/// Split a (possibly multi-file) unified diff into per-file sections along with
+/// each section's 1-based starting line number in `patch`, preserving exact
+/// line endings (`\r\n` vs `\n`) on every line (SAA-09).
+fn split_file_patches_with_lines(patch: &str) -> Vec<(usize, String)> {
     let lines: Vec<&str> = patch.split_inclusive('\n').collect();
     let git_style = lines.iter().any(|line| line.starts_with("diff --git "));
 
@@ -6323,15 +6657,27 @@ fn split_file_patches(patch: &str) -> Vec<String> {
     }
 
     if starts.is_empty() {
-        return vec![patch.to_string()];
+        return vec![(1, patch.to_string())];
     }
 
     let mut sections = Vec::with_capacity(starts.len());
     for (i, &start) in starts.iter().enumerate() {
         let end = starts.get(i + 1).copied().unwrap_or(lines.len());
-        sections.push(lines[start..end].concat());
+        sections.push((start + 1, lines[start..end].concat()));
     }
     sections
+}
+
+/// Split a (possibly multi-file) unified diff into per-file sections while
+/// preserving exact line endings (`\r\n` vs `\n`) on every line. Git-style
+/// diffs split on `diff --git `; plain diffs split on a `--- ` line immediately
+/// followed by `+++ ` (so a `--- ...` content-removal line is not mistaken for a
+/// file header).
+fn split_file_patches(patch: &str) -> Vec<String> {
+    split_file_patches_with_lines(patch)
+        .into_iter()
+        .map(|(_, section)| section)
+        .collect()
 }
 
 /// Validate a raw header path (rejecting absolute paths and NUL bytes BEFORE

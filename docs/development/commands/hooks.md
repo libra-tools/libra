@@ -63,7 +63,7 @@ flowchart LR
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 兼容矩阵说明 | 隐藏兼容入口 for AI provider hook configs installed by `libra agent enable`；不支持 `.git/hooks` / `core.hooksPath` Git hooks bridge（D3 拒绝） | 按当前兼容矩阵保留；实现状态变化时同步 `_compatibility.md` 和测试证据。 |
+| 兼容矩阵说明 | `libra hooks` 仍为 AI provider hook 隐藏兼容入口；仓库级 VCS 钩子于 Wave AC `CSN-06` 开放沙箱化 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 级联（见 `_compatibility.md` D3 与 `docs/commands/repository-hooks.md`） | 按当前兼容矩阵保留；实现状态变化时同步 `_compatibility.md` 和测试证据。 |
 
 ## 维护要求
 

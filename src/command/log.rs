@@ -604,11 +604,20 @@ pub struct LogArgs {
     #[clap(long = "no-mailmap")]
     pub no_mailmap: bool,
 
-    /// Do not display the GPG signature of signed commits. Accepted for Git
-    /// parity and is a no-op: Libra's log never displays commit signatures
-    /// inline, so it already matches the default. (Git's opposite
-    /// `--show-signature` is not implemented.)
-    #[clap(long = "no-show-signature")]
+    /// Check the validity of signed commit objects and display the signature
+    /// verification output in each commit header.
+    #[clap(
+        long = "show-signature",
+        overrides_with_all = ["show_signature", "no_show_signature"]
+    )]
+    pub show_signature: bool,
+
+    /// Do not display the signature verification output for signed commits,
+    /// countermanding `--show-signature` and `log.showSignature`.
+    #[clap(
+        long = "no-show-signature",
+        overrides_with_all = ["show_signature", "no_show_signature"]
+    )]
     pub no_show_signature: bool,
 
     /// Pretend as if all the refs in refs/, along with HEAD, are listed on the command line.
@@ -719,6 +728,9 @@ pub struct LogCommitEntry {
     /// Displayed commit notes (ADR-LG-03); omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Signature verification metadata when `--show-signature` (or `log.showSignature`) is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<crate::command::commit::CommitSignatureJson>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1053,6 +1065,63 @@ async fn resolve_notes_display_refs(args: &LogArgs, custom_format: bool) -> CliR
         }
     }
     Ok(refs)
+}
+
+/// Insert a rendered signature verification block (`gpg: ...` / SSH verifier
+/// lines) into a formatted commit header at Git's canonical position for each
+/// `FormatType`.
+pub(crate) fn splice_signature_into_formatted_commit(
+    formatted: String,
+    format_type: &FormatType,
+    decoration_wrapped: &str,
+    sig_block: &str,
+) -> String {
+    if sig_block.is_empty() {
+        return formatted;
+    }
+    match format_type {
+        FormatType::Full
+        | FormatType::Preset(
+            LogPreset::Short | LogPreset::Full | LogPreset::Fuller | LogPreset::Raw,
+        ) => {
+            if let Some(idx) = formatted.find('\n') {
+                let mut out = String::with_capacity(formatted.len() + sig_block.len());
+                out.push_str(&formatted[..=idx]);
+                out.push_str(sig_block);
+                out.push_str(&formatted[idx + 1..]);
+                out
+            } else {
+                format!("{formatted}\n{sig_block}")
+            }
+        }
+        FormatType::Oneline => {
+            let insert_at = if !decoration_wrapped.is_empty() {
+                formatted
+                    .find(decoration_wrapped)
+                    .map(|pos| pos + decoration_wrapped.len())
+                    .and_then(|after_deco| {
+                        formatted[after_deco..]
+                            .find(' ')
+                            .map(|sp| after_deco + sp + 1)
+                    })
+            } else {
+                formatted.find(' ').map(|sp| sp + 1)
+            };
+            if let Some(pos) = insert_at {
+                let mut out = String::with_capacity(formatted.len() + sig_block.len());
+                out.push_str(&formatted[..pos]);
+                out.push_str(sig_block);
+                out.push_str(&formatted[pos..]);
+                out
+            } else {
+                format!("{formatted} {sig_block}")
+            }
+        }
+        FormatType::Custom { .. }
+        | FormatType::Preset(LogPreset::Reference)
+        | FormatType::Silent
+        | FormatType::Separator => format!("{sig_block}{formatted}"),
+    }
 }
 
 /// Render one `Notes:` block. The default ref uses the bare header; another ref
@@ -3583,6 +3652,11 @@ async fn execute_safe_with_diff_formats(
 
     let log_config = resolve_log_config(&args, !output.is_json()).await?;
     let decorate_option = resolve_decorate_option(&args).await?;
+    let show_signature = crate::command::commit::resolve_log_show_signature(
+        args.show_signature,
+        args.no_show_signature,
+    )
+    .await?;
 
     if args.walk_reflogs {
         return execute_walk_reflogs(&args, output, &log_config, &identity_filters).await;
@@ -3781,6 +3855,14 @@ async fn execute_safe_with_diff_formats(
         .await;
     }
 
+    // Capture TTY color auto-detection before opening the pager sink so color
+    // rendering always reflects the original terminal stdout.
+    let color_enabled = match output.color {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => std::io::stdout().is_terminal(),
+    };
+
     let mut pager = LogSink::open(&args, output).await?;
 
     // `--simplify-by-decoration` keeps the decorated commits plus repository
@@ -3848,11 +3930,6 @@ async fn execute_safe_with_diff_formats(
     );
     let load_notes = !notes_refs.is_empty() || format_uses_notes_placeholder;
     let append_notes_block = !notes_refs.is_empty() && !custom_format;
-    let color_enabled = match output.color {
-        ColorChoice::Always => true,
-        ColorChoice::Never => false,
-        ColorChoice::Auto => std::io::stdout().is_terminal(),
-    };
     // Git's medium/short/full/fuller/raw presets separate commit records with
     // a blank line; `oneline`, `reference`, and custom `--format` records are
     // separated by a single newline (ADR-LG-05 item 1).
@@ -4125,6 +4202,15 @@ async fn execute_safe_with_diff_formats(
             notes: &note_text,
         };
         let mut message = formatter.format(&commit, &ctx);
+        if show_signature {
+            let verification = crate::command::commit::verify_commit_signature_detailed(&commit)
+                .await
+                .map_err(|err| CliError::fatal(err.to_string()))?;
+            let sig_block =
+                crate::command::commit::format_signature_verification_block(&verification);
+            message =
+                splice_signature_into_formatted_commit(message, &format_type, &ref_msg, &sig_block);
+        }
         if !(args.null && (name_only || name_status))
             && matches!(
                 format_type,
@@ -4868,6 +4954,11 @@ async fn run_log(
 
     let max_output_number = min(args.number.unwrap_or(usize::MAX), traversed_commits.len());
     let include_total = args.number.is_none();
+    let show_signature = crate::command::commit::resolve_log_show_signature(
+        args.show_signature,
+        args.no_show_signature,
+    )
+    .await?;
     let ref_commits = create_reference_commit_map().await;
     let mut commits = Vec::new();
     let mut total = 0usize;
@@ -4923,6 +5014,17 @@ async fn run_log(
             }
         }
 
+        let signature = if show_signature {
+            let verification = crate::command::commit::verify_commit_signature_detailed(&commit)
+                .await
+                .map_err(|err| CliError::fatal(err.to_string()))?;
+            Some(crate::command::commit::CommitSignatureJson::from(
+                &verification,
+            ))
+        } else {
+            None
+        };
+
         commits.push(LogCommitEntry {
             hash,
             short_hash,
@@ -4947,6 +5049,7 @@ async fn run_log(
             ),
             trailers,
             notes,
+            signature,
             files: files
                 .into_iter()
                 .map(|file| LogFileChange {

@@ -701,17 +701,19 @@ where
     // A pair straddling the boundary therefore stays an add or a delete. The
     // path-rewriting half runs later (`apply_relative_filter`, or skipped for
     // verbatim external output).
-    if let Some(strip) = relative_prefix(args) {
-        files.retain(|file| file.path.starts_with(&strip));
+    let relative_strip = relative_prefix(args);
+    if let Some(strip) = relative_strip.as_deref() {
+        files.retain(|file| file.path.starts_with(strip));
     }
 
-    // `-B`/`--break-rewrites` + `-M`/`--find-renames`: break complete rewrites
-    // into delete+create halves (Git defaults: 50% break, 60% merge, 400-byte
-    // minimum), fold matched delete+add (and broken) pairs into rename/copy
-    // entries, and render surviving broken rewrites above the merge threshold
-    // with `dissimilarity index N%`. Done here (after whitespace/context
-    // selection, before the post-passes) so rename/copy bodies honor `-U<n>`/
-    // `-w`/blank rules and post-passes leave rename/copy/rewrite entries alone.
+    // `-B`/`--break-rewrites` + `-M`/`--find-renames` + `-C`/`--find-copies`:
+    // break complete rewrites into delete+create halves (Git defaults: 50% break,
+    // 60% merge, 400-byte minimum), fold matched delete+add (and broken) pairs
+    // into rename/copy entries, run copy detection when `-C`/`-C -C` is active,
+    // and render surviving broken rewrites above the merge threshold with
+    // `dissimilarity index N%`. Done here (after whitespace/context selection,
+    // before the post-passes) so rename/copy bodies honor `-U<n>`/`-w`/blank
+    // rules and post-passes leave rename/copy/rewrite entries alone.
     let break_rewrites = args.break_rewrites.is_some();
     if break_rewrites || config.rename_threshold.is_some() {
         // `--check` scans added lines for whitespace errors and ignores the
@@ -723,8 +725,11 @@ where
             &first_modes,
             &second_modes,
             &ext_worktree_entries,
+            &pathspecs,
+            relative_strip.as_deref(),
             break_rewrites,
             config.rename_threshold,
+            config.copy_mode,
             config.rename_limit,
             config.rename_comparison_budget,
             regen_context,
@@ -735,7 +740,15 @@ where
             inter_hunk_context,
             diff_algorithm,
         )?;
-        if rename_skips.inexact_skipped_by_limit {
+        if let Some(needed) = rename_skips.copy_skipped_by_limit {
+            crate::utils::error::emit_legacy_stderr(format!(
+                "warning: exhaustive rename detection was skipped due to too many files.\nwarning: you may want to set your diff.renameLimit variable to at least {needed} and retry the command.",
+            ));
+        } else if let Some(needed) = rename_skips.copy_degraded_to_modified {
+            crate::utils::error::emit_legacy_stderr(format!(
+                "warning: only found copies from modified paths due to too many files.\nwarning: you may want to set your diff.renameLimit variable to at least {needed} and retry the command.",
+            ));
+        } else if rename_skips.inexact_skipped_by_limit {
             crate::utils::error::emit_legacy_stderr(format!(
                 "warning: skipped inexact rename detection because more than {} sources or destinations changed (diff.renameLimit); exact and unique-basename renames were still detected",
                 config.rename_limit,
@@ -1321,19 +1334,38 @@ pub(crate) fn apply_mode_metadata_to_patch(file: &mut DiffFileStat) {
         (Some(old), Some(new)) if old != new => Some((old, new)),
         _ => None,
     };
+    let old_path = file.rename_from.as_deref().unwrap_or(&file.path);
+    let expected_git_header = format!("diff --git a/{old_path} b/{}\n", file.path);
+    let (git_header_prefix, remainder) =
+        if let Some(rest) = file.raw_diff.strip_prefix(&expected_git_header) {
+            (Some(expected_git_header.as_str()), rest)
+        } else {
+            (None, file.raw_diff.as_str())
+        };
     let mut output = String::with_capacity(file.raw_diff.len() + 48);
+    let mut emitted_mode_change = false;
+    if let Some(header) = git_header_prefix {
+        output.push_str(header);
+        if let Some((old, new)) = mode_change {
+            let _ = writeln!(output, "old mode {old:06o}");
+            let _ = writeln!(output, "new mode {new:06o}");
+            emitted_mode_change = true;
+        }
+    }
     let mut in_hunk = false;
-    for (index, segment) in file.raw_diff.split_inclusive('\n').enumerate() {
+    for (index, segment) in remainder.split_inclusive('\n').enumerate() {
         let (line, nl) = match segment.strip_suffix('\n') {
             Some(l) => (l, "\n"),
             None => (segment, ""),
         };
-        if index == 1
+        if !emitted_mode_change
+            && index == 1
             && !in_hunk
             && let Some((old, new)) = mode_change
         {
             let _ = writeln!(output, "old mode {old:06o}");
             let _ = writeln!(output, "new mode {new:06o}");
+            emitted_mode_change = true;
         }
         if !in_hunk {
             if line.starts_with("@@") {
@@ -1770,8 +1802,11 @@ pub(crate) fn apply_break_and_rename_detection(
     first_modes: &HashMap<PathBuf, u32>,
     second_modes: &HashMap<PathBuf, u32>,
     worktree_entries: &WorktreeContents,
+    pathspecs: &PathspecSet,
+    relative_strip: Option<&str>,
     break_rewrites: bool,
     rename_threshold: Option<u32>,
+    copy_mode: options::CopyDetectMode,
     rename_limit: usize,
     comparison_budget: Option<u64>,
     context: usize,
@@ -1784,7 +1819,7 @@ pub(crate) fn apply_break_and_rename_detection(
 ) -> Result<RenameDetectionSkips, DiffError> {
     if !break_rewrites {
         if let Some(threshold) = rename_threshold {
-            return apply_rename_detection(
+            let mut skips = apply_rename_detection(
                 files,
                 first_map,
                 second_map,
@@ -1801,7 +1836,32 @@ pub(crate) fn apply_break_and_rename_detection(
                 function_context,
                 inter_hunk_context,
                 diff_algorithm,
-            );
+            )?;
+            if copy_mode != options::CopyDetectMode::None {
+                apply_copy_detection(
+                    files,
+                    first_map,
+                    second_map,
+                    first_modes,
+                    second_modes,
+                    worktree_entries,
+                    pathspecs,
+                    relative_strip,
+                    copy_mode,
+                    threshold,
+                    rename_limit,
+                    comparison_budget,
+                    context,
+                    ws_normalize,
+                    ignore_blank,
+                    ignore_regexes,
+                    function_context,
+                    inter_hunk_context,
+                    diff_algorithm,
+                    &mut skips,
+                )?;
+            }
+            return Ok(skips);
         }
         return Ok(RenameDetectionSkips::default());
     }
@@ -2006,6 +2066,8 @@ pub(crate) fn apply_break_and_rename_detection(
             skips = RenameDetectionSkips {
                 inexact_skipped_by_limit: outcome.stats.skipped_by_limit,
                 inexact_discarded_by_budget: outcome.stats.exhaustive_discarded,
+                copy_degraded_to_modified: None,
+                copy_skipped_by_limit: None,
             };
 
             let mut pairs: Vec<(usize, usize, u32)> = Vec::new();
@@ -2100,7 +2162,515 @@ pub(crate) fn apply_break_and_rename_detection(
         *files = rebuilt;
     }
 
+    if copy_mode != options::CopyDetectMode::None
+        && let Some(threshold) = rename_threshold
+    {
+        apply_copy_detection(
+            files,
+            first_map,
+            second_map,
+            first_modes,
+            second_modes,
+            worktree_entries,
+            pathspecs,
+            relative_strip,
+            copy_mode,
+            threshold,
+            rename_limit,
+            comparison_budget,
+            context,
+            ws_normalize,
+            ignore_blank,
+            ignore_regexes,
+            function_context,
+            inter_hunk_context,
+            diff_algorithm,
+            &mut skips,
+        )?;
+    }
+
     Ok(skips)
+}
+
+fn isqrt_ceil(n: u128) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let root = n.isqrt();
+    let ceiled = if root * root < n { root + 1 } else { root };
+    usize::try_from(ceiled).unwrap_or(usize::MAX)
+}
+
+/// Per-blob byte limit for inexact copy similarity scoring (`-C` / `-C -C`).
+/// Exact-OID copies in Stage 1 never read blob contents and are unaffected.
+const COPY_DETECT_MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Aggregate byte limit read across all blobs during a single inexact copy
+/// scoring pass so large trees cannot exhaust process memory.
+const COPY_DETECT_MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum distinct blob objects read during a single inexact copy scoring pass.
+const COPY_DETECT_MAX_OBJECTS: u32 = 4096;
+
+/// Bounded content budget for inexact copy scoring (`DFP-09` / Codex P2).
+///
+/// Tracks per-blob size, aggregate bytes read, and object count across both
+/// object-store reads and worktree/preview reads, without retaining raw blob
+/// bytes in a long-lived cache.
+struct CopyDetectReadBudget {
+    max_blob_bytes: u64,
+    max_total_bytes: u64,
+    max_objects: u32,
+    bytes_read: u64,
+    objects_read: u32,
+    objects: rename_detect::ObjectReadBudget,
+    rejected_hashes: HashSet<ObjectHash>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PreviewReadDisposition {
+    Content(Vec<u8>),
+    Rejected,
+    NotCached,
+}
+
+impl CopyDetectReadBudget {
+    fn new(max_blob_bytes: u64, max_total_bytes: u64, max_objects: u32) -> Self {
+        Self {
+            max_blob_bytes,
+            max_total_bytes,
+            max_objects,
+            bytes_read: 0,
+            objects_read: 0,
+            objects: rename_detect::ObjectReadBudget::new(
+                max_blob_bytes,
+                max_total_bytes,
+                max_objects,
+                rename_detect::OBJECT_READ_DEADLINE,
+            ),
+            rejected_hashes: HashSet::new(),
+        }
+    }
+
+    fn try_reserve(&mut self, byte_len: u64) -> bool {
+        if byte_len > self.max_blob_bytes {
+            return false;
+        }
+        let Some(next_objects) = self.objects_read.checked_add(1) else {
+            return false;
+        };
+        if next_objects > self.max_objects {
+            return false;
+        }
+        let Some(next_bytes) = self.bytes_read.checked_add(byte_len) else {
+            return false;
+        };
+        if next_bytes > self.max_total_bytes {
+            return false;
+        }
+        self.objects_read = next_objects;
+        self.bytes_read = next_bytes;
+        self.objects.charge_external(byte_len, 1);
+        true
+    }
+
+    fn charge_rejected(&mut self, hash: ObjectHash, consumed: u64) {
+        self.bytes_read = self.bytes_read.saturating_add(consumed);
+        self.objects_read = self.objects_read.saturating_add(1);
+        self.objects.charge_external(consumed, 1);
+        self.rejected_hashes.insert(hash);
+    }
+
+    fn handle_preview_read(
+        &mut self,
+        hash: ObjectHash,
+        result: std::io::Result<Option<preview_object::BoundedPreviewRead>>,
+    ) -> PreviewReadDisposition {
+        match result {
+            Ok(Some(preview_object::BoundedPreviewRead::Content(content))) => {
+                let len = content.len() as u64;
+                if !self.try_reserve(len) {
+                    self.charge_rejected(hash, len);
+                    return PreviewReadDisposition::Rejected;
+                }
+                PreviewReadDisposition::Content(content)
+            }
+            Ok(Some(
+                preview_object::BoundedPreviewRead::ExceededBudget { consumed }
+                | preview_object::BoundedPreviewRead::ReadFailed { consumed },
+            )) => {
+                self.charge_rejected(hash, consumed);
+                PreviewReadDisposition::Rejected
+            }
+            Err(_) => {
+                self.charge_rejected(hash, 0);
+                PreviewReadDisposition::Rejected
+            }
+            Ok(None) => PreviewReadDisposition::NotCached,
+        }
+    }
+
+    fn sync_counters_from_objects(&mut self) {
+        let (rem_bytes, rem_objects) = self.objects.remaining();
+        self.bytes_read = self.max_total_bytes.saturating_sub(rem_bytes);
+        self.objects_read = self.max_objects.saturating_sub(rem_objects);
+    }
+
+    fn load_for_scoring(
+        &mut self,
+        pb: &Path,
+        map: &HashMap<PathBuf, ObjectHash>,
+        worktree_entries: &WorktreeContents,
+    ) -> Result<Option<Vec<u8>>, DiffError> {
+        let Some(hash) = map.get(pb) else {
+            return Ok(None);
+        };
+        if self.rejected_hashes.contains(hash)
+            || self.objects_read >= self.max_objects
+            || self.bytes_read >= self.max_total_bytes
+        {
+            return Ok(None);
+        }
+        let allowed_bytes = self
+            .max_blob_bytes
+            .min(self.max_total_bytes.saturating_sub(self.bytes_read));
+        if worktree_entries.get(pb) == Some(hash) {
+            match worktree_entries.read_bounded(pb, hash, allowed_bytes)? {
+                crate::utils::worktree_conversion::BoundedCleanBlobRead::Content {
+                    bytes,
+                    consumed,
+                } => {
+                    let cost = consumed.max(bytes.len() as u64);
+                    if !self.try_reserve(cost) {
+                        self.charge_rejected(*hash, cost);
+                        return Ok(None);
+                    }
+                    return Ok(Some(bytes));
+                }
+                crate::utils::worktree_conversion::BoundedCleanBlobRead::ExceededBudget {
+                    consumed,
+                } => {
+                    self.charge_rejected(*hash, consumed);
+                    return Ok(None);
+                }
+            }
+        }
+        match self.handle_preview_read(*hash, preview_object::read_bounded(hash, allowed_bytes)) {
+            PreviewReadDisposition::Content(content) => return Ok(Some(content)),
+            PreviewReadDisposition::Rejected => return Ok(None),
+            PreviewReadDisposition::NotCached => {}
+        }
+        // `self.objects` shares the exact remaining aggregate byte and object
+        // allowance via `charge_external`, so `read_blob_tracked` pre-bounds
+        // the worker read by `per_object_cap.min(remaining_total)` before any
+        // bytes are loaded. Evict raw content immediately after copying so the
+        // worker cache never retains blob payloads across scoring pairs.
+        match self.objects.read_blob_tracked(hash) {
+            (rename_detect::ContentOutcome::Content(bytes), _) => {
+                let owned = (*bytes).clone();
+                self.objects.evict_content(hash);
+                self.sync_counters_from_objects();
+                Ok(Some(owned))
+            }
+            (rename_detect::ContentOutcome::Skipped(_), _) => {
+                self.sync_counters_from_objects();
+                self.rejected_hashes.insert(*hash);
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Detect copies (`-C` / `-C -C` / `--find-copies-harder` / `diff.renames=copies`)
+/// among remaining `added` entries against modified/deleted sources (`-C`) or all
+/// old-tree sources (`-C -C`), honoring `-l` / `diff.renameLimit` with Git's
+/// exact-first + degradation-to-modified fallback (`DFP-09` / `DFP-12`).
+#[allow(clippy::too_many_arguments)]
+fn apply_copy_detection(
+    files: &mut [DiffFileStat],
+    first_map: &HashMap<PathBuf, ObjectHash>,
+    second_map: &HashMap<PathBuf, ObjectHash>,
+    first_modes: &HashMap<PathBuf, u32>,
+    second_modes: &HashMap<PathBuf, u32>,
+    worktree_entries: &WorktreeContents,
+    pathspecs: &PathspecSet,
+    relative_strip: Option<&str>,
+    copy_mode: options::CopyDetectMode,
+    threshold: u32,
+    rename_limit: usize,
+    comparison_budget: Option<u64>,
+    context: usize,
+    ws_normalize: Option<fn(&str) -> String>,
+    ignore_blank: bool,
+    ignore_regexes: &[regex::Regex],
+    function_context: bool,
+    inter_hunk_context: usize,
+    diff_algorithm: &DiffAlgorithm,
+    skips: &mut RenameDetectionSkips,
+) -> Result<(), DiffError> {
+    let added_indices: Vec<usize> = (0..files.len())
+        .filter(|&i| files[i].status == "added" && !files[i].is_unmerged())
+        .collect();
+    if added_indices.is_empty() {
+        return Ok(());
+    }
+
+    // Tier 1: modified, deleted, and renamed-from paths already in the diff
+    // (used by both `-C` and `-C -C`).
+    let mut cheap_set: HashSet<PathBuf> = HashSet::new();
+    for file in files.iter() {
+        if file.is_unmerged() {
+            continue;
+        }
+        match file.status.as_str() {
+            "modified" | "deleted" => {
+                let pb = PathBuf::from(&file.path);
+                if first_map.contains_key(&pb) {
+                    cheap_set.insert(pb);
+                }
+            }
+            "renamed" => {
+                if let Some(from) = &file.rename_from {
+                    let pb = PathBuf::from(from);
+                    if first_map.contains_key(&pb) {
+                        cheap_set.insert(pb);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut cheap_sources: Vec<PathBuf> = cheap_set.iter().cloned().collect();
+    cheap_sources.sort();
+
+    // Tier 2 (`-C -C` / `--find-copies-harder`): also include all unmodified
+    // old-tree paths within the active pathspec and `--relative` prefix.
+    let mut all_sources = cheap_sources.clone();
+    if copy_mode == options::CopyDetectMode::AllSources {
+        for path in first_map.keys() {
+            if cheap_set.contains(path) {
+                continue;
+            }
+            let path_str = path.to_string_lossy();
+            if let Some(strip) = relative_strip
+                && !path_str.starts_with(strip)
+            {
+                continue;
+            }
+            if !pathspecs.is_empty() && !pathspecs.matches_path(path) {
+                continue;
+            }
+            all_sources.push(path.clone());
+        }
+        all_sources.sort();
+    }
+    if all_sources.is_empty() {
+        return Ok(());
+    }
+
+    // Stage 1: Exact OID copy detection (always runs, never gated by `-l`).
+    type CopyBucketKey = (ObjectHash, rename_detect::BlobKind, Option<u32>);
+    let bucket_key_for = |pb: &Path,
+                          map: &HashMap<PathBuf, ObjectHash>,
+                          modes: &HashMap<PathBuf, u32>|
+     -> Option<CopyBucketKey> {
+        let oid = *map.get(pb)?;
+        let mode = modes.get(pb).copied().unwrap_or(0o100644);
+        let kind = rename_detect::BlobKind::from_mode(mode);
+        let mode_key = (kind == rename_detect::BlobKind::Gitlink).then_some(mode);
+        Some((oid, kind, mode_key))
+    };
+
+    let mut exact_buckets: HashMap<CopyBucketKey, Vec<&PathBuf>> = HashMap::new();
+    for src_pb in &all_sources {
+        if let Some(key) = bucket_key_for(src_pb, first_map, first_modes) {
+            exact_buckets.entry(key).or_default().push(src_pb);
+        }
+    }
+
+    let mut matched_copies: Vec<(PathBuf, usize, u32)> = Vec::new();
+    let mut inexact_dests: Vec<usize> = Vec::new();
+    for &dst_idx in &added_indices {
+        let dst_pb = PathBuf::from(&files[dst_idx].path);
+        let picked = bucket_key_for(&dst_pb, second_map, second_modes)
+            .and_then(|key| exact_buckets.get(&key))
+            .and_then(|candidates| {
+                // Prefer same basename, then earliest path (candidates are sorted).
+                candidates
+                    .iter()
+                    .find(|src| src.file_name() == dst_pb.file_name())
+                    .or_else(|| candidates.first())
+                    .copied()
+            });
+        if let Some(src_pb) = picked {
+            matched_copies.push((src_pb.clone(), dst_idx, rename_detect::EXACT_SCORE));
+        } else {
+            inexact_dests.push(dst_idx);
+        }
+    }
+
+    // Bounded reader for inexact copy scoring: enforces finite per-blob,
+    // aggregate-byte, and object-count limits without retaining raw blobs in a
+    // cache (each blob is hashed into a compact SpanhashEntry and dropped).
+    let mut scoring_budget = CopyDetectReadBudget::new(
+        COPY_DETECT_MAX_BLOB_BYTES,
+        COPY_DETECT_MAX_TOTAL_BYTES,
+        COPY_DETECT_MAX_OBJECTS,
+    );
+
+    // Stage 2 & 3: Inexact copy detection gated by `-l` / `diff.renameLimit`.
+    if threshold < rename_detect::EXACT_SCORE && !inexact_dests.is_empty() {
+        let num_dst = inexact_dests.len() as u128;
+        let num_all_src = all_sources.len() as u128;
+        let num_cheap_src = cheap_sources.len() as u128;
+        let limit = rename_limit as u128;
+        let limit_sq = limit.saturating_mul(limit);
+
+        let active_sources: &[PathBuf] =
+            if limit > 0 && num_all_src.saturating_mul(num_dst) > limit_sq {
+                let needed = isqrt_ceil(num_all_src.saturating_mul(num_dst));
+                if copy_mode == options::CopyDetectMode::AllSources
+                    && num_cheap_src.saturating_mul(num_dst) <= limit_sq
+                {
+                    skips.copy_degraded_to_modified = Some(needed);
+                    &cheap_sources
+                } else {
+                    skips.copy_skipped_by_limit = Some(needed);
+                    &[]
+                }
+            } else {
+                &all_sources
+            };
+
+        if !active_sources.is_empty() {
+            let empty_oid = Blob::from_content_bytes(Vec::new()).id;
+            let is_inexact_regular = |pb: &Path,
+                                      map: &HashMap<PathBuf, ObjectHash>,
+                                      modes: &HashMap<PathBuf, u32>|
+             -> bool {
+                let Some(oid) = map.get(pb) else {
+                    return false;
+                };
+                if *oid == empty_oid {
+                    return false;
+                }
+                let mode = modes.get(pb).copied().unwrap_or(0o100644);
+                rename_detect::BlobKind::from_mode(mode) == rename_detect::BlobKind::Regular
+            };
+
+            let mut src_hashes: HashMap<PathBuf, Option<rename_detect::SpanhashEntry>> =
+                HashMap::new();
+            let mut comparisons = 0u64;
+            let mut budget_exhausted = false;
+            let mut inexact_matches: Vec<(PathBuf, usize, u32)> = Vec::new();
+
+            'dests: for &dst_idx in &inexact_dests {
+                let dst_pb = PathBuf::from(&files[dst_idx].path);
+                if !is_inexact_regular(&dst_pb, second_map, second_modes) {
+                    continue;
+                }
+                let Some(dst_bytes) =
+                    scoring_budget.load_for_scoring(&dst_pb, second_map, worktree_entries)?
+                else {
+                    continue;
+                };
+                let dst_entry = rename_detect::spanhash_entry(&dst_bytes);
+                drop(dst_bytes);
+                let mut best: Option<(u32, bool, &PathBuf)> = None;
+
+                for src_pb in active_sources {
+                    if !is_inexact_regular(src_pb, first_map, first_modes) {
+                        continue;
+                    }
+                    if let Some(budget) = comparison_budget
+                        && comparisons >= budget
+                    {
+                        budget_exhausted = true;
+                        break 'dests;
+                    }
+                    comparisons += 1;
+                    if !src_hashes.contains_key(src_pb) {
+                        let entry = scoring_budget
+                            .load_for_scoring(src_pb, first_map, worktree_entries)?
+                            .map(|bytes| rename_detect::spanhash_entry(&bytes));
+                        src_hashes.insert(src_pb.clone(), entry);
+                    }
+                    let Some(Some(src_entry)) = src_hashes.get(src_pb) else {
+                        continue;
+                    };
+                    let score = rename_detect::similarity_from_entries(src_entry, &dst_entry);
+                    if score < threshold {
+                        continue;
+                    }
+                    let same_basename = src_pb.file_name() == dst_pb.file_name();
+                    let better = match best {
+                        None => true,
+                        Some((best_score, best_same, best_src)) => {
+                            score > best_score
+                                || (score == best_score
+                                    && (same_basename && !best_same
+                                        || (same_basename == best_same && src_pb < best_src)))
+                        }
+                    };
+                    if better {
+                        best = Some((score, same_basename, src_pb));
+                    }
+                }
+                if let Some((best_score, _, best_src)) = best {
+                    inexact_matches.push((best_src.clone(), dst_idx, best_score));
+                }
+            }
+
+            if budget_exhausted {
+                skips.inexact_discarded_by_budget = true;
+            } else {
+                matched_copies.extend(inexact_matches);
+            }
+        }
+    }
+
+    // Final patch rendering loads only one matched `(src, dst)` pair at a time
+    // and drops both buffers immediately (zero cross-pair cache retention).
+    let load_matched_pair_blob =
+        |pb: &Path, map: &HashMap<PathBuf, ObjectHash>| -> Result<Vec<u8>, DiffError> {
+            let Some(hash) = map.get(pb) else {
+                return Ok(Vec::new());
+            };
+            if worktree_entries.get(pb) == Some(hash) {
+                worktree_entries.read(pb, hash)
+            } else if let Ok(Some(content)) = preview_object::read(hash) {
+                Ok(content)
+            } else {
+                load_repo_blob_content(hash)
+            }
+        };
+
+    for (src_pb, dst_idx, score) in matched_copies {
+        let old_path = src_pb.to_string_lossy().into_owned();
+        let new_path = files[dst_idx].path.clone();
+        let percent = score / 600;
+        let old_content = load_matched_pair_blob(&src_pb, first_map)?;
+        let new_content = load_matched_pair_blob(&PathBuf::from(&new_path), second_map)?;
+        files[dst_idx] = build_rename_or_copy_entry(
+            &old_path,
+            &new_path,
+            percent,
+            true,
+            first_map.get(&src_pb),
+            second_map.get(&PathBuf::from(&new_path)),
+            &old_content,
+            &new_content,
+            context,
+            ws_normalize,
+            ignore_blank,
+            ignore_regexes,
+            function_context,
+            inter_hunk_context,
+            diff_algorithm,
+        );
+    }
+
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2355,6 +2925,8 @@ pub(crate) fn apply_rename_detection(
     let skips = RenameDetectionSkips {
         inexact_skipped_by_limit: inexact_skipped,
         inexact_discarded_by_budget: budget_discarded,
+        copy_degraded_to_modified: None,
+        copy_skipped_by_limit: None,
     };
     if pairs.is_empty() {
         return Ok(skips);
@@ -3652,4 +4224,76 @@ pub(crate) async fn run_diff_bounded(
         external_diff_applied: false,
         binary_patch: false,
     })
+}
+
+#[cfg(test)]
+mod copy_budget_tests {
+    use super::*;
+
+    #[test]
+    fn copy_detect_read_budget_enforces_per_blob_total_and_object_caps() {
+        let mut budget = CopyDetectReadBudget::new(1024, 2048, 3);
+        // Oversized single blob rejected without consuming budget.
+        assert!(!budget.try_reserve(1025));
+        assert_eq!(budget.bytes_read, 0);
+        assert_eq!(budget.objects_read, 0);
+
+        // Normal reads advance both outer counters and the shared ObjectReadBudget
+        // remaining allowance so object-store reads are pre-bounded.
+        assert!(budget.try_reserve(1000));
+        assert_eq!(budget.objects.remaining(), (1048, 2));
+        assert!(budget.try_reserve(1000));
+        assert_eq!(budget.objects.remaining(), (48, 1));
+        assert!(!budget.try_reserve(100)); // 2100 > 2048
+        assert!(budget.try_reserve(48)); // exact total cap (2048) + 3rd object
+        assert_eq!(budget.objects.remaining(), (0, 0));
+        assert!(!budget.try_reserve(0)); // 4th object exceeds max_objects=3
+        assert_eq!(budget.bytes_read, 2048);
+        assert_eq!(budget.objects_read, 3);
+    }
+
+    #[test]
+    fn copy_detect_preview_partial_read_error_charges_budget_and_blocks_fallback() {
+        let mut budget = CopyDetectReadBudget::new(1024, 2048, 3);
+        let hash = ObjectHash::from_type_and_data(ObjectType::Blob, b"partial-preview");
+
+        // Mid-stream preview I/O failure must reject without falling back to the
+        // object store, charge the consumed bytes against both outer and shared
+        // object-store budgets, and memoize the rejected hash.
+        let disp = budget.handle_preview_read(
+            hash,
+            Ok(Some(preview_object::BoundedPreviewRead::ReadFailed {
+                consumed: 512,
+            })),
+        );
+        assert_eq!(disp, PreviewReadDisposition::Rejected);
+        assert_eq!(budget.bytes_read, 512);
+        assert_eq!(budget.objects_read, 1);
+        assert_eq!(budget.objects.remaining(), (1536, 2));
+        assert!(budget.rejected_hashes.contains(&hash));
+
+        // Open/metadata failure before reading must also reject without fallback
+        // and still spend one object slot on both outer and shared budgets.
+        let hash2 = ObjectHash::from_type_and_data(ObjectType::Blob, b"open-err-preview");
+        let disp2 = budget.handle_preview_read(
+            hash2,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "permission denied",
+            )),
+        );
+        assert_eq!(disp2, PreviewReadDisposition::Rejected);
+        assert!(budget.rejected_hashes.contains(&hash2));
+        assert_eq!(budget.bytes_read, 512);
+        assert_eq!(budget.objects_read, 2);
+        assert_eq!(budget.objects.remaining(), (1536, 1));
+
+        // Absent preview entry (`Ok(None)`) is the ONLY case that allows fallback.
+        let hash3 = ObjectHash::from_type_and_data(ObjectType::Blob, b"not-cached");
+        assert_eq!(
+            budget.handle_preview_read(hash3, Ok(None)),
+            PreviewReadDisposition::NotCached
+        );
+        assert!(!budget.rejected_hashes.contains(&hash3));
+    }
 }

@@ -4238,3 +4238,225 @@ fn restore_pinned_descriptor_publication_handles_all_modes_and_refuses_symlink_a
         "restore must never write through symlink ancestor into outside directory"
     );
 }
+
+/// CSR2-15 (#1037 / TC-2624 / `t/t2072-restore-pathspec-file.sh#11`): verify
+/// every `--pathspec-from-file` error condition directly against Git 2.56.0:
+/// - `--pathspec-from-file=<f> <arg>` and `--pathspec-from-file=<f> -- <arg>`
+/// - `--pathspec-file-nul` alone and with positional `<arg>` (no `--pathspec-from-file`)
+/// - `--pathspec-from-file=<f> --patch`
+/// - 0-byte empty file and 0-byte stdin `-`
+/// - empty line (`\n`), empty NUL entry (`\0`), quoted empty (`""\n`),
+///   and mid-file empty newline/NUL entries
+#[test]
+fn restore_pathspec_from_file_error_conditions_tc2624() {
+    let root = tempdir().expect("csr2-15 root tempdir");
+    let lp = root.path().join("libra");
+    let gp = root.path().join("git");
+    let aux = root.path().join("aux");
+    for d in [&lp, &gp, &aux] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+
+    init_repo_via_cli(&lp);
+    configure_identity_via_cli(&lp);
+    std::fs::write(lp.join("fileA"), "baseA\n").expect("write l fileA");
+    std::fs::write(lp.join("fileB"), "baseB\n").expect("write l fileB");
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "l add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &lp),
+        "l commit",
+    );
+    std::fs::write(lp.join("fileA"), "dirtyA\n").expect("dirty l fileA");
+    std::fs::write(lp.join("fileB"), "dirtyB\n").expect("dirty l fileB");
+    let l_index_before = std::fs::read(lp.join(".libra/index")).expect("read l index");
+
+    let run_git = |args: &[&str], stdin: &[u8]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args)
+            .current_dir(&gp)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn git");
+        if let Some(mut sin) = child.stdin.take() {
+            use std::io::Write;
+            sin.write_all(stdin).expect("write git stdin");
+        }
+        child.wait_with_output().expect("wait git")
+    };
+    assert!(run_git(&["init", "-b", "main"], b"").status.success());
+    assert!(run_git(&["config", "user.name", "T"], b"").status.success());
+    assert!(
+        run_git(&["config", "user.email", "t@e"], b"")
+            .status
+            .success()
+    );
+    std::fs::write(gp.join("fileA"), "baseA\n").expect("write g fileA");
+    std::fs::write(gp.join("fileB"), "baseB\n").expect("write g fileB");
+    assert!(run_git(&["add", "."], b"").status.success());
+    assert!(
+        run_git(&["commit", "-q", "-m", "base"], b"")
+            .status
+            .success()
+    );
+    std::fs::write(gp.join("fileA"), "dirtyA\n").expect("dirty g fileA");
+    std::fs::write(gp.join("fileB"), "dirtyB\n").expect("dirty g fileB");
+
+    let list_file = aux.join("list.txt");
+    let empty_file = aux.join("empty.txt");
+    let newline_file = aux.join("newline.txt");
+    let nul_file = aux.join("nul.bin");
+    let quoted_empty = aux.join("quoted_empty.txt");
+    let mid_empty = aux.join("mid_empty.txt");
+    let mid_nul = aux.join("mid_nul.bin");
+    std::fs::write(&list_file, "fileA\n").expect("write list");
+    std::fs::write(&empty_file, b"").expect("write empty");
+    std::fs::write(&newline_file, b"\n").expect("write newline");
+    std::fs::write(&nul_file, b"\0").expect("write nul");
+    std::fs::write(&quoted_empty, b"\"\"\n").expect("write quoted_empty");
+    std::fs::write(&mid_empty, b"fileA\n\nfileB\n").expect("write mid_empty");
+    std::fs::write(&mid_nul, b"fileA\0\0fileB\0").expect("write mid_nul");
+
+    let flag = |p: &std::path::Path| format!("--pathspec-from-file={}", p.display());
+    let assert_untouched = |label: &str| {
+        assert_eq!(
+            std::fs::read_to_string(lp.join("fileA")).expect("read fileA"),
+            "dirtyA\n",
+            "{label}: fileA must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(lp.join("fileB")).expect("read fileB"),
+            "dirtyB\n",
+            "{label}: fileB must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read(lp.join(".libra/index")).expect("read index"),
+            l_index_before,
+            "{label}: index must remain untouched"
+        );
+    };
+
+    // AC1: `--pathspec-from-file` + positional pathspec (without and with `--`) -> exit 129.
+    let list_flag = flag(&list_file);
+    for (label, args) in [
+        (
+            "from-file + positional",
+            vec!["restore", &list_flag, "fileA"],
+        ),
+        (
+            "from-file + -- positional",
+            vec!["restore", &list_flag, "--", "fileA"],
+        ),
+    ] {
+        let g = run_git(&args, b"");
+        assert!(!g.status.success(), "git {label} must fail");
+        let l = run_libra_command(&args, &lp);
+        assert_eq!(l.status.code(), Some(129), "{label} expected exit 129");
+        let stderr = String::from_utf8_lossy(&l.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            stderr
+                .contains("'--pathspec-from-file' and pathspec arguments cannot be used together"),
+            "{label}: {stderr}"
+        );
+        assert_untouched(label);
+    }
+
+    // AC2: `--pathspec-file-nul` without `--pathspec-from-file` (alone and with pathspec) -> exit 129.
+    for (label, args) in [
+        ("file-nul alone", vec!["restore", "--pathspec-file-nul"]),
+        (
+            "file-nul + positional",
+            vec!["restore", "--pathspec-file-nul", "fileA"],
+        ),
+    ] {
+        let g = run_git(&args, b"");
+        assert!(!g.status.success(), "git {label} must fail");
+        let l = run_libra_command(&args, &lp);
+        assert_eq!(l.status.code(), Some(129), "{label} expected exit 129");
+        let stderr = String::from_utf8_lossy(&l.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            stderr.contains("the option '--pathspec-file-nul' requires '--pathspec-from-file'"),
+            "{label}: {stderr}"
+        );
+        assert_untouched(label);
+    }
+
+    // `--pathspec-from-file` + `--patch` -> exit 129.
+    {
+        let args = ["restore", &list_flag, "--patch"];
+        let g = run_git(&args, b"");
+        assert!(!g.status.success());
+        let l = run_libra_command(&args, &lp);
+        assert_eq!(l.status.code(), Some(129));
+        let stderr = String::from_utf8_lossy(&l.stderr);
+        assert!(
+            stderr.contains("options '--pathspec-from-file' and '--patch' cannot be used together")
+        );
+        assert_untouched("from-file + --patch");
+    }
+
+    // AC3a: 0-byte empty file and 0-byte stdin -> exit 128 matching Git 2.56.0.
+    let empty_flag = flag(&empty_file);
+    for (label, args) in [
+        ("empty file", vec!["restore", &empty_flag]),
+        ("empty stdin", vec!["restore", "--pathspec-from-file=-"]),
+    ] {
+        let g = run_git(&args, b"");
+        let l = run_libra_command_with_stdin(&args, &lp, "");
+        assert_eq!(
+            l.status.code(),
+            g.status.code(),
+            "{label} exit code must match Git (128)"
+        );
+        assert_eq!(l.status.code(), Some(128));
+        let stderr = String::from_utf8_lossy(&l.stderr);
+        assert!(
+            stderr.contains("you must specify path(s) to restore"),
+            "{label} missing Git diagnostic:\n{stderr}"
+        );
+        assert_untouched(label);
+    }
+
+    // AC3b: empty line, NUL-only, quoted empty, mid-file empty line/NUL -> exit 128 matching Git 2.56.0.
+    let newline_flag = flag(&newline_file);
+    let nul_flag = flag(&nul_file);
+    let quoted_flag = flag(&quoted_empty);
+    let mid_empty_flag = flag(&mid_empty);
+    let mid_nul_flag = flag(&mid_nul);
+    for (label, args) in [
+        ("newline only", vec!["restore", &newline_flag]),
+        (
+            "nul only",
+            vec!["restore", &nul_flag, "--pathspec-file-nul"],
+        ),
+        ("quoted empty", vec!["restore", &quoted_flag]),
+        ("mid empty line", vec!["restore", &mid_empty_flag]),
+        (
+            "mid empty nul",
+            vec!["restore", &mid_nul_flag, "--pathspec-file-nul"],
+        ),
+    ] {
+        let g = run_git(&args, b"");
+        let l = run_libra_command(&args, &lp);
+        assert_eq!(
+            l.status.code(),
+            g.status.code(),
+            "{label} exit code must match Git (128)"
+        );
+        assert_eq!(l.status.code(), Some(128));
+        let stderr = String::from_utf8_lossy(&l.stderr);
+        assert!(
+            stderr.contains("empty string is not a valid pathspec"),
+            "{label} missing Git empty-pathspec diagnostic:\n{stderr}"
+        );
+        assert_untouched(label);
+    }
+}

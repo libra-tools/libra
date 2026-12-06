@@ -120,7 +120,8 @@ libra show <tree-oid>
 | `--no-expand-tabs` | | 不在提交消息中展开 tab。接受式 no-op：Libra 的 show 逐字打印 tab。 |
 | `--no-notes` | | 不显示提交 notes。接受式 no-op：Libra 的 show 从不内联显示 notes。 |
 | `--no-mailmap` | | 不应用 `.mailmap`。接受式 no-op：Libra 的 show 显示记录的原始身份。 |
-| `--no-show-signature` | | 不显示已签名提交的 GPG 签名。接受式 no-op：Libra 的 show 从不内联显示提交签名。（Git 的 `--show-signature` 未实现。） |
+| `--show-signature` | | 校验并展示已签名提交的 OpenPGP 或 SSH 签名（覆盖 `--no-show-signature` 与 `log.showSignature`；`--json` 输出同步附带 `signature` 对象；`CSN-10`）。 |
+| `--no-show-signature` | | 不展示已签名提交的签名校验输出，覆盖 `--show-signature` 与 `log.showSignature`（末次生效；`CSN-10`）。 |
 | `<PATHS>...` | | 将输出限制为匹配路径（提交 diff 的 pathspec 过滤器）。经共享 pathspec 引擎匹配（普通前缀、通配符与 `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)`）；使用 `--` 且无 revision 时隐含 `HEAD`。 |
 
 ### 示例
@@ -299,3 +300,9 @@ libra --json show HEAD              # 结构化 JSON 输出
 | 仓库外部 | `LBR-REPO-001` | 128 |
 | 无效修订或缺失路径 | `LBR-CLI-003` | 129 |
 | 无法读取对象 | `LBR-REPO-002` | 128 |
+
+
+## 签名校验与分页器（Wave AC `CSN-10`、`LSD-11`）
+
+- `--show-signature` / `--no-show-signature`（末次生效）与级联配置 `log.showSignature` 校验 OpenPGP/SSH 提交签名（与 [`libra verify-commit`](verify-commit.md) 共享引擎）；开启签名展示时 `--json` 附带结构化 `signature` 对象（`CSN-10`）。
+- 交互分页遵循 Git 优先级 `GIT_PAGER` > `core.pager` > `PAGER` > 默认 `less`，未设置时注入 `LESS=FRX` 与 `LV=-c`，解析为 `""` 或 `"cat"` 时绕过分页器（`LSD-11`）。

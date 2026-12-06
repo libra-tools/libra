@@ -551,7 +551,7 @@ async fn run_checkout(
     // `--` separator; a lone token that names no revision but does match the
     // index is a pathspec (issue #522 scenario 3: `checkout file0` used to be
     // read as a branch and refused with "local changes would be overwritten").
-    disambiguate_path_argument(&mut args).await?;
+    disambiguate_path_argument(&mut args, output).await?;
     // The two spellings converge here: `--`-separated paths are unconditional
     // pathspecs, while `checkout <rev> <path>` carries the same meaning.
     if args.pathspec.is_empty() && !args.trailing_paths.is_empty() {
@@ -877,9 +877,13 @@ async fn run_checkout(
         )
         .await
         .map_err(CheckoutError::DelegatedCli)?;
-        let plan = map_switch_preflight_plan(
-            switch::ensure_switch_clean_or_force_with_plan(args.force, target_commit, output).await,
-        )?;
+        let plan = ensure_checkout_create_clean_or_force_with_plan(
+            previous_commit.as_deref(),
+            args.force,
+            target_commit,
+            output,
+        )
+        .await?;
 
         let child_output = silent_child_output(output);
         let commit = create_and_switch_new_branch_with_options(
@@ -940,9 +944,13 @@ async fn run_checkout(
         )
         .await
         .map_err(CheckoutError::DelegatedCli)?;
-        let plan = map_switch_preflight_plan(
-            switch::ensure_switch_clean_or_force_with_plan(args.force, target_commit, output).await,
-        )?;
+        let plan = ensure_checkout_create_clean_or_force_with_plan(
+            previous_commit.as_deref(),
+            args.force,
+            target_commit,
+            output,
+        )
+        .await?;
 
         // `-B <current-branch>` is legal in Git: it re-points the checked-out
         // branch at the start point (default HEAD) and prints "Switched to a
@@ -1098,7 +1106,7 @@ async fn run_checkout(
         && !args.detach
         && !is_existing_local_branch
         && let Some(ref branch_name) = args.branch
-        && let Some(tracked_target) = switch::resolve_checkout_dwim_remote(branch_name)
+        && let Some(tracked_target) = switch::resolve_checkout_dwim_remote(branch_name, output)
             .await
             .map_err(map_switch_error)?
     {
@@ -1253,6 +1261,96 @@ async fn run_checkout(
     }
 }
 
+/// Preflight guard for `checkout -b/-B <new> <start-point>`.
+///
+/// When `HEAD` is unborn and `--force` is not set (`CFP-05`, #719 / TC-0389 /
+/// `t2015#4`), allow the checkout when no untracked file would be overwritten
+/// and every staged/tracked entry already matches `target_commit` identically.
+/// Differing staged entries or dirty tracked files fail closed with
+/// `LBR-CONFLICT-002` without creating `<new>` or mutating `HEAD`/worktree.
+async fn ensure_checkout_create_clean_or_force_with_plan(
+    previous_commit: Option<&str>,
+    force: bool,
+    target_commit: ObjectHash,
+    output: &OutputConfig,
+) -> Result<switch::SwitchTransitionPlan, CheckoutError> {
+    if previous_commit.is_none() && !force {
+        map_switch_preflight(switch::ensure_no_untracked_overwrite(target_commit))?;
+
+        let index_path = crate::utils::path::try_index()
+            .map_err(|err| map_switch_error(switch::SwitchError::StatusCheck(err.to_string())))?;
+        let index = git_internal::internal::index::Index::load(&index_path)
+            .map_err(|err| map_switch_error(switch::SwitchError::StatusCheck(err.to_string())))?;
+
+        let has_unmerged = !index.tracked_entries(1).is_empty()
+            || !index.tracked_entries(2).is_empty()
+            || !index.tracked_entries(3).is_empty();
+        if has_unmerged {
+            return map_switch_preflight_plan(
+                switch::ensure_switch_clean_or_force_with_plan(false, target_commit, output).await,
+            );
+        }
+
+        if !index.tracked_entries(0).is_empty() {
+            let target_tree = crate::command::status::load_head_tree_snapshot(&target_commit)
+                .map_err(|err| {
+                    map_switch_error(switch::SwitchError::StatusCheck(err.to_string()))
+                })?;
+            let staged_diff = crate::command::status::changes_to_be_committed_with_head(
+                &index,
+                Some(&target_tree),
+            );
+            let unstaged = crate::command::status::changes_to_be_staged().map_err(|err| {
+                map_switch_error(switch::SwitchError::StatusCheck(err.to_string()))
+            })?;
+
+            let mut conflicting: Vec<PathBuf> = Vec::new();
+            for entry in index.tracked_entries(0) {
+                if entry.flags.intent_to_add {
+                    conflicting.push(PathBuf::from(&entry.name));
+                }
+            }
+            conflicting.extend(staged_diff.new);
+            conflicting.extend(staged_diff.modified);
+            conflicting.extend(unstaged.modified);
+            conflicting.extend(unstaged.deleted);
+
+            if !conflicting.is_empty() {
+                conflicting.sort();
+                conflicting.dedup();
+                let list = conflicting
+                    .iter()
+                    .map(|p| format!("\t{}", crate::utils::util::path_to_string(p)))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Err(CheckoutError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "Your local changes to the following files would be overwritten by checkout:\n{list}"
+                    ))
+                    .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                    .with_hint(
+                        "Please commit your changes or stash them before you switch branches.",
+                    ),
+                ));
+            }
+
+            let empty_preserve = HashSet::new();
+            restore::preflight_worktree_restore_to_commit_with_options(
+                &target_commit,
+                false,
+                &empty_preserve,
+            )
+            .await
+            .map_err(|err| CheckoutError::DelegatedCli(CliError::from(err)))?;
+            return Ok(switch::SwitchTransitionPlan::default());
+        }
+    }
+
+    map_switch_preflight_plan(
+        switch::ensure_switch_clean_or_force_with_plan(force, target_commit, output).await,
+    )
+}
+
 /// Returns `true` when the repository's index and tracked working tree already
 /// match `target_commit` identically (no staged diff vs `target_commit`, no
 /// unmerged or intent-to-add index entries, and no tracked worktree changes or
@@ -1296,9 +1394,12 @@ fn unborn_index_and_worktree_match_commit(
 /// `checkout <path>` restores that path from the index instead of failing as an
 /// unresolvable branch. A token that DOES resolve keeps the branch meaning
 /// (Git prefers the branch and reports the dual meaning separately).
-async fn disambiguate_path_argument(args: &mut CheckoutArgs) -> Result<(), CheckoutError> {
+async fn disambiguate_path_argument(
+    args: &mut CheckoutArgs,
+    output: &OutputConfig,
+) -> Result<(), CheckoutError> {
     if !args.pathspec.is_empty()
-        || !args.trailing_paths.is_empty()
+        || (!args.patch && !args.trailing_paths.is_empty())
         || args.detach
         || args.new_branch.is_some()
         || args.force_new_branch.is_some()
@@ -1319,10 +1420,20 @@ async fn disambiguate_path_argument(args: &mut CheckoutArgs) -> Result<(), Check
     {
         return Ok(());
     }
+    if args.patch {
+        // CSR2-04 (#702 / TC-0408 / t2024#6): `checkout -p` never attempts
+        // remote-tracking branch DWIM; any leading positional token that is
+        // not a valid revision (and not separated by `--`) is a pathspec.
+        let mut combined = vec![token];
+        combined.append(&mut args.trailing_paths);
+        args.branch = None;
+        args.pathspec = combined;
+        return Ok(());
+    }
     // CSR-17 (#721) / CSR-19 (#724): check remote-tracking DWIM BEFORE falling
     // back to pathspec restoration so multi-remote ambiguity fails with
     // `LBR-CONFLICT-002` rather than clobbering a tracked file of the same name.
-    if switch::resolve_checkout_dwim_remote(&token)
+    if switch::resolve_checkout_dwim_remote(&token, output)
         .await
         .map_err(map_switch_error)?
         .is_some()
@@ -7640,7 +7751,7 @@ async fn check_branch_with_output(
         .await
         .map_err(|error| map_checkout_branch_store_error("resolve branch", error))?;
     if target_branch.is_none() {
-        if let Some(tracked) = switch::resolve_checkout_dwim_remote(branch_name)
+        if let Some(tracked) = switch::resolve_checkout_dwim_remote(branch_name, output)
             .await
             .map_err(map_switch_error)?
         {
