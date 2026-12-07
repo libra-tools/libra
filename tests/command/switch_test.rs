@@ -3480,3 +3480,97 @@ fn switch_track_inherit_auto_setup_merge_and_custom_refspec_tc2819() {
         "--no-track must leave branch.cli-notrack.remote unset"
     );
 }
+
+/// CFP-04 AC1 (`TC-0334` / `t/t2027-checkout-track.sh#5`):
+/// When two remotes both advertise `trunk`, `libra switch trunk` must fail
+/// with Git's ambiguous remote-tracking branch diagnostic and emit
+/// `hint: .*switch --track` (not `checkout --track`).
+#[test]
+fn cfp04_switch_ambiguous_remote_branch_hint_uses_switch() {
+    let dir = tempdir().expect("tempdir");
+    let seed = dir.path().join("seed");
+    let src1 = dir.path().join("src1.git");
+    let src2 = dir.path().join("src2.git");
+    let work = dir.path().join("work");
+    fs::create_dir_all(&seed).expect("mkdir seed");
+    fs::create_dir_all(&src1).expect("mkdir src1");
+    fs::create_dir_all(&src2).expect("mkdir src2");
+    fs::create_dir_all(&work).expect("mkdir work");
+
+    init_repo_via_cli(&seed);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Switch Test"], &seed),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "switch@example.com"], &seed),
+        "user.email",
+    );
+    fs::write(seed.join("f.txt"), "one\n").expect("write f.txt");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &seed), "add f.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], &seed),
+        "commit one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "one"], &seed),
+        "create branch one",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", src1.to_str().unwrap()], dir.path()),
+        "init bare src1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", src2.to_str().unwrap()], dir.path()),
+        "init bare src2",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", src1.to_str().unwrap(), "one:refs/heads/trunk"],
+            &seed,
+        ),
+        "push src1 trunk",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", src2.to_str().unwrap(), "one:refs/heads/trunk"],
+            &seed,
+        ),
+        "push src2 trunk",
+    );
+
+    init_repo_via_cli(&work);
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "-f", "r1", src1.to_str().unwrap()],
+            &work,
+        ),
+        "remote add -f r1",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "-f", "r2", src2.to_str().unwrap()],
+            &work,
+        ),
+        "remote add -f r2",
+    );
+
+    let out = run_libra_command(&["switch", "trunk"], &work);
+    assert!(!out.status.success(), "ambiguous switch trunk must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("matched multiple") && stderr.contains("switch --track"),
+        "expected ambiguous switch --track hint, got:\n{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("hint:") && line.contains("switch --track")),
+        "expected 'hint: .*switch --track' line, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("checkout --track"),
+        "switch must not suggest 'checkout --track':\n{stderr}"
+    );
+}

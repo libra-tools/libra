@@ -10134,3 +10134,336 @@ fn test_fetch_mirror_clone_tracks_updates_and_deletions() {
         "CFP-12: mirror must never contain refs/remotes/*:\n{mir_refs}"
     );
 }
+
+/// CFP-24 (`#999`): Destination-less `fetch . <tag>` (lightweight & annotated),
+/// `fetch . refs/tags/<tag>`, arbitrary `refs/custom/<x>`, full OID source,
+/// DWIM precedence (`refs/heads` > `refs/tags` > `refs/<name>` > OID),
+/// explicit `refs/tags/c1:c1x`, and missing remote ref diagnostics.
+#[test]
+fn fetch_short_tag_and_dwim_refspecs_cfp24() {
+    let work = tempdir().expect("tempdir");
+    let repo = work.path();
+    assert_cli_success(&run_libra_command(&["init"], repo), "init");
+    for (k, v) in [
+        ("user.name", "Fetch Test"),
+        ("user.email", "fetch@example.com"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        assert_cli_success(&run_libra_command(&["config", "set", k, v], repo), "config");
+    }
+
+    fs::write(repo.join("a.txt"), "base\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], repo), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c0", "--no-verify"], repo),
+        "commit c0",
+    );
+    let c0_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], repo).stdout)
+        .trim()
+        .to_string();
+
+    // Create commit on detached HEAD for lightweight tag `c1` and annotated tag `c1_annot`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "HEAD"], repo),
+        "detach",
+    );
+    fs::write(repo.join("a.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], repo), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], repo),
+        "commit c1",
+    );
+    let c1_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], repo).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["tag", "c1"], repo), "tag c1");
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "c1_annot", "-m", "annotated c1"], repo),
+        "annotated tag c1_annot",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/custom/topic", &c1_oid], repo),
+        "create refs/custom/topic",
+    );
+    // Create ambiguous name `dup`: branch points to c0, tag points to c1.
+    assert_cli_success(
+        &run_libra_command(&["tag", "dup", &c1_oid], repo),
+        "tag dup",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], repo), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["branch", "dup", &c0_oid], repo),
+        "branch dup",
+    );
+
+    // 1. Lightweight tag: `fetch . c1` -> FETCH_HEAD-only, no local branch `c1`.
+    let out_lw = run_libra_command(&["fetch", ".", "c1"], repo);
+    assert_cli_success(&out_lw, "fetch . c1");
+    let stderr_lw = String::from_utf8_lossy(&out_lw.stderr);
+    assert!(
+        stderr_lw.contains("-> FETCH_HEAD") && stderr_lw.contains("tag"),
+        "expected tag -> FETCH_HEAD stderr, got:\n{stderr_lw}"
+    );
+    let fh_lw = fs::read_to_string(repo.join(".libra/FETCH_HEAD")).expect("read FETCH_HEAD");
+    assert_eq!(
+        fh_lw,
+        format!("{c1_oid}\t\ttag 'c1' of .\n"),
+        "unexpected FETCH_HEAD for lightweight tag"
+    );
+    assert!(
+        !run_libra_command(&["show-ref", "--verify", "refs/heads/c1"], repo)
+            .status
+            .success(),
+        "fetch . c1 must not create refs/heads/c1"
+    );
+
+    // 2. Annotated tag: `fetch . c1_annot` peels to commit OID in FETCH_HEAD.
+    let out_an = run_libra_command(&["fetch", ".", "c1_annot"], repo);
+    assert_cli_success(&out_an, "fetch . c1_annot");
+    let fh_an = fs::read_to_string(repo.join(".libra/FETCH_HEAD")).expect("read FETCH_HEAD");
+    assert_eq!(
+        fh_an,
+        format!("{c1_oid}\t\ttag 'c1_annot' of .\n"),
+        "annotated tag FETCH_HEAD must contain peeled commit OID"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "FETCH_HEAD"], repo).stdout)
+            .trim(),
+        c1_oid
+    );
+
+    // 3. Explicit `refs/tags/c1` (no `:dest`) -> FETCH_HEAD-only; explicit `refs/tags/c1:c1x` creates `refs/tags/c1x`.
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "refs/tags/c1"], repo),
+        "fetch . refs/tags/c1",
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".libra/FETCH_HEAD")).expect("read FETCH_HEAD"),
+        format!("{c1_oid}\t\ttag 'c1' of .\n")
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "refs/tags/c1:c1x"], repo),
+        "fetch . refs/tags/c1:c1x",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/tags/c1x"], repo).stdout)
+            .trim(),
+        c1_oid
+    );
+
+    // 4. Custom ref `refs/custom/topic` and full OID source.
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "refs/custom/topic"], repo),
+        "fetch . refs/custom/topic",
+    );
+    let fh_custom = fs::read_to_string(repo.join(".libra/FETCH_HEAD")).expect("read FETCH_HEAD");
+    assert!(
+        fh_custom.starts_with(&format!("{c1_oid}\t\t")),
+        "custom ref FETCH_HEAD:\n{fh_custom}"
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", &c1_oid], repo),
+        "fetch . <oid>",
+    );
+    let fh_oid = fs::read_to_string(repo.join(".libra/FETCH_HEAD")).expect("read FETCH_HEAD");
+    assert!(
+        fh_oid.starts_with(&format!("{c1_oid}\t\t")),
+        "OID FETCH_HEAD:\n{fh_oid}"
+    );
+
+    // 5. DWIM precedence: `refs/heads/dup` wins over `refs/tags/dup`.
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "dup"], repo),
+        "fetch . dup",
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".libra/FETCH_HEAD")).expect("read FETCH_HEAD"),
+        format!("{c0_oid}\t\tbranch 'dup' of .\n")
+    );
+
+    // 6. Missing remote ref fails with Git diagnostic and leaves no local ref.
+    let missing = run_libra_command(&["fetch", ".", "does-not-exist"], repo);
+    assert_eq!(missing.status.code(), Some(129));
+    let (missing_stderr, missing_report) = parse_cli_error_stderr(&missing.stderr);
+    assert_eq!(missing_report.error_code, "LBR-CLI-003");
+    assert!(
+        missing_stderr.contains("couldn't find remote ref does-not-exist"),
+        "expected missing remote ref diagnostic:\n{missing_stderr}"
+    );
+}
+
+/// CFP-25 (`#1000`): Atomic multi-refspec fetch (zero mutation on missing or
+/// non-fast-forward 2nd refspec), duplicate handling, and multi-refspec `--dry-run`.
+#[test]
+fn fetch_multi_refspec_atomic_and_dry_run_cfp25() {
+    let work = tempdir().expect("tempdir");
+    let repo = work.path();
+    assert_cli_success(&run_libra_command(&["init"], repo), "init");
+    for (k, v) in [
+        ("user.name", "Fetch Multi"),
+        ("user.email", "multi@example.com"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        assert_cli_success(&run_libra_command(&["config", "set", k, v], repo), "config");
+    }
+
+    fs::write(repo.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], repo), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], repo),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "left"], repo),
+        "switch left",
+    );
+    fs::write(repo.join("left.txt"), "left\n").expect("write left");
+    assert_cli_success(&run_libra_command(&["add", "left.txt"], repo), "add left");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "left", "--no-verify"], repo),
+        "commit left",
+    );
+    let left_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], repo).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "right", "main"], repo),
+        "switch right",
+    );
+    fs::write(repo.join("right.txt"), "right\n").expect("write right");
+    assert_cli_success(&run_libra_command(&["add", "right.txt"], repo), "add right");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "right", "--no-verify"], repo),
+        "commit right",
+    );
+    let right_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], repo).stdout)
+            .trim()
+            .to_string();
+
+    // Diverged branch `dst_div` for non-fast-forward rejection test.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "dst_div", "main"], repo),
+        "switch dst_div",
+    );
+    fs::write(repo.join("div.txt"), "div\n").expect("write div");
+    assert_cli_success(&run_libra_command(&["add", "div.txt"], repo), "add div");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "div", "--no-verify"], repo),
+        "commit div",
+    );
+    let div_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], repo).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["switch", "main"], repo), "switch main");
+
+    // 1. Multi-refspec `--dry-run`: prints both `-> FETCH_HEAD` lines without creating FETCH_HEAD.
+    let dry = run_libra_command(&["fetch", "--dry-run", ".", "left", "right"], repo);
+    assert_cli_success(&dry, "fetch --dry-run . left right");
+    let dry_stderr = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry_stderr.contains("left")
+            && dry_stderr.contains("right")
+            && dry_stderr.contains("-> FETCH_HEAD"),
+        "dry-run stderr:\n{dry_stderr}"
+    );
+    assert!(
+        !repo.join(".libra/FETCH_HEAD").exists(),
+        "--dry-run must not create .libra/FETCH_HEAD"
+    );
+
+    // 2. Atomic failure on missing 2nd refspec: NO local ref or FETCH_HEAD written.
+    let fail_missing = run_libra_command(
+        &["fetch", ".", "left:local_left", "nonexistent:local_missing"],
+        repo,
+    );
+    assert!(
+        !fail_missing.status.success(),
+        "missing 2nd refspec must fail"
+    );
+    assert!(
+        !run_libra_command(&["show-ref", "--verify", "refs/heads/local_left"], repo)
+            .status
+            .success(),
+        "atomic failure must not create refs/heads/local_left"
+    );
+    assert!(
+        !repo.join(".libra/FETCH_HEAD").exists(),
+        "atomic failure must not create FETCH_HEAD"
+    );
+
+    // 3. Atomic failure on non-FF 2nd refspec: neither dst1 nor dst_div nor FETCH_HEAD mutated.
+    let fail_non_ff = run_libra_command(&["fetch", ".", "left:dst1", "right:dst_div"], repo);
+    assert!(
+        !fail_non_ff.status.success(),
+        "non-FF 2nd refspec must fail"
+    );
+    assert!(
+        !run_libra_command(&["show-ref", "--verify", "refs/heads/dst1"], repo)
+            .status
+            .success(),
+        "atomic non-FF failure must not create refs/heads/dst1"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "dst_div"], repo).stdout).trim(),
+        div_oid,
+        "dst_div must remain unchanged"
+    );
+    assert!(
+        !repo.join(".libra/FETCH_HEAD").exists(),
+        "atomic non-FF failure must not create FETCH_HEAD"
+    );
+
+    // 4. Conflicting destination (`left:dup_dst right:dup_dst`) fails before any mutation.
+    let fail_dup = run_libra_command(&["fetch", ".", "left:dup_dst", "right:dup_dst"], repo);
+    assert!(
+        !fail_dup.status.success(),
+        "conflicting duplicate dst must fail"
+    );
+    assert!(
+        !run_libra_command(&["show-ref", "--verify", "refs/heads/dup_dst"], repo)
+            .status
+            .success(),
+        "conflicting duplicate dst must not create refs/heads/dup_dst"
+    );
+
+    // 5. Identical duplicate destination (`left:same_dst left:same_dst`) succeeds cleanly.
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "left:same_dst", "left:same_dst"], repo),
+        "identical duplicate dst",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "same_dst"], repo).stdout).trim(),
+        left_oid
+    );
+
+    // 6. Duplicate destination-less (`left left`) keeps both FETCH_HEAD lines; `left right` preserves CLI order.
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "left", "left"], repo),
+        "fetch . left left",
+    );
+    let fh_dup = fs::read_to_string(repo.join(".libra/FETCH_HEAD")).expect("read FETCH_HEAD");
+    assert_eq!(
+        fh_dup.lines().count(),
+        2,
+        "left left must keep 2 FETCH_HEAD lines:\n{fh_dup}"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "left", "right"], repo),
+        "fetch . left right",
+    );
+    let fh_order = fs::read_to_string(repo.join(".libra/FETCH_HEAD")).expect("read FETCH_HEAD");
+    let lines: Vec<&str> = fh_order.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            format!("{left_oid}\t\tbranch 'left' of ."),
+            format!("{right_oid}\t\tbranch 'right' of ."),
+        ]
+    );
+}

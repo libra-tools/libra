@@ -6,16 +6,22 @@
 //! transaction. A rejected update (checked-out branch, non-fast-forward without
 //! force) leaves the target untouched.
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
 
 use git_internal::{
     hash::{HashKind, ObjectHash},
-    internal::pack::entry::Entry,
+    internal::{object::types::ObjectType, pack::entry::Entry},
 };
 #[allow(unused_imports)]
 use sea_orm::ConnectionTrait;
 #[allow(unused_imports)]
 use sea_orm::entity::prelude::*;
+use sha1::{Digest as Sha1Digest, Sha1};
 
 use crate::{
     command::push::{PushRefUpdate, PushRefUpdateKind},
@@ -29,9 +35,605 @@ use crate::{
     utils::{client_storage::ClientStorage, util::try_get_storage_path},
 };
 
+/// Signed push certificate payload supplied alongside a local or stdio push.
+#[derive(Debug, Clone)]
+pub(crate) struct LocalPushCert {
+    /// Unsigned certificate header + command lines (`certificate version 0.1\n...`).
+    pub cert_body: String,
+    /// Armored PGP signature block (`-----BEGIN PGP SIGNATURE-----...`).
+    pub signature: String,
+    /// Nonce extracted from the certificate `nonce <val>` header, if any.
+    pub nonce: Option<String>,
+    /// Server-advertised nonce that the client was expected to echo, if any.
+    pub advertised_nonce: Option<String>,
+}
+
+/// Verified push-certificate attributes exported as `GIT_PUSH_CERT*` env vars
+/// to target-side receive hooks (`pre-receive`, `update`, `post-receive`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PushCertHookEnv {
+    pub cert_oid: String,
+    pub signer: String,
+    pub key: String,
+    pub status: String,
+    pub nonce: String,
+    pub nonce_status: String,
+    pub nonce_slop: Option<i64>,
+}
+
+impl PushCertHookEnv {
+    pub(crate) fn apply_to_command(&self, cmd: &mut Command) {
+        cmd.env("GIT_PUSH_CERT", &self.cert_oid)
+            .env("GIT_PUSH_CERT_SIGNER", &self.signer)
+            .env("GIT_PUSH_CERT_KEY", &self.key)
+            .env("GIT_PUSH_CERT_STATUS", &self.status)
+            .env("GIT_PUSH_CERT_NONCE", &self.nonce)
+            .env("GIT_PUSH_CERT_NONCE_STATUS", &self.nonce_status);
+        if let Some(slop) = self.nonce_slop {
+            cmd.env("GIT_PUSH_CERT_NONCE_SLOP", slop.to_string());
+        }
+    }
+}
+
+/// Compute RFC 2104 HMAC-SHA1 and return 40 lowercase hex characters.
+fn hmac_sha1_hex(key: &[u8], msg: &[u8]) -> String {
+    const BLOCK_LEN: usize = 64;
+    let mut k = [0u8; BLOCK_LEN];
+    if key.len() > BLOCK_LEN {
+        let digest = Sha1::digest(key);
+        k[..digest.len()].copy_from_slice(&digest);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_LEN];
+    let mut opad = [0x5cu8; BLOCK_LEN];
+    for i in 0..BLOCK_LEN {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha1::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha1::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let digest = outer.finalize();
+    let mut hex = String::with_capacity(40);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Generate a Git-compatible `push-cert` nonce (`<unix_ts>-<hmac_sha1_hex>`)
+/// from `receive.certNonceSeed` and the target repository path.
+pub(crate) fn generate_cert_nonce(seed: &str, repo_path: &Path, now_secs: u64) -> String {
+    let payload = format!("{}:{now_secs}", repo_path.display());
+    let mac = hmac_sha1_hex(seed.as_bytes(), payload.as_bytes());
+    format!("{now_secs}-{mac}")
+}
+
+/// Validate a push-certificate nonce against the server's `receive.certNonceSeed`
+/// and optional `receive.certNonceSlop` (matching Git `receive-pack.c::check_nonce`).
+pub(crate) fn check_cert_nonce(
+    seed: Option<&str>,
+    slop_secs: Option<u64>,
+    repo_path: &Path,
+    expected_nonce: Option<&str>,
+    got_nonce: Option<&str>,
+    now_secs: u64,
+) -> (String, Option<i64>) {
+    let Some(seed) = seed else {
+        return if got_nonce.is_some_and(|n| !n.is_empty()) {
+            ("UNSOLICITED".to_string(), None)
+        } else {
+            ("MISSING".to_string(), None)
+        };
+    };
+    let Some(got) = got_nonce.filter(|n| !n.is_empty()) else {
+        return ("MISSING".to_string(), None);
+    };
+    if expected_nonce == Some(got) {
+        return ("OK".to_string(), None);
+    }
+    if let Some((ts_str, _)) = got.split_once('-')
+        && let Ok(ts) = ts_str.parse::<u64>()
+        && generate_cert_nonce(seed, repo_path, ts) == got
+    {
+        let delta = (now_secs as i64).saturating_sub(ts as i64).abs();
+        if delta == 0 {
+            return ("OK".to_string(), None);
+        }
+        if slop_secs.is_some_and(|max_slop| (delta as u64) <= max_slop) {
+            return ("SLOP".to_string(), Some(delta));
+        }
+    }
+    ("BAD".to_string(), None)
+}
+
+/// Store the full push certificate (`cert_body + signature`) as a Blob in
+/// `objects_dir`, returning its hex OID for `GIT_PUSH_CERT`.
+pub(crate) fn store_push_cert_blob(
+    storage: &ClientStorage,
+    hash_kind: HashKind,
+    raw_cert: &str,
+) -> Result<String, String> {
+    git_internal::hash::set_hash_kind(hash_kind);
+    let data = raw_cert.as_bytes();
+    let oid = ObjectHash::from_type_and_data(ObjectType::Blob, data);
+    storage
+        .put(&oid, data, ObjectType::Blob)
+        .map_err(|e| format!("failed to store push certificate blob {oid}: {e}"))?;
+    Ok(oid.to_string())
+}
+
+/// Verify a detached OpenPGP signature over `cert_body` using `gpg.program`
+/// (defaulting to `gpg`), returning `(status_char, signer, key)`.
+pub(crate) fn verify_push_cert_signature(
+    cert_body: &str,
+    signature: &str,
+    gpg_program: Option<&str>,
+) -> (String, String, String) {
+    if signature.trim().is_empty() {
+        return ("N".to_string(), String::new(), String::new());
+    }
+    let Ok(mut sig_file) = tempfile::NamedTempFile::new() else {
+        return ("E".to_string(), String::new(), String::new());
+    };
+    if sig_file.write_all(signature.as_bytes()).is_err() || sig_file.flush().is_err() {
+        return ("E".to_string(), String::new(), String::new());
+    }
+    let program = gpg_program
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or("gpg");
+    let mut cmd = Command::new(program);
+    cmd.args(["--status-fd=1", "--verify"])
+        .arg(sig_file.path())
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else {
+        return ("N".to_string(), String::new(), String::new());
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cert_body.as_bytes());
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return ("E".to_string(), String::new(), String::new());
+    };
+    // Some fake-gpg test scripts write `[GNUPG:]` lines to stderr even when
+    // `--status-fd=1` is passed, so scan stdout first and fall back to stderr.
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    let combined = if stdout_str.contains("[GNUPG:]") {
+        stdout_str.as_ref()
+    } else {
+        stderr_str.as_ref()
+    };
+
+    let mut status = "N".to_string();
+    let mut signer = String::new();
+    let mut key = String::new();
+    let mut saw_good = false;
+    let mut saw_bad = false;
+    let mut saw_untrusted = false;
+
+    for line in combined.lines() {
+        let Some(rest) = line.strip_prefix("[GNUPG:] ") else {
+            continue;
+        };
+        if let Some(body) = rest.strip_prefix("GOODSIG ") {
+            saw_good = true;
+            status = "G".to_string();
+            if let Some((k, s)) = body.split_once(' ') {
+                key = k.trim().to_string();
+                signer = s.trim().to_string();
+            } else {
+                key = body.trim().to_string();
+            }
+        } else if let Some(body) = rest.strip_prefix("BADSIG ") {
+            saw_bad = true;
+            status = "B".to_string();
+            if let Some((k, s)) = body.split_once(' ') {
+                key = k.trim().to_string();
+                signer = s.trim().to_string();
+            } else {
+                key = body.trim().to_string();
+            }
+        } else if let Some(body) = rest.strip_prefix("EXPSIG ") {
+            status = "X".to_string();
+            if let Some((k, s)) = body.split_once(' ') {
+                key = k.trim().to_string();
+                signer = s.trim().to_string();
+            }
+        } else if let Some(body) = rest.strip_prefix("EXPKEYSIG ") {
+            status = "Y".to_string();
+            if let Some((k, s)) = body.split_once(' ') {
+                key = k.trim().to_string();
+                signer = s.trim().to_string();
+            }
+        } else if let Some(body) = rest.strip_prefix("REVKEYSIG ") {
+            status = "R".to_string();
+            if let Some((k, s)) = body.split_once(' ') {
+                key = k.trim().to_string();
+                signer = s.trim().to_string();
+            }
+        } else if let Some(body) = rest.strip_prefix("ERRSIG ") {
+            if !saw_good && !saw_bad {
+                status = "E".to_string();
+            }
+            if let Some(k) = body.split_whitespace().next() {
+                key = k.to_string();
+            }
+        } else if rest.starts_with("TRUST_UNDEFINED") || rest.starts_with("TRUST_NEVER") {
+            saw_untrusted = true;
+        }
+    }
+
+    if saw_good && (saw_bad || !output.status.success()) {
+        status = "B".to_string();
+    } else if saw_good && saw_untrusted {
+        status = "U".to_string();
+    }
+    (status, signer, key)
+}
+
+/// Build and store a verified [`PushCertHookEnv`] for a push certificate.
+pub(crate) fn verify_and_store_push_cert(
+    storage: &ClientStorage,
+    hash_kind: HashKind,
+    repo_path: &Path,
+    cert: &LocalPushCert,
+    nonce_seed: Option<&str>,
+    nonce_slop: Option<u64>,
+    gpg_program: Option<&str>,
+) -> Result<PushCertHookEnv, String> {
+    let mut raw_cert = cert.cert_body.clone();
+    if !raw_cert.ends_with('\n') {
+        raw_cert.push('\n');
+    }
+    raw_cert.push_str(&cert.signature);
+    if !raw_cert.ends_with('\n') {
+        raw_cert.push('\n');
+    }
+    let cert_oid = store_push_cert_blob(storage, hash_kind, &raw_cert)?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (nonce_status, nonce_slop_val) = check_cert_nonce(
+        nonce_seed,
+        nonce_slop,
+        repo_path,
+        cert.advertised_nonce.as_deref(),
+        cert.nonce.as_deref(),
+        now_secs,
+    );
+    let (status, signer, key) =
+        verify_push_cert_signature(&cert.cert_body, &cert.signature, gpg_program);
+    Ok(PushCertHookEnv {
+        cert_oid,
+        signer,
+        key,
+        status,
+        nonce: cert.nonce.clone().unwrap_or_default(),
+        nonce_status,
+        nonce_slop: nonce_slop_val,
+    })
+}
+
+fn is_executable_hook(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(crate) fn resolve_target_hooks_dir(
+    storage_dir: &Path,
+    configured_hooks_path: Option<&str>,
+) -> PathBuf {
+    if let Some(raw) = configured_hooks_path.filter(|s| !s.trim().is_empty()) {
+        let path = PathBuf::from(raw.trim());
+        if path.is_absolute() {
+            return path;
+        }
+        let base = if storage_dir
+            .file_name()
+            .is_some_and(|name| name == crate::utils::util::ROOT_DIR)
+        {
+            storage_dir.parent().unwrap_or(storage_dir)
+        } else {
+            storage_dir
+        };
+        return base.join(path);
+    }
+    storage_dir.join("hooks")
+}
+
+/// Run target-side `pre-receive` hook if executable. Returns `Err` if the hook
+/// exits non-zero (aborting the push before any ref updates).
+pub(crate) fn run_pre_receive_hook(
+    storage_dir: &Path,
+    hooks_dir: &Path,
+    lines: &[(String, String, String)],
+    cert_env: Option<&PushCertHookEnv>,
+) -> Result<(), String> {
+    let hook = hooks_dir.join("pre-receive");
+    if !is_executable_hook(&hook) {
+        return Ok(());
+    }
+    let mut cmd = Command::new(&hook);
+    cmd.current_dir(storage_dir)
+        .env("GIT_DIR", storage_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(env) = cert_env {
+        env.apply_to_command(&mut cmd);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run pre-receive hook '{}': {e}", hook.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for (old_oid, new_oid, refname) in lines {
+            let _ = writeln!(stdin, "{old_oid} {new_oid} {refname}");
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed to wait on pre-receive hook: {e}"))?;
+    forward_hook_output(&output.stdout, &output.stderr);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!(
+                "pre-receive hook declined (exit {:?})",
+                output.status.code()
+            )
+        } else {
+            format!("pre-receive hook declined: {stderr}")
+        };
+        return Err(detail);
+    }
+    Ok(())
+}
+
+/// Run target-side `update` hook for one ref if executable. Returns `Err` if
+/// the hook exits non-zero (declining this ref update).
+pub(crate) fn run_update_hook(
+    storage_dir: &Path,
+    hooks_dir: &Path,
+    refname: &str,
+    old_oid: &str,
+    new_oid: &str,
+    cert_env: Option<&PushCertHookEnv>,
+) -> Result<(), String> {
+    let hook = hooks_dir.join("update");
+    if !is_executable_hook(&hook) {
+        return Ok(());
+    }
+    let mut cmd = Command::new(&hook);
+    cmd.current_dir(storage_dir)
+        .env("GIT_DIR", storage_dir)
+        .args([refname, old_oid, new_oid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(env) = cert_env {
+        env.apply_to_command(&mut cmd);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to run update hook '{}': {e}", hook.display()))?;
+    forward_hook_output(&output.stdout, &output.stderr);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("hook declined '{refname}'")
+        } else {
+            format!("hook declined '{refname}': {stderr}")
+        };
+        return Err(detail);
+    }
+    Ok(())
+}
+
+/// Run target-side `post-receive` hook after ref updates succeed.
+pub(crate) fn run_post_receive_hook(
+    storage_dir: &Path,
+    hooks_dir: &Path,
+    lines: &[(String, String, String)],
+    cert_env: Option<&PushCertHookEnv>,
+) {
+    let hook = hooks_dir.join("post-receive");
+    if lines.is_empty() || !is_executable_hook(&hook) {
+        return;
+    }
+    let mut cmd = Command::new(&hook);
+    cmd.current_dir(storage_dir)
+        .env("GIT_DIR", storage_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(env) = cert_env {
+        env.apply_to_command(&mut cmd);
+    }
+    if let Ok(mut child) = cmd.spawn() {
+        if let Some(mut stdin) = child.stdin.take() {
+            for (old_oid, new_oid, refname) in lines {
+                let _ = writeln!(stdin, "{old_oid} {new_oid} {refname}");
+            }
+        }
+        if let Ok(output) = child.wait_with_output() {
+            forward_hook_output(&output.stdout, &output.stderr);
+        }
+    }
+}
+
+fn forward_hook_output(stdout: &[u8], stderr: &[u8]) {
+    for stream in [stdout, stderr] {
+        let text = String::from_utf8_lossy(stream);
+        for line in text.lines() {
+            eprintln!("remote: {line}");
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReceiveConfig {
+    nonce_seed: Option<String>,
+    nonce_slop: Option<u64>,
+    gpg_program: Option<String>,
+    hooks_path: Option<String>,
+    deny_current_branch: DenyCurrentBranch,
+}
+
+fn parse_receive_nonce_slop(raw: Option<String>) -> Result<Option<u64>, String> {
+    match raw {
+        None => Ok(None),
+        Some(value) => value
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("invalid target config 'receive.certNonceSlop': '{value}'")),
+    }
+}
+
+fn parse_deny_current_branch(raw: Option<String>) -> DenyCurrentBranch {
+    match raw
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("warn") => DenyCurrentBranch::Warn,
+        Some("ignore") => DenyCurrentBranch::Ignore,
+        _ => DenyCurrentBranch::Refuse,
+    }
+}
+
+async fn read_receive_config_with_store(
+    cs: &dyn crate::storage::config_store::ConfigStore,
+) -> Result<ReceiveConfig, String> {
+    let nonce_seed = ConfigKv::get_var_case_insensitive_with_store(cs, "receive.", "certNonceSeed")
+        .await
+        .map_err(|e| format!("failed to read target config 'receive.certNonceSeed': {e}"))?
+        .map(|e| e.value);
+    let nonce_slop_raw =
+        ConfigKv::get_var_case_insensitive_with_store(cs, "receive.", "certNonceSlop")
+            .await
+            .map_err(|e| format!("failed to read target config 'receive.certNonceSlop': {e}"))?
+            .map(|e| e.value);
+    let nonce_slop = parse_receive_nonce_slop(nonce_slop_raw)?;
+    let gpg_program = ConfigKv::get_var_case_insensitive_with_store(cs, "gpg.", "program")
+        .await
+        .map_err(|e| format!("failed to read target config 'gpg.program': {e}"))?
+        .map(|e| e.value);
+    let hooks_path = ConfigKv::get_var_case_insensitive_with_store(cs, "core.", "hooksPath")
+        .await
+        .map_err(|e| format!("failed to read target config 'core.hooksPath': {e}"))?
+        .map(|e| e.value);
+    let deny_raw =
+        ConfigKv::get_var_case_insensitive_with_store(cs, "receive.", "denyCurrentBranch")
+            .await
+            .map_err(|e| format!("failed to read target config 'receive.denyCurrentBranch': {e}"))?
+            .map(|e| e.value);
+    Ok(ReceiveConfig {
+        nonce_seed,
+        nonce_slop,
+        gpg_program,
+        hooks_path,
+        deny_current_branch: parse_deny_current_branch(deny_raw),
+    })
+}
+
+async fn read_receive_config_with_conn<C: ConnectionTrait>(
+    db: &C,
+) -> Result<ReceiveConfig, String> {
+    let nonce_seed = ConfigKv::get_var_case_insensitive_with_conn(db, "receive.", "certNonceSeed")
+        .await
+        .map_err(|e| format!("failed to read target config 'receive.certNonceSeed': {e}"))?
+        .map(|e| e.value);
+    let nonce_slop_raw =
+        ConfigKv::get_var_case_insensitive_with_conn(db, "receive.", "certNonceSlop")
+            .await
+            .map_err(|e| format!("failed to read target config 'receive.certNonceSlop': {e}"))?
+            .map(|e| e.value);
+    let nonce_slop = parse_receive_nonce_slop(nonce_slop_raw)?;
+    let gpg_program = ConfigKv::get_var_case_insensitive_with_conn(db, "gpg.", "program")
+        .await
+        .map_err(|e| format!("failed to read target config 'gpg.program': {e}"))?
+        .map(|e| e.value);
+    let hooks_path = ConfigKv::get_var_case_insensitive_with_conn(db, "core.", "hooksPath")
+        .await
+        .map_err(|e| format!("failed to read target config 'core.hooksPath': {e}"))?
+        .map(|e| e.value);
+    let deny_raw =
+        ConfigKv::get_var_case_insensitive_with_conn(db, "receive.", "denyCurrentBranch")
+            .await
+            .map_err(|e| format!("failed to read target config 'receive.denyCurrentBranch': {e}"))?
+            .map(|e| e.value);
+    Ok(ReceiveConfig {
+        nonce_seed,
+        nonce_slop,
+        gpg_program,
+        hooks_path,
+        deny_current_branch: parse_deny_current_branch(deny_raw),
+    })
+}
+
+/// Load target receive config (`receive.certNonceSeed`, `receive.certNonceSlop`,
+/// `gpg.program`, `core.hooksPath`, `receive.denyCurrentBranch`) cleanly for
+/// both Redb and SQLite, failing closed on storage or config read errors.
+async fn read_receive_config(
+    storage_dir: &Path,
+    backend: crate::storage::StorageBackendKind,
+) -> Result<ReceiveConfig, String> {
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let cs = crate::storage::runtime::open_repo_config_store_read_only(storage_dir)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "failed to open target config store '{}': {e}",
+                        storage_dir.display()
+                    )
+                })?;
+            read_receive_config_with_store(&*cs).await
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = storage_dir.join("libra.db");
+            let db = crate::internal::db::get_db_conn_instance_for_path(&db_path)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "failed to open target database '{}': {e}",
+                        db_path.display()
+                    )
+                })?;
+            read_receive_config_with_conn(&db).await
+        }
+    }
+}
+
 /// Apply a local push update to a Libra target repository at `target_path`.
 /// Writes any missing objects first, then updates each ref with compare-and-swap
 /// inside one transaction (all-or-nothing). No cwd switch.
+#[allow(dead_code)]
 pub(crate) async fn apply_local_push_to_libra(
     target_path: &Path,
     hash_kind: HashKind,
@@ -40,12 +642,44 @@ pub(crate) async fn apply_local_push_to_libra(
     dry_run: bool,
     force_override: bool,
 ) -> Result<Vec<String>, String> {
+    apply_local_push_to_libra_with_cert(
+        target_path,
+        hash_kind,
+        updates,
+        objs,
+        dry_run,
+        force_override,
+        None,
+    )
+    .await
+}
+
+/// Like [`apply_local_push_to_libra`], additionally verifying an optional signed
+/// push certificate and running target-side `pre-receive`/`update`/`post-receive`
+/// hooks with `GIT_PUSH_CERT*` environment variables.
+pub(crate) async fn apply_local_push_to_libra_with_cert(
+    target_path: &Path,
+    hash_kind: HashKind,
+    updates: &[PushRefUpdate],
+    objs: &HashSet<Entry>,
+    dry_run: bool,
+    force_override: bool,
+    push_cert: Option<&LocalPushCert>,
+) -> Result<Vec<String>, String> {
     let storage_dir = try_get_storage_path(Some(target_path.to_path_buf())).map_err(|e| {
         format!(
             "failed to open target repository '{}': {e}",
             target_path.display()
         )
     })?;
+    let backend = crate::storage::runtime::detect_repo_backend(&storage_dir).map_err(|e| {
+        format!(
+            "failed to detect target repository backend '{}': {e}",
+            storage_dir.display()
+        )
+    })?;
+    let recv_cfg = read_receive_config(&storage_dir, backend).await?;
+
     let objects_dir = storage_dir.join("objects");
 
     // Object store for the target (path-addressed, never the caller's cwd).
@@ -59,13 +693,51 @@ pub(crate) async fn apply_local_push_to_libra(
         }
     }
 
-    let backend = crate::storage::runtime::detect_repo_backend(&storage_dir).map_err(|e| {
-        format!(
-            "failed to detect target repository backend '{}': {e}",
-            storage_dir.display()
-        )
-    })?;
-    match backend {
+    let cert_env = if !dry_run && let Some(cert) = push_cert {
+        Some(verify_and_store_push_cert(
+            &storage,
+            hash_kind,
+            target_path,
+            cert,
+            recv_cfg.nonce_seed.as_deref(),
+            recv_cfg.nonce_slop,
+            recv_cfg.gpg_program.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
+    let hooks_dir = resolve_target_hooks_dir(&storage_dir, recv_cfg.hooks_path.as_deref());
+    let zero_oid = ObjectHash::zero_str(hash_kind).to_string();
+    let hook_lines: Vec<(String, String, String)> = updates
+        .iter()
+        .map(|u| {
+            let old = u.old_oid.clone().unwrap_or_else(|| zero_oid.clone());
+            let new = match u.kind {
+                PushRefUpdateKind::Update => u.new_oid.clone(),
+                PushRefUpdateKind::Delete => zero_oid.clone(),
+            };
+            (old, new, u.remote_ref.clone())
+        })
+        .collect();
+
+    if !dry_run && !hook_lines.is_empty() {
+        run_pre_receive_hook(&storage_dir, &hooks_dir, &hook_lines, cert_env.as_ref())?;
+        for (old_oid, new_oid, refname) in &hook_lines {
+            run_update_hook(
+                &storage_dir,
+                &hooks_dir,
+                refname,
+                old_oid,
+                new_oid,
+                cert_env.as_ref(),
+            )?;
+        }
+    }
+
+    let deny = recv_cfg.deny_current_branch;
+
+    let warnings = match backend {
         crate::storage::StorageBackendKind::Redb => {
             let config_store =
                 crate::storage::runtime::open_repo_config_store_read_only(&storage_dir)
@@ -86,17 +758,6 @@ pub(crate) async fn apply_local_push_to_libra(
                 })?;
             let checked_out =
                 target_checked_out_branch_with_store(&*config_store, &*git_store).await?;
-            let deny = match ConfigKv::get_with_store(&*config_store, "receive.denyCurrentBranch")
-                .await
-                .ok()
-                .flatten()
-                .map(|entry| entry.value.trim().to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("warn") => DenyCurrentBranch::Warn,
-                Some("ignore") => DenyCurrentBranch::Ignore,
-                _ => DenyCurrentBranch::Refuse,
-            };
             let mut warnings = Vec::new();
             let mut batch_ops = Vec::with_capacity(updates.len());
             let mut batch_refs = Vec::with_capacity(updates.len());
@@ -139,7 +800,7 @@ pub(crate) async fn apply_local_push_to_libra(
                     ));
                 }
             }
-            Ok(warnings)
+            Ok::<Vec<String>, String>(warnings)
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db_path = storage_dir.join("libra.db");
@@ -152,19 +813,6 @@ pub(crate) async fn apply_local_push_to_libra(
                     )
                 })?;
             let checked_out = target_checked_out_branch(&db).await?;
-            // Git's `receive.denyCurrentBranch`: `warn` updates the checked-out branch
-            // and tells the pusher, `ignore` does it silently, anything else refuses.
-            let deny = match ConfigKv::get_with_conn(&db, "receive.denyCurrentBranch")
-                .await
-                .ok()
-                .flatten()
-                .map(|entry| entry.value.trim().to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("warn") => DenyCurrentBranch::Warn,
-                Some("ignore") => DenyCurrentBranch::Ignore,
-                _ => DenyCurrentBranch::Refuse,
-            };
             let updates_owned = updates.to_vec();
             let checked_out_owned = checked_out.clone();
             write_transaction::<_, _, Vec<String>, String>(&db, |txn| {
@@ -198,7 +846,13 @@ pub(crate) async fn apply_local_push_to_libra(
                 sea_orm::TransactionError::Transaction(e) => e,
             })
         }
+    }?;
+
+    if !dry_run && !hook_lines.is_empty() {
+        run_post_receive_hook(&storage_dir, &hooks_dir, &hook_lines, cert_env.as_ref());
     }
+
+    Ok(warnings)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -982,6 +1636,115 @@ mod tests {
             "{stale_delete_on_deleted}"
         );
     }
+
+    #[tokio::test]
+    async fn redb_read_receive_config_fails_closed_on_corrupt_config_store() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let target_dir = tmp.path().join("target-redb-corrupt");
+        let dot_libra = target_dir.join(".libra");
+        std::fs::create_dir_all(dot_libra.join("objects")).expect("mkdir objects");
+        let paths = init_redb_repository_storage(&dot_libra)
+            .await
+            .expect("init redb target");
+
+        // 1. Genuinely absent keys resolve cleanly to default `.libra/hooks`.
+        let default_cfg = read_receive_config(&dot_libra, crate::storage::StorageBackendKind::Redb)
+            .await
+            .expect("unset keys must succeed");
+        assert_eq!(default_cfg.hooks_path, None);
+        assert_eq!(default_cfg.nonce_seed, None);
+        assert_eq!(default_cfg.nonce_slop, None);
+        assert_eq!(default_cfg.gpg_program, None);
+        assert_eq!(default_cfg.deny_current_branch, DenyCurrentBranch::Refuse);
+        assert_eq!(
+            resolve_target_hooks_dir(&dot_libra, default_cfg.hooks_path.as_deref()),
+            dot_libra.join("hooks")
+        );
+
+        // 2. Configured keys (including lowercase `core.hookspath`) are loaded faithfully.
+        let config_store = open_repo_config_store_read_write(&dot_libra)
+            .await
+            .expect("open redb config store");
+        ConfigKv::set_with_store(&*config_store, "core.hookspath", "policy-hooks", false)
+            .await
+            .expect("set core.hookspath");
+        ConfigKv::set_with_store(&*config_store, "receive.certNonceSeed", "seed-123", false)
+            .await
+            .expect("set receive.certNonceSeed");
+        ConfigKv::set_with_store(&*config_store, "receive.certNonceSlop", "30", false)
+            .await
+            .expect("set receive.certNonceSlop");
+        ConfigKv::set_with_store(&*config_store, "gpg.program", "/bin/mock-gpg", false)
+            .await
+            .expect("set gpg.program");
+        ConfigKv::set_with_store(&*config_store, "receive.denyCurrentBranch", "warn", false)
+            .await
+            .expect("set receive.denyCurrentBranch");
+        drop(config_store);
+
+        let loaded = read_receive_config(&dot_libra, crate::storage::StorageBackendKind::Redb)
+            .await
+            .expect("configured keys must load");
+        assert_eq!(loaded.hooks_path.as_deref(), Some("policy-hooks"));
+        assert_eq!(loaded.nonce_seed.as_deref(), Some("seed-123"));
+        assert_eq!(loaded.nonce_slop, Some(30));
+        assert_eq!(loaded.gpg_program.as_deref(), Some("/bin/mock-gpg"));
+        assert_eq!(loaded.deny_current_branch, DenyCurrentBranch::Warn);
+        assert_eq!(
+            resolve_target_hooks_dir(&dot_libra, loaded.hooks_path.as_deref()),
+            target_dir.join("policy-hooks")
+        );
+
+        // 3. Invalid `receive.certNonceSlop` fails closed instead of silently ignoring.
+        let config_store = open_repo_config_store_read_write(&dot_libra)
+            .await
+            .expect("open redb config store");
+        ConfigKv::set_with_store(&*config_store, "receive.certNonceSlop", "not-a-num", false)
+            .await
+            .expect("set invalid slop");
+        drop(config_store);
+        let bad_slop = read_receive_config(&dot_libra, crate::storage::StorageBackendKind::Redb)
+            .await
+            .expect_err("invalid receive.certNonceSlop must fail closed");
+        assert!(bad_slop.contains("receive.certNonceSlop"), "{bad_slop}");
+
+        // 4. Corrupting the redb store fails BOTH `read_receive_config` AND
+        //    `apply_local_push_to_libra` closed instead of skipping `core.hooksPath` hooks!
+        std::fs::write(&paths.git_db_path, b"corrupt-redb-database-bytes")
+            .expect("corrupt redb file");
+        let cfg_err = read_receive_config(&dot_libra, crate::storage::StorageBackendKind::Redb)
+            .await
+            .expect_err("corrupt redb config store must fail read_receive_config");
+        assert!(
+            cfg_err.contains("failed to open target config store")
+                || cfg_err.contains("failed to read target config"),
+            "{cfg_err}"
+        );
+
+        let updates = vec![PushRefUpdate {
+            local_ref: "refs/heads/feature".to_string(),
+            remote_ref: "refs/heads/feature".to_string(),
+            old_oid: None,
+            new_oid: "1111111111111111111111111111111111111111".to_string(),
+            kind: PushRefUpdateKind::Update,
+            forced: false,
+        }];
+        let push_err = apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &updates,
+            &HashSet::new(),
+            false,
+            false,
+        )
+        .await
+        .expect_err("local push must fail closed when redb target config store is corrupt");
+        assert!(
+            push_err.contains("failed to open target config store")
+                || push_err.contains("failed to read target config"),
+            "{push_err}"
+        );
+    }
 }
 
 #[cfg(all(test, feature = "storage-sqlite"))]
@@ -1178,5 +1941,406 @@ mod sqlite_tests {
         assert!(stale_delete.contains("expected"), "{stale_delete}");
 
         crate::internal::db::reset_db_conn_instance_for_path(&db_path).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_read_receive_config_and_local_push_fail_closed_when_config_kv_missing_or_corrupt()
+     {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let target_dir = tmp.path().join("target-sqlite-corrupt");
+        let dot_libra = target_dir.join(".libra");
+        std::fs::create_dir_all(dot_libra.join("objects")).expect("mkdir objects");
+        let db_path = dot_libra.join("libra.db");
+        let db = crate::internal::db::create_database(db_path.to_str().expect("utf8 db path"))
+            .await
+            .expect("create target sqlite db");
+
+        // 1. Genuinely absent keys resolve cleanly to default `.libra/hooks`.
+        let default_cfg =
+            read_receive_config(&dot_libra, crate::storage::StorageBackendKind::Sqlite)
+                .await
+                .expect("unset keys must succeed on sqlite");
+        assert_eq!(default_cfg.hooks_path, None);
+        assert_eq!(default_cfg.nonce_seed, None);
+        assert_eq!(default_cfg.nonce_slop, None);
+        assert_eq!(default_cfg.gpg_program, None);
+        assert_eq!(default_cfg.deny_current_branch, DenyCurrentBranch::Refuse);
+        assert_eq!(
+            resolve_target_hooks_dir(&dot_libra, default_cfg.hooks_path.as_deref()),
+            dot_libra.join("hooks")
+        );
+
+        // 2. Configured keys (including lowercase `core.hookspath`) are loaded faithfully.
+        ConfigKv::set_with_conn(&db, "core.hookspath", "policy-hooks", false)
+            .await
+            .expect("set core.hookspath");
+        ConfigKv::set_with_conn(&db, "receive.certNonceSeed", "seed-sqlite", false)
+            .await
+            .expect("set receive.certNonceSeed");
+        ConfigKv::set_with_conn(&db, "receive.certNonceSlop", "45", false)
+            .await
+            .expect("set receive.certNonceSlop");
+        ConfigKv::set_with_conn(&db, "gpg.program", "/bin/mock-gpg", false)
+            .await
+            .expect("set gpg.program");
+        ConfigKv::set_with_conn(&db, "receive.denyCurrentBranch", "ignore", false)
+            .await
+            .expect("set receive.denyCurrentBranch");
+
+        let loaded = read_receive_config(&dot_libra, crate::storage::StorageBackendKind::Sqlite)
+            .await
+            .expect("configured keys must load on sqlite");
+        assert_eq!(loaded.hooks_path.as_deref(), Some("policy-hooks"));
+        assert_eq!(loaded.nonce_seed.as_deref(), Some("seed-sqlite"));
+        assert_eq!(loaded.nonce_slop, Some(45));
+        assert_eq!(loaded.gpg_program.as_deref(), Some("/bin/mock-gpg"));
+        assert_eq!(loaded.deny_current_branch, DenyCurrentBranch::Ignore);
+
+        // 3. Dropping `config_kv` keeps SQLite openable, proving config query errors
+        //    themselves fail closed instead of falling back to `.libra/hooks`!
+        db.execute_unprepared("DROP TABLE config_kv")
+            .await
+            .expect("drop config_kv");
+        drop(db);
+        crate::internal::db::reset_db_conn_instance_for_path(&db_path).await;
+
+        let query_err = read_receive_config(&dot_libra, crate::storage::StorageBackendKind::Sqlite)
+            .await
+            .expect_err("missing config_kv must fail read_receive_config closed");
+        assert!(
+            query_err.contains("failed to read target config"),
+            "{query_err}"
+        );
+
+        let updates = vec![PushRefUpdate {
+            local_ref: "refs/heads/feature".to_string(),
+            remote_ref: "refs/heads/feature".to_string(),
+            old_oid: None,
+            new_oid: "2222222222222222222222222222222222222222".to_string(),
+            kind: PushRefUpdateKind::Update,
+            forced: false,
+        }];
+        let push_err = apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &updates,
+            &HashSet::new(),
+            false,
+            false,
+        )
+        .await
+        .expect_err("local push must fail closed when target config_kv cannot be read");
+        assert!(
+            push_err.contains("failed to read target config"),
+            "{push_err}"
+        );
+
+        // Target `reference` table must still have zero branches inserted!
+        let db_check = crate::internal::db::get_db_conn_instance_for_path(&db_path)
+            .await
+            .expect("reopen target sqlite db");
+        assert!(
+            reference::Entity::find()
+                .filter(reference::Column::Name.eq(Some("feature".to_string())))
+                .one(&db_check)
+                .await
+                .expect("query feature branch")
+                .is_none(),
+            "failed-closed push must not update target refs"
+        );
+        drop(db_check);
+        crate::internal::db::reset_db_conn_instance_for_path(&db_path).await;
+
+        // 4. Corrupting `libra.db` with non-SQLite bytes also fails closed!
+        std::fs::write(&db_path, b"not-a-valid-sqlite-database").expect("corrupt libra.db");
+        let corrupt_err =
+            read_receive_config(&dot_libra, crate::storage::StorageBackendKind::Sqlite)
+                .await
+                .expect_err("corrupt libra.db must fail read_receive_config closed");
+        assert!(
+            corrupt_err.contains("failed to open target database")
+                || corrupt_err.contains("failed to read target config"),
+            "{corrupt_err}"
+        );
+        crate::internal::db::reset_db_conn_instance_for_path(&db_path).await;
+    }
+}
+
+#[cfg(test)]
+mod receive_config_store_tests {
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::{
+        internal::db::schema::DatabaseRole,
+        storage::{
+            ConfigEntry, ConfigStore, LegacyConfigEntry, SchemaVersionReceipt, StorageBackendError,
+            StorageBackendKind, StorageResult,
+        },
+    };
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CallIndexFailingConfigStore {
+        fail_on_call: usize,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ConfigStore for CallIndexFailingConfigStore {
+        fn role(&self) -> DatabaseRole {
+            DatabaseRole::Repository
+        }
+
+        fn backend(&self) -> StorageBackendKind {
+            StorageBackendKind::Redb
+        }
+
+        async fn get(&self, _key: &str) -> StorageResult<Option<ConfigEntry>> {
+            Err(StorageBackendError::io(
+                "simulated get failure",
+                std::io::Error::other("corrupt config store"),
+            ))
+        }
+
+        async fn get_all(&self, _key: &str) -> StorageResult<Vec<ConfigEntry>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_by_prefix(&self, _prefix: &str) -> StorageResult<Vec<ConfigEntry>> {
+            Err(StorageBackendError::io(
+                "simulated prefix query failure",
+                std::io::Error::other("corrupt config store"),
+            ))
+        }
+
+        async fn list_all(&self) -> StorageResult<Vec<ConfigEntry>> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if idx == self.fail_on_call {
+                return Err(StorageBackendError::io(
+                    "simulated list_all query failure",
+                    std::io::Error::other("corrupt config store"),
+                ));
+            }
+            Ok(Vec::new())
+        }
+
+        async fn set(&self, _key: &str, _value: &str, _encrypted: bool) -> StorageResult<()> {
+            Ok(())
+        }
+
+        async fn add(&self, _key: &str, _value: &str, _encrypted: bool) -> StorageResult<()> {
+            Ok(())
+        }
+
+        async fn unset(&self, _key: &str) -> StorageResult<usize> {
+            Ok(0)
+        }
+
+        async fn unset_all(&self, _key: &str) -> StorageResult<usize> {
+            Ok(0)
+        }
+
+        async fn cas_plaintext_values(
+            &self,
+            _key: &str,
+            _expected: &[String],
+            _new_values: &[String],
+        ) -> StorageResult<bool> {
+            Ok(false)
+        }
+
+        async fn remove_section(&self, _section: &str) -> StorageResult<usize> {
+            Ok(0)
+        }
+
+        async fn rename_section(
+            &self,
+            _old_section: &str,
+            _new_section: &str,
+        ) -> StorageResult<usize> {
+            Ok(0)
+        }
+
+        async fn list_legacy_entries(&self) -> StorageResult<Vec<LegacyConfigEntry>> {
+            Ok(Vec::new())
+        }
+
+        async fn insert_legacy_entry(&self, _entry: &LegacyConfigEntry) -> StorageResult<()> {
+            Ok(())
+        }
+
+        async fn list_schema_receipts(&self) -> StorageResult<Vec<SchemaVersionReceipt>> {
+            Ok(Vec::new())
+        }
+
+        async fn record_schema_receipt(
+            &self,
+            _receipt: &SchemaVersionReceipt,
+        ) -> StorageResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn read_receive_config_with_store_propagates_prefix_read_errors() {
+        for (call_idx, expected_key) in [
+            (0, "receive.certNonceSeed"),
+            (1, "receive.certNonceSlop"),
+            (2, "gpg.program"),
+            (3, "core.hooksPath"),
+            (4, "receive.denyCurrentBranch"),
+        ] {
+            let store = CallIndexFailingConfigStore {
+                fail_on_call: call_idx,
+                calls: AtomicUsize::new(0),
+            };
+            let err = read_receive_config_with_store(&store)
+                .await
+                .expect_err("storage error must fail read_receive_config_with_store closed");
+            assert!(
+                err.contains(expected_key),
+                "expected error mentioning '{expected_key}', got: {err}"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
+    #[tokio::test]
+    async fn read_receive_config_case_variant_precedence_matches_between_sqlite_and_redb() {
+        use crate::storage::{
+            RedbConfigStore, StorageBackendKind,
+            manifest::{StorageFormatManifest, publish_storage_manifest},
+        };
+
+        for (first_key, first_val, second_key, second_val, expected_deny) in [
+            (
+                "receive.denycurrentbranch",
+                "ignore",
+                "receive.denyCurrentBranch",
+                "refuse",
+                DenyCurrentBranch::Refuse,
+            ),
+            (
+                "receive.denyCurrentBranch",
+                "refuse",
+                "receive.denycurrentbranch",
+                "ignore",
+                DenyCurrentBranch::Ignore,
+            ),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+
+            // SQLite repo
+            let sqlite_dot = tmp.path().join("sqlite/.libra");
+            std::fs::create_dir_all(sqlite_dot.join("objects")).expect("mkdir sqlite objects");
+            let db_path = sqlite_dot.join("libra.db");
+            let db = crate::internal::db::create_database(db_path.to_str().expect("utf8 db path"))
+                .await
+                .expect("create sqlite db");
+            ConfigKv::set_with_conn(&db, first_key, first_val, false)
+                .await
+                .expect("sqlite set first");
+            ConfigKv::set_with_conn(&db, second_key, second_val, false)
+                .await
+                .expect("sqlite set second");
+            drop(db);
+            crate::internal::db::reset_db_conn_instance_for_path(&db_path).await;
+
+            // Redb repo
+            let redb_dot = tmp.path().join("redb/.libra");
+            std::fs::create_dir_all(redb_dot.join("objects")).expect("mkdir redb objects");
+            let manifest = StorageFormatManifest::new_redb_finalized(1).expect("redb manifest");
+            let (git_redb_path, _) = manifest
+                .resolve_paths(&redb_dot)
+                .expect("resolve redb paths");
+            if let Some(parent) = git_redb_path.parent() {
+                std::fs::create_dir_all(parent).expect("mkdir redb parent");
+            }
+            let redb_store = RedbConfigStore::create(&git_redb_path, DatabaseRole::Repository)
+                .expect("create redb config store");
+            redb_store
+                .set(first_key, first_val, false)
+                .await
+                .expect("redb set first");
+            redb_store
+                .set(second_key, second_val, false)
+                .await
+                .expect("redb set second");
+            drop(redb_store);
+            publish_storage_manifest(&redb_dot, &manifest).expect("publish redb manifest");
+
+            let sqlite_cfg = read_receive_config(&sqlite_dot, StorageBackendKind::Sqlite)
+                .await
+                .expect("read sqlite receive config");
+            let redb_cfg = read_receive_config(&redb_dot, StorageBackendKind::Redb)
+                .await
+                .expect("read redb receive config");
+
+            assert_eq!(
+                sqlite_cfg.deny_current_branch, expected_deny,
+                "sqlite should select most recently inserted case variant ({first_key} -> {second_key})"
+            );
+            assert_eq!(
+                redb_cfg.deny_current_branch, sqlite_cfg.deny_current_branch,
+                "redb and sqlite must resolve coexisting case variants identically ({first_key} -> {second_key})"
+            );
+            crate::internal::db::reset_db_conn_instance_for_path(&db_path).await;
+        }
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn read_receive_config_redb_case_variant_selects_latest_row_id() {
+        use crate::storage::{
+            RedbConfigStore, StorageBackendKind,
+            manifest::{StorageFormatManifest, publish_storage_manifest},
+        };
+
+        for (first_key, first_val, second_key, second_val, expected_deny) in [
+            (
+                "receive.denycurrentbranch",
+                "ignore",
+                "receive.denyCurrentBranch",
+                "refuse",
+                DenyCurrentBranch::Refuse,
+            ),
+            (
+                "receive.denyCurrentBranch",
+                "refuse",
+                "receive.denycurrentbranch",
+                "ignore",
+                DenyCurrentBranch::Ignore,
+            ),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let redb_dot = tmp.path().join("redb/.libra");
+            std::fs::create_dir_all(redb_dot.join("objects")).expect("mkdir redb objects");
+            let manifest = StorageFormatManifest::new_redb_finalized(1).expect("redb manifest");
+            let (git_redb_path, _) = manifest
+                .resolve_paths(&redb_dot)
+                .expect("resolve redb paths");
+            if let Some(parent) = git_redb_path.parent() {
+                std::fs::create_dir_all(parent).expect("mkdir redb parent");
+            }
+            let redb_store = RedbConfigStore::create(&git_redb_path, DatabaseRole::Repository)
+                .expect("create redb config store");
+            redb_store
+                .set(first_key, first_val, false)
+                .await
+                .expect("redb set first");
+            redb_store
+                .set(second_key, second_val, false)
+                .await
+                .expect("redb set second");
+            drop(redb_store);
+            publish_storage_manifest(&redb_dot, &manifest).expect("publish redb manifest");
+
+            let redb_cfg = read_receive_config(&redb_dot, StorageBackendKind::Redb)
+                .await
+                .expect("read redb receive config");
+            assert_eq!(redb_cfg.deny_current_branch, expected_deny);
+        }
     }
 }

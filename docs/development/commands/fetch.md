@@ -493,3 +493,4 @@ ext:: runs the command as an argument vector and does not use a shell
 - `CFP-06`：支持自定义命名空间 `--prune` 与 `--refmap=""` 显式 `<src>:<dst>`。
 - `CFP-08`（重开并闭环 D20/PD-06）：本地 Libra 远程支持 `--depth` 与 `--unshallow`，计算真实深度边界并维护 `.libra/shallow`。
 - `CFP-16`：空 `remote.<name>.fetch` 仅拉取 `HEAD`（不回退默认分支通配映射）。
+- 2026-12-06（Wave AE `CFP-24` / `#997`、`CFP-25` / `#1000`、`MP2-08` / `#998`）：支持无目标 tag/非分支 refspec DWIM（关闭 `DEFER-I997-01`）、多 refspec 运行时失败原子回滚与 `--dry-run` 校验。

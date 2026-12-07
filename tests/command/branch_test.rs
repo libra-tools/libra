@@ -13630,3 +13630,378 @@ fn rbt11_branch_lists_heads_symrefs_and_t3203_ahead_behind_tc0301_tc0305() {
         )
     );
 }
+
+/// CFP-03 AC5 (`TC-0180` / `t/t3200-branch.sh#188`):
+/// `libra branch --delete-merged <pattern>` with `--dry-run`, `remote.<r>.push`
+/// self-push skip, `branch.<name>.deleteMerged=false`, bare remote name via
+/// `refs/remotes/<r>/HEAD`, local upstream chain protection, branch-pattern
+/// filtering, `-i`, and `--json`.
+#[test]
+fn cfp03_branch_delete_merged_git_parity() {
+    let tmp = tempdir().expect("tempdir");
+    let origin = tmp.path().join("origin.git");
+    let custom = tmp.path().join("custom.git");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&origin).expect("mkdir origin");
+    fs::create_dir_all(&custom).expect("mkdir custom");
+    fs::create_dir_all(&work).expect("mkdir work");
+
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", origin.to_str().unwrap()], tmp.path()),
+        "init bare origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", custom.to_str().unwrap()], tmp.path()),
+        "init bare custom",
+    );
+
+    init_repo_via_cli(&work);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Delete Merged"], &work),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "dm@example.com"], &work),
+        "user.email",
+    );
+    fs::write(work.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], &work), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &work),
+        "commit base",
+    );
+
+    // 1. `--dry-run` without `--delete-merged` must fail with exit 128.
+    let bad_dry = run_libra_command(&["branch", "--dry-run"], &work);
+    assert_eq!(
+        bad_dry.status.code(),
+        Some(128),
+        "expected exit 128 for --dry-run without --delete-merged, stderr={}",
+        String::from_utf8_lossy(&bad_dry.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_dry.stderr).contains("--dry-run requires --delete-merged")
+    );
+
+    // 2. Push `main` to origin & custom, fetch so tracking refs exist.
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+            &work,
+        ),
+        "remote add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "custom", custom.to_str().unwrap()],
+            &work,
+        ),
+        "remote add custom",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "-u", "origin", "main"], &work),
+        "push -u origin main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "custom", "main"], &work),
+        "push custom main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &work),
+        "fetch origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "custom"], &work),
+        "fetch custom",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            &work,
+        ),
+        "set origin/HEAD",
+    );
+
+    // Create branches at base (merged into origin/main & custom/main):
+    // - `feat/merged`: tracks origin/main -> eligible for deletion
+    // - `feat/protected`: tracks origin/main, branch.feat/protected.deleteMerged = false -> skipped
+    // - `feat/unmerged`: tracks origin/main, has extra commit -> NOT merged
+    // - `custom-push-same`: tracks custom/main, remote.custom.push maps it to refs/heads/main -> skipped (`t3200#188`)
+    // - `chain-a` -> tracks origin/main (merged)
+    // - `chain-b` -> tracks local `chain-a` (merged)
+    // - `chain-c` -> tracks local `chain-b` (unmerged) => `chain-b` spared & upstream cleared; `chain-a` deleted!
+    // - `stay-here`: checked out so `main` is NOT current (we can verify `main` is skipped due to same-name push!)
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "feat/merged", "origin/main"], &work),
+        "create feat/merged",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--track", "feat/protected", "origin/main"],
+            &work,
+        ),
+        "create feat/protected",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "branch.feat/protected.deleteMerged", "false"],
+            &work,
+        ),
+        "disable deleteMerged on feat/protected",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--track", "feat/unmerged", "origin/main"],
+            &work,
+        ),
+        "create feat/unmerged",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "feat/unmerged"], &work),
+        "switch feat/unmerged",
+    );
+    fs::write(work.join("unmerged.txt"), "unmerged\n").expect("write unmerged");
+    assert_cli_success(
+        &run_libra_command(&["add", "unmerged.txt"], &work),
+        "add unmerged",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "unmerged", "--no-verify"], &work),
+        "commit unmerged",
+    );
+
+    // Custom push refspec redirecting `custom-push-same` to `custom`'s `main` (same as its upstream!).
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--track", "custom-push-same", "custom/main"],
+            &work,
+        ),
+        "create custom-push-same",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "remote.custom.push",
+                "refs/heads/custom-push-same:refs/heads/main",
+            ],
+            &work,
+        ),
+        "set remote.custom.push",
+    );
+
+    // Local upstream chain: chain-a -> origin/main, chain-b -> chain-a, chain-c -> chain-b (unmerged)
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "chain-a", "origin/main"], &work),
+        "create chain-a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track=direct", "chain-b", "chain-a"], &work),
+        "create chain-b",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["switch", "-c", "chain-c", "--track=direct", "chain-b"],
+            &work,
+        ),
+        "create chain-c",
+    );
+    fs::write(work.join("chain.txt"), "chain-c\n").expect("write chain");
+    assert_cli_success(
+        &run_libra_command(&["add", "chain.txt"], &work),
+        "add chain",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "chain-c", "--no-verify"], &work),
+        "commit chain-c",
+    );
+
+    // Switch to an unrelated branch `stay-here` so `main` is NOT checked out.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "stay-here", "main"], &work),
+        "switch -c stay-here",
+    );
+
+    let branch_exists = |name: &str| {
+        run_libra_command(
+            &["show-ref", "--verify", &format!("refs/heads/{name}")],
+            &work,
+        )
+        .status
+        .success()
+    };
+
+    // 3. Dry run with bare remote name `origin` (resolves via `refs/remotes/origin/HEAD` -> `origin/main`).
+    //    `chain-a` is protected here because `chain-b` (tracking `chain-a`) does not match `origin`!
+    let dry = run_libra_command(&["branch", "--dry-run", "--delete-merged", "origin"], &work);
+    assert_cli_success(&dry, "branch --dry-run --delete-merged origin");
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry_out.contains("Would delete branch feat/merged"),
+        "dry-run stdout:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("Would delete branch chain-a"),
+        "chain-a must be protected while chain-b is not matched:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("Would delete branch main"),
+        "same-name main must be skipped:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("Would delete branch feat/unmerged"),
+        "unmerged branch must be skipped:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("Would delete branch chain-b"),
+        "local upstream of unmerged chain-c must be spared:\n{dry_out}"
+    );
+    assert!(
+        dry_err.contains("Skipping 'feat/protected' (branch.feat/protected.deleteMerged is false)"),
+        "expected deleteMerged=false skip notice on stderr:\n{dry_err}"
+    );
+    assert!(
+        branch_exists("feat/merged") && branch_exists("chain-a"),
+        "dry-run must not delete any branch"
+    );
+
+    // Dry run matching BOTH `origin` and `chain-a` DOES plan deleting `chain-a` while sparing `chain-b`!
+    let dry_both = run_libra_command(
+        &[
+            "branch",
+            "--dry-run",
+            "--delete-merged",
+            "origin",
+            "--delete-merged",
+            "chain-a",
+        ],
+        &work,
+    );
+    assert_cli_success(
+        &dry_both,
+        "branch --dry-run --delete-merged origin --delete-merged chain-a",
+    );
+    let dry_both_out = String::from_utf8_lossy(&dry_both.stdout);
+    assert!(
+        dry_both_out.contains("Would delete branch feat/merged")
+            && dry_both_out.contains("Would delete branch chain-a")
+            && !dry_both_out.contains("Would delete branch chain-b"),
+        "dry-run both stdout:\n{dry_both_out}"
+    );
+
+    // 4. Custom push mapping protection (`t/t3200-branch.sh#188`):
+    //    `custom-push-same` pushes to `custom/main`, so `--delete-merged custom/main` must skip it!
+    let custom_out = run_libra_command(&["branch", "--delete-merged", "custom/main"], &work);
+    assert_cli_success(&custom_out, "branch --delete-merged custom/main");
+    assert!(
+        branch_exists("custom-push-same"),
+        "branch pushing to its own upstream via remote.custom.push must not be deleted"
+    );
+
+    // Adding a negative push refspec `^refs/heads/custom-push-same` un-maps it -> now deletable!
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "--add",
+                "remote.custom.push",
+                "^refs/heads/custom-push-same",
+            ],
+            &work,
+        ),
+        "add negative push refspec",
+    );
+    let custom_del = run_libra_command(&["branch", "--delete-merged", "custom/main"], &work);
+    assert_cli_success(
+        &custom_del,
+        "delete custom-push-same after negative push refspec",
+    );
+    assert!(
+        !branch_exists("custom-push-same"),
+        "negative push refspec removes self-push protection, so branch must be deleted"
+    );
+
+    // 5. Real `--delete-merged origin/main` + `--delete-merged chain-a`:
+    //    deletes `feat/merged` and `chain-a`, spares `chain-b` (clearing its upstream!),
+    //    keeps `main`, `feat/protected`, `feat/unmerged`, `chain-c`, `stay-here`.
+    let real = run_libra_command(
+        &[
+            "branch",
+            "--delete-merged",
+            "origin/main",
+            "--delete-merged",
+            "chain-a",
+        ],
+        &work,
+    );
+    assert_cli_success(
+        &real,
+        "branch --delete-merged origin/main --delete-merged chain-a",
+    );
+    let real_out = String::from_utf8_lossy(&real.stdout);
+    assert!(real_out.contains("Deleted branch feat/merged"));
+    assert!(real_out.contains("Deleted branch chain-a"));
+    assert!(!branch_exists("feat/merged"));
+    assert!(!branch_exists("chain-a"));
+    assert!(branch_exists("main"), "same-name main kept");
+    assert!(branch_exists("feat/protected"), "deleteMerged=false kept");
+    assert!(branch_exists("feat/unmerged"), "unmerged kept");
+    assert!(branch_exists("chain-b"), "spared local upstream kept");
+    assert!(branch_exists("chain-c"), "unmerged child kept");
+    assert!(branch_exists("stay-here"), "current branch kept");
+
+    // `chain-b` was spared while its local upstream `chain-a` was deleted -> upstream cleared!
+    assert!(
+        !run_libra_command(&["config", "get", "branch.chain-b.remote"], &work)
+            .status
+            .success(),
+        "spared branch.chain-b.remote must be cleared when chain-a is deleted"
+    );
+    assert!(
+        !run_libra_command(&["config", "get", "branch.chain-b.merge"], &work)
+            .status
+            .success(),
+        "spared branch.chain-b.merge must be cleared when chain-a is deleted"
+    );
+
+    // 6. Redirecting `remote.origin.push` away from `refs/heads/main` allows deleting `main`!
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "remote.origin.push",
+                "refs/heads/*:refs/heads/published/*",
+            ],
+            &work,
+        ),
+        "redirect remote.origin.push",
+    );
+    let json_del = run_libra_command(
+        &[
+            "--json",
+            "branch",
+            "--delete-merged",
+            "origin/main",
+            "MAIN",
+            "-i",
+        ],
+        &work,
+    );
+    assert_cli_success(
+        &json_del,
+        "--json branch --delete-merged origin/main MAIN -i",
+    );
+    assert!(
+        !branch_exists("main"),
+        "main must be deleted when remote.origin.push redirects it away and -i matches MAIN"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_del.stdout).expect("valid json output");
+    assert_eq!(parsed["data"]["dry_run"], false);
+    assert_eq!(parsed["data"]["deleted"][0]["name"], "main");
+}

@@ -143,6 +143,19 @@ pub struct DiffTreeArgs {
     /// (equivalent to passing `-C` twice).
     #[clap(long = "find-copies-harder")]
     pub find_copies_harder: bool,
+    /// Enable the indent heuristic to shift ambiguous hunk boundaries onto
+    /// cleaner indentation breaks (`--indent-heuristic`).
+    #[clap(
+        long = "indent-heuristic",
+        overrides_with_all = ["indent_heuristic", "no_indent_heuristic"]
+    )]
+    pub indent_heuristic: bool,
+    /// Disable the indent heuristic (`--no-indent-heuristic`).
+    #[clap(
+        long = "no-indent-heuristic",
+        overrides_with_all = ["indent_heuristic", "no_indent_heuristic"]
+    )]
+    pub no_indent_heuristic: bool,
     /// The "old" tree-ish, or the commit to diff against its first parent.
     #[clap(value_name = "TREE-A", required = false)]
     pub tree_a: Option<String>,
@@ -190,6 +203,19 @@ pub struct DiffIndexArgs {
     /// Suppress all output and exit 1 when there are differences.
     #[clap(long)]
     pub quiet: bool,
+    /// Enable the indent heuristic to shift ambiguous hunk boundaries onto
+    /// cleaner indentation breaks (`--indent-heuristic`).
+    #[clap(
+        long = "indent-heuristic",
+        overrides_with_all = ["indent_heuristic", "no_indent_heuristic"]
+    )]
+    pub indent_heuristic: bool,
+    /// Disable the indent heuristic (`--no-indent-heuristic`).
+    #[clap(
+        long = "no-indent-heuristic",
+        overrides_with_all = ["indent_heuristic", "no_indent_heuristic"]
+    )]
+    pub no_indent_heuristic: bool,
     /// The tree-ish to compare.
     #[clap(value_name = "TREE")]
     pub tree: String,
@@ -299,6 +325,68 @@ pub struct DiffFilesArgs {
     /// Suppress all output and exit 1 when there are differences.
     #[clap(long)]
     pub quiet: bool,
+    /// Do not quote pathnames and use NUL bytes as record and field terminators (`-z`).
+    #[clap(short = 'z', long = "null")]
+    pub null: bool,
+    /// Generate patches with `<N>` lines of context (`-U<n>`, `--unified=<n>`).
+    #[clap(short = 'U', long = "unified", value_name = "N")]
+    pub unified: Option<usize>,
+    /// Warn about whitespace errors and leftover conflict markers (exits 2 if found).
+    #[clap(long = "check")]
+    pub check: bool,
+    /// Ignore whitespace changes at end of line (`--ignore-space-at-eol`).
+    #[clap(long = "ignore-space-at-eol")]
+    pub ignore_space_at_eol: bool,
+    /// Ignore changes in amount of whitespace (`-b`, `--ignore-space-change`).
+    #[clap(short = 'b', long = "ignore-space-change")]
+    pub ignore_space_change: bool,
+    /// Ignore all whitespace when comparing lines (`-w`, `--ignore-all-space`).
+    #[clap(short = 'w', long = "ignore-all-space")]
+    pub ignore_all_space: bool,
+    /// Ignore carriage-return at end of line (`--ignore-cr-at-eol`).
+    #[clap(long = "ignore-cr-at-eol")]
+    pub ignore_cr_at_eol: bool,
+    /// Ignore changes whose lines are all blank (`--ignore-blank-lines`).
+    #[clap(long = "ignore-blank-lines")]
+    pub ignore_blank_lines: bool,
+    /// Disable external diff drivers (`--no-ext-diff`).
+    #[clap(long = "no-ext-diff")]
+    pub no_ext_diff: bool,
+    /// Show full pre- and post-image blob object names on patch `index` lines.
+    #[clap(long = "full-index")]
+    pub full_index: bool,
+    /// Output a binary patch (`GIT binary patch`) for binary files.
+    #[clap(long = "binary")]
+    pub binary: bool,
+    /// Swap the two sides of the diff (`-R`, `--reverse`).
+    #[clap(short = 'R', long = "reverse")]
+    pub reverse: bool,
+    /// Select change kinds by Git status letters (`--diff-filter=<FILTER>`).
+    #[clap(long = "diff-filter", value_name = "FILTER")]
+    pub diff_filter: Option<String>,
+    /// Write diff output to a specific file instead of stdout.
+    #[clap(long, value_name = "FILENAME")]
+    pub output: Option<String>,
+    /// Enable the indent heuristic (`--indent-heuristic`).
+    #[clap(
+        long = "indent-heuristic",
+        overrides_with_all = ["indent_heuristic", "no_indent_heuristic"]
+    )]
+    pub indent_heuristic: bool,
+    /// Disable the indent heuristic (`--no-indent-heuristic`).
+    #[clap(
+        long = "no-indent-heuristic",
+        overrides_with_all = ["indent_heuristic", "no_indent_heuristic"]
+    )]
+    pub no_indent_heuristic: bool,
+    /// Highlight whitespace errors in `context`, `old`, or `new` lines.
+    #[clap(
+        long = "ws-error-highlight",
+        value_name = "KIND",
+        value_delimiter = ',',
+        action = clap::ArgAction::Append
+    )]
+    pub ws_error_highlight: Vec<String>,
     /// Optional path limiters (accepted with or without `--`).
     #[clap(value_name = "PATH")]
     pub paths: Vec<String>,
@@ -828,6 +916,11 @@ async fn execute_tree_delegated(
     }
     if args.null {
         argv.push("-z".to_string());
+    }
+    if args.indent_heuristic {
+        argv.push("--indent-heuristic".to_string());
+    } else if args.no_indent_heuristic {
+        argv.push("--no-indent-heuristic".to_string());
     }
     if force_raw {
         argv.push("--plumbing-raw".to_string());
@@ -2617,6 +2710,11 @@ pub async fn execute_index_safe(args: DiffIndexArgs, output: &OutputConfig) -> C
     if args.cached {
         argv.push("--staged".to_string());
     }
+    if args.indent_heuristic {
+        argv.push("--indent-heuristic".to_string());
+    } else if args.no_indent_heuristic {
+        argv.push("--no-indent-heuristic".to_string());
+    }
     push_output_mode(
         &mut argv,
         PlumbingOutputMode {
@@ -2665,36 +2763,92 @@ pub async fn execute_files_safe(args: DiffFilesArgs, output: &OutputConfig) -> C
     let combined_raw_with_patch = (args.patch_with_raw || (raw && args.patch))
         && !args.no_patch
         && !args.quiet
+        && !args.check
         && !args.name_only
         && !args.name_status;
     let mut argv = vec!["diff".to_string()];
-    push_output_mode(
-        &mut argv,
-        PlumbingOutputMode {
-            patch: args.patch || args.patch_with_raw,
-            patch_with_stat: args.patch_with_stat,
-            stat: args.stat,
-            numstat: args.numstat,
-            shortstat: args.shortstat,
-            summary: args.summary,
-            compact_summary: args.compact_summary,
-            dirstat: args.dirstat.clone(),
-            cumulative: args.cumulative,
-            dirstat_by_file: args.dirstat_by_file.clone(),
-            no_patch: args.no_patch,
-            quiet: args.quiet,
-            raw: raw || args.patch_with_raw,
-            name_only: args.name_only,
-            name_status: args.name_status,
-        },
-    );
-    argv.push("--plumbing-raw".to_string());
-    if args.patch_with_stat && !args.no_patch && !args.quiet && !args.name_only && !args.name_status
-    {
-        argv.push("--no-ext-diff".to_string());
+    if args.check {
+        argv.push("--check".to_string());
+    } else {
+        push_output_mode(
+            &mut argv,
+            PlumbingOutputMode {
+                patch: args.patch || args.patch_with_raw,
+                patch_with_stat: args.patch_with_stat,
+                stat: args.stat,
+                numstat: args.numstat,
+                shortstat: args.shortstat,
+                summary: args.summary,
+                compact_summary: args.compact_summary,
+                dirstat: args.dirstat.clone(),
+                cumulative: args.cumulative,
+                dirstat_by_file: args.dirstat_by_file.clone(),
+                no_patch: args.no_patch,
+                quiet: args.quiet,
+                raw: raw || args.patch_with_raw,
+                name_only: args.name_only,
+                name_status: args.name_status,
+            },
+        );
     }
+    argv.push("--plumbing-raw".to_string());
+    if args.null {
+        argv.push("-z".to_string());
+    }
+    if let Some(n) = args.unified {
+        argv.push(format!("-U{n}"));
+    }
+    if args.ignore_space_at_eol {
+        argv.push("--ignore-space-at-eol".to_string());
+    }
+    if args.ignore_space_change {
+        argv.push("--ignore-space-change".to_string());
+    }
+    if args.ignore_all_space {
+        argv.push("--ignore-all-space".to_string());
+    }
+    if args.ignore_cr_at_eol {
+        argv.push("--ignore-cr-at-eol".to_string());
+    }
+    if args.ignore_blank_lines {
+        argv.push("--ignore-blank-lines".to_string());
+    }
+    if args.full_index {
+        argv.push("--full-index".to_string());
+    }
+    if args.binary {
+        argv.push("--binary".to_string());
+    }
+    if args.reverse {
+        argv.push("-R".to_string());
+    }
+    if let Some(filter) = &args.diff_filter {
+        argv.push(format!("--diff-filter={filter}"));
+    }
+    if let Some(out_path) = &args.output {
+        argv.push("--output".to_string());
+        argv.push(out_path.clone());
+    }
+    if args.indent_heuristic {
+        argv.push("--indent-heuristic".to_string());
+    } else if args.no_indent_heuristic {
+        argv.push("--no-indent-heuristic".to_string());
+    }
+    for kind in &args.ws_error_highlight {
+        argv.push(format!("--ws-error-highlight={kind}"));
+    }
+    let need_no_ext_diff = args.no_ext_diff
+        || combined_raw_with_patch
+        || (args.patch_with_stat
+            && !args.no_patch
+            && !args.quiet
+            && !args.check
+            && !args.name_only
+            && !args.name_status);
     if combined_raw_with_patch {
         argv.push("--plumbing-raw-with-patch".to_string());
+    }
+    if need_no_ext_diff {
         argv.push("--no-ext-diff".to_string());
     }
     push_paths(&mut argv, &args.paths);
@@ -2702,7 +2856,7 @@ pub async fn execute_files_safe(args: DiffFilesArgs, output: &OutputConfig) -> C
         argv,
         output,
         args.exit_code || args.quiet,
-        true,
+        !args.check,
         args.quiet,
         None,
     )

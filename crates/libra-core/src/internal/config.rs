@@ -955,18 +955,31 @@ impl ConfigKv {
     }
 
     /// Storage-trait counterpart of [`Self::get_var_case_insensitive_with_conn`].
+    ///
+    /// Uses [`crate::storage::config_store::ConfigStore::list_all`] — which returns rows ordered by ascending
+    /// primary row `id` on both SQLite (`ORDER BY id ASC`) and Redb
+    /// (`CONFIG_KV_TABLE` `u64` primary key) — and scans in reverse so coexisting
+    /// case-variant keys always select the highest-`id` (most recently inserted)
+    /// row identically to [`Self::get_var_case_insensitive_with_conn`].
     pub async fn get_var_case_insensitive_with_store(
         store: &dyn crate::storage::config_store::ConfigStore,
         prefix: &str,
         variable: &str,
     ) -> Result<Option<ConfigKvEntry>> {
-        let rows = Self::get_by_prefix_with_store(store, prefix).await?;
+        let rows = store.list_all().await.map_err(|err| {
+            anyhow!("failed to query config_kv for case-insensitive variable: {err}")
+        })?;
         let needle = variable.to_ascii_lowercase();
-        Ok(rows.into_iter().rev().find(|entry| {
+        Ok(rows.into_iter().rev().find_map(|entry| {
             entry
                 .key
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.to_ascii_lowercase() == needle)
+                .then_some(ConfigKvEntry {
+                    key: entry.key,
+                    value: entry.value,
+                    encrypted: entry.encrypted,
+                })
         }))
     }
 

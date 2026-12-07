@@ -7,7 +7,6 @@ use std::{
     cmp::Ordering,
     collections::HashSet,
     io::{self, BufRead, BufReader, Write},
-    str::FromStr,
 };
 
 use clap::Parser;
@@ -353,7 +352,7 @@ fn parse_mktree_record(record: &[u8], null_terminated: bool) -> CliResult<RawTre
     if oid_str.len() != expected_hex_len {
         return Err(input_err());
     }
-    let id = ObjectHash::from_str(oid_str).map_err(|_| input_err())?;
+    let id = crate::internal::object_format::parse_repo_oid(oid_str).map_err(|_| input_err())?;
 
     let name = if !null_terminated && raw_path_bytes.starts_with(b"\"") {
         unquote_c_style_bytes(raw_path_bytes).ok_or_else(input_err)?
@@ -555,6 +554,8 @@ fn build_and_store_tree(
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use super::*;
 
     #[test]

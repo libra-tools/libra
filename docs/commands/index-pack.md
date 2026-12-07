@@ -32,14 +32,7 @@ Git-style `--progress` and `--no-progress` are accepted for script
 compatibility. They use Libra's existing global progress mode and do not add a
 separate `index-pack` progress stream.
 
-`--fix-thin` is accepted for Git compatibility and is a **no-op**. A *thin* pack
-carries `REF_DELTA` objects whose base objects are not in the pack; completing it
-means resolving those bases from the repository and appending them. Libra's pack
-decoder requires self-contained packs (it has no external-delta-base resolver)
-and never produces thin packs, so any pack that indexes successfully already has
-no external bases to add — exactly the case where Git's `--fix-thin` also does
-nothing. Resolving external delta bases (true thin-pack completion) is not
-supported.
+With `--stdin --fix-thin`, Libra completes *thin* packs whose `REF_DELTA` entries reference base objects absent from the incoming stream (`PLM-01`): missing external delta bases are resolved from the local repository object store (recursively across delta chains), appended to the output pack with recomputed header counts and trailing pack checksum, and indexed into the matching `.idx` file. Self-contained packs passed with `--fix-thin` index normally without modification.
 
 This is a low-level plumbing command. It is used internally by `libra fetch` and
 `libra clone` after receiving pack data over the wire, and can be invoked
@@ -56,7 +49,7 @@ manually to rebuild missing or corrupt index files.
 | `--index-version <N>` | | Force the index format version (1 or 2). | `1` |
 | `--progress` | | Accept Git-style progress request; maps to Libra's global text progress mode. | Global progress mode |
 | `--no-progress` | | Accept Git-style progress suppression; maps to Libra's global no-progress mode. | Global progress mode |
-| `--fix-thin` | | Accept Git's thin-pack completion flag. No-op: Libra requires self-contained packs (no external-delta-base resolver) and never produces thin packs, so there is nothing to complete on the packs it indexes. | Off |
+| `--fix-thin` | | Complete thin packs by resolving missing external `REF_DELTA` bases from the repository object store and appending them to the completed pack (used with `--stdin --fix-thin`; no-op on self-contained packs). | Off |
 
 ### Examples
 
@@ -80,8 +73,8 @@ libra index-pack --keep="manual recovery" pack-abc123.pack
 libra index-pack --progress pack-abc123.pack
 libra index-pack --no-progress pack-abc123.pack
 
-# Accept Git's thin-pack completion flag (no-op on Libra's self-contained packs)
-libra index-pack --fix-thin pack-abc123.pack
+# Complete a thin pack from stdin by resolving external REF_DELTA bases from the repository
+cat thin.pack | libra index-pack --stdin --fix-thin -o /tmp/completed.idx
 
 # JSON output for scripting
 libra index-pack pack-abc123.pack --json
@@ -222,7 +215,7 @@ algorithms.
 | Index version | `--index-version 1\|2` (default 1) | `--index-version <N>[,<offset>]` (default 2) | N/A |
 | Verify existing index | `libra verify-pack <idx>` | `verify-pack` / `index-pack --verify` | N/A |
 | `--stdin` (read pack from stdin) | `--stdin -o <idx>`; stores a same-stem `.pack` beside the idx | Yes | N/A |
-| `--fix-thin` (add bases for thin packs) | Accepted no-op (self-contained packs only; no external-base resolver) | Yes | N/A |
+| `--fix-thin` (add bases for thin packs) | Supported (`--stdin --fix-thin` resolves external `REF_DELTA` bases from the repository and appends them) | Yes | N/A |
 | `--keep` (create .keep file) | `--keep[=<MSG>]` | Yes | N/A |
 | `--threads` (parallel decompression) | Internal (8 threads) | `--threads=<N>` | N/A |
 | Progress flags | `--progress` / `--no-progress` accepted; no dedicated progress stream | `--progress` / `--no-progress` | N/A |

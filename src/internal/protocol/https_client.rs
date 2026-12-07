@@ -8,8 +8,8 @@ use reqwest::{RequestBuilder, Response, StatusCode, header::CONTENT_TYPE};
 use url::Url;
 
 use super::{
-    DiscoveryResult, FetchStream, ProtocolClient, ProtocolVersion,
-    generate_upload_pack_content_with_capabilities, parse_discovered_references,
+    DiscoveryResult, FetchStream, ProtocolClient, ProtocolVersion, current_active_network_filter,
+    generate_upload_pack_content_with_capabilities_and_filter, parse_discovered_references,
     v2::{self, GIT_PROTOCOL_HEADER, GIT_PROTOCOL_VERSION_2},
 };
 use crate::{
@@ -550,6 +550,32 @@ impl HttpsClient {
         version: ProtocolVersion,
         hash_kind: HashKind,
     ) -> Result<FetchStream, IoError> {
+        let active_filter = current_active_network_filter();
+        self.fetch_objects_with_capabilities_and_filter(
+            have,
+            want,
+            shallow,
+            depth,
+            advertised_capabilities,
+            version,
+            hash_kind,
+            active_filter.as_deref(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn fetch_objects_with_capabilities_and_filter(
+        &self,
+        have: &[String],
+        want: &[String],
+        shallow: &[String],
+        depth: Option<usize>,
+        advertised_capabilities: &[String],
+        version: ProtocolVersion,
+        hash_kind: HashKind,
+        filter: Option<&str>,
+    ) -> Result<FetchStream, IoError> {
         if version.is_v2() {
             // v2 replaced the want/have request line grammar with a `fetch`
             // command whose sections are delimited explicitly; the advertised
@@ -563,17 +589,19 @@ impl HttpsClient {
                 haves: have.to_vec(),
                 shallow: shallow.to_vec(),
                 depth,
+                filter: filter.map(str::to_string),
             };
             let body = v2::fetch::build_request(&advertisement, &request)?;
             return self.post_upload_pack_v2(body).await;
         }
         // POST $GIT_URL/git-upload-pack HTTP/1.0
-        let body = generate_upload_pack_content_with_capabilities(
+        let body = generate_upload_pack_content_with_capabilities_and_filter(
             have,
             want,
             shallow,
             depth,
             advertised_capabilities,
+            filter,
         )?;
         self.post_upload_pack(body).await
     }

@@ -361,6 +361,8 @@ async fn validate_repository_format_for_storage(
                     .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
                 }
             },
+            // Git's built-in test/no-op extensions (`t0410#3`): valid in v1 repos.
+            "extensions.noop" | "extensions.noop-without-value" => {}
             _ => {
                 return Err(CliError::fatal(format!(
                     "repo version is 1, but extension '{key}' is not supported"
@@ -791,145 +793,6 @@ fn extract_git_dir_and_work_tree_overrides(
     Ok(argv)
 }
 
-static EXTERNAL_STRATEGY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-pub fn take_external_strategy() -> Option<String> {
-    EXTERNAL_STRATEGY
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take())
-}
-
-pub fn external_strategy_pending() -> bool {
-    EXTERNAL_STRATEGY
-        .lock()
-        .ok()
-        .is_some_and(|slot| slot.is_some())
-}
-
-fn top_level_merge_subcommand_index(argv: &[std::ffi::OsString]) -> Option<usize> {
-    let (index, after_double_dash) = find_subcommand_index(argv)?;
-    if after_double_dash {
-        return None;
-    }
-    (argv.get(index).and_then(|arg| arg.to_str()) == Some("merge")).then_some(index)
-}
-
-fn extract_single_external_strategy(
-    mut argv: Vec<std::ffi::OsString>,
-) -> Result<Vec<std::ffi::OsString>, CliError> {
-    let Some(merge_index) = top_level_merge_subcommand_index(&argv) else {
-        return Ok(argv);
-    };
-    let mut strategies: Vec<(String, usize, usize)> = Vec::new();
-    let mut index = merge_index + 1;
-    while index < argv.len() {
-        let text = argv[index].to_string_lossy();
-        if text == "--" {
-            break;
-        }
-        if text == "-s" || text == "--strategy" {
-            if let Some(value) = argv.get(index + 1) {
-                strategies.push((value.to_string_lossy().into_owned(), index, 2));
-                index += 2;
-                continue;
-            }
-        } else if let Some(value) = text.strip_prefix("--strategy=") {
-            strategies.push((value.to_string(), index, 1));
-        }
-        index += 1;
-    }
-    if strategies.len() != 1 {
-        return Ok(argv);
-    }
-    let (name, start, count) = &strategies[0];
-    let builtin = matches!(
-        name.as_str(),
-        "ort" | "recursive" | "resolve" | "ours" | "octopus"
-    );
-    let valid = !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
-    if builtin || !valid {
-        return Ok(argv);
-    }
-    let executable = format!("git-merge-{name}");
-    let found = std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| dir.join(&executable).is_file())
-    });
-    if !found {
-        return Err(
-            CliError::command_usage(format!("Could not find merge strategy '{name}'."))
-                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
-                .with_exit_code(1),
-        );
-    }
-    if let Ok(mut slot) = EXTERNAL_STRATEGY.lock() {
-        *slot = Some(name.clone());
-    }
-    argv.drain(*start..*start + *count);
-    Ok(argv)
-}
-
-fn reject_external_strategy_chain(argv: &[std::ffi::OsString]) -> Result<(), CliError> {
-    let Some(merge_index) = top_level_merge_subcommand_index(argv) else {
-        return Ok(());
-    };
-    let mut strategies: Vec<String> = Vec::new();
-    let mut index = merge_index + 1;
-    while index < argv.len() {
-        let text = argv[index].to_string_lossy();
-        if text == "--" {
-            break;
-        }
-        if text == "-s" || text == "--strategy" {
-            if let Some(value) = argv.get(index + 1) {
-                strategies.push(value.to_string_lossy().into_owned());
-                index += 2;
-                continue;
-            }
-        } else if let Some(value) = text.strip_prefix("--strategy=") {
-            strategies.push(value.to_string());
-        }
-        index += 1;
-    }
-    if strategies.len() < 2 {
-        return Ok(());
-    }
-    let builtin = |name: &str| matches!(name, "ort" | "recursive" | "resolve" | "ours" | "octopus");
-    let Some(external) = strategies.iter().find(|name| !builtin(name)) else {
-        return Ok(());
-    };
-    let valid = !external.is_empty()
-        && external != "."
-        && external != ".."
-        && external
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
-    if !valid {
-        return Ok(());
-    }
-    let executable = format!("git-merge-{external}");
-    let found = std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| dir.join(&executable).is_file())
-    });
-    if !found {
-        return Err(CliError::command_usage(format!(
-            "Could not find merge strategy '{external}'."
-        ))
-        .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
-        .with_exit_code(1));
-    }
-    Err(CliError::failure(format!(
-        "external merge strategy '{external}' cannot be combined with other strategies"
-    ))
-    .with_stable_code(crate::utils::error::StableErrorCode::Unsupported)
-    .with_hint("use the external strategy alone, without other '-s' values"))
-}
-
 fn strip_empty_leading_dash_c(mut argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     if argv.len() >= 3
         && argv.get(1).is_some_and(|arg| arg == "-C")
@@ -989,6 +852,11 @@ pub(crate) struct Cli {
     /// (Git's global `--bare`).
     #[arg(long = "bare")]
     bare: bool,
+
+    /// Do not use replacement refs to replace repository objects
+    /// (Git's global `--no-replace-objects`).
+    #[arg(long = "no-replace-objects")]
+    no_replace_objects: bool,
 
     /// Emit machine-readable JSON to stdout.
     /// Use `--json` alone for pretty output, or `--json=compact` / `--json=ndjson`
@@ -1755,7 +1623,15 @@ pub enum Bisect {
         about = "Show the current bisect state and remaining candidates",
         visible_alias = "visualize"
     )]
-    View,
+    View {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARG",
+            help = "Optional git-log display options and pathspecs (e.g. -p -- <path>)"
+        )]
+        args: Vec<String>,
+    },
     #[command(about = "Show the current bisect terms")]
     Terms {
         #[arg(
@@ -3824,6 +3700,7 @@ fn pointer_layout_permits(command: &Commands) -> bool {
                 && !args.create_reflog
                 && args.delete.is_none()
                 && args.delete_safe.is_none()
+                && args.delete_merged.is_empty()
                 && args.set_upstream_to.is_none()
                 && !args.no_track
                 && args.unset_upstream.is_none()
@@ -4706,7 +4583,10 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         Commands::Rebase(_) | Commands::CherryPick(_) | Commands::Revert(_) | Commands::Am(_) => {
             true
         }
-        Commands::Bisect(sub) => !matches!(sub, Bisect::Log | Bisect::View | Bisect::Terms { .. }),
+        Commands::Bisect(sub) => !matches!(
+            sub,
+            Bisect::Log | Bisect::View { .. } | Bisect::Terms { .. }
+        ),
         Commands::Fetch(_) | Commands::Pull(_) => true,
         Commands::Stash(sub) => !matches!(sub, Stash::List | Stash::Show { .. }),
         Commands::Automation(args) => !matches!(
@@ -4935,6 +4815,8 @@ async fn operation_metadata_for_command(
                 format!("delete branch {name}")
             } else if let Some(name) = &args.delete_safe {
                 format!("delete branch {name}")
+            } else if !args.delete_merged.is_empty() {
+                format!("delete merged branches ({})", args.delete_merged.join(", "))
             } else if !args.rename.is_empty() {
                 let parts: Vec<&str> = args
                     .rename
@@ -5793,13 +5675,6 @@ pub fn lookup_declined_interactive(
 
 fn classify_parse_error(argv: &[std::ffi::OsString], err: &clap::Error) -> CliError {
     let rendered = err.to_string();
-    if rendered.contains("external merge strategy '") {
-        return CliError::failure(
-            "external merge strategies are not supported by this release".to_string(),
-        )
-        .with_stable_code(utils::error::StableErrorCode::Unsupported)
-        .with_hint("use one of the built-in strategies");
-    }
     if let Some(index) = rendered.find("Could not find merge strategy '") {
         let tail = &rendered[index..];
         let message = tail
@@ -7040,8 +6915,6 @@ async fn parse_async_scoped_inner(
         return print_error_codes_help();
     }
     let argv = strip_empty_leading_dash_c(argv);
-    let argv = extract_single_external_strategy(argv)?;
-    reject_external_strategy_chain(&argv)?;
     let raw_before_normalize = argv.clone();
     command::config::check_upgrade_raw_argv(&raw_before_normalize)?;
     let argv = normalize_legacy_config_argv(argv, &root_cmd);
@@ -7497,6 +7370,7 @@ async fn parse_async_scoped_inner(
             None
         };
         let auto_maintenance_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let no_replace_objects = args.no_replace_objects;
         let raw_command_future = async {
             match args.command {
                 Commands::Init(cmd_args) => {
@@ -7863,9 +7737,12 @@ async fn parse_async_scoped_inner(
             }
             Ok(())
         };
-        let command_future = Box::pin(command::commit::with_auto_maintenance_request_slot(
-            auto_maintenance_slot.clone(),
-            raw_command_future,
+        let command_future = Box::pin(libra_core::internal::replace::with_peel_suppressed_if(
+            no_replace_objects,
+            command::commit::with_auto_maintenance_request_slot(
+                auto_maintenance_slot.clone(),
+                raw_command_future,
+            ),
         ));
         let command_result: CliResult<()> = if let Some(scope) =
             crate::internal::worktree_scope::WorktreeScope::request_scope()
@@ -8586,6 +8463,10 @@ mod tests {
             ),
             (
                 &["libra", "alternates", "prune", "--dry-run"],
+                CommandScope::Repository,
+            ),
+            (
+                &["libra", "branch", "--delete-merged", "main", "--dry-run"],
                 CommandScope::Repository,
             ),
             (

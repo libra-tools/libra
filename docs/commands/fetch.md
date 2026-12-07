@@ -895,3 +895,7 @@ By default, `ext::` remote specs are denied before SSH spec parsing and before a
 - **Custom-namespace `--prune` & `--refmap=""` (`CFP-06`)**: `--prune` prunes stale refs under custom mapped namespaces, and `--refmap=""` suppresses configured refmaps so explicit `<src>:<dst>` refspecs apply verbatim.
 - **Local Libra shallow & `--unshallow` (`CFP-08`)**: local Libra remotes support `--depth` and `--unshallow` with accurate `.libra/shallow` boundary tracking.
 - **Empty `remote.<name>.fetch` (`CFP-16`)**: when `remote.<name>.fetch` is explicitly configured empty, `fetch` fetches `HEAD` only (into `FETCH_HEAD`) without falling back to the default `refs/heads/*:refs/remotes/<name>/*` mapping.
+## Wave AE Notes (`CFP-24`, `CFP-25`, `MP2-08`)
+
+- Supports destination-less tag and non-branch refspec sources (for example `libra fetch origin v1.0` or `refs/tags/v1.0`) via Git DWIM resolution (`CFP-24`, `MP2-08`).
+- Makes multi-refspec `fetch` atomic on runtime failures so partial ref updates are not committed, and verifies `--dry-run` behavior without mutating refs (`CFP-25`).

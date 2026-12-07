@@ -5765,3 +5765,344 @@ fn diff_tree_combined_patch_stat_and_name_formats_match_git() {
         ]
     );
 }
+
+/// DFP-21 (#855 / t4061#16, #18, #22): `diff-tree` and `diff-index` accept
+/// `--indent-heuristic` and `--no-indent-heuristic` (last-one-wins) and forward
+/// them to the shared diff engine identically to Git.
+#[test]
+fn dfp21_diff_tree_and_diff_index_indent_heuristic_t4061() {
+    let old_spaces = "1\n2\na\n  b\n  c\n  d\n3\n4\n";
+    let new_spaces = "1\n2\na\n  b\n  c\na\n  b\n  c\n  d\n3\n4\n";
+
+    let libra_repo = tempfile::tempdir().expect("libra");
+    let git_repo = tempfile::tempdir().expect("git");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    assert_cli_success(&run_libra_command(&["init", "."], lp), "libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], lp),
+        "n",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], lp),
+        "e",
+    );
+    assert!(
+        dtr01_git_cmd(gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        dtr01_git_cmd(gp, &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        dtr01_git_cmd(gp, &["config", "user.email", "t@t"])
+            .status
+            .success()
+    );
+
+    fs::write(lp.join("spaces.txt"), old_spaces).expect("write libra old");
+    fs::write(gp.join("spaces.txt"), old_spaces).expect("write git old");
+    assert_cli_success(&run_libra_command(&["add", "spaces.txt"], lp), "add old");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "old", "--no-verify"], lp),
+        "commit old",
+    );
+    assert!(dtr01_git_cmd(gp, &["add", "spaces.txt"]).status.success());
+    assert!(
+        dtr01_git_cmd(gp, &["commit", "-q", "-m", "old"])
+            .status
+            .success()
+    );
+    let l_old = out_str(&run_libra_command(&["rev-parse", "HEAD"], lp))
+        .trim()
+        .to_string();
+    let g_old = String::from_utf8_lossy(&dtr01_git_cmd(gp, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(lp.join("spaces.txt"), new_spaces).expect("write libra new");
+    fs::write(gp.join("spaces.txt"), new_spaces).expect("write git new");
+    assert_cli_success(&run_libra_command(&["add", "spaces.txt"], lp), "add new");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "new", "--no-verify"], lp),
+        "commit new",
+    );
+    assert!(dtr01_git_cmd(gp, &["add", "spaces.txt"]).status.success());
+    assert!(
+        dtr01_git_cmd(gp, &["commit", "-q", "-m", "new"])
+            .status
+            .success()
+    );
+    let l_new = out_str(&run_libra_command(&["rev-parse", "HEAD"], lp))
+        .trim()
+        .to_string();
+    let g_new = String::from_utf8_lossy(&dtr01_git_cmd(gp, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+
+    // TC-1279 (t4061#16): diff-tree --indent-heuristic -p old new -- spaces.txt
+    let g_dt_on = dtr01_git_cmd(
+        gp,
+        &[
+            "diff-tree",
+            "--indent-heuristic",
+            "-p",
+            &g_old,
+            &g_new,
+            "--",
+            "spaces.txt",
+        ],
+    );
+    let l_dt_on = run_libra_command(
+        &[
+            "diff-tree",
+            "--indent-heuristic",
+            "-p",
+            &l_old,
+            &l_new,
+            "--",
+            "spaces.txt",
+        ],
+        lp,
+    );
+    assert_cli_success(&l_dt_on, "diff-tree --indent-heuristic -p");
+    assert_eq!(
+        out_str(&l_dt_on),
+        String::from_utf8_lossy(&g_dt_on.stdout),
+        "t4061#16 diff-tree --indent-heuristic must match Git"
+    );
+
+    // TC-1280 (t4061#18): diff-tree --no-indent-heuristic -p old new -- spaces.txt
+    let g_dt_off = dtr01_git_cmd(
+        gp,
+        &[
+            "diff-tree",
+            "--no-indent-heuristic",
+            "-p",
+            &g_old,
+            &g_new,
+            "--",
+            "spaces.txt",
+        ],
+    );
+    let l_dt_off = run_libra_command(
+        &[
+            "diff-tree",
+            "--no-indent-heuristic",
+            "-p",
+            &l_old,
+            &l_new,
+            "--",
+            "spaces.txt",
+        ],
+        lp,
+    );
+    assert_cli_success(&l_dt_off, "diff-tree --no-indent-heuristic -p");
+    assert_eq!(
+        out_str(&l_dt_off),
+        String::from_utf8_lossy(&g_dt_off.stdout),
+        "t4061#18 diff-tree --no-indent-heuristic must match Git"
+    );
+    assert_ne!(l_dt_on.stdout, l_dt_off.stdout);
+
+    // Last-one-wins for diff-tree.
+    let l_dt_last = run_libra_command(
+        &[
+            "diff-tree",
+            "--no-indent-heuristic",
+            "--indent-heuristic",
+            "-p",
+            &l_old,
+            &l_new,
+            "--",
+            "spaces.txt",
+        ],
+        lp,
+    );
+    assert_cli_success(&l_dt_last, "diff-tree last-one-wins");
+    assert_eq!(l_dt_last.stdout, l_dt_on.stdout);
+
+    // TC-1283 (t4061#22): diff-index --indent-heuristic -p old -- spaces.txt
+    let g_di_on = dtr01_git_cmd(
+        gp,
+        &[
+            "diff-index",
+            "--indent-heuristic",
+            "-p",
+            &g_old,
+            "--",
+            "spaces.txt",
+        ],
+    );
+    let l_di_on = run_libra_command(
+        &[
+            "diff-index",
+            "--indent-heuristic",
+            "-p",
+            &l_old,
+            "--",
+            "spaces.txt",
+        ],
+        lp,
+    );
+    assert_cli_success(&l_di_on, "diff-index --indent-heuristic -p");
+    assert_eq!(
+        out_str(&l_di_on),
+        String::from_utf8_lossy(&g_di_on.stdout),
+        "t4061#22 diff-index --indent-heuristic must match Git"
+    );
+
+    let g_di_off = dtr01_git_cmd(
+        gp,
+        &[
+            "diff-index",
+            "--no-indent-heuristic",
+            "-p",
+            &g_old,
+            "--",
+            "spaces.txt",
+        ],
+    );
+    let l_di_off = run_libra_command(
+        &[
+            "diff-index",
+            "--no-indent-heuristic",
+            "-p",
+            &l_old,
+            "--",
+            "spaces.txt",
+        ],
+        lp,
+    );
+    assert_cli_success(&l_di_off, "diff-index --no-indent-heuristic -p");
+    assert_eq!(
+        out_str(&l_di_off),
+        String::from_utf8_lossy(&g_di_off.stdout),
+        "diff-index --no-indent-heuristic must match Git"
+    );
+    assert_ne!(l_di_on.stdout, l_di_off.stdout);
+}
+
+/// DFP-02 (#544 / DEFER-DFF-02 & TC-3086..3090): `diff-files` standard diff
+/// pass-through options (`-z`, `-U<n>`, `--check`, `--ignore-space-*`,
+/// `--no-ext-diff`, `--full-index`) plus end-to-end `diff-files -p target`
+/// piped into `apply --whitespace=error` / `--check`.
+#[test]
+fn dfp02_diff_files_passthrough_options_and_t4124_pipeline() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let lp = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], lp), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], lp),
+        "n",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], lp),
+        "e",
+    );
+
+    fs::write(lp.join("target"), "1\n2\n3\n4\n5\n").expect("write target");
+    assert_cli_success(&run_libra_command(&["add", "target"], lp), "add target");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
+        "commit init",
+    );
+
+    // Modify target with trailing whitespace on line 3.
+    fs::write(lp.join("target"), "1\n2\n3   \n4\n5\n").expect("dirty target");
+
+    // `-z --raw`: NUL-terminated raw record.
+    let z_raw = run_libra_command(&["diff-files", "-z", "--raw"], lp);
+    assert_cli_success(&z_raw, "diff-files -z --raw");
+    assert!(
+        z_raw.stdout.contains(&0),
+        "diff-files -z --raw must emit NUL separators"
+    );
+
+    // `-U1 -p target`: single context line.
+    let u1 = run_libra_command(&["diff-files", "-U1", "-p", "target"], lp);
+    assert_cli_success(&u1, "diff-files -U1 -p target");
+    let u1_str = out_str(&u1);
+    assert!(
+        u1_str.contains("@@ -2,3 +2,3 @@"),
+        "expected -U1 hunk:\n{u1_str}"
+    );
+
+    // `--full-index -p target`: full 40-char hashes on index line.
+    let full_idx = run_libra_command(&["diff-files", "--full-index", "-p", "target"], lp);
+    assert_cli_success(&full_idx, "diff-files --full-index -p target");
+    let full_idx_str = out_str(&full_idx);
+    assert!(
+        full_idx_str
+            .lines()
+            .any(|l| l.starts_with("index ") && l.contains("..")),
+        "expected full index header:\n{full_idx_str}"
+    );
+    let idx_line = full_idx_str
+        .lines()
+        .find(|l| l.starts_with("index "))
+        .expect("index line");
+    let hash_span = idx_line
+        .trim_start_matches("index ")
+        .split_whitespace()
+        .next()
+        .expect("oid span");
+    let (old_oid, new_oid) = hash_span.split_once("..").expect("old..new");
+    assert!(
+        old_oid.len() >= 40 && new_oid.len() >= 40,
+        "expected full-length OIDs in --full-index: {idx_line}"
+    );
+
+    // `--ignore-space-at-eol -p target` suppresses trailing-space-only change.
+    let ignore_eol =
+        run_libra_command(&["diff-files", "--ignore-space-at-eol", "-p", "target"], lp);
+    assert_cli_success(&ignore_eol, "diff-files --ignore-space-at-eol");
+    assert!(
+        ignore_eol.stdout.is_empty(),
+        "trailing-space-only diff should be empty under --ignore-space-at-eol: {}",
+        out_str(&ignore_eol)
+    );
+
+    // `--check` detects trailing whitespace and exits 2.
+    let check_ws = run_libra_command(&["diff-files", "--check", "target"], lp);
+    assert_eq!(
+        check_ws.status.code(),
+        Some(2),
+        "diff-files --check must exit 2 on trailing whitespace: stdout={} stderr={}",
+        out_str(&check_ws),
+        String::from_utf8_lossy(&check_ws.stderr)
+    );
+    assert!(out_str(&check_ws).contains("trailing whitespace"));
+
+    // `--no-ext-diff -p target` works cleanly.
+    let no_ext = run_libra_command(&["diff-files", "--no-ext-diff", "-p", "target"], lp);
+    assert_cli_success(&no_ext, "diff-files --no-ext-diff -p target");
+    fs::write(lp.join("ws.patch"), &no_ext.stdout).expect("write ws.patch");
+
+    // End-to-end t4124 pipeline: restore `target` and validate via `apply --whitespace=error`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], lp),
+        "checkout target",
+    );
+    let apply_err = run_libra_command(&["apply", "--whitespace=error", "ws.patch"], lp);
+    assert_eq!(
+        apply_err.status.code(),
+        Some(128),
+        "apply --whitespace=error must exit 128 on trailing whitespace"
+    );
+    let err_str = String::from_utf8_lossy(&apply_err.stderr);
+    assert!(
+        err_str.contains("trailing whitespace.")
+            && err_str.contains("error: 1 line adds whitespace errors."),
+        "expected Git-compatible whitespace error diagnostic:\n{err_str}"
+    );
+    assert_eq!(
+        fs::read_to_string(lp.join("target")).expect("read target"),
+        "1\n2\n3\n4\n5\n",
+        "rejected patch must leave worktree untouched"
+    );
+}

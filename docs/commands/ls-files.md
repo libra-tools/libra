@@ -210,3 +210,7 @@ entries use `null` for fields that do not apply:
 ## Wave AD Notes (`PLM-05`)
 
 - Index entries marked assume-unchanged (`CE_VALID` via [`libra update-index --assume-unchanged`](update-index.md)) are honored end-to-end and displayed with lowercase status tags under `-v` (`h`, etc.) matching Git (`PLM-05` / `#540`).
+## Wave AE Notes (`PLM-06`)
+
+- Adds `--recurse-submodules` with Git-aligned incompatibility diagnostics (for example against `--others`, `--ignored`, or `--unmerged`).
+- Supports `%(objecttype)`, `%(objectsize)`, and `%(objectsize:padded)` format atoms (`TC-3345`, `TC-3405`).

@@ -262,3 +262,7 @@ Libra 的 `-L` 支持数字范围（`N`、`N,M`、`N,+C`、`N,-M` 相对 `N` 向
 | 不存在或非提交的 `--ignore-rev`（如 `X^{tree}`），或 `--ignore-revs-file` 中的缺失对象 OID | `LBR-CLI-003` | 129 |
 | 历史遍历、复制扫描、目录树枚举、反向遍历（单 blob 16 MiB、200,000 行、累计扫描 256 MiB）或忽略行块模糊匹配超出安全预算（单行 64 KiB、单行块 4 MiB / 16,384 行、累计 16 MiB、64M 相似度归并操作） | `LBR-REPO-003` | 128 |
 | 无法读取提交、树、index、tag 或暂存 blob 对象 | `LBR-REPO-002` | 128 |
+## Wave AE 补充说明（`DFP-21`）
+
+- 新增 `--indent-heuristic` 与 `--no-indent-heuristic`（后出现优先，覆写 `diff.indentHeuristic`）以对齐 hunk/行归属启发式（`t4061`）。
+- 支持 `old..new` 提交范围语法（`libra blame old..new <file>`）。

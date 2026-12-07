@@ -133,8 +133,13 @@ enum CherryPickError {
     #[error("commit {0} has an empty commit message")]
     EmptyMessage(String),
 
-    #[error("failed to cherry-pick {commit}: {reason}")]
-    Conflict { commit: String, reason: String },
+    #[error("{}", format_could_not_apply(.commit, .subject))]
+    Conflict {
+        commit: String,
+        subject: String,
+        #[allow(dead_code)]
+        reason: String,
+    },
 
     /// `--continue` refused because unresolved conflict stages remain in the
     /// index (exits 128 like Git's `Committing is not possible because you have
@@ -149,10 +154,13 @@ enum CherryPickError {
 
     /// A `--no-commit` pick stopped on conflicts. No resumable sequence is
     /// written, so the guidance points at `libra add`, not `--continue`.
-    #[error(
-        "failed to cherry-pick {commit}: conflicts in {paths} path(s); a '--no-commit' pick leaves no sequence to continue"
-    )]
-    NoCommitConflict { commit: String, paths: usize },
+    #[error("{}", format_could_not_apply(.commit, .subject))]
+    NoCommitConflict {
+        commit: String,
+        subject: String,
+        #[allow(dead_code)]
+        paths: usize,
+    },
 
     /// ADR-HF-04 (U8-U10): a pick would overwrite an untracked working tree
     /// file. Refused before any index, worktree, ref or sequence write.
@@ -200,7 +208,10 @@ enum CherryPickError {
     CorruptState(String),
 
     #[error("a cherry-pick is already in progress")]
-    InProgress,
+    InProgress { advise_skip: bool },
+
+    #[error("cannot abort from a branch yet to be born")]
+    UnbornAbort,
 
     #[error("no cherry-pick in progress")]
     NoCherryPickInProgress,
@@ -259,7 +270,8 @@ impl CherryPickError {
             | Self::LocalChangesWouldBeOverwritten
             | Self::LocalChangesOverlap(_)
             | Self::UnbornFfStaged => StableErrorCode::ConflictUnresolved,
-            Self::InProgress => StableErrorCode::ConflictOperationBlocked,
+            Self::InProgress { .. } => StableErrorCode::ConflictOperationBlocked,
+            Self::UnbornAbort => StableErrorCode::RepoStateInvalid,
             Self::NoCherryPickInProgress => StableErrorCode::RepoStateInvalid,
             Self::CorruptState(_) | Self::UnsafePath(_) => StableErrorCode::RepoCorrupt,
             Self::ControlPending(_) => StableErrorCode::RepoStateInvalid,
@@ -326,8 +338,10 @@ impl From<CherryPickError> for CliError {
                 .with_stable_code(stable_code)
                 .with_exit_code(1)
                 .with_hint(
-                    "resolve conflicts and 'libra add' them, then 'libra cherry-pick --continue' \
-                     (or --skip / --abort / --quit)",
+                    "After resolving the conflicts, mark them with \"libra add/rm <pathspec>\", then run \"libra cherry-pick --continue\".",
+                )
+                .with_hint(
+                    "You can instead skip this commit with \"libra cherry-pick --skip\", or abort with \"libra cherry-pick --abort\".",
                 ),
             CherryPickError::ContinueUnresolved { .. } => CliError::failure(message)
                 .with_stable_code(stable_code)
@@ -340,7 +354,7 @@ impl From<CherryPickError> for CliError {
                 .with_stable_code(stable_code)
                 .with_exit_code(1)
                 .with_hint(
-                    "resolve the conflicts and 'libra add' (or 'libra rm') the paths, then 'libra commit'",
+                    "after resolving the conflicts, mark the corrected paths with 'libra add <paths>' or 'libra rm <paths>'",
                 )
                 .with_hint("or discard the staged pick with 'libra reset --hard'"),
             CherryPickError::UntrackedOverwrite { path, stop, .. } => {
@@ -359,10 +373,18 @@ impl From<CherryPickError> for CliError {
                     .with_stable_code(stable_code)
                     .with_hint(hint)
             }
-            CherryPickError::InProgress => CliError::failure(message)
+            CherryPickError::InProgress { advise_skip } => CliError::failure(message)
                 .with_stable_code(stable_code)
+                .with_hint(if advise_skip {
+                    "try \"libra cherry-pick (--continue | --skip | --abort | --quit)\""
+                } else {
+                    "try \"libra cherry-pick (--continue | --abort | --quit)\""
+                }),
+            CherryPickError::UnbornAbort => CliError::failure(message)
+                .with_stable_code(stable_code)
+                .with_exit_code(128)
                 .with_hint(
-                    "finish it with 'libra cherry-pick --continue'/--skip, or cancel with --abort/--quit",
+                    "HEAD is on an unborn branch; use 'libra cherry-pick --skip' or 'libra cherry-pick --quit'",
                 ),
             CherryPickError::NoCherryPickInProgress => CliError::failure(message)
                 .with_stable_code(stable_code)
@@ -1047,6 +1069,28 @@ fn reject_unsupported_options(args: &CherryPickArgs) -> Option<&'static str> {
 
 /// Map a per-commit error onto the public [`CherryPickError`]. `Conflicted` is
 /// handled by the caller (it persists sequencer state), so it is unreachable here.
+fn format_could_not_apply(commit: &str, subject: &str) -> String {
+    if subject.is_empty() {
+        format!("could not apply {commit}...")
+    } else {
+        format!("could not apply {commit}... {subject}")
+    }
+}
+
+fn conflict_commit_display(commit_id: &ObjectHash, fallback_label: &str) -> (String, String) {
+    let short_oid = short_display_hash(&commit_id.to_string()).to_string();
+    let subject = load_object::<Commit>(commit_id)
+        .ok()
+        .and_then(|commit| {
+            let (body, _) = parse_commit_msg(&commit.message);
+            body.lines()
+                .find(|line| !line.trim().is_empty())
+                .map(|line| line.trim().to_string())
+        })
+        .unwrap_or_else(|| fallback_label.to_string());
+    (short_oid, subject)
+}
+
 fn map_single_error(err: CherryPickSingleError, commit_label: &str) -> CherryPickError {
     match err {
         CherryPickSingleError::MergeCommitUnsupported => CherryPickError::MergeCommitUnsupported,
@@ -1068,7 +1112,8 @@ fn map_single_error(err: CherryPickSingleError, commit_label: &str) -> CherryPic
         }
         CherryPickSingleError::UnsafePath(detail) => CherryPickError::UnsafePath(detail),
         CherryPickSingleError::Conflicted(paths) => CherryPickError::Conflict {
-            commit: commit_label.to_string(),
+            commit: short_display_hash(commit_label).to_string(),
+            subject: commit_label.to_string(),
             reason: format!("conflicts in {} path(s)", paths.len()),
         },
         CherryPickSingleError::LoadObject(r) => CherryPickError::LoadObject(r),
@@ -1281,11 +1326,13 @@ async fn run_cherry_pick(
     }
 
     // A brand-new pick must not start on top of an in-progress sequence.
-    if CherryPickState::is_in_progress()
+    if let Some(existing) = CherryPickState::load()
         .await
         .map_err(CherryPickError::LoadObject)?
     {
-        return Err(CherryPickError::InProgress);
+        return Err(CherryPickError::InProgress {
+            advise_skip: !existing.stop_concluded,
+        });
     }
 
     // ADR-HF-04: refuse before resolving targets or writing anything while the
@@ -1428,12 +1475,13 @@ async fn run_cherry_pick(
                 return Err(CherryPickError::RedundantCommit(c));
             }
             Err(CherryPickSingleError::Conflicted(paths)) => {
-                let label = labels[i].clone();
+                let (short_oid, subject) = conflict_commit_display(commit_id, &labels[i]);
                 if args.no_commit {
                     // `--no-commit` sequences have no per-step snapshot, so a
                     // conflict is terminal: no resumable state is written.
                     return Err(CherryPickError::NoCommitConflict {
-                        commit: label,
+                        commit: short_oid,
+                        subject,
                         paths: paths.len(),
                     });
                 }
@@ -1457,7 +1505,8 @@ async fn run_cherry_pick(
                 };
                 persisted.map_err(CherryPickError::SaveFailed)?;
                 return Err(CherryPickError::Conflict {
-                    commit: label,
+                    commit: short_oid,
+                    subject,
                     reason: format!("conflicts in {} path(s)", paths.len()),
                 });
             }
@@ -1637,7 +1686,7 @@ async fn claim_sequence_start(state: &CherryPickState) -> Result<(), CherryPickE
     race_before_claim_failpoint(state).await;
     state.claim_start().await.map_err(|error| {
         if error.contains("already in progress") {
-            CherryPickError::InProgress
+            CherryPickError::InProgress { advise_skip: true }
         } else {
             CherryPickError::SaveFailed(error)
         }
@@ -1883,8 +1932,11 @@ async fn resume_picks(
                     .save()
                     .await
                     .map_err(CherryPickError::SaveFailed)?;
+                let (short_oid, subject) =
+                    conflict_commit_display(&commit_id, &commit_id.to_string());
                 return Err(CherryPickError::Conflict {
-                    commit: commit_id.to_string(),
+                    commit: short_oid,
+                    subject,
                     reason: format!("conflicts in {} path(s)", paths.len()),
                 });
             }
@@ -2075,6 +2127,64 @@ async fn run_cherry_pick_continue(
         &state.todo,
         &state.opts_json,
     );
+    // PLM-07 (`TC-0430`/`TC-0438`/`TC-0449`): when conflict resolution yields
+    // the exact parent tree (nil patch), honor the persisted `--allow-empty` /
+    // `--keep-redundant-commits` / `--empty=<mode>` policy before committing.
+    let parent_tree_matches = match parent.as_ref() {
+        Some(parent_id) => {
+            load_object::<Commit>(parent_id)
+                .map_err(|e| {
+                    CherryPickError::LoadObject(format!("failed to load HEAD commit: {e}"))
+                })?
+                .tree_id
+                == tree_id
+        }
+        None => false,
+    };
+    if parent_tree_matches && !opts_args.allow_empty {
+        match effective_empty_mode(&opts_args) {
+            EmptyMode::Keep => {}
+            EmptyMode::Drop => {
+                drop(_branch_attach_lock);
+                advance
+                    .apply_without_head_move()
+                    .await
+                    .map_err(CherryPickError::SaveFailed)?;
+                let mut acc = PickAccumulator::default();
+                let subject = original
+                    .message
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                record_outcome(PickOutcome::Dropped(subject), &state.current_oid, &mut acc);
+                resume_picks(
+                    &state.head_name,
+                    state.head_orig,
+                    state.todo,
+                    &opts_args,
+                    signing_resolved,
+                    &state.opts_json,
+                    output,
+                    &mut acc,
+                )
+                .await?;
+                return Ok(CherryPickOutput {
+                    picked: acc.picked,
+                    dropped: acc.dropped,
+                    action: Some("continue".to_string()),
+                    ..Default::default()
+                });
+            }
+            EmptyMode::Stop => {
+                drop(_branch_attach_lock);
+                return Err(CherryPickError::RedundantCommit(
+                    state.current_oid.to_string(),
+                ));
+            }
+        }
+    }
     let new_commit = create_cherry_pick_commit_prepared(
         &original,
         prepared_message,
@@ -2173,6 +2283,15 @@ async fn run_cherry_pick_skip(output: &OutputConfig) -> Result<CherryPickOutput,
 async fn run_cherry_pick_abort(output: &OutputConfig) -> Result<CherryPickOutput, CherryPickError> {
     let state = load_state_or_err().await?;
     ensure_on_state_branch(&state).await?;
+
+    // PLM-07 (`TC-0470` / `t3510#18`): when HEAD is still unborn (nothing has
+    // landed on the orphan branch yet), match Git by refusing `--abort` with
+    // `cannot abort from a branch yet to be born` while keeping `--skip`/`--quit`
+    // available. If an earlier pick already born the branch (SAA-06), allow
+    // unwinding back to unborn cleanly.
+    if state.head_orig.is_none() && Head::current_commit().await.is_none() {
+        return Err(CherryPickError::UnbornAbort);
+    }
 
     // HF-31 X4: record the abort before resetting; re-running `--abort` after an
     // interruption resets to the same commit again and then clears the row.
@@ -3058,7 +3177,7 @@ async fn build_cherry_pick_message(
         });
 
     let (body, _) = parse_commit_msg(&original_commit.message);
-    let body = body.trim();
+    let body = body.trim_end_matches('\n');
 
     if let Some(mode) = effective_cleanup {
         // `--cleanup` path: clean the BODY (and, after `-e`, the edited buffer),
@@ -3071,9 +3190,19 @@ async fn build_cherry_pick_message(
         }
         append_cherry_pick_trailers(&mut message, original_commit, args).await;
         Ok(message)
+    } else if args.append_source {
+        // PLM-07 (`TC-0530` / `t3511#21`): `-x` applies whitespace cleanup
+        // before appending `(cherry picked from commit ...)` so trailing spaces
+        // and repeated blank lines are normalized to match Git.
+        let mut message = cleanup_commit_message(body, CleanupMode::Whitespace);
+        append_cherry_pick_trailers(&mut message, original_commit, args).await;
+        if let Some(editor) = editor {
+            message = edit_cherry_pick_message(&message, &editor).await?;
+        }
+        Ok(message)
     } else {
-        // Default path (unchanged): trim → trailers → optional `-e` edit.
-        let mut message = body.to_string();
+        // Default path: trim trailing newlines → trailers → optional `-e` edit.
+        let mut message = body.trim().to_string();
         append_cherry_pick_trailers(&mut message, original_commit, args).await;
         if let Some(editor) = editor {
             message = edit_cherry_pick_message(&message, &editor).await?;
@@ -3082,31 +3211,121 @@ async fn build_cherry_pick_message(
     }
 }
 
+/// Whether `line` is a Git trailer line (RFC-style `Token: value` or
+/// `(cherry picked from commit ...)` per `t3511` / Git `trailer.c`).
+fn is_cherry_pick_trailer_line(line: &str) -> bool {
+    if line.starts_with("(cherry picked from commit ") {
+        return true;
+    }
+    let Some((token, _)) = line.split_once(':') else {
+        return false;
+    };
+    !token.is_empty()
+        && token
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Whether `message` ends with a conforming trailer/footer paragraph (preceded
+/// by at least one blank line, containing trailer lines and treating
+/// `(cherry picked from commit ...)` as part of the footer per `t3511`).
+fn has_conforming_footer(message: &str) -> bool {
+    let trimmed = message.trim_end_matches(['\n', '\r']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    // Locate the start of the last non-empty paragraph (must follow a blank line).
+    let Some(last_blank_idx) = lines.iter().rposition(|line| line.trim().is_empty()) else {
+        return false;
+    };
+    let footer_lines = &lines[last_blank_idx + 1..];
+    if footer_lines.is_empty() {
+        return false;
+    }
+    // Must have at least one non-empty line before the blank line (a subject).
+    if !lines[..last_blank_idx]
+        .iter()
+        .any(|line| !line.trim().is_empty())
+    {
+        return false;
+    }
+
+    let mut trailer_count = 0usize;
+    let mut non_trailer_count = 0usize;
+    let mut has_git_trailer = false;
+    let mut in_trailer = false;
+    for line in footer_lines {
+        if is_cherry_pick_trailer_line(line) {
+            trailer_count += 1;
+            in_trailer = true;
+            if line.starts_with("Signed-off-by:") || line.starts_with("(cherry picked from commit ")
+            {
+                has_git_trailer = true;
+            }
+        } else if in_trailer && (line.starts_with(' ') || line.starts_with('\t')) {
+            trailer_count += 1;
+        } else {
+            non_trailer_count += 1;
+            in_trailer = false;
+        }
+    }
+    trailer_count > 0
+        && (non_trailer_count == 0 || (has_git_trailer && trailer_count * 3 >= non_trailer_count))
+}
+
+fn append_trailer_line(message: &mut String, line: &str) {
+    while message.ends_with('\n') {
+        message.pop();
+    }
+    if message.is_empty() {
+        message.push_str(line);
+        return;
+    }
+    if has_conforming_footer(message) {
+        message.push('\n');
+    } else {
+        message.push_str("\n\n");
+    }
+    message.push_str(line);
+}
+
 /// Append the cherry-pick trailer block to `message`: the `-x`
 /// `(cherry picked from commit …)` line first, then the `-s` `Signed-off-by`
-/// line, each only when requested and not already present (matches Git's order).
+/// line, matching Git's `t3511-cherry-pick-x.sh` footer and duplicate rules.
 async fn append_cherry_pick_trailers(
     message: &mut String,
     original_commit: &Commit,
     args: &CherryPickArgs,
 ) {
-    let mut trailers: Vec<String> = Vec::new();
     if args.append_source {
         let line = format!("(cherry picked from commit {})", original_commit.id);
-        if !message.contains(&line) {
-            trailers.push(line);
+        let already_last = message
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .is_some_and(|l| l == line);
+        if !already_last {
+            append_trailer_line(message, &line);
         }
     }
     if args.signoff {
         let (name, email) = resolve_signoff_identity().await;
         let line = format!("Signed-off-by: {name} <{email}>");
-        if !message.contains(&line) {
-            trailers.push(line);
+        // Git only suppresses `-s` when the trailing non-empty line is already
+        // an identical `Signed-off-by:` trailer (`TC-0492..0495`).
+        let already_last_sob = message
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .is_some_and(|l| l == line);
+        if !already_last_sob {
+            append_trailer_line(message, &line);
         }
-    }
-    if !trailers.is_empty() {
-        message.push_str("\n\n");
-        message.push_str(&trailers.join("\n"));
     }
 }
 
@@ -4750,7 +4969,8 @@ impl PinnedWorktreeRoot {
             sync::atomic::Ordering,
         };
 
-        let create_mode: libc::c_uint = if executable { 0o777 } else { 0o666 };
+        let create_mode: libc::c_uint =
+            crate::utils::worktree_blob::worktree_blob_create_mode(executable);
         let pid = std::process::id();
 
         let mut tmp_name = None;
@@ -10052,11 +10272,12 @@ mod tests {
         );
         assert_eq!(
             CherryPickError::Conflict {
-                commit: "abc123".to_string(),
-                reason: "untracked file would be overwritten".to_string(),
+                commit: "abc1234".to_string(),
+                subject: "picked".to_string(),
+                reason: "conflicts in 1 path(s)".to_string(),
             }
             .to_string(),
-            "failed to cherry-pick abc123: untracked file would be overwritten",
+            "could not apply abc1234... picked",
         );
         assert_eq!(
             CherryPickError::UntrackedOverwrite {
@@ -10073,15 +10294,20 @@ mod tests {
         );
         assert_eq!(
             CherryPickError::NoCommitConflict {
-                commit: "abc123".to_string(),
+                commit: "abc1234".to_string(),
+                subject: "picked".to_string(),
                 paths: 2,
             }
             .to_string(),
-            "failed to cherry-pick abc123: conflicts in 2 path(s); a '--no-commit' pick leaves no sequence to continue",
+            "could not apply abc1234... picked",
         );
         assert_eq!(
-            CherryPickError::InProgress.to_string(),
+            CherryPickError::InProgress { advise_skip: true }.to_string(),
             "a cherry-pick is already in progress",
+        );
+        assert_eq!(
+            CherryPickError::UnbornAbort.to_string(),
+            "cannot abort from a branch yet to be born",
         );
         assert_eq!(
             CherryPickError::CorruptState("bad".to_string()).to_string(),
@@ -10186,7 +10412,8 @@ mod tests {
         );
         assert_eq!(
             CherryPickError::Conflict {
-                commit: "abc123".to_string(),
+                commit: "abc1234".to_string(),
+                subject: "picked".to_string(),
                 reason: "ignored".to_string(),
             }
             .stable_code(),
@@ -10207,15 +10434,20 @@ mod tests {
         );
         assert_eq!(
             CherryPickError::NoCommitConflict {
-                commit: "abc123".to_string(),
+                commit: "abc1234".to_string(),
+                subject: "picked".to_string(),
                 paths: 1,
             }
             .stable_code(),
             StableErrorCode::ConflictUnresolved,
         );
         assert_eq!(
-            CherryPickError::InProgress.stable_code(),
+            CherryPickError::InProgress { advise_skip: true }.stable_code(),
             StableErrorCode::ConflictOperationBlocked,
+        );
+        assert_eq!(
+            CherryPickError::UnbornAbort.stable_code(),
+            StableErrorCode::RepoStateInvalid,
         );
         assert_eq!(
             CherryPickError::CorruptState("bad".to_string()).stable_code(),
@@ -10459,15 +10691,45 @@ mod tests {
     #[test]
     fn no_commit_conflict_guides_to_add_instead_of_continue() {
         let error = CliError::from(CherryPickError::NoCommitConflict {
-            commit: "abc123".to_string(),
+            commit: "abc1234".to_string(),
+            subject: "picked".to_string(),
             paths: 1,
         });
         let rendered = error.render_json();
         assert!(!rendered.contains("multi-commit"), "{rendered}");
         assert!(!rendered.contains("--continue"), "{rendered}");
+        assert!(!rendered.contains("--skip"), "{rendered}");
+        assert!(
+            rendered.contains("could not apply abc1234... picked"),
+            "{rendered}"
+        );
         assert!(rendered.contains("libra add"), "{rendered}");
         assert!(rendered.contains("libra reset --hard"), "{rendered}");
         assert!(rendered.contains("LBR-CONFLICT-001"), "{rendered}");
+    }
+
+    #[test]
+    fn plm07_selective_skip_advice_and_trailer_footer_rules() {
+        let with_skip = CliError::from(CherryPickError::InProgress { advise_skip: true }).render();
+        assert!(with_skip.contains("--skip"), "{with_skip}");
+        let without_skip =
+            CliError::from(CherryPickError::InProgress { advise_skip: false }).render();
+        assert!(!without_skip.contains("--skip"), "{without_skip}");
+
+        assert!(!has_conforming_footer("one-liner"));
+        assert!(!has_conforming_footer("subject\n\nplain body line"));
+        assert!(has_conforming_footer(
+            "subject\n\n(cherry picked from commit 0123456789abcdef)"
+        ));
+        assert!(has_conforming_footer(
+            "subject\n\nSigned-off-by: Alice <a@example.com>"
+        ));
+        let mut msg = "subject\n\n(cherry picked from commit 0123456789abcdef)".to_string();
+        append_trailer_line(&mut msg, "Signed-off-by: Bob <b@example.com>");
+        assert_eq!(
+            msg,
+            "subject\n\n(cherry picked from commit 0123456789abcdef)\nSigned-off-by: Bob <b@example.com>"
+        );
     }
 
     /// Every commit-shaping modifier must round-trip through `CherryPickOpts`

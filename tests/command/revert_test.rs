@@ -1879,7 +1879,7 @@ fn test_commit_after_resolving_single_revert_clears_state() {
         run_libra_command(&["revert", "--no-edit", &feat], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "S4b revert conflicts"
     );
     fs::write(p.join("shared.txt"), "resolved\n").unwrap();
@@ -1938,7 +1938,7 @@ fn test_revert_continue_after_reset_skips_stopped_item() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "C3 first revert conflicts"
     );
     assert_cli_success(&run_libra_command(&["reset", "--hard"], p), "C3 reset");
@@ -2706,5 +2706,86 @@ fn saa05_revert_staged_deletion_refusal_and_stopped_state_snapshot() {
     assert!(
         !p.join(".libra/MERGE_MSG").exists(),
         "staged-deletion refusal must not leave MERGE_MSG"
+    );
+}
+
+#[test]
+fn plm07_revert_conflict_advice_no_commit_and_opts_persistence() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("f.txt"), "v1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "first change", "--no-verify"], p),
+        "commit v1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(p.join("f.txt"), "v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second change", "--no-verify"], p),
+        "commit v2",
+    );
+
+    // 1. revert --no-commit conflict emits `could not revert <short>... first change`, leaves no revert-state.json / REVERT_HEAD.
+    let nc = run_libra_command(&["revert", "--no-commit", &c1], p);
+    assert_eq!(nc.status.code(), Some(1));
+    let nc_err = String::from_utf8_lossy(&nc.stderr);
+    assert!(
+        nc_err.contains(&format!("could not revert {}... first change", &c1[..7])),
+        "stderr={nc_err}"
+    );
+    assert!(!nc_err.contains("--continue"), "stderr={nc_err}");
+    assert!(
+        !p.join(".libra/revert-state.json").exists(),
+        "revert --no-commit conflict must not persist revert-state.json"
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "REVERT_HEAD"], p)
+            .status
+            .success(),
+        "revert --no-commit conflict must not set REVERT_HEAD"
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD"], p),
+        "reset after nc",
+    );
+
+    // 2. Normal revert --signoff --reference conflict emits Git advice and persists opts across --continue (TC-2638).
+    let rev = run_libra_command(&["revert", "--signoff", "--reference", "--no-edit", &c1], p);
+    assert_eq!(rev.status.code(), Some(1));
+    let rev_err = String::from_utf8_lossy(&rev.stderr);
+    assert!(
+        rev_err.contains(&format!("could not revert {}... first change", &c1[..7])),
+        "stderr={rev_err}"
+    );
+    assert!(
+        rev_err.contains("libra revert --continue"),
+        "stderr={rev_err}"
+    );
+    assert!(rev_err.contains("libra revert --skip"), "stderr={rev_err}");
+    assert!(rev_err.contains("libra revert --abort"), "stderr={rev_err}");
+
+    fs::write(p.join("f.txt"), "resolved\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add resolved");
+    assert_cli_success(
+        &run_libra_command(&["revert", "--continue"], p),
+        "revert --continue with persisted --signoff --reference",
+    );
+    let body = String::from_utf8_lossy(
+        &run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], p).stdout,
+    )
+    .to_string();
+    assert!(
+        body.contains("Signed-off-by:"),
+        "expected persisted signoff: {body:?}"
+    );
+    assert!(
+        body.contains(&format!("This reverts commit {} (first change,", &c1[..7])),
+        "expected persisted --reference format: {body:?}"
     );
 }

@@ -553,3 +553,7 @@ ext:: runs the command as an argument vector and does not use a shell
 - **自定义命名空间 `--prune` 与 `--refmap=""`（`CFP-06`）**：`--prune` 清理自定义映射命名空间下的陈旧引用，`--refmap=""` 抑制默认/配置 refmap 使显式 `<src>:<dst>` 按字面生效。
 - **本地 Libra 浅拉取与 `--unshallow`（`CFP-08`）**：本地 Libra 源支持 `--depth` 与 `--unshallow` 并维护准确 `.libra/shallow` 边界。
 - **空 `remote.<name>.fetch`（`CFP-16`）**：当 `remote.<name>.fetch` 显式为空时仅拉取 `HEAD`（写入 `FETCH_HEAD`），不回退至默认 `refs/heads/*:refs/remotes/<name>/*` 映射。
+## Wave AE 补充说明（`CFP-24`、`CFP-25`、`MP2-08`）
+
+- 支持无显式目标的标签与非分支 refspec 源（如 `libra fetch origin v1.0`、`refs/tags/v1.0`）DWIM 解析（`CFP-24`、`MP2-08`）。
+- 多 refspec `fetch` 在运行时失败时保持原子性不提交部分引用更新，并完整校验 `--dry-run` 零写入语义（`CFP-25`）。

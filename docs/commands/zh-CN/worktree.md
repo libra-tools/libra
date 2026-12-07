@@ -93,6 +93,8 @@ libra worktree add overlay --fuse
 libra worktree umount /repo/.libra/worktree/fuse/overlay/workspace
 ```
 
+对于大型 Rust 构建负载，请将 Cargo 构建目录重定向至按工作树隔离的宿主机目录（`CARGO_BUILD_BUILD_DIR` + `CARGO_TARGET_DIR`），并按需配合外部编译器缓存使用；详见[在 FUSE 工作树中构建 Rust 项目](#在-fuse-工作树中构建-rust-项目)与 [`docs/development/fuse-worktree-cache-stance.md`](../../development/fuse-worktree-cache-stance.md)。
+
 ### 子命令：`list`
 
 列出所有已注册 worktrees 及其状态。`--porcelain` 输出稳定的机器可读格式：每个 worktree 输出 `worktree <path>`、它自己的 `HEAD <sha>` 行，以及 `branch <ref>` 或 `detached` 行（每个 worktree 各自拥有 HEAD），`worktree` 行后按需输出 `name <name>`，被锁定时再加 `locked [<reason>]` 行，条目间空行分隔。若某 worktree 的 HEAD 无法解析（旧的共享 `.libra` 布局，或缺失/损坏的 scope），则省略 HEAD 相关行，而不是错误地标上其它 worktree 的提交。
@@ -704,3 +706,22 @@ Git 的 `git worktree lock` 也支持 `--reason`，Libra 保留了这一点。�
 不带 `--git-compat` 的路径形态调用 `libra worktree add ../other-wt [target]`（首位置参数含 `/` 或 `\`，或为 `.`/`..`）现已默认接受：Libra 自动从路径末段推导注册名，在该目标目录创建 linked worktree 并检出 `[target]`。裸单段名称（如 `libra worktree add my-wt [target]`）继续使用托管默认路径 `.libra/worktree/linked/<NAME>`。
 
 `--git-compat` 继续保留以向后兼容（例如将裸单段路径 `libra worktree add --git-compat other-wt other` 路由到 `./other-wt`）。路径形态参数或 `--git-compat` 与 `--path` 冲突（`LBR-CLI-002`）、不可推导或非法路径（`../`、`..`、`.`、`/`）及非法推导名（`LBR-CLI-003`）、以及 `--git-compat` 与 `--fuse` 组合，均在打开仓库数据库、应用迁移、创建 `worktrees.lock` 或挂载 FUSE 之前以退出码 `129` fail-closed 拒绝。
+
+## 在 FUSE 工作树中构建 Rust 项目
+
+依据 [`docs/development/fuse-worktree-cache-stance.md`](../../development/fuse-worktree-cache-stance.md) 记录的首方 `N = 8` A/B/C 实测与技术审计（`BAT-03` / `#1069`，最终裁定 **`NO-GO`**），Libra **不会**内建 Rust 构建产物缓存层、bind-mount 垫片或默认 `RUSTC_WRAPPER`（`libra cache` 仍严格仅负责 S3/R2 大对象 LRU 缓存）。
+
+在自编译启用 `worktree-fuse` 的 FUSE 工作树中构建 Rust 工作区时，请为每个工作树显式指定独立的宿主机 Cargo 构建与目标目录（Cargo `>= 1.91` 已稳定支持），避免将构建产物写入 FUSE `upper/` 覆盖层：
+
+```bash
+export CARGO_BUILD_BUILD_DIR="$HOME/.cache/cargo-worktrees/my-wt/build"
+export CARGO_TARGET_DIR="$HOME/.cache/cargo-worktrees/my-wt/target"
+cargo test
+```
+
+- **消除 FUSE `upper/target` 膨胀**：将 `CARGO_BUILD_BUILD_DIR` 与 `CARGO_TARGET_DIR` 指向宿主机文件系统后，FUSE `upper/target` 占用降至 `0` 字节并避开用户态 FUSE I/O 开销（在 `N = 8` 并发 FUSE 工作树下冷构建 p95 提升 `+26.18%`、热构建 p95 提升 `+27.90%`）。
+- **按工作树私有隔离**：为每个并发工作树分配独立宿主机目录，可避免稳定版 Cargo 的粗粒度 target 目录锁争用，并确保在一个工作树执行 `cargo clean` 不会影响其它工作树。
+- **配合外部编译器缓存**：大型多工作树 Rust 负载可自行通过 `RUSTC_WRAPPER` 配合 `sccache`、`kache` 等外部编译器缓存；Libra 始终不改写 `RUSTC_WRAPPER` 与 `RUSTC_WORKSPACE_WRAPPER`。
+- **硬编码 `./target` 脚本注意**：直接硬编码 `./target/...` 而不读取 `CARGO_TARGET_DIR` 的脚本会绕过环境变量重定向并继续写入 FUSE 覆盖层，建议改为读取 `CARGO_TARGET_DIR`。
+
+完整 A/B/C 测量数据、Cargo/FUSE 能力矩阵、护栏与决策树请见 [`docs/development/fuse-worktree-cache-stance.md`](../../development/fuse-worktree-cache-stance.md)。

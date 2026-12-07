@@ -431,6 +431,40 @@ impl WorktreePseudoRefs {
             source: "FETCH_HEAD (advertised head; libra fetch designates no merge target)",
         }))
     }
+
+    /// Resolve ALL mergeable entries in `FETCH_HEAD` in file order (CFP-25 / `#1000`).
+    ///
+    /// Returns every line whose second tab-separated field is empty
+    /// (`<oid>\t\t<desc>`), excluding `not-for-merge` entries. Preserves
+    /// single-entry [`WorktreePseudoRefs::resolve`] (`rev-parse FETCH_HEAD`)
+    /// compatibility while enabling `merge FETCH_HEAD` to expand multiple
+    /// fetched heads into an octopus merge.
+    pub fn resolve_fetch_head_all_mergeable(&self) -> Result<Vec<ResolvedPseudoRef>, String> {
+        let path = self.gitdir()?.join("FETCH_HEAD");
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(format!("cannot read '{}': {error}", path.display()));
+            }
+        };
+        let mut entries = Vec::new();
+        for line in contents.lines() {
+            let mut fields = line.split('\t');
+            let Some(oid) = fields.next().map(str::trim).filter(|oid| !oid.is_empty()) else {
+                continue;
+            };
+            let mergeable = fields.next().is_none_or(|flag| flag.trim().is_empty());
+            if mergeable {
+                entries.push(ResolvedPseudoRef {
+                    name: PseudoRef::FetchHead.name(),
+                    oid: oid.to_string(),
+                    source: "FETCH_HEAD",
+                });
+            }
+        }
+        Ok(entries)
+    }
 }
 
 /// Exactly one store may define a pseudo-ref in one scope.
@@ -1341,5 +1375,60 @@ mod tests {
             .expect("resolve FETCH_HEAD")
             .expect("fallback advertised head should resolve");
         assert_eq!(resolved.oid, "4444444444444444444444444444444444444444");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn fetch_head_all_mergeable_filters_not_for_merge_and_preserves_order() {
+        let repo = tempfile::tempdir().expect("repo");
+        let _cd = crate::utils::test::ChangeDirGuard::new(repo.path());
+        crate::utils::test::setup_with_new_libra_in(repo.path()).await;
+
+        let pseudo = WorktreePseudoRefs::new(WorktreeScope::Main);
+        assert!(
+            pseudo
+                .resolve_fetch_head_all_mergeable()
+                .expect("missing FETCH_HEAD")
+                .is_empty()
+        );
+
+        let fetch_head = repo
+            .path()
+            .join(crate::utils::util::ROOT_DIR)
+            .join("FETCH_HEAD");
+        std::fs::write(
+            &fetch_head,
+            concat!(
+                "1111111111111111111111111111111111111111\tnot-for-merge\tbranch 'main' of origin\n",
+                "2222222222222222222222222222222222222222\t\tbranch 'left' of .\n",
+                "3333333333333333333333333333333333333333\tnot-for-merge\ttag 'v1.0' of .\n",
+                "4444444444444444444444444444444444444444\t\tbranch 'right' of .\n",
+            ),
+        )
+        .expect("write FETCH_HEAD");
+
+        let mergeable = pseudo
+            .resolve_fetch_head_all_mergeable()
+            .expect("resolve all mergeable");
+        let oids: Vec<&str> = mergeable.iter().map(|entry| entry.oid.as_str()).collect();
+        assert_eq!(
+            oids,
+            vec![
+                "2222222222222222222222222222222222222222",
+                "4444444444444444444444444444444444444444",
+            ]
+        );
+
+        std::fs::write(
+            &fetch_head,
+            "1111111111111111111111111111111111111111\tnot-for-merge\tbranch 'main' of origin\n",
+        )
+        .expect("write only not-for-merge");
+        assert!(
+            pseudo
+                .resolve_fetch_head_all_mergeable()
+                .expect("only not-for-merge")
+                .is_empty()
+        );
     }
 }

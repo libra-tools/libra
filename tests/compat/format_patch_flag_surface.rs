@@ -48,6 +48,7 @@ fn format_patch_help_lists_expected_flags() {
         "--cover-letter",
         "--no-cover-letter",
         "--cover-from-description",
+        "--description-file",
         "--interdiff",
         "--range-diff",
         "--attach",

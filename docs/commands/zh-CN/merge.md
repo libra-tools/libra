@@ -535,3 +535,10 @@ rename/rename 的目标与另一侧目录冲突时，落盘为 `one~HEAD` / `two
 - `--verify-signatures` 将 `UntrustedMergeSignature` 与 `BadMergeSignature` 明确区分（`MP2-12`）。
 - 完善重命名/目录碰撞的干净与冲突处理（含 `newfile~HEAD`；`MP2-15`），以及传递性与双目录重命名 `CONFLICT (file location)` 与三路冲突保留（`MP2-17`）。
 - 多头合并显式指定仅限双头策略时返回退出码 `2` 并支持多 `-s` 策略回退链（`MP2-18`）。
+## Wave AE 补充说明（`CFP-25`、`CSR2-14`、`MP2-06`、`MP2-19`、`MP2-20`）
+
+- 将外部 `git-merge-<strategy>` 策略接入多 `-s` 回退链与多头外部策略执行（`MP2-20`）。
+- 支持将多条目 `FETCH_HEAD` 展开进入 octopus 合并（`CFP-25`）。
+- 冲突合并跳过重写未变化文件以保留 mtime，并在子集合并时输出 `Auto-merging <path>`（`TC-1976`；`MP2-19`）。
+- 防止意外覆盖未跟踪目录（`UntrackedDirectoryOverwrite`；`CSR2-14`）。
+- 对齐 `--quit` autostash 保留 stderr 提示，并在失败的多头合并上包裹 autostash 清理（`TC-1824`、`TC-1825`、`TC-1991`；`MP2-06`）。

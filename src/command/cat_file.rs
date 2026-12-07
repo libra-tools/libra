@@ -522,13 +522,14 @@ async fn execute_raw_typed_object(
 
     let mut resolved = None;
     for _ in 0..64 {
+        let effective_hash = libra_core::internal::replace::resolve(hash);
         let object_type = storage
-            .get_object_type(&hash)
+            .get_object_type(&effective_hash)
             .or_else(|error| {
                 if matches!(error, GitError::ObjectNotFound(_))
-                    && crate::command::try_lazy_fetch_object(&hash)
+                    && crate::command::try_lazy_fetch_object(&effective_hash)
                 {
-                    storage.get_object_type(&hash)
+                    storage.get_object_type(&effective_hash)
                 } else {
                     Err(error)
                 }
@@ -541,7 +542,7 @@ async fn execute_raw_typed_object(
                 .with_stable_code(StableErrorCode::RepoCorrupt),
             })?;
         if object_type.to_string() == type_name {
-            resolved = Some(hash);
+            resolved = Some((hash, effective_hash));
             break;
         }
         match object_type {
@@ -568,16 +569,16 @@ async fn execute_raw_typed_object(
         }
     }
 
-    let Some(resolved_hash) = resolved else {
+    let Some((resolved_hash, effective_hash)) = resolved else {
         return Err(
             CliError::fatal(format!("libra cat-file {target}: bad file"))
                 .with_stable_code(StableErrorCode::CliInvalidTarget),
         );
     };
 
-    let data = storage.get(&resolved_hash).map_err(|error| match error {
+    let data = storage.get(&effective_hash).map_err(|error| match error {
         GitError::ObjectNotFound(_) => invalid_object_name_error(target),
-        _ => CliError::fatal(format!("unable to read object {resolved_hash}: {error}"))
+        _ => CliError::fatal(format!("unable to read object {effective_hash}: {error}"))
             .with_stable_code(StableErrorCode::IoReadFailed),
     })?;
 
@@ -653,19 +654,20 @@ pub async fn execute(args: CatFileArgs) {
 async fn execute_human_git_option(args: &CatFileArgs, object_ref: &str) -> CliResult<()> {
     let storage = ClientStorage::try_init(path::objects())?;
     let hash = resolve_object_safe(object_ref, &storage).await?;
+    let effective_hash = libra_core::internal::replace::resolve(hash);
 
     if args.check_exist {
-        check_object_exists(&hash, &storage);
+        check_object_exists(&effective_hash, &storage);
         return Ok(());
     }
 
     let obj_type = storage
-        .get_object_type(&hash)
+        .get_object_type(&effective_hash)
         .or_else(|error| {
             if matches!(error, GitError::ObjectNotFound(_))
-                && crate::command::try_lazy_fetch_object(&hash)
+                && crate::command::try_lazy_fetch_object(&effective_hash)
             {
-                storage.get_object_type(&hash)
+                storage.get_object_type(&effective_hash)
             } else {
                 Err(error)
             }
@@ -681,9 +683,9 @@ async fn execute_human_git_option(args: &CatFileArgs, object_ref: &str) -> CliRe
     if args.show_type {
         println!("{}", obj_type);
     } else if args.show_size {
-        print_object_size(&storage, &hash);
+        print_object_size(&storage, &effective_hash);
     } else if args.pretty_print {
-        pretty_print_object(&hash, obj_type);
+        pretty_print_object(&effective_hash, obj_type);
     }
     Ok(())
 }
@@ -934,9 +936,10 @@ async fn execute_with_output_contract(args: CatFileArgs, output: &OutputConfig) 
         // Git's 128) and emits no `exists` envelope.
         let storage = ClientStorage::try_init(path::objects())?;
         let hash = resolve_object_safe(object_ref, &storage).await?;
-        let exists = storage.exist_checked(&hash).map_err(|error| {
+        let effective_hash = libra_core::internal::replace::resolve(hash);
+        let exists = storage.exist_checked(&effective_hash).map_err(|error| {
             CliError::fatal(format!(
-                "failed to read object storage while checking {hash}: {error}"
+                "failed to read object storage while checking {effective_hash}: {error}"
             ))
             .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
@@ -956,14 +959,15 @@ async fn execute_with_output_contract(args: CatFileArgs, output: &OutputConfig) 
 
     let storage = ClientStorage::try_init(path::objects())?;
     let hash = resolve_object_safe(object_ref, &storage).await?;
+    let effective_hash = libra_core::internal::replace::resolve(hash);
     let obj_type = storage
-        .get_object_type(&hash)
+        .get_object_type(&effective_hash)
         .or_else(|error| {
             // A promisor clone fetches a missing object on demand.
             if matches!(error, GitError::ObjectNotFound(_))
-                && crate::command::try_lazy_fetch_object(&hash)
+                && crate::command::try_lazy_fetch_object(&effective_hash)
             {
-                storage.get_object_type(&hash)
+                storage.get_object_type(&effective_hash)
             } else {
                 Err(error)
             }
@@ -992,8 +996,8 @@ async fn execute_with_output_contract(args: CatFileArgs, output: &OutputConfig) 
     }
 
     if args.show_size {
-        let data = storage.get(&hash).map_err(|e| {
-            CliError::fatal(format!("unable to read object {hash}: {e}"))
+        let data = storage.get(&effective_hash).map_err(|e| {
+            CliError::fatal(format!("unable to read object {effective_hash}: {e}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
         if output.is_json() {
@@ -1011,7 +1015,7 @@ async fn execute_with_output_contract(args: CatFileArgs, output: &OutputConfig) 
     }
 
     if args.pretty_print {
-        return emit_pretty_print_json(object_ref, &hash, obj_type, output);
+        return emit_pretty_print_json(object_ref, &hash, &effective_hash, obj_type, output);
     }
 
     Err(CliError::command_usage(
@@ -1293,11 +1297,12 @@ fn read_storage_bytes_with_lazy_fetch(
     storage: &ClientStorage,
     hash: &ObjectHash,
 ) -> Result<Vec<u8>, GitError> {
-    storage.get(hash).or_else(|error| {
+    let effective = libra_core::internal::replace::resolve(*hash);
+    storage.get(&effective).or_else(|error| {
         if matches!(error, GitError::ObjectNotFound(_))
-            && crate::command::try_lazy_fetch_object(hash)
+            && crate::command::try_lazy_fetch_object(&effective)
         {
-            storage.get(hash)
+            storage.get(&effective)
         } else {
             Err(error)
         }
@@ -1522,7 +1527,18 @@ async fn build_batch_object(
     let mut buf: Vec<u8> = Vec::new();
     match resolved {
         Ok(util::ObjectSpecResolution { id: hash, mode }) => {
-            match (storage.get_object_type(&hash), storage.get(&hash)) {
+            let effective_hash = libra_core::internal::replace::resolve(hash);
+            let obj_type_res = storage.get_object_type(&effective_hash).or_else(|error| {
+                if matches!(error, GitError::ObjectNotFound(_))
+                    && crate::command::try_lazy_fetch_object(&effective_hash)
+                {
+                    storage.get_object_type(&effective_hash)
+                } else {
+                    Err(error)
+                }
+            });
+            let data_res = storage.get(&effective_hash);
+            match (obj_type_res, data_res) {
                 (Ok(obj_type), Ok(data)) => {
                     let header = format_batch_line_bytes(
                         format,
@@ -1550,7 +1566,7 @@ async fn build_batch_object(
                 }
                 (_, Err(error)) => {
                     return Err(CliError::fatal(format!(
-                        "could not read object '{spec}' ({hash}) in cat-file batch mode: {error}"
+                        "could not read object '{spec}' ({effective_hash}) in cat-file batch mode: {error}"
                     ))
                     .with_stable_code(StableErrorCode::IoReadFailed));
                 }
@@ -1579,28 +1595,33 @@ async fn run_batch_all_objects(
     buffer: bool,
     out_delim: u8,
 ) -> CliResult<()> {
-    let storage = ClientStorage::try_init(path::objects())?;
-    let ids = collect_all_object_ids(&storage)?;
+    // Git's `cat-file --batch-all-objects` inspects raw object-database entries
+    // directly without applying `refs/replace/*` substitutions.
+    libra_core::internal::replace::with_peel_suppressed(async {
+        let storage = ClientStorage::try_init(path::objects())?;
+        let ids = collect_all_object_ids(&storage)?;
 
-    let mut out = BatchOutput::new(std::io::stdout().lock(), buffer, "--batch-all-objects");
-    for id in ids {
-        let spec = id.to_string();
-        let buf = build_batch_object(
-            spec.as_bytes(),
-            b"",
-            include_content,
-            format,
-            out_delim,
-            false,
-            &storage,
-        )
-        .await?;
-        if !out.emit(&buf)? {
-            return Ok(());
+        let mut out = BatchOutput::new(std::io::stdout().lock(), buffer, "--batch-all-objects");
+        for id in ids {
+            let spec = id.to_string();
+            let buf = build_batch_object(
+                spec.as_bytes(),
+                b"",
+                include_content,
+                format,
+                out_delim,
+                false,
+                &storage,
+            )
+            .await?;
+            if !out.emit(&buf)? {
+                return Ok(());
+            }
         }
-    }
-    out.flush()?;
-    Ok(())
+        out.flush()?;
+        Ok(())
+    })
+    .await
 }
 
 /// Enumerate every object id in the local store: loose objects under
@@ -1958,10 +1979,11 @@ async fn resolve_object_context_safe(
 ) -> CliResult<util::ObjectSpecResolution> {
     // A promisor clone resolves a missing object by fetching it on demand; the
     // id is already exact, so this needs no name resolution.
-    if let Ok(oid) = crate::internal::object_format::parse_repo_oid(object_ref.trim())
-        && storage.get_object_type(&oid).is_err()
-    {
-        let _ = crate::command::try_lazy_fetch_object(&oid);
+    if let Ok(oid) = crate::internal::object_format::parse_repo_oid(object_ref.trim()) {
+        let effective = libra_core::internal::replace::resolve(oid);
+        if storage.get_object_type(&effective).is_err() {
+            let _ = crate::command::try_lazy_fetch_object(&effective);
+        }
     }
     util::resolve_object_spec_with_options_context_typed(
         object_ref,
@@ -1998,13 +2020,14 @@ async fn resolve_object_safe(object_ref: &str, storage: &ClientStorage) -> CliRe
 fn emit_pretty_print_json(
     object_ref: &str,
     hash: &ObjectHash,
+    effective_hash: &ObjectHash,
     obj_type: ObjectType,
     output: &OutputConfig,
 ) -> CliResult<()> {
     match obj_type {
         ObjectType::Blob => {
-            let blob = load_object::<Blob>(hash).map_err(|e| {
-                CliError::fatal(format!("could not read blob {hash}: {e}"))
+            let blob = load_object::<Blob>(effective_hash).map_err(|e| {
+                CliError::fatal(format!("could not read blob {effective_hash}: {e}"))
                     .with_stable_code(StableErrorCode::IoReadFailed)
             })?;
             if output.is_json() {
@@ -2028,8 +2051,8 @@ fn emit_pretty_print_json(
             Ok(())
         }
         ObjectType::Tree => {
-            let tree = load_object::<Tree>(hash).map_err(|e| {
-                CliError::fatal(format!("could not read tree {hash}: {e}"))
+            let tree = load_object::<Tree>(effective_hash).map_err(|e| {
+                CliError::fatal(format!("could not read tree {effective_hash}: {e}"))
                     .with_stable_code(StableErrorCode::IoReadFailed)
             })?;
             if output.is_json() {
@@ -2058,8 +2081,8 @@ fn emit_pretty_print_json(
             Ok(())
         }
         ObjectType::Commit => {
-            let commit = load_object::<Commit>(hash).map_err(|e| {
-                CliError::fatal(format!("could not read commit {hash}: {e}"))
+            let commit = load_object::<Commit>(effective_hash).map_err(|e| {
+                CliError::fatal(format!("could not read commit {effective_hash}: {e}"))
                     .with_stable_code(StableErrorCode::IoReadFailed)
             })?;
             if output.is_json() {
@@ -2095,8 +2118,8 @@ fn emit_pretty_print_json(
         }
         ObjectType::Tag => {
             let storage = ClientStorage::try_init(path::objects())?;
-            let data = storage.get(hash).map_err(|e| {
-                CliError::fatal(format!("could not read tag {hash}: {e}"))
+            let data = storage.get(effective_hash).map_err(|e| {
+                CliError::fatal(format!("could not read tag {effective_hash}: {e}"))
                     .with_stable_code(StableErrorCode::IoReadFailed)
             })?;
             if output.is_json() {
@@ -2302,11 +2325,12 @@ fn print_tree(hash: &ObjectHash) {
 /// header (including `gpgsig`, `encoding`, `mergetag`, …) and the message are
 /// emitted byte-for-byte rather than re-rendered from parsed fields.
 fn print_commit(hash: &ObjectHash) {
+    let effective = libra_core::internal::replace::resolve(*hash);
     let storage = cat_file_storage();
-    let data = match storage.get(hash) {
+    let data = match storage.get(&effective) {
         Ok(d) => d,
         Err(e) => cat_file_exit_error(
-            CliError::fatal(format!("could not read commit {hash}: {e}"))
+            CliError::fatal(format!("could not read commit {effective}: {e}"))
                 .with_stable_code(StableErrorCode::IoReadFailed),
         ),
     };
@@ -2338,11 +2362,12 @@ fn commit_message_body(after_committer: &str) -> &str {
 
 /// Print a tag object in human-readable format.
 fn print_tag(hash: &ObjectHash) {
+    let effective = libra_core::internal::replace::resolve(*hash);
     let storage = cat_file_storage();
-    let data = match storage.get(hash) {
+    let data = match storage.get(&effective) {
         Ok(d) => d,
         Err(e) => cat_file_exit_error(
-            CliError::fatal(format!("could not read tag {hash}: {e}"))
+            CliError::fatal(format!("could not read tag {effective}: {e}"))
                 .with_stable_code(StableErrorCode::IoReadFailed),
         ),
     };

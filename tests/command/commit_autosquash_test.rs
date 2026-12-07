@@ -1410,3 +1410,176 @@ async fn commit_fixup_reword_conflicts() {
         );
     }
 }
+
+/// CSN-11 (#789 / `TC-0966` & `TC-0967`, `t/t7500-commit-template-squash-signoff.sh#37-#38`):
+/// `--fixup=amend:<c>` and `--fixup=reword:<c>` abort with
+/// `Aborting commit due to empty commit message body.` when only the
+/// `amend! <subject>` line remains (or body is whitespace / `Signed-off-by:` only),
+/// succeed when `--allow-empty-message` is provided, and keep plain `--fixup=<c>`
+/// working with one-line `fixup! <subject>`.
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_fixup_amend_empty_body_rejected_unless_allow_empty_message_tc0966_tc0967() {
+    fn head_msg_exact(repo: &Path) -> String {
+        let out = run_libra(&["cat-file", "commit", "HEAD"], repo);
+        assert!(
+            out.status.success(),
+            "cat-file commit HEAD failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let raw = String::from_utf8(out.stdout).expect("utf8 commit object");
+        let (_, body) = raw
+            .split_once("\n\n")
+            .expect("commit object contains header/body separator");
+        body.strip_suffix('\n').unwrap_or(body).to_string()
+    }
+
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    write_and_add(&repo, "file.txt", "v1\n");
+    commit(&repo, "target message subject line\n\noriginal body");
+    let target = head_commit(&repo);
+
+    // Stage a change for `--fixup=amend:` tests.
+    write_and_add(&repo, "file.txt", "v2\n");
+    let head_before = head_commit(&repo);
+
+    let only_amend_ed = write_editor_script(
+        temp.path(),
+        "only-amend.sh",
+        "#!/bin/sh\nprintf 'amend! target message subject line\\n' > \"$1\"\n",
+    );
+    let whitespace_body_ed = write_editor_script(
+        temp.path(),
+        "ws-body.sh",
+        "#!/bin/sh\nprintf 'amend! target message subject line\\n\\n   \\n' > \"$1\"\n",
+    );
+    let signoff_only_body_ed = write_editor_script(
+        temp.path(),
+        "sob-body.sh",
+        "#!/bin/sh\nprintf 'amend! target message subject line\\n\\nSigned-off-by: Test User <test@example.com>\\n' > \"$1\"\n",
+    );
+
+    let amend_flag = format!("--fixup=amend:{target}");
+    let reword_flag = format!("--fixup=reword:{target}");
+
+    // AC1 (`TC-0966`): empty, whitespace-only, and Signed-off-by-only amend!/reword! bodies abort.
+    for (label, flag, editor) in [
+        (
+            "amend empty body",
+            amend_flag.as_str(),
+            only_amend_ed.as_str(),
+        ),
+        (
+            "amend whitespace body",
+            amend_flag.as_str(),
+            whitespace_body_ed.as_str(),
+        ),
+        (
+            "amend signoff-only body",
+            amend_flag.as_str(),
+            signoff_only_body_ed.as_str(),
+        ),
+        (
+            "reword empty body",
+            reword_flag.as_str(),
+            only_amend_ed.as_str(),
+        ),
+    ] {
+        #[cfg(feature = "storage-sqlite")]
+        let snap_before = if repo.join(".libra/libra.db").exists() {
+            Some(
+                super::snapshot::capture_snapshot(&repo)
+                    .await
+                    .expect("snap before"),
+            )
+        } else {
+            None
+        };
+
+        let out = run_libra_env(
+            &["commit", "--no-verify", flag],
+            &repo,
+            &[("GIT_EDITOR", editor)],
+        );
+        assert!(
+            !out.status.success(),
+            "{label} must abort without --allow-empty-message"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Aborting commit due to empty commit message body."),
+            "{label}: expected Git empty-body abort message, got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("LBR-REPO-003"),
+            "{label}: expected LBR-REPO-003, got:\n{stderr}"
+        );
+        assert_eq!(
+            head_commit(&repo),
+            head_before,
+            "{label}: HEAD must remain unchanged"
+        );
+
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(before) = snap_before {
+            let after = super::snapshot::capture_snapshot(&repo)
+                .await
+                .expect("snap after");
+            super::snapshot::assert_snap_eq(
+                &before,
+                &after,
+                &super::snapshot::SnapCompareOptions::failed_command("commit"),
+            );
+        }
+    }
+
+    // AC2 (`TC-0967`): `--allow-empty-message` allows one-line `amend! <subject>` for both `amend:` and `reword:`.
+    let allow_reword = run_libra_env(
+        &[
+            "commit",
+            "--no-verify",
+            &reword_flag,
+            "--allow-empty-message",
+        ],
+        &repo,
+        &[("GIT_EDITOR", &only_amend_ed)],
+    );
+    assert_eq!(
+        allow_reword.status.code(),
+        Some(0),
+        "reword: with --allow-empty-message must succeed: {}",
+        String::from_utf8_lossy(&allow_reword.stderr)
+    );
+    assert_eq!(head_msg_exact(&repo), "amend! target message subject line");
+
+    let allow_amend = run_libra_env(
+        &[
+            "commit",
+            "--no-verify",
+            &amend_flag,
+            "--allow-empty-message",
+        ],
+        &repo,
+        &[("GIT_EDITOR", &only_amend_ed)],
+    );
+    assert_eq!(
+        allow_amend.status.code(),
+        Some(0),
+        "TC-0967 amend: with --allow-empty-message must succeed: {}",
+        String::from_utf8_lossy(&allow_amend.stderr)
+    );
+    assert_eq!(head_msg_exact(&repo), "amend! target message subject line");
+
+    // AC4: plain `--fixup=<target>` still commits one-line `fixup! <subject>` without `--allow-empty-message`.
+    write_and_add(&repo, "file.txt", "v3\n");
+    let plain_fixup = run_libra(&["commit", "--no-verify", "--fixup", &target], &repo);
+    assert_eq!(
+        plain_fixup.status.code(),
+        Some(0),
+        "plain --fixup must continue to allow one-line fixup!: {}",
+        String::from_utf8_lossy(&plain_fixup.stderr)
+    );
+    assert_eq!(head_msg_exact(&repo), "fixup! target message subject line");
+}

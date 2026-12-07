@@ -262,6 +262,12 @@ pub struct DiffArgs {
     #[clap(long, overrides_with_all = ["raw", "no_patch"])]
     pub raw: bool,
 
+    /// Generate unified patch output (`-p`, `--patch`). Overrides an earlier
+    /// `-s`/`--no-patch` and combines with `--stat` or `--raw` to emit both
+    /// summary and patch.
+    #[clap(short = 'p', long = "patch", overrides_with_all = ["patch", "no_patch"])]
+    pub patch: bool,
+
     /// Synonym for `-p --raw`: emit raw records, a blank line, and the unified patch.
     #[clap(
         long = "patch-with-raw",
@@ -444,6 +450,7 @@ pub struct DiffArgs {
         short = 's',
         long = "no-patch",
         overrides_with_all = [
+            "patch",
             "patch_with_raw",
             "patch_with_stat",
             "raw",
@@ -4721,6 +4728,7 @@ fn has_pathspec_syntax(tok: &str) -> bool {
 fn validate_combined_diff_args(args: &DiffArgs) -> CliResult<()> {
     let has_multi_revs = args.combined_revisions.len() >= 3;
     let raw_only = args.raw
+        && !args.patch
         && !args.patch_with_raw
         && !args.plumbing_raw_with_patch
         && !stat_output_requested(args)
@@ -4734,6 +4742,7 @@ fn validate_combined_diff_args(args: &DiffArgs) -> CliResult<()> {
         && args.dirstat.is_none()
         && !args.check;
     let name_only = args.name_only
+        && !args.patch
         && !args.raw
         && !args.patch_with_raw
         && !args.plumbing_raw_with_patch
@@ -6961,7 +6970,8 @@ pub(crate) fn stat_output_requested(args: &DiffArgs) -> bool {
 /// `-s`/`--check` modes render from the internal diff and bypass external
 /// drivers (matching Git, which never runs `diff.external` for those modes).
 fn patch_body_is_shown(args: &DiffArgs) -> bool {
-    if (args.plumbing_stat_with_patch
+    if (args.patch
+        || args.plumbing_stat_with_patch
         || args.plumbing_raw_with_patch
         || args.patch_with_raw
         || args.patch_with_stat)
@@ -8095,7 +8105,10 @@ fn record_diff_content_error(slot: &Rc<RefCell<Option<DiffError>>>, error: DiffE
 /// Identify whitespace problems on an added line's content (the text after `+`)
 /// under `rule` (`core.whitespace` / `.gitattributes` `whitespace`), in Git's
 /// `ws.c:ws_check_emit_1` order (`DIFF-33`, `DIFF-35`, `DIFF-37`).
-fn whitespace_problems(content: &str, rule: options::WhitespaceRule) -> Vec<&'static str> {
+pub(crate) fn whitespace_problems(
+    content: &str,
+    rule: options::WhitespaceRule,
+) -> Vec<&'static str> {
     if rule.disabled {
         return Vec::new();
     }
@@ -9176,6 +9189,16 @@ fn compact_change_groups<T: PartialEq>(
     rchg: &mut [bool],
     rchg_other: &[bool],
 ) {
+    compact_change_groups_with_heuristic(keys, score_lines, rchg, rchg_other, true);
+}
+
+fn compact_change_groups_with_heuristic<T: PartialEq>(
+    keys: &[T],
+    score_lines: &[&str],
+    rchg: &mut [bool],
+    rchg_other: &[bool],
+    use_indent_heuristic: bool,
+) {
     let mut g = compact_group_init(rchg);
     let mut go = compact_group_init(rchg_other);
 
@@ -9214,7 +9237,7 @@ fn compact_change_groups<T: PartialEq>(
                 while go.end == go.start && compact_group_slide_up(keys, rchg, &mut g) {
                     compact_group_previous(rchg_other, &mut go);
                 }
-            } else {
+            } else if use_indent_heuristic {
                 let mut best_shift = None;
                 let mut best_score = SplitScore {
                     effective_indent: 0,
@@ -9249,6 +9272,62 @@ fn compact_change_groups<T: PartialEq>(
         }
         compact_group_next(rchg_other, &mut go);
     }
+}
+
+/// Apply Git's `xdiff/xdiffi.c:xdl_change_compact` hunk compaction (with
+/// optional indentation-based boundary scoring) to a set of 1-based
+/// `(old_line, new_line)` equal pairs (`DFP-21` / `#855`).
+pub(crate) fn compact_equal_pairs(
+    old_keys: &[String],
+    old_score_lines: &[String],
+    new_keys: &[String],
+    new_score_lines: &[String],
+    equal_pairs: &[(usize, usize)],
+    use_indent_heuristic: bool,
+) -> Vec<(usize, usize)> {
+    let mut rchg1 = vec![true; old_keys.len()];
+    let mut rchg2 = vec![true; new_keys.len()];
+    for &(old_line, new_line) in equal_pairs {
+        if let Some(slot) = old_line.checked_sub(1).and_then(|i| rchg1.get_mut(i)) {
+            *slot = false;
+        }
+        if let Some(slot) = new_line.checked_sub(1).and_then(|i| rchg2.get_mut(i)) {
+            *slot = false;
+        }
+    }
+    let old_strs: Vec<&str> = old_score_lines.iter().map(String::as_str).collect();
+    let new_strs: Vec<&str> = new_score_lines.iter().map(String::as_str).collect();
+    compact_change_groups_with_heuristic(
+        old_keys,
+        &old_strs,
+        &mut rchg1,
+        &rchg2,
+        use_indent_heuristic,
+    );
+    compact_change_groups_with_heuristic(
+        new_keys,
+        &new_strs,
+        &mut rchg2,
+        &rchg1,
+        use_indent_heuristic,
+    );
+
+    let mut pairs = Vec::with_capacity(equal_pairs.len());
+    let (mut i1, mut i2) = (0usize, 0usize);
+    while i1 < old_keys.len() || i2 < new_keys.len() {
+        while i1 < old_keys.len() && rchg1[i1] {
+            i1 += 1;
+        }
+        while i2 < new_keys.len() && rchg2[i2] {
+            i2 += 1;
+        }
+        if i1 < old_keys.len() && i2 < new_keys.len() {
+            pairs.push((i1 + 1, i2 + 1));
+            i1 += 1;
+            i2 += 1;
+        }
+    }
+    pairs
 }
 
 fn apply_indent_heuristic_changes<'a>(
@@ -9342,6 +9421,43 @@ fn format_hunk_header_with_funcname(
         }
     }
     base
+}
+
+/// Resolve the configured `diff.<driver>.xfuncname` (preferred) or
+/// `diff.<driver>.funcname` regex for `path`, caching compiled regexes by
+/// driver name across a diff/log batch (`DFP-28` / `#913`).
+///
+/// Uses the storage-agnostic cascaded config reader (`-c` > local > global >
+/// system) so SQLite and pure-Redb behave identically.
+pub(crate) async fn resolve_funcname_regex_for_path<'a>(
+    path: &Path,
+    driver_cache: &'a mut HashMap<String, Option<regex::Regex>>,
+) -> Option<&'a regex::Regex> {
+    let driver = crate::utils::attributes::diff_driver_for_path(path)?;
+    if !driver_cache.contains_key(&driver) {
+        let xkey = format!("diff.{driver}.xfuncname");
+        let fkey = format!("diff.{driver}.funcname");
+        let pattern = match crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            &xkey,
+        )
+        .await
+        {
+            Ok(Some(value)) => Some(value),
+            _ => match crate::internal::config::read_cascaded_config_value_strict(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                &fkey,
+            )
+            .await
+            {
+                Ok(Some(value)) => Some(value),
+                _ => None,
+            },
+        };
+        let compiled = pattern.and_then(|pat| regex::Regex::new(&pat).ok());
+        driver_cache.insert(driver.clone(), compiled);
+    }
+    driver_cache.get(&driver).and_then(Option::as_ref)
 }
 
 /// Append (or replace when `replace_existing` is true) Git's function-context
@@ -10630,8 +10746,12 @@ pub(crate) async fn staged_diff_text() -> Result<String, DiffError> {
     diff_text(true, None, None).await
 }
 
-pub(crate) async fn status_staged_diff_text() -> Result<String, DiffError> {
-    diff_text(true, Some("c/"), Some("i/")).await
+pub(crate) async fn status_staged_diff_text(mnemonic_prefixes: bool) -> Result<String, DiffError> {
+    if mnemonic_prefixes {
+        diff_text(true, Some("c/"), Some("i/")).await
+    } else {
+        diff_text(true, None, None).await
+    }
 }
 
 pub(crate) async fn status_worktree_diff_text() -> Result<String, DiffError> {
@@ -10677,6 +10797,7 @@ async fn diff_text(
         plumbing_raw: false,
         plumbing_raw_with_patch: false,
         plumbing_stat_with_patch: false,
+        patch: false,
         patch_with_raw: false,
         patch_with_stat: false,
         stat_count: None,

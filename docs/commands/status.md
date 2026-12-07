@@ -841,3 +841,6 @@ object store.
 Tracked paths whose leading components are symbolic links are treated as deleted in the working tree and are never traversed; nested loops or links outside the repository therefore cannot make `status` fail or be read as unchanged.
 
 `-v`/`--verbose` appends the staged (HEAD↔index) unified diff to the long status; `-vv` appends the staged diff and then the unstaged (index↔worktree) diff, using Git's `c/`, `i/`, and `w/` status prefixes.
+## Wave AE Notes (`GIC-11`)
+
+- Aligns `-v` (staged `c/`/`i/` diff) and `-vv` (staged `c/`/`i/` plus unstaged `i/`/`w/` diff) prefixes and formatting with Git, completing `GII-10` verification (`#834`).

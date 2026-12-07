@@ -2305,7 +2305,8 @@ fn config_callsites_do_not_use_generic_schema_wrapper() {
     );
     let compact = readers.split_whitespace().collect::<String>();
     assert!(
-        compact.contains("DatabaseRole::Repository=>get_db_conn_instance_for_path(db_path)"),
+        compact.contains("DatabaseRole::Repository=>{ifuse_standalone_repo_reader(){")
+            && compact.contains("}else{get_db_conn_instance_for_path(db_path)"),
         "only the explicit repository branch may use its migrating cache"
     );
     let schema = include_str!("../../crates/libra-core/src/internal/db/schema.rs")

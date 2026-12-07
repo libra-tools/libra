@@ -114,3 +114,4 @@ single conflict-label helper
 - 2026-12-06（Wave AC `SAA-03`/`SAA-04`/`SAA-06`）：① `SAA-03` 落地 `--empty` 与 sequencer 控制选项互斥校验、显式 `--empty=stop` 与多提交空停止恢复；② `SAA-04` 接入 `rev-list --reverse` 非线性范围序与 `..B`/`A..`/`A...B`/`^A B` 语法及 Git >= 2.21 `-m`/`--mainline`；③ `SAA-06` 落地 `--[no-]rerere-autoupdate` 互斥与多冲突持久化、通用 unborn `HEAD` 支持、`ORIG_HEAD` 抑制及 `--ff` 暂存条目保护。
 
 - 2026-12-06（Wave AD `MP2-21` / `#1028`）：冲突 `cherry-pick` 与 `cherry-pick -n` 统一对齐 Git 退出码 `1`。
+- 2026-12-06（Wave AE `PLM-07` / `#543`）：对齐 `could not apply` 冲突与提示文案、未出生 HEAD `--abort` 清理、`--continue` 空补丁 `--empty` 处理及 `-x`/`-s` 页脚格式。

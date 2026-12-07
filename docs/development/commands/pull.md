@@ -392,3 +392,4 @@ merge and pull ff-only print git's diverging advice.
 - 2026-12-05（Wave AA：`MP2-10` #1002 & `MP2-07` #993）：`map_merge_error_to_cli` 接入 `PullMergeError::NonFastForward.show_advice`，`advice.diverging=false`（含 `-c`）在 `pull --ff-only` 与 `pull.ff=only` 下抑制分叉提示块并保留 `fatal: Not possible to fast-forward, aborting.`（exit 128）；合并阶段同步继承 `MP2-07` 的仅重叠脏工作树检查与 Git 精确暂存/重叠拒绝诊断。
 
 - 2026-12-06（Wave AD `MP2-12` / `#1004`）：`pull --verify-signatures` 区分 `UntrustedMergeSignature` 与 `BadMergeSignature`。
+- 2026-12-06（Wave AE `CFP-24` / `#997`、`MP2-08` / `#998`）：支持无目标 tag refspec DWIM（关闭 `DEFER-I997-01`）、未设 `pull.ff` 时继承 `merge.ff` 并对齐 rebase 冲突诊断（关闭 `DEFER-PL-11`）。

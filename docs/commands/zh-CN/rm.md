@@ -211,3 +211,6 @@ rm reads pathspecs from stdin and validates source flags.
 rm -n uses the short flag and exits via SIGPIPE on a closed pipe.
 
 `libra rm <path>` 会移除未合并路径的全部索引阶段（含仅 stage 1 的源路径），即使工作树文件已修改也会删除；文件本就不存在时同样成功。
+## Wave AE 补充说明（`DFP-20`）
+
+- `libra rm -f` 在已跟踪文件被工作树目录替换时仍可干净从索引中移除该条目（`t4013#216`）。

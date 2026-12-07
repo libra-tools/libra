@@ -30,14 +30,13 @@ through it — `log`, `show`, `rev-parse` peeling, and so on — not just one co
   replacement is reported and the remaining items still run, after which the
   command fails with `LBR-CLI-003` and exit code 128 (Git exits 1 here — an
   intentional difference).
-- **list** (`-l [<pattern>]`) — print the ids of replaced objects, one per line
+- **list** (`libra replace` / `-l [<pattern>]`) — bare `libra replace` with no arguments defaults to `-l` (`CSN-03`). Prints the ids of replaced objects, one per line
   (Git's default `short` format), optionally filtered by a `wildmatch` pattern
   matched against the WHOLE object id (`*`, `?` and `[...]` are wildcards; the
   default pattern is `*`). `--format=medium/long` also shows the replacement oid
   with its type. `-l` accepts at most one pattern.
 
-Replacements are stored as loose refs under `.libra/refs/replace/<oid>` (Git's
-`refs/replace/` namespace).
+Replacements are stored under `refs/replace/<oid>` (or the namespace configured by `GIT_REPLACE_REF_BASE`, defaulting to `refs/replace/`) and kept in sync with [`libra update-ref`](update-ref.md) (`CSN-03`). Replacement lookup is honored by [`libra cat-file`](cat-file.md) and other object readers, and can be bypassed with global `--no-replace-objects` or `GIT_NO_REPLACE_OBJECTS=1` (`CSN-03`).
 
 ## Options
 
@@ -77,12 +76,4 @@ libra replace -d <old-commit>    # stop replacing it
 | Delete | `libra replace -d <o>` | `git replace -d <o>` |
 | List | `libra replace -l` | `git replace -l` |
 
-Differences and deferred features: replacements are stored as loose refs under
-`.libra/refs/replace/` rather than in the SQLite reference table, so `show-ref` /
-`for-each-ref` do not list them yet; `-l` supports `--format=short|medium|long`
-and whole-name `wildmatch`; `--graft`/`--edit`/`--convert-graft-file` are
-implemented, and graft targets/parents peel annotated tags to commits. Mode validation
-matches Git: `-d` with `-l`, `--format` without `-l`, `-f` outside a write
-mode, more than one `-l` pattern, and a create with anything other than exactly
-two positional arguments are all usage errors (`LBR-CLI-002`) rejected before
-any ref is read or written.
+Differences and notes: replacements use `refs/replace/` (overridable via `GIT_REPLACE_REF_BASE`) and synchronize with `libra update-ref refs/replace/*` (and dynamic `GIT_REPLACE_REF_BASE`); bare `libra replace` defaults to `-l`; `--no-replace-objects` and `GIT_NO_REPLACE_OBJECTS` disable substitution across `cat-file` and object readers (`CSN-03`). `-l` supports `--format=short|medium|long` and whole-name `wildmatch`; `--graft`/`--edit`/`--convert-graft-file` are implemented, and graft targets/parents peel annotated tags to commits. Mode validation matches Git: `-d` with `-l`, `--format` without `-l`, `-f` outside a write mode, more than one `-l` pattern, and a create with anything other than exactly two positional arguments are all usage errors (`LBR-CLI-002`) rejected before any ref is read or written.

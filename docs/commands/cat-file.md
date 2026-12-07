@@ -403,3 +403,7 @@ Negated forms that select Git's default behavior are accepted as hidden no-ops:
 > `gitdir: <dir>` pointer file (created by `libra clone --separate-git-dir`), this
 > command resolves the real metadata directory and reads `<dir>/libra.db` and
 > `<dir>/objects` instead of `<worktree>/.libra`.
+## Wave AE Notes (`CSN-03`)
+
+- Transparently honors object replacements under `refs/replace/*` (or the namespace set by `GIT_REPLACE_REF_BASE`, defaulting to `refs/replace/`).
+- Supports disabling replacement lookup via the global `--no-replace-objects` flag or `GIT_NO_REPLACE_OBJECTS=1` (`DEFER-PM-07`).

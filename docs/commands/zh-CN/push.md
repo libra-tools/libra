@@ -39,7 +39,7 @@ LFS 跟踪文件会在 HTTP 推送期间透明上传，不需要单独执行 `lf
 
 向本地 Libra 仓库推送、且目标仓库已检出该分支时，会读取目标的 `receive.denyCurrentBranch`：`warn` 更新分支并输出 `warning: updating the current branch`，`ignore` 静默更新，其它取值（或未配置）以 `LBR-REPO-003` 拒绝。允许更新时只改目标引用，目标工作区与索引保持不变（与 Git 一致，因此目标随后会把该检出文件报为已修改）。
 
-只给仓库的推送（`libra push <remote>`）会按配置写入顺序使用全部 `remote.<name>.push` 值，并与命令行 refspec 走同一引擎（支持通配符与负向 refspec）。命令行给出 refspec（或 `--tags`/`--mirror`）时完全忽略该配置；两者都没有时只给仓库的推送被拒绝（`repository-only push requires a refspec, --tags, or --mirror`，`LBR-CLI-002`；Git 此时按 `push.default` 回落，属有意差异）。
+只给仓库的推送（`libra push <remote>`）会按配置写入顺序使用全部 `remote.<name>.push` 值，并与命令行 refspec 走同一引擎（支持通配符与负向 refspec）。命令行给出 refspec（或 `--tags`/`--mirror`）时完全忽略该配置；两者都没有时按 `push.default`（默认 `simple`，支持 `nothing`/`current`/`upstream`/`tracking`/`simple`/`matching`）回退，并在启用 `push.autoSetupRemote=true` 时自动建立上游跟踪（`CFP-03`）。
 
 ### `--prune` / 通配符 / 负向 refspec
 
@@ -583,3 +583,8 @@ ls-remote lists namespace refs with their full refs/namespaces prefix
 ext:: with --namespace pushes and lists refs inside that namespace
 
 默认情况下，`ext::` 远程 spec 会在 SSH spec 解析之前且不启动任何子进程时被拒绝。`push` 对被拒绝的 `ext::` 远程返回 `LBR-CLI-002` 与退出码 `129`（消息含 `transport 'ext' not allowed`），这是相对 Git `fatal` 退出码 `128` 的显式兼容差异。策略允许时，Libra 按 `git-remote-ext` 规则展开命令模板（无 shell），设置 `GIT_EXT_SERVICE`/`GIT_EXT_SERVICE_NOPREFIX` 并向子进程传递 `GIT_NAMESPACE` 与当前工作目录。存于 `namespace_reference` 的命名空间引用已接入单引用原子 CAS、`maintenance` GC 根、`fsck` 缺失目标检测、cloud 元数据备份/恢复以及 `ls-remote` 的完整 `refs/namespaces/...` 列表输出；配合隐藏 stdio 服务端 `receive-pack`（`I1048-06`）与 `upload-pack`（`I1048-08`），`ext::` 与 `--namespace` 已可端到端在命名空间内完成推送与列表（`I1048-07`）。
+## Wave AE 补充说明（`CFP-03`、`CFP-04`、`CFP-20`）
+
+- 支持 `push.default` 回退（`nothing`/`current`/`upstream`/`tracking`/`simple`/`matching`）、`push.autoSetupRemote`、`HEAD` refspec、`tag <name>` 简写与 `-u :<branch>` 删除（`CFP-03`）。
+- 支持 `+` 强制 refspec、`--signed[=<true|false|if-asked>]` / `--no-signed`、`--receive-pack` / `--exec` push-cert 投递与服务端钩子，以及对齐的多远端 DWIM 跟踪提示（`CFP-04`）。
+- 支持展开 `remotes.<group>` 远端组，并在与 `--atomic` 组合时拒绝执行（`TC-2158`、`TC-2266`；`CFP-20`）。

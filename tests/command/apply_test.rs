@@ -4040,3 +4040,448 @@ fn saa09_t4012_10_diff_cached_binary_and_rename_copy_summary() {
         "delete mode: {rc_stdout}"
     );
 }
+
+/// DFP-22 (#856 / t4065#5): `libra apply` applies non-rename cross-path
+/// `--no-index` patches (`diff --git a/pre b/post`, `--- a/pre`, `+++ b/post`)
+/// by reading `pre` and writing `post` even when `post` does not exist on disk,
+/// preserving `-R` reverse and path-traversal safety checks on both paths.
+#[test]
+fn dfp22_apply_cross_path_no_index_anchored_t4065() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+
+    let pre = "a\nb\nc\nd\n";
+    let post = "a\nX\nc\nY\n";
+    fs::write(p.join("pre"), pre).expect("write pre");
+    fs::write(p.join("post"), post).expect("write post");
+
+    let diff_out = run_libra_command(
+        &[
+            "diff",
+            "--no-index",
+            "--anchored=a",
+            "--anchored=c",
+            "pre",
+            "post",
+        ],
+        p,
+    );
+    assert_eq!(
+        diff_out.status.code(),
+        Some(1),
+        "diff --no-index must exit 1 on differing files; stderr={}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let patch_path = p.join("diff.patch");
+    fs::write(&patch_path, &diff_out.stdout).expect("write diff.patch");
+
+    // Move `post` away as in `t4065-diff-anchored.sh#5`.
+    fs::rename(p.join("post"), p.join("expected_post")).expect("mv post expected_post");
+    assert!(!p.join("post").exists());
+
+    // `--stat`, `--numstat`, `--summary`, and `--check` all succeed while `post` is absent.
+    let stat_out = run_libra_command(&["apply", "--stat", "diff.patch"], p);
+    assert_cli_success(&stat_out, "apply --stat cross-path");
+    assert!(
+        String::from_utf8_lossy(&stat_out.stdout).contains("post"),
+        "stat should reference post: {}",
+        String::from_utf8_lossy(&stat_out.stdout)
+    );
+    let numstat_out = run_libra_command(&["apply", "--numstat", "diff.patch"], p);
+    assert_cli_success(&numstat_out, "apply --numstat cross-path");
+    let summary_out = run_libra_command(&["apply", "--summary", "diff.patch"], p);
+    assert_cli_success(&summary_out, "apply --summary cross-path");
+    let check_out = run_libra_command(&["apply", "--check", "diff.patch"], p);
+    assert_cli_success(&check_out, "apply --check cross-path");
+    assert!(!p.join("post").exists(), "--check must not write post");
+
+    // Apply patch: creates `post` matching `expected_post`, leaving `pre` intact.
+    let apply_out = run_libra_command(&["apply", "diff.patch"], p);
+    assert_cli_success(&apply_out, "apply cross-path diff.patch");
+    assert_eq!(
+        fs::read_to_string(p.join("post")).expect("read post"),
+        fs::read_to_string(p.join("expected_post")).expect("read expected_post"),
+        "post must be byte-identical to expected_post"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("pre")).expect("read pre"),
+        pre,
+        "pre must remain intact"
+    );
+
+    // Reverse `-R`: remove `pre`, apply `-R diff.patch` to reconstruct `pre` from `post`.
+    fs::remove_file(p.join("pre")).expect("rm pre");
+    let rev_out = run_libra_command(&["apply", "-R", "diff.patch"], p);
+    assert_cli_success(&rev_out, "apply -R cross-path diff.patch");
+    assert_eq!(
+        fs::read_to_string(p.join("pre")).expect("read restored pre"),
+        pre,
+        "reverse apply must reconstruct pre from post"
+    );
+
+    // Path-traversal safety guard rejects `../escape` on either old or new side.
+    let bad_old = "\
+diff --git a/../escape b/post
+--- a/../escape
++++ b/post
+@@ -1 +1 @@
+-a
++b
+";
+    fs::write(p.join("bad_old.patch"), bad_old).expect("write bad_old.patch");
+    let bad_old_out = run_libra_command(&["apply", "bad_old.patch"], p);
+    assert!(
+        !bad_old_out.status.success(),
+        "path traversal on old side must fail"
+    );
+    let bad_new = "\
+diff --git a/pre b/../escape
+--- a/pre
++++ b/../escape
+@@ -1 +1 @@
+-a
++b
+";
+    fs::write(p.join("bad_new.patch"), bad_new).expect("write bad_new.patch");
+    let bad_new_out = run_libra_command(&["apply", "bad_new.patch"], p);
+    assert!(
+        !bad_new_out.status.success(),
+        "path traversal on new side must fail"
+    );
+}
+
+/// DFP-02 (#544 / t4124-apply-ws-rule.sh): `libra apply` supports
+/// `--whitespace=<nowarn|warn|fix|strip|error|error-all>` honoring
+/// `core.whitespace` and `.gitattributes`, rejects whitespace errors with exit
+/// 128 under `error`/`error-all`, and does NOT falsely flag incomplete context
+/// or corrected EOF lines (`t4124` #81..#85).
+#[test]
+fn dfp02_apply_whitespace_modes_and_t4124_rules() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "WS Tester"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "ws@example.com"], p),
+        "user.email",
+    );
+
+    // Invalid `--whitespace` action fails with exit 129.
+    fs::write(p.join("target"), "a\nb\n").expect("write target");
+    assert_cli_success(&run_libra_command(&["add", "target"], p), "add target");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+    fs::write(p.join("target"), "a\nb   \n").expect("write trailing ws");
+    let p_ws = run_libra_command(&["diff-files", "-p", "target"], p);
+    assert_cli_success(&p_ws, "diff-files -p target");
+    fs::write(p.join("ws.patch"), &p_ws.stdout).expect("write ws.patch");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "checkout target",
+    );
+
+    let bogus = run_libra_command(&["apply", "--whitespace=bogus", "ws.patch"], p);
+    assert_eq!(bogus.status.code(), Some(129));
+
+    // `--whitespace=error` and `--whitespace=error --check`: exit 128, worktree untouched.
+    for extra in [
+        &["apply", "--whitespace=error", "ws.patch"][..],
+        &["apply", "--whitespace=error", "--check", "ws.patch"][..],
+    ] {
+        let out = run_libra_command(extra, p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{extra:?} must exit 128; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("ws.patch:")
+                && stderr.contains("trailing whitespace.")
+                && stderr.contains("error: 1 line adds whitespace errors."),
+            "{extra:?} stderr mismatch:\n{stderr}"
+        );
+        assert_eq!(fs::read_to_string(p.join("target")).unwrap(), "a\nb\n");
+    }
+
+    // `--whitespace=nowarn`: silent exit 0, whitespace preserved.
+    let nowarn = run_libra_command(&["apply", "--whitespace=nowarn", "ws.patch"], p);
+    assert_cli_success(&nowarn, "apply --whitespace=nowarn");
+    assert!(nowarn.stderr.is_empty());
+    assert_eq!(fs::read_to_string(p.join("target")).unwrap(), "a\nb   \n");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+
+    // `--whitespace=warn`: warns on stderr, exit 0, whitespace preserved.
+    let warn = run_libra_command(&["apply", "--whitespace=warn", "ws.patch"], p);
+    assert_cli_success(&warn, "apply --whitespace=warn");
+    let warn_err = String::from_utf8_lossy(&warn.stderr);
+    assert!(
+        warn_err.contains("trailing whitespace.")
+            && warn_err.contains("warning: 1 line adds whitespace errors."),
+        "warn stderr:\n{warn_err}"
+    );
+    assert_eq!(fs::read_to_string(p.join("target")).unwrap(), "a\nb   \n");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+
+    // `--whitespace=fix` and `--whitespace=strip`: strip trailing whitespace.
+    for mode in ["fix", "strip"] {
+        let out = run_libra_command(&["apply", &format!("--whitespace={mode}"), "ws.patch"], p);
+        assert_cli_success(&out, &format!("apply --whitespace={mode}"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("warning: 1 line applied after fixing whitespace errors."),
+            "{mode} stderr:\n{stderr}"
+        );
+        assert_eq!(fs::read_to_string(p.join("target")).unwrap(), "a\nb\n");
+        assert_cli_success(
+            &run_libra_command(&["checkout", "--", "target"], p),
+            "reset",
+        );
+    }
+
+    // `error` squelches past 5 errors vs `error-all` emits all 7 errors.
+    fs::write(p.join("target"), "a\n1 \n2 \n3 \n4 \n5 \n6 \n7 \n").expect("write 7 ws");
+    let p7 = run_libra_command(&["diff-files", "-p", "target"], p);
+    assert_cli_success(&p7, "diff-files 7");
+    fs::write(p.join("ws7.patch"), &p7.stdout).expect("write ws7.patch");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+
+    let err5 = run_libra_command(&["apply", "--whitespace=error", "ws7.patch"], p);
+    assert_eq!(err5.status.code(), Some(128));
+    let err5_s = String::from_utf8_lossy(&err5.stderr);
+    assert!(
+        err5_s.contains("warning: squelched 2 whitespace errors")
+            && err5_s.contains("error: 7 lines add whitespace errors."),
+        "err5 stderr:\n{err5_s}"
+    );
+    let err_all = run_libra_command(&["apply", "--whitespace=error-all", "ws7.patch"], p);
+    assert_eq!(err_all.status.code(), Some(128));
+    let err_all_s = String::from_utf8_lossy(&err_all.stderr);
+    assert!(
+        !err_all_s.contains("squelched")
+            && err_all_s.contains("error: 7 lines add whitespace errors.")
+            && err_all_s.matches("trailing whitespace.").count() == 7,
+        "err_all stderr:\n{err_all_s}"
+    );
+
+    // `core.whitespace` rules: `-blank-at-eol`, `tab-in-indent`, `indent-with-non-tab`, `cr-at-eol`, `blank-at-eof`.
+    let neg_eol = run_libra_command(
+        &[
+            "-c",
+            "core.whitespace=-blank-at-eol",
+            "apply",
+            "--whitespace=error",
+            "--check",
+            "ws.patch",
+        ],
+        p,
+    );
+    assert_cli_success(&neg_eol, "-c core.whitespace=-blank-at-eol");
+
+    // `tab-in-indent`
+    fs::write(p.join("target"), "a\n\tfoo\n").expect("write tab");
+    let p_tab = run_libra_command(&["diff-files", "-p", "target"], p);
+    assert_cli_success(&p_tab, "diff-files tab");
+    fs::write(p.join("tab.patch"), &p_tab.stdout).expect("write tab.patch");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+    let tii = run_libra_command(
+        &[
+            "-c",
+            "core.whitespace=tab-in-indent",
+            "apply",
+            "--whitespace=error",
+            "tab.patch",
+        ],
+        p,
+    );
+    assert_eq!(tii.status.code(), Some(128));
+    assert!(String::from_utf8_lossy(&tii.stderr).contains("tab in indent."));
+    let tii_fix = run_libra_command(
+        &[
+            "-c",
+            "core.whitespace=tab-in-indent",
+            "apply",
+            "--whitespace=fix",
+            "tab.patch",
+        ],
+        p,
+    );
+    assert_cli_success(&tii_fix, "fix tab-in-indent");
+    assert_eq!(
+        fs::read_to_string(p.join("target")).unwrap(),
+        "a\n        foo\n"
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+
+    // `indent-with-non-tab`
+    fs::write(p.join("target"), "a\n        foo\n").expect("write spaces");
+    let p_sp = run_libra_command(&["diff-files", "-p", "target"], p);
+    assert_cli_success(&p_sp, "diff-files spaces");
+    fs::write(p.join("spaces.patch"), &p_sp.stdout).expect("write spaces.patch");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+    let iwnt = run_libra_command(
+        &[
+            "-c",
+            "core.whitespace=indent-with-non-tab",
+            "apply",
+            "--whitespace=error",
+            "spaces.patch",
+        ],
+        p,
+    );
+    assert_eq!(iwnt.status.code(), Some(128));
+    assert!(String::from_utf8_lossy(&iwnt.stderr).contains("indent with spaces."));
+    let iwnt_fix = run_libra_command(
+        &[
+            "-c",
+            "core.whitespace=indent-with-non-tab",
+            "apply",
+            "--whitespace=fix",
+            "spaces.patch",
+        ],
+        p,
+    );
+    assert_cli_success(&iwnt_fix, "fix indent-with-non-tab");
+    assert_eq!(fs::read_to_string(p.join("target")).unwrap(), "a\n\tfoo\n");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+
+    // `cr-at-eol`: default rejects CRLF, `cr-at-eol` allows it.
+    fs::write(p.join("target"), "a\nb\r\n").expect("write crlf");
+    let p_cr = run_libra_command(&["diff-files", "-p", "target"], p);
+    assert_cli_success(&p_cr, "diff-files crlf");
+    fs::write(p.join("crlf.patch"), &p_cr.stdout).expect("write crlf.patch");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+    let cr_err = run_libra_command(&["apply", "--whitespace=error", "crlf.patch"], p);
+    assert_eq!(cr_err.status.code(), Some(128));
+    let cr_ok = run_libra_command(
+        &[
+            "-c",
+            "core.whitespace=cr-at-eol",
+            "apply",
+            "--whitespace=error",
+            "--check",
+            "crlf.patch",
+        ],
+        p,
+    );
+    assert_cli_success(&cr_ok, "-c core.whitespace=cr-at-eol");
+
+    // `blank-at-eof`
+    fs::write(p.join("target"), "a\nb\n\n").expect("write eof blank");
+    let p_eof = run_libra_command(&["diff-files", "-p", "target"], p);
+    assert_cli_success(&p_eof, "diff-files eof blank");
+    fs::write(p.join("eof.patch"), &p_eof.stdout).expect("write eof.patch");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+    let eof_err = run_libra_command(&["apply", "--whitespace=error", "eof.patch"], p);
+    assert_eq!(eof_err.status.code(), Some(128));
+    assert!(String::from_utf8_lossy(&eof_err.stderr).contains("new blank line at EOF."));
+    let eof_fix = run_libra_command(&["apply", "--whitespace=fix", "eof.patch"], p);
+    assert_cli_success(&eof_fix, "apply --whitespace=fix strips blank-at-eof");
+    assert_eq!(fs::read_to_string(p.join("target")).unwrap(), "a\nb\n");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+
+    // `.gitattributes` `-whitespace` disables whitespace errors on `target`.
+    fs::write(p.join(".gitattributes"), "target -whitespace\n").expect("write .gitattributes");
+    let attr_off = run_libra_command(&["apply", "--whitespace=error", "--check", "ws.patch"], p);
+    assert_cli_success(&attr_off, ".gitattributes -whitespace");
+    fs::remove_file(p.join(".gitattributes")).expect("rm .gitattributes");
+
+    // `t4124` incomplete context line & incomplete line corrected at EOF (NOT errors!).
+    fs::write(p.join("target"), "a\nb").expect("write incomplete target");
+    assert_cli_success(&run_libra_command(&["add", "target"], p), "add incomplete");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "incomplete", "--no-verify"], p),
+        "commit incomplete",
+    );
+
+    // 1. Incomplete context line: `a` -> `aa`, trailing `b` (no newline) stays context.
+    fs::write(p.join("target"), "aa\nb").expect("edit first line");
+    let p_ctx = run_libra_command(&["diff-files", "-p", "target"], p);
+    assert_cli_success(&p_ctx, "diff-files incomplete context");
+    fs::write(p.join("incomp_ctx.patch"), &p_ctx.stdout).expect("write incomp_ctx.patch");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+    let ctx_apply = run_libra_command(&["apply", "--whitespace=error", "incomp_ctx.patch"], p);
+    assert_cli_success(&ctx_apply, "t4124 incomplete context line must not error");
+    assert_eq!(fs::read_to_string(p.join("target")).unwrap(), "aa\nb");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+
+    // 2. Incomplete line corrected at the end: `a\nb` -> `a\nb\n`.
+    fs::write(p.join("target"), "a\nb\n").expect("add trailing newline");
+    let p_fix_eof = run_libra_command(&["diff-files", "-p", "target"], p);
+    assert_cli_success(&p_fix_eof, "diff-files incomplete corrected");
+    fs::write(p.join("incomp_fix.patch"), &p_fix_eof.stdout).expect("write incomp_fix.patch");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+    let fix_apply = run_libra_command(&["apply", "--whitespace=error", "incomp_fix.patch"], p);
+    assert_cli_success(&fix_apply, "t4124 incomplete line corrected must not error");
+    assert_eq!(fs::read_to_string(p.join("target")).unwrap(), "a\nb\n");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+
+    // 3. Incomplete line with trailing whitespace IS an error (exit 128).
+    fs::write(p.join("target"), "a\nb ").expect("add trailing ws to incomplete line");
+    let p_incomp_ws = run_libra_command(&["diff-files", "-p", "target"], p);
+    assert_cli_success(&p_incomp_ws, "diff-files incomplete trailing ws");
+    fs::write(p.join("incomp_ws.patch"), &p_incomp_ws.stdout).expect("write incomp_ws.patch");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "target"], p),
+        "reset",
+    );
+    let incomp_ws_err = run_libra_command(&["apply", "--whitespace=error", "incomp_ws.patch"], p);
+    assert_eq!(
+        incomp_ws_err.status.code(),
+        Some(128),
+        "incomplete line with trailing space must fail exit 128"
+    );
+    assert!(
+        String::from_utf8_lossy(&incomp_ws_err.stderr)
+            .contains("error: 1 line adds whitespace errors.")
+    );
+}

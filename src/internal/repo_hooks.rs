@@ -213,27 +213,74 @@ struct ResolvedHookContext {
 }
 
 async fn read_core_hooks_path_async() -> Result<Option<String>, RepoHookError> {
-    crate::internal::config::read_cascaded_config_value_strict(
+    match crate::internal::config::read_cascaded_config_value_strict(
         crate::internal::config::LocalIdentityTarget::CurrentRepo,
         "core.hooksPath",
     )
     .await
-    .map_err(|error| RepoHookError::ConfigRead {
-        key: "core.hooksPath",
-        detail: format!("{error:#}"),
-    })
+    {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            // Preserve fail-closed errors when the repository's own local
+            // config store is unreadable, while skipping an unreadable global
+            // config store so commands like `commit --no-verify -m ...` do not
+            // fail during optional hook lookup when `~/.libra/config.db` is
+            // inaccessible (`compat_config_defaults_semantics`).
+            if let Ok(storage) = util::try_get_storage_path(None) {
+                let local_db = storage.join(util::DATABASE);
+                if let Ok(local_val) =
+                    crate::internal::config::read_local_config_value_from_db_path(
+                        &local_db,
+                        "core.hooksPath",
+                    )
+                    .await
+                {
+                    tracing::debug!(
+                        error = %format!("{error:#}"),
+                        "skipping unreadable outer config scope while resolving core.hooksPath"
+                    );
+                    return Ok(local_val);
+                }
+            }
+            Err(RepoHookError::ConfigRead {
+                key: "core.hooksPath",
+                detail: format!("{error:#}"),
+            })
+        }
+    }
 }
 
 async fn read_core_hooks_path_standalone_async() -> Result<Option<String>, RepoHookError> {
-    crate::internal::config::read_cascaded_config_value_strict_standalone(
+    match crate::internal::config::read_cascaded_config_value_strict_standalone(
         crate::internal::config::LocalIdentityTarget::CurrentRepo,
         "core.hooksPath",
     )
     .await
-    .map_err(|error| RepoHookError::ConfigRead {
-        key: "core.hooksPath",
-        detail: format!("{error:#}"),
-    })
+    {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            if let Ok(storage) = util::try_get_storage_path(None) {
+                let local_db = storage.join(util::DATABASE);
+                if let Ok(local_val) =
+                    crate::internal::config::read_local_config_value_from_db_path(
+                        &local_db,
+                        "core.hooksPath",
+                    )
+                    .await
+                {
+                    tracing::debug!(
+                        error = %format!("{error:#}"),
+                        "skipping unreadable outer config scope while resolving core.hooksPath"
+                    );
+                    return Ok(local_val);
+                }
+            }
+            Err(RepoHookError::ConfigRead {
+                key: "core.hooksPath",
+                detail: format!("{error:#}"),
+            })
+        }
+    }
 }
 
 fn read_core_hooks_path_sync() -> Result<Option<String>, RepoHookError> {

@@ -51,3 +51,4 @@
 - 改进本命令前先阅读 [docs/development/commands/_general.md](_general.md)。
 - tree→index 展平逻辑只允许存在于 `crates/libra-core/src/internal/tree_plumbing.rs`（共用 `collect_tree_leaves`）。
 - `-n` dry-run 必须始终维持 `CommandScope::ReadOnly` + `upgrade_schema = false` + 零写入契约。
+- 2026-12-06（Wave AE `PLM-07` / `#543`，关闭 `DEFER-RT-01..03/06`）：新增 `--empty` 清空索引与 `-m [-u]` 两路/三路多树合并（含 stage 1–3 冲突写入）。

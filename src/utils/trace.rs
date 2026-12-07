@@ -529,6 +529,64 @@ fn emit_to_target(target: &TraceTarget, payload: &str) -> Result<(), &'static st
     }
 }
 
+/// Format a Git-compatible `run_command: git pack-objects ... --filter=<spec>`
+/// trace line without a trailing newline (`CFP-10` / `TC-0623` / `t5616#24`).
+pub fn format_pack_objects_filter_trace_line(
+    filter_spec: &str,
+    level: TraceLevel,
+    timestamp_utc: Option<&str>,
+) -> String {
+    let sanitized: String = redact_trace_url(filter_spec)
+        .chars()
+        .filter(|ch| !matches!(ch, '\r' | '\n' | '\0'))
+        .collect();
+    match level {
+        TraceLevel::Standard => {
+            format!(
+                "trace: run_command: git pack-objects --revs --thin --stdout --filter={sanitized}"
+            )
+        }
+        TraceLevel::Timestamped => {
+            let owned_ts;
+            let ts = match timestamp_utc {
+                Some(ts) => ts,
+                None => {
+                    owned_ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+                    owned_ts.as_str()
+                }
+            };
+            format!(
+                "{ts} trace: run_command: git pack-objects --revs --thin --stdout --filter={sanitized}"
+            )
+        }
+    }
+}
+
+/// Emit a `trace: run_command: git pack-objects ... --filter=<spec>` line to
+/// the active `LIBRA_TRACE` / `GIT_TRACE` sink when tracing is enabled.
+///
+/// Fast path (`ADR-TR-03`): returns immediately with zero allocation and zero
+/// I/O when neither environment variable is set.
+pub fn emit_pack_objects_filter_trace(filter_spec: &str) {
+    let libra_val = std::env::var_os(LIBRA_TRACE_ENV);
+    let git_val = std::env::var_os(GIT_TRACE_ENV);
+    if libra_val.is_none() && git_val.is_none() {
+        return;
+    }
+
+    if let TraceResolution::Enabled { target, .. } =
+        resolve_trace_env(libra_val.as_deref(), git_val.as_deref(), cfg!(unix))
+    {
+        let level = match &target {
+            TraceTarget::Stderr(level) => *level,
+            TraceTarget::File(_) | TraceTarget::Fd(_) => TraceLevel::Standard,
+        };
+        let line = format_pack_objects_filter_trace_line(filter_spec, level, None);
+        let payload = format!("{line}\n");
+        let _ = emit_to_target(&target, &payload);
+    }
+}
+
 /// Emit the startup built-in trace line if `LIBRA_TRACE` or `GIT_TRACE` is set.
 ///
 /// Fast path (`ADR-TR-03`): returns immediately with zero allocation and zero
@@ -824,4 +882,37 @@ fn precedence_card() {
         .expect("valid regex");
     assert!(ts_re.is_match(&payload_l2), "payload: {payload_l2}");
     assert!(payload_l2.contains(PRECEDENCE_LINE));
+}
+
+#[cfg(test)]
+#[test]
+fn pack_objects_filter_trace_line_matches_git_pattern() {
+    let line = format_pack_objects_filter_trace_line(
+        "combine:blob:none+tree:1",
+        TraceLevel::Standard,
+        None,
+    );
+    assert_eq!(
+        line,
+        "trace: run_command: git pack-objects --revs --thin --stdout --filter=combine:blob:none+tree:1"
+    );
+    let git_re =
+        regex::Regex::new(r"trace:.* git pack-objects .*--filter=combine:blob:none\+tree:1")
+            .expect("valid regex");
+    assert!(git_re.is_match(&line), "line={line}");
+
+    let ts_line = format_pack_objects_filter_trace_line(
+        "combine:blob:none+tree:1",
+        TraceLevel::Timestamped,
+        Some("2026-12-07T00:00:00.000Z"),
+    );
+    assert!(ts_line.starts_with("2026-12-07T00:00:00.000Z trace: run_command: git pack-objects "));
+    assert!(git_re.is_match(&ts_line), "ts_line={ts_line}");
+
+    let sanitized =
+        format_pack_objects_filter_trace_line("blob:none\ninjected", TraceLevel::Standard, None);
+    assert!(
+        !sanitized.contains('\n'),
+        "must strip newlines: {sanitized:?}"
+    );
 }

@@ -311,3 +311,6 @@ libra --json show HEAD              # 结构化 JSON 输出
 
 - 统一支持与 `diff`/`log` 共享的 `--color-moved`（`blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved` 与 `MIN_ALNUM_COUNT=20` 回退语义；`DFP-15`）。
 - 支持对原始二进制 `<rev>:<path>` blob 使用 `--textconv` / `--no-textconv`（`TC-1332` / `TC-1333`；`LSD-06`）。
+## Wave AE 补充说明（`DFP-28`）
+
+- 渲染提交补丁时接入按驱动配置的 `diff.<driver>.xfuncname` 与 `diff.<driver>.funcname` 块头函数名规则。

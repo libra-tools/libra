@@ -106,3 +106,4 @@ show :path reads the index blob
 - 2026-12-06（Wave AC `CSN-10` / `LSD-11`）：① `CSN-10` 新增 `--show-signature`（与 `--no-show-signature` 末次生效，覆盖 `log.showSignature`），人类模式展示验签诊断并在 `--json` 输出结构化 `signature` 对象；② `LSD-11` 分页器对齐 Git 优先级 `GIT_PAGER` > `core.pager` > `PAGER` > `less`、默认注入 `LESS=FRX`/`LV=-c` 及 `""`/`"cat"` 绕过。
 
 - 2026-12-06（Wave AD `DFP-15` / `LSD-06`）：① `DFP-15`（`#841`）接入统一 `--color-moved` `blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved` 与 `MIN_ALNUM_COUNT=20` 回退；② `LSD-06`（`#862`）支持原始二进制 `<rev>:<path>` 的 `--textconv`/`--no-textconv`（`TC-1332`/`TC-1333`）。
+- 2026-12-06（Wave AE `DFP-28` / `#913`）：提交补丁渲染接入按驱动 `diff.<driver>.xfuncname`/`funcname` 块头函数名规则。

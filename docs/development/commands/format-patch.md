@@ -216,3 +216,4 @@ flowchart TD
   - `DFP-27`（#906）：无效 `format.coverFromDescription` 与 `--cover-from-description` 统一以退出码 `128` 失败并输出 `fatal: <mode>: invalid cover from description mode`，确保零补丁写出。
 
 format-patch signoff identity failures exit LBR-CLI-003.
+- 2026-12-06（Wave AE `DFP-25` / `#891`、`DFP-28` / `#913`）：新增 `--description-file <path>` 封面信合成（`TC-1504`）并接入 `diff.<driver>.xfuncname`/`funcname`。

@@ -366,3 +366,6 @@ new commits do not depend on or inject a `change-id` header.
 ## Wave AD Notes (`MP2-21`)
 
 - A conflicted `libra cherry-pick` or `libra cherry-pick -n` / `--no-commit` now returns Git-aligned exit code `1` (`MP2-21` / `#1028`).
+## Wave AE Notes (`PLM-07`)
+
+- Aligns conflict diagnostics (`could not apply <short>... <subject>` with Git-style resolution hints), unborn-HEAD `--abort` cleanup, `--continue` nil-patch `--empty` handling, and `-x`/`-s` commit footer formatting.

@@ -37,6 +37,7 @@ plumbing raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），�
 | `--exit-code` | 有差异时退出 1（默认 0）。 | `libra diff-index --exit-code HEAD` |
 | `--quiet` | 不打印任何输出，有差异时退出 1。 | `libra diff-index --quiet HEAD` |
 | `-s`, `--no-patch` | 完全抑制 diff 输出体。 | `libra diff-index -s HEAD` |
+| `--indent-heuristic`, `--no-indent-heuristic` | 启用或关闭 diff hunk 缩进启发式（后出现优先，覆写 `diff.indentHeuristic`；`DFP-21`）。 | `libra diff-index -p --no-indent-heuristic HEAD` |
 | `-- <path>...` | 将 diff 限定到路径。 | `libra diff-index HEAD -- src/` |
 | `--json` / `--machine` | 结构化 diff 输出。 | `libra --json diff-index HEAD` |
 

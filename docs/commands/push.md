@@ -108,9 +108,10 @@ as a hidden stdio server with `--namespace` or `GIT_NAMESPACE`, `receive-pack` a
 A repository-only push (`libra push <remote>`) uses every `remote.<name>.push`
 value, in configuration order, through the same engine as command-line refspecs
 (wildcards and negative refspecs included). An explicit command-line refspec — or
-`--tags`/`--mirror` — ignores that configuration. Without either, a repository-only
-push is refused (`repository-only push requires a refspec, --tags, or --mirror`,
-`LBR-CLI-002`; Git falls back to `push.default` instead — an intentional difference).
+`--tags`/`--mirror` — ignores that configuration. When neither explicit refspecs
+nor `remote.<name>.push` is configured, Libra falls back to `push.default`
+(`simple` by default, supporting `nothing`, `current`, `upstream`/`tracking`,
+`simple`, and `matching`) and honors `push.autoSetupRemote=true` (`CFP-03`).
 
 ### `--prune` / wildcard / negative refspecs
 
@@ -833,3 +834,8 @@ ls-remote lists namespace refs with their full refs/namespaces prefix
 ext:: with --namespace pushes and lists refs inside that namespace
 
 By default, `ext::` remote specs are denied before SSH spec parsing and before any child process is spawned. `push` rejects denied `ext::` remotes with `LBR-CLI-002` and exit code `129` (message includes `transport 'ext' not allowed`), which is an intentional compatibility difference from Git's `fatal` exit code `128`. When allowed by policy (`protocol.ext.allow`, `protocol.allow`, or `GIT_ALLOW_PROTOCOL`), Libra expands the `ext::` command template via `git-remote-ext` rules without a shell, sets `GIT_EXT_SERVICE` and `GIT_EXT_SERVICE_NOPREFIX`, and passes `GIT_NAMESPACE` and the working directory to the spawned command. Namespaced references stored in `namespace_reference` participate in atomic single-ref CAS, GC roots, `fsck` target verification, cloud metadata backup/restore, and full `refs/namespaces/...` listing via `ls-remote`. Combined with hidden stdio servers `receive-pack` (`I1048-06`) and `upload-pack` (`I1048-08`), `ext::` with `--namespace` pushes and lists refs inside that namespace end to end (`I1048-07`).
+## Wave AE Notes (`CFP-03`, `CFP-04`, `CFP-20`)
+
+- Supports `push.default` fallback (`nothing`, `current`, `upstream`/`tracking`, `simple`, `matching`), `push.autoSetupRemote`, `HEAD` refspecs, `tag <name>` shorthand, and `-u :<branch>` deletion (`CFP-03`).
+- Supports `+` forced refspecs, `--signed[=<true|false|if-asked>]` / `--no-signed`, `--receive-pack` / `--exec` push-certificate delivery and server-side receive hooks, and aligned multi-remote DWIM track hints (`CFP-04`).
+- Expands `remotes.<group>` push groups and rejects combining `--atomic` with a remote group (`TC-2158`, `TC-2266`; `CFP-20`).

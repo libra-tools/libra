@@ -405,3 +405,6 @@ but I expected it" bugs in agent tooling.
 
 - Supports unified `--color-moved` (`blocks`/`dimmed-zebra`/`zebra`/`plain`, `diff.colorMoved`, and Git's `MIN_ALNUM_COUNT=20` rewind semantics) shared with `diff` and `log` (`DFP-15`).
 - Supports `--textconv` / `--no-textconv` on raw binary `<rev>:<path>` blob inspection (`TC-1332` / `TC-1333`; `LSD-06`).
+## Wave AE Notes (`DFP-28`)
+
+- Applies per-driver `diff.<driver>.xfuncname` and `diff.<driver>.funcname` hunk-header patterns when rendering commit patches.

@@ -615,3 +615,6 @@ A pull conflict exits **1**. A fast-forward dirty/untracked refusal exits **1**;
 ## Wave AD Notes (`MP2-12`)
 
 - `libra pull --verify-signatures` distinguishes `UntrustedMergeSignature` from `BadMergeSignature` consistently with `libra merge --verify-signatures` (`MP2-12` / `#1004`).
+## Wave AE Notes (`CFP-24`, `MP2-08`)
+
+- Supports destination-less tag refspec DWIM (`libra pull origin v1.0`) and inherits `merge.ff` when `pull.ff` is unset (`DEFER-I997-01`).

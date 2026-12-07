@@ -9149,6 +9149,93 @@ fn git_alias_expansion() {
     assert!(!String::from_utf8_lossy(&shell.stdout).contains("hi"));
 }
 
+/// BAT-02 (#1052): verify landed `#945` alias expansion for the two T-alias rows
+/// tracked in `issues/1052.md`: `alias.rbs = rebase --signoff` (TC-2378) and
+/// `alias.aliasedinit = init` (TC-1697), across both SQLite and pure-Redb.
+#[test]
+fn git_alias_expansion_issue_1052_rbs_and_aliasedinit() {
+    // 1. TC-2378 (`t3428-rebase-signoff.sh#2`): `alias.rbs = rebase --signoff`.
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Rebase Tester"], p),
+        "set user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "rebase@example.com"], p),
+        "set user.email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic"], p),
+        "create topic branch",
+    );
+    std::fs::write(p.join("topic.txt"), "topic\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "topic.txt"], p), "add topic");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "topic work", "--no-verify"], p),
+        "commit topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], p),
+        "switch back to main",
+    );
+    std::fs::write(p.join("main_only.txt"), "main\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "main_only.txt"], p),
+        "add main_only",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main work", "--no-verify"], p),
+        "commit main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "topic"], p),
+        "switch to topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "alias.rbs", "rebase --signoff"], p),
+        "configure alias.rbs",
+    );
+    let rbs = run_libra_command(&["rbs", "main"], p);
+    assert_cli_success(&rbs, "libra rbs main");
+    let show = run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], p);
+    assert_cli_success(&show, "inspect rebased commit message");
+    let msg = String::from_utf8_lossy(&show.stdout);
+    assert!(
+        msg.contains("topic work")
+            && msg.contains("Signed-off-by: Rebase Tester <rebase@example.com>"),
+        "expected signed-off rebased commit, got: {msg:?}"
+    );
+
+    // 2. TC-1697 (`t0001-init.sh`): `alias.aliasedinit = init`.
+    let temp = tempdir().expect("create tempdir");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let target = temp.path().join("fresh-aliased");
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("LIBRA_HOME", home.to_str().unwrap()),
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--global", "alias.aliasedinit", "init"],
+            temp.path(),
+            &env,
+        ),
+        "configure global alias.aliasedinit",
+    );
+    let aliased = run_libra_command_with_env(
+        &["aliasedinit", "--vault=false", target.to_str().unwrap()],
+        temp.path(),
+        &env,
+    );
+    assert_cli_success(&aliased, "libra aliasedinit");
+    assert!(
+        target.join(".libra").is_dir(),
+        "aliasedinit must initialize .libra directory"
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Issue #817 (I817-01): positional hyphen-prefixed values
 // ─────────────────────────────────────────────────────────────────────────────
@@ -15109,4 +15196,59 @@ fn issue_817_config_dash_values_roundtrip_all_comments() {
             "implicit config {key} round-trip mismatch"
         );
     }
+}
+
+#[test]
+fn gic16_reject_invalid_extension_writes_across_mutations() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    for args in [
+        vec!["config", "extensions.objectformat", "garbage"],
+        vec!["config", "set", "extensions.objectformat", "garbage"],
+        vec!["config", "--add", "extensions.objectformat", "garbage"],
+        vec![
+            "config",
+            "--replace-all",
+            "extensions.objectformat",
+            "garbage",
+        ],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "expected exit 128 for {args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("fatal: invalid value for 'extensions.objectformat': 'garbage'"),
+            "unexpected stderr for {args:?}: {stderr}"
+        );
+    }
+
+    // Store must remain unmodified after rejected writes.
+    let get = run_libra_command(
+        &["config", "--local", "--get", "extensions.objectformat"],
+        p,
+    );
+    assert_ne!(get.status.code(), Some(0));
+
+    // Invalid extensions.refstorage is rejected with exit 128 as well.
+    let bad_ref = run_libra_command(&["config", "extensions.refstorage", "bogus"], p);
+    assert_eq!(bad_ref.status.code(), Some(128));
+    let bad_ref_stderr = String::from_utf8_lossy(&bad_ref.stderr);
+    assert!(
+        bad_ref_stderr.contains("fatal: invalid value for 'extensions.refstorage': 'bogus'"),
+        "unexpected stderr: {bad_ref_stderr}"
+    );
+    let get_ref = run_libra_command(&["config", "--local", "--get", "extensions.refstorage"], p);
+    assert_ne!(get_ref.status.code(), Some(0));
+
+    // Downgrading repositoryformatversion stays allowed.
+    assert_cli_success(
+        &run_libra_command(&["config", "core.repositoryformatversion", "0"], p),
+        "allow setting core.repositoryformatversion=0",
+    );
 }

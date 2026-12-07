@@ -2973,7 +2973,8 @@ fn list_files_respecting_libraignore(path: &Path) -> io::Result<Vec<PathBuf>> {
 
             let file_type = entry.file_type()?;
             if file_type.is_dir() {
-                if !check_gitignore(workdir, &entry_path) {
+                if !is_nested_repository_dir(&entry_path) && !check_gitignore(workdir, &entry_path)
+                {
                     visit(workdir, &entry_path, files)?;
                 }
             } else if (file_type.is_file() || file_type.is_symlink())

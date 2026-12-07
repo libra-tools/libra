@@ -965,7 +965,7 @@ async fn test_bisect_view_without_session_errors() {
     configure_identity().await;
     let _hashes = create_linear_commits(3).await;
 
-    let result = execute_safe(Bisect::View, &OutputConfig::default()).await;
+    let result = execute_safe(Bisect::View { args: vec![] }, &OutputConfig::default()).await;
     assert!(result.is_err(), "view without session must error");
     let err = result.unwrap_err();
     let stable = err.stable_code().as_str();
@@ -999,7 +999,7 @@ async fn test_bisect_view_inside_active_session() {
     .await
     .unwrap();
 
-    execute_safe(Bisect::View, &OutputConfig::default())
+    execute_safe(Bisect::View { args: vec![] }, &OutputConfig::default())
         .await
         .expect("view inside an active session must succeed");
 
@@ -1907,4 +1907,146 @@ async fn test_bisect_terms_matrix() {
     );
     assert!(!output.status.success(), "identical terms must be refused");
     assert!(!BisectState::has_state().await.unwrap());
+}
+
+/// CSN-02 (`DEFER-CS-02` / #757): end-to-end CLI test replicating upstream
+/// `t/t6030-bisect-porcelain.sh#102` (`TC-0737`) — `commit --quiet -m "Add test line" -- "./-hello 2"`
+/// followed by `bisect start` and `bisect visualize -p -- "-hello 2"`.
+#[test]
+fn test_bisect_visualize_cli_patch_with_dash_space_pathspec() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo_via_cli(&repo);
+    assert!(
+        run_libra_command(&["config", "user.name", "Bisect CLI"], &repo)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_command(&["config", "user.email", "bisect@example.com"], &repo)
+            .status
+            .success()
+    );
+
+    // Outside a bisect session -> LBR-BISECT-001 (exit 128).
+    let no_session = run_libra_command(&["bisect", "visualize", "-p", "--", "-hello 2"], &repo);
+    assert_eq!(
+        no_session.status.code(),
+        Some(128),
+        "visualize outside session must exit 128: {}",
+        String::from_utf8_lossy(&no_session.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&no_session.stderr).contains("LBR-BISECT-001"),
+        "visualize outside session must emit LBR-BISECT-001: {}",
+        String::from_utf8_lossy(&no_session.stderr)
+    );
+
+    // Commit 1 (good): track `-hello 2` and `other.txt`.
+    fs::write(repo.join("-hello 2"), "line1\n").unwrap();
+    fs::write(repo.join("other.txt"), "other1\n").unwrap();
+    let add1 = run_libra_command(&["add", "--", "./-hello 2", "other.txt"], &repo);
+    assert!(
+        add1.status.success(),
+        "add initial files failed: {}",
+        String::from_utf8_lossy(&add1.stderr)
+    );
+    let c1_out = run_libra_command(&["commit", "--quiet", "-m", "Initial"], &repo);
+    assert!(
+        c1_out.status.success(),
+        "initial commit failed: {}",
+        String::from_utf8_lossy(&c1_out.stderr)
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+        .trim()
+        .to_string();
+
+    // Commit 2: unrelated change to `other.txt`.
+    fs::write(repo.join("other.txt"), "other2\n").unwrap();
+    let c2_out = run_libra_command(
+        &["commit", "--quiet", "-m", "Touch other", "--", "other.txt"],
+        &repo,
+    );
+    assert!(
+        c2_out.status.success(),
+        "commit Touch other failed: {}",
+        String::from_utf8_lossy(&c2_out.stderr)
+    );
+
+    // Commit 3 (bad): upstream TC-0737 partial commit on `./-hello 2`.
+    fs::write(repo.join("-hello 2"), "line1\ntest line\n").unwrap();
+    let c3_out = run_libra_command(
+        &[
+            "commit",
+            "--quiet",
+            "-m",
+            "Add test line",
+            "--",
+            "./-hello 2",
+        ],
+        &repo,
+    );
+    assert!(
+        c3_out.status.success(),
+        "partial commit on ./-hello 2 failed: {}",
+        String::from_utf8_lossy(&c3_out.stderr)
+    );
+    let c3 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+        .trim()
+        .to_string();
+
+    // Start bisect with bad = c3, good = c1.
+    let start = run_libra_command(&["bisect", "start", &c3, &c1], &repo);
+    assert!(
+        start.status.success(),
+        "bisect start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    // AC1: bare `bisect visualize` preserves BisectOutput::View.
+    let bare = run_libra_command(&["bisect", "visualize"], &repo);
+    assert!(
+        bare.status.success(),
+        "bare bisect visualize failed: {}",
+        String::from_utf8_lossy(&bare.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bare.stdout).contains("Bisecting between"),
+        "bare visualize should preserve state output: {}",
+        String::from_utf8_lossy(&bare.stdout)
+    );
+
+    // AC2 & AC4: `bisect visualize -p -- "-hello 2"` delegates to log over bisect range.
+    let vis_patch = run_libra_command(&["bisect", "visualize", "-p", "--", "-hello 2"], &repo);
+    assert!(
+        vis_patch.status.success(),
+        "bisect visualize -p -- \"-hello 2\" failed: {}",
+        String::from_utf8_lossy(&vis_patch.stderr)
+    );
+    let patch_stdout = String::from_utf8_lossy(&vis_patch.stdout);
+    assert!(patch_stdout.contains("Add test line"), "{patch_stdout}");
+    assert!(patch_stdout.contains("+test line"), "{patch_stdout}");
+    assert!(patch_stdout.contains("-hello 2"), "{patch_stdout}");
+    assert!(!patch_stdout.contains("Touch other"), "{patch_stdout}");
+    assert!(!patch_stdout.contains("Initial"), "{patch_stdout}");
+
+    // `--oneline` shows all commits in bisect range (c3 and c2), excluding good c1.
+    let vis_oneline = run_libra_command(&["bisect", "visualize", "--oneline"], &repo);
+    assert!(
+        vis_oneline.status.success(),
+        "bisect visualize --oneline failed: {}",
+        String::from_utf8_lossy(&vis_oneline.stderr)
+    );
+    let oneline_stdout = String::from_utf8_lossy(&vis_oneline.stdout);
+    assert!(oneline_stdout.contains("Add test line"), "{oneline_stdout}");
+    assert!(oneline_stdout.contains("Touch other"), "{oneline_stdout}");
+    assert!(!oneline_stdout.contains("Initial"), "{oneline_stdout}");
+
+    // Reset session cleanly.
+    let reset = run_libra_command(&["bisect", "reset"], &repo);
+    assert!(
+        reset.status.success(),
+        "bisect reset failed: {}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
 }

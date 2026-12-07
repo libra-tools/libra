@@ -93,7 +93,7 @@ EXAMPLES:
     libra push --dry-run                Preview what would be pushed without sending
     libra push --json                   Structured JSON output for agents";
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 #[command(after_help = PUSH_EXAMPLES)]
 pub struct PushArgs {
     /// repository, e.g. origin
@@ -157,10 +157,30 @@ pub struct PushArgs {
     #[clap(long)]
     pub follow_tags: bool,
 
-    /// GPG-sign the push with a push certificate. Errors if the remote does not
-    /// advertise the `push-cert` capability or no signing key is configured.
-    #[clap(long)]
-    pub signed: bool,
+    /// GPG-sign the push with a push certificate (`true`, `false`, or `if-asked`).
+    /// Errors if `true` and the remote does not advertise the `push-cert`
+    /// capability or no signing key is configured.
+    #[clap(
+        long = "signed",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "MODE",
+        overrides_with = "no_signed"
+    )]
+    pub signed: Option<String>,
+
+    /// Do not GPG-sign the push certificate (overrides `--signed` and `push.gpgSign`).
+    #[clap(long = "no-signed", overrides_with = "signed")]
+    pub no_signed: bool,
+
+    /// Path to the `git-receive-pack` executable on the remote (alias: `--exec`).
+    #[clap(
+        long = "receive-pack",
+        visible_alias = "exec",
+        value_name = "GIT_RECEIVE_PACK"
+    )]
+    pub receive_pack: Option<String>,
 
     /// Machine-readable single-line-per-ref output; conflicts with `--json`/`--machine`
     #[clap(long)]
@@ -224,7 +244,9 @@ impl PushArgs {
             prune: false,
             push_option: Vec::new(),
             follow_tags: false,
-            signed: false,
+            signed: None,
+            no_signed: false,
+            receive_pack: None,
             porcelain: false,
             dry_run: false,
             all: false,
@@ -645,24 +667,101 @@ fn encode_push_options(options: &[String], data: &mut BytesMut) {
     data.extend_from_slice(b"0000");
 }
 
-/// Resolve the push-certificate nonce for `--signed`. The remote must advertise
-/// `push-cert[=<nonce>]` during discovery; otherwise the push is refused.
+/// Effective signed-push mode resolved from `--signed[=<val>]`, `--no-signed`,
+/// and `push.gpgSign`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignedPushMode {
+    Disabled,
+    True,
+    IfAsked,
+}
+
+fn parse_signed_push_mode(raw: &str) -> Result<SignedPushMode, PushError> {
+    parse_signed_push_mode_with_context(raw, None)
+}
+
+fn parse_signed_push_mode_with_context(
+    raw: &str,
+    config_key: Option<&str>,
+) -> Result<SignedPushMode, PushError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(SignedPushMode::True),
+        "false" | "0" | "no" | "off" => Ok(SignedPushMode::Disabled),
+        "if-asked" => Ok(SignedPushMode::IfAsked),
+        _ => match config_key {
+            Some(key) => Err(PushError::InvalidArguments(format!(
+                "bad config value '{raw}' for '{key}' (expected true, false, or if-asked)"
+            ))),
+            None => Err(PushError::InvalidArguments(format!(
+                "bad signed argument: {raw}"
+            ))),
+        },
+    }
+}
+
+async fn resolve_signed_push_mode(args: &PushArgs) -> Result<SignedPushMode, PushError> {
+    resolve_signed_push_mode_for_target(
+        args,
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+    )
+    .await
+}
+
+async fn resolve_signed_push_mode_for_target(
+    args: &PushArgs,
+    local_target: crate::internal::config::LocalIdentityTarget<'_>,
+) -> Result<SignedPushMode, PushError> {
+    if args.no_signed {
+        return Ok(SignedPushMode::Disabled);
+    }
+    if let Some(raw) = args.signed.as_deref() {
+        return parse_signed_push_mode(raw);
+    }
+    if let Some(cfg_val) = crate::internal::config::read_cascaded_config_value_fail_closed(
+        local_target,
+        "push.gpgSign",
+    )
+    .await
+    .map_err(|error| {
+        PushError::RepoState(format!("failed to read config 'push.gpgSign': {error:#}"))
+    })? {
+        return parse_signed_push_mode_with_context(&cfg_val, Some("push.gpgSign"));
+    }
+    Ok(SignedPushMode::Disabled)
+}
+
+/// Resolve the push-certificate nonce for `--signed[=<val>]`.
+///
+/// - `Disabled`: returns `(None, None)`.
+/// - `True`: requires the server to advertise `push-cert[=<nonce>]`; refuses otherwise.
+/// - `IfAsked`: signs when the server advertises `push-cert[=<nonce>]`, and
+///   emits Git's warning without failing when the server does not advertise it.
 fn resolve_push_cert_nonce(
-    signed: bool,
+    mode: SignedPushMode,
     server_capabilities: &[String],
-) -> Result<Option<String>, PushError> {
-    if !signed {
-        return Ok(None);
+) -> Result<(Option<String>, Option<String>), PushError> {
+    if mode == SignedPushMode::Disabled {
+        return Ok((None, None));
     }
     for cap in server_capabilities {
         if let Some(nonce) = cap.strip_prefix("push-cert=") {
-            return Ok(Some(nonce.to_string()));
+            return Ok((Some(nonce.to_string()), None));
         }
         if cap == "push-cert" {
-            return Ok(Some(String::new()));
+            return Ok((Some(String::new()), None));
         }
     }
-    Err(PushError::PushSignUnsupported)
+    match mode {
+        SignedPushMode::True => Err(PushError::PushSignUnsupported),
+        SignedPushMode::IfAsked => Ok((
+            None,
+            Some(
+                "not sending a push certificate since the receiving end does not support --signed push"
+                    .to_string(),
+            ),
+        )),
+        SignedPushMode::Disabled => Ok((None, None)),
+    }
 }
 
 /// Build the signed payload of a push certificate (Git's `certificate
@@ -686,23 +785,93 @@ fn build_push_certificate(
     cert
 }
 
-/// GPG-sign a push certificate body with the repository's active signing key.
-///
-/// Split out of the send-pack path so the payload/signature contract can be
-/// exercised without a remote that advertises `push-cert`.
-async fn sign_push_certificate(certificate: &str) -> Result<String, PushError> {
-    let unseal_key = crate::internal::vault::load_unseal_key()
-        .await
-        .ok_or(PushError::PushSignNoKey)?;
-    let sig_hex = crate::internal::vault::pgp_sign(
-        &crate::utils::util::storage_path(),
-        &unseal_key,
-        certificate.as_bytes(),
+async fn external_gpg_sign_push_certificate(
+    program: &str,
+    certificate: &str,
+) -> Result<String, PushError> {
+    let signing_key = crate::internal::config::read_cascaded_config_value_fail_closed(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "user.signingkey",
     )
     .await
-    .map_err(|e| PushError::PushSignFailed(e.to_string()))?;
-    crate::internal::vault::signature_to_armored(&sig_hex)
-        .map_err(|e| PushError::PushSignFailed(e.to_string()))
+    .map_err(|e| PushError::PushSignFailed(format!("failed to read user.signingkey: {e:#}")))?
+    .map(|v| v.trim().to_string())
+    .filter(|v| !v.is_empty());
+
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(["--status-fd=2", "-bsa"]);
+    if let Some(key) = signing_key.as_deref() {
+        cmd.arg("-u").arg(key);
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        PushError::PushSignFailed(format!("failed to invoke gpg program '{program}': {e}"))
+    })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        stdin
+            .write_all(certificate.as_bytes())
+            .await
+            .map_err(|e| PushError::PushSignFailed(format!("failed to write cert to gpg: {e}")))?;
+        let _ = stdin.shutdown().await;
+    }
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| PushError::PushSignFailed(format!("gpg program '{program}' failed: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(PushError::PushSignFailed(format!(
+            "gpg program '{program}' failed (exit {:?}): {stderr}",
+            output.status.code()
+        )));
+    }
+    let armored = String::from_utf8(output.stdout).map_err(|_| {
+        PushError::PushSignFailed(format!("gpg program '{program}' produced non-UTF-8 output"))
+    })?;
+    if !armored.contains("-----BEGIN PGP SIGNATURE-----") {
+        return Err(PushError::PushSignFailed(format!(
+            "gpg program '{program}' did not produce an armored PGP signature"
+        )));
+    }
+    Ok(armored)
+}
+
+/// GPG-sign a push certificate body using `gpg.program` when configured,
+/// the repository's vault PGP signing key when available, or external `gpg`
+/// when `user.signingkey` / `GNUPGHOME` is configured.
+async fn sign_push_certificate(certificate: &str) -> Result<String, PushError> {
+    if let Some(program) = crate::command::config::resolve_gpg_program()
+        .await
+        .map_err(|e| PushError::PushSignFailed(format!("failed to read gpg.program: {e:#}")))?
+    {
+        return external_gpg_sign_push_certificate(&program, certificate).await;
+    }
+    if let Some(unseal_key) = crate::internal::vault::load_unseal_key().await {
+        let sig_hex = crate::internal::vault::pgp_sign(
+            &crate::utils::util::storage_path(),
+            &unseal_key,
+            certificate.as_bytes(),
+        )
+        .await
+        .map_err(|e| PushError::PushSignFailed(e.to_string()))?;
+        return crate::internal::vault::signature_to_armored(&sig_hex)
+            .map_err(|e| PushError::PushSignFailed(e.to_string()));
+    }
+    let has_signing_key = crate::internal::config::read_cascaded_config_value_fail_closed(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "user.signingkey",
+    )
+    .await
+    .map_err(|e| PushError::PushSignFailed(format!("failed to read user.signingkey: {e:#}")))?
+    .is_some_and(|v| !v.trim().is_empty());
+    if has_signing_key || std::env::var_os("GNUPGHOME").is_some() {
+        return external_gpg_sign_push_certificate("gpg", certificate).await;
+    }
+    Err(PushError::PushSignNoKey)
 }
 
 /// Frame a signed push certificate into the send-pack stream: the `push-cert`
@@ -786,12 +955,20 @@ pub struct PushOutput {
 /// Parsed refspec before repository state resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedRefspec {
-    /// Update a remote ref from a local source ref.
-    Update { src: String, dst: String },
+    /// Update a remote ref from a local source ref (optional leading `+` force).
+    Update {
+        src: String,
+        dst: String,
+        force: bool,
+    },
     /// Delete a remote ref by sending a zero object id.
     Delete { dst: String },
-    /// A wildcard spec (`refs/heads/x/*` or `refs/heads/x/*:refs/heads/y/*`).
-    Wildcard { src: String, dst: String },
+    /// A wildcard spec (`[+]refs/heads/x/*` or `[+]refs/heads/x/*:refs/heads/y/*`).
+    Wildcard {
+        src: String,
+        dst: String,
+        force: bool,
+    },
     /// A negative refspec (`^<pattern>`) scoping the other refspecs.
     Exclude { pattern: String },
 }
@@ -873,12 +1050,20 @@ fn parse_refspec(refspec: &str) -> Result<ParsedRefspec, PushError> {
         });
     }
 
-    // Only 0 or 1 colon is valid; reject multi-colon forms like "a:b:c"
-    if refspec.matches(':').count() > 1 {
+    let (force, body) = match refspec.strip_prefix('+') {
+        Some(rest) => (true, rest),
+        None => (false, refspec),
+    };
+    if body.is_empty() || body.starts_with('^') {
         return Err(PushError::InvalidRefspec(refspec.to_string()));
     }
 
-    if let Some((src, dst)) = refspec.split_once(':') {
+    // Only 0 or 1 colon is valid; reject multi-colon forms like "a:b:c"
+    if body.matches(':').count() > 1 {
+        return Err(PushError::InvalidRefspec(refspec.to_string()));
+    }
+
+    if let Some((src, dst)) = body.split_once(':') {
         if dst.is_empty() {
             return Err(PushError::InvalidRefspec(refspec.to_string()));
         }
@@ -890,22 +1075,26 @@ fn parse_refspec(refspec: &str) -> Result<ParsedRefspec, PushError> {
             Ok(ParsedRefspec::Wildcard {
                 src: src.to_string(),
                 dst: dst.to_string(),
+                force,
             })
         } else {
             Ok(ParsedRefspec::Update {
                 src: src.to_string(),
                 dst: dst.to_string(),
+                force,
             })
         }
-    } else if refspec.contains('*') {
+    } else if body.contains('*') {
         Ok(ParsedRefspec::Wildcard {
-            src: refspec.to_string(),
-            dst: refspec.to_string(),
+            src: body.to_string(),
+            dst: body.to_string(),
+            force,
         })
     } else {
         Ok(ParsedRefspec::Update {
-            src: refspec.to_string(),
-            dst: refspec.to_string(),
+            src: body.to_string(),
+            dst: body.to_string(),
+            force,
         })
     }
 }
@@ -914,6 +1103,7 @@ fn parse_refspec(refspec: &str) -> Result<ParsedRefspec, PushError> {
 enum LocalRefKind {
     Branch,
     Tag,
+    DetachedHead,
 }
 
 #[derive(Debug, Clone)]
@@ -954,9 +1144,65 @@ pub async fn execute(args: PushArgs) {
 /// Returns [`CliError`] when arguments are incomplete, HEAD is detached, remote
 /// configuration is missing, authentication/network negotiation fails, pack data
 /// cannot be read, or upstream config cannot be written.
+/// Expand Git's two-token `tag <name>` refspec shorthand (matching
+/// `builtin/push.c::set_refspecs`): each `"tag"` followed by `<name>` collapses
+/// into `refs/tags/<name>`. A lone trailing `"tag"` without a following name is
+/// left unchanged so it resolves as an ordinary ref or returns `SourceRefNotFound`.
+fn expand_tag_shorthand(refspecs: Vec<String>) -> Result<Vec<String>, PushError> {
+    let mut out = Vec::with_capacity(refspecs.len());
+    let mut iter = refspecs.into_iter().peekable();
+    while let Some(token) = iter.next() {
+        if token == "tag"
+            && let Some(name) = iter.next()
+        {
+            if name.is_empty() || name.contains(':') {
+                return Err(PushError::InvalidRefspec(format!("tag {name}")));
+            }
+            if name.starts_with("refs/tags/") {
+                out.push(name);
+            } else {
+                out.push(format!("refs/tags/{name}"));
+            }
+        } else {
+            out.push(token);
+        }
+    }
+    Ok(out)
+}
+
+/// Look up `remotes.<group>` remote group configuration (space-separated list
+/// of configured remote names; supports multi-valued entries and `-c` overrides).
+async fn resolve_remote_group(name: &str) -> Result<Option<Vec<String>>, PushError> {
+    let key = format!("remotes.{name}");
+    let values = crate::internal::config::read_cascaded_config_values_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        &key,
+    )
+    .await
+    .map_err(|error| PushError::RepoState(format!("failed to read config '{key}': {error}")))?;
+    let members: Vec<String> = values
+        .into_iter()
+        .flat_map(|v| {
+            v.split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<String>>()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if members.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(members))
+    }
+}
+
 pub async fn execute_safe(args: PushArgs, output: &OutputConfig) -> CliResult<()> {
     let mut args = args;
     validate_ref_set_selectors(&args).map_err(CliError::from)?;
+    // Expand `tag <name>` shorthand BEFORE `--delete` rewriting so both
+    // `push origin tag v1.0` and `push --delete origin tag v1.0` work cleanly.
+    args.refspecs =
+        expand_tag_shorthand(std::mem::take(&mut args.refspecs)).map_err(CliError::from)?;
     // `-d`/`--delete`: rewrite each positional REFSPEC into a `:<ref>` deletion
     // request, reusing the existing deletion path.
     args.refspecs = apply_delete_flag(
@@ -967,6 +1213,76 @@ pub async fn execute_safe(args: PushArgs, output: &OutputConfig) -> CliResult<()
         args.mirror,
     )
     .map_err(CliError::from)?;
+
+    // `--porcelain` is mutually exclusive with any JSON mode. The global
+    // `--json`/`--machine` flags live on `Cli`, not `PushArgs`, so clap cannot
+    // express this — enforce it here (`is_json()` covers both, since `--machine`
+    // implies `--json=ndjson`).
+    if args.porcelain && output.is_json() {
+        return Err(CliError::command_usage(
+            "--porcelain cannot be combined with --json or --machine",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_hint("choose one machine-readable format: --porcelain or --json/--machine"));
+    }
+
+    // `remotes.<group>` expansion (CFP-20 / t5566-push-group.sh): checked after
+    // `ConfigKv::remote_config` returns `None` and before local-path fallback.
+    if let Some(repo_arg) = args.repository.clone()
+        && !should_fail_remote_config_read()
+        && ConfigKv::remote_config(&repo_arg)
+            .await
+            .map_err(|error| CliError::from(PushError::RepoState(error.to_string())))?
+            .is_none()
+        && let Some(group_remotes) = resolve_remote_group(&repo_arg)
+            .await
+            .map_err(CliError::from)?
+    {
+        if args.atomic {
+            return Err(CliError::from(PushError::IncompatibleOptions(format!(
+                "--atomic can only be used when pushing to one remote (cannot use --atomic with remote group '{repo_arg}')"
+            ))));
+        }
+        let porcelain = args.porcelain;
+        let mut any_mutated = false;
+        let mut first_error: Option<CliError> = None;
+        for member in group_remotes {
+            if !output.quiet && !output.is_json() {
+                println!("Pushing to {member}");
+            }
+            let mut member_args = args.clone();
+            member_args.repository = Some(member.clone());
+            if member_args.refspecs.is_empty()
+                && !member_args.all
+                && !member_args.tags
+                && !member_args.mirror
+            {
+                member_args.refspecs = configured_push_refspecs(&member).await;
+            }
+            match run_push(member_args, output).await.map_err(CliError::from) {
+                Ok(result) => {
+                    if !result.dry_run && !result.up_to_date && !result.updates.is_empty() {
+                        any_mutated = true;
+                    }
+                    render_push_output(&result, output, porcelain)?;
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    } else {
+                        err.print_stderr();
+                    }
+                }
+            }
+        }
+        if any_mutated {
+            dispatch_current_repo_vcs_event_to_history(VCS_EVENT_POST_PUSH).await;
+        }
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        return Ok(());
+    }
 
     // `remote.<name>.push` supplies the refspecs for a repository-only push;
     // explicit command-line refspecs (or `--all`/`--tags`/`--mirror`) win outright.
@@ -980,18 +1296,6 @@ pub async fn execute_safe(args: PushArgs, output: &OutputConfig) -> CliResult<()
     }
 
     validate_push_args(&args).map_err(CliError::from)?;
-
-    // `--porcelain` is mutually exclusive with any JSON mode. The global
-    // `--json`/`--machine` flags live on `Cli`, not `PushArgs`, so clap cannot
-    // express this — enforce it here (`is_json()` covers both, since `--machine`
-    // implies `--json=ndjson`).
-    if args.porcelain && output.is_json() {
-        return Err(CliError::command_usage(
-            "--porcelain cannot be combined with --json or --machine",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint("choose one machine-readable format: --porcelain or --json/--machine"));
-    }
 
     let porcelain = args.porcelain;
     let result = run_push(args, output).await.map_err(CliError::from)?;
@@ -1094,6 +1398,168 @@ fn validate_ref_set_selectors(args: &PushArgs) -> Result<(), PushError> {
     Ok(())
 }
 
+/// Git's `push.default` policy controlling repository-only / bare `push` when
+/// no explicit refspec or `remote.<name>.push` is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushDefault {
+    Simple,
+    Current,
+    Upstream,
+    Matching,
+    Nothing,
+}
+
+async fn resolve_push_default() -> Result<PushDefault, PushError> {
+    let raw = crate::internal::config::read_cascaded_config_value(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "push.default",
+    )
+    .await
+    .map_err(|e| PushError::RepoState(format!("failed to read push.default: {e}")))?;
+    let Some(val) = raw else {
+        return Ok(PushDefault::Simple);
+    };
+    match val.trim().to_ascii_lowercase().as_str() {
+        "" | "simple" => Ok(PushDefault::Simple),
+        "current" => Ok(PushDefault::Current),
+        "upstream" | "tracking" => Ok(PushDefault::Upstream),
+        "matching" => Ok(PushDefault::Matching),
+        "nothing" => Ok(PushDefault::Nothing),
+        other => Err(PushError::InvalidArguments(format!(
+            "malformed value for push.default: '{other}'"
+        ))),
+    }
+}
+
+async fn resolve_push_auto_setup_remote() -> bool {
+    crate::internal::config::read_cascaded_config_value(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "push.autoSetupRemote",
+    )
+    .await
+    .ok()
+    .flatten()
+    .and_then(|v| crate::internal::config::parse_git_config_bool(&v))
+    .unwrap_or(false)
+}
+
+/// Planned default-push action resolved from `push.default`.
+enum DefaultPushResolution {
+    /// Push one local branch to a specific remote branch ref (optionally
+    /// auto-setting upstream when `push.autoSetupRemote` is enabled).
+    SingleBranch {
+        local_branch: String,
+        remote_ref: String,
+        auto_set_upstream: bool,
+    },
+    /// Push every local branch that already exists on the remote (`matching`).
+    Matching,
+}
+
+async fn resolve_default_push_plan(
+    push_default: PushDefault,
+    repository: &str,
+    current_branch: Option<&str>,
+) -> Result<DefaultPushResolution, PushError> {
+    match push_default {
+        PushDefault::Nothing => Err(PushError::InvalidArguments(
+            "You didn't specify any refspecs to push, and push.default is \"nothing\".".to_string(),
+        )),
+        PushDefault::Matching => Ok(DefaultPushResolution::Matching),
+        PushDefault::Current => {
+            let branch = current_branch.ok_or(PushError::DetachedHead)?;
+            let auto_set_upstream = resolve_push_auto_setup_remote().await
+                && ConfigKv::get(&format!("branch.{branch}.merge"))
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none();
+            Ok(DefaultPushResolution::SingleBranch {
+                local_branch: branch.to_string(),
+                remote_ref: format!("refs/heads/{branch}"),
+                auto_set_upstream,
+            })
+        }
+        PushDefault::Upstream => {
+            let branch = current_branch.ok_or(PushError::DetachedHead)?;
+            let configured_remote = ConfigKv::get_remote(branch).await.ok().flatten();
+            let configured_merge = ConfigKv::get(&format!("branch.{branch}.merge"))
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.value);
+            let (Some(up_remote), Some(up_merge)) = (configured_remote, configured_merge) else {
+                return Err(PushError::InvalidArguments(format!(
+                    "The current branch '{branch}' has no upstream branch. \
+                     To push the current branch and set the remote as upstream, use \
+                     'libra push --set-upstream {repository} {branch}'"
+                )));
+            };
+            if up_remote != repository {
+                return Err(PushError::InvalidArguments(format!(
+                    "You are pushing to remote '{repository}', which is not the upstream of \
+                     your current branch '{branch}', without telling me what to push to update \
+                     which remote branch."
+                )));
+            }
+            let remote_ref = normalize_branch_ref(&up_merge)?;
+            Ok(DefaultPushResolution::SingleBranch {
+                local_branch: branch.to_string(),
+                remote_ref,
+                auto_set_upstream: false,
+            })
+        }
+        PushDefault::Simple => {
+            let branch = current_branch.ok_or(PushError::DetachedHead)?;
+            let fetch_remote = ConfigKv::get_remote(branch)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "origin".to_string());
+            let is_triangular = fetch_remote != repository;
+            if is_triangular {
+                return Ok(DefaultPushResolution::SingleBranch {
+                    local_branch: branch.to_string(),
+                    remote_ref: format!("refs/heads/{branch}"),
+                    auto_set_upstream: false,
+                });
+            }
+            let configured_merge = ConfigKv::get(&format!("branch.{branch}.merge"))
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.value);
+            let Some(up_merge) = configured_merge else {
+                if resolve_push_auto_setup_remote().await {
+                    return Ok(DefaultPushResolution::SingleBranch {
+                        local_branch: branch.to_string(),
+                        remote_ref: format!("refs/heads/{branch}"),
+                        auto_set_upstream: true,
+                    });
+                }
+                return Err(PushError::InvalidArguments(format!(
+                    "The current branch '{branch}' has no upstream branch. \
+                     To push the current branch and set the remote as upstream, use \
+                     'libra push --set-upstream {repository} {branch}'"
+                )));
+            };
+            let normalized_merge = normalize_branch_ref(&up_merge)?;
+            let expected = format!("refs/heads/{branch}");
+            if normalized_merge != expected {
+                return Err(PushError::InvalidArguments(format!(
+                    "The upstream branch of your current branch does not match the name of your \
+                     current branch ('{branch}' vs '{up_merge}')."
+                )));
+            }
+            Ok(DefaultPushResolution::SingleBranch {
+                local_branch: branch.to_string(),
+                remote_ref: expected,
+                auto_set_upstream: false,
+            })
+        }
+    }
+}
+
 fn validate_push_args(args: &PushArgs) -> Result<(), PushError> {
     if args.repository.is_none() && (!args.refspecs.is_empty() || args.tags || args.mirror) {
         return Err(PushError::InvalidArguments(
@@ -1105,17 +1571,7 @@ fn validate_push_args(args: &PushArgs) -> Result<(), PushError> {
             "--set-upstream requires a repository unless --all/--branches is given".to_string(),
         ));
     }
-    if args.repository.is_some()
-        && args.refspecs.is_empty()
-        && !args.all
-        && !args.tags
-        && !args.mirror
-    {
-        return Err(PushError::InvalidArguments(
-            "repository-only push requires a refspec, --tags, or --mirror".to_string(),
-        ));
-    }
-    if args.set_upstream && !args.all && (args.refspecs.len() != 1 || args.tags) {
+    if args.set_upstream && !args.all && (args.refspecs.len() > 1 || args.tags) {
         return Err(PushError::InvalidArguments(
             "--set-upstream requires exactly one branch refspec".to_string(),
         ));
@@ -1129,20 +1585,16 @@ fn validate_push_args(args: &PushArgs) -> Result<(), PushError> {
     Ok(())
 }
 
-async fn validate_local_refspecs(args: &PushArgs, current_branch: &str) -> Result<(), PushError> {
+async fn validate_local_refspecs(args: &PushArgs) -> Result<(), PushError> {
     if args.mirror || args.all {
         return Ok(());
     }
 
-    if args.refspecs.is_empty() && !args.tags {
-        resolve_local_ref(current_branch).await?;
-    }
-
     for refspec in &args.refspecs {
         match parse_refspec(refspec)? {
-            ParsedRefspec::Update { src, dst } => {
+            ParsedRefspec::Update { src, dst, .. } => {
                 let local_ref = resolve_local_ref(&src).await?;
-                normalize_destination_ref(&dst, local_ref.kind)?;
+                normalize_destination_ref_for_source(&src, &dst, &local_ref)?;
             }
             ParsedRefspec::Delete { dst } => {
                 // Remote existence/ambiguity checks happen in run_push, where
@@ -1150,7 +1602,7 @@ async fn validate_local_refspecs(args: &PushArgs, current_branch: &str) -> Resul
                 // validated.
                 normalize_delete_ref(&dst)?;
             }
-            ParsedRefspec::Wildcard { src, dst } => {
+            ParsedRefspec::Wildcard { src, dst, .. } => {
                 // Validation only: the expansion needs the local ref list, which
                 // the planner loads once.
                 if src.matches('*').count() != dst.matches('*').count() {
@@ -1194,20 +1646,265 @@ fn should_fail_upstream_write(_branch: &str) -> bool {
     false
 }
 
+fn git_target_has_receive_hooks(target_path: &Path) -> bool {
+    let git_dir = if target_path.join(".git").is_dir() {
+        target_path.join(".git")
+    } else {
+        target_path.to_path_buf()
+    };
+    let hooks_dir = git_dir.join("hooks");
+    for name in ["pre-receive", "update", "post-receive"] {
+        let hook = hooks_dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&hook)
+            && meta.is_file()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 != 0 {
+                    return true;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Active local `receive-pack` subprocess spawned via `--receive-pack`/`--exec`
+/// (or for a local Git target that has receive hooks / `receive.certNonceSeed`
+/// / `--signed`). Holds stdin/stdout open across discovery and pack transfer so
+/// stateful wrappers and live push-cert nonces work identically to Git.
+struct LocalReceivePackChild {
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+}
+
+impl LocalReceivePackChild {
+    async fn spawn_and_discover(
+        program: &str,
+        target_path: &Path,
+    ) -> Result<(Self, crate::internal::protocol::DiscoveryResult), PushError> {
+        let mut cmd = {
+            #[cfg(unix)]
+            {
+                let mut c = tokio::process::Command::new("sh");
+                c.arg("-c")
+                    .arg(format!("{program} \"$1\""))
+                    .arg("sh")
+                    .arg(target_path);
+                c
+            }
+            #[cfg(not(unix))]
+            {
+                let mut c = tokio::process::Command::new(program);
+                c.arg(target_path);
+                c
+            }
+        };
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            PushError::LocalPush(format!("failed to spawn receive-pack '{program}': {e}"))
+        })?;
+        let stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().ok_or_else(|| {
+            PushError::LocalPush("receive-pack child stdout not captured".to_string())
+        })?;
+        let stderr = child.stderr.take();
+
+        // Read v0/v1 reference advertisement pkt-lines until flush `0000`.
+        let adv_bytes = tokio::time::timeout(PUSH_CONNECT_TIMEOUT, async {
+            use tokio::io::AsyncReadExt;
+            let mut out = BytesMut::new();
+            let mut header = [0u8; 4];
+            loop {
+                match stdout.read_exact(&mut header).await {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+                out.extend_from_slice(&header);
+                let header_str = std::str::from_utf8(&header).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "non-UTF-8 pkt-line header from receive-pack",
+                    )
+                })?;
+                let len = usize::from_str_radix(header_str, 16).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid pkt-line header '{header_str}' from receive-pack"),
+                    )
+                })?;
+                if len == 0 {
+                    break;
+                }
+                if len < 4 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid pkt-line length {len} from receive-pack"),
+                    ));
+                }
+                let payload_len = len - 4;
+                let mut payload = vec![0u8; payload_len];
+                stdout.read_exact(&mut payload).await?;
+                out.extend_from_slice(&payload);
+            }
+            Ok::<Bytes, std::io::Error>(out.freeze())
+        })
+        .await
+        .map_err(|_| PushError::Timeout {
+            phase: "discovery".to_string(),
+            seconds: PUSH_CONNECT_TIMEOUT.as_secs(),
+        })?
+        .map_err(|e| {
+            PushError::LocalPush(format!(
+                "receive-pack '{program}' discovery read failed: {e}"
+            ))
+        })?;
+
+        if adv_bytes.is_empty() {
+            let mut err_buf = Vec::new();
+            if let Some(mut se) = stderr {
+                use tokio::io::AsyncReadExt;
+                let _ = se.read_to_end(&mut err_buf).await;
+            }
+            let status = child.wait().await.ok();
+            let detail = String::from_utf8_lossy(&err_buf).trim().to_string();
+            return Err(PushError::LocalPush(format!(
+                "receive-pack '{program}' exited ({status:?}) without advertising refs{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            )));
+        }
+
+        let discovery =
+            crate::internal::protocol::parse_discovered_references(adv_bytes, ReceivePack)
+                .map_err(|e| map_push_discovery_error(&target_path.display().to_string(), e))?;
+
+        Ok((
+            Self {
+                child,
+                stdin,
+                stdout: Some(stdout),
+                stderr,
+            },
+            discovery,
+        ))
+    }
+
+    async fn close_without_push(mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(b"0000").await;
+            let _ = stdin.shutdown().await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
+    }
+
+    async fn send_and_finish(mut self, payload: Bytes) -> Result<Bytes, PushError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Some(mut stdin) = self.stdin.take() {
+            tokio::time::timeout(PUSH_IDLE_TIMEOUT, stdin.write_all(&payload))
+                .await
+                .map_err(|_| PushError::Timeout {
+                    phase: "send-pack".to_string(),
+                    seconds: PUSH_IDLE_TIMEOUT.as_secs(),
+                })?
+                .map_err(|e| {
+                    PushError::LocalPush(format!("failed to write to receive-pack: {e}"))
+                })?;
+            let _ = stdin.shutdown().await;
+        }
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let stdout_fut = async {
+            if let Some(mut so) = self.stdout.take() {
+                so.read_to_end(&mut stdout_buf).await
+            } else {
+                Ok(0)
+            }
+        };
+        let stderr_fut = async {
+            if let Some(mut se) = self.stderr.take() {
+                se.read_to_end(&mut stderr_buf).await
+            } else {
+                Ok(0)
+            }
+        };
+        let (so_res, _se_res) = tokio::time::timeout(PUSH_IDLE_TIMEOUT, async {
+            tokio::join!(stdout_fut, stderr_fut)
+        })
+        .await
+        .map_err(|_| PushError::Timeout {
+            phase: "receive-pack".to_string(),
+            seconds: PUSH_IDLE_TIMEOUT.as_secs(),
+        })?;
+        so_res.map_err(|e| {
+            PushError::LocalPush(format!("failed to read receive-pack output: {e}"))
+        })?;
+
+        let stderr_text = String::from_utf8_lossy(&stderr_buf);
+        for line in stderr_text.lines() {
+            if !line.is_empty() {
+                eprintln!("remote: {line}");
+            }
+        }
+
+        let status = tokio::time::timeout(PUSH_IDLE_TIMEOUT, self.child.wait())
+            .await
+            .map_err(|_| PushError::Timeout {
+                phase: "receive-pack".to_string(),
+                seconds: PUSH_IDLE_TIMEOUT.as_secs(),
+            })?
+            .map_err(|e| PushError::LocalPush(format!("failed waiting on receive-pack: {e}")))?;
+
+        if stdout_buf.is_empty() && !status.success() {
+            let detail = stderr_text.trim();
+            return Err(PushError::LocalPush(if detail.is_empty() {
+                format!("receive-pack failed with exit status {:?}", status.code())
+            } else {
+                detail.to_string()
+            }));
+        }
+
+        Ok(Bytes::from(stdout_buf))
+    }
+}
+
 /// Pure execution entry point. Does NOT render output — returns [`PushOutput`]
 /// on success for the caller to render.
 pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutput, PushError> {
+    let mut args = args;
     validate_ref_set_selectors(&args)?;
     validate_push_args(&args)?;
 
+    let signed_mode = resolve_signed_push_mode(&args).await?;
+
     let current_branch = match Head::current().await {
-        Head::Branch(name) => name,
-        Head::Detached(_) => return Err(PushError::DetachedHead),
+        Head::Branch(name) => Some(name),
+        Head::Detached(_) => None,
     };
     let repository = match args.repository.clone() {
         Some(repo) => repo,
         None => {
-            let remote = ConfigKv::get_remote(&current_branch).await.ok().flatten();
+            let branch = current_branch.as_deref().ok_or(PushError::DetachedHead)?;
+            let remote = ConfigKv::get_remote(branch).await.ok().flatten();
             match remote {
                 // A local upstream (`branch.<b>.remote=.`) is treated as the
                 // current repository as an anonymous push target (issues/480
@@ -1228,6 +1925,14 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             .map_err(|error| PushError::RepoState(error.to_string()))?
     };
     let is_configured_remote = configured_remote.is_some();
+    if !is_configured_remote
+        && let Some(_group) = resolve_remote_group(&repository).await?
+        && args.atomic
+    {
+        return Err(PushError::IncompatibleOptions(format!(
+            "--atomic can only be used when pushing to one remote (cannot use --atomic with remote group '{repository}')"
+        )));
+    }
     let repo_url = match configured_remote {
         Some(cfg) => cfg.url,
         None => {
@@ -1263,8 +1968,40 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         ));
     }
 
-    // Local file path remotes are not supported for push
-    validate_local_refspecs(&args, &current_branch).await?;
+    // Load `remote.<repository>.push` when no explicit refspecs or selectors
+    // were provided (covers bare `libra push` as well as `libra push <remote>`).
+    if args.refspecs.is_empty() && !args.all && !args.tags && !args.mirror {
+        args.refspecs = configured_push_refspecs(&repository).await;
+    }
+
+    // Resolve `push.default` BEFORE opening any transport when no explicit
+    // refspec / `remote.<name>.push` / `--all` / `--tags` / `--mirror` is set.
+    let default_push_plan = if args.refspecs.is_empty() && !args.all && !args.tags && !args.mirror {
+        let push_default = resolve_push_default().await?;
+        let plan =
+            resolve_default_push_plan(push_default, &repository, current_branch.as_deref()).await?;
+        if let DefaultPushResolution::SingleBranch {
+            ref local_branch, ..
+        } = plan
+        {
+            resolve_local_ref(local_branch).await?;
+        }
+        Some(plan)
+    } else {
+        None
+    };
+
+    validate_local_refspecs(&args).await?;
+
+    let effective_receive_pack = match args.receive_pack.clone() {
+        Some(rp) if !rp.trim().is_empty() => Some(rp),
+        _ => ConfigKv::get(&format!("remote.{repository}.receivepack"))
+            .await
+            .ok()
+            .flatten()
+            .map(|e| e.value)
+            .filter(|v| !v.trim().is_empty()),
+    };
 
     let host_key_confirmation =
         crate::internal::protocol::ssh_client::host_key_confirmation_for_output(output);
@@ -1285,23 +2022,72 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             }
         }
     })?;
+    let remote_client = match remote_client {
+        RemoteClient::Ssh(ssh) => {
+            RemoteClient::Ssh(ssh.with_receive_pack(effective_receive_pack.clone()))
+        }
+        other => other,
+    };
     let remote_client = remote_client
         .with_network_timeouts(PUSH_CONNECT_TIMEOUT, PUSH_IDLE_TIMEOUT)
         .map_err(|e| PushError::Network(format!("failed to configure remote transport: {e}")))?;
 
-    let discovery = tokio::time::timeout(
-        PUSH_CONNECT_TIMEOUT,
-        remote_client.discovery_reference(ReceivePack),
-    )
-    .await
-    .map_err(|_| PushError::Timeout {
-        phase: "discovery".to_string(),
-        seconds: PUSH_CONNECT_TIMEOUT.as_secs(),
-    })?
-    .map_err(|error| map_push_discovery_error(&repo_url, error))?;
+    // Determine whether a local target should run over an external receive-pack
+    // subprocess (explicit `--receive-pack`/`--exec`/`remote.<name>.receivepack`,
+    // or a local Git target that has hooks / `receive.certNonceSeed` / `--signed`).
+    let mut local_rp_child: Option<LocalReceivePackChild> = None;
+    let discovery = match &remote_client {
+        RemoteClient::Local(local_client) => {
+            let target_path = local_client.repo_path();
+            let spawn_program: Option<String> = if let Some(ref custom) = effective_receive_pack {
+                Some(custom.clone())
+            } else if !local_client.is_libra_source()
+                && (signed_mode != SignedPushMode::Disabled
+                    || crate::internal::protocol::local_client::read_git_repo_receive_cert_nonce_seed(
+                        target_path,
+                    )
+                    .is_some()
+                    || git_target_has_receive_hooks(target_path))
+            {
+                Some("git-receive-pack".to_string())
+            } else {
+                None
+            };
+            if let Some(program) = spawn_program {
+                let (child, disc) =
+                    LocalReceivePackChild::spawn_and_discover(&program, target_path).await?;
+                local_rp_child = Some(child);
+                disc
+            } else {
+                tokio::time::timeout(
+                    PUSH_CONNECT_TIMEOUT,
+                    remote_client.discovery_reference(ReceivePack),
+                )
+                .await
+                .map_err(|_| PushError::Timeout {
+                    phase: "discovery".to_string(),
+                    seconds: PUSH_CONNECT_TIMEOUT.as_secs(),
+                })?
+                .map_err(|error| map_push_discovery_error(&repo_url, error))?
+            }
+        }
+        _ => tokio::time::timeout(
+            PUSH_CONNECT_TIMEOUT,
+            remote_client.discovery_reference(ReceivePack),
+        )
+        .await
+        .map_err(|_| PushError::Timeout {
+            phase: "discovery".to_string(),
+            seconds: PUSH_CONNECT_TIMEOUT.as_secs(),
+        })?
+        .map_err(|error| map_push_discovery_error(&repo_url, error))?,
+    };
 
     let local_kind = git_internal::hash::get_hash_kind();
     if discovery.hash_kind != local_kind {
+        if let Some(child) = local_rp_child.take() {
+            child.close_without_push().await;
+        }
         return Err(PushError::HashKindMismatch {
             remote: discovery.hash_kind.to_string(),
             local: local_kind.to_string(),
@@ -1311,10 +2097,28 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     let remote_refs = remote_ref_map(&discovery.refs);
 
     let mut warnings = Vec::new();
+    // Validate `--signed` capability up front (before up-to-date short-circuit,
+    // matching Git `send-pack`: `--signed=true` fails even when up-to-date if
+    // the remote does not advertise `push-cert`).
+    let (push_cert_nonce, signed_warning) =
+        match resolve_push_cert_nonce(signed_mode, &discovery.capabilities) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(child) = local_rp_child.take() {
+                    child.close_without_push().await;
+                }
+                return Err(err);
+            }
+        };
+    if let Some(warn) = signed_warning {
+        warnings.push(warn);
+    }
+
     // `--force-with-lease` permits a non-fast-forward update into the plan; the
     // lease check below is the real gate (so the plain non-ff rejection in
     // `add_update_ref_plan` does not pre-empt it).
     let effective_force = args.force || args.force_with_lease.is_some();
+    let mut auto_set_upstream = false;
     let mut plans = if args.mirror {
         build_mirror_update_plan(&remote_refs, &mut warnings).await?
     } else {
@@ -1330,22 +2134,52 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                 &mut plans,
             )
             .await?;
-        } else if args.refspecs.is_empty() && !args.tags {
-            let tracked_ref = ConfigKv::get(&format!("branch.{current_branch}.merge"))
-                .await
-                .ok()
-                .flatten()
-                .map(|e| e.value)
-                .unwrap_or_else(|| format!("refs/heads/{current_branch}"));
-            add_update_ref_plan(
-                resolve_local_ref(&current_branch).await?,
-                tracked_ref,
-                &remote_refs,
-                effective_force,
-                &mut warnings,
-                &mut seen_remote_refs,
-                &mut plans,
-            )?;
+        } else if let Some(default_plan) = default_push_plan {
+            match default_plan {
+                DefaultPushResolution::SingleBranch {
+                    local_branch,
+                    remote_ref,
+                    auto_set_upstream: auto_u,
+                } => {
+                    auto_set_upstream = auto_u;
+                    add_update_ref_plan(
+                        resolve_local_ref(&local_branch).await?,
+                        remote_ref,
+                        &remote_refs,
+                        effective_force,
+                        &mut warnings,
+                        &mut seen_remote_refs,
+                        &mut plans,
+                    )?;
+                }
+                DefaultPushResolution::Matching => {
+                    let mut branches = Branch::list_branches_result(None)
+                        .await
+                        .map_err(|error| PushError::RepoState(error.to_string()))?;
+                    branches.sort_by(|a, b| a.name.cmp(&b.name));
+                    for branch in branches {
+                        if branch.name.starts_with("refs/") {
+                            continue;
+                        }
+                        let full_ref = normalize_branch_ref(&branch.name)?;
+                        if remote_refs.contains_key(&full_ref) {
+                            add_update_ref_plan(
+                                ResolvedLocalRef {
+                                    full_ref: full_ref.clone(),
+                                    oid: branch.commit,
+                                    kind: LocalRefKind::Branch,
+                                },
+                                full_ref,
+                                &remote_refs,
+                                effective_force,
+                                &mut warnings,
+                                &mut seen_remote_refs,
+                                &mut plans,
+                            )?;
+                        }
+                    }
+                }
+            }
         }
 
         // Negative refspecs scope every other one; collect them first.
@@ -1363,7 +2197,8 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         for refspec in &args.refspecs {
             match parse_refspec(refspec)? {
                 ParsedRefspec::Exclude { .. } => {}
-                ParsedRefspec::Wildcard { src, dst } => {
+                ParsedRefspec::Wildcard { src, dst, force } => {
+                    let plan_force = effective_force || force;
                     let local_refs = expand_wildcard_local_refs(&src).await?;
                     for (name, local_ref) in local_refs {
                         let Some(captured) = wildcard_capture(&src, &name) else {
@@ -1386,26 +2221,28 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                         {
                             continue;
                         }
-                        let remote_ref = normalize_destination_ref(&mapped, local_ref.kind)?;
+                        let remote_ref =
+                            normalize_destination_ref_for_source(&name, &mapped, &local_ref)?;
                         add_update_ref_plan(
                             local_ref,
                             remote_ref,
                             &remote_refs,
-                            effective_force,
+                            plan_force,
                             &mut warnings,
                             &mut seen_remote_refs,
                             &mut plans,
                         )?;
                     }
                 }
-                ParsedRefspec::Update { src, dst } => {
+                ParsedRefspec::Update { src, dst, force } => {
+                    let plan_force = effective_force || force;
                     let local_ref = resolve_local_ref(&src).await?;
-                    let remote_ref = normalize_destination_ref(&dst, local_ref.kind)?;
+                    let remote_ref = normalize_destination_ref_for_source(&src, &dst, &local_ref)?;
                     add_update_ref_plan(
                         local_ref,
                         remote_ref,
                         &remote_refs,
-                        effective_force,
+                        plan_force,
                         &mut warnings,
                         &mut seen_remote_refs,
                         &mut plans,
@@ -1500,25 +2337,25 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     };
 
     validate_set_upstream_plan(&args, &plans)?;
-    let upstream_plans: Vec<RefUpdatePlan> = if args.set_upstream && !args.dry_run {
-        if args.all {
-            plans
-                .iter()
-                .filter(|plan| {
-                    plan.local_kind == Some(LocalRefKind::Branch)
-                        && plan.update.kind == PushRefUpdateKind::Update
-                })
-                .cloned()
-                .collect()
-        } else {
-            plans.first().cloned().into_iter().collect()
-        }
+    let should_set_upstream = (args.set_upstream || auto_set_upstream) && !args.dry_run;
+    let upstream_plans: Vec<RefUpdatePlan> = if should_set_upstream {
+        plans
+            .iter()
+            .filter(|plan| {
+                plan.local_kind == Some(LocalRefKind::Branch)
+                    && plan.update.kind == PushRefUpdateKind::Update
+            })
+            .cloned()
+            .collect()
     } else {
         Vec::new()
     };
     plans.retain(|plan| plan.update.old_oid.as_deref() != Some(&plan.update.new_oid));
 
     if plans.is_empty() {
+        if let Some(child) = local_rp_child.take() {
+            child.close_without_push().await;
+        }
         let (upstream_set, upstreams_set) =
             set_upstreams_from_push_plans(&repository, &upstream_plans, args.all, output).await?;
         return Ok(PushOutput {
@@ -1576,6 +2413,9 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
 
     // Dry-run: compute what would be pushed but do not send
     if args.dry_run {
+        if let Some(child) = local_rp_child.take() {
+            child.close_without_push().await;
+        }
         return Ok(PushOutput {
             remote: repository.clone(),
             url: repo_url,
@@ -1594,18 +2434,19 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
 
     // `--atomic` / `-o` / `--signed`: only advertise these capabilities if the
     // remote supports them, otherwise refuse before sending anything (Git).
-    // A local target applies its ref updates itself (Libra: one metadata
-    // transaction; Git: locked ref files), so `--atomic` is supported without
-    // a wire capability advertisement.
-    let local_target = matches!(&remote_client, RemoteClient::Local(_));
-    let use_atomic = if args.atomic && local_target {
+    // An in-process local target applies its ref updates itself (Libra: one
+    // metadata transaction; Git: locked ref files), so `--atomic` is supported
+    // without a wire capability advertisement; an external receive-pack process
+    // uses its advertised capabilities directly.
+    let in_process_local =
+        matches!(&remote_client, RemoteClient::Local(_)) && local_rp_child.is_none();
+    let use_atomic = if args.atomic && in_process_local {
         true
     } else {
         resolve_atomic_capability(args.atomic, &discovery.capabilities)?
     };
     let use_push_options =
         resolve_push_options_capability(&args.push_option, &discovery.capabilities)?;
-    let push_cert_nonce = resolve_push_cert_nonce(args.signed, &discovery.capabilities)?;
 
     let mut data = BytesMut::new();
     let mut capabilities = vec!["report-status"];
@@ -1644,6 +2485,7 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         })
         .collect();
 
+    let mut local_push_cert: Option<crate::internal::protocol::local_push::LocalPushCert> = None;
     if let Some(nonce) = push_cert_nonce {
         // Signed push: build, GPG-sign, and frame a push certificate.
         let identity = crate::command::commit::resolve_committer_identity()
@@ -1658,6 +2500,12 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         let certificate = build_push_certificate(&pusher, &repo_url, &nonce, &commands);
         let armored = sign_push_certificate(&certificate).await?;
         encode_push_cert_section(&capability, &certificate, &armored, &mut data);
+        local_push_cert = Some(crate::internal::protocol::local_push::LocalPushCert {
+            cert_body: certificate,
+            signature: armored,
+            nonce: (!nonce.is_empty()).then_some(nonce.clone()),
+            advertised_nonce: (!nonce.is_empty()).then_some(nonce),
+        });
     } else {
         for (index, (old_oid, new_oid, remote_ref)) in commands.iter().enumerate() {
             let suffix = if index == 0 {
@@ -1853,37 +2701,46 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             validate_receive_pack_response(data, &plans)?;
         }
         RemoteClient::Local(local_client) => {
-            // Local path push (issues/480 HP-07/HP-08): write objects and refs to
-            // the target repo BY PATH (no process cwd switch).
-            let target_path = local_client.repo_path().to_path_buf();
-            let updates = plans
-                .iter()
-                .map(|plan| plan.update.clone())
-                .collect::<Vec<_>>();
-            if local_client.is_libra_source() {
-                let local_warnings =
-                    crate::internal::protocol::local_push::apply_local_push_to_libra(
+            if let Some(child) = local_rp_child.take() {
+                let response_bytes = child.send_and_finish(data.freeze()).await?;
+                validate_receive_pack_response(response_bytes, &plans)?;
+            } else {
+                // Local path push (issues/480 HP-07/HP-08): write objects and refs to
+                // the target repo BY PATH (no process cwd switch).
+                let target_path = local_client.repo_path().to_path_buf();
+                let updates = plans
+                    .iter()
+                    .map(|plan| plan.update.clone())
+                    .collect::<Vec<_>>();
+                let any_forced_ref = args.force
+                    || args.force_with_lease.is_some()
+                    || updates.iter().any(|u| u.forced);
+                if local_client.is_libra_source() {
+                    let local_warnings =
+                        crate::internal::protocol::local_push::apply_local_push_to_libra_with_cert(
+                            &target_path,
+                            discovery.hash_kind,
+                            &updates,
+                            &objs,
+                            args.dry_run,
+                            any_forced_ref,
+                            local_push_cert.as_ref(),
+                        )
+                        .await
+                        .map_err(|e| PushError::LocalPush(e.to_string()))?;
+                    warnings.extend(local_warnings);
+                } else {
+                    crate::internal::protocol::local_push_git::apply_local_push_to_git(
                         &target_path,
                         discovery.hash_kind,
                         &updates,
                         &objs,
                         args.dry_run,
-                        args.force || args.force_with_lease.is_some(),
+                        any_forced_ref,
                     )
                     .await
                     .map_err(|e| PushError::LocalPush(e.to_string()))?;
-                warnings.extend(local_warnings);
-            } else {
-                crate::internal::protocol::local_push_git::apply_local_push_to_git(
-                    &target_path,
-                    discovery.hash_kind,
-                    &updates,
-                    &objs,
-                    args.dry_run,
-                    args.force || args.force_with_lease.is_some(),
-                )
-                .await
-                .map_err(|e| PushError::LocalPush(e.to_string()))?;
+                }
             }
         }
         RemoteClient::Git(_) | RemoteClient::Bundle(_) => {
@@ -1918,15 +2775,21 @@ fn validate_set_upstream_plan(args: &PushArgs, plans: &[RefUpdatePlan]) -> Resul
     if !args.set_upstream || args.all {
         return Ok(());
     }
+    if plans.is_empty() {
+        return Ok(());
+    }
 
     let [plan] = plans else {
         return Err(PushError::InvalidRefspec(
             "--set-upstream requires exactly one branch refspec".to_string(),
         ));
     };
-    if plan.local_kind != Some(LocalRefKind::Branch)
-        || plan.update.kind != PushRefUpdateKind::Update
-    {
+    // Git (`t5523-push-upstream.sh#8` / TC-2244): deletion refspecs under `-u`
+    // delete the remote ref and simply leave upstream unset.
+    if plan.update.kind == PushRefUpdateKind::Delete {
+        return Ok(());
+    }
+    if plan.local_kind != Some(LocalRefKind::Branch) {
         return Err(PushError::InvalidRefspec(
             "--set-upstream only supports branch update refspecs".to_string(),
         ));
@@ -2259,13 +3122,26 @@ fn normalize_tag_ref(input: &str) -> Result<String, PushError> {
     }
 }
 
-fn normalize_destination_ref(input: &str, source_kind: LocalRefKind) -> Result<String, PushError> {
-    if input.starts_with("refs/") {
-        return ensure_valid_ref(input.to_string(), input);
+fn normalize_destination_ref_for_source(
+    src: &str,
+    dst: &str,
+    local_ref: &ResolvedLocalRef,
+) -> Result<String, PushError> {
+    // Bare `HEAD` refspec (no explicit `:dst`) pushes to the currently checked-out
+    // branch name on the remote (TC-2246 / Git `remote.c`); detached HEAD must
+    // specify an explicit destination (`HEAD:<dst>`).
+    if src == "HEAD" && dst == "HEAD" {
+        return match local_ref.kind {
+            LocalRefKind::Branch | LocalRefKind::Tag => Ok(local_ref.full_ref.clone()),
+            LocalRefKind::DetachedHead => Err(PushError::DetachedHead),
+        };
     }
-    match source_kind {
-        LocalRefKind::Branch => normalize_branch_ref(input),
-        LocalRefKind::Tag => normalize_tag_ref(input),
+    if dst.starts_with("refs/") {
+        return ensure_valid_ref(dst.to_string(), dst);
+    }
+    match local_ref.kind {
+        LocalRefKind::Branch | LocalRefKind::DetachedHead => normalize_branch_ref(dst),
+        LocalRefKind::Tag => normalize_tag_ref(dst),
     }
 }
 
@@ -2329,6 +3205,16 @@ fn resolve_delete_target(
 }
 
 async fn resolve_local_ref(input: &str) -> Result<ResolvedLocalRef, PushError> {
+    if input == "HEAD" {
+        return match Head::current().await {
+            Head::Branch(name) => resolve_branch_ref(&name, "HEAD").await,
+            Head::Detached(oid) => Ok(ResolvedLocalRef {
+                full_ref: "HEAD".to_string(),
+                oid,
+                kind: LocalRefKind::DetachedHead,
+            }),
+        };
+    }
     if input.starts_with("refs/heads/") {
         let short_name = input
             .strip_prefix("refs/heads/")
@@ -2727,7 +3613,9 @@ fn add_update_ref_plan(
         .map_err(|_| PushError::RepoState(format!("invalid remote hash: {remote_hash}")))?;
 
     let can_update = match local_ref.kind {
-        LocalRefKind::Branch => old_oid == zero_oid || is_ancestor(&old_oid, &local_ref.oid),
+        LocalRefKind::Branch | LocalRefKind::DetachedHead => {
+            old_oid == zero_oid || is_ancestor(&old_oid, &local_ref.oid)
+        }
         LocalRefKind::Tag => old_oid == zero_oid || old_oid == local_ref.oid,
     };
     if !can_update && !force {
@@ -5983,12 +6871,10 @@ mod test {
 
     #[test]
     fn test_validate_push_args_rejects_invalid_combinations() {
+        // CFP-03: repository-only `push origin` is now accepted and resolved via
+        // `remote.<name>.push` or `push.default`.
         let args = PushArgs::parse_from(["push", "origin"]);
-        assert!(matches!(
-            validate_push_args(&args),
-            Err(PushError::InvalidArguments(message))
-                if message == "repository-only push requires a refspec, --tags, or --mirror"
-        ));
+        assert!(validate_push_args(&args).is_ok());
 
         let args = PushArgs::parse_from(["push", "-u", "origin", "main", "topic"]);
         assert!(matches!(
@@ -6025,7 +6911,9 @@ mod test {
             prune: false,
             push_option: Vec::new(),
             follow_tags: false,
-            signed: false,
+            signed: None,
+            no_signed: false,
+            receive_pack: None,
             porcelain: false,
             dry_run: false,
             all: false,
@@ -6131,24 +7019,101 @@ mod test {
     fn push_cert_nonce_resolution() {
         // Not signing: never resolves a nonce.
         assert_eq!(
-            resolve_push_cert_nonce(false, &["push-cert=abc".to_string()]).unwrap(),
-            None
+            resolve_push_cert_nonce(SignedPushMode::Disabled, &["push-cert=abc".to_string()])
+                .unwrap(),
+            (None, None)
         );
         // Signing + server nonce: extract it.
         assert_eq!(
-            resolve_push_cert_nonce(true, &["push-cert=abc123".to_string()]).unwrap(),
-            Some("abc123".to_string())
+            resolve_push_cert_nonce(SignedPushMode::True, &["push-cert=abc123".to_string()])
+                .unwrap(),
+            (Some("abc123".to_string()), None)
         );
         // Signing + bare push-cert: empty (stateless) nonce.
         assert_eq!(
-            resolve_push_cert_nonce(true, &["push-cert".to_string()]).unwrap(),
-            Some(String::new())
+            resolve_push_cert_nonce(SignedPushMode::True, &["push-cert".to_string()]).unwrap(),
+            (Some(String::new()), None)
         );
         // Signing + no support: refuse up-front.
         assert!(matches!(
-            resolve_push_cert_nonce(true, &["report-status".to_string()]),
+            resolve_push_cert_nonce(SignedPushMode::True, &["report-status".to_string()]),
             Err(PushError::PushSignUnsupported)
         ));
+        // IfAsked + server nonce: sign with server nonce.
+        assert_eq!(
+            resolve_push_cert_nonce(SignedPushMode::IfAsked, &["push-cert=xyz".to_string()])
+                .unwrap(),
+            (Some("xyz".to_string()), None)
+        );
+        // IfAsked + no support: warn and stay silent without failing.
+        let (nonce, warning) =
+            resolve_push_cert_nonce(SignedPushMode::IfAsked, &["report-status".to_string()])
+                .unwrap();
+        assert!(nonce.is_none());
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn signed_push_mode_parsing_matches_git() {
+        for raw in ["true", "1", "yes", "on", "TRUE", "Yes"] {
+            assert_eq!(parse_signed_push_mode(raw).unwrap(), SignedPushMode::True);
+        }
+        for raw in ["false", "0", "no", "off", "FALSE", "No"] {
+            assert_eq!(
+                parse_signed_push_mode(raw).unwrap(),
+                SignedPushMode::Disabled
+            );
+        }
+        for raw in ["if-asked", "IF-ASKED", "If-Asked"] {
+            assert_eq!(
+                parse_signed_push_mode(raw).unwrap(),
+                SignedPushMode::IfAsked
+            );
+        }
+        assert!(parse_signed_push_mode("bogus").is_err());
+
+        let bare = PushArgs::parse_from(["push", "--signed", "origin", "main"]);
+        assert_eq!(bare.signed.as_deref(), Some("true"));
+        assert!(!bare.no_signed);
+
+        let if_asked = PushArgs::parse_from(["push", "--signed=if-asked", "origin", "main"]);
+        assert_eq!(if_asked.signed.as_deref(), Some("if-asked"));
+
+        let disabled = PushArgs::parse_from(["push", "--signed", "--no-signed", "origin", "main"]);
+        assert!(disabled.no_signed);
+
+        let rp = PushArgs::parse_from(["push", "--receive-pack=/custom/rp", "origin", "main"]);
+        assert_eq!(rp.receive_pack.as_deref(), Some("/custom/rp"));
+        let exec = PushArgs::parse_from(["push", "--exec=/custom/rp", "origin", "main"]);
+        assert_eq!(exec.receive_pack.as_deref(), Some("/custom/rp"));
+    }
+
+    #[test]
+    fn expand_tag_shorthand_handles_pairs_and_trailing() {
+        assert_eq!(
+            expand_tag_shorthand(vec!["tag".to_string(), "v1.0".to_string()]).unwrap(),
+            vec!["refs/tags/v1.0".to_string()]
+        );
+        assert_eq!(
+            expand_tag_shorthand(vec![
+                "main".to_string(),
+                "tag".to_string(),
+                "v1.0".to_string(),
+                "tag".to_string(),
+                "v2.0".to_string()
+            ])
+            .unwrap(),
+            vec![
+                "main".to_string(),
+                "refs/tags/v1.0".to_string(),
+                "refs/tags/v2.0".to_string()
+            ]
+        );
+        // Trailing lone `tag` is preserved as an ordinary ref name.
+        assert_eq!(
+            expand_tag_shorthand(vec!["tag".to_string()]).unwrap(),
+            vec!["tag".to_string()]
+        );
     }
 
     #[test]
@@ -6213,7 +7178,8 @@ old1 new1 refs/heads/main\n"
             parsed,
             ParsedRefspec::Update {
                 src: "main".to_string(),
-                dst: "main".to_string()
+                dst: "main".to_string(),
+                force: false,
             }
         );
     }
@@ -6225,9 +7191,46 @@ old1 new1 refs/heads/main\n"
             parsed,
             ParsedRefspec::Update {
                 src: "local_branch".to_string(),
-                dst: "release".to_string()
+                dst: "release".to_string(),
+                force: false,
             }
         );
+    }
+
+    #[test]
+    fn test_parse_refspec_force_prefix() {
+        assert_eq!(
+            parse_refspec("+noff").unwrap(),
+            ParsedRefspec::Update {
+                src: "noff".to_string(),
+                dst: "noff".to_string(),
+                force: true,
+            }
+        );
+        assert_eq!(
+            parse_refspec("+local:remote").unwrap(),
+            ParsedRefspec::Update {
+                src: "local".to_string(),
+                dst: "remote".to_string(),
+                force: true,
+            }
+        );
+        assert_eq!(
+            parse_refspec("+refs/heads/*:refs/heads/*").unwrap(),
+            ParsedRefspec::Wildcard {
+                src: "refs/heads/*".to_string(),
+                dst: "refs/heads/*".to_string(),
+                force: true,
+            }
+        );
+        assert_eq!(
+            parse_refspec("+:gone").unwrap(),
+            ParsedRefspec::Delete {
+                dst: "gone".to_string(),
+            }
+        );
+        assert!(parse_refspec("+").is_err());
+        assert!(parse_refspec("+^main").is_err());
     }
 
     #[test]
@@ -6268,8 +7271,17 @@ old1 new1 refs/heads/main\n"
 
     #[test]
     fn test_normalize_destination_ref_accepts_private_refs_namespace() {
+        let local_ref = ResolvedLocalRef {
+            full_ref: "refs/heads/main".to_string(),
+            oid: ObjectHash::from_hex_for_kind(
+                HashKind::Sha1,
+                &ObjectHash::zero_str(HashKind::Sha1),
+            )
+            .unwrap(),
+            kind: LocalRefKind::Branch,
+        };
         let remote_ref =
-            normalize_destination_ref("refs/libra/traces", LocalRefKind::Branch).unwrap();
+            normalize_destination_ref_for_source("main", "refs/libra/traces", &local_ref).unwrap();
         assert_eq!(remote_ref, "refs/libra/traces");
     }
 
@@ -6678,5 +7690,194 @@ mod tests {
         .into();
         assert_eq!(url_err.exit_code(), 129);
         assert!(url_err.message().contains("invalid remote URL"));
+    }
+
+    #[test]
+    fn parse_signed_push_mode_rejects_invalid_and_empty_config_values() {
+        for raw in ["true", "TRUE", "1", "yes", "on", "  yes "] {
+            assert_eq!(
+                parse_signed_push_mode_with_context(raw, Some("push.gpgSign")).expect("valid true"),
+                SignedPushMode::True
+            );
+        }
+        for raw in ["false", "FALSE", "0", "no", "off", " no "] {
+            assert_eq!(
+                parse_signed_push_mode_with_context(raw, Some("push.gpgSign"))
+                    .expect("valid false"),
+                SignedPushMode::Disabled
+            );
+        }
+        for raw in ["if-asked", "IF-ASKED", " if-asked "] {
+            assert_eq!(
+                parse_signed_push_mode_with_context(raw, Some("push.gpgSign"))
+                    .expect("valid if-asked"),
+                SignedPushMode::IfAsked
+            );
+        }
+        for bad in ["", "   ", "bogus", "maybe", "2"] {
+            let cfg_err = parse_signed_push_mode_with_context(bad, Some("push.gpgSign"))
+                .expect_err("invalid push.gpgSign value must fail closed");
+            assert!(
+                matches!(cfg_err, PushError::InvalidArguments(ref msg) if msg.contains("push.gpgSign")),
+                "expected InvalidArguments mentioning push.gpgSign for '{bad}', got: {cfg_err:?}"
+            );
+            let cli_err = parse_signed_push_mode(bad)
+                .expect_err("invalid --signed argument must fail closed");
+            assert!(
+                matches!(cli_err, PushError::InvalidArguments(ref msg) if msg.contains("bad signed argument")),
+                "expected bad signed argument for '{bad}', got: {cli_err:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn resolve_signed_push_mode_sqlite_fails_closed_on_invalid_or_corrupt_config() {
+        use sea_orm::ConnectionTrait;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dot_libra = tmp.path().join(".libra");
+        std::fs::create_dir_all(&dot_libra).expect("mkdir .libra");
+        let db_path = dot_libra.join("libra.db");
+        let db = crate::internal::db::create_database(db_path.to_str().expect("utf8 db path"))
+            .await
+            .expect("create sqlite db");
+
+        let default_args = PushArgs::parse_from(["push", "origin", "main"]);
+        let target = crate::internal::config::LocalIdentityTarget::ExplicitDb(&db_path);
+
+        // 1. Lowercase `push.gpgsign=true` is honored case-insensitively.
+        ConfigKv::set_with_conn(&db, "push.gpgsign", "true", false)
+            .await
+            .expect("set push.gpgsign=true");
+        assert_eq!(
+            resolve_signed_push_mode_for_target(&default_args, target)
+                .await
+                .expect("push.gpgsign=true"),
+            SignedPushMode::True
+        );
+
+        // `--no-signed` explicitly overrides configured `push.gpgSign`.
+        let no_signed_args = PushArgs::parse_from(["push", "--no-signed", "origin", "main"]);
+        assert_eq!(
+            resolve_signed_push_mode_for_target(&no_signed_args, target)
+                .await
+                .expect("--no-signed override"),
+            SignedPushMode::Disabled
+        );
+
+        // 2. Invalid and empty `push.gpgSign` values fail closed (not treated as false).
+        for bad in ["bogus", "", "   "] {
+            ConfigKv::set_with_conn(&db, "push.gpgsign", bad, false)
+                .await
+                .expect("set invalid push.gpgsign");
+            let err = resolve_signed_push_mode_for_target(&default_args, target)
+                .await
+                .expect_err("invalid push.gpgSign must fail closed");
+            assert!(
+                matches!(err, PushError::InvalidArguments(ref msg) if msg.contains("push.gpgSign")),
+                "expected InvalidArguments for '{bad}', got: {err:?}"
+            );
+        }
+
+        // 3. Encrypted `push.gpgSign` without a decryptable vault fails closed (not Disabled).
+        ConfigKv::set_with_conn(&db, "push.gpgsign", "not-valid-ciphertext", true)
+            .await
+            .expect("set encrypted push.gpgsign");
+        let enc_err = resolve_signed_push_mode_for_target(&default_args, target)
+            .await
+            .expect_err("undecryptable push.gpgSign must fail closed");
+        assert!(
+            matches!(enc_err, PushError::RepoState(ref msg) if msg.contains("push.gpgSign")),
+            "expected RepoState mentioning push.gpgSign, got: {enc_err:?}"
+        );
+
+        // 4. Broken `config_kv` schema fails closed on SQL query error.
+        db.execute_unprepared("DROP TABLE config_kv")
+            .await
+            .expect("drop config_kv");
+        db.execute_unprepared("CREATE TABLE config_kv (broken INTEGER)")
+            .await
+            .expect("create broken config_kv");
+        drop(db);
+        crate::internal::db::reset_db_conn_instance_for_path(&db_path).await;
+
+        let schema_err = resolve_signed_push_mode_for_target(&default_args, target)
+            .await
+            .expect_err("broken config_kv schema must fail closed");
+        assert!(
+            matches!(schema_err, PushError::RepoState(ref msg) if msg.contains("push.gpgSign")),
+            "expected RepoState mentioning push.gpgSign, got: {schema_err:?}"
+        );
+
+        // 5. Corrupt non-SQLite database file fails closed.
+        crate::internal::db::reset_db_conn_instance_for_path(&db_path).await;
+        std::fs::write(&db_path, b"corrupt-sqlite-database-bytes").expect("corrupt libra.db");
+        let corrupt_err = resolve_signed_push_mode_for_target(&default_args, target)
+            .await
+            .expect_err("corrupt sqlite db must fail closed");
+        assert!(
+            matches!(corrupt_err, PushError::RepoState(ref msg) if msg.contains("push.gpgSign")),
+            "expected RepoState mentioning push.gpgSign, got: {corrupt_err:?}"
+        );
+        crate::internal::db::reset_db_conn_instance_for_path(&db_path).await;
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn resolve_signed_push_mode_redb_fails_closed_on_invalid_or_corrupt_config() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dot_libra = tmp.path().join(".libra");
+        std::fs::create_dir_all(dot_libra.join("objects")).expect("mkdir objects");
+        let paths = crate::storage::runtime::init_redb_repository_storage(&dot_libra)
+            .await
+            .expect("init redb storage");
+        let db_path = dot_libra.join("libra.db");
+        let default_args = PushArgs::parse_from(["push", "origin", "main"]);
+        let target = crate::internal::config::LocalIdentityTarget::ExplicitDb(&db_path);
+
+        // 1. Lowercase `push.gpgsign=if-asked` is honored on Redb.
+        let cs = crate::storage::runtime::open_repo_config_store_read_write(&dot_libra)
+            .await
+            .expect("open redb config store");
+        ConfigKv::set_with_store(&*cs, "push.gpgsign", "if-asked", false)
+            .await
+            .expect("set push.gpgsign=if-asked");
+        drop(cs);
+        assert_eq!(
+            resolve_signed_push_mode_for_target(&default_args, target)
+                .await
+                .expect("push.gpgsign=if-asked on redb"),
+            SignedPushMode::IfAsked
+        );
+
+        // 2. Invalid and empty `push.gpgSign` values fail closed on Redb.
+        for bad in ["bogus", "", "   "] {
+            let cs = crate::storage::runtime::open_repo_config_store_read_write(&dot_libra)
+                .await
+                .expect("open redb config store");
+            ConfigKv::set_with_store(&*cs, "push.gpgSign", bad, false)
+                .await
+                .expect("set invalid push.gpgSign");
+            drop(cs);
+            let err = resolve_signed_push_mode_for_target(&default_args, target)
+                .await
+                .expect_err("invalid push.gpgSign must fail closed on redb");
+            assert!(
+                matches!(err, PushError::InvalidArguments(ref msg) if msg.contains("push.gpgSign")),
+                "expected InvalidArguments for '{bad}', got: {err:?}"
+            );
+        }
+
+        // 3. Corrupt redb config store fails closed instead of defaulting to unsigned push.
+        std::fs::write(&paths.git_db_path, b"corrupt-redb-database-bytes")
+            .expect("corrupt redb file");
+        let corrupt_err = resolve_signed_push_mode_for_target(&default_args, target)
+            .await
+            .expect_err("corrupt redb config store must fail closed");
+        assert!(
+            matches!(corrupt_err, PushError::RepoState(ref msg) if msg.contains("push.gpgSign")),
+            "expected RepoState mentioning push.gpgSign, got: {corrupt_err:?}"
+        );
     }
 }

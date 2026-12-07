@@ -213,3 +213,7 @@ unified diff
 当 `core.objectformat` 为 `blake3` 时，`--base` 的 prerequisite-patch-id 使用 BLAKE3 摘要（64 位十六进制），而不是 SHA-1 仓所用的 Git stable patch-id 组合器。
 
 format-patch signoff identity failures exit LBR-CLI-003.
+## Wave AE 补充说明（`DFP-25`、`DFP-28`）
+
+- 新增 `--description-file <path>` 用于从文件合成封面信正文（`TC-1504`；`DFP-25`）。
+- 补丁块头接入按驱动配置的 `diff.<driver>.xfuncname` 与 `diff.<driver>.funcname` 规则（`DFP-28`）。

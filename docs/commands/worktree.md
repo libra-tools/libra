@@ -94,6 +94,8 @@ libra worktree add overlay --fuse
 libra worktree umount /repo/.libra/worktree/fuse/overlay/workspace
 ```
 
+For large Rust workloads, redirect Cargo output to a per-worktree host directory (`CARGO_BUILD_BUILD_DIR` + `CARGO_TARGET_DIR`) and optionally pair FUSE worktrees with an external compiler cache; see [Building Rust Projects in FUSE Worktrees](#building-rust-projects-in-fuse-worktrees) and [`docs/development/fuse-worktree-cache-stance.md`](../development/fuse-worktree-cache-stance.md).
+
 ### Subcommand: `list`
 
 List all registered worktrees and their state. `--porcelain` emits a stable,
@@ -768,3 +770,22 @@ A build that supports managed worktrees records the `2026101902` worktree-layout
 Unflagged path-shaped `libra worktree add ../other-wt [target]` (first positional arguments containing `/` or `\`, or `.`/`..`) is accepted by default: Libra derives the registered worktree name from the final path component, places the worktree at that destination, and checks out `[target]`. Bare single-component names (`libra worktree add my-wt [target]`) remain on the managed default `.libra/worktree/linked/<NAME>`.
 
 `--git-compat` remains supported for backward compatibility (for example, routing bare single-component paths such as `libra worktree add --git-compat other-wt other` to `./other-wt`). Combining a path-shaped destination or `--git-compat` with `--path` (`LBR-CLI-002`), supplying an invalid/un-derivable path (`../`, `..`, `.`, `/`) or invalid derived name (`LBR-CLI-003`), or combining `--git-compat` with `--fuse` fails closed before opening the repository database, running schema migrations, creating `worktrees.lock`, or mounting FUSE, exiting with status `129`.
+
+## Building Rust Projects in FUSE Worktrees
+
+Following the first-party `N = 8` A/B/C benchmark and technical audit recorded in [`docs/development/fuse-worktree-cache-stance.md`](../development/fuse-worktree-cache-stance.md) (`BAT-03` / `#1069`, **`NO-GO`** verdict), Libra does **not** implement an in-tree Rust build-artifact cache layer, bind-mount shim, or default `RUSTC_WRAPPER` (and `libra cache` remains strictly an S3/R2 large-object LRU cache).
+
+When compiling Rust workspaces inside opt-in FUSE worktrees (`worktree-fuse` builds), avoid writing Cargo build artifacts into the FUSE `upper/` overlay by pointing each worktree to a private host-filesystem build and target directory (stable since Cargo `1.91`):
+
+```bash
+export CARGO_BUILD_BUILD_DIR="$HOME/.cache/cargo-worktrees/my-wt/build"
+export CARGO_TARGET_DIR="$HOME/.cache/cargo-worktrees/my-wt/target"
+cargo test
+```
+
+- **Zero FUSE `upper/target` bloat:** Redirecting `CARGO_BUILD_BUILD_DIR` and `CARGO_TARGET_DIR` onto the host filesystem eliminates 100% of Cargo build output from the FUSE `upper/` layer and avoids userspace FUSE I/O overhead (`+26.18%` cold / `+27.90%` warm p95 build-test improvement at `N = 8` live FUSE worktrees).
+- **Per-worktree isolation:** Give each concurrent worktree its own private host directory to avoid coarse target-dir lock contention on stable Cargo and ensure `cargo clean` in one worktree never disturbs another.
+- **External compiler caches:** For large multi-worktree Rust workloads, pair FUSE worktrees with an external compiler cache (`sccache`, `kache`, or equivalent) via `RUSTC_WRAPPER` of your choice; Libra leaves `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` untouched.
+- **Hardcoded `./target` scripts:** Shell scripts or tools that hardcode `./target/...` instead of honoring `CARGO_TARGET_DIR` bypass environment redirection and continue writing through the FUSE overlay unless updated to read `CARGO_TARGET_DIR`.
+
+For the full A/B/C measurements, Cargo/FUSE capability matrix, guardrails, and decision tree, see [`docs/development/fuse-worktree-cache-stance.md`](../development/fuse-worktree-cache-stance.md).

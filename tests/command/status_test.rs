@@ -5143,7 +5143,7 @@ fn verbose_staged_and_unstaged_diff() {
     let verbose = run_libra_command(&["status", "-v"], p);
     assert_cli_success(&verbose, "status -v");
     let stdout = String::from_utf8_lossy(&verbose.stdout);
-    assert!(stdout.contains("diff --git c/a.txt i/a.txt"), "{stdout}");
+    assert!(stdout.contains("diff --git a/a.txt b/a.txt"), "{stdout}");
     assert!(stdout.contains("+staged-line"), "{stdout}");
     assert!(!stdout.contains("+unstaged-line"), "{stdout}");
     let long = run_libra_command(&["status", "--verbose"], p);
@@ -5153,6 +5153,7 @@ fn verbose_staged_and_unstaged_diff() {
     assert_cli_success(&vv, "status -vv");
     let stdout = String::from_utf8_lossy(&vv.stdout);
     assert!(stdout.contains("Changes to be committed:"), "{stdout}");
+    assert!(stdout.contains("diff --git c/a.txt i/a.txt"), "{stdout}");
     assert!(
         stdout.contains("Changes not staged for commit:"),
         "{stdout}"
@@ -6536,5 +6537,139 @@ fn status_reports_deleted_for_nested_gitlink_under_symlink_parent() {
     assert!(
         deleted.iter().any(|v| v.as_str() == Some("a/sub")),
         "status --json must report a/sub in unstaged.deleted: {parsed}"
+    );
+}
+
+/// GIC-11 / GII-10 (#834): `status -v` / `--verbose` / `-vv` diff sections
+/// match Git byte-for-byte (including trailing newlines, separator line, and
+/// empty clean-repo omission) while keeping HEAD, `.libra/index`, and the
+/// working tree strictly read-only.
+#[test]
+fn issue_834_status_verbose_git_parity_and_readonly() {
+    let libra_repo = tempfile::tempdir().expect("libra tempdir");
+    let git_repo = tempfile::tempdir().expect("git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    assert_cli_success(&run_libra_command(&["init", "."], lp), "libra init");
+    configure_identity_via_cli(lp);
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(gp)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", gp)
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "user.name", "Test User"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+
+    fs::write(lp.join("a.txt"), "a\n").expect("write libra a.txt");
+    fs::write(gp.join("a.txt"), "a\n").expect("write git a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "libra add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
+        "libra commit",
+    );
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    // Clean repo: `status -v` matches plain `status` (no trailing blank line).
+    let clean_plain = run_libra_command(&["status"], lp);
+    let clean_v = run_libra_command(&["status", "-v"], lp);
+    assert_cli_success(&clean_plain, "clean status");
+    assert_cli_success(&clean_v, "clean status -v");
+    assert_eq!(clean_v.stdout, clean_plain.stdout);
+
+    // Stage one edit and leave a second edit unstaged.
+    fs::write(lp.join("a.txt"), "a\nstaged-line\n").expect("stage libra");
+    fs::write(gp.join("a.txt"), "a\nstaged-line\n").expect("stage git");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "stage libra");
+    run_git(&["add", "a.txt"]);
+    fs::write(lp.join("a.txt"), "a\nstaged-line\nunstaged-line\n").expect("unstaged libra");
+    fs::write(gp.join("a.txt"), "a\nstaged-line\nunstaged-line\n").expect("unstaged git");
+
+    let head_before = (
+        run_libra_command(&["symbolic-ref", "HEAD"], lp).stdout,
+        run_libra_command(&["rev-parse", "HEAD"], lp).stdout,
+    );
+    let index_before = fs::read(lp.join(".libra/index")).expect("read index");
+    let worktree_before = fs::read(lp.join("a.txt")).expect("read a.txt");
+
+    let l_plain = run_libra_command(&["status"], lp);
+    let l_v = run_libra_command(&["status", "-v"], lp);
+    let l_long = run_libra_command(&["status", "--verbose"], lp);
+    let l_vv = run_libra_command(&["status", "-vv"], lp);
+    let g_v = run_git(&["status", "-v"]);
+    let g_vv = run_git(&["status", "-vv"]);
+    assert_cli_success(&l_plain, "libra status");
+    assert_cli_success(&l_v, "libra status -v");
+    assert_cli_success(&l_long, "libra status --verbose");
+    assert_cli_success(&l_vv, "libra status -vv");
+
+    // AC4: `--verbose` matches `-v` byte-for-byte.
+    assert_eq!(l_long.stdout, l_v.stdout);
+
+    // AC1 & AC2: `-v` diff section matches Git byte-for-byte and excludes unstaged changes.
+    let l_v_str = String::from_utf8_lossy(&l_v.stdout);
+    let g_v_str = String::from_utf8_lossy(&g_v.stdout);
+    let l_v_diff = l_v_str
+        .find("diff --git ")
+        .map(|i| &l_v_str[i..])
+        .expect("libra -v diff");
+    let g_v_diff = g_v_str
+        .find("diff --git ")
+        .map(|i| &g_v_str[i..])
+        .expect("git -v diff");
+    assert_eq!(
+        l_v_diff, g_v_diff,
+        "GII-10 AC1 -v diff section must match Git"
+    );
+    assert!(!l_v_str.contains("+unstaged-line"), "GII-10 AC2");
+
+    // AC3: `-vv` diff section matches Git byte-for-byte (with proper newline before `---`).
+    let l_vv_str = String::from_utf8_lossy(&l_vv.stdout);
+    let g_vv_str = String::from_utf8_lossy(&g_vv.stdout);
+    let l_plain_str = String::from_utf8_lossy(&l_plain.stdout);
+    assert!(
+        l_vv_str.starts_with(l_plain_str.as_ref()),
+        "libra -vv must start with plain status output"
+    );
+    let l_vv_tail = l_vv_str[l_plain_str.len()..].trim_start_matches('\n');
+    let g_vv_start = g_vv_str
+        .rfind("Changes to be committed:\ndiff --git ")
+        .expect("git -vv staged diff header");
+    assert_eq!(
+        l_vv_tail,
+        &g_vv_str[g_vv_start..],
+        "GII-10 AC3 -vv diff section must match Git byte-for-byte"
+    );
+
+    // AC5, AC6, AC7: HEAD, index, and worktree remain byte-identical.
+    let head_after = (
+        run_libra_command(&["symbolic-ref", "HEAD"], lp).stdout,
+        run_libra_command(&["rev-parse", "HEAD"], lp).stdout,
+    );
+    assert_eq!(head_after, head_before, "GII-10 AC5 HEAD unchanged");
+    assert_eq!(
+        fs::read(lp.join(".libra/index")).expect("read index after"),
+        index_before,
+        "GII-10 AC6 index unchanged"
+    );
+    assert_eq!(
+        fs::read(lp.join("a.txt")).expect("read a.txt after"),
+        worktree_before,
+        "GII-10 AC7 worktree unchanged"
     );
 }

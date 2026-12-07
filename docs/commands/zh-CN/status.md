@@ -524,3 +524,6 @@ Git 的 porcelain v1 不包含 upstream tracking 信息；porcelain v2 会添加
 已跟踪路径的任一前导分量为符号链接时，该路径按工作区已删除处理，绝不沿链接遍历；因此循环链接或指向仓库外的链接不会令 `status` 失败或被误判为未变更。
 
 `-v`/`--verbose` 在长格式后追加已暂存（HEAD↔index）unified diff；`-vv` 再追加未暂存（index↔worktree）diff，使用 Git 的 `c/`、`i/`、`w/` 前缀。
+## Wave AE 补充说明（`GIC-11`）
+
+- 对齐 `-v`（已暂存 `c/`/`i/` 差异）与 `-vv`（已暂存 `c/`/`i/` + 未暂存 `i/`/`w/` 差异）前缀与格式，完成 `GII-10` 验收闭环（`#834`）。

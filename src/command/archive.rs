@@ -27,7 +27,10 @@ use git_internal::{
 
 use self::{
     argv::{ArchiveArgvProjection, ArchiveOrderedEvent, os_str_bytes, os_string_from_bytes},
-    config::{ensure_remote_target_reachable, list_archive_formats},
+    config::{
+        TarFilterSpec, configured_tar_filters, ensure_remote_target_reachable,
+        list_archive_formats, resolve_remote_url_from_config,
+    },
 };
 use crate::{
     command::load_object,
@@ -37,7 +40,7 @@ use crate::{
         error::{CliError, CliResult, StableErrorCode},
         output::OutputConfig,
         pathspec::PathspecSet,
-        tree_attributes::{self, ExportIgnoreMatcher, TreeAttributeSource},
+        tree_attributes::{self, TreeAttributeMatcher, TreeAttributeSource},
         util::{self, CommitBaseError},
     },
 };
@@ -121,6 +124,14 @@ impl ArchiveFormat {
     }
 }
 
+/// Resolved archive format: either a built-in format or a configured custom
+/// `tar.<name>.command` filter (`DEFER-AR-11`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedFormat {
+    Builtin(ArchiveFormat),
+    CustomTarFilter { name: String, command: String },
+}
+
 /// Create an archive of files from a named tree.
 #[derive(Parser, Debug)]
 #[command(after_help = ARCHIVE_EXAMPLES)]
@@ -177,13 +188,12 @@ pub struct ArchiveArgs {
     #[arg(long = "worktree-attributes")]
     pub worktree_attributes: bool,
 
-    /// Archive from a remote repository. Currently only the current repository
-    /// remote `.` is supported; other values fail closed with
-    /// `LBR-UNSUPPORTED-001`.
+    /// Archive from a remote repository (`.`, a local path, a configured remote
+    /// name, or an SSH endpoint speaking Git's `upload-archive` protocol).
     #[arg(long = "remote", value_name = "REPO")]
     pub remote: Option<String>,
 
-    /// Unsupported Git remote-archive command (stable diagnostic).
+    /// Path to the remote `upload-archive` command used with `--remote`.
     #[arg(long = "exec", value_name = "CMD")]
     pub exec: Option<String>,
 
@@ -267,6 +277,7 @@ impl ArchiveTargetOrigin {
 /// Resolved target tree together with its provenance and reachability object.
 struct ResolvedArchiveTarget {
     tree: Tree,
+    commit: Option<Commit>,
     origin: ArchiveTargetOrigin,
     reachability_oid: ObjectHash,
     reachability_type: ObjectType,
@@ -957,29 +968,346 @@ fn collect_tree_attribute_sources(
 
 /// Check whether a leaf entry or any of its ancestor directories is excluded by
 /// `export-ignore`.
-fn is_entry_export_ignored(path: &Path, matcher: &ExportIgnoreMatcher) -> bool {
+/// Check whether a leaf entry or any of its ancestor directories is excluded by
+/// `export-ignore` in a layered [`TreeAttributeMatcher`].
+fn is_entry_export_ignored_by_tree_matcher(path: &Path, matcher: &TreeAttributeMatcher) -> bool {
     if let Some(parent) = path.parent() {
         let mut current = PathBuf::new();
         for component in parent.components() {
             if let Component::Normal(seg) = component {
                 current.push(seg);
-                if matcher.is_ignored(&current) {
+                if matcher.is_export_ignored(&current) {
                     return true;
                 }
             }
         }
     }
-    matcher.is_ignored(path)
+    matcher.is_export_ignored(path)
 }
 
-fn filter_export_ignored_entries(
+fn filter_export_ignored_entries_by_tree_matcher(
     entries: Vec<ArchiveEntry>,
-    matcher: &ExportIgnoreMatcher,
+    matcher: &TreeAttributeMatcher,
 ) -> Vec<ArchiveEntry> {
     entries
         .into_iter()
-        .filter(|entry| !is_entry_export_ignored(&entry.path, matcher))
+        .filter(|entry| !is_entry_export_ignored_by_tree_matcher(&entry.path, matcher))
         .collect()
+}
+
+/// Read an optional external attribute file (global `core.attributesFile`/XDG
+/// or `<git-dir>/info/attributes`) safely without blocking on FIFOs.
+fn read_optional_regular_attributes_file(path: &Path) -> Option<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_ATTRIBUTES_FILE_BYTES {
+        return None;
+    }
+    let initial_cap = meta.len().min(64 * 1024) as usize;
+    read_reader_bounded(file, MAX_ATTRIBUTES_FILE_BYTES, initial_cap)
+        .ok()
+        .and_then(Result::ok)
+}
+
+/// Build the full layered [`TreeAttributeMatcher`] for an archive operation,
+/// combining global attributes (`core.attributesFile` / XDG), tree or worktree
+/// `.gitattributes` / `.libra_attributes`, and `<git-dir>/info/attributes`
+/// (supporting bare repositories invoked via `--git-dir` with no worktree).
+fn load_archive_attribute_matcher(
+    worktree_attributes: bool,
+    raw_leaves: &[ArchiveEntry],
+) -> CliResult<TreeAttributeMatcher> {
+    let tree_sources = if worktree_attributes {
+        collect_worktree_attribute_sources()?
+    } else {
+        collect_tree_attribute_sources(raw_leaves)?
+    };
+
+    let base_dir = util::try_working_dir()
+        .or_else(|_| util::try_get_storage_path(None))
+        .ok();
+    let global_path = base_dir
+        .as_deref()
+        .and_then(|dir| util::optional_cascaded_config_path("core.attributesFile", dir))
+        .or_else(|| util::xdg_config_home("attributes"));
+    let global_contents = global_path
+        .as_deref()
+        .and_then(read_optional_regular_attributes_file);
+
+    // Collect `<git-dir>/info/attributes` (checking both storage path and common
+    // storage for bare repos & linked worktrees, deduplicated).
+    let mut info_candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(common) = crate::utils::worktree_layout::current_common_storage() {
+        info_candidates.push(common.join("info").join("attributes"));
+    }
+    if let Ok(storage) = util::try_get_storage_path(None) {
+        let candidate = storage.join("info").join("attributes");
+        if !info_candidates.contains(&candidate) {
+            info_candidates.push(candidate);
+        }
+    }
+    let mut info_buf = Vec::new();
+    for candidate in info_candidates {
+        if let Some(bytes) = read_optional_regular_attributes_file(&candidate) {
+            if !info_buf.is_empty() && !info_buf.ends_with(b"\n") {
+                info_buf.push(b'\n');
+            }
+            info_buf.extend_from_slice(&bytes);
+        }
+    }
+    let info_contents = (!info_buf.is_empty()).then_some(info_buf);
+
+    Ok(TreeAttributeMatcher::from_sources_with_layers(
+        &tree_sources,
+        global_contents.as_deref(),
+        info_contents.as_deref(),
+    ))
+}
+
+/// Format a commit timestamp + timezone string (`+0000`) into strict ISO-8601
+/// (`YYYY-MM-DDTHH:MM:SS±HH:MM`) or `YYYY-MM-DD` (`short_date = true`).
+fn format_commit_timestamp(timestamp: i64, tz_raw: &str, short_date: bool) -> String {
+    use chrono::{DateTime, FixedOffset, Utc};
+
+    let parse_offset = |tz: &str| -> Option<FixedOffset> {
+        let tz = tz.trim();
+        let bytes = tz.as_bytes();
+        if bytes.len() != 5 || (bytes[0] != b'+' && bytes[0] != b'-') {
+            return None;
+        }
+        let hours: i32 = tz[1..3].parse().ok()?;
+        let mins: i32 = tz[3..5].parse().ok()?;
+        let secs = hours * 3600 + mins * 60;
+        if bytes[0] == b'+' {
+            FixedOffset::east_opt(secs)
+        } else {
+            FixedOffset::west_opt(secs)
+        }
+    };
+
+    let Some(utc) = DateTime::<Utc>::from_timestamp(timestamp, 0) else {
+        return timestamp.to_string();
+    };
+    if let Some(offset) = parse_offset(tz_raw) {
+        let local = utc.with_timezone(&offset);
+        if short_date {
+            local.format("%Y-%m-%d").to_string()
+        } else {
+            local.format("%Y-%m-%dT%H:%M:%S%:z").to_string()
+        }
+    } else if short_date {
+        utc.format("%Y-%m-%d").to_string()
+    } else {
+        utc.format("%Y-%m-%dT%H:%M:%S+00:00").to_string()
+    }
+}
+
+/// Expand a Git pretty-format snippet inside `export-subst` (`$Format:...$`).
+fn expand_commit_format_placeholders(fmt: &str, commit_id: &ObjectHash, commit: &Commit) -> String {
+    let full_oid = commit_id.to_string();
+    let short_oid = &full_oid[..7.min(full_oid.len())];
+    let tree_oid = commit.tree_id.to_string();
+    let short_tree = &tree_oid[..7.min(tree_oid.len())];
+    let (parsed_msg, _) = crate::common_utils::parse_commit_msg(&commit.message);
+    let raw_msg = parsed_msg.strip_prefix('\n').unwrap_or(parsed_msg);
+    let mut lines_iter = raw_msg.lines();
+    let subject = lines_iter.next().unwrap_or("");
+    let body = raw_msg
+        .split_once("\n\n")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+
+    let bytes = fmt.as_bytes();
+    let mut out = String::with_capacity(fmt.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' || i + 1 >= bytes.len() {
+            let ch = fmt[i..].chars().next().unwrap_or('%');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        match bytes[i + 1] {
+            b'%' => {
+                out.push('%');
+                i += 2;
+            }
+            b'H' => {
+                out.push_str(&full_oid);
+                i += 2;
+            }
+            b'h' => {
+                out.push_str(short_oid);
+                i += 2;
+            }
+            b'T' => {
+                out.push_str(&tree_oid);
+                i += 2;
+            }
+            b't' => {
+                out.push_str(short_tree);
+                i += 2;
+            }
+            b'P' => {
+                let parents: Vec<String> = commit
+                    .parent_commit_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                out.push_str(&parents.join(" "));
+                i += 2;
+            }
+            b'p' => {
+                let parents: Vec<String> = commit
+                    .parent_commit_ids
+                    .iter()
+                    .map(|p| {
+                        let s = p.to_string();
+                        s[..7.min(s.len())].to_string()
+                    })
+                    .collect();
+                out.push_str(&parents.join(" "));
+                i += 2;
+            }
+            b's' => {
+                out.push_str(subject);
+                i += 2;
+            }
+            b'b' => {
+                out.push_str(body);
+                i += 2;
+            }
+            b'B' => {
+                out.push_str(raw_msg);
+                i += 2;
+            }
+            b'n' => {
+                out.push('\n');
+                i += 2;
+            }
+            b'a' if i + 2 < bytes.len() => match bytes[i + 2] {
+                b'n' => {
+                    out.push_str(commit.author.name.trim());
+                    i += 3;
+                }
+                b'e' => {
+                    out.push_str(commit.author.email.trim());
+                    i += 3;
+                }
+                b't' => {
+                    out.push_str(&commit.author.timestamp.to_string());
+                    i += 3;
+                }
+                b's' => {
+                    out.push_str(&format_commit_timestamp(
+                        commit.author.timestamp as i64,
+                        &commit.author.timezone,
+                        true,
+                    ));
+                    i += 3;
+                }
+                b'I' | b'i' | b'd' => {
+                    out.push_str(&format_commit_timestamp(
+                        commit.author.timestamp as i64,
+                        &commit.author.timezone,
+                        false,
+                    ));
+                    i += 3;
+                }
+                _ => {
+                    out.push('%');
+                    i += 1;
+                }
+            },
+            b'c' if i + 2 < bytes.len() => match bytes[i + 2] {
+                b'n' => {
+                    out.push_str(commit.committer.name.trim());
+                    i += 3;
+                }
+                b'e' => {
+                    out.push_str(commit.committer.email.trim());
+                    i += 3;
+                }
+                b't' => {
+                    out.push_str(&commit.committer.timestamp.to_string());
+                    i += 3;
+                }
+                b's' => {
+                    out.push_str(&format_commit_timestamp(
+                        commit.committer.timestamp as i64,
+                        &commit.committer.timezone,
+                        true,
+                    ));
+                    i += 3;
+                }
+                b'I' | b'i' | b'd' => {
+                    out.push_str(&format_commit_timestamp(
+                        commit.committer.timestamp as i64,
+                        &commit.committer.timezone,
+                        false,
+                    ));
+                    i += 3;
+                }
+                _ => {
+                    out.push('%');
+                    i += 1;
+                }
+            },
+            b'x' if i + 3 < bytes.len() => {
+                if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 2..i + 4])
+                    && let Ok(byte) = u8::from_str_radix(hex_str, 16)
+                {
+                    out.push(byte as char);
+                    i += 4;
+                } else {
+                    out.push('%');
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push('%');
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Apply Git's `export-subst` `$Format:...$` placeholder substitution on `input`
+/// for commit-origin regular blobs (`DEFER-AR-02`).
+fn apply_export_subst(input: &[u8], commit_id: &ObjectHash, commit: &Commit) -> Vec<u8> {
+    const PREFIX: &[u8] = b"$Format:";
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i..].starts_with(PREFIX) {
+            let start = i + PREFIX.len();
+            let mut end = start;
+            while end < input.len() && input[end] != b'$' && input[end] != b'\n' && input[end] != 0
+            {
+                end += 1;
+            }
+            if end < input.len()
+                && input[end] == b'$'
+                && let Ok(fmt) = std::str::from_utf8(&input[start..end])
+            {
+                let expanded = expand_commit_format_placeholders(fmt, commit_id, commit);
+                out.extend_from_slice(expanded.as_bytes());
+                i = end + 1;
+                continue;
+            }
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
 }
 
 /// Map a working-tree file's metadata to the archive header mode: executable
@@ -1095,6 +1423,33 @@ fn collect_extra_entries_with_budget(
     Ok(extra_entries)
 }
 
+/// Strip leading Git pathspec magic syntax (`:(...)`, `:/`, `:!`, `:^`) so
+/// lexical path safety checks inspect only the pathspec body.
+fn strip_pathspec_magic_prefix(pathspec: &str) -> &str {
+    let Some(rest) = pathspec.strip_prefix(':') else {
+        return pathspec;
+    };
+    if let Some(after) = rest
+        .strip_prefix('/')
+        .or_else(|| rest.strip_prefix('!'))
+        .or_else(|| rest.strip_prefix('^'))
+    {
+        return after;
+    }
+    if let Some(long) = rest.strip_prefix('(') {
+        let bytes = long.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b')' => return &long[i + 1..],
+                _ => i += 1,
+            }
+        }
+    }
+    pathspec
+}
+
 fn validate_pathspec(pathspec: &str) -> Result<PathBuf, CliError> {
     if pathspec.is_empty() {
         return Err(
@@ -1109,9 +1464,10 @@ fn validate_pathspec(pathspec: &str) -> Result<PathBuf, CliError> {
         );
     }
 
-    let path = Path::new(pathspec);
-    if path.is_absolute()
-        || path.components().any(|component| {
+    let body = strip_pathspec_magic_prefix(pathspec);
+    let body_path = Path::new(body);
+    if body_path.is_absolute()
+        || body_path.components().any(|component| {
             matches!(
                 component,
                 Component::ParentDir | Component::RootDir | Component::Prefix(_)
@@ -1124,7 +1480,7 @@ fn validate_pathspec(pathspec: &str) -> Result<PathBuf, CliError> {
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
-    Ok(path.to_path_buf())
+    Ok(Path::new(pathspec).to_path_buf())
 }
 
 /// Convert raw `OsString` pathspecs to validated UTF-8 pathspecs. Per
@@ -1145,10 +1501,21 @@ fn decode_utf8_pathspecs(raw_paths: &[OsString]) -> Result<Vec<String>, CliError
     Ok(decoded)
 }
 
+#[cfg(test)]
 fn filter_entries_by_pathspecs_with_dirs(
     entries: Vec<ArchiveEntry>,
     tree_dirs: &[PathBuf],
     pathspecs: &[String],
+) -> Result<Vec<ArchiveEntry>, CliError> {
+    let empty_attrs = TreeAttributeMatcher::from_sources(&[]);
+    filter_entries_by_pathspecs_with_dirs_and_attrs(entries, tree_dirs, pathspecs, &empty_attrs)
+}
+
+fn filter_entries_by_pathspecs_with_dirs_and_attrs(
+    entries: Vec<ArchiveEntry>,
+    tree_dirs: &[PathBuf],
+    pathspecs: &[String],
+    attr_matcher: &TreeAttributeMatcher,
 ) -> Result<Vec<ArchiveEntry>, CliError> {
     if pathspecs.is_empty() {
         return Ok(entries);
@@ -1160,10 +1527,16 @@ fn filter_entries_by_pathspecs_with_dirs(
     let set = archive_pathspec_set(pathspecs)?;
     let filtered = entries
         .into_iter()
-        .filter(|entry| set.matches_path(&entry.path))
+        .filter(|entry| {
+            set.matches_path_with_attrs(&entry.path, |p, attr| {
+                attr_matcher.attribute_state(p, attr)
+            })
+        })
         .collect::<Vec<_>>();
 
-    if filtered.is_empty() && !tree_dirs.iter().any(|dir| set.matches_path(dir)) {
+    if filtered.is_empty()
+        && (set.has_attr_magic() || !tree_dirs.iter().any(|dir| set.matches_path(dir)))
+    {
         return Err(CliError::fatal(format!(
             "pathspec '{}' did not match any files in the archive tree",
             pathspecs.join(", ")
@@ -1174,13 +1547,31 @@ fn filter_entries_by_pathspecs_with_dirs(
     Ok(filtered)
 }
 
-/// `FIX-AD-01`: build the shared-engine pathspec set for `archive`'s pathspecs.
+/// `FIX-AD-01` + `DEFER-AR-15`: build the shared-engine pathspec set for
+/// `archive`'s pathspecs, anchoring at the archive tree root in bare
+/// repositories (`--git-dir`) where no working tree encompasses `current_dir`.
 fn archive_pathspec_set(raw: &[String]) -> Result<PathspecSet, CliError> {
     let current_dir = std::env::current_dir().map_err(|error| {
         CliError::fatal(format!("failed to resolve current directory: {error}"))
             .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
-    let workdir = util::try_working_dir().unwrap_or_else(|_| current_dir.clone());
+    let has_active_worktree = !util::global_bare_context_active()
+        && util::try_get_storage_path(None)
+            .ok()
+            .is_some_and(|storage| {
+                util::try_working_dir().ok().is_some_and(|dir| {
+                    let explicit_wt = std::env::var_os("GIT_WORK_TREE").is_some()
+                        || std::env::var_os("LIBRA_WORK_TREE").is_some();
+                    (explicit_wt || dir.join(".libra").exists() || dir.join(".git").exists())
+                        && dir != storage
+                        && util::is_sub_path(&current_dir, &dir)
+                })
+            });
+    let workdir = if has_active_worktree {
+        util::try_working_dir().unwrap_or_else(|_| current_dir.clone())
+    } else {
+        current_dir.clone()
+    };
     PathspecSet::from_workdir(raw, &current_dir, &workdir)
         .map_err(|error| CliError::command_usage(format!("invalid archive pathspec: {error}")))
 }
@@ -1233,6 +1624,7 @@ async fn resolve_archive_target(treeish: &str) -> CliResult<ResolvedArchiveTarge
             })?;
             Ok(ResolvedArchiveTarget {
                 tree,
+                commit: Some(commit),
                 origin: ArchiveTargetOrigin::Commit {
                     commit_id: peeled_oid,
                     committer_time,
@@ -1263,6 +1655,7 @@ async fn resolve_archive_target(treeish: &str) -> CliResult<ResolvedArchiveTarge
             };
             Ok(ResolvedArchiveTarget {
                 tree,
+                commit: None,
                 origin: ArchiveTargetOrigin::Tree { sampled_now },
                 reachability_oid,
                 reachability_type,
@@ -1445,20 +1838,35 @@ fn tar_entry_type(mode: &TreeItemMode) -> tar::EntryType {
     }
 }
 
+const TAR_NAME_FIELD_LEN: usize = 100;
 const TAR_LINK_NAME_FIELD_LEN: usize = 100;
+const USTAR_MAX_OCTAL_11: u64 = 0o777_7777_7777;
 
-/// Format one POSIX PAX extended header record: `<len> <key>=<value>\n`.
-fn format_pax_record(key: &str, value: &str) -> Vec<u8> {
-    let body = format!(" {key}={value}\n");
-    let mut total = body.len() + 1;
+/// Format one POSIX PAX extended header record from raw value bytes:
+/// `<len> <key>=<value>\n`.
+fn format_pax_record_bytes(key: &str, value: &[u8]) -> Vec<u8> {
+    let body_len = 1 + key.len() + 1 + value.len() + 1;
+    let mut total = body_len + 1;
     loop {
         let digits = total.to_string().len();
-        let next = digits + body.len();
+        let next = digits + body_len;
         if next == total {
-            return format!("{total}{body}").into_bytes();
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(total.to_string().as_bytes());
+            out.push(b' ');
+            out.extend_from_slice(key.as_bytes());
+            out.push(b'=');
+            out.extend_from_slice(value);
+            out.push(b'\n');
+            return out;
         }
         total = next;
     }
+}
+
+/// Format one POSIX PAX extended header record: `<len> <key>=<value>\n`.
+fn format_pax_record(key: &str, value: &str) -> Vec<u8> {
+    format_pax_record_bytes(key, value.as_bytes())
 }
 
 /// Append a Git-compatible `pax_global_header` containing `comment=<commit-oid>`
@@ -1475,41 +1883,111 @@ fn append_tar_pax_global_header<W: Write>(
     header.set_uid(0);
     header.set_gid(0);
     header.set_size(payload.len() as u64);
-    header.set_mtime(mtime.max(0) as u64);
+    header.set_mtime(mtime.clamp(0, USTAR_MAX_OCTAL_11 as i64) as u64);
     header.set_path("pax_global_header")?;
     header.set_cksum();
     builder.append(&header, payload.as_slice())
 }
 
-/// Append a symlink without normalizing its target. Long targets use a GNU
-/// LongLink extension whose payload is the original byte sequence plus NUL.
-fn append_tar_symlink<W: Write>(
-    builder: &mut tar::Builder<W>,
-    header: &mut tar::Header,
-    archive_path: &Path,
-    target: &[u8],
-) -> io::Result<()> {
-    if let Err(error) = header.set_link_name_literal(target) {
-        if target.len() <= TAR_LINK_NAME_FIELD_LEN || target.contains(&0) {
-            return Err(error);
-        }
+/// Copy up to `dst.len()` raw bytes into a zero-padded fixed ustar header field.
+fn write_ustar_field_truncated(dst: &mut [u8], src: &[u8]) {
+    dst.fill(0);
+    let len = src.len().min(dst.len());
+    dst[..len].copy_from_slice(&src[..len]);
+}
 
-        let mut long_header = tar::Header::new_gnu();
-        long_header.set_uid(0);
-        long_header.set_gid(0);
-        long_header.set_mode(0o644);
-        long_header.set_mtime(0);
-        long_header.set_size(target.len() as u64 + 1);
-        long_header.set_entry_type(tar::EntryType::GNULongLink);
-        if let Some(gnu) = long_header.as_gnu_mut() {
-            gnu.name[..b"././@LongLink".len()].copy_from_slice(b"././@LongLink");
-        }
-        long_header.set_cksum();
-        let long_data = io::Read::chain(target, io::Read::take(io::repeat(0), 1));
-        builder.append(&long_header, long_data)?;
+/// Append a per-entry POSIX PAX extended header (`typeflag = 'x'`, `DEFER-AR-02`)
+/// when path length, link target length, mtime, or file size exceeds ustar
+/// field limits, then write the entry using a ustar header.
+fn append_tar_entry_with_pax<W: Write>(
+    builder: &mut tar::Builder<W>,
+    archive_path: &Path,
+    entry_type: tar::EntryType,
+    mode: u32,
+    mtime: i64,
+    data: &[u8],
+) -> io::Result<()> {
+    let path_bytes = os_str_bytes(archive_path.as_os_str())
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| Cow::Owned(archive_path.to_string_lossy().into_owned().into_bytes()));
+    if path_bytes.contains(&0) {
+        return Err(io::Error::other("archive entry path contains NUL byte"));
+    }
+    if entry_type == tar::EntryType::Symlink && data.contains(&0) {
+        return Err(io::Error::other("symlink target contains NUL byte"));
+    }
+    let entry_size = if matches!(
+        entry_type,
+        tar::EntryType::Symlink | tar::EntryType::Directory
+    ) {
+        0u64
+    } else {
+        data.len() as u64
+    };
+
+    let mut pax_payload = Vec::new();
+    let needs_pax_path = path_bytes.len() > TAR_NAME_FIELD_LEN;
+    if needs_pax_path {
+        pax_payload.extend_from_slice(&format_pax_record_bytes("path", &path_bytes));
+    }
+    let needs_pax_link =
+        entry_type == tar::EntryType::Symlink && data.len() > TAR_LINK_NAME_FIELD_LEN;
+    if needs_pax_link {
+        pax_payload.extend_from_slice(&format_pax_record_bytes("linkpath", data));
+    }
+    if mtime < 0 || (mtime as u64) > USTAR_MAX_OCTAL_11 {
+        pax_payload.extend_from_slice(&format_pax_record("mtime", &mtime.to_string()));
+    }
+    if entry_size > USTAR_MAX_OCTAL_11 {
+        pax_payload.extend_from_slice(&format_pax_record("size", &entry_size.to_string()));
     }
 
-    builder.append_data(header, archive_path, io::empty())
+    let clamped_mtime = mtime.clamp(0, USTAR_MAX_OCTAL_11 as i64) as u64;
+    if !pax_payload.is_empty() {
+        let mut pax_header = tar::Header::new_ustar();
+        pax_header.set_entry_type(tar::EntryType::XHeader);
+        pax_header.set_mode(0o644);
+        pax_header.set_uid(0);
+        pax_header.set_gid(0);
+        pax_header.set_size(pax_payload.len() as u64);
+        pax_header.set_mtime(clamped_mtime);
+        let pax_name = format!(
+            "PaxHeaders.0/{}",
+            archive_path
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_else(|| Cow::Borrowed("entry"))
+        );
+        if let Some(ustar) = pax_header.as_ustar_mut() {
+            write_ustar_field_truncated(&mut ustar.name, pax_name.as_bytes());
+        }
+        pax_header.set_cksum();
+        builder.append(&pax_header, pax_payload.as_slice())?;
+    }
+
+    let mut header = tar::Header::new_ustar();
+    header.set_entry_type(entry_type);
+    header.set_mode(mode);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_size(entry_size.min(USTAR_MAX_OCTAL_11));
+    header.set_mtime(clamped_mtime);
+    if let Some(ustar) = header.as_ustar_mut() {
+        write_ustar_field_truncated(&mut ustar.name, &path_bytes);
+        if entry_type == tar::EntryType::Symlink {
+            write_ustar_field_truncated(&mut ustar.linkname, data);
+        }
+    }
+    header.set_cksum();
+
+    if matches!(
+        entry_type,
+        tar::EntryType::Symlink | tar::EntryType::Directory
+    ) {
+        builder.append(&header, io::empty())
+    } else {
+        builder.append(&header, data)
+    }
 }
 
 /// Wrapper that tracks total bytes written so tar streams can be padded to a
@@ -1584,36 +2062,7 @@ fn write_tar_archive_with_options<W: Write>(
         remaining_bytes = remaining_bytes.saturating_sub(data.len() as u64);
         let mode = tar_entry_mode(&entry.mode);
 
-        let mut header = tar::Header::new_gnu();
-        header.set_size(
-            if matches!(
-                entry_type,
-                tar::EntryType::Symlink | tar::EntryType::Directory
-            ) {
-                0
-            } else {
-                data.len() as u64
-            },
-        );
-        header.set_mode(mode);
-        header.set_mtime(mtime.max(0) as u64);
-        header.set_entry_type(entry_type);
-
-        if entry_type == tar::EntryType::Symlink {
-            append_tar_symlink(&mut builder, &mut header, &archive_path, &data).map_err(
-                |error| {
-                    CliError::fatal(format!(
-                        "failed to write symlink '{}': {error}",
-                        archive_path.display()
-                    ))
-                    .with_stable_code(StableErrorCode::IoWriteFailed)
-                },
-            )?;
-            continue;
-        }
-
-        builder
-            .append_data(&mut header, &archive_path, &*data)
+        append_tar_entry_with_pax(&mut builder, &archive_path, entry_type, mode, mtime, &data)
             .map_err(|error| {
                 CliError::fatal(format!(
                     "failed to write entry '{}': {error}",
@@ -1968,10 +2417,16 @@ fn bytes_ends_with_ignore_ascii_case(haystack: &[u8], suffix: &[u8]) -> bool {
     haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
-/// Resolve the archive format: explicit `--format` wins; otherwise infer from
-/// the `-o` filename extension (working on raw bytes so non-UTF-8 `-o` paths
-/// still infer `.zip`/`.tar.gz`/etc.), falling back to uncompressed `tar`.
-fn resolve_format(args: &ArchiveArgs) -> CliResult<ArchiveFormat> {
+/// Resolve the archive format: explicit `--format` wins (checking configured
+/// `tar.<name>.command` filters first, then built-in formats); otherwise infer
+/// from the `-o` filename extension (longest matching custom `.<name>` suffix
+/// first, then built-in `.zip`/`.tar.gz`/etc.), falling back to uncompressed
+/// `tar` (`DEFER-AR-11`).
+fn resolve_format_with_filters(
+    args: &ArchiveArgs,
+    filters: &[TarFilterSpec],
+    is_remote: bool,
+) -> CliResult<ResolvedFormat> {
     if let Some(raw_format) = args.format.as_deref() {
         let Some(fmt_str) = raw_format.to_str() else {
             return Err(CliError::command_usage(format!(
@@ -1980,17 +2435,55 @@ fn resolve_format(args: &ArchiveArgs) -> CliResult<ArchiveFormat> {
             ))
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         };
-        return ArchiveFormat::parse_strict(fmt_str).map_err(|message| {
-            CliError::command_usage(message).with_stable_code(StableErrorCode::CliInvalidArguments)
-        });
+        if let Some(filter) = filters.iter().find(|f| f.name == fmt_str) {
+            if is_remote && !filter.remote_enabled {
+                return Err(CliError::fatal(format!(
+                    "unknown archive format '{fmt_str}' (custom filter '{}' is not enabled for remote archives; set tar.{}.remote=true)",
+                    filter.name, filter.name
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            }
+            return Ok(ResolvedFormat::CustomTarFilter {
+                name: filter.name.clone(),
+                command: filter.command.clone(),
+            });
+        }
+        return ArchiveFormat::parse_strict(fmt_str)
+            .map(ResolvedFormat::Builtin)
+            .map_err(|message| {
+                CliError::command_usage(message)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+            });
     }
 
     let Some(output) = args.output.as_deref() else {
-        return Ok(ArchiveFormat::Tar);
+        return Ok(ResolvedFormat::Builtin(ArchiveFormat::Tar));
     };
     let Some(bytes) = os_str_bytes(output) else {
-        return Ok(ArchiveFormat::Tar);
+        return Ok(ResolvedFormat::Builtin(ArchiveFormat::Tar));
     };
+
+    // Longest configured custom `.<name>` suffix wins over shorter custom or
+    // built-in suffixes, matching Git `archive-tar.c`.
+    let mut best_custom: Option<&TarFilterSpec> = None;
+    for filter in filters {
+        if is_remote && !filter.remote_enabled {
+            continue;
+        }
+        let suffix = format!(".{}", filter.name);
+        if bytes.ends_with(suffix.as_bytes())
+            && best_custom.is_none_or(|prev| filter.name.len() > prev.name.len())
+        {
+            best_custom = Some(filter);
+        }
+    }
+    if let Some(filter) = best_custom {
+        return Ok(ResolvedFormat::CustomTarFilter {
+            name: filter.name.clone(),
+            command: filter.command.clone(),
+        });
+    }
 
     const BY_SUFFIX: &[(&[u8], ArchiveFormat)] = &[
         (b".tar.gz", ArchiveFormat::TarGz),
@@ -2002,10 +2495,47 @@ fn resolve_format(args: &ArchiveArgs) -> CliResult<ArchiveFormat> {
         (b".tar", ArchiveFormat::Tar),
     ];
 
-    Ok(BY_SUFFIX
-        .iter()
-        .find_map(|(suffix, fmt)| bytes_ends_with_ignore_ascii_case(bytes, suffix).then_some(*fmt))
-        .unwrap_or(ArchiveFormat::Tar))
+    Ok(ResolvedFormat::Builtin(
+        BY_SUFFIX
+            .iter()
+            .find_map(|(suffix, fmt)| {
+                bytes_ends_with_ignore_ascii_case(bytes, suffix).then_some(*fmt)
+            })
+            .unwrap_or(ArchiveFormat::Tar),
+    ))
+}
+
+/// Infer a `--format=<name>` value to forward to a remote `upload-archive`
+/// peer when `--format` was omitted locally and `-o <file>` carries a suffix.
+fn infer_remote_format_from_output(
+    output: &OsStr,
+    local_filters: &[TarFilterSpec],
+) -> Option<String> {
+    let bytes = os_str_bytes(output)?;
+    let mut best_custom: Option<&str> = None;
+    for filter in local_filters {
+        let suffix = format!(".{}", filter.name);
+        if bytes.ends_with(suffix.as_bytes())
+            && best_custom.is_none_or(|prev| filter.name.len() > prev.len())
+        {
+            best_custom = Some(filter.name.as_str());
+        }
+    }
+    if let Some(name) = best_custom {
+        return Some(name.to_string());
+    }
+    const BY_SUFFIX: &[(&[u8], &str)] = &[
+        (b".tar.gz", "tar.gz"),
+        (b".tgz", "tgz"),
+        (b".tar.bz2", "tar.bz2"),
+        (b".tbz2", "tar.bz2"),
+        (b".tbz", "tar.bz2"),
+        (b".zip", "zip"),
+        (b".tar", "tar"),
+    ];
+    BY_SUFFIX.iter().find_map(|(suffix, name)| {
+        bytes_ends_with_ignore_ascii_case(bytes, suffix).then(|| (*name).to_string())
+    })
 }
 
 /// Resolve a path's parent directory by canonicalizing its deepest existing
@@ -2626,9 +3156,121 @@ fn write_archive_to_stream<W: Write>(
     }
 }
 
+/// Pipe an uncompressed tar stream through a configured custom
+/// `tar.<name>.command` shell filter, forwarding compression level `-<level>`
+/// matching Git's `archive-tar.c:write_tar_filter_archive` (`DEFER-AR-11`).
+fn write_custom_tar_filter_archive<W: Write>(
+    filter_name: &str,
+    command_str: &str,
+    entries: &[ArchiveEntry],
+    mut output_writer: W,
+    level: Option<u32>,
+    mtime: i64,
+    commit_id: Option<ObjectHash>,
+) -> CliResult<()> {
+    use std::process::{Command, Stdio};
+
+    let full_cmd = match level {
+        Some(lvl) => format!("{command_str} -{lvl}"),
+        None => command_str.to_string(),
+    };
+
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(&full_cmd);
+        c
+    };
+    #[cfg(not(unix))]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(&full_cmd);
+        c
+    };
+
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to spawn archive filter '{filter_name}' ('{full_cmd}'): {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+
+    let child_stdin = child.stdin.take().ok_or_else(|| {
+        CliError::fatal(format!(
+            "failed to open stdin pipe for archive filter '{filter_name}'"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    let mut child_stdout = child.stdout.take().ok_or_else(|| {
+        CliError::fatal(format!(
+            "failed to open stdout pipe for archive filter '{filter_name}'"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+
+    // Stream uncompressed tar into child stdin on a scoped worker thread while
+    // draining child stdout concurrently to avoid OS pipe buffer deadlocks.
+    let (write_res, copy_res) = std::thread::scope(|scope| {
+        let writer_handle = scope.spawn(move || {
+            let result = write_tar_output_with_origin(entries, None, child_stdin, mtime, commit_id);
+            // `child_stdin` is dropped here, closing the write end to deliver EOF.
+            result
+        });
+
+        let copy_result = io::copy(&mut child_stdout, &mut output_writer)
+            .and_then(|_| output_writer.flush())
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "failed to read output from archive filter '{filter_name}': {error}"
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+            });
+
+        let writer_result = match writer_handle.join() {
+            Ok(res) => res,
+            Err(_) => Err(CliError::fatal(format!(
+                "archive filter '{filter_name}' input thread panicked"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoWriteFailed)),
+        };
+
+        (writer_result, copy_result)
+    });
+
+    let status = child.wait().map_err(|error| {
+        CliError::fatal(format!(
+            "failed to wait for archive filter '{filter_name}': {error}"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+
+    if !status.success() {
+        return Err(CliError::fatal(format!(
+            "archive filter '{filter_name}' failed with exit status {status}"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::IoWriteFailed));
+    }
+
+    write_res?;
+    copy_res?;
+    Ok(())
+}
+
 /// Parameters governing how an assembled archive entry list is emitted.
 struct ArchiveWriteSpec<'a> {
-    format: ArchiveFormat,
+    format: ResolvedFormat,
     output: Option<&'a Path>,
     level: Option<u32>,
     mtime: i64,
@@ -2654,11 +3296,11 @@ fn create_archive(entries: &[ArchiveEntry], spec: &ArchiveWriteSpec<'_>) -> CliR
     match staged.as_mut() {
         Some(atomic) => {
             let writer = atomic.take_writer()?;
-            match spec.format {
-                ArchiveFormat::Tar => {
+            match &spec.format {
+                ResolvedFormat::Builtin(ArchiveFormat::Tar) => {
                     write_tar_output_with_origin(entries, None, writer, spec.mtime, spec.commit_id)?
                 }
-                ArchiveFormat::TarGz => write_tar_gz_archive_with_origin(
+                ResolvedFormat::Builtin(ArchiveFormat::TarGz) => write_tar_gz_archive_with_origin(
                     entries,
                     None,
                     writer,
@@ -2666,15 +3308,17 @@ fn create_archive(entries: &[ArchiveEntry], spec: &ArchiveWriteSpec<'_>) -> CliR
                     spec.mtime,
                     spec.commit_id,
                 )?,
-                ArchiveFormat::TarBz2 => write_tar_bz2_archive_with_origin(
-                    entries,
-                    None,
-                    writer,
-                    spec.level,
-                    spec.mtime,
-                    spec.commit_id,
-                )?,
-                ArchiveFormat::Zip => {
+                ResolvedFormat::Builtin(ArchiveFormat::TarBz2) => {
+                    write_tar_bz2_archive_with_origin(
+                        entries,
+                        None,
+                        writer,
+                        spec.level,
+                        spec.mtime,
+                        spec.commit_id,
+                    )?
+                }
+                ResolvedFormat::Builtin(ArchiveFormat::Zip) => {
                     let writer = write_zip_archive_with_origin(
                         entries,
                         None,
@@ -2685,6 +3329,17 @@ fn create_archive(entries: &[ArchiveEntry], spec: &ArchiveWriteSpec<'_>) -> CliR
                     )?;
                     flush_archive_writer(writer, "zip")?;
                 }
+                ResolvedFormat::CustomTarFilter { name, command } => {
+                    write_custom_tar_filter_archive(
+                        name,
+                        command,
+                        entries,
+                        writer,
+                        spec.level,
+                        spec.mtime,
+                        spec.commit_id,
+                    )?;
+                }
             }
             if let Some(atomic) = staged.take() {
                 atomic.commit()?;
@@ -2693,15 +3348,28 @@ fn create_archive(entries: &[ArchiveEntry], spec: &ArchiveWriteSpec<'_>) -> CliR
         }
         None => {
             let stdout = io::stdout();
-            write_archive_to_stream(
-                spec.format,
-                entries,
-                stdout,
-                spec.level,
-                spec.mtime,
-                spec.commit_id,
-                spec.empty_origin,
-            )
+            match &spec.format {
+                ResolvedFormat::Builtin(builtin) => write_archive_to_stream(
+                    *builtin,
+                    entries,
+                    stdout,
+                    spec.level,
+                    spec.mtime,
+                    spec.commit_id,
+                    spec.empty_origin,
+                ),
+                ResolvedFormat::CustomTarFilter { name, command } => {
+                    write_custom_tar_filter_archive(
+                        name,
+                        command,
+                        entries,
+                        stdout,
+                        spec.level,
+                        spec.mtime,
+                        spec.commit_id,
+                    )
+                }
+            }
         }
     }
 }
@@ -2729,21 +3397,33 @@ fn emit_verbose_entries(entries: &[ArchiveEntry]) -> CliResult<()> {
     Ok(())
 }
 
-/// Validate `--remote` and `--exec` options, returning `true` when `--remote=.`
-/// is active (AR-10).
+/// Classification of `--remote` / `--exec` archive execution mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteArchiveMode {
+    /// Local invocation without `--remote`.
+    Local,
+    /// In-process current-repository `--remote=.` without `--exec`.
+    CurrentRepo,
+    /// External remote target (`--remote=<repo>` or explicit `--exec=<cmd>`).
+    External {
+        remote: String,
+        exec: Option<String>,
+    },
+}
+
+/// Validate `--remote` and `--exec` options (`DEFER-AR-01`, AR-10).
 fn validate_remote_options(
     args: &ArchiveArgs,
     has_add_file: bool,
     has_add_virtual_file: bool,
-) -> CliResult<bool> {
-    if args.exec.is_some() {
-        return Err(CliError::fatal("--exec archive transport is not supported")
-            .with_stable_code(StableErrorCode::Unsupported)
-            .with_hint("fetch the commit locally and run 'libra archive <tree-ish>'"));
-    }
-
+) -> CliResult<RemoteArchiveMode> {
     let Some(remote) = args.remote.as_deref() else {
-        return Ok(false);
+        if args.exec.is_some() {
+            return Err(CliError::fatal("option '--exec' requires '--remote'")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        return Ok(RemoteArchiveMode::Local);
     };
 
     if remote.is_empty() {
@@ -2753,14 +3433,13 @@ fn validate_remote_options(
         );
     }
 
-    if remote != "." {
-        return Err(CliError::fatal(format!(
-            "unsupported --remote '{remote}': only the current repository remote '.' is supported"
-        ))
-        .with_stable_code(StableErrorCode::Unsupported)
-        .with_hint(
-            "fetch the commit locally and run 'libra archive <tree-ish>' or use '--remote=.' for the current repository",
-        ));
+    if let Some(exec) = args.exec.as_deref()
+        && exec.trim().is_empty()
+    {
+        return Err(
+            CliError::command_usage("option '--exec' requires a non-empty value")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
     }
 
     if has_add_file {
@@ -2776,15 +3455,1162 @@ fn validate_remote_options(
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
-    Ok(true)
+    if remote == "." && args.exec.is_none() {
+        Ok(RemoteArchiveMode::CurrentRepo)
+    } else {
+        Ok(RemoteArchiveMode::External {
+            remote: remote.to_string(),
+            exec: args.exec.clone(),
+        })
+    }
 }
 
-/// Execute `libra archive --list` (or `--remote=. --list`) with strict
-/// validation before writing any bytes to stdout (AR-08, AR-09, AR-10, AR-18, AR-19).
-async fn execute_list(
+/// Write one Git pkt-line frame (`<4-hex-len><payload>`).
+fn write_pkt_line<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
+    let total = payload.len() + 4;
+    if total > 65_520 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "pkt-line payload exceeds maximum length ({} bytes)",
+                payload.len()
+            ),
+        ));
+    }
+    write!(writer, "{total:04x}")?;
+    writer.write_all(payload)
+}
+
+/// Write a Git pkt-line flush packet (`0000`).
+fn write_pkt_flush<W: Write>(writer: &mut W) -> io::Result<()> {
+    writer.write_all(b"0000")
+}
+
+/// Result of reading one Git pkt-line length header.
+#[derive(Debug, PartialEq, Eq)]
+enum PktLineHeader {
+    Flush,
+    PayloadLen(usize),
+    Eof,
+}
+
+/// Read and validate the 4-hex-digit length header of one Git pkt-line frame.
+fn read_pkt_line_header<R: Read>(reader: &mut R) -> io::Result<PktLineHeader> {
+    let mut header = [0u8; 4];
+    let mut read_so_far = 0usize;
+    while read_so_far < 4 {
+        let n = reader.read(&mut header[read_so_far..])?;
+        if n == 0 {
+            if read_so_far == 0 {
+                return Ok(PktLineHeader::Eof);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated pkt-line length header",
+            ));
+        }
+        read_so_far += n;
+    }
+    let hex_str = std::str::from_utf8(&header)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 pkt-line header"))?;
+    let total = usize::from_str_radix(hex_str, 16).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid pkt-line hex length '{hex_str}'"),
+        )
+    })?;
+    if total == 0 {
+        return Ok(PktLineHeader::Flush);
+    }
+    if !(4..=65_520).contains(&total) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("out-of-range pkt-line length {total}"),
+        ));
+    }
+    Ok(PktLineHeader::PayloadLen(total - 4))
+}
+
+/// Result of reading one Git pkt-line packet.
+#[derive(Debug, PartialEq, Eq)]
+enum PktLineRead {
+    Flush,
+    Data(Vec<u8>),
+    Eof,
+}
+
+/// Read one Git pkt-line frame from `reader`.
+fn read_pkt_line<R: Read>(reader: &mut R) -> io::Result<PktLineRead> {
+    match read_pkt_line_header(reader)? {
+        PktLineHeader::Flush => Ok(PktLineRead::Flush),
+        PktLineHeader::Eof => Ok(PktLineRead::Eof),
+        PktLineHeader::PayloadLen(payload_len) => {
+            let mut payload = vec![0u8; payload_len];
+            reader.read_exact(&mut payload)?;
+            Ok(PktLineRead::Data(payload))
+        }
+    }
+}
+
+/// Parse an SSH endpoint (`ssh://[user@]host[:port]/path` or SCP-style
+/// `[user@]host:path`) returning `(user_host, optional_port, remote_path)`.
+fn parse_ssh_remote_endpoint(spec: &str) -> Option<(String, Option<u16>, String)> {
+    if let Some(rest) = spec.strip_prefix("ssh://") {
+        let slash = rest.find('/')?;
+        let authority = &rest[..slash];
+        let mut path = &rest[slash..];
+        if let Some(stripped) = path.strip_prefix("/~") {
+            path = stripped;
+        }
+        if authority.is_empty() || path.is_empty() {
+            return None;
+        }
+        // Handle `[ipv6]:port` or `user@host:port`.
+        let (user_host, port) = if let Some(bracket_end) = authority.rfind(']') {
+            let after = &authority[bracket_end + 1..];
+            if let Some(port_str) = after.strip_prefix(':') {
+                let port = port_str.parse::<u16>().ok()?;
+                (&authority[..=bracket_end], Some(port))
+            } else {
+                (authority, None)
+            }
+        } else if let Some((uh, port_str)) = authority.rsplit_once(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                (uh, Some(port))
+            } else {
+                (authority, None)
+            }
+        } else {
+            (authority, None)
+        };
+        return Some((user_host.to_string(), port, path.to_string()));
+    }
+
+    // SCP-style `[user@]host:path` (exclude Windows drive letters, URLs with `://`,
+    // and paths whose prefix before `:` contains `/`).
+    if spec.contains("://") || has_windows_drive_prefix_bytes(spec.as_bytes()) {
+        return None;
+    }
+    let colon = spec.find(':')?;
+    let host_part = &spec[..colon];
+    let path_part = &spec[colon + 1..];
+    if host_part.is_empty() || host_part.contains('/') || path_part.is_empty() {
+        return None;
+    }
+    // If a local directory/file literally exists at `spec`, treat it as local.
+    if Path::new(spec).exists() {
+        return None;
+    }
+    Some((host_part.to_string(), None, path_part.to_string()))
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Detect whether `path` is a Libra repository (worktree containing `.libra` or
+/// bare Libra storage directory) and return its `--git-dir` storage path.
+fn detect_local_libra_git_dir(path: &Path) -> Option<PathBuf> {
+    let dot_libra = path.join(".libra");
+    if dot_libra.is_dir() {
+        return Some(dot_libra);
+    }
+    if path.join("libra.db").is_file()
+        || path.join("libra.redb").is_file()
+        || path.join("storage-format.json").is_file()
+    {
+        return Some(path.to_path_buf());
+    }
+    None
+}
+
+/// Detect whether `path` looks like a local Git repository (worktree with `.git`
+/// or bare Git repo with `HEAD` and `objects`).
+fn is_local_git_repo(path: &Path) -> bool {
+    path.join(".git").exists() || (path.join("HEAD").is_file() && path.join("objects").is_dir())
+}
+
+/// Build the argument vector forwarded to a remote `upload-archive` peer or
+/// remote Libra subprocess.
+fn build_remote_forwarded_args(
     args: &ArchiveArgs,
     projection: Option<&ArchiveArgvProjection>,
-    is_remote: bool,
+    local_filters: &[TarFilterSpec],
+) -> CliResult<Vec<String>> {
+    if args.list {
+        validate_list_args(args, projection)?;
+        return Ok(vec!["--list".to_string()]);
+    }
+
+    let (_, final_tree_prefix, compression_level) = resolve_ordered_inputs(args, projection)?;
+    let mut forwarded = Vec::new();
+
+    if let Some(raw_fmt) = args.format.as_deref() {
+        let Some(fmt_str) = raw_fmt.to_str() else {
+            return Err(CliError::command_usage(format!(
+                "unknown archive format: '{}'",
+                Path::new(raw_fmt).display()
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        };
+        forwarded.push(format!("--format={fmt_str}"));
+    } else if let Some(output) = args.output.as_deref()
+        && let Some(inferred) = infer_remote_format_from_output(output, local_filters)
+    {
+        forwarded.push(format!("--format={inferred}"));
+    }
+
+    if let Some(level) = compression_level {
+        forwarded.push(format!("-{level}"));
+    }
+    if args.verbose {
+        forwarded.push("-v".to_string());
+    }
+    if let Some(prefix) = final_tree_prefix {
+        let Some(prefix_str) = prefix.to_str() else {
+            return Err(CliError::command_usage(format!(
+                "remote archive prefix '{}' must be valid UTF-8",
+                prefix.display()
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        };
+        forwarded.push(format!("--prefix={prefix_str}"));
+    }
+    if let Some(mtime) = args.mtime.as_deref() {
+        let _ = parse_date(mtime).map_err(|error| {
+            CliError::command_usage(format!("invalid --mtime value '{mtime}': {error}"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
+        forwarded.push(format!("--mtime={mtime}"));
+    }
+    if args.worktree_attributes {
+        forwarded.push("--worktree-attributes".to_string());
+    }
+
+    let treeish_str = match args.treeish.as_deref() {
+        Some(raw) => raw.to_str().ok_or_else(|| {
+            CliError::command_usage(format!(
+                "invalid archive tree-ish '{}': must be valid UTF-8",
+                Path::new(raw).display()
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?,
+        None => "HEAD",
+    };
+    forwarded.push(treeish_str.to_string());
+
+    let utf8_pathspecs = decode_utf8_pathspecs(&args.paths)?;
+    if !utf8_pathspecs.is_empty() {
+        forwarded.push("--".to_string());
+        forwarded.extend(utf8_pathspecs);
+    }
+
+    Ok(forwarded)
+}
+
+/// Speak Git's `upload-archive` pkt-line protocol over `child_stdin` /
+/// `child_stdout`, demuxing sideband channel 1 to `output_path` (atomically) or
+/// stdout, channel 2 to stderr, and channel 3 to a fatal error (`DEFER-AR-01`).
+fn run_upload_archive_pkt_line_exchange<R: Read, W: Write>(
+    mut peer_stdin: W,
+    mut peer_stdout: R,
+    forwarded_args: &[String],
+    output_path: Option<&Path>,
+) -> CliResult<()> {
+    // Stage output file up front so invalid targets fail before remote I/O.
+    let mut staged = match output_path {
+        Some(path) => Some(AtomicOutputFile::create(path)?),
+        None => None,
+    };
+
+    for arg in forwarded_args {
+        let line = format!("argument {arg}\n");
+        write_pkt_line(&mut peer_stdin, line.as_bytes()).map_err(|error| {
+            CliError::fatal(format!("failed to send upload-archive argument: {error}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    }
+    write_pkt_flush(&mut peer_stdin)
+        .and_then(|()| peer_stdin.flush())
+        .map_err(|error| {
+            CliError::fatal(format!("failed to flush upload-archive request: {error}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    drop(peer_stdin);
+
+    // Expect `ACK\n` (or `ACK`) followed by flush `0000`.
+    match read_pkt_line(&mut peer_stdout) {
+        Ok(PktLineRead::Data(ack)) if ack == b"ACK\n" || ack == b"ACK" => {}
+        Ok(PktLineRead::Data(other)) => {
+            let msg = String::from_utf8_lossy(&other).trim().to_string();
+            return Err(
+                CliError::fatal(format!("remote upload-archive rejected request: {msg}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidTarget),
+            );
+        }
+        Ok(PktLineRead::Flush | PktLineRead::Eof) => {
+            return Err(
+                CliError::fatal("remote upload-archive closed connection before ACK")
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            );
+        }
+        Err(error) => {
+            return Err(
+                CliError::fatal(format!("failed to read upload-archive ACK: {error}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            );
+        }
+    }
+
+    match read_pkt_line(&mut peer_stdout) {
+        Ok(PktLineRead::Flush) => {}
+        Ok(other) => {
+            return Err(CliError::fatal(format!(
+                "protocol error: expected flush packet after upload-archive ACK, got {other:?}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        Err(error) => {
+            return Err(CliError::fatal(format!(
+                "failed to read upload-archive flush after ACK: {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    }
+
+    let mut out_writer: Box<dyn Write> = match staged.as_mut() {
+        Some(atomic) => Box::new(atomic.take_writer()?),
+        None => Box::new(io::stdout()),
+    };
+    let mut stderr = io::stderr();
+
+    loop {
+        match read_pkt_line(&mut peer_stdout) {
+            Ok(PktLineRead::Flush) | Ok(PktLineRead::Eof) => break,
+            Ok(PktLineRead::Data(payload)) => {
+                if payload.is_empty() {
+                    continue;
+                }
+                match payload[0] {
+                    1 => {
+                        out_writer.write_all(&payload[1..]).map_err(|error| {
+                            CliError::fatal(format!("failed to write remote archive data: {error}"))
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::IoWriteFailed)
+                        })?;
+                    }
+                    2 => {
+                        stderr.write_all(&payload[1..]).map_err(|error| {
+                            CliError::fatal(format!("failed to write remote stderr: {error}"))
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::IoWriteFailed)
+                        })?;
+                    }
+                    3 => {
+                        let msg = String::from_utf8_lossy(&payload[1..]).trim().to_string();
+                        return Err(CliError::fatal(format!("remote error: {msg}"))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::CliInvalidTarget));
+                    }
+                    band => {
+                        return Err(CliError::fatal(format!(
+                            "protocol error: unexpected upload-archive sideband channel {band}"
+                        ))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::IoReadFailed));
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(CliError::fatal(format!(
+                    "failed to read upload-archive stream: {error}"
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+        }
+    }
+
+    out_writer.flush().map_err(|error| {
+        CliError::fatal(format!("failed to flush remote archive output: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    drop(out_writer);
+
+    if let Some(atomic) = staged.take() {
+        atomic.commit()?;
+    }
+    Ok(())
+}
+
+/// Spawn an external `upload-archive` command (`--exec`, `git-upload-archive`,
+/// or `ssh ... git-upload-archive`) and drive the pkt-line exchange.
+fn invoke_pkt_line_upload_archive_command(
+    mut cmd: std::process::Command,
+    label: &str,
+    forwarded_args: &[String],
+    output_path: Option<&Path>,
+) -> CliResult<()> {
+    use std::process::Stdio;
+
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|error| {
+            CliError::fatal(format!("failed to spawn {label}: {error}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+
+    let child_stdin = child.stdin.take().ok_or_else(|| {
+        CliError::fatal(format!("failed to capture stdin for {label}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    let child_stdout = child.stdout.take().ok_or_else(|| {
+        CliError::fatal(format!("failed to capture stdout for {label}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+
+    let exchange_result = run_upload_archive_pkt_line_exchange(
+        child_stdin,
+        child_stdout,
+        forwarded_args,
+        output_path,
+    );
+    let status = child.wait().map_err(|error| {
+        CliError::fatal(format!("failed to wait for {label}: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+
+    exchange_result?;
+    if !status.success() {
+        return Err(
+            CliError::fatal(format!("{label} failed with exit status {status}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidTarget),
+        );
+    }
+    Ok(())
+}
+
+/// Execute `libra archive --remote=<repo>` for non-`.` or `--exec` targets
+/// (`DEFER-AR-01`, `GAW-03` AC1).
+async fn execute_external_remote_archive(
+    args: &ArchiveArgs,
+    projection: Option<&ArchiveArgvProjection>,
+    remote: &str,
+    exec: Option<&str>,
+) -> CliResult<()> {
+    use std::process::{Command, Stdio};
+
+    let local_filters = if !args.list && args.format.is_none() && args.output.is_some() {
+        configured_tar_filters().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let forwarded_args = build_remote_forwarded_args(args, projection, &local_filters)?;
+    let output_path = if args.list {
+        None
+    } else {
+        args.output.as_deref().map(Path::new)
+    };
+
+    let resolved_target = resolve_remote_url_from_config(remote)
+        .await?
+        .unwrap_or_else(|| remote.to_string());
+
+    if resolved_target.starts_with("http://") || resolved_target.starts_with("https://") {
+        return Err(CliError::fatal(format!(
+            "operation not supported by protocol: remote archive is not supported for '{resolved_target}'"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::Unsupported));
+    }
+
+    // 1. SSH transport (`ssh://...` or SCP-style `user@host:path`).
+    if let Some((user_host, port, remote_path)) = parse_ssh_remote_endpoint(&resolved_target) {
+        let upload_cmd = exec.unwrap_or("git-upload-archive");
+        let remote_shell_cmd = format!("{upload_cmd} {}", shell_single_quote(&remote_path));
+        let mut cmd = if let Ok(ssh_cmd) = std::env::var("GIT_SSH_COMMAND")
+            && !ssh_cmd.trim().is_empty()
+        {
+            #[cfg(unix)]
+            {
+                let mut c = Command::new("/bin/sh");
+                c.arg("-c").arg(format!("{ssh_cmd} \"$@\"")).arg("_");
+                c
+            }
+            #[cfg(not(unix))]
+            {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(&ssh_cmd);
+                c
+            }
+        } else if let Ok(ssh_bin) = std::env::var("GIT_SSH")
+            && !ssh_bin.trim().is_empty()
+        {
+            Command::new(ssh_bin)
+        } else {
+            Command::new("ssh")
+        };
+        if let Some(p) = port {
+            cmd.arg("-p").arg(p.to_string());
+        }
+        cmd.arg(&user_host).arg(&remote_shell_cmd);
+        return invoke_pkt_line_upload_archive_command(
+            cmd,
+            &format!("ssh {upload_cmd}"),
+            &forwarded_args,
+            output_path,
+        );
+    }
+
+    // 2. Local path or `file://` URL.
+    let local_str = if let Some(rest) = resolved_target.strip_prefix("file://localhost/") {
+        format!("/{rest}")
+    } else if let Some(rest) = resolved_target.strip_prefix("file://") {
+        rest.to_string()
+    } else {
+        resolved_target.clone()
+    };
+    let local_path = PathBuf::from(&local_str);
+
+    // Explicit `--exec=<cmd>` invokes the supplied upload-archive helper over
+    // Git's pkt-line protocol directly (matching Git `builtin/archive.c`).
+    if let Some(exec_cmd) = exec {
+        #[cfg(unix)]
+        let cmd = {
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c")
+                .arg(format!("{exec_cmd} \"$1\""))
+                .arg("_")
+                .arg(&local_path);
+            c
+        };
+        #[cfg(not(unix))]
+        let cmd = {
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(exec_cmd).arg(&local_path);
+            c
+        };
+        return invoke_pkt_line_upload_archive_command(cmd, exec_cmd, &forwarded_args, output_path);
+    }
+
+    if !local_path.exists() {
+        return Err(
+            CliError::fatal(format!("remote repository '{remote}' does not exist"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidTarget),
+        );
+    }
+
+    // 2a. Local Libra repository: spawn current `libra` binary scoped via
+    // `--git-dir=<target>` with `archive --remote=.` so backend (SQLite/Redb),
+    // object hash format, reachability, and `tar.*` filters stay 100% isolated.
+    if let Some(target_git_dir) = detect_local_libra_git_dir(&local_path) {
+        let mut staged = match output_path {
+            Some(path) => Some(AtomicOutputFile::create(path)?),
+            None => None,
+        };
+        let exe = std::env::current_exe().map_err(|error| {
+            CliError::fatal(format!(
+                "failed to locate current libra executable: {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("--git-dir")
+            .arg(&target_git_dir)
+            .arg("archive")
+            .arg("--remote=.");
+        cmd.args(&forwarded_args);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+
+        let mut child = cmd.spawn().map_err(|error| {
+            CliError::fatal(format!(
+                "failed to launch local remote archive worker for '{}': {error}",
+                local_path.display()
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+
+        let mut child_stdout = child.stdout.take().ok_or_else(|| {
+            CliError::fatal("failed to capture remote archive worker stdout")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+
+        let copy_res = match staged.as_mut() {
+            Some(atomic) => {
+                let mut writer = atomic.take_writer()?;
+                io::copy(&mut child_stdout, &mut writer)
+                    .and_then(|_| writer.flush())
+                    .map_err(|error| {
+                        CliError::fatal(format!("failed to write remote archive output: {error}"))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoWriteFailed)
+                    })
+            }
+            None => {
+                let mut stdout = io::stdout();
+                io::copy(&mut child_stdout, &mut stdout)
+                    .and_then(|_| stdout.flush())
+                    .map_err(|error| {
+                        CliError::fatal(format!("failed to stream remote archive output: {error}"))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoWriteFailed)
+                    })
+            }
+        };
+
+        let status = child.wait().map_err(|error| {
+            CliError::fatal(format!("failed to wait for remote archive worker: {error}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+
+        copy_res?;
+        if !status.success() {
+            let code = status.code().unwrap_or(128);
+            return Err(
+                CliError::fatal(format!("remote archive failed for '{remote}'"))
+                    .with_exit_code(code)
+                    .with_stable_code(StableErrorCode::CliInvalidTarget),
+            );
+        }
+
+        if let Some(atomic) = staged.take() {
+            atomic.commit()?;
+        }
+        return Ok(());
+    }
+
+    // 2b. Local Git repository: delegate to `git-upload-archive` over pkt-line.
+    if is_local_git_repo(&local_path) {
+        let mut cmd = Command::new("git-upload-archive");
+        cmd.arg(&local_path);
+        return invoke_pkt_line_upload_archive_command(
+            cmd,
+            "git-upload-archive",
+            &forwarded_args,
+            output_path,
+        );
+    }
+
+    Err(CliError::fatal(format!(
+        "remote '{remote}' does not appear to be a Libra or Git repository"
+    ))
+    .with_exit_code(128)
+    .with_stable_code(StableErrorCode::CliInvalidTarget))
+}
+
+/// Maximum number of `argument <arg>` pkt-lines accepted by `upload-archive`.
+const MAX_UPLOAD_ARCHIVE_ARGS: usize = 4096;
+/// Maximum aggregate request payload bytes accepted by `upload-archive` (1 MiB).
+const MAX_UPLOAD_ARCHIVE_ARG_BYTES: usize = 1024 * 1024;
+/// Maximum stderr bytes retained from the `upload-archive` child process (1 MiB).
+/// Excess stderr is still drained to EOF so pipe writes never deadlock.
+const MAX_UPLOAD_ARCHIVE_STDERR_BYTES: usize = 1024 * 1024;
+/// Maximum sideband payload bytes per pkt-line (`4 + 1 + 65_515 == 65_520`).
+const MAX_SIDEBAND_CHUNK: usize = 65_515;
+const STDERR_TRUNCATED_SUFFIX: &[u8] = b"\n... (stderr truncated)\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UploadArchiveLimits {
+    max_args: usize,
+    max_arg_bytes: usize,
+    max_stderr_bytes: usize,
+}
+
+impl Default for UploadArchiveLimits {
+    fn default() -> Self {
+        Self {
+            max_args: MAX_UPLOAD_ARCHIVE_ARGS,
+            max_arg_bytes: MAX_UPLOAD_ARCHIVE_ARG_BYTES,
+            max_stderr_bytes: MAX_UPLOAD_ARCHIVE_STDERR_BYTES,
+        }
+    }
+}
+
+struct BoundedStderrCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+    read_err: Option<io::Error>,
+}
+
+fn truncate_str_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn truncate_bytes_best_effort_utf8(bytes: &[u8], max_bytes: usize) -> &[u8] {
+    if bytes.len() <= max_bytes {
+        return bytes;
+    }
+    let min_end = max_bytes.saturating_sub(3);
+    let mut end = max_bytes;
+    while end > min_end && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    if end == min_end && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+        &bytes[..max_bytes]
+    } else {
+        &bytes[..end]
+    }
+}
+
+/// Write a pre-ACK `NACK <reason>\n` pkt-line followed by flush `0000`,
+/// safely truncating overly long messages to stay within pkt-line bounds.
+fn write_upload_archive_nack_and_flush<W: Write>(output: &mut W, reason: &str) {
+    // Reserve bytes for `"NACK "` (5) and `"\n"` (1) within max payload 65_516.
+    const MAX_REASON_BYTES: usize = 65_510;
+    let bounded = truncate_str_prefix(reason, MAX_REASON_BYTES);
+    let msg = format!("NACK {bounded}\n");
+    let _ = write_pkt_line(output, msg.as_bytes());
+    let _ = write_pkt_flush(output);
+    let _ = output.flush();
+}
+
+/// Write a post-ACK sideband channel-3 error packet (`\x03` + bounded summary)
+/// followed by flush `0000`.
+fn write_sideband_error_and_flush<W: Write>(
+    output: &mut W,
+    stderr_bytes: &[u8],
+    truncated: bool,
+) -> io::Result<()> {
+    let raw = if stderr_bytes.is_empty() {
+        b"upload-archive: archiver died with error\n".as_slice()
+    } else {
+        stderr_bytes
+    };
+    let needs_truncation = truncated || raw.len() > MAX_SIDEBAND_CHUNK;
+    let mut packet = Vec::new();
+    packet.push(3u8);
+    if !needs_truncation {
+        packet.extend_from_slice(raw);
+    } else {
+        let prefix_budget = MAX_SIDEBAND_CHUNK.saturating_sub(STDERR_TRUNCATED_SUFFIX.len());
+        let prefix = truncate_bytes_best_effort_utf8(raw, prefix_budget);
+        packet.extend_from_slice(prefix);
+        packet.extend_from_slice(STDERR_TRUNCATED_SUFFIX);
+    }
+    write_pkt_line(output, &packet)?;
+    write_pkt_flush(output)?;
+    output.flush()
+}
+
+/// Drain a child's stderr pipe completely to EOF while retaining at most
+/// `max_bytes` in RAM so large stderr output can neither deadlock the pipe nor
+/// exhaust memory.
+fn drain_bounded_stderr<R: Read>(mut reader: R, max_bytes: usize) -> BoundedStderrCapture {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                return BoundedStderrCapture {
+                    bytes,
+                    truncated,
+                    read_err: None,
+                };
+            }
+            Ok(n) => {
+                if bytes.len() < max_bytes {
+                    let keep = (max_bytes - bytes.len()).min(n);
+                    bytes.extend_from_slice(&buf[..keep]);
+                    if keep < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return BoundedStderrCapture {
+                    bytes,
+                    truncated,
+                    read_err: Some(err),
+                };
+            }
+        }
+    }
+}
+
+/// Server-side `upload-archive` pkt-line protocol handler (`DEFER-AR-01`):
+/// reads bounded `argument <arg>\n` pkt-lines until flush `0000`, emits `ACK\n`
+/// followed by `0000`, spawns `libra --git-dir=<repo> archive --remote=. <args>`,
+/// and streams stdout on sideband channel 1 while draining bounded stderr on a
+/// scoped thread (emitting channel 2 on exit 0 or channel 3 on failure),
+/// terminating with `0000`.
+pub async fn execute_upload_archive(directory: &Path) -> CliResult<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    run_upload_archive_server_io(directory, stdin.lock(), stdout.lock())
+}
+
+fn run_upload_archive_server_io<R: Read, W: Write>(
+    directory: &Path,
+    input: R,
+    output: W,
+) -> CliResult<()> {
+    use std::process::Command;
+
+    run_upload_archive_server_with_command_builder(
+        directory,
+        input,
+        output,
+        UploadArchiveLimits::default(),
+        |target_git_dir, received_args| {
+            let exe = std::env::current_exe().map_err(|error| {
+                CliError::fatal(format!(
+                    "failed to locate current libra executable: {error}"
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            let mut cmd = Command::new(exe);
+            cmd.arg("--git-dir")
+                .arg(target_git_dir)
+                .arg("archive")
+                .arg("--remote=.")
+                .args(received_args);
+            Ok(cmd)
+        },
+    )
+}
+
+fn run_upload_archive_server_with_command_builder<R, W, F>(
+    directory: &Path,
+    mut input: R,
+    mut output: W,
+    limits: UploadArchiveLimits,
+    build_command: F,
+) -> CliResult<()>
+where
+    R: Read,
+    W: Write,
+    F: FnOnce(&Path, &[String]) -> CliResult<std::process::Command>,
+{
+    use std::process::Stdio;
+
+    let Some(target_git_dir) = detect_local_libra_git_dir(directory) else {
+        write_upload_archive_nack_and_flush(
+            &mut output,
+            &format!("'{}' is not a Libra repository", directory.display()),
+        );
+        return Err(CliError::fatal(format!(
+            "'{}' does not appear to be a Libra repository",
+            directory.display()
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::RepoNotFound));
+    };
+
+    let mut received_args = Vec::new();
+    let mut total_arg_bytes = 0usize;
+    loop {
+        match read_pkt_line_header(&mut input) {
+            Ok(PktLineHeader::Flush) | Ok(PktLineHeader::Eof) => break,
+            Ok(PktLineHeader::PayloadLen(payload_len)) => {
+                if received_args.len() >= limits.max_args {
+                    let reason = format!(
+                        "upload-archive request exceeds argument count limit ({})",
+                        limits.max_args
+                    );
+                    write_upload_archive_nack_and_flush(&mut output, &reason);
+                    return Err(CliError::command_usage(reason)
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::CliInvalidArguments));
+                }
+                let Some(next_bytes) = total_arg_bytes
+                    .checked_add(payload_len)
+                    .filter(|&n| n <= limits.max_arg_bytes)
+                else {
+                    let reason = format!(
+                        "upload-archive request exceeds aggregate argument byte limit ({} bytes)",
+                        limits.max_arg_bytes
+                    );
+                    write_upload_archive_nack_and_flush(&mut output, &reason);
+                    return Err(CliError::command_usage(reason)
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::CliInvalidArguments));
+                };
+
+                let mut payload = Vec::new();
+                payload.try_reserve_exact(payload_len).map_err(|_| {
+                    let reason = "insufficient memory to read upload-archive request";
+                    write_upload_archive_nack_and_flush(&mut output, reason);
+                    CliError::fatal(reason)
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+                payload.resize(payload_len, 0);
+                if let Err(error) = input.read_exact(&mut payload) {
+                    let reason = format!("failed to read upload-archive request: {error}");
+                    write_upload_archive_nack_and_flush(&mut output, &reason);
+                    return Err(CliError::fatal(reason)
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::IoReadFailed));
+                }
+                total_arg_bytes = next_bytes;
+
+                let text = match std::str::from_utf8(&payload) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        let reason = "non-UTF-8 argument in upload-archive request";
+                        write_upload_archive_nack_and_flush(&mut output, reason);
+                        return Err(CliError::fatal(reason)
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::CliInvalidArguments));
+                    }
+                };
+                let trimmed = text.strip_suffix('\n').unwrap_or(text);
+                let Some(arg) = trimmed.strip_prefix("argument ") else {
+                    let reason = format!(
+                        "upload-archive protocol error: expected 'argument <arg>', got '{trimmed}'"
+                    );
+                    write_upload_archive_nack_and_flush(&mut output, &reason);
+                    return Err(CliError::fatal(reason)
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::CliInvalidArguments));
+                };
+                if arg == "-o"
+                    || arg == "--output"
+                    || arg.starts_with("--output=")
+                    || arg == "--remote"
+                    || arg.starts_with("--remote=")
+                    || arg == "--exec"
+                    || arg.starts_with("--exec=")
+                    || arg == "--add-file"
+                    || arg.starts_with("--add-file=")
+                    || arg == "--add-virtual-file"
+                    || arg.starts_with("--add-virtual-file=")
+                {
+                    let reason = format!("option '{arg}' is not allowed in upload-archive");
+                    write_upload_archive_nack_and_flush(&mut output, &reason);
+                    return Err(CliError::command_usage(reason).with_exit_code(128));
+                }
+                received_args.push(arg.to_string());
+            }
+            Err(error) => {
+                let reason = format!("failed to read upload-archive request: {error}");
+                write_upload_archive_nack_and_flush(&mut output, &reason);
+                return Err(CliError::fatal(reason)
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+        }
+    }
+
+    let mut cmd = match build_command(&target_git_dir, &received_args) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            write_upload_archive_nack_and_flush(&mut output, &err.to_string());
+            return Err(err);
+        }
+    };
+
+    write_pkt_line(&mut output, b"ACK\n")
+        .and_then(|()| write_pkt_flush(&mut output))
+        .and_then(|()| output.flush())
+        .map_err(|error| {
+            CliError::fatal(format!("failed to write upload-archive ACK: {error}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let msg = format!("failed to run local archive generator: {error}\n");
+            let _ = write_sideband_error_and_flush(&mut output, msg.as_bytes(), false);
+            return Err(
+                CliError::fatal(format!("failed to run local archive generator: {error}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            );
+        }
+    };
+
+    let (Some(mut child_stdout), Some(child_stderr)) = (child.stdout.take(), child.stderr.take())
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = write_sideband_error_and_flush(
+            &mut output,
+            b"upload-archive: failed to capture archiver pipes\n",
+            false,
+        );
+        return Err(
+            CliError::fatal("failed to capture local archive generator pipes")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        );
+    };
+
+    let mut stream_err: Option<(CliError, bool)> = None;
+    let stderr_capture = std::thread::scope(|scope| {
+        let stderr_handle =
+            scope.spawn(move || drain_bounded_stderr(child_stderr, limits.max_stderr_bytes));
+
+        let mut packet_buf = vec![0u8; 1 + MAX_SIDEBAND_CHUNK];
+        packet_buf[0] = 1u8;
+        loop {
+            match child_stdout.read(&mut packet_buf[1..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(error) = write_pkt_line(&mut output, &packet_buf[..1 + n]) {
+                        stream_err = Some((
+                            CliError::fatal(format!(
+                                "failed to write sideband archive data: {error}"
+                            ))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoWriteFailed),
+                            true,
+                        ));
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    stream_err = Some((
+                        CliError::fatal(format!(
+                            "failed to read local archive generator stdout: {error}"
+                        ))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                        false,
+                    ));
+                    break;
+                }
+            }
+        }
+        drop(child_stdout);
+        if stream_err.is_some() {
+            let _ = child.kill();
+        }
+
+        match stderr_handle.join() {
+            Ok(capture) => capture,
+            Err(_) => BoundedStderrCapture {
+                bytes: b"upload-archive: stderr reader thread panicked\n".to_vec(),
+                truncated: false,
+                read_err: Some(io::Error::other("stderr reader thread panicked")),
+            },
+        }
+    });
+
+    let status = child.wait().map_err(|error| {
+        if stream_err.is_none() {
+            let msg = format!("upload-archive: failed to wait for archiver: {error}\n");
+            let _ = write_sideband_error_and_flush(&mut output, msg.as_bytes(), false);
+        }
+        CliError::fatal(format!(
+            "failed to wait for local archive generator: {error}"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+
+    if let Some((err, wire_broken)) = stream_err {
+        if !wire_broken {
+            let _ = write_sideband_error_and_flush(
+                &mut output,
+                b"upload-archive: failed reading archive output\n",
+                false,
+            );
+        }
+        return Err(err);
+    }
+
+    if let Some(error) = stderr_capture.read_err {
+        let msg = format!("upload-archive: failed reading archiver stderr: {error}\n");
+        let _ = write_sideband_error_and_flush(&mut output, msg.as_bytes(), false);
+        return Err(CliError::fatal(format!(
+            "failed to read local archive generator stderr: {error}"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+
+    if !status.success() {
+        let _ = write_sideband_error_and_flush(
+            &mut output,
+            &stderr_capture.bytes,
+            stderr_capture.truncated,
+        );
+        return Err(CliError::fatal("upload-archive: archiver died with error")
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+    }
+
+    if !stderr_capture.bytes.is_empty() {
+        for chunk in stderr_capture.bytes.chunks(MAX_SIDEBAND_CHUNK) {
+            let mut packet = Vec::with_capacity(1 + chunk.len());
+            packet.push(2u8);
+            packet.extend_from_slice(chunk);
+            write_pkt_line(&mut output, &packet).map_err(|error| {
+                CliError::fatal(format!("failed to write sideband stderr: {error}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+        }
+        if stderr_capture.truncated {
+            let mut packet = Vec::with_capacity(1 + STDERR_TRUNCATED_SUFFIX.len());
+            packet.push(2u8);
+            packet.extend_from_slice(STDERR_TRUNCATED_SUFFIX);
+            write_pkt_line(&mut output, &packet).map_err(|error| {
+                CliError::fatal(format!("failed to write sideband stderr: {error}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+        }
+    }
+
+    write_pkt_flush(&mut output)
+        .and_then(|()| output.flush())
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to write upload-archive trailer flush: {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    Ok(())
+}
+
+fn validate_list_args(
+    args: &ArchiveArgs,
+    projection: Option<&ArchiveArgvProjection>,
 ) -> CliResult<()> {
     if let Some(extra) = args
         .treeish
@@ -2806,6 +4632,17 @@ async fn execute_list(
         )
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
+    Ok(())
+}
+
+/// Execute `libra archive --list` (or `--remote=. --list`) with strict
+/// validation before writing any bytes to stdout (AR-08, AR-09, AR-10, AR-18, AR-19).
+async fn execute_list(
+    args: &ArchiveArgs,
+    projection: Option<&ArchiveArgvProjection>,
+    is_remote: bool,
+) -> CliResult<()> {
+    validate_list_args(args, projection)?;
 
     let formats = list_archive_formats(is_remote).await?;
     let mut payload = String::new();
@@ -2908,13 +4745,24 @@ pub(crate) async fn execute_safe_with_projection(
                 .any(|e| matches!(e, ArchiveOrderedEvent::AddVirtualFile { .. }))
         });
 
-    let is_remote = validate_remote_options(&args, has_add_file, has_add_virtual_file)?;
+    let remote_mode = validate_remote_options(&args, has_add_file, has_add_virtual_file)?;
+
+    if let RemoteArchiveMode::External { remote, exec } = remote_mode {
+        return execute_external_remote_archive(&args, projection, &remote, exec.as_deref()).await;
+    }
+
+    let is_remote = matches!(remote_mode, RemoteArchiveMode::CurrentRepo);
 
     if args.list {
         return execute_list(&args, projection, is_remote).await;
     }
 
-    let format = resolve_format(&args)?;
+    let custom_filters = if args.format.is_some() || args.output.is_some() {
+        configured_tar_filters().await?
+    } else {
+        Vec::new()
+    };
+    let format = resolve_format_with_filters(&args, &custom_filters, is_remote)?;
     let (events, final_tree_prefix, compression_level) = resolve_ordered_inputs(&args, projection)?;
 
     let treeish_str = match args.treeish.as_deref() {
@@ -2959,17 +4807,17 @@ pub(crate) async fn execute_safe_with_projection(
         &mut tree_dirs,
     )?;
 
-    let attribute_sources = if args.worktree_attributes {
-        collect_worktree_attribute_sources()?
-    } else {
-        collect_tree_attribute_sources(&raw_leaves)?
-    };
-    let export_ignore = ExportIgnoreMatcher::from_sources(&attribute_sources);
+    let attr_matcher = load_archive_attribute_matcher(args.worktree_attributes, &raw_leaves)?;
 
-    let matched_leaves =
-        filter_entries_by_pathspecs_with_dirs(raw_leaves, &tree_dirs, &utf8_pathspecs)?;
+    let matched_leaves = filter_entries_by_pathspecs_with_dirs_and_attrs(
+        raw_leaves,
+        &tree_dirs,
+        &utf8_pathspecs,
+        &attr_matcher,
+    )?;
     let had_matched_leaves = !matched_leaves.is_empty();
-    let surviving_leaves = filter_export_ignored_entries(matched_leaves, &export_ignore);
+    let surviving_leaves =
+        filter_export_ignored_entries_by_tree_matcher(matched_leaves, &attr_matcher);
 
     // Build extra entries (`--add-file` / `--add-virtual-file`) in exact argv
     // order, each carrying the `--prefix` active at its argv position and
@@ -2997,9 +4845,22 @@ pub(crate) async fn execute_safe_with_projection(
             ))
             .with_stable_code(StableErrorCode::IoWriteFailed));
         }
+        // Apply `export-subst` `$Format:...$` placeholder substitution for
+        // commit-origin regular blobs (`DEFER-AR-02`).
+        let source = if let (Some(commit_id), Some(commit)) =
+            (target.origin.commit_id(), target.commit.as_ref())
+            && matches!(leaf.mode, TreeItemMode::Blob | TreeItemMode::BlobExecutable)
+            && attr_matcher.is_export_subst(&leaf.path)
+        {
+            let raw_bytes = load_entry_bytes_bounded(&leaf, MAX_ARCHIVE_BLOB_BYTES)?;
+            let expanded = apply_export_subst(&raw_bytes, &commit_id, commit);
+            ArchiveSource::Inline(expanded)
+        } else {
+            leaf.source
+        };
         entries.push(ArchiveEntry {
             path: full_path,
-            source: leaf.source,
+            source,
             mode: leaf.mode,
         });
     }
@@ -3356,8 +5217,8 @@ mod tests {
         let mut buf = Vec::new();
 
         write_tar_archive(&entries, None, &mut buf, 0).expect("write non-UTF-8 symlink target");
-        assert_eq!(&buf[..b"././@LongLink".len()], b"././@LongLink");
-        assert_eq!(buf[156], b'K');
+        assert_eq!(&buf[..b"PaxHeaders.0/".len()], b"PaxHeaders.0/");
+        assert_eq!(buf[156], b'x');
 
         let mut archive = tar::Archive::new(buf.as_slice());
         let mut entries = archive.entries().expect("read symlink tar entries");
@@ -3445,14 +5306,13 @@ mod tests {
             }
             let mut buf = Vec::new();
             let mut builder = tar::Builder::new(&mut buf);
-            let mut header = tar::Header::new_gnu();
-            header.set_size(0);
-            header.set_entry_type(tar::EntryType::Symlink);
 
-            let error = append_tar_symlink(
+            let error = append_tar_entry_with_pax(
                 &mut builder,
-                &mut header,
                 Path::new("link"),
+                tar::EntryType::Symlink,
+                0o644,
+                0,
                 target.as_slice(),
             )
             .expect_err("NUL in a symlink target must be rejected");
@@ -4192,5 +6052,527 @@ mod tests {
         let loaded =
             load_blob_content_bounded(&blob.id, 256).expect("blob within max_bytes must succeed");
         assert_eq!(loaded, payload);
+    }
+
+    #[test]
+    fn parse_ssh_remote_endpoint_handles_ssh_urls_scp_and_local_paths() {
+        assert_eq!(
+            parse_ssh_remote_endpoint("ssh://alice@example.com:2222/srv/repo.git"),
+            Some((
+                "alice@example.com".to_string(),
+                Some(2222),
+                "/srv/repo.git".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_ssh_remote_endpoint("git@github.com:org/repo.git"),
+            Some((
+                "git@github.com".to_string(),
+                None,
+                "org/repo.git".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_ssh_remote_endpoint("https://example.com/repo.git"),
+            None
+        );
+        assert_eq!(parse_ssh_remote_endpoint("file:///tmp/repo"), None);
+        assert_eq!(parse_ssh_remote_endpoint("./relative/repo"), None);
+        assert_eq!(parse_ssh_remote_endpoint("C:/windows/repo"), None);
+    }
+
+    #[test]
+    fn pkt_line_exchange_demuxes_sideband_and_rejects_channel_three() {
+        let mut fake_server_out = Vec::new();
+        write_pkt_line(&mut fake_server_out, b"ACK\n").expect("write ACK");
+        write_pkt_flush(&mut fake_server_out).expect("write ACK flush");
+        let mut ch1 = vec![1u8];
+        ch1.extend_from_slice(b"ARCHIVE_PAYLOAD");
+        write_pkt_line(&mut fake_server_out, &ch1).expect("write ch1");
+        let mut ch2 = vec![2u8];
+        ch2.extend_from_slice(b"remote progress\n");
+        write_pkt_line(&mut fake_server_out, &ch2).expect("write ch2");
+        write_pkt_flush(&mut fake_server_out).expect("write end flush");
+
+        let dir = tempdir().expect("tempdir");
+        let out_file = dir.path().join("remote.tar");
+        let mut sent = Vec::new();
+        run_upload_archive_pkt_line_exchange(
+            &mut sent,
+            Cursor::new(fake_server_out),
+            &["--format=tar".to_string(), "HEAD".to_string()],
+            Some(&out_file),
+        )
+        .expect("pkt-line exchange should succeed");
+
+        assert_eq!(
+            std::fs::read(&out_file).expect("read out"),
+            b"ARCHIVE_PAYLOAD"
+        );
+        let sent_str = String::from_utf8(sent).expect("utf8 request");
+        assert!(sent_str.contains("argument --format=tar\n"));
+        assert!(sent_str.contains("argument HEAD\n"));
+        assert!(sent_str.ends_with("0000"));
+
+        // Channel 3 fatal error must fail closed without committing output.
+        let mut err_server_out = Vec::new();
+        write_pkt_line(&mut err_server_out, b"ACK\n").expect("write ACK");
+        write_pkt_flush(&mut err_server_out).expect("write flush");
+        let mut ch3 = vec![3u8];
+        ch3.extend_from_slice(b"archiver died\n");
+        write_pkt_line(&mut err_server_out, &ch3).expect("write ch3");
+        write_pkt_flush(&mut err_server_out).expect("write flush");
+
+        let fail_file = dir.path().join("should-not-exist.tar");
+        let err = run_upload_archive_pkt_line_exchange(
+            Vec::new(),
+            Cursor::new(err_server_out),
+            &["HEAD".to_string()],
+            Some(&fail_file),
+        )
+        .expect_err("channel 3 must fail closed");
+        assert!(err.to_string().contains("archiver died"));
+        assert!(!fail_file.exists());
+    }
+
+    #[test]
+    fn pax_extended_header_emits_xheader_for_long_path_and_linkpath() {
+        let long_path = format!("{}/file.txt", "a".repeat(120));
+        let long_target = "t".repeat(130);
+        let entries = vec![
+            ArchiveEntry {
+                path: PathBuf::from(&long_path),
+                source: ArchiveSource::Inline(b"hello pax\n".to_vec()),
+                mode: TreeItemMode::Blob,
+            },
+            ArchiveEntry {
+                path: PathBuf::from("sym"),
+                source: ArchiveSource::Inline(long_target.as_bytes().to_vec()),
+                mode: TreeItemMode::Link,
+            },
+        ];
+
+        let mut tar_bytes = Vec::new();
+        write_tar_archive(&entries, None, &mut tar_bytes, 1_700_000_000).expect("write tar");
+
+        // Verify raw blocks include POSIX PAX extended header typeflag `'x'`.
+        let mut saw_xheader = false;
+        for block in tar_bytes.as_chunks::<512>().0 {
+            if block.iter().all(|&b| b == 0) {
+                break;
+            }
+            if block[156] == b'x' {
+                saw_xheader = true;
+                break;
+            }
+        }
+        assert!(saw_xheader, "long path/linkpath must emit PAX 'x' header");
+
+        let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
+        let mut parsed = Vec::new();
+        for item in archive.entries().expect("tar entries") {
+            let mut entry = item.expect("entry");
+            let path = entry.path().expect("path").into_owned();
+            let link = entry.link_name().expect("link").map(|l| l.into_owned());
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body).expect("read body");
+            parsed.push((path, link, body));
+        }
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, PathBuf::from(&long_path));
+        assert_eq!(parsed[0].2, b"hello pax\n");
+        assert_eq!(parsed[1].0, PathBuf::from("sym"));
+        assert_eq!(parsed[1].1, Some(PathBuf::from(&long_target)));
+    }
+
+    #[test]
+    fn apply_export_subst_expands_commit_placeholders_and_leaves_unclosed_literal() {
+        let tree_id = crate::internal::object_format::parse_repo_oid(
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        )
+        .expect("tree oid");
+        let commit = Commit::from_tree_id(tree_id, vec![], "subject line\n\nbody line\n");
+        let commit_id = commit.id;
+        let input =
+            b"id=$Format:%H$ short=$Format:%h$ subj=$Format:%s$ pct=$Format:%%$ raw=$Format:%H\n";
+        let output = apply_export_subst(input, &commit_id, &commit);
+        let text = String::from_utf8(output).expect("utf8");
+        let full = commit_id.to_string();
+        assert_eq!(
+            text,
+            format!(
+                "id={full} short={} subj=subject line pct=% raw=$Format:%H\n",
+                &full[..7]
+            )
+        );
+    }
+
+    fn make_fake_libra_repo_dir() -> tempfile::TempDir {
+        let dir = tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".libra")).expect("mkdir .libra");
+        dir
+    }
+
+    fn decode_all_pkt_lines(mut wire: &[u8]) -> Vec<PktLineRead> {
+        let mut packets = Vec::new();
+        loop {
+            match read_pkt_line(&mut wire).expect("valid pkt-line") {
+                PktLineRead::Eof => break,
+                pkt => packets.push(pkt),
+            }
+        }
+        packets
+    }
+
+    struct CountingReader<R> {
+        inner: R,
+        bytes_read: usize,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn upload_archive_rejects_excessive_arg_count_without_spawning_child() {
+        let repo = make_fake_libra_repo_dir();
+
+        // Build request with MAX_UPLOAD_ARCHIVE_ARGS + 100 packets; server must
+        // stop immediately on packet MAX_UPLOAD_ARCHIVE_ARGS + 1 without draining
+        // the trailing packets or spawning any child.
+        let mut request = Vec::new();
+        for idx in 0..(MAX_UPLOAD_ARCHIVE_ARGS + 100) {
+            write_pkt_line(&mut request, format!("argument arg{idx}\n").as_bytes())
+                .expect("write arg pkt");
+        }
+        write_pkt_flush(&mut request).expect("write flush");
+        let full_request_len = request.len();
+
+        let mut reader = CountingReader {
+            inner: Cursor::new(request),
+            bytes_read: 0,
+        };
+        let mut response = Vec::new();
+        let mut spawned = false;
+
+        let err = run_upload_archive_server_with_command_builder(
+            repo.path(),
+            &mut reader,
+            &mut response,
+            UploadArchiveLimits::default(),
+            |_, _| {
+                spawned = true;
+                Ok(std::process::Command::new("false"))
+            },
+        )
+        .expect_err("exceeding MAX_UPLOAD_ARCHIVE_ARGS must fail closed");
+
+        assert!(
+            !spawned,
+            "child command must never be built/spawned when arg count exceeds cap"
+        );
+        assert!(
+            reader.bytes_read < full_request_len,
+            "server must stop reading immediately upon exceeding arg count cap ({} vs {})",
+            reader.bytes_read,
+            full_request_len
+        );
+        assert!(
+            err.to_string().contains("argument count limit"),
+            "unexpected error: {err}"
+        );
+
+        let packets = decode_all_pkt_lines(&response);
+        assert_eq!(
+            packets.len(),
+            2,
+            "expected NACK packet + flush: {packets:?}"
+        );
+        match &packets[0] {
+            PktLineRead::Data(msg) => {
+                let text = String::from_utf8_lossy(msg);
+                assert!(
+                    text.starts_with("NACK ") && text.contains("argument count limit"),
+                    "expected NACK error packet, got: {text:?}"
+                );
+            }
+            other => panic!("expected NACK data packet, got {other:?}"),
+        }
+        assert_eq!(packets[1], PktLineRead::Flush);
+
+        // Client pkt-line handler must reject this NACK response cleanly.
+        let client_err = run_upload_archive_pkt_line_exchange(
+            Vec::new(),
+            Cursor::new(response),
+            &["HEAD".to_string()],
+            None,
+        )
+        .expect_err("client must reject NACK response");
+        assert!(client_err.to_string().contains("argument count limit"));
+    }
+
+    #[test]
+    fn upload_archive_rejects_excessive_aggregate_arg_bytes_without_spawning_child() {
+        let repo = make_fake_libra_repo_dir();
+
+        // 20 packets of ~60 KiB each (~1.2 MiB > 1 MiB cap) + trailing packets.
+        let big_arg = "a".repeat(60_000);
+        let mut request = Vec::new();
+        for _ in 0..25 {
+            write_pkt_line(&mut request, format!("argument {big_arg}\n").as_bytes())
+                .expect("write big arg pkt");
+        }
+        write_pkt_flush(&mut request).expect("write flush");
+        let full_request_len = request.len();
+
+        let mut reader = CountingReader {
+            inner: Cursor::new(request),
+            bytes_read: 0,
+        };
+        let mut response = Vec::new();
+        let mut spawned = false;
+
+        let err = run_upload_archive_server_with_command_builder(
+            repo.path(),
+            &mut reader,
+            &mut response,
+            UploadArchiveLimits::default(),
+            |_, _| {
+                spawned = true;
+                Ok(std::process::Command::new("false"))
+            },
+        )
+        .expect_err("exceeding MAX_UPLOAD_ARCHIVE_ARG_BYTES must fail closed");
+
+        assert!(
+            !spawned,
+            "child command must never be built/spawned when arg bytes exceed cap"
+        );
+        assert!(
+            reader.bytes_read <= MAX_UPLOAD_ARCHIVE_ARG_BYTES + 128
+                && reader.bytes_read < full_request_len,
+            "server must stop reading immediately upon exceeding arg byte cap (read {} of {})",
+            reader.bytes_read,
+            full_request_len
+        );
+        assert!(
+            err.to_string().contains("aggregate argument byte limit"),
+            "unexpected error: {err}"
+        );
+
+        let packets = decode_all_pkt_lines(&response);
+        assert_eq!(
+            packets.len(),
+            2,
+            "expected NACK packet + flush: {packets:?}"
+        );
+        match &packets[0] {
+            PktLineRead::Data(msg) => {
+                let text = String::from_utf8_lossy(msg);
+                assert!(
+                    text.starts_with("NACK ") && text.contains("aggregate argument byte limit"),
+                    "expected NACK byte-limit packet, got: {text:?}"
+                );
+            }
+            other => panic!("expected NACK data packet, got {other:?}"),
+        }
+        assert_eq!(packets[1], PktLineRead::Flush);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_archive_streams_multi_chunk_sideband_output_over_65k() {
+        let repo = make_fake_libra_repo_dir();
+
+        let mut request = Vec::new();
+        write_pkt_line(&mut request, b"argument --format=tar\n").expect("write fmt");
+        write_pkt_line(&mut request, b"argument HEAD\n").expect("write treeish");
+        write_pkt_flush(&mut request).expect("write flush");
+
+        // Emit exactly 204,800 bytes (200 KiB > 3 * 65,515) on stdout + progress on stderr.
+        let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; // 64 B
+        let expected_payload = line.repeat(3200).into_bytes(); // 204,800 bytes
+        let script = format!(
+            "line='{line}'\n\
+             k=\"$line$line$line$line$line$line$line$line$line$line$line$line$line$line$line$line\"\n\
+             b=\"$k$k$k$k$k$k$k$k\"\n\
+             i=0\n\
+             while [ $i -lt 25 ]; do\n\
+               printf '%s' \"$b\"\n\
+               i=$((i + 1))\n\
+             done\n\
+             printf 'streaming progress ok\\n' >&2\n"
+        );
+
+        let mut response = Vec::new();
+        let mut seen_args = Vec::new();
+        run_upload_archive_server_with_command_builder(
+            repo.path(),
+            Cursor::new(request),
+            &mut response,
+            UploadArchiveLimits::default(),
+            |_git_dir, args| {
+                seen_args = args.to_vec();
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.arg("-c").arg(&script);
+                Ok(cmd)
+            },
+        )
+        .expect("streaming upload-archive must succeed");
+
+        assert_eq!(seen_args, vec!["--format=tar", "HEAD"]);
+
+        let packets = decode_all_pkt_lines(&response);
+        assert!(
+            packets.len() >= 6,
+            "expected ACK, flush, >=4 ch1, ch2, flush: len={}",
+            packets.len()
+        );
+        assert_eq!(packets[0], PktLineRead::Data(b"ACK\n".to_vec()));
+        assert_eq!(packets[1], PktLineRead::Flush);
+        assert_eq!(packets.last(), Some(&PktLineRead::Flush));
+
+        let mut ch1_packet_count = 0usize;
+        let mut reassembled_stdout = Vec::new();
+        let mut reassembled_stderr = Vec::new();
+        for pkt in &packets[2..packets.len() - 1] {
+            match pkt {
+                PktLineRead::Data(payload) => {
+                    assert!(!payload.is_empty());
+                    assert!(
+                        payload.len() <= 1 + MAX_SIDEBAND_CHUNK,
+                        "sideband packet exceeded max chunk size: {}",
+                        payload.len()
+                    );
+                    match payload[0] {
+                        1 => {
+                            ch1_packet_count += 1;
+                            reassembled_stdout.extend_from_slice(&payload[1..]);
+                        }
+                        2 => reassembled_stderr.extend_from_slice(&payload[1..]),
+                        band => panic!("unexpected sideband channel {band}"),
+                    }
+                }
+                other => panic!("unexpected packet inside sideband stream: {other:?}"),
+            }
+        }
+        assert!(
+            ch1_packet_count >= 4,
+            "200 KiB stdout must emit >= 4 channel-1 packets, got {ch1_packet_count}"
+        );
+        assert_eq!(reassembled_stdout, expected_payload);
+        assert_eq!(reassembled_stderr, b"streaming progress ok\n");
+
+        // Also confirm full compatibility with the client pkt-line demuxer.
+        let out_dir = tempdir().expect("out tempdir");
+        let out_file = out_dir.path().join("streamed.tar");
+        run_upload_archive_pkt_line_exchange(
+            Vec::new(),
+            Cursor::new(response),
+            &["--format=tar".to_string(), "HEAD".to_string()],
+            Some(&out_file),
+        )
+        .expect("client must demux streamed multi-chunk response cleanly");
+        assert_eq!(
+            std::fs::read(&out_file).expect("read demuxed archive"),
+            expected_payload
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_archive_child_failure_emits_bounded_channel_three_without_deadlock() {
+        let repo = make_fake_libra_repo_dir();
+
+        let mut request = Vec::new();
+        write_pkt_line(&mut request, b"argument HEAD\n").expect("write arg");
+        write_pkt_flush(&mut request).expect("write flush");
+
+        // Write 128 KiB (> 64 KiB pipe buffer) to stderr while max_stderr_bytes
+        // is 256, proving concurrent draining prevents pipe deadlock AND emits
+        // a single bounded channel-3 packet + flush on non-zero exit.
+        let err_line = "ERR_PAYLOAD_0123456789abcdef0123456789abcdef0123456789abcdef012\n"; // 64 B
+        let script = format!(
+            "line='{err_line}'\n\
+             k=\"$line$line$line$line$line$line$line$line$line$line$line$line$line$line$line$line\"\n\
+             b=\"$k$k$k$k$k$k$k$k\"\n\
+             i=0\n\
+             while [ $i -lt 16 ]; do\n\
+               printf '%s' \"$b\" >&2\n\
+               i=$((i + 1))\n\
+             done\n\
+             exit 1\n"
+        );
+
+        let mut response = Vec::new();
+        let limits = UploadArchiveLimits {
+            max_stderr_bytes: 256,
+            ..UploadArchiveLimits::default()
+        };
+        let err = run_upload_archive_server_with_command_builder(
+            repo.path(),
+            Cursor::new(request),
+            &mut response,
+            limits,
+            |_git_dir, _args| {
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.arg("-c").arg(&script);
+                Ok(cmd)
+            },
+        )
+        .expect_err("non-zero child exit must fail");
+        assert!(err.to_string().contains("archiver died with error"));
+
+        let packets = decode_all_pkt_lines(&response);
+        assert_eq!(packets[0], PktLineRead::Data(b"ACK\n".to_vec()));
+        assert_eq!(packets[1], PktLineRead::Flush);
+        assert_eq!(packets.last(), Some(&PktLineRead::Flush));
+
+        let ch3_packets: Vec<&[u8]> = packets[2..packets.len() - 1]
+            .iter()
+            .filter_map(|p| match p {
+                PktLineRead::Data(d) if d.first() == Some(&3) => Some(&d[1..]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ch3_packets.len(),
+            1,
+            "expected exactly one channel-3 error packet"
+        );
+        let ch3_text = String::from_utf8_lossy(ch3_packets[0]);
+        assert!(
+            ch3_text.contains("ERR_PAYLOAD_"),
+            "channel-3 must preserve stderr prefix: {ch3_text}"
+        );
+        assert!(
+            ch3_text.contains("stderr truncated"),
+            "channel-3 must note stderr truncation: {ch3_text}"
+        );
+        assert!(
+            ch3_packets[0].len() <= 256 + STDERR_TRUNCATED_SUFFIX.len(),
+            "channel-3 payload must remain strictly bounded: {} bytes",
+            ch3_packets[0].len()
+        );
+
+        // Client demuxer must surface channel-3 as a fatal error and not commit output.
+        let out_dir = tempdir().expect("out tempdir");
+        let out_file = out_dir.path().join("must-not-exist.tar");
+        let client_err = run_upload_archive_pkt_line_exchange(
+            Vec::new(),
+            Cursor::new(response),
+            &["HEAD".to_string()],
+            Some(&out_file),
+        )
+        .expect_err("client must fail on channel-3 packet");
+        assert!(client_err.to_string().contains("ERR_PAYLOAD_"));
+        assert!(
+            !out_file.exists(),
+            "failed remote archive must not commit output"
+        );
     }
 }

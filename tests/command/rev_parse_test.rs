@@ -5629,3 +5629,222 @@ fn plm10_symrefs_in_branches_tags_remotes_all_glob_and_exclude() {
         vec!["refs/heads/b", "refs/heads/main", "refs/heads/to-remote"]
     );
 }
+
+#[test]
+fn plm04_short_repeatable_clamp_invalid_and_core_abbrev() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let full = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Repeatable `--short`: last wins.
+    let rep = run_libra_command(&["rev-parse", "--short=5", "--short=10", "HEAD"], p);
+    assert_cli_success(&rep, "repeatable --short=5 --short=10");
+    assert_eq!(String::from_utf8_lossy(&rep.stdout).trim(), &full[..10]);
+
+    // Clamping `<4` to 4 per Git `MINIMUM_ABBREV`.
+    for tiny in ["--short=0", "--short=2", "--short=3"] {
+        let out = run_libra_command(&["rev-parse", tiny, "HEAD"], p);
+        assert_cli_success(&out, tiny);
+        let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(
+            got.len() >= 4 && full.starts_with(&got),
+            "{tiny} must clamp to >=4, got {got:?}"
+        );
+        assert_eq!(got.len(), 4, "{tiny} expected len 4 in single-commit repo");
+    }
+
+    // Invalid `--short` values fail with exit 128 and specific diagnostic (not Needed a single revision).
+    for bad in ["--short=abc", "--short=-1"] {
+        let out = run_libra_command(&["rev-parse", bad, "HEAD"], p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{bad} must exit 128, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid --short length"),
+            "{bad} diagnostic must mention invalid --short length: {stderr}"
+        );
+    }
+
+    // `core.abbrev` via `-c` and repo config when bare `--short` is passed.
+    let cfg_12 = run_libra_command(&["-c", "core.abbrev=12", "rev-parse", "--short", "HEAD"], p);
+    assert_cli_success(&cfg_12, "-c core.abbrev=12 --short");
+    assert_eq!(String::from_utf8_lossy(&cfg_12.stdout).trim(), &full[..12]);
+
+    // Explicit `--short=6` overrides `core.abbrev=12`, and trailing bare `--short` restores `core.abbrev=12`.
+    let override_then_bare = run_libra_command(
+        &[
+            "-c",
+            "core.abbrev=12",
+            "rev-parse",
+            "--short=6",
+            "--short",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(
+        &override_then_bare,
+        "--short=6 --short under core.abbrev=12",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&override_then_bare.stdout).trim(),
+        &full[..12]
+    );
+
+    let cfg_no = run_libra_command(&["-c", "core.abbrev=no", "rev-parse", "--short", "HEAD"], p);
+    assert_cli_success(&cfg_no, "-c core.abbrev=no --short");
+    assert_eq!(String::from_utf8_lossy(&cfg_no.stdout).trim(), full);
+
+    let cfg_auto = run_libra_command(
+        &["-c", "core.abbrev=auto", "rev-parse", "--short", "HEAD"],
+        p,
+    );
+    assert_cli_success(&cfg_auto, "-c core.abbrev=auto --short");
+    assert_eq!(String::from_utf8_lossy(&cfg_auto.stdout).trim(), &full[..7]);
+
+    // Invalid `core.abbrev` values fail closed with exit 128.
+    for bad_cfg in ["core.abbrev=2", "core.abbrev=bogus"] {
+        let out = run_libra_command(&["-c", bad_cfg, "rev-parse", "--short", "HEAD"], p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{bad_cfg} must exit 128, got {:?}",
+            out.status.code()
+        );
+    }
+
+    // Repo-local `core.abbrev=11` works on both SQLite and Redb.
+    assert_cli_success(
+        &run_libra_command(&["config", "core.abbrev", "11"], p),
+        "config core.abbrev 11",
+    );
+    let local_11 = run_libra_command(&["rev-parse", "--short", "HEAD"], p);
+    assert_cli_success(&local_11, "repo core.abbrev=11");
+    assert_eq!(
+        String::from_utf8_lossy(&local_11.stdout).trim(),
+        &full[..11]
+    );
+}
+
+#[test]
+fn plm04_abbrev_ref_oid_and_tag_and_sq_trailing_space() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let full = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Create a tag so `--abbrev-ref` also tests tags.
+    assert_cli_success(&run_libra_command(&["tag", "v1"], p), "create tag v1");
+    let tag_short = run_libra_command(&["rev-parse", "--abbrev-ref", "refs/tags/v1"], p);
+    assert_cli_success(&tag_short, "--abbrev-ref refs/tags/v1");
+    assert_eq!(String::from_utf8_lossy(&tag_short.stdout).trim(), "v1");
+
+    // `--abbrev-ref <oid>` and `--abbrev-ref HEAD~0` succeed with empty stdout (matching Git).
+    for non_sym in [full.as_str(), "HEAD~0", "HEAD^{commit}"] {
+        let out = run_libra_command(&["rev-parse", "--abbrev-ref", non_sym], p);
+        assert_cli_success(&out, non_sym);
+        assert!(
+            out.stdout.is_empty(),
+            "--abbrev-ref {non_sym} must print nothing, got {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Unknown revision under `--abbrev-ref` exits 128.
+    let bogus = run_libra_command(&["rev-parse", "--abbrev-ref", "no-such-ref"], p);
+    assert_eq!(bogus.status.code(), Some(128));
+
+    // `--sq` exact Git trailing-space and multi-arg quoting parity.
+    let sq1 = run_libra_command(&["rev-parse", "--sq", "HEAD"], p);
+    assert_cli_success(&sq1, "--sq HEAD");
+    assert_eq!(String::from_utf8_lossy(&sq1.stdout), format!("'{full}' "));
+
+    let sq2 = run_libra_command(&["rev-parse", "--sq", "HEAD", "--", "a b", "c'd"], p);
+    assert_cli_success(&sq2, "--sq HEAD -- paths");
+    assert_eq!(
+        String::from_utf8_lossy(&sq2.stdout),
+        format!("'{full}' '--' 'a b' 'c'\\''d' ")
+    );
+}
+
+#[test]
+fn plm04_tc3170_gitlink_null_sha1_rejected_and_colon_submodule_resolves() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let zero = "0".repeat(head.len());
+
+    // TC-3170 part 1: `--cacheinfo` rejects gitlink null sha1 with exit 128.
+    let null_gitlink = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{zero},sub"),
+        ],
+        p,
+    );
+    assert_eq!(
+        null_gitlink.status.code(),
+        Some(128),
+        "null gitlink cacheinfo must exit 128: {}",
+        String::from_utf8_lossy(&null_gitlink.stderr)
+    );
+
+    // TC-3170 part 2: valid non-null 160000 gitlink resolves via `rev-parse :sub`
+    // even when the referenced commit does not exist in the superproject store.
+    let synthetic_oid = "1234567890abcdef1234567890abcdef12345678";
+    let add_gitlink = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{synthetic_oid},sub"),
+        ],
+        p,
+    );
+    assert_cli_success(&add_gitlink, "stage non-null 160000 gitlink");
+
+    let rev = run_libra_command(&["rev-parse", ":sub"], p);
+    assert_cli_success(&rev, "rev-parse :sub");
+    assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), synthetic_oid);
+}
+
+#[test]
+fn plm04_corrupt_pack_index_propagates_through_rev_parse_short_prefix() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let pack_dir = p.join(".libra/objects/pack");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    std::fs::write(
+        pack_dir.join("pack-0000000000000000000000000000000000000000.pack"),
+        b"PACK\x00\x00\x00\x02\x00\x00\x00\x00",
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("pack-0000000000000000000000000000000000000000.idx"),
+        b"corrupt",
+    )
+    .unwrap();
+
+    // Short hex prefix invokes `resolve_hash_atom_typed` -> `ClientStorage::search_result`
+    // -> `search_checked`, which must surface the corrupt pack index error rather than
+    // swallowing it as an unknown revision.
+    let out = run_libra_command(&["rev-parse", "abcdef0"], p);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-IO-001") || stderr.contains("LBR-REPO-002"),
+        "corrupt pack-index error must propagate as IO/RepoCorrupt, got: {stderr}"
+    );
+}

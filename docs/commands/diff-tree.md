@@ -67,6 +67,7 @@ recursion).
 | `--combined-all-paths` | List original pathnames from all parents in combined raw output (requires `-c` or `--cc`). | `libra diff-tree -c --combined-all-paths --raw HEAD` |
 | `-z`, `--null` | Do not quote pathnames and use NUL bytes as record and field terminators (pipes cleanly into [`libra diff-pairs -z`](diff-pairs.md)). | `libra diff-tree -r -z HEAD~1 HEAD` |
 | `--output=<file>` | Write human-readable diff output to `<file>` instead of stdout (ignored under `--json`/`--machine`; fails closed with `LBR-IO-002` / exit 128 on write error). | `libra diff-tree --output out.diff HEAD` |
+| `--indent-heuristic`, `--no-indent-heuristic` | Enable or disable the diff hunk indent heuristic (last-wins; overrides `diff.indentHeuristic`; `DFP-21`). | `libra diff-tree -p --no-indent-heuristic HEAD` |
 | `-- <path>...` | Limit the diff to paths. | `libra diff-tree a b -- src/` |
 | `--json` / `--machine` | Structured diff output using the shared `"diff"` command envelope (pretty JSON / single-line NDJSON; no text commit id header). | `libra --json diff-tree a b` |
 

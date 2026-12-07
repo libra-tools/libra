@@ -1,11 +1,12 @@
 # `libra read-tree`
 
-把一个 tree 对象读入 index —— [`write-tree`](write-tree.md) 的底层配套命令，是 `git read-tree` 的单树聚焦子集。
+把一个或多个 tree 对象读入 index —— [`write-tree`](write-tree.md) 的底层配套命令，支持单树读取、`--empty` 清空与 `-m` 两路/三路多树合并。
 
 ## 用法
 
 ```
-libra read-tree [--index-file <PATH>] [-n | --dry-run] [-u] [-m | --reset | --prefix=<PREFIX>] <tree-ish>
+libra read-tree [--index-file <PATH>] [-n | --dry-run] [--empty]
+libra read-tree [--index-file <PATH>] [-n | --dry-run] [-u] [-m | --reset | --prefix=<PREFIX>] <tree-ish>...
 ```
 
 ## 说明
@@ -20,7 +21,8 @@ libra read-tree [--index-file <PATH>] [-n | --dry-run] [-u] [-m | --reset | --pr
 
 - **默认（不带模式标志）：** 仅重建索引，替换全部条目并清除索引 v3 扩展位，不触碰工作树（单独传 `-u` 以退出码 `128` 拒绝）。
 - **`--reset`：** 将索引重置为 `<tree-ish>`——清除未合并 stage（1–3）、移除目标 tree 中不存在的条目、清除 `intent-to-add` 标志，并在目标 tree 仍包含的 stage-0 条目上保留 `skip-worktree` 位。不带 `-u` 时不触碰工作树。
-- **`-m` / `--merge`：** 单树合并进索引。不带 `-u` 时将 `<tree-ish>` 合并进当前索引，保留未提及条目并在被替换条目上保留 v3 扩展位（`skip-worktree` / `intent-to-add`）；带 `-u` 时按 Git 保护规则更新工作树，写入前拒绝未合并索引、已脏跟踪文件及未跟踪目标碰撞。
+- **`--empty`：** 不读取任何 `<tree-ish>` 直接清空索引（与 tree 参数、`--reset`、`-m`、`--prefix`、`-u` 互斥；`PLM-07`）。
+- **`-m` / `--merge`：** 单树、两路（`-m [-u] <tree1> <tree2>`）或三路（`-m [-u] <base> <head> <remote>`）合并进索引（`PLM-07`）。单树 `-m` 不带 `-u` 时将 `<tree-ish>` 合并进当前索引，保留未提及条目并在被替换条目上保留 v3 扩展位（`skip-worktree` / `intent-to-add`）；带 `-u` 时按 Git 保护规则更新工作树，写入前拒绝未合并索引、已脏跟踪文件及未跟踪目标碰撞。两路 `-m <tree1> <tree2>` 执行 Git 快进索引合并并在安全时保留本地索引改动；三路 `-m <base> <head> <remote>` 对干净解决路径写入 stage 0、对冲突路径写入 stage 1–3（带 `-u` 时物化干净路径并保留冲突路径供后续合并解决）。
 - **`--prefix=<PREFIX>`：** 把 `<tree-ish>` 读入 `<PREFIX>` 前缀下（`sub/` 与 `sub` 均规范化为 `sub/`；空 `--prefix=` 在无重叠时插入根目录），完整保留前缀外既有索引条目。拒绝前导 `/`、`..` 逃逸、未合并索引以及与既有索引条目的精确或文件/目录重叠（退出码 `128`，原索引不变）。不带 `-u` 时不触碰工作树；带 `-u` 时先校验无未跟踪碰撞，再仅物化新增前缀条目。
 
 ### 工作树更新（`-u`）与安全边界
@@ -47,7 +49,8 @@ libra read-tree [--index-file <PATH>] [-n | --dry-run] [-u] [-m | --reset | --pr
 | 选项 | 说明 | 示例 |
 |------|------|------|
 | `--index-file <PATH>` | 读写指定索引文件而非 `.libra/index`（相对路径以 CWD 为基准；有效符号链接保持链接本身不变并原地原子更新其解析目标且保留原权限；缺失父目录、目录、只读目标或悬空符号链接在首写前 fail-closed）。 | `libra read-tree --index-file scratch.idx -u --reset HEAD` |
-| `-m`, `--merge` | 单树合并进索引（不带 `-u` 仅改索引；带 `-u` 执行保护性工作树更新）；与 `--reset`、`--prefix` 互斥。 | `libra read-tree -m -u HEAD` |
+| `--empty` | 清空索引且不读取任何 tree（不可与 `<tree-ish>` 同时传入）。 | `libra read-tree --empty` |
+| `-m`, `--merge` | 单树、两路（`<tree1> <tree2>`）或三路（`<base> <head> <remote>`）合并进索引（带 `-u` 执行保护性工作树更新）；与 `--reset`、`--prefix` 互斥。 | `libra read-tree -m -u <base> <head> <remote>` |
 | `--reset` | 重置索引为 `<tree-ish>`（清除未合并 stage 与 `intent-to-add`，保留仍在 `<tree-ish>` 中的 `skip-worktree` 位）；与 `-m`、`--prefix` 互斥。 | `libra read-tree -u --reset HEAD` |
 | `-u` | 配合 `--reset`、`-m` 或 `--prefix` 物化工作树变更（无模式标志时拒绝）。 | `libra read-tree -u --reset HEAD` |
 | `-n`, `--dry-run` | 零写入干跑校验（不修改索引、工作树、数据库迁移、修复队列、锁或操作日志）。 | `libra read-tree -n --reset -u HEAD` |
@@ -93,8 +96,9 @@ libra --json read-tree -n --reset -u HEAD
 | 把 tree 读入 index | `libra read-tree <tree>` | `git read-tree <tree>` |
 | 重置 index 与工作树为 tree | `libra read-tree -u --reset <tree>` | `git read-tree -u --reset <tree>` |
 | 干跑校验 reset + 工作树更新 | `libra read-tree -n --reset -u <tree>` | `git read-tree -n --reset -u <tree>` |
-| 单树合并（`-m` / `-m -u`） | `libra read-tree -m [-u] <tree>` | `git read-tree -m [-u] <tree>` |
+| 多树合并（`-m` / `-m -u`） | `libra read-tree -m [-u] <t1> [<t2> [<t3>]]` | `git read-tree -m [-u] <t1> [<t2> [<t3>]]` |
+| 清空索引 | `libra read-tree --empty` | `git read-tree --empty` |
 | 单树前缀读取 | `libra read-tree --prefix=sub/ <tree>` | `git read-tree --prefix=sub/ <tree>` |
 | 把 index 写成 tree | `libra write-tree` | `git write-tree` |
 
-延后（未公开）：多 tree 合并（`read-tree -m <tree1> <tree2> [<tree3>]`）与 `160000` gitlink/submodule 工作树内容物化。
+延后：`160000` gitlink/submodule 工作树内容物化。

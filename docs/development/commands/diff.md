@@ -170,3 +170,4 @@ flowchart TD
 - `DFP-15`（`#841`）：完整实现 `--color-moved` `blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved` 与 `MIN_ALNUM_COUNT=20` 回退语义，在 `diff`/`log`/`show` 统一。
 - `DFP-23`（`#859`）：`GIT_EXTERNAL_DIFF` 传递实时工作树路径、支持类型变更与 `--output`。
 - `PLM-05`（`#540`）：工作树 diff 遵循索引 `CE_VALID`（`assume-unchanged`）标记。
+- 2026-12-06（Wave AE `DFP-02`/`28`、`GIC-11`）：显式暴露 `-p`/`--patch`、`--stat`-only 模式跳过 `textconv`（`t4030#18` / `TC-1173`）以及按驱动接入 `diff.<driver>.xfuncname`/`funcname`。

@@ -619,33 +619,20 @@ pub(crate) async fn run_pull(
             merge_target,
             rebase_target,
         } => {
-            let fetch_result = fetch::fetch_repository_with_result(
+            let (fetch_result, untracked_oid) = fetch::fetch_refspec_for_pull(
                 target.remote_config.clone(),
-                Some(remote_branch),
-                // `pull` integrates exactly the requested branch; a single-branch fetch
-                // errors with git-parity `couldn't find remote ref` when it is absent
-                // instead of silently fetching all refs (issues/480 HP-11).
-                true,
+                remote_branch,
                 args.depth,
-                false,
-                // `git pull` auto-follows tags (and honours remote.<name>.tagOpt).
-                None,
-                false,
-                // `pull` does not prune; use `fetch --prune` or `remote prune`.
-                false,
-                // `pull` does not prune tags either.
-                false,
                 args.notes,
                 &child_output,
-                false,
-                None,
-                &[],
-                false,
-                None,
-                None,
             )
             .await
             .map_err(PullError::Fetch)?;
+            let (merge_target, rebase_target) = if let Some(direct_oid) = untracked_oid {
+                (direct_oid.clone(), direct_oid)
+            } else {
+                (merge_target, rebase_target)
+            };
             (fetch_result, merge_target, rebase_target)
         }
         PullFetchTarget::RemoteHead => {
@@ -660,8 +647,8 @@ pub(crate) async fn run_pull(
             (fetch_result, head_oid.clone(), head_oid)
         }
     };
-    // The pull-internal fetch writes no FETCH_HEAD and its ref updates
-    // completed inside — release the pack's `.keep` pin now.
+    fetch::write_fetch_head_for_single_remote(&fetch_result).map_err(PullError::Fetch)?;
+    // FETCH_HEAD and ref updates have landed — release the pack's `.keep` pin now.
     fetch_result.release_pack_pin();
 
     let fetch_summary = PullFetchResult {
@@ -1054,16 +1041,15 @@ async fn resolve_effective_pull_options(
 
     // 2. When no CLI fast-forward flag was given, read `pull.ff`; any CLI
     //    `--rebase[=<mode>]`/`--no-rebase` relaxes `pull.ff=only` to `--ff`.
-    let opt_ff = match cli_ff {
-        Some(policy) => policy,
-        None => {
-            let configured = configured_pull_ff().await?;
+    let pull_ff_explicit = match cli_ff {
+        Some(policy) => Some(policy),
+        None => configured_pull_ff_explicit().await?.map(|configured| {
             if cli_rebase.is_some() && configured == FastForwardPolicy::Only {
                 FastForwardPolicy::Allow
             } else {
                 configured
             }
-        }
+        }),
     };
 
     // 3. When no CLI rebase flag was given, read `branch.<name>.rebase` (when
@@ -1074,17 +1060,24 @@ async fn resolve_effective_pull_options(
         None => configured_pull_rebase(branch).await?,
     };
 
-    // 4-5. `--ff-only` (CLI or unrelaxed `pull.ff=only`) forces fast-forward
-    //      merge dispatch; otherwise `requested_rebase` decides the mode.
-    let rebase_mode = if opt_ff == FastForwardPolicy::Only {
+    // 4. `--ff-only` (CLI or unrelaxed `pull.ff=only`) forces fast-forward
+    //    merge dispatch; otherwise `requested_rebase` decides the mode.
+    //    (`merge.ff=only` does NOT override `pull.rebase`.)
+    let rebase_mode = if pull_ff_explicit == Some(FastForwardPolicy::Only) {
         RebaseMode::False
     } else {
         requested_rebase
     };
 
+    // 5. When dispatching to merge and neither CLI `--ff`/`--no-ff`/`--ff-only`
+    //    nor `pull.ff` was configured, inherit `merge.ff` (Git `t7601` parity).
     let (ff_only, no_ff) = if rebase_mode.is_enabled() {
         (false, false)
     } else {
+        let opt_ff = match pull_ff_explicit {
+            Some(policy) => policy,
+            None => configured_merge_ff().await?,
+        };
         match opt_ff {
             FastForwardPolicy::Allow => (false, false),
             FastForwardPolicy::NoFf => (false, true),
@@ -1113,17 +1106,28 @@ async fn configured_pull_rebase(branch: Option<&str>) -> Result<RebaseMode, Pull
     Ok(RebaseMode::False)
 }
 
-async fn configured_pull_ff() -> Result<FastForwardPolicy, PullError> {
+async fn configured_pull_ff_explicit() -> Result<Option<FastForwardPolicy>, PullError> {
     let Some(value) = read_pull_config("pull.ff").await? else {
+        return Ok(None);
+    };
+    parse_ff_policy_value("pull.ff", &value).map(Some)
+}
+
+async fn configured_merge_ff() -> Result<FastForwardPolicy, PullError> {
+    let Some(value) = read_pull_config("merge.ff").await? else {
         return Ok(FastForwardPolicy::Allow);
     };
+    parse_ff_policy_value("merge.ff", &value)
+}
+
+fn parse_ff_policy_value(key: &str, value: &str) -> Result<FastForwardPolicy, PullError> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" | "1" => Ok(FastForwardPolicy::Allow),
         "false" | "no" | "off" | "0" => Ok(FastForwardPolicy::NoFf),
         "only" => Ok(FastForwardPolicy::Only),
         _ => Err(PullError::InvalidConfig {
-            key: "pull.ff".to_string(),
-            value,
+            key: key.to_string(),
+            value: value.to_string(),
             expected: "true, false, or only",
         }),
     }
@@ -1848,6 +1852,7 @@ fn map_merge_error_to_cli(error: &merge::PullMergeError) -> CliError {
         | merge::PullMergeError::DirtyStaged { .. }
         | merge::PullMergeError::OctopusMergeFailed
         | merge::PullMergeError::UntrackedOverwrite { .. }
+        | merge::PullMergeError::UntrackedDirectoryOverwrite { .. }
         | merge::PullMergeError::MergeInProgress
         | merge::PullMergeError::UnresolvedConflicts => CliError::failure(error.to_string())
             .with_stable_code(StableErrorCode::ConflictOperationBlocked)

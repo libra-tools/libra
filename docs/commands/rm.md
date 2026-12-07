@@ -234,3 +234,6 @@ rm reads pathspecs from stdin and validates source flags.
 rm -n uses the short flag and exits via SIGPIPE on a closed pipe.
 
 `libra rm <path>` removes every index stage for an unmerged path (including stage-1-only sources), deletes an existing worktree file even if modified, and succeeds when the file is already absent.
+## Wave AE Notes (`DFP-20`)
+
+- `libra rm -f` cleanly removes a tracked file entry from the index even when the working-tree path has been replaced by a directory (`t4013#216`).

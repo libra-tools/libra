@@ -7388,3 +7388,280 @@ esac
     );
     assert_eq!(env.ok(&repo, &["rev-parse", "HEAD"]), s1);
 }
+
+/// CFP-24 (`#999`, `t/t7601-merge-pull-config.sh#1-#17` / TC-1849 `#8`):
+/// `pull . c1`, `pull --ff . c1`, `pull . refs/tags/c1`, annotated tag pull,
+/// named remote `pull origin v1`, and `merge.ff=false` inheritance on `pull`.
+#[test]
+fn pull_tag_and_merge_ff_matrix_t7601_cfp24() {
+    let env = PlEnv::new();
+
+    // Helper: create a repo with c0 (main), c1 (descendant tag), c1_annot (annotated tag),
+    // and c2 (diverged from c0).
+    let setup = |name: &str| {
+        let repo = env.root.join(name);
+        env.init_repo(&repo);
+        let c0 = env.commit(&repo, "f.txt", "c0\n", "c0");
+        env.ok(&repo, &["tag", "c0"]);
+        env.ok(&repo, &["switch", "--detach", "HEAD"]);
+        let c1 = env.commit(&repo, "c1.txt", "c1\n", "c1");
+        env.ok(&repo, &["tag", "c1"]);
+        env.ok(&repo, &["tag", "-a", "c1_annot", "-m", "annotated c1"]);
+        env.ok(&repo, &["switch", "main"]);
+        (repo, c0, c1)
+    };
+
+    // 1. Default `pull . c1` fast-forwards to c1 and writes FETCH_HEAD.
+    let (r1, _c0, c1) = setup("r1");
+    env.ok(&r1, &["pull", ".", "c1"]);
+    assert_eq!(env.ok(&r1, &["rev-parse", "HEAD"]), c1);
+    assert_eq!(
+        env.ok(&r1, &["log", "-1", "--format=%P"])
+            .split_whitespace()
+            .count(),
+        1
+    );
+    let fh1 = fs::read_to_string(r1.join(".libra/FETCH_HEAD")).expect("read FETCH_HEAD");
+    assert_eq!(fh1, format!("{c1}\t\ttag 'c1' of .\n"));
+
+    // 2. TC-1849 (`t7601#8`): `merge.ff=false` makes `pull . c1` create a 2-parent merge commit,
+    //    while explicit `pull --ff . c1` overrides `merge.ff=false` and fast-forwards.
+    let (r2, c0, c1) = setup("r2");
+    env.ok(&r2, &["config", "merge.ff", "false"]);
+    env.ok(&r2, &["pull", ".", "c1"]);
+    let parents: Vec<String> = env
+        .ok(&r2, &["log", "-1", "--format=%P"])
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        parents,
+        vec![c0.clone(), c1.clone()],
+        "merge.ff=false must create 2-parent merge"
+    );
+
+    env.ok(&r2, &["reset", "--hard", "c0"]);
+    env.ok(&r2, &["pull", "--ff", ".", "c1"]);
+    assert_eq!(env.ok(&r2, &["rev-parse", "HEAD"]), c1);
+
+    // 3. Explicit `pull . refs/tags/c1` and annotated tag `pull . c1_annot`.
+    let (r3, _c0, c1) = setup("r3");
+    env.ok(&r3, &["pull", ".", "refs/tags/c1"]);
+    assert_eq!(env.ok(&r3, &["rev-parse", "HEAD"]), c1);
+
+    let (r4, _c0, c1) = setup("r4");
+    env.ok(&r4, &["pull", ".", "c1_annot"]);
+    assert_eq!(env.ok(&r4, &["rev-parse", "HEAD"]), c1);
+
+    // 4. Named remote `pull origin v1` fetches annotated tag without needing local branch `v1`.
+    let up = env.root.join("up_tag");
+    env.init_repo(&up);
+    let _u0 = env.commit(&up, "base.txt", "base\n", "base");
+    let down = env.root.join("down_tag");
+    env.ok(
+        &env.root,
+        &["clone", up.to_str().unwrap(), down.to_str().unwrap()],
+    );
+    env.ok(&down, &["config", "user.name", "Pull Test"]);
+    env.ok(&down, &["config", "user.email", "pull@example.com"]);
+    let u1 = env.commit(&up, "v1.txt", "v1\n", "release v1");
+    env.ok(&up, &["tag", "-a", "v1", "-m", "tag v1"]);
+    env.ok(&down, &["pull", "origin", "v1"]);
+    assert_eq!(env.ok(&down, &["rev-parse", "HEAD"]), u1);
+    assert_eq!(fs::read_to_string(down.join("v1.txt")).unwrap(), "v1\n");
+}
+
+/// MP2-08 (`#994`, `t/t7601-merge-pull-config.sh` TC-1853/1854/1857/2110..2114/2119/2120):
+/// Pull with `pull.rebase=true`, `pull.ff=only`, `--rebase --no-ff`, `--rebase --ff`,
+/// `--ff-only --rebase` against lightweight & annotated tags, plus Git-compatible
+/// rebase conflict diagnostics on stderr and recovery via `--continue`/`--abort`/`--skip`.
+#[test]
+fn pull_rebase_tag_and_ff_config_matrix_t7601_mp208() {
+    let env = PlEnv::new();
+
+    // Helper: create a repo with c0 -> c1 (tag `c1` + annotated `c1_annot`) and
+    // optionally diverged local commit c2 on `main` (either non-conflicting or conflicting).
+    let make_repo = |name: &str, diverge: Option<(&str, &str)>| {
+        let repo = env.root.join(name);
+        env.init_repo(&repo);
+        let c0 = env.commit(&repo, "shared.txt", "base\n", "c0");
+        env.ok(&repo, &["tag", "c0"]);
+        env.ok(&repo, &["switch", "--detach", "HEAD"]);
+        let c1 = env.commit(&repo, "shared.txt", "from-c1\n", "c1 commit");
+        env.ok(&repo, &["tag", "c1"]);
+        env.ok(&repo, &["tag", "-a", "c1_annot", "-m", "annotated c1"]);
+        env.ok(&repo, &["switch", "main"]);
+        if let Some((file, content)) = diverge {
+            env.commit(&repo, file, content, "local c2 commit");
+        }
+        (repo, c0, c1)
+    };
+
+    // 1. TC-1853 / TC-2110 (`t7601#6`): `-c pull.rebase=true pull . c1` on diverged history rebases linearly onto c1.
+    let (r1, _c0, c1) = make_repo("mp208_r1", Some(("local.txt", "local\n")));
+    env.ok(&r1, &["-c", "pull.rebase=true", "pull", ".", "c1"]);
+    assert_eq!(env.ok(&r1, &["rev-parse", "HEAD~1"]), c1);
+    assert_eq!(
+        env.ok(&r1, &["log", "-1", "--format=%P"])
+            .split_whitespace()
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(r1.join("shared.txt")).unwrap(),
+        "from-c1\n"
+    );
+    assert_eq!(fs::read_to_string(r1.join("local.txt")).unwrap(), "local\n");
+
+    // 2. Annotated tag rebase (`-c pull.rebase=true pull . c1_annot`).
+    let (r2, _c0, c1) = make_repo("mp208_r2", Some(("local.txt", "local\n")));
+    env.ok(&r2, &["-c", "pull.rebase=true", "pull", ".", "c1_annot"]);
+    assert_eq!(env.ok(&r2, &["rev-parse", "HEAD~1"]), c1);
+
+    // 3. TC-2111..2114 / TC-2119 / TC-2120:
+    //    `merge.ff=only` + `pull.rebase=true`, `--rebase --no-ff`, `--rebase --ff`,
+    //    and `-c pull.rebase=true pull --no-ff . c1` rebase diverged history cleanly onto tag `c1`.
+    for (label, args) in [
+        (
+            "merge_ff_only_and_rebase",
+            vec![
+                "-c",
+                "merge.ff=only",
+                "-c",
+                "pull.rebase=true",
+                "pull",
+                ".",
+                "c1",
+            ],
+        ),
+        (
+            "rebase_no_ff",
+            vec!["pull", "--rebase", "--no-ff", ".", "c1"],
+        ),
+        ("rebase_ff", vec!["pull", "--rebase", "--ff", ".", "c1"]),
+        (
+            "config_rebase_cli_no_ff",
+            vec!["-c", "pull.rebase=true", "pull", "--no-ff", ".", "c1"],
+        ),
+    ] {
+        let (r, _c0, c1) = make_repo(&format!("mp208_{label}"), Some(("local.txt", "local\n")));
+        env.ok(&r, &args);
+        assert_eq!(
+            env.ok(&r, &["rev-parse", "HEAD~1"]),
+            c1,
+            "{label}: expected HEAD~1 == c1"
+        );
+        assert_eq!(
+            env.ok(&r, &["log", "-1", "--format=%P"])
+                .split_whitespace()
+                .count(),
+            1,
+            "{label}: expected linear rebased commit"
+        );
+    }
+
+    // 3b. Git parity (`t7601` / TC-2114/2119/2120): `pull.ff=only` and `--ff-only` override
+    //     `pull.rebase=true` / `--rebase` — refusing diverged history with exit 128
+    //     ("Not possible to fast-forward, aborting.") and fast-forwarding non-diverged history.
+    for (label, args) in [
+        (
+            "pull_ff_only_and_rebase",
+            vec![
+                "-c",
+                "pull.ff=only",
+                "-c",
+                "pull.rebase=true",
+                "pull",
+                ".",
+                "c1",
+            ],
+        ),
+        (
+            "ff_only_rebase",
+            vec!["pull", "--ff-only", "--rebase", ".", "c1"],
+        ),
+    ] {
+        let (r_div, _c0, _c1) = make_repo(
+            &format!("mp208_div_{label}"),
+            Some(("local.txt", "local\n")),
+        );
+        let before = env.ok(&r_div, &["rev-parse", "HEAD"]);
+        let fail = env.run(&r_div, &args);
+        assert_eq!(
+            fail.status.code(),
+            Some(128),
+            "{label} diverged must exit 128"
+        );
+        let stderr = String::from_utf8_lossy(&fail.stderr);
+        assert!(
+            stderr.contains("Not possible to fast-forward, aborting."),
+            "{label} diverged stderr:\n{stderr}"
+        );
+        assert_eq!(env.ok(&r_div, &["rev-parse", "HEAD"]), before);
+
+        let (r_ff, _c0, c1) = make_repo(&format!("mp208_ff_{label}"), None);
+        env.ok(&r_ff, &args);
+        assert_eq!(
+            env.ok(&r_ff, &["rev-parse", "HEAD"]),
+            c1,
+            "{label} fast-forwardable must advance to c1"
+        );
+    }
+
+    // 4. TC-1854 / TC-1857: `pull --rebase . c1` replay conflict emits Git-compatible stderr
+    //    diagnostics (`Auto-merging`, `CONFLICT (content)`, `error: could not apply`, `hint:`)
+    //    and preserves `--continue` / `--abort` / `--skip` and `--json`.
+    let (rc, _c0, c1) = make_repo("mp208_conflict", Some(("shared.txt", "from-local\n")));
+    let out = env.run(&rc, &["pull", "--rebase", ".", "c1"]);
+    assert!(!out.status.success(), "conflicting pull --rebase must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Auto-merging shared.txt"),
+        "missing Auto-merging:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("CONFLICT (content): Merge conflict in shared.txt"),
+        "missing CONFLICT (content):\n{stderr}"
+    );
+    assert!(
+        stderr.contains("error: could not apply "),
+        "missing 'error: could not apply':\n{stderr}"
+    );
+    assert!(
+        stderr.contains("local c2 commit"),
+        "missing commit subject:\n{stderr}"
+    );
+    assert!(stderr.contains("hint:"), "missing hint lines:\n{stderr}");
+
+    // Resolve and `--continue` succeeds cleanly.
+    fs::write(rc.join("shared.txt"), "resolved\n").expect("write resolved");
+    env.ok(&rc, &["add", "shared.txt"]);
+    env.ok(&rc, &["rebase", "--continue"]);
+    assert_eq!(env.ok(&rc, &["rev-parse", "HEAD~1"]), c1);
+    assert_eq!(
+        fs::read_to_string(rc.join("shared.txt")).unwrap(),
+        "resolved\n"
+    );
+
+    // `--abort` restores original HEAD; `--skip` finishes at c1; `--json` stays pure JSON.
+    let (ra, _c0, _c1) = make_repo("mp208_abort", Some(("shared.txt", "from-local\n")));
+    let before_abort = env.ok(&ra, &["rev-parse", "HEAD"]);
+    let json_conflict = env.run(&ra, &["--json", "pull", "--rebase", ".", "c1"]);
+    assert!(!json_conflict.status.success());
+    let json_stderr = String::from_utf8_lossy(&json_conflict.stderr);
+    assert!(
+        !json_stderr.contains("Auto-merging"),
+        "--json mode must not leak human rebase lines to stderr:\n{json_stderr}"
+    );
+    env.ok(&ra, &["rebase", "--abort"]);
+    assert_eq!(env.ok(&ra, &["rev-parse", "HEAD"]), before_abort);
+
+    let (rs, _c0, c1) = make_repo("mp208_skip", Some(("shared.txt", "from-local\n")));
+    assert!(
+        !env.run(&rs, &["pull", "--rebase", ".", "c1"])
+            .status
+            .success()
+    );
+    env.ok(&rs, &["rebase", "--skip"]);
+    assert_eq!(env.ok(&rs, &["rev-parse", "HEAD"]), c1);
+}

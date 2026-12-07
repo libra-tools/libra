@@ -2800,9 +2800,10 @@ async fn init_config_with_store(
     shared_mode: Option<&SharedMode>,
 ) -> Result<String, DbErr> {
     let ignorecase_text = if ignore_case { "true" } else { "false" };
+    let repo_format_version = if object_format != "sha1" { "1" } else { "0" };
     #[cfg(not(target_os = "windows"))]
     let entries = [
-        ("repositoryformatversion", "0"),
+        ("repositoryformatversion", repo_format_version),
         ("filemode", "true"),
         ("bare", if is_bare { "true" } else { "false" }),
         ("logallrefupdates", "true"),
@@ -2811,7 +2812,7 @@ async fn init_config_with_store(
 
     #[cfg(target_os = "windows")]
     let entries = [
-        ("repositoryformatversion", "0"),
+        ("repositoryformatversion", repo_format_version),
         ("filemode", "false"),
         ("bare", if is_bare { "true" } else { "false" }),
         ("logallrefupdates", "true"),
@@ -2828,6 +2829,11 @@ async fn init_config_with_store(
     ConfigKv::set_with_store(store, "core.objectformat", object_format, false)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
+    if object_format != "sha1" {
+        ConfigKv::set_with_store(store, "extensions.objectformat", object_format, false)
+            .await
+            .map_err(|error| DbErr::Custom(error.to_string()))?;
+    }
     ConfigKv::set_with_store(store, "core.initrefformat", ref_format.as_str(), false)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
@@ -2863,9 +2869,10 @@ async fn init_config(
     // Linux records false, macOS records what the volume actually is, and a
     // case-sensitive NTFS volume on Windows records false too.
     let ignorecase_text = if ignore_case { "true" } else { "false" };
+    let repo_format_version = if object_format != "sha1" { "1" } else { "0" };
     #[cfg(not(target_os = "windows"))]
     let entries = [
-        ("repositoryformatversion", "0"),
+        ("repositoryformatversion", repo_format_version),
         ("filemode", "true"),
         ("bare", if is_bare { "true" } else { "false" }),
         ("logallrefupdates", "true"),
@@ -2874,7 +2881,7 @@ async fn init_config(
 
     #[cfg(target_os = "windows")]
     let entries = [
-        ("repositoryformatversion", "0"),
+        ("repositoryformatversion", repo_format_version),
         ("filemode", "false"),
         ("bare", if is_bare { "true" } else { "false" }),
         ("logallrefupdates", "true"),
@@ -2892,6 +2899,11 @@ async fn init_config(
     ConfigKv::set_with_conn(&txn, "core.objectformat", object_format, false)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
+    if object_format != "sha1" {
+        ConfigKv::set_with_conn(&txn, "extensions.objectformat", object_format, false)
+            .await
+            .map_err(|error| DbErr::Custom(error.to_string()))?;
+    }
     ConfigKv::set_with_conn(&txn, "core.initrefformat", ref_format.as_str(), false)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;

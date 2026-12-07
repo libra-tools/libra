@@ -4460,3 +4460,42 @@ fn restore_pathspec_from_file_error_conditions_tc2624() {
         assert_untouched(label);
     }
 }
+
+/// CSR2-14 AC1 (`#1008`): `restore` refusing to replace a non-empty worktree
+/// directory emits Git's directory-overwrite diagnostic AND preserves the
+/// untracked file inside the directory with `LBR-CONFLICT-002`.
+#[test]
+fn restore_refuses_non_empty_worktree_dir_with_git_diagnostic_csr214() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("item"), "tracked file\n").expect("write item");
+    assert_cli_success(&run_libra_command(&["add", "item"], p), "add item");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add item", "--no-verify"], p),
+        "commit item",
+    );
+
+    std::fs::remove_file(p.join("item")).expect("rm item");
+    std::fs::create_dir_all(p.join("item")).expect("mkdir item");
+    std::fs::write(p.join("item/precious.txt"), "keep\n").expect("write precious");
+
+    let out = run_libra_command(&["restore", "item"], p);
+    assert!(
+        !out.status.success(),
+        "restore over non-empty dir must fail"
+    );
+    let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CONFLICT-002");
+    assert!(
+        stderr.contains("Updating the following directories would lose untracked files in them:"),
+        "missing Git directory-overwrite diagnostic:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("refusing to replace non-empty worktree directory 'item'"),
+        "missing stable worktree dir refusal text:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("item/precious.txt")).expect("read precious"),
+        "keep\n"
+    );
+}

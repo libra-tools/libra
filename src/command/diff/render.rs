@@ -328,7 +328,12 @@ pub(super) fn render_diff_output(
     // when --quiet is set (quiet only suppresses stdout, not file writes).
     // `-z` NUL-terminates each record; `--name-status` then separates the
     // status and path with a NUL instead of a tab.
-    let rendered = if args.raw && !(args.plumbing_raw_with_patch || args.patch_with_raw) {
+    let raw_with_patch = (args.raw && (args.plumbing_raw_with_patch || args.patch))
+        || (args.patch_with_raw && !args.no_patch);
+    let stat_with_patch = (stat_output_requested(args)
+        && (args.plumbing_stat_with_patch || args.patch))
+        || (args.patch_with_stat && !args.no_patch);
+    let rendered = if args.raw && !raw_with_patch {
         format_diff_raw_with_options(
             result,
             args.null,
@@ -382,9 +387,7 @@ pub(super) fn render_diff_output(
     } else if args.numstat {
         let mut out = format_numstat_output_with_quote(result, args.null, quote_path);
         if !args.null {
-            if stat_output_requested(args)
-                && !(args.plumbing_stat_with_patch || args.patch_with_stat)
-            {
+            if stat_output_requested(args) && !stat_with_patch {
                 let stat = format_diff_stat_output_with_options(
                     result,
                     DiffStatOptions {
@@ -430,9 +433,7 @@ pub(super) fn render_diff_output(
             }
         }
         out
-    } else if stat_output_requested(args)
-        && !(args.plumbing_stat_with_patch || args.patch_with_stat)
-    {
+    } else if stat_output_requested(args) && !stat_with_patch {
         let mut out = format_diff_stat_output_with_options(
             result,
             DiffStatOptions {
@@ -530,45 +531,42 @@ pub(super) fn render_diff_output(
     // line, then the patch; `--patch-with-stat` prints the diffstat, a blank
     // line, then the patch. Plumbing wrappers request the same combinations
     // through the shared renderer.
-    let rendered =
-        if (args.raw && args.plumbing_raw_with_patch) || (args.patch_with_raw && !args.no_patch) {
-            let raw = format_diff_raw_with_quote(result, args.null, args.plumbing_raw, quote_path);
-            if raw.is_empty() {
-                rendered
-            } else if rendered.is_empty() {
-                // Git's `diff-files --patch-with-raw` / `-p --raw` keeps the separator
-                // blank line after non-empty raw records even when the patch body is
-                // empty (e.g., stat-dirty worktree entries; P-DFF-09).
-                if args.plumbing_raw_with_patch {
-                    format!("{raw}\n")
-                } else {
-                    raw
-                }
+    let rendered = if raw_with_patch {
+        let raw = format_diff_raw_with_quote(result, args.null, args.plumbing_raw, quote_path);
+        if raw.is_empty() {
+            rendered
+        } else if rendered.is_empty() {
+            // Git's `diff-files --patch-with-raw` / `-p --raw` keeps the separator
+            // blank line after non-empty raw records even when the patch body is
+            // empty (e.g., stat-dirty worktree entries; P-DFF-09).
+            if args.plumbing_raw_with_patch {
+                format!("{raw}\n")
             } else {
-                format!("{raw}\n\n{rendered}")
-            }
-        } else if (args.stat && args.plumbing_stat_with_patch)
-            || (args.patch_with_stat && !args.no_patch)
-        {
-            let stat = format_diff_stat_output_with_options(
-                result,
-                DiffStatOptions {
-                    compact: args.compact_summary,
-                    stat_count: args.stat_count,
-                    stat_name_width: args.stat_name_width,
-                    quote_path,
-                },
-            );
-            if stat.is_empty() {
-                rendered
-            } else if rendered.is_empty() {
-                stat
-            } else {
-                format!("{stat}\n\n{rendered}")
+                raw
             }
         } else {
+            format!("{raw}\n\n{rendered}")
+        }
+    } else if stat_with_patch {
+        let stat = format_diff_stat_output_with_options(
+            result,
+            DiffStatOptions {
+                compact: args.compact_summary,
+                stat_count: args.stat_count,
+                stat_name_width: args.stat_name_width,
+                quote_path,
+            },
+        );
+        if stat.is_empty() {
             rendered
-        };
+        } else if rendered.is_empty() {
+            stat
+        } else {
+            format!("{stat}\n\n{rendered}")
+        }
+    } else {
+        rendered
+    };
 
     // `-z` records carry their own NUL terminators, and external-driver output is
     // emitted byte-for-byte, so neither gets an appended trailing newline.

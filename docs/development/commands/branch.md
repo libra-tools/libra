@@ -146,3 +146,4 @@ branch -d 三类拒绝以 exit 1 结束（稳定错误码不变）
 - 2026-12-06（Wave AC `RBT-06`，关闭 `DEFER-BR-03` 与 `DEFER-UR-06`）：`-a`/`-r` 枚举未配置远端的跟踪分支与符号/direct detached remote `HEAD`；补齐 `color.branch` > `color.ui` 级联、env/`--machine` 优先级、`color.branch.{upstream,plain}` 槽位以及 unborn/detached/`--column` 着色与 ANSI 剥离列宽对齐。
 
 - 2026-12-06（Wave AD `RBT-08` #685、`RBT-11` #700）：① `RBT-08` 在 `--edit-description`/创建/`-f`/`-m`/`-c` 即使原分支已删除也展开 `@{-1}`；② `RBT-11` 在分支列表/`--format`/`--sort`/`-v`/`-vv` 枚举 `refs/heads/*` 符号引用（闭环 `t3203#32/#33`）。
+- 2026-12-06（Wave AE `CFP-03` / `#683`）：新增 `--delete-merged <pattern>` 与 `--dry-run`/`--no-dry-run` 预览开关。

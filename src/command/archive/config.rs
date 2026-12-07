@@ -1,11 +1,10 @@
-//! Read-only repository-local configuration and remote reachability checks for
-//! `libra archive` (ADR-AR-05, ADR-AR-06, AR-09, AR-10, AR-19).
+//! Read-only cascaded configuration and remote reachability checks for
+//! `libra archive` (`DEFER-AR-11`, `DEFER-AR-14`, ADR-AR-05, ADR-AR-06).
 //!
-//! All configuration queries open ONLY the repository-local store strictly
-//! read-only (via `open_repo_config_store_read_only`), never creating a
-//! repository, never applying schema migrations, and never opening or
-//! mutating global or system configuration databases. Filter command strings
-//! are NEVER executed.
+//! Configuration queries cascade system -> global -> repository-local -> CLI
+//! `-c` overrides strictly read-only across SQLite and Redb, never creating a
+//! repository, never running schema migrations, and never mutating global or
+//! system configuration databases. Listing never executes filter commands.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -20,15 +19,27 @@ use git_internal::{
         types::ObjectType,
     },
 };
+use libra_core::internal::scoped_config::ConfigScope;
 
 use crate::{
     command::load_object,
     internal::{
-        config::{ConfigKeyIdentity, ConfigKvEntry, current_cli_config_overrides, parse_git_bool},
+        config::{
+            ConfigKeyIdentity, ConfigKvEntry, current_cli_config_overrides,
+            global_config_resolution, parse_git_bool,
+        },
+        db::DatabaseRole,
         head::Head,
         object_format::parse_repo_oid,
     },
-    storage::RefTarget,
+    storage::{
+        RefTarget,
+        config_store::{
+            CONFIG_REDB_FILE_NAME, CONFIG_SQLITE_FILE_NAME, config_scope_dir_from_db_path,
+            open_config_scope_read_only,
+        },
+        error::StorageBackendError,
+    },
     utils::{
         error::{CliError, CliResult, StableErrorCode},
         util,
@@ -38,32 +49,213 @@ use crate::{
 /// Built-in Git-compatible format list order (AR-09).
 pub(crate) const BUILTIN_LIST_FORMATS: &[&str] = &["tar", "tgz", "tar.gz", "zip"];
 
-/// Upper bound on total objects visited during `--remote=.` reachability walk
+/// Upper bound on total objects visited during `--remote` reachability walk
 /// to bound memory and runtime against corrupt/adversarial object graphs.
 const MAX_REACHABILITY_OBJECTS: usize = 2_000_000;
 
-/// Read repository-local config entries strictly read-only (SQLite or Redb),
-/// followed by any in-memory CLI `-c` overrides. Never touches global or
-/// system configuration databases.
-async fn read_repo_local_config_entries(storage: &Path) -> CliResult<Vec<ConfigKvEntry>> {
-    let store = crate::storage::runtime::open_repo_config_store_read_only(storage)
-        .await
-        .map_err(|err| {
-            CliError::fatal(format!("failed to open repository config read-only: {err}"))
+/// Configured custom `tar.<name>` archive filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TarFilterSpec {
+    pub(crate) name: String,
+    pub(crate) command: String,
+    pub(crate) remote_enabled: bool,
+}
+
+fn is_standard_config_scope_filename(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(CONFIG_SQLITE_FILE_NAME | CONFIG_REDB_FILE_NAME)
+    )
+}
+
+fn is_system_config_disabled() -> bool {
+    std::env::var("GIT_CONFIG_NOSYSTEM")
+        .ok()
+        .is_some_and(|raw| parse_git_bool(&raw).unwrap_or(false))
+}
+
+/// Read all config entries from a Global or System scope path strictly
+/// read-only without creating files, directories, locks, or schema changes.
+async fn read_scope_config_entries_read_only(
+    db_path: &Path,
+    role: DatabaseRole,
+) -> CliResult<Vec<ConfigKvEntry>> {
+    if is_standard_config_scope_filename(db_path) {
+        let scope_dir = match config_scope_dir_from_db_path(db_path) {
+            Ok(dir) => dir,
+            Err(_) => return Ok(Vec::new()),
+        };
+        match open_config_scope_read_only(&scope_dir, role).await {
+            Ok(store) => {
+                let rows = match store.list_all().await {
+                    Ok(rows) => rows,
+                    Err(err) if role == DatabaseRole::SystemConfig => {
+                        tracing::debug!(
+                            path = %db_path.display(),
+                            error = %err,
+                            "skipping unreadable system config scope for archive"
+                        );
+                        return Ok(Vec::new());
+                    }
+                    Err(err) => {
+                        return Err(CliError::fatal(format!(
+                            "failed to read global config '{}': {err}",
+                            db_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed));
+                    }
+                };
+                return Ok(rows
+                    .into_iter()
+                    .map(|row| ConfigKvEntry {
+                        key: row.key,
+                        value: row.value,
+                        encrypted: row.encrypted,
+                    })
+                    .collect());
+            }
+            Err(StorageBackendError::NotFound { .. }) => return Ok(Vec::new()),
+            Err(err) if role == DatabaseRole::SystemConfig => {
+                tracing::debug!(
+                    path = %db_path.display(),
+                    error = %err,
+                    "skipping unreadable system config scope for archive"
+                );
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                return Err(CliError::fatal(format!(
+                    "failed to open global config '{}' read-only: {err}",
+                    db_path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+        }
+    }
+
+    // Custom non-standard filename (e.g. `LIBRA_CONFIG_GLOBAL_DB=/tmp/custom.db`
+    // or `/tmp/custom.redb`): dispatch explicitly across both storage backends
+    // strictly read-only.
+    if !db_path.exists() {
+        return Ok(Vec::new());
+    }
+    let backend = if db_path.extension().and_then(|ext| ext.to_str()) == Some("redb") {
+        crate::storage::StorageBackendKind::Redb
+    } else {
+        crate::storage::StorageBackendKind::Sqlite
+    };
+    let opened: Result<Option<Box<dyn crate::storage::ConfigStore>>, StorageBackendError> =
+        match backend {
+            crate::storage::StorageBackendKind::Redb => {
+                #[cfg(feature = "storage-redb")]
+                {
+                    crate::storage::RedbConfigStore::open_read_only(db_path, role)
+                        .map(|store| Some(Box::new(store) as Box<dyn crate::storage::ConfigStore>))
+                }
+                #[cfg(not(feature = "storage-redb"))]
+                {
+                    Ok(None)
+                }
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                #[cfg(feature = "storage-sqlite")]
+                {
+                    crate::storage::SqliteConfigStore::open_read_only(db_path, role)
+                        .await
+                        .map(|store| Some(Box::new(store) as Box<dyn crate::storage::ConfigStore>))
+                }
+                #[cfg(not(feature = "storage-sqlite"))]
+                {
+                    Ok(None)
+                }
+            }
+        };
+    match opened {
+        Ok(Some(store)) => {
+            let rows = match store.list_all().await {
+                Ok(rows) => rows,
+                Err(err) if role == DatabaseRole::SystemConfig => {
+                    tracing::debug!(
+                        path = %db_path.display(),
+                        error = %err,
+                        "skipping unreadable custom system config for archive"
+                    );
+                    return Ok(Vec::new());
+                }
+                Err(err) => {
+                    return Err(CliError::fatal(format!(
+                        "failed to read global config '{}': {err}",
+                        db_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed));
+                }
+            };
+            Ok(rows
+                .into_iter()
+                .map(|row| ConfigKvEntry {
+                    key: row.key,
+                    value: row.value,
+                    encrypted: row.encrypted,
+                })
+                .collect())
+        }
+        Ok(None) => Ok(Vec::new()),
+        Err(err) if role == DatabaseRole::SystemConfig => {
+            tracing::debug!(
+                path = %db_path.display(),
+                error = %err,
+                "skipping unreadable custom system config for archive"
+            );
+            Ok(Vec::new())
+        }
+        Err(err) => Err(CliError::fatal(format!(
+            "failed to open global config '{}' read-only: {err}",
+            db_path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)),
+    }
+}
+
+/// Read cascaded config entries strictly read-only in Git precedence order:
+/// system -> global -> repository-local (when `storage` is `Some`) -> CLI `-c`.
+async fn read_cascaded_config_entries_read_only(
+    storage: Option<&Path>,
+) -> CliResult<Vec<ConfigKvEntry>> {
+    let mut entries: Vec<ConfigKvEntry> = Vec::new();
+
+    if !is_system_config_disabled()
+        && let Some(system_path) = ConfigScope::System.get_config_path()
+    {
+        entries.extend(
+            read_scope_config_entries_read_only(&system_path, DatabaseRole::SystemConfig).await?,
+        );
+    }
+
+    if let Some(resolution) = global_config_resolution() {
+        entries.extend(
+            read_scope_config_entries_read_only(&resolution.path, DatabaseRole::GlobalConfig)
+                .await?,
+        );
+    }
+
+    if let Some(repo_storage) = storage {
+        let store = crate::storage::runtime::open_repo_config_store_read_only(repo_storage)
+            .await
+            .map_err(|err| {
+                CliError::fatal(format!("failed to open repository config read-only: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        let rows = store.list_all().await.map_err(|err| {
+            CliError::fatal(format!("failed to read repository config: {err}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
-    let rows = store.list_all().await.map_err(|err| {
-        CliError::fatal(format!("failed to read repository config: {err}"))
-            .with_stable_code(StableErrorCode::IoReadFailed)
-    })?;
-    let mut entries: Vec<ConfigKvEntry> = rows
-        .into_iter()
-        .map(|row| ConfigKvEntry {
+        entries.extend(rows.into_iter().map(|row| ConfigKvEntry {
             key: row.key,
             value: row.value,
             encrypted: row.encrypted,
-        })
-        .collect();
+        }));
+    }
+
     append_in_memory_cli_overrides(&mut entries);
     Ok(entries)
 }
@@ -82,14 +274,15 @@ fn append_in_memory_cli_overrides(entries: &mut Vec<ConfigKvEntry>) {
 
 struct TarFilterRecord {
     name: String,
-    has_command: bool,
+    command: Option<String>,
     remote_enabled: bool,
 }
 
-/// Parse `tar.<name>.command` and `tar.<name>.remote` entries into an ordered,
-/// deduplicated format list. Validates every relevant entry fail-closed before
-/// returning, preserves exact subsection case, and NEVER executes commands.
-fn project_tar_filters(entries: &[ConfigKvEntry], is_remote: bool) -> CliResult<Vec<String>> {
+/// Parse `tar.<name>.command` and `tar.<name>.remote` entries into validated
+/// filter records. Validates every relevant entry fail-closed before returning,
+/// preserves exact subsection case, lets later scopes override earlier scopes,
+/// and NEVER executes commands.
+fn parse_tar_filters(entries: &[ConfigKvEntry]) -> CliResult<Vec<TarFilterSpec>> {
     let mut records: Vec<TarFilterRecord> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
 
@@ -127,12 +320,12 @@ fn project_tar_filters(entries: &[ConfigKvEntry], is_remote: bool) -> CliResult<
                     by_name.insert(subsection.to_string(), idx);
                     records.push(TarFilterRecord {
                         name: subsection.to_string(),
-                        has_command: false,
+                        command: None,
                         remote_enabled: false,
                     });
                     idx
                 };
-                records[idx].has_command = true;
+                records[idx].command = Some(entry.value.clone());
             }
             "remote" => {
                 if entry.encrypted {
@@ -156,7 +349,7 @@ fn project_tar_filters(entries: &[ConfigKvEntry], is_remote: bool) -> CliResult<
                     by_name.insert(subsection.to_string(), idx);
                     records.push(TarFilterRecord {
                         name: subsection.to_string(),
-                        has_command: false,
+                        command: None,
                         remote_enabled: false,
                     });
                     idx
@@ -167,21 +360,32 @@ fn project_tar_filters(entries: &[ConfigKvEntry], is_remote: bool) -> CliResult<
         }
     }
 
+    Ok(records
+        .into_iter()
+        .filter_map(|record| {
+            record.command.map(|command| TarFilterSpec {
+                name: record.name,
+                command,
+                remote_enabled: record.remote_enabled,
+            })
+        })
+        .collect())
+}
+
+fn project_tar_filters(entries: &[ConfigKvEntry], is_remote: bool) -> CliResult<Vec<String>> {
+    let filters = parse_tar_filters(entries)?;
     let mut result: Vec<String> = BUILTIN_LIST_FORMATS
         .iter()
         .map(|s| (*s).to_string())
         .collect();
     let mut seen: HashSet<String> = result.iter().cloned().collect();
 
-    for record in records {
-        if !record.has_command {
+    for filter in filters {
+        if is_remote && !filter.remote_enabled {
             continue;
         }
-        if is_remote && !record.remote_enabled {
-            continue;
-        }
-        if seen.insert(record.name.clone()) {
-            result.push(record.name);
+        if seen.insert(filter.name.clone()) {
+            result.push(filter.name);
         }
     }
 
@@ -190,27 +394,21 @@ fn project_tar_filters(entries: &[ConfigKvEntry], is_remote: bool) -> CliResult<
 
 /// Resolve the complete list of archive formats for `--list` / `--remote=. --list`.
 ///
-/// Outside a repository:
-/// - Local `--list` returns only the built-in formats (`tar`, `tgz`, `tar.gz`,
-///   `zip`) without creating a repository or touching any config DB.
+/// Cascades system -> global -> repository-local (when inside a repo) -> CLI `-c`
+/// strictly read-only across SQLite and Redb. Outside a repository:
+/// - Local `--list` still cascades system/global/`-c` without creating any DB.
 /// - `--remote=. --list` fails closed with `RepoNotFound`.
-///
-/// Inside a repository:
-/// - Reads ONLY the repository-local config strictly read-only. Any read error
-///   or malformed `tar.<name>.{command,remote}` config fails closed before any
-///   output is printed.
 pub(crate) async fn list_archive_formats(is_remote: bool) -> CliResult<Vec<String>> {
     match util::try_get_storage_path(None) {
         Ok(storage) => {
-            let entries = read_repo_local_config_entries(&storage).await?;
+            let entries = read_cascaded_config_entries_read_only(Some(&storage)).await?;
             project_tar_filters(&entries, is_remote)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if is_remote {
                 return Err(CliError::repo_not_found());
             }
-            let mut entries = Vec::new();
-            append_in_memory_cli_overrides(&mut entries);
+            let entries = read_cascaded_config_entries_read_only(None).await?;
             project_tar_filters(&entries, false)
         }
         Err(err) => Err(
@@ -220,11 +418,50 @@ pub(crate) async fn list_archive_formats(is_remote: bool) -> CliResult<Vec<Strin
     }
 }
 
-/// Read `uploadarchive.allowUnreachable` (case-insensitive) strictly from
-/// repository-local configuration (+ in-memory CLI `-c` overrides). Defaults to
+/// Return all validated custom `tar.<name>` filters visible in the current
+/// repository (cascaded system -> global -> local -> CLI `-c`, read-only).
+pub(crate) async fn configured_tar_filters() -> CliResult<Vec<TarFilterSpec>> {
+    let storage = match util::try_get_storage_path(None) {
+        Ok(storage) => Some(storage),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(
+                CliError::fatal(format!("failed to locate repository storage: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            );
+        }
+    };
+    let entries = read_cascaded_config_entries_read_only(storage.as_deref()).await?;
+    parse_tar_filters(&entries)
+}
+
+/// Look up `remote.<name>.url` from cascaded read-only configuration when inside
+/// a repository (or from global/system/`-c` outside a repository).
+pub(crate) async fn resolve_remote_url_from_config(remote_name: &str) -> CliResult<Option<String>> {
+    let storage = util::try_get_storage_path(None).ok();
+    let entries = read_cascaded_config_entries_read_only(storage.as_deref()).await?;
+    let mut url: Option<String> = None;
+    for entry in entries {
+        let Ok(identity) = ConfigKeyIdentity::parse(&entry.key) else {
+            continue;
+        };
+        if identity.section() == "remote"
+            && identity.subsection() == Some(remote_name)
+            && identity.variable() == "url"
+            && !entry.encrypted
+            && !entry.value.trim().is_empty()
+        {
+            url = Some(entry.value);
+        }
+    }
+    Ok(url)
+}
+
+/// Read `uploadarchive.allowUnreachable` (case-insensitive) from cascaded
+/// read-only configuration (`system -> global -> local -> -c`). Defaults to
 /// `false` when unset, and fails closed on invalid boolean values.
 pub(crate) async fn uploadarchive_allow_unreachable(storage: &Path) -> CliResult<bool> {
-    let entries = read_repo_local_config_entries(storage).await?;
+    let entries = read_cascaded_config_entries_read_only(Some(storage)).await?;
     let mut last_value: Option<(&str, &str)> = None;
     for entry in &entries {
         let Ok(identity) = ConfigKeyIdentity::parse(&entry.key) else {

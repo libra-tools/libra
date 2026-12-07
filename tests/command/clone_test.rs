@@ -3997,14 +3997,13 @@ fn clone_rejects_unimplemented_object_filters() {
     let src = create_committed_repo_via_cli();
     let root = tempdir().unwrap();
     for (index, filter) in [
-        "tree:0",
-        "tree:1",
-        "tree:2",
-        "object:type=blob",
-        "object:type=tree",
-        "object:type=commit",
-        "blob:limit=1024",
         "sparse:path=/tmp/sparse",
+        "sparse:oid=",
+        "combine:",
+        "combine:blob:none+",
+        "object:type=bogus",
+        "tree:-1",
+        "unknown:foo",
     ]
     .into_iter()
     .enumerate()
@@ -4055,24 +4054,28 @@ fn clone_validates_sparse_oid_filters() {
         )
     };
 
-    // AC1/AC2: a missing blob is an access error with Git's wording.
+    // CFP-11 AC1: a missing blob is an access error with Git's exact OID wording
+    // (`'main:no-such-name'`, NOT `'sparse:oid=main:no-such-name'`) and must not
+    // create the destination directory.
     let out = clone_filter("--filter=sparse:oid=main:no-such-name", "e1");
     assert!(!out.status.success(), "AC1: missing sparse blob must fail");
+    assert!(!root.path().join("e1").exists(), "AC1: dst must not exist");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("LBR-CLI-003"), "AC1: {stderr}");
     assert!(
-        stderr.contains("unable to access sparse blob in"),
-        "AC2: {stderr}"
+        stderr.contains("unable to access sparse blob in 'main:no-such-name'"),
+        "AC1: expected exact Git wording without sparse:oid= prefix, got:\n{stderr}"
     );
 
-    // AC3/AC4: a commit (not a blob) is a parse error.
+    // CFP-11 AC2: a commit (not a blob) is a parse error with `'main'` wording.
     let out = clone_filter("--filter=sparse:oid=main", "e2");
-    assert!(!out.status.success(), "AC3: a commit oid must fail");
+    assert!(!out.status.success(), "AC2: a commit oid must fail");
+    assert!(!root.path().join("e2").exists(), "AC2: dst must not exist");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("LBR-CLI-003"), "AC3: {stderr}");
+    assert!(stderr.contains("LBR-CLI-003"), "AC2: {stderr}");
     assert!(
-        stderr.contains("unable to parse sparse filter data in"),
-        "AC4: {stderr}"
+        stderr.contains("unable to parse sparse filter data in 'main'"),
+        "AC2: expected exact Git wording without sparse:oid= prefix, got:\n{stderr}"
     );
 
     // AC6: a well-formed rule blob is accepted.
@@ -4179,12 +4182,19 @@ fn test_clone_filter_promisor_config_and_combine() {
     }
     assert!(checked > 0, "AC4: the object set must not be empty");
 
-    // AC5/AC6: combine forms and differing repeats fail closed.
-    for (index, spec) in [
-        "combine:blob:none+tree:2",
-        "combine:tree:2+blob:none",
-        "combine:blob:none+object:type=blob",
-        "combine:blob:none+blob:limit=1024",
+    // CFP-10 AC2: general `combine:` forms and repeated `--filter` combinations
+    // are accepted and record their canonical combined filter spec.
+    for (index, (spec, expected_cfg)) in [
+        ("combine:blob:none+tree:2", "combine:blob:none+tree:2"),
+        ("combine:tree:2+blob:none", "combine:tree:2+blob:none"),
+        (
+            "combine:blob:none+object:type=blob",
+            "combine:blob:none+object:type=blob",
+        ),
+        (
+            "combine:blob:none+blob:limit=1024",
+            "combine:blob:none+blob:limit=1024",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -4193,24 +4203,33 @@ fn test_clone_filter_promisor_config_and_combine() {
         let out = run_libra_command(
             &[
                 "clone",
+                "--bare",
                 &format!("--filter={spec}"),
                 &source_url,
                 dest.to_str().expect("dest"),
             ],
             root.path(),
         );
-        assert!(!out.status.success(), "AC5: {spec} must be refused");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("LBR-UNSUPPORTED-001"),
-            "AC5: {spec}: {}",
-            String::from_utf8_lossy(&out.stderr)
+        assert_cli_success(&out, &format!("CFP-10 AC2 combine {spec}"));
+        assert_eq!(
+            config_get(&dest, "remote.origin.partialclonefilter"),
+            expected_cfg,
+            "CFP-10 AC2 config for {spec}"
         );
     }
-    for (index, pair) in [
-        ("tree:1", "tree:2"),
-        ("tree:2", "blob:none"),
-        ("blob:none", "object:type=blob"),
-        ("blob:none", "blob:limit=1024"),
+    for (index, (first, second, expected_cfg)) in [
+        ("tree:1", "tree:2", "combine:tree:1+tree:2"),
+        ("tree:2", "blob:none", "combine:tree:2+blob:none"),
+        (
+            "blob:none",
+            "object:type=blob",
+            "combine:blob:none+object:type=blob",
+        ),
+        (
+            "blob:none",
+            "blob:limit=1024",
+            "combine:blob:none+blob:limit=1024",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -4219,17 +4238,19 @@ fn test_clone_filter_promisor_config_and_combine() {
         let out = run_libra_command(
             &[
                 "clone",
-                &format!("--filter={}", pair.0),
-                &format!("--filter={}", pair.1),
+                "--bare",
+                &format!("--filter={first}"),
+                &format!("--filter={second}"),
                 &source_url,
                 dest.to_str().expect("dest"),
             ],
             root.path(),
         );
-        assert!(!out.status.success(), "AC6: {pair:?} must be refused");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("LBR-UNSUPPORTED-001"),
-            "AC6: {pair:?}"
+        assert_cli_success(&out, &format!("CFP-10 AC2 repeated ({first}, {second})"));
+        assert_eq!(
+            config_get(&dest, "remote.origin.partialclonefilter"),
+            expected_cfg,
+            "CFP-10 AC2 config for ({first}, {second})"
         );
     }
 
@@ -4410,7 +4431,7 @@ fn test_clone_combine_tree_depth_and_fallback() {
         }
     }
 
-    // AC8: other combinations keep failing closed.
+    // CFP-10 AC2: general combinations succeed and evaluate accurately on bare clones.
     for (index, sample) in [
         vec!["--filter=combine:blob:none+tree:2"],
         vec!["--filter=combine:blob:none+object:type=blob"],
@@ -4421,17 +4442,19 @@ fn test_clone_combine_tree_depth_and_fallback() {
     .enumerate()
     {
         let dest = root.path().join(format!("g{index}"));
-        let mut argv = vec!["clone"];
+        let mut argv = vec!["clone", "--bare"];
         argv.extend(sample.iter().copied());
         argv.push(&source_url);
         let dest_str = dest.to_str().expect("dest").to_string();
         argv.push(&dest_str);
         let out = run_libra_command(&argv, root.path());
-        assert!(!out.status.success(), "AC8: {sample:?} must be refused");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("LBR-UNSUPPORTED-001"),
-            "AC8: {sample:?}"
-        );
+        assert_cli_success(&out, &format!("CFP-10 AC2: {sample:?} must succeed"));
+        for blob in &blobs {
+            assert!(
+                !exists(&dest, blob),
+                "CFP-10 AC2: {sample:?} includes blob:none so blob {blob} must be absent"
+            );
+        }
     }
 }
 
@@ -11371,4 +11394,865 @@ fn test_clone_propagates_config_write_error_before_fetch() {
             "aborted clone for '{invalid_entry}' must not leave a destination repository"
         );
     }
+}
+
+/// CFP-10 AC1 (`TC-0623` / `t/t5616-partial-clone.sh#24`):
+/// With `GIT_TRACE=<file>`, `libra clone --bare --filter=blob:none --filter=tree:1 file://<srv> pc2`
+/// writes a trace line matching `trace:.* git pack-objects .*--filter=combine:blob:none+tree:1`
+/// and `pc2` contains only root trees and commits (on both Libra and Git sources).
+#[test]
+fn cfp10_git_trace_pack_objects_combine_filter() {
+    use crate::command::{
+        assert_cli_success, create_committed_repo_via_cli, run_libra_command,
+        run_libra_command_with_env,
+    };
+
+    let root = tempdir().expect("tempdir");
+    let trace_re =
+        regex::Regex::new(r"trace:.* git pack-objects .*--filter=combine:blob:none\+tree:1")
+            .expect("valid regex");
+
+    // 1. Local Libra source
+    let libra_src = create_committed_repo_via_cli();
+    fs::create_dir_all(libra_src.path().join("sub")).expect("mkdir sub");
+    fs::write(libra_src.path().join("sub/inner.txt"), "inner\n").expect("write inner");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/inner.txt"], libra_src.path()),
+        "add sub/inner.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "nested", "--no-verify"], libra_src.path()),
+        "commit nested",
+    );
+
+    let listing = run_libra_command(&["rev-list", "--objects", "--all"], libra_src.path());
+    assert_cli_success(&listing, "rev-list source");
+    let mut commits = Vec::new();
+    let mut trees = Vec::new();
+    let mut blobs = Vec::new();
+    for line in String::from_utf8_lossy(&listing.stdout).lines() {
+        let Some(oid) = line.split_whitespace().next() else {
+            continue;
+        };
+        let kind = run_libra_command(&["cat-file", "-t", oid], libra_src.path());
+        match String::from_utf8_lossy(&kind.stdout).trim() {
+            "commit" => commits.push(oid.to_string()),
+            "tree" => trees.push(oid.to_string()),
+            "blob" => blobs.push(oid.to_string()),
+            _ => {}
+        }
+    }
+    let mut root_trees = Vec::new();
+    for c in &commits {
+        let out = run_libra_command(&["rev-parse", &format!("{c}^{{tree}}")], libra_src.path());
+        let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !t.is_empty() {
+            root_trees.push(t);
+        }
+    }
+    let non_root_trees: Vec<String> = trees
+        .iter()
+        .filter(|t| !root_trees.contains(t))
+        .cloned()
+        .collect();
+    assert!(!non_root_trees.is_empty() && !blobs.is_empty());
+
+    let trace_libra = root.path().join("trace-libra.log");
+    let pc2_libra = root.path().join("pc2-libra");
+    let url_libra = format!("file://{}", libra_src.path().display());
+    let out = run_libra_command_with_env(
+        &[
+            "clone",
+            "--bare",
+            "--filter=blob:none",
+            "--filter=tree:1",
+            &url_libra,
+            pc2_libra.to_str().unwrap(),
+        ],
+        root.path(),
+        &[("GIT_TRACE", trace_libra.to_str().unwrap())],
+    );
+    assert_cli_success(
+        &out,
+        "clone --bare --filter=blob:none --filter=tree:1 (libra)",
+    );
+    let trace_text = fs::read_to_string(&trace_libra).expect("read libra trace file");
+    assert!(
+        trace_re.is_match(&trace_text),
+        "expected pack-objects combine trace line in:\n{trace_text}"
+    );
+    let exists = |repo: &Path, oid: &str| {
+        run_libra_command(&["--offline", "cat-file", "-e", oid], repo)
+            .status
+            .success()
+    };
+    for c in &commits {
+        assert!(exists(&pc2_libra, c), "commit {c} must exist");
+    }
+    for t in &root_trees {
+        assert!(exists(&pc2_libra, t), "root tree {t} must exist");
+    }
+    for t in &non_root_trees {
+        assert!(!exists(&pc2_libra, t), "non-root tree {t} must be omitted");
+    }
+    for b in &blobs {
+        assert!(!exists(&pc2_libra, b), "blob {b} must be omitted");
+    }
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(
+                &["config", "get", "remote.origin.partialclonefilter"],
+                &pc2_libra
+            )
+            .stdout
+        )
+        .trim(),
+        "combine:blob:none+tree:1"
+    );
+
+    // 2. Local Git source (same trace + object-set assertions)
+    let git_src = root.path().join("git-src");
+    fs::create_dir_all(git_src.join("sub")).expect("mkdir git-src/sub");
+    let git_env = [
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+        ("GIT_AUTHOR_NAME", "Trace Test"),
+        ("GIT_AUTHOR_EMAIL", "trace@example.com"),
+        ("GIT_COMMITTER_NAME", "Trace Test"),
+        ("GIT_COMMITTER_EMAIL", "trace@example.com"),
+    ];
+    let run_git = |args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args).current_dir(&git_src);
+        for (k, v) in git_env {
+            cmd.env(k, v);
+        }
+        let o = cmd.output().expect("run git");
+        assert!(
+            o.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        o
+    };
+    run_git(&["init", "-b", "main"]);
+    fs::write(git_src.join("root.txt"), "root\n").expect("write root.txt");
+    fs::write(git_src.join("sub/deep.txt"), "deep\n").expect("write deep.txt");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "git init"]);
+
+    let trace_git = root.path().join("trace-git.log");
+    let pc2_git = root.path().join("pc2-git");
+    let url_git = format!("file://{}", git_src.display());
+    let out = run_libra_command_with_env(
+        &[
+            "clone",
+            "--bare",
+            "--filter=blob:none",
+            "--filter=tree:1",
+            &url_git,
+            pc2_git.to_str().unwrap(),
+        ],
+        root.path(),
+        &[("GIT_TRACE", trace_git.to_str().unwrap())],
+    );
+    assert_cli_success(
+        &out,
+        "clone --bare --filter=blob:none --filter=tree:1 (git)",
+    );
+    let trace_git_text = fs::read_to_string(&trace_git).expect("read git trace file");
+    assert!(
+        trace_re.is_match(&trace_git_text),
+        "expected pack-objects combine trace line for Git source in:\n{trace_git_text}"
+    );
+    let git_commit = String::from_utf8_lossy(&run_git(&["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+    let git_root_tree = String::from_utf8_lossy(&run_git(&["rev-parse", "HEAD^{tree}"]).stdout)
+        .trim()
+        .to_string();
+    let git_sub_tree = String::from_utf8_lossy(&run_git(&["rev-parse", "HEAD:sub"]).stdout)
+        .trim()
+        .to_string();
+    let git_blob = String::from_utf8_lossy(&run_git(&["rev-parse", "HEAD:root.txt"]).stdout)
+        .trim()
+        .to_string();
+    assert!(exists(&pc2_git, &git_commit));
+    assert!(exists(&pc2_git, &git_root_tree));
+    assert!(!exists(&pc2_git, &git_sub_tree));
+    assert!(!exists(&pc2_git, &git_blob));
+}
+
+/// CFP-10 AC2 & AC4:
+/// Duplicate `--filter` flags deduplicate cleanly (`blob:none` + `blob:none` -> `blob:none`),
+/// and `blob:limit=<n>`, `tree:0`/`tree:1`/`tree:2`, `object:type=<type>`, and general
+/// multi-filter `combine:` combinations accurately filter objects and write identical
+/// promisor config on both Libra and Git sources.
+#[test]
+fn cfp10_general_filters_dedup_and_combine() {
+    use crate::command::{assert_cli_success, init_repo_via_cli, run_libra_command};
+
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    fs::create_dir_all(src.join("sub/nested")).expect("mkdir sub/nested");
+    init_repo_via_cli(&src);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Filter Test"], &src),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "filter@example.com"], &src),
+        "user.email",
+    );
+    fs::write(src.join("small.txt"), "hi\n").expect("write small.txt");
+    fs::write(src.join("large.txt"), "x".repeat(2048)).expect("write large.txt");
+    fs::write(src.join("sub/mid.txt"), "mid\n").expect("write mid.txt");
+    fs::write(src.join("sub/nested/deep.txt"), "deep\n").expect("write deep.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &src), "add all");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "fixture", "--no-verify"], &src),
+        "commit fixture",
+    );
+
+    let rev = |expr: &str| -> String {
+        let out = run_libra_command(&["rev-parse", expr], &src);
+        assert_cli_success(&out, expr);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let commit_oid = rev("HEAD");
+    let root_tree = rev("HEAD^{tree}");
+    let sub_tree = rev("HEAD:sub");
+    let nested_tree = rev("HEAD:sub/nested");
+    let small_blob = rev("HEAD:small.txt");
+    let large_blob = rev("HEAD:large.txt");
+    let mid_blob = rev("HEAD:sub/mid.txt");
+    let deep_blob = rev("HEAD:sub/nested/deep.txt");
+
+    let url = format!("file://{}", src.display());
+    let exists = |repo: &Path, oid: &str| {
+        run_libra_command(&["--offline", "cat-file", "-e", oid], repo)
+            .status
+            .success()
+    };
+    let cfg = |repo: &Path, key: &str| {
+        String::from_utf8_lossy(&run_libra_command(&["config", "get", key], repo).stdout)
+            .trim()
+            .to_string()
+    };
+    let clone_bare = |name: &str, filters: &[&str]| {
+        let dst = root.path().join(name);
+        let mut argv = vec!["clone", "--bare"];
+        argv.extend_from_slice(filters);
+        argv.push(&url);
+        let dst_str = dst.to_str().unwrap().to_string();
+        argv.push(&dst_str);
+        assert_cli_success(&run_libra_command(&argv, root.path()), name);
+        dst
+    };
+
+    // 1. Duplicate identical `--filter=blob:none --filter=blob:none` deduplicates to `blob:none`.
+    let dup = clone_bare("dup", &["--filter=blob:none", "--filter=blob:none"]);
+    assert_eq!(cfg(&dup, "remote.origin.partialclonefilter"), "blob:none");
+    assert_eq!(cfg(&dup, "remote.origin.promisor"), "true");
+    assert_eq!(cfg(&dup, "extensions.partialClone"), "origin");
+    assert!(exists(&dup, &commit_oid) && exists(&dup, &nested_tree));
+    assert!(!exists(&dup, &small_blob) && !exists(&dup, &large_blob));
+
+    // 2. `blob:limit=1k` -> `blob:limit=1024`, keeps small blobs (<1024), omits large (>=1024).
+    let limit = clone_bare("limit", &["--filter=blob:limit=1k"]);
+    assert_eq!(
+        cfg(&limit, "remote.origin.partialclonefilter"),
+        "blob:limit=1024"
+    );
+    assert!(exists(&limit, &small_blob) && exists(&limit, &mid_blob));
+    assert!(!exists(&limit, &large_blob));
+
+    // 3. `tree:0` keeps commits only (0 trees, 0 blobs).
+    let t0 = clone_bare("t0", &["--filter=tree:0"]);
+    assert_eq!(cfg(&t0, "remote.origin.partialclonefilter"), "tree:0");
+    assert!(exists(&t0, &commit_oid));
+    assert!(!exists(&t0, &root_tree) && !exists(&t0, &small_blob));
+
+    // 4. `tree:2` keeps root tree (depth 0), level-1 tree & root blobs (depth 1),
+    //    and omits level-2 trees and blobs (depth >= 2).
+    let t2 = clone_bare("t2", &["--filter=tree:2"]);
+    assert!(exists(&t2, &root_tree) && exists(&t2, &sub_tree));
+    assert!(exists(&t2, &small_blob) && exists(&t2, &large_blob));
+    assert!(!exists(&t2, &nested_tree) && !exists(&t2, &mid_blob) && !exists(&t2, &deep_blob));
+
+    // 5. `combine:blob:limit=1024+tree:2` applies BOTH constraints together!
+    let comb = clone_bare("comb", &["--filter=blob:limit=1k", "--filter=tree:2"]);
+    assert_eq!(
+        cfg(&comb, "remote.origin.partialclonefilter"),
+        "combine:blob:limit=1024+tree:2"
+    );
+    assert!(exists(&comb, &root_tree) && exists(&comb, &sub_tree));
+    assert!(exists(&comb, &small_blob));
+    assert!(
+        !exists(&comb, &large_blob)
+            && !exists(&comb, &nested_tree)
+            && !exists(&comb, &mid_blob)
+            && !exists(&comb, &deep_blob)
+    );
+
+    // 6. `object:type=commit` keeps commits only (0 trees, 0 blobs).
+    let ot_commit = clone_bare("ot_commit", &["--filter=object:type=commit"]);
+    assert_eq!(
+        cfg(&ot_commit, "remote.origin.partialclonefilter"),
+        "object:type=commit"
+    );
+    assert!(exists(&ot_commit, &commit_oid));
+    assert!(!exists(&ot_commit, &root_tree) && !exists(&ot_commit, &small_blob));
+
+    // 7. `object:type=blob` keeps wanted tip commit + blobs, omits trees.
+    let ot_blob = clone_bare("ot_blob", &["--filter=object:type=blob"]);
+    assert!(exists(&ot_blob, &commit_oid) && exists(&ot_blob, &small_blob));
+    assert!(!exists(&ot_blob, &root_tree) && !exists(&ot_blob, &sub_tree));
+}
+
+/// CFP-11 AC1/AC2/AC3:
+/// `sparse:oid=` validation applies identically to local non-Libra Git sources
+/// (no silent bypass), emits exact Git wording without `sparse:oid=` prefix,
+/// leaves no destination directory on error, and filters blobs accurately on valid rules.
+#[test]
+fn cfp11_sparse_oid_validation_on_local_git_source() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    let root = tempdir().expect("tempdir");
+    let git_src = root.path().join("sparse-src");
+    fs::create_dir_all(git_src.join("sub")).expect("mkdir sparse-src/sub");
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&git_src)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Sparse Test")
+            .env("GIT_AUTHOR_EMAIL", "sparse@example.com")
+            .env("GIT_COMMITTER_NAME", "Sparse Test")
+            .env("GIT_COMMITTER_EMAIL", "sparse@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    run_git(&["init", "-b", "main"]);
+    fs::write(git_src.join("one.t"), "one\n").expect("write one.t");
+    fs::write(git_src.join("two.t"), "two\n").expect("write two.t");
+    fs::write(git_src.join("sub/inner.t"), "inner\n").expect("write sub/inner.t");
+    fs::write(git_src.join("only-one"), "/one.t\n").expect("write only-one");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "sparse fixture"]);
+
+    let one_blob = String::from_utf8_lossy(&run_git(&["rev-parse", "HEAD:one.t"]).stdout)
+        .trim()
+        .to_string();
+    let two_blob = String::from_utf8_lossy(&run_git(&["rev-parse", "HEAD:two.t"]).stdout)
+        .trim()
+        .to_string();
+
+    // AC1: missing blob on local Git source
+    let dst1 = root.path().join("dst1.git");
+    let out1 = run_libra_command(
+        &[
+            "clone",
+            "--no-local",
+            "--bare",
+            "--filter=sparse:oid=main:no-such-name",
+            git_src.to_str().unwrap(),
+            dst1.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert!(
+        !out1.status.success(),
+        "missing sparse blob must fail on Git source"
+    );
+    assert!(!dst1.exists(), "dst1.git must not be created");
+    let err1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        err1.contains("unable to access sparse blob in 'main:no-such-name'"),
+        "AC1 mismatch on Git source:\n{err1}"
+    );
+
+    // AC2: commit OID (not a blob) on local Git source
+    let dst2 = root.path().join("dst2.git");
+    let out2 = run_libra_command(
+        &[
+            "clone",
+            "--no-local",
+            "--bare",
+            "--filter=sparse:oid=main",
+            git_src.to_str().unwrap(),
+            dst2.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert!(!out2.status.success(), "commit oid must fail on Git source");
+    assert!(!dst2.exists(), "dst2.git must not be created");
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        err2.contains("unable to parse sparse filter data in 'main'"),
+        "AC2 mismatch on Git source:\n{err2}"
+    );
+
+    // Tree path (`main:sub`) is also not a blob -> parse error.
+    let dst3 = root.path().join("dst3.git");
+    let out3 = run_libra_command(
+        &[
+            "clone",
+            "--no-local",
+            "--bare",
+            "--filter=sparse:oid=main:sub",
+            git_src.to_str().unwrap(),
+            dst3.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert!(!out3.status.success(), "tree path must fail on Git source");
+    assert!(!dst3.exists(), "dst3.git must not be created");
+    let err3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(
+        err3.contains("unable to parse sparse filter data in 'main:sub'"),
+        "tree path parse error mismatch:\n{err3}"
+    );
+
+    // Valid sparse rule blob on local Git source filters blobs accurately.
+    let dst4 = root.path().join("dst4.git");
+    let out4 = run_libra_command(
+        &[
+            "clone",
+            "--no-local",
+            "--bare",
+            "--filter=sparse:oid=main:only-one",
+            git_src.to_str().unwrap(),
+            dst4.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert_cli_success(&out4, "valid sparse:oid on local Git source");
+    assert!(
+        run_libra_command(&["--offline", "cat-file", "-e", &one_blob], &dst4)
+            .status
+            .success(),
+        "matching blob one.t must be present"
+    );
+    assert!(
+        !run_libra_command(&["--offline", "cat-file", "-e", &two_blob], &dst4)
+            .status
+            .success(),
+        "non-matching blob two.t must be omitted"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(
+                &["config", "get", "remote.origin.partialclonefilter"],
+                &dst4
+            )
+            .stdout
+        )
+        .trim(),
+        "sparse:oid=main:only-one"
+    );
+}
+
+/// CFP-10 AC3 & CFP-11 AC3:
+/// Network smart-HTTP transport negotiates the `filter` capability, transmits
+/// `filter <spec>` lines on protocol v0 and v2, degrades with Git's warning when
+/// the server omits `filter`, and surfaces remote `ERR` for invalid `sparse:oid=`
+/// filters without leaving a destination directory behind.
+#[test]
+fn cfp10_and_cfp11_http_network_filter_negotiation_and_error_propagation() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    fn pkt_line(payload: &[u8]) -> Vec<u8> {
+        let mut out = format!("{:04x}", payload.len() + 4).into_bytes();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    // Build a minimal real packfile response using pure-subprocess `git upload-pack`
+    // so this test mutates zero process-global state.
+    let fixture_root = tempdir().expect("fixture tempdir");
+    let git_fixture = fixture_root.path().join("src");
+    fs::create_dir_all(&git_fixture).expect("mkdir git fixture");
+    let run_git_fixture = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&git_fixture)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "HTTP Mock")
+            .env("GIT_AUTHOR_EMAIL", "mock@example.com")
+            .env("GIT_COMMITTER_NAME", "HTTP Mock")
+            .env("GIT_COMMITTER_EMAIL", "mock@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run_git_fixture(&["init", "-b", "main"]);
+    fs::write(git_fixture.join("hello.txt"), "hello\n").expect("write hello.txt");
+    run_git_fixture(&["add", "hello.txt"]);
+    run_git_fixture(&["commit", "-m", "init"]);
+    let head_oid = String::from_utf8_lossy(&run_git_fixture(&["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+    let pack_bytes = {
+        let mut req = Vec::new();
+        req.extend_from_slice(&pkt_line(
+            format!("want {head_oid} side-band-64k ofs-delta\n").as_bytes(),
+        ));
+        req.extend_from_slice(b"0000");
+        req.extend_from_slice(&pkt_line(b"done\n"));
+        let mut child = std::process::Command::new("git")
+            .args([
+                "upload-pack",
+                "--stateless-rpc",
+                git_fixture.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn git upload-pack");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&req)
+            .expect("write upload-pack req");
+        let output = child.wait_with_output().expect("wait git upload-pack");
+        assert!(
+            output.status.success(),
+            "git upload-pack failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+
+    #[derive(Clone, Copy)]
+    enum MockMode {
+        V0WithFilter,
+        V0NoFilter,
+        V2WithFilter,
+        V0SparseErr,
+    }
+
+    struct MockHttpGuard {
+        stop: Arc<AtomicBool>,
+        port: u16,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockHttpGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn start_mock_http(
+        mode: MockMode,
+        head_oid: String,
+        pack_response: Vec<u8>,
+    ) -> (u16, Arc<Mutex<Vec<String>>>, MockHttpGuard) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+        let port = listener.local_addr().unwrap().port();
+        let captured_posts = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured_posts);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_clone.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut socket) = stream else {
+                    break;
+                };
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                while let Ok(n) = socket.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                let Some(end) = header_end else {
+                    continue;
+                };
+                let req_head = String::from_utf8_lossy(&raw[..end]).to_string();
+                let req_body = &raw[end..];
+                let first_line = req_head.lines().next().unwrap_or("");
+
+                if first_line.starts_with("GET ") && first_line.contains("info/refs") {
+                    let mut body = Vec::new();
+                    body.extend_from_slice(&pkt_line(b"# service=git-upload-pack\n"));
+                    body.extend_from_slice(b"0000");
+                    match mode {
+                        MockMode::V0WithFilter | MockMode::V0SparseErr => {
+                            let caps = "multi_ack_detailed side-band-64k ofs-delta shallow filter symref=HEAD:refs/heads/main";
+                            body.extend_from_slice(&pkt_line(
+                                format!("{head_oid} HEAD\0{caps}\n").as_bytes(),
+                            ));
+                            body.extend_from_slice(&pkt_line(
+                                format!("{head_oid} refs/heads/main\n").as_bytes(),
+                            ));
+                            body.extend_from_slice(b"0000");
+                        }
+                        MockMode::V0NoFilter => {
+                            let caps = "multi_ack_detailed side-band-64k ofs-delta shallow symref=HEAD:refs/heads/main";
+                            body.extend_from_slice(&pkt_line(
+                                format!("{head_oid} HEAD\0{caps}\n").as_bytes(),
+                            ));
+                            body.extend_from_slice(&pkt_line(
+                                format!("{head_oid} refs/heads/main\n").as_bytes(),
+                            ));
+                            body.extend_from_slice(b"0000");
+                        }
+                        MockMode::V2WithFilter => {
+                            body.extend_from_slice(&pkt_line(b"version 2\n"));
+                            body.extend_from_slice(&pkt_line(b"agent=git/2.43.0\n"));
+                            body.extend_from_slice(&pkt_line(b"ls-refs=unborn\n"));
+                            body.extend_from_slice(&pkt_line(
+                                b"fetch=shallow filter wait-for-done\n",
+                            ));
+                            body.extend_from_slice(&pkt_line(b"object-format=sha1\n"));
+                            body.extend_from_slice(b"0000");
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes());
+                    let _ = socket.write_all(&body);
+                } else if first_line.starts_with("POST ") {
+                    let body_text = String::from_utf8_lossy(req_body).to_string();
+                    captured_clone.lock().unwrap().push(body_text.clone());
+
+                    let body = if matches!(mode, MockMode::V2WithFilter)
+                        && body_text.contains("command=ls-refs")
+                    {
+                        let mut b = Vec::new();
+                        b.extend_from_slice(&pkt_line(
+                            format!("{head_oid} HEAD symref-target:refs/heads/main\n").as_bytes(),
+                        ));
+                        b.extend_from_slice(&pkt_line(
+                            format!("{head_oid} refs/heads/main\n").as_bytes(),
+                        ));
+                        b.extend_from_slice(b"0000");
+                        b
+                    } else if matches!(mode, MockMode::V2WithFilter) {
+                        let sideband_start = pack_response
+                            .windows(8)
+                            .position(|w| w == b"0008NAK\n")
+                            .map(|p| p + 8)
+                            .unwrap_or(0);
+                        let mut b = Vec::new();
+                        b.extend_from_slice(&pkt_line(b"packfile\n"));
+                        b.extend_from_slice(&pack_response[sideband_start..]);
+                        b.extend_from_slice(b"0000");
+                        b
+                    } else if matches!(mode, MockMode::V0SparseErr) {
+                        pkt_line(b"ERR unable to access sparse blob in 'main:no-such-name'\n")
+                    } else {
+                        pack_response.clone()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes());
+                    let _ = socket.write_all(&body);
+                }
+            }
+        });
+
+        (
+            port,
+            captured_posts,
+            MockHttpGuard {
+                stop,
+                port,
+                handle: Some(handle),
+            },
+        )
+    }
+
+    let root = tempdir().expect("tempdir");
+
+    // 1. Protocol v0 with `filter` capability transmits `filter combine:blob:none+tree:1`
+    let (port, posts, _g1) =
+        start_mock_http(MockMode::V0WithFilter, head_oid.clone(), pack_bytes.clone());
+    let dst_v0 = root.path().join("dst-v0.git");
+    let url = format!("http://127.0.0.1:{port}/repo.git");
+    let out = run_libra_command(
+        &[
+            "clone",
+            "--bare",
+            "--filter=blob:none",
+            "--filter=tree:1",
+            &url,
+            dst_v0.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    drop(_g1);
+    assert_cli_success(&out, "http v0 filtered clone");
+    let posted = posts.lock().unwrap().join("\n");
+    assert!(
+        posted.contains(" filter ") && posted.contains("filter combine:blob:none+tree:1\n"),
+        "v0 HTTP request must negotiate filter capability and send filter line, got:\n{posted}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(
+                &["config", "get", "remote.origin.partialclonefilter"],
+                &dst_v0
+            )
+            .stdout
+        )
+        .trim(),
+        "combine:blob:none+tree:1"
+    );
+
+    // 2. Protocol v2 with `fetch=... filter ...` transmits `filter blob:none`
+    let (port, posts, _g2) =
+        start_mock_http(MockMode::V2WithFilter, head_oid.clone(), pack_bytes.clone());
+    let dst_v2 = root.path().join("dst-v2.git");
+    let url = format!("http://127.0.0.1:{port}/repo.git");
+    let out = run_libra_command(
+        &[
+            "clone",
+            "--bare",
+            "--filter=blob:none",
+            &url,
+            dst_v2.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    drop(_g2);
+    assert_cli_success(&out, "http v2 filtered clone");
+    let posted = posts.lock().unwrap().join("\n");
+    assert!(
+        posted.contains("command=fetch\n") && posted.contains("filter blob:none\n"),
+        "v2 HTTP fetch request must transmit filter line, got:\n{posted}"
+    );
+
+    // 3. Server WITHOUT `filter` capability warns and falls back without promisor config.
+    let (port, posts, _g3) =
+        start_mock_http(MockMode::V0NoFilter, head_oid.clone(), pack_bytes.clone());
+    let dst_nf = root.path().join("dst-nofilter.git");
+    let url = format!("http://127.0.0.1:{port}/repo.git");
+    let out = run_libra_command(
+        &[
+            "clone",
+            "--bare",
+            "--filter=blob:none",
+            &url,
+            dst_nf.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    drop(_g3);
+    assert_cli_success(&out, "http no-filter fallback clone");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("filtering not recognized by server, ignoring"),
+        "expected Git no-filter warning, got:\n{stderr}"
+    );
+    let posted = posts.lock().unwrap().join("\n");
+    assert!(
+        !posted.contains("filter blob:none"),
+        "must omit filter line when server does not advertise filter:\n{posted}"
+    );
+    assert!(
+        !run_libra_command(&["config", "get", "remote.origin.promisor"], &dst_nf)
+            .status
+            .success(),
+        "fallback clone must not write remote.origin.promisor"
+    );
+
+    // 4. CFP-11 AC3: Network remote receives `filter sparse:oid=main:no-such-name` and
+    //    returns `ERR`; clone fails cleanly and does NOT leave `dst.git` behind.
+    let (port, posts, _g4) = start_mock_http(MockMode::V0SparseErr, head_oid, pack_bytes);
+    let dst_err = root.path().join("dst-sparse-err.git");
+    let url = format!("http://127.0.0.1:{port}/repo.git");
+    let out = run_libra_command(
+        &[
+            "clone",
+            "--bare",
+            "--filter=sparse:oid=main:no-such-name",
+            &url,
+            dst_err.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    drop(_g4);
+    assert!(
+        !out.status.success(),
+        "remote ERR on sparse:oid filter must fail clone"
+    );
+    assert!(
+        !dst_err.exists(),
+        "failed network sparse:oid clone must clean up dst.git"
+    );
+    let posted = posts.lock().unwrap().join("\n");
+    assert!(
+        posted.contains("filter sparse:oid=main:no-such-name\n"),
+        "network clone must transmit sparse:oid filter on wire, got:\n{posted}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unable to access sparse blob in 'main:no-such-name'"),
+        "remote ERR diagnostic must surface cleanly, got:\n{stderr}"
+    );
 }

@@ -15,8 +15,9 @@ use tokio::{
 use url::Url;
 
 use super::{
-    DiscoveryResult, FetchStream, ProtocolClient, generate_upload_pack_content_with_capabilities,
-    parse_discovered_references, verify_shallow_advertisement_unchanged,
+    DiscoveryResult, FetchStream, ProtocolClient, current_active_network_filter,
+    generate_upload_pack_content_with_capabilities_and_filter, parse_discovered_references,
+    verify_shallow_advertisement_unchanged,
 };
 use crate::git_protocol::{
     PktLineError, ServiceType, add_pkt_line_string, decode_pkt_line_header, is_pkt_line_io_error,
@@ -223,6 +224,27 @@ impl GitClient {
         depth: Option<usize>,
         expected_boundaries: Option<&[String]>,
     ) -> Result<FetchStream, IoError> {
+        let active_filter = current_active_network_filter();
+        self.fetch_objects_with_expected_shallow_boundaries_and_filter(
+            have,
+            want,
+            shallow,
+            depth,
+            expected_boundaries,
+            active_filter.as_deref(),
+        )
+        .await
+    }
+
+    pub(crate) async fn fetch_objects_with_expected_shallow_boundaries_and_filter(
+        &self,
+        have: &[String],
+        want: &[String],
+        shallow: &[String],
+        depth: Option<usize>,
+        expected_boundaries: Option<&[String]>,
+        filter: Option<&str>,
+    ) -> Result<FetchStream, IoError> {
         let mut stream = self.open_stream().await?;
         let request = self.build_service_request(ServiceType::UploadPack);
         self.write_all_idle(&mut stream, &request).await?;
@@ -238,12 +260,13 @@ impl GitClient {
             verify_shallow_advertisement_unchanged(expected, &discovery.shallow_boundaries)?;
         }
 
-        let body = generate_upload_pack_content_with_capabilities(
+        let body = generate_upload_pack_content_with_capabilities_and_filter(
             have,
             want,
             shallow,
             depth,
             &discovery.capabilities,
+            filter,
         )?;
         self.write_all_idle(&mut stream, &body).await?;
 

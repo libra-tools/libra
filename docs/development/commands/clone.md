@@ -410,3 +410,4 @@ See the user-facing `clone` page for the local-path Git `objectformat=sha256` re
 - `CFP-12`：支持 `clone --single-branch [--branch] --mirror`。
 - `CFP-15`：支持 `clone -c remote.<name>.fetch=<refspec>` 生效并持久化。
 - `CFP-16`：分离 HEAD 源 `clone --single-branch` 不再生成 `_detached/*` 引用；空 `remote.<name>.fetch` 仅拉取 `HEAD`。
+- 2026-12-06（Wave AE `CFP-10` / `#746`、`CFP-11` / `#748`）：支持通用重复 `--filter` 组合、`GIT_TRACE` `pack-objects --filter=combine` 日志行、网络传输 `--filter` 协商，以及 `sparse:oid=` 精确错误文案（`'main:no-such-name'`）与 Git/Libra/网络远端稀疏过滤器校验。

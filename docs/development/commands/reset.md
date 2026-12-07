@@ -111,3 +111,4 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
   - `GAW-13`（#1013）：通过 `reset --hard main` 端到端验证 `WC-10` AC5（`t6415#15` / `TC-1926`）与 `t7512` 级联恢复。
 
 - 2026-12-06（Wave AD `GAW-02` / `#536`）：废止 `ADR-RS-12`，未匹配 pathspec 对齐 Git 退出 `0`（`TC-2605`），错误退出码统一对齐 `128`；新增 `-N`/`--intent-to-add`、`-p` 配套 `-U`/`--unified` 与 `--inter-hunk-context`，以及 `--[no-]recurse-submodules` 并验证 `TC-0077`。
+- 2026-12-06（Wave AE `MP2-06` / `#991`）：对齐 autostash 保留 stderr 诊断输出（`TC-1824`/`1825`）。

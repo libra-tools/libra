@@ -796,6 +796,9 @@ pub enum CommitError {
     #[error("aborting commit due to empty commit message")]
     EmptyMessage,
 
+    #[error("Aborting commit due to empty commit message body.")]
+    EmptyAmendMessageBody,
+
     #[error("failed to create tree: {0}")]
     TreeCreation(String),
 
@@ -948,7 +951,7 @@ impl From<CommitError> for CliError {
             CommitError::InvalidDate { .. } => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint(
-                    "supported formats: '<unix> <+HHMM|-HHMM>', RFC 3339, 'YYYY-MM-DD HH:MM:SS +HHMM', 'YYYY-MM-DD HH:MM[:SS]', 'YYYY-MM-DD', relative dates, or a Unix timestamp",
+                    "supported formats: '[@]<unix> <+HHMM|-HHMM>', '@<unix>', RFC 3339, 'YYYY-MM-DD HH:MM:SS +HHMM', 'YYYY-MM-DD HH:MM[:SS]', 'YYYY-MM-DD', relative/approxidate dates, or a Unix timestamp",
                 ),
             CommitError::InvalidConfig(..) => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
@@ -1001,6 +1004,11 @@ impl From<CommitError> for CliError {
             CommitError::EmptyMessage => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("use -m to provide a commit message"),
+            CommitError::EmptyAmendMessageBody => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+                .with_hint(
+                    "add a commit message body after the 'amend! <subject>' line, or pass --allow-empty-message",
+                ),
             CommitError::EditorFailed(..) => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::IoReadFailed)
                 .with_hint("set $EDITOR/core.editor, or pass -m to provide the message directly"),
@@ -1539,7 +1547,11 @@ fn parse_timezone(value: &str) -> Option<String> {
         && matches!(bytes[0], b'+' | b'-')
         && bytes[1..].iter().all(u8::is_ascii_digit)
     {
-        return Some(value.to_string());
+        let hours = (bytes[1] - b'0') * 10 + (bytes[2] - b'0');
+        let minutes = (bytes[3] - b'0') * 10 + (bytes[4] - b'0');
+        if hours <= 23 && minutes <= 59 {
+            return Some(value.to_string());
+        }
     }
     None
 }
@@ -1586,6 +1598,54 @@ fn resolve_local_datetime<Tz: TimeZone>(
 
 fn parse_signature_date(source: &'static str, value: &str) -> Result<SignatureDate, CommitError> {
     let trimmed = value.trim();
+
+    if let Some(after_at) = trimmed.strip_prefix('@') {
+        if let Some((raw_ts, raw_tz)) = after_at.rsplit_once(' ') {
+            let ts_str = raw_ts.trim();
+            let tz_str = raw_tz.trim();
+            if !ts_str.is_empty()
+                && !ts_str.starts_with('+')
+                && let Ok(ts) = ts_str.parse::<i64>()
+                && let Some(timezone) = parse_timezone(tz_str)
+            {
+                return Ok(SignatureDate {
+                    timestamp: timestamp_from_i64(source, value, ts)?,
+                    timezone: Some(timezone),
+                });
+            }
+            return Err(CommitError::InvalidDate {
+                date_source: source,
+                value: value.to_string(),
+                detail: "invalid @<unix> <+HHMM|-HHMM> timestamp".to_string(),
+            });
+        }
+        if !after_at.is_empty()
+            && !after_at.starts_with('+')
+            && let Ok(ts) = after_at.parse::<i64>()
+        {
+            let timestamp = timestamp_from_i64(source, value, ts)?;
+            let offset_seconds = match Local.timestamp_opt(ts, 0) {
+                LocalResult::Single(dt) => dt.offset().local_minus_utc(),
+                LocalResult::Ambiguous(a, b) => {
+                    if a.timestamp() <= b.timestamp() {
+                        a.offset().local_minus_utc()
+                    } else {
+                        b.offset().local_minus_utc()
+                    }
+                }
+                LocalResult::None => Local::now().offset().local_minus_utc(),
+            };
+            return Ok(SignatureDate {
+                timestamp,
+                timezone: Some(timezone_from_offset_seconds(offset_seconds)),
+            });
+        }
+        return Err(CommitError::InvalidDate {
+            date_source: source,
+            value: value.to_string(),
+            detail: "invalid @<unix> timestamp".to_string(),
+        });
+    }
 
     if source == "--date"
         && let Some(parsed) = crate::utils::approxidate::parse_commit_date(trimmed)
@@ -2450,8 +2510,12 @@ async fn run_commit_interactive(
 
     let mut working_index =
         Index::load(&live_index_path).map_err(|e| CommitError::IndexLoad(e.to_string()))?;
-    let tmp = tempfile::NamedTempFile::new_in(parent_dir)
-        .map_err(|error| CommitError::IndexSave(error.to_string()))?;
+    let tmp = if dry_run {
+        tempfile::NamedTempFile::new()
+    } else {
+        tempfile::NamedTempFile::new_in(parent_dir)
+    }
+    .map_err(|error| CommitError::IndexSave(error.to_string()))?;
     let isolated_index = tmp.into_temp_path();
     crate::utils::index_tx::write_external_index(
         &working_index,
@@ -2469,6 +2533,9 @@ async fn run_commit_interactive(
             crate::command::add::run_commit_patch_staging(&args.paths, &mut working_index)
                 .await
                 .map_err(CommitError::InteractiveStaging)?;
+            if dry_run && !output.quiet {
+                println!();
+            }
         } else {
             crate::command::add::run_commit_interactive_staging(
                 &args.paths,
@@ -2499,7 +2566,7 @@ async fn run_commit_interactive(
             output,
             dry_run,
             message_settings,
-            false,
+            dry_run,
             partial_live_index_sync,
         ))
         .await
@@ -4021,10 +4088,24 @@ async fn resolve_final_message(
         return Err(CommitError::EmptyMessage);
     }
 
+    if !dry_run
+        && !args.allow_empty_message
+        && matches!(
+            fixup_kind_from_args(args),
+            Some(FixupKind::Amend | FixupKind::Reword)
+        )
+        && amend_fixup_body_is_empty(&resolved, mode)
+    {
+        return Err(CommitError::EmptyAmendMessageBody);
+    }
+
     // When a template seeded the message and the editor was meant to open
     // (i.e. NOT `--no-edit`), Git aborts unless the user actually edited it:
-    //   - editor ran but the result equals the cleaned template → unedited;
-    //   - the editor was required but none was available → never edited.
+    //   - editor ran and the cleaned result matches the original pre-hook
+    //     cleaned template plus only whitespace/`Signed-off-by:` trailers →
+    //     unedited (`template_untouched`);
+    //   - the editor was required, none was available, and `prepare-commit-msg`
+    //     did not meaningfully change the template → never edited.
     // `--no-edit` (needs_editor == false) bypasses this and uses the template
     // directly. `--allow-empty-message` also bypasses it (E7).
     if !dry_run
@@ -4032,9 +4113,19 @@ async fn resolve_final_message(
         && let Some(template) = &template_content
     {
         let unedited = if editor_opened {
-            resolved == cleanup_commit_message_with_comment_char(template, mode, comment_char)
+            let cleaned_template =
+                cleanup_commit_message_with_comment_char(template, mode, comment_char);
+            template_is_untouched(&resolved, &cleaned_template, mode)
+        } else if needs_editor {
+            let effective_mode = match mode {
+                CleanupMode::Default | CleanupMode::Scissors => CleanupMode::Whitespace,
+                other => other,
+            };
+            let cleaned_template =
+                cleanup_commit_message_with_comment_char(template, effective_mode, comment_char);
+            !prepare_modified || template_is_untouched(&resolved, &cleaned_template, effective_mode)
         } else {
-            needs_editor && !prepare_modified
+            false
         };
         // Git's `template_untouched`: `--cleanup=verbatim` commits a non-empty
         // template byte-for-byte even when the editor left it unchanged. The
@@ -4051,6 +4142,30 @@ async fn resolve_final_message(
     }
 }
 
+/// Git's `template_untouched` + `rest_is_empty` (`builtin/commit.c`):
+/// returns `true` when the cleaned post-edit message is still just the
+/// cleaned pre-hook template followed only by blank lines / whitespace
+/// and/or `Signed-off-by:` trailers (or is itself effectively empty).
+/// Always returns `false` under `CleanupMode::Verbatim`.
+fn template_is_untouched(resolved: &str, cleaned_template: &str, mode: CleanupMode) -> bool {
+    if mode == CleanupMode::Verbatim {
+        return false;
+    }
+    if cleaned_template.is_empty() {
+        return message_is_effectively_empty(resolved, mode);
+    }
+    let Some(rest) = resolved.strip_prefix(cleaned_template) else {
+        return message_is_effectively_empty(resolved, mode);
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if let Some(after_newline) = rest.strip_prefix('\n') {
+        return message_is_effectively_empty(after_newline, mode);
+    }
+    false
+}
+
 /// Git's `message_is_empty`: blank lines and `Signed-off-by:` trailers do not
 /// make a message non-empty. `--cleanup=verbatim` keeps any non-empty byte
 /// sequence, including whitespace and trailers, so only a truly empty buffer
@@ -4063,6 +4178,20 @@ fn message_is_effectively_empty(message: &str, mode: CleanupMode) -> bool {
         let line = line.trim();
         line.is_empty() || line.starts_with("Signed-off-by:")
     })
+}
+
+/// Git's `builtin/commit.c` check for `--fixup=amend:` / `--fixup=reword:`:
+/// when the first non-blank line starts with `amend! `, the body after the
+/// subject paragraph must not be effectively empty (empty, whitespace-only, or
+/// `Signed-off-by:` trailers only) unless `--allow-empty-message` is passed.
+fn amend_fixup_body_is_empty(message: &str, mode: CleanupMode) -> bool {
+    let Some(subject_line) = message.lines().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    if !subject_line.starts_with("amend! ") {
+        return false;
+    }
+    message_is_effectively_empty(commit_body(message), mode)
 }
 
 /// Resolve the commit message template: the `-t`/`--template` file when given,
@@ -5863,11 +5992,6 @@ pub async fn execute_safe(mut args: CommitArgs, output: &OutputConfig) -> CliRes
     if interactive_mode && output.is_json() {
         return Err(CliError::command_usage(
             "options '--json'/'--machine' and '--interactive/--patch' cannot be used together",
-        ));
-    }
-    if interactive_mode && args.is_preview() {
-        return Err(CliError::command_usage(
-            "options '--dry-run'/'--short'/'--porcelain'/'--long' and '--interactive/--patch' cannot be used together",
         ));
     }
     if args.include && args.only {
@@ -12103,6 +12227,140 @@ mod tests {
         assert!(is_auto_maintenance_suppressed_by_env_values(
             Some("1"),
             Some(OsStr::new("run-1234"))
+        ));
+    }
+
+    #[test]
+    fn template_is_untouched_matches_git_rest_is_empty() {
+        let tmpl = "template line";
+        // Exact match -> untouched.
+        assert!(template_is_untouched(
+            "template line",
+            tmpl,
+            CleanupMode::Default
+        ));
+        // Appended blank lines and Signed-off-by trailer -> untouched (TC-0993).
+        assert!(template_is_untouched(
+            "template line\n\nSigned-off-by: Test User <test@example.com>",
+            tmpl,
+            CleanupMode::Default
+        ));
+        assert!(template_is_untouched(
+            "template line\nSigned-off-by: One <a@b>\n  \nSigned-off-by: Two <c@d>",
+            tmpl,
+            CleanupMode::Strip
+        ));
+        // Replaced with only Signed-off-by -> untouched/empty.
+        assert!(template_is_untouched(
+            "Signed-off-by: Test User <test@example.com>",
+            tmpl,
+            CleanupMode::Default
+        ));
+        // Real text added after template -> touched.
+        assert!(!template_is_untouched(
+            "template line\nreal edit\n\nSigned-off-by: Test User <test@example.com>",
+            tmpl,
+            CleanupMode::Default
+        ));
+        // Template line itself edited (no newline before Signed-off-by) -> touched.
+        assert!(!template_is_untouched(
+            "template lineSigned-off-by: Test User <test@example.com>",
+            tmpl,
+            CleanupMode::Default
+        ));
+        // Pre-hook template rewritten to different subject -> touched (TC-1001).
+        assert!(!template_is_untouched(
+            "template",
+            tmpl,
+            CleanupMode::Default
+        ));
+        // Verbatim mode never flags untouched.
+        assert!(!template_is_untouched(
+            "template line",
+            tmpl,
+            CleanupMode::Verbatim
+        ));
+        assert!(!template_is_untouched(
+            "template line\n\nSigned-off-by: Test User <test@example.com>",
+            tmpl,
+            CleanupMode::Verbatim
+        ));
+    }
+
+    #[test]
+    fn parse_signature_date_handles_at_raw_and_rejects_malformed() {
+        let parsed = parse_signature_date("--date", "@12345 +0400").expect("@12345 +0400");
+        assert_eq!(parsed.timestamp, 12345);
+        assert_eq!(parsed.timezone.as_deref(), Some("+0400"));
+
+        let env_parsed =
+            parse_signature_date("GIT_AUTHOR_DATE", "@12345 -0530").expect("env @12345 -0530");
+        assert_eq!(env_parsed.timestamp, 12345);
+        assert_eq!(env_parsed.timezone.as_deref(), Some("-0530"));
+
+        let bare = parse_signature_date("--date", "@12345").expect("bare @12345");
+        assert_eq!(bare.timestamp, 12345);
+        assert!(bare.timezone.is_some());
+
+        let bare_env = parse_signature_date("GIT_COMMITTER_DATE", "@0").expect("bare @0");
+        assert_eq!(bare_env.timestamp, 0);
+        assert!(bare_env.timezone.is_some());
+
+        for bad in [
+            "@abc +0400",
+            "@12345 +9999",
+            "@12345 +0460",
+            "@12345 +2400",
+            "@+12345 +0400",
+            "@-1 +0000",
+            "@",
+            "@abc",
+            "12345 +9999",
+        ] {
+            let err = parse_signature_date("--date", bad)
+                .expect_err(&format!("expected error for {bad:?}"));
+            let cli_err = CliError::from(err);
+            assert_eq!(
+                cli_err.stable_code(),
+                StableErrorCode::CliInvalidArguments,
+                "expected LBR-CLI-002 for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn amend_fixup_body_is_empty_matches_git() {
+        assert!(amend_fixup_body_is_empty(
+            "amend! target subject",
+            CleanupMode::Default
+        ));
+        assert!(amend_fixup_body_is_empty(
+            "amend! target subject\n\n   \n",
+            CleanupMode::Default
+        ));
+        assert!(amend_fixup_body_is_empty(
+            "amend! target subject\n\nSigned-off-by: Test <test@example.com>",
+            CleanupMode::Default
+        ));
+        assert!(amend_fixup_body_is_empty(
+            "amend! target subject\nsecond line without blank separator",
+            CleanupMode::Default
+        ));
+        assert!(amend_fixup_body_is_empty(
+            "amend! target subject\n",
+            CleanupMode::Verbatim
+        ));
+        assert!(!amend_fixup_body_is_empty(
+            "amend! target subject\n\nnew subject",
+            CleanupMode::Default
+        ));
+        assert!(!amend_fixup_body_is_empty(
+            "custom subject without amend prefix",
+            CleanupMode::Default
+        ));
+        assert!(!amend_fixup_body_is_empty(
+            "fixup! target subject",
+            CleanupMode::Default
         ));
     }
 }

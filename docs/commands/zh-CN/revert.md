@@ -242,3 +242,7 @@ revert 当前把文本冲突保存为 stage-0 blob。整树 reset 收尾前也�
 - 支持 `--reference` / `--no-reference`（末次生效）与 `revert.reference` 配置，使用 Git `reference` 风格（`<abbrev> (<subject>, <date>)`）生成 revert 提交消息而非完整哈希。
 - 发生冲突时写入 `MERGE_MSG` 默认 revert 消息，使冲突后直接执行 `libra commit -a` 可自动沿用默认消息。
 - 支持 `libra revert -` 作为 `@{-1}` 的快捷写法。
+## Wave AE 补充说明（`PLM-07`）
+
+- 冲突时输出与 Git 对齐的 `error: could not revert <short>... <subject>` 并返回退出码 `1`。
+- `--no-commit`（`-n`）冲突不写入持久化 sequencer 状态（`REVERT_HEAD`）。

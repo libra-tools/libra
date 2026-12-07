@@ -1916,3 +1916,81 @@ fn rm_pathspec_from_file_enforces_size_limit_for_file_and_stdin() {
         );
     }
 }
+
+/// DFP-20 (#853 / t4013#216): `rm -f <file>` succeeds when a tracked file has
+/// been replaced on disk by a directory (without requiring `-r` and without
+/// failing on `EISDIR`), while genuine recursive directory removal (`rm dir`
+/// where tracked paths exist under `dir/`) still fails without `-r`.
+#[test]
+fn dfp20_rm_force_tracked_file_replaced_by_directory() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "RM Tester"], root),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "rm@example.com"], root),
+        "user.email",
+    );
+
+    fs::write(root.join("file2"), "tracked file2\n").expect("write file2");
+    fs::write(root.join("file3"), "tracked file3\n").expect("write file3");
+    fs::create_dir_all(root.join("dir")).expect("mkdir dir");
+    fs::write(root.join("dir/child.txt"), "child\n").expect("write dir/child.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "file2", "file3", "dir/child.txt"], root),
+        "add tracked files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], root),
+        "commit init",
+    );
+
+    // AC1: Tracked file `file2` replaced on disk by an empty directory.
+    fs::remove_file(root.join("file2")).expect("rm file2");
+    fs::create_dir(root.join("file2")).expect("mkdir file2");
+    let rm_empty_dir = run_libra_command(&["rm", "-f", "file2"], root);
+    assert_cli_success(&rm_empty_dir, "rm -f file2 replaced by empty dir");
+    assert!(
+        !root.join("file2").exists(),
+        "empty replacement dir file2 should be cleaned up"
+    );
+
+    // Tracked file `file3` replaced on disk by a non-empty directory: index
+    // entry is dropped cleanly while untracked directory contents stay intact.
+    fs::remove_file(root.join("file3")).expect("rm file3");
+    fs::create_dir(root.join("file3")).expect("mkdir file3");
+    fs::write(root.join("file3/keep.txt"), "keep\n").expect("write file3/keep.txt");
+    let rm_nonempty_dir = run_libra_command(&["rm", "-f", "file3"], root);
+    assert_cli_success(&rm_nonempty_dir, "rm -f file3 replaced by non-empty dir");
+    assert!(
+        root.join("file3/keep.txt").exists(),
+        "non-empty replacement dir contents must not be destroyed"
+    );
+
+    let ls_after = run_libra_command(&["ls-files"], root);
+    assert_cli_success(&ls_after, "ls-files after rm -f");
+    let tracked = String::from_utf8_lossy(&ls_after.stdout);
+    assert!(
+        !tracked.lines().any(|l| l == "file2" || l == "file3"),
+        "file2 and file3 must be removed from index, got:\n{tracked}"
+    );
+    assert!(
+        tracked.lines().any(|l| l == "dir/child.txt"),
+        "dir/child.txt must remain tracked, got:\n{tracked}"
+    );
+
+    // AC2: Genuine recursive directory removal without `-r` must still fail.
+    let rm_dir_no_r = run_libra_command(&["rm", "dir"], root);
+    assert!(
+        !rm_dir_no_r.status.success(),
+        "rm dir without -r must fail when tracked files live under dir/"
+    );
+    let stderr = String::from_utf8_lossy(&rm_dir_no_r.stderr);
+    assert!(
+        stderr.contains("not removing 'dir' recursively without -r"),
+        "expected recursive refusal diagnostic, got:\n{stderr}"
+    );
+}

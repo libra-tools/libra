@@ -11075,3 +11075,201 @@ fn saa08_rebase_sign_failure_skip_and_interactive_rewrite_recovery() {
         assert_signed_tip(pf, &up_f, &env_f);
     }
 }
+
+/// MP2-08 (`#994`): Standalone `rebase` and `rebase -m` emit Git-compatible
+/// conflict diagnostics (`Auto-merging`, `CONFLICT (content)`, `error: could not apply`,
+/// `hint:`) on human stderr while staying silent under `--json`.
+#[test]
+fn rebase_conflict_emits_git_diagnostics_mp208() {
+    for mode in [vec!["rebase", "main"], vec!["rebase", "-m", "main"]] {
+        let repo = tempdir().expect("tempdir");
+        let p = repo.path();
+        init_repo_via_cli(p);
+        configure_identity_via_cli(p);
+        fs::write(p.join("conflict.txt"), "base\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "switch topic",
+        );
+        fs::write(p.join("conflict.txt"), "topic\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add topic");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "topic edit", "--no-verify"], p),
+            "commit topic",
+        );
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        fs::write(p.join("conflict.txt"), "main\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add main");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "main edit", "--no-verify"], p),
+            "commit main",
+        );
+
+        assert_cli_success(&run_libra_command(&["switch", "topic"], p), "back topic");
+        let out = run_libra_command(&mode, p);
+        assert!(!out.status.success(), "{mode:?} must stop on conflict");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Auto-merging conflict.txt"),
+            "{mode:?}:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("CONFLICT (content): Merge conflict in conflict.txt"),
+            "{mode:?}:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("error: could not apply "),
+            "{mode:?}:\n{stderr}"
+        );
+        assert!(stderr.contains("topic edit"), "{mode:?}:\n{stderr}");
+        assert!(stderr.contains("hint:"), "{mode:?}:\n{stderr}");
+
+        assert_cli_success(&run_libra_command(&["rebase", "--abort"], p), "abort");
+    }
+}
+
+/// CSR2-14 (`t/t3433-rebase-across-mode-change.sh#2-#4`, TC-2449..2451):
+/// `rebase side1`, `rebase -m side1`, and `rebase -m --exec "..." side1`
+/// cleanly traverse directory -> symlink, symlink -> directory, and directory -> file
+/// mode changes without EISDIR / ENOTDIR failures.
+#[cfg(unix)]
+#[test]
+fn rebase_across_mode_change_dir_symlink_t3433_csr214() {
+    let make_dir_to_symlink_repo = || {
+        let repo = tempdir().expect("tempdir");
+        let p = repo.path();
+        init_repo_via_cli(p);
+        configure_identity_via_cli(p);
+
+        fs::create_dir_all(p.join("DS")).unwrap();
+        fs::write(p.join("DS/file1"), "f1\n").unwrap();
+        fs::write(p.join("DS/file2"), "f2\n").unwrap();
+        fs::write(p.join("other.txt"), "base\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "-A"], p), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+            "commit initial",
+        );
+
+        // side1: replace directory DS/ with symlink DS -> target.
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "side1"], p),
+            "switch side1",
+        );
+        fs::remove_dir_all(p.join("DS")).unwrap();
+        std::os::unix::fs::symlink("target", p.join("DS")).unwrap();
+        assert_cli_success(&run_libra_command(&["add", "-A"], p), "add DS symlink");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "DS dir to symlink", "--no-verify"], p),
+            "commit side1",
+        );
+
+        // side2: branch from main, modify unrelated file.
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "side2", "main"], p),
+            "switch side2",
+        );
+        fs::write(p.join("other.txt"), "side2\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "other.txt"], p), "add other");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "side2 edit", "--no-verify"], p),
+            "commit side2",
+        );
+        repo
+    };
+
+    for (label, args) in [
+        ("t3433#2 plain rebase", vec!["rebase", "side1"]),
+        ("t3433#3 rebase -m", vec!["rebase", "-m", "side1"]),
+        (
+            "t3433#4 rebase -m --exec",
+            vec!["rebase", "-m", "--exec", "true", "side1"],
+        ),
+    ] {
+        let repo = make_dir_to_symlink_repo();
+        let p = repo.path();
+        let out = run_libra_command(&args, p);
+        assert_cli_success(&out, label);
+        let meta = fs::symlink_metadata(p.join("DS")).expect("lstat DS");
+        assert!(
+            meta.file_type().is_symlink(),
+            "{label}: DS must be a symlink, got {:?}",
+            meta.file_type()
+        );
+        assert_eq!(fs::read_link(p.join("DS")).unwrap(), Path::new("target"));
+        assert_eq!(fs::read_to_string(p.join("other.txt")).unwrap(), "side2\n");
+        assert!(
+            run_libra_command(&["status", "--porcelain"], p)
+                .stdout
+                .is_empty(),
+            "{label}: worktree must be clean"
+        );
+    }
+
+    // Reverse: symlink -> directory AND directory -> regular file.
+    for (label, replace_with_dir) in [("symlink->dir", true), ("dir->file", false)] {
+        let repo = tempdir().expect("tempdir");
+        let p = repo.path();
+        init_repo_via_cli(p);
+        configure_identity_via_cli(p);
+
+        if replace_with_dir {
+            std::os::unix::fs::symlink("target", p.join("item")).unwrap();
+        } else {
+            fs::create_dir_all(p.join("item/sub")).unwrap();
+            fs::write(p.join("item/sub/x"), "x\n").unwrap();
+        }
+        fs::write(p.join("note.txt"), "v0\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "-A"], p), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+
+        assert_cli_success(&run_libra_command(&["switch", "-c", "up"], p), "switch up");
+        if replace_with_dir {
+            assert_cli_success(&run_libra_command(&["rm", "item"], p), "rm item");
+            fs::create_dir_all(p.join("item/sub")).unwrap();
+            fs::write(p.join("item/sub/x"), "restored\n").unwrap();
+        } else {
+            assert_cli_success(&run_libra_command(&["rm", "-r", "item"], p), "rm -r item");
+            fs::write(p.join("item"), "plain file\n").unwrap();
+        }
+        assert_cli_success(&run_libra_command(&["add", "-A"], p), "add up");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "mode change", "--no-verify"], p),
+            "commit up",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic", "main"], p),
+            "switch topic",
+        );
+        fs::write(p.join("note.txt"), "v1\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "note.txt"], p), "add note");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "topic edit", "--no-verify"], p),
+            "commit topic",
+        );
+
+        assert_cli_success(&run_libra_command(&["rebase", "-m", "up"], p), label);
+        if replace_with_dir {
+            assert!(fs::symlink_metadata(p.join("item")).unwrap().is_dir());
+            assert_eq!(
+                fs::read_to_string(p.join("item/sub/x")).unwrap(),
+                "restored\n"
+            );
+        } else {
+            assert!(fs::symlink_metadata(p.join("item")).unwrap().is_file());
+            assert_eq!(fs::read_to_string(p.join("item")).unwrap(), "plain file\n");
+        }
+        assert_eq!(fs::read_to_string(p.join("note.txt")).unwrap(), "v1\n");
+    }
+}

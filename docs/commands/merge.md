@@ -688,3 +688,10 @@ The squash conflict comment block uses `core.commentChar` (single-character valu
 - `--verify-signatures` distinguishes `UntrustedMergeSignature` from `BadMergeSignature` (`MP2-12`).
 - Handles clean and conflicted rename/directory collisions (including `newfile~HEAD`) (`MP2-15`), plus transitive and dual directory-rename `CONFLICT (file location)` with 3-way conflict preservation (`MP2-17`).
 - Multi-head merges with an explicit two-head-only strategy return exit code `2` and support multi-`-s` strategy fallback chains (`MP2-18`).
+## Wave AE Notes (`CFP-25`, `CSR2-14`, `MP2-06`, `MP2-19`, `MP2-20`)
+
+- Integrates external `git-merge-<strategy>` executables into multi-`-s` fallback chains and multi-head external strategy invocations (`MP2-20`).
+- Expands multi-entry `FETCH_HEAD` targets cleanly into octopus merges (`CFP-25`).
+- Skips rewriting unchanged working-tree files during conflicted merges (preserving file mtimes) and emits `Auto-merging <path>` on subset merges (`TC-1976`; `MP2-19`).
+- Protects untracked directories from accidental overwrite (`UntrackedDirectoryOverwrite`; `CSR2-14`).
+- Aligns `--quit` autostash preservation stderr and wraps failed multi-head merges with autostash cleanup (`TC-1824`, `TC-1825`, `TC-1991`; `MP2-06`).

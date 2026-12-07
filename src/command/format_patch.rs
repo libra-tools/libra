@@ -192,6 +192,11 @@ pub struct FormatPatchArgs {
     #[arg(long = "cover-from-description", value_name = "MODE")]
     pub cover_from_description: Option<String>,
 
+    /// Read the cover-letter description from FILE instead of
+    /// `branch.<name>.description` (`--description-file`).
+    #[arg(long = "description-file", value_name = "FILE")]
+    pub description_file: Option<PathBuf>,
+
     /// Show the difference between REV's tree and the last patch's tree in the
     /// cover letter (`--interdiff`).
     #[arg(long = "interdiff", value_name = "REV")]
@@ -1024,8 +1029,12 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
     let mut rendered = Vec::with_capacity(total + usize::from(args.cover_letter));
     if args.cover_letter {
         let series_stat = cover_letter_series_stat(&args, &commits).await?;
-        let description = cover_letter_description(&args).await?;
         let description_mode = args.cover_from_description.as_deref().unwrap_or("default");
+        let description = if description_mode == "none" {
+            None
+        } else {
+            cover_letter_description(&args).await?
+        };
         // Git's cover letter defaults `From:` to the execution-time committer
         // identity when no `--from`/`format.from` overrides it; patches keep
         // their author.
@@ -2317,11 +2326,29 @@ fn push_threading_headers(
 // Cover letter
 // ---------------------------------------------------------------------------
 
-/// Read `branch.<name>.description` for the branch Git would use: the current
-/// branch for an empty selector or a single bare revision (which implies
-/// `<rev>..HEAD`), otherwise the unique positive revision's branch.
+/// Read the cover-letter description from `--description-file` when supplied,
+/// otherwise read `branch.<name>.description` for the branch Git would use:
+/// the current branch for an empty selector or a single bare revision (which
+/// implies `<rev>..HEAD`), otherwise the unique positive revision's branch.
 async fn cover_letter_description(args: &FormatPatchArgs) -> Result<Option<String>, CliError> {
     use crate::internal::{branch::Branch, config::ConfigKv, head::Head};
+
+    if let Some(path) = args.description_file.as_deref() {
+        let raw = std::fs::read_to_string(path).map_err(|error| {
+            CliError::fatal(format!(
+                "unable to read branch description file '{}': {error}",
+                path.display()
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let value = raw.trim_end_matches('\n').to_string();
+        return if value.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(value))
+        };
+    }
 
     let mut positive: Vec<&str> = Vec::new();
     let mut special = false;

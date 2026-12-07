@@ -113,3 +113,7 @@ apply rebuilds full-index binary patches without payload.
 ## Wave AD 补充说明（`SAA-01`）
 
 - 共享补丁预处理管线完整支持 Git 的全套 `WhitespaceMode`（`nowarn`、`warn`、`fix`、`strip`、`error`、`error-all`），同时服务 `apply` 与 `am --whitespace`。
+## Wave AE 补充说明（`DFP-22`）
+
+- 新增 `--whitespace=<mode>`（`nowarn`、`warn`、`fix`、`strip`、`error`、`error-all`），并遵守 `apply.whitespace` 与 `core.whitespace` 配置规则。
+- 支持应用跨路径非重命名 `--no-index` 补丁（`a/pre` -> `b/post`，`t4065#5`）。

@@ -181,21 +181,41 @@ pub enum BranchOutput {
         detached: bool,
         commit: Option<String>,
     },
+    /// `--delete-merged` (with optional `--dry-run`) result.
+    #[serde(rename = "delete-merged")]
+    DeleteMerged {
+        dry_run: bool,
+        deleted: Vec<BranchDeleteMergedEntry>,
+        #[serde(skip_serializing)]
+        skipped_by_config: Vec<String>,
+    },
+}
+
+/// One branch selected by `libra branch --delete-merged`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchDeleteMergedEntry {
+    pub name: String,
+    pub commit: String,
 }
 
 impl BranchOutput {
     fn mutated_repo_state(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Create { .. }
-                | Self::Reset { .. }
-                | Self::Delete { .. }
-                | Self::Rename { .. }
-                | Self::Copy { .. }
-                | Self::SetUpstream { .. }
-                | Self::UnsetUpstream { .. }
-                | Self::EditDescription { .. }
-        )
+            | Self::Reset { .. }
+            | Self::Delete { .. }
+            | Self::Rename { .. }
+            | Self::Copy { .. }
+            | Self::SetUpstream { .. }
+            | Self::UnsetUpstream { .. }
+            | Self::EditDescription { .. } => true,
+            Self::DeleteMerged {
+                dry_run, deleted, ..
+            } => !*dry_run && !deleted.is_empty(),
+            Self::List { .. } | Self::SetUpstreamUnchanged { .. } | Self::ShowCurrent { .. } => {
+                false
+            }
+        }
     }
 }
 
@@ -495,6 +515,25 @@ pub struct BranchArgs {
     #[clap(short = 'd', long = "delete", group = "action")]
     pub delete_safe: Option<String>,
 
+    /// Delete local branches whose configured upstream matches `<pattern>` and
+    /// whose tip is reachable from that upstream (repeatable).
+    #[clap(
+        long = "delete-merged",
+        group = "action",
+        value_name = "pattern",
+        action = clap::ArgAction::Append,
+        conflicts_with_all = ["remotes", "set_upstream_to"]
+    )]
+    pub delete_merged: Vec<String>,
+
+    /// With `--delete-merged`, only print which branches would be deleted.
+    #[clap(long = "dry-run", overrides_with = "no_dry_run")]
+    pub dry_run: bool,
+
+    /// Cancel an earlier `--dry-run`.
+    #[clap(long = "no-dry-run", overrides_with = "dry_run")]
+    pub no_dry_run: bool,
+
     /// Set the branch's tracking information so UPSTREAM is considered its
     /// upstream. An optional positional branch name selects which local branch
     /// to configure (defaults to the current branch).
@@ -654,7 +693,7 @@ pub struct BranchArgs {
     pub sort: Option<Vec<String>>,
 
     /// Sorting and name comparisons ignore case where applicable.
-    #[clap(short = 'i', long = "ignore-case", group = "query")]
+    #[clap(short = 'i', long = "ignore-case")]
     pub ignore_case: bool,
 
     /// Render each branch with a for-each-ref format string (e.g.
@@ -1337,13 +1376,19 @@ pub async fn execute_safe(args: BranchArgs, output: &OutputConfig) -> CliResult<
         }
         None => {}
     }
+    if args.dry_run && args.delete_merged.is_empty() {
+        return Err(CliError::fatal("--dry-run requires --delete-merged")
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128));
+    }
     // Reserved verb guard: when flags force clap into the positional parse
     // (`branch -v diff`, `branch --no-column diff main`, …), the `diff` token
     // lands in `new_branch` — refuse rather than silently create a branch
     // literally named `diff` (documented; escape hatch: `libra switch -c diff`).
-    // List mode treats positionals as wildcard patterns, so `branch --list diff`
-    // is allowed.
+    // List mode and `--delete-merged` treat positionals as wildcard patterns,
+    // so `branch --list diff` and `branch --delete-merged origin/main diff` are allowed.
     if !args.implies_list_mode()
+        && args.delete_merged.is_empty()
         && !args.remotes
         && !args.all
         && !args.is_rename_mode()
@@ -2171,6 +2216,9 @@ pub(crate) enum BranchMode {
     Create,
     DeleteForce,
     DeleteSafe,
+    DeleteMerged {
+        dry_run: bool,
+    },
     ShowCurrent,
     UnsetUpstream,
     EditDescription,
@@ -2188,6 +2236,7 @@ impl BranchMode {
             self,
             Self::ShowCurrent
                 | Self::List
+                | Self::DeleteMerged { dry_run: true }
                 | Self::SetUpstream {
                     idempotent: true,
                     ..
@@ -2221,6 +2270,11 @@ pub(crate) fn branch_mode_structural(args: &BranchArgs) -> BranchMode {
             BranchMode::CopyForce
         } else {
             BranchMode::Copy
+        };
+    }
+    if !args.delete_merged.is_empty() {
+        return BranchMode::DeleteMerged {
+            dry_run: args.dry_run,
         };
     }
     if args.delete.is_some() {
@@ -6575,6 +6629,13 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
 
     // Shared with `branch_is_read_only_query` so census and dispatch agree.
     let mode = resolve_branch_mode(args).await;
+    if args.dry_run && args.delete_merged.is_empty() {
+        return Err(BranchError::DelegatedCli(
+            CliError::fatal("--dry-run requires --delete-merged")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
+        ));
+    }
     if args.git_compat && !matches!(mode, BranchMode::Rename) {
         return Err(BranchError::GitCompatUnsupported(
             "--git-compat is only supported with 'branch -m' on the current 'main' branch"
@@ -6642,6 +6703,7 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
                 delete_branch_impl(resolved, false).await
             }
         }
+        BranchMode::DeleteMerged { dry_run } => delete_merged_branches_impl(args, dry_run).await,
         BranchMode::ShowCurrent => {
             let head = Head::current().await;
             let output = match head {
@@ -7288,6 +7350,23 @@ async fn render_branch_output(
             // detached HEAD; JSON output still receives `detached: true` above.
             if !*detached && let Some(name) = name {
                 println!("{name}");
+            }
+        }
+        BranchOutput::DeleteMerged {
+            dry_run,
+            deleted,
+            skipped_by_config,
+        } => {
+            for skipped in skipped_by_config {
+                eprintln!("Skipping '{skipped}' (branch.{skipped}.deleteMerged is false)");
+            }
+            for entry in deleted {
+                let verb = if *dry_run { "Would delete" } else { "Deleted" };
+                println!(
+                    "{verb} branch {} (was {}).",
+                    entry.name,
+                    short_display_hash(&entry.commit)
+                );
             }
         }
     }
@@ -8360,6 +8439,502 @@ async fn filter_branches_by_forked(
         }
     }
     Ok(kept)
+}
+
+async fn resolve_delete_merged_literal_branch(raw: &str) -> Result<String, BranchError> {
+    if let Ok(resolved) = resolve_forked_literal_branch(raw).await {
+        return Ok(resolved);
+    }
+    if let Some(head_branch) = remote_head_branch(raw).await?
+        && remote_tracking_exists(raw, &head_branch).await?
+    {
+        return Ok(format!("refs/remotes/{raw}/{head_branch}"));
+    }
+    Err(BranchError::InvalidForkedPattern(raw.to_string()))
+}
+
+async fn resolve_delete_merged_matchers(
+    patterns: &[String],
+) -> Result<Vec<ForkedMatcher>, BranchError> {
+    let mut matchers = Vec::with_capacity(patterns.len());
+    for raw in patterns {
+        if is_forked_glob_pattern(raw) {
+            if raw.starts_with("refs/") {
+                matchers.push(ForkedMatcher::Glob {
+                    pattern: raw.clone(),
+                    match_full_ref: true,
+                });
+            } else if raw.starts_with("remotes/") || raw.starts_with("heads/") {
+                matchers.push(ForkedMatcher::Glob {
+                    pattern: format!("refs/{raw}"),
+                    match_full_ref: true,
+                });
+            } else {
+                matchers.push(ForkedMatcher::Glob {
+                    pattern: raw.clone(),
+                    match_full_ref: false,
+                });
+            }
+        } else {
+            let resolved = resolve_delete_merged_literal_branch(raw).await?;
+            matchers.push(ForkedMatcher::ExactRef(resolved));
+        }
+    }
+    Ok(matchers)
+}
+
+fn refspec_wildcard_capture(pattern: &str, name: &str) -> Option<String> {
+    let (prefix, suffix) = pattern.split_once('*')?;
+    let rest = name.strip_prefix(prefix)?;
+    let captured = rest.strip_suffix(suffix)?;
+    Some(captured.to_string())
+}
+
+fn refspec_negative_matches(pattern: &str, refname: &str) -> bool {
+    if pattern.contains('*') {
+        refspec_wildcard_capture(pattern, refname).is_some()
+    } else {
+        refname == pattern || refname == format!("refs/heads/{pattern}")
+    }
+}
+
+fn normalize_branch_ref_for_spec(raw: &str) -> String {
+    if raw.starts_with("refs/") {
+        raw.to_string()
+    } else {
+        format!("refs/heads/{raw}")
+    }
+}
+
+/// Map `source_ref` (full `refs/...`) through a sequence of fetch refspecs
+/// (`+src:dst` / `src:dst` / `^exclude`), returning the first matching local
+/// destination ref.
+fn map_ref_through_fetch_refspecs(refspecs: &[String], source_ref: &str) -> Option<String> {
+    let negatives: Vec<&str> = refspecs
+        .iter()
+        .filter_map(|spec| spec.trim().strip_prefix('^'))
+        .filter(|pat| !pat.is_empty())
+        .collect();
+    if negatives
+        .iter()
+        .any(|pat| refspec_negative_matches(pat, source_ref))
+    {
+        return None;
+    }
+    for raw in refspecs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('^') {
+            continue;
+        }
+        let body = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let Some((src, dst)) = body.split_once(':') else {
+            continue;
+        };
+        if src.is_empty() || dst.is_empty() {
+            continue;
+        }
+        let mapped = if src.contains('*') && dst.contains('*') {
+            refspec_wildcard_capture(src, source_ref)
+                .map(|captured| dst.replacen('*', &captured, 1))
+        } else if src == source_ref {
+            Some(dst.to_string())
+        } else {
+            None
+        };
+        if let Some(dst_ref) = mapped {
+            if negatives
+                .iter()
+                .any(|pat| refspec_negative_matches(pat, &dst_ref))
+            {
+                continue;
+            }
+            return Some(dst_ref);
+        }
+    }
+    None
+}
+
+/// Compute remote-side ref(s) that pushing local `refs/heads/<branch>` to
+/// `remote` would update according to `remote.<remote>.push` (or the default
+/// same-name ref when no push refspecs are configured).
+fn map_branch_through_push_refspecs(push_specs: &[String], branch_name: &str) -> Vec<String> {
+    let full_src = format!("refs/heads/{branch_name}");
+    if push_specs.is_empty() {
+        return vec![full_src];
+    }
+    let negatives: Vec<&str> = push_specs
+        .iter()
+        .filter_map(|spec| spec.trim().strip_prefix('^'))
+        .filter(|pat| !pat.is_empty())
+        .collect();
+    if negatives
+        .iter()
+        .any(|pat| refspec_negative_matches(pat, &full_src))
+    {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for raw in push_specs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('^') {
+            continue;
+        }
+        let body = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let (src, dst) = match body.split_once(':') {
+            Some((s, d)) => (s, d),
+            None => (body, body),
+        };
+        if src.is_empty() || dst.is_empty() {
+            continue;
+        }
+        let mapped = if src.contains('*') {
+            refspec_wildcard_capture(src, &full_src).map(|captured| {
+                if dst.contains('*') {
+                    dst.replacen('*', &captured, 1)
+                } else {
+                    dst.to_string()
+                }
+            })
+        } else {
+            let src_full = normalize_branch_ref_for_spec(src);
+            if src_full == full_src {
+                Some(normalize_branch_ref_for_spec(dst))
+            } else {
+                None
+            }
+        };
+        if let Some(dst_raw) = mapped {
+            let dst_full = normalize_branch_ref_for_spec(&dst_raw);
+            if !negatives
+                .iter()
+                .any(|pat| refspec_negative_matches(pat, &dst_full))
+            {
+                results.push(dst_full);
+            }
+        }
+    }
+    results
+}
+
+async fn read_remote_refspecs(remote: &str, key: &str) -> Result<Vec<String>, BranchError> {
+    let prefix = format!("remote.{remote}.");
+    let entries = ConfigKv::get_var_all_case_insensitive(&prefix, key)
+        .await
+        .map_err(|e| branch_config_read_error(format!("remote.{remote}.{key}"), e))?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| entry.value)
+        .filter(|val| !val.trim().is_empty())
+        .collect())
+}
+
+struct ResolvedBranchUpstream {
+    remote: String,
+    merge_full: String,
+    upstream_full: String,
+    upstream_short: String,
+    upstream_commit: ObjectHash,
+    local_upstream_name: Option<String>,
+    fetch_specs: Vec<String>,
+}
+
+async fn resolve_upstream_for_delete_merged(
+    branch_name: &str,
+) -> Result<Option<ResolvedBranchUpstream>, BranchError> {
+    let remote = ConfigKv::get(&format!("branch.{branch_name}.remote"))
+        .await
+        .map_err(|e| branch_config_read_error(format!("branch.{branch_name}.remote"), e))?
+        .map(|entry| entry.value);
+    let merge = ConfigKv::get(&format!("branch.{branch_name}.merge"))
+        .await
+        .map_err(|e| branch_config_read_error(format!("branch.{branch_name}.merge"), e))?
+        .map(|entry| entry.value);
+    let (Some(remote), Some(merge_raw)) = (remote, merge) else {
+        return Ok(None);
+    };
+    if remote.is_empty() || merge_raw.is_empty() {
+        return Ok(None);
+    }
+    let merge_full = normalize_branch_ref_for_spec(&merge_raw);
+    if remote == "." {
+        let local_name = merge_full
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&merge_full)
+            .to_string();
+        let Some(target) = Branch::find_branch_result(&local_name, None)
+            .await
+            .map_err(map_branch_store_error)?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(ResolvedBranchUpstream {
+            remote,
+            merge_full: format!("refs/heads/{local_name}"),
+            upstream_full: format!("refs/heads/{local_name}"),
+            upstream_short: local_name.clone(),
+            upstream_commit: target.commit,
+            local_upstream_name: Some(local_name),
+            fetch_specs: Vec::new(),
+        }));
+    }
+
+    let mut fetch_specs = read_remote_refspecs(&remote, "fetch").await?;
+    if fetch_specs.is_empty() {
+        fetch_specs.push(format!("+refs/heads/*:refs/remotes/{remote}/*"));
+    }
+    let Some(upstream_full) = map_ref_through_fetch_refspecs(&fetch_specs, &merge_full) else {
+        return Ok(None);
+    };
+    let target_branch =
+        if let Some(rest) = upstream_full.strip_prefix(&format!("refs/remotes/{remote}/")) {
+            match Branch::find_branch_result(&upstream_full, Some(&remote))
+                .await
+                .map_err(map_branch_store_error)?
+            {
+                Some(found) => Some(found),
+                None => Branch::find_branch_result(rest, Some(&remote))
+                    .await
+                    .map_err(map_branch_store_error)?,
+            }
+        } else {
+            Branch::find_branch_result(&upstream_full, None)
+                .await
+                .map_err(map_branch_store_error)?
+        };
+    let Some(target) = target_branch else {
+        return Ok(None);
+    };
+    let upstream_short = upstream_full
+        .strip_prefix("refs/remotes/")
+        .unwrap_or(&upstream_full)
+        .to_string();
+    Ok(Some(ResolvedBranchUpstream {
+        remote,
+        merge_full,
+        upstream_full,
+        upstream_short,
+        upstream_commit: target.commit,
+        local_upstream_name: None,
+        fetch_specs,
+    }))
+}
+
+async fn read_branch_delete_merged_flag(branch_name: &str) -> Result<bool, BranchError> {
+    let key = format!("branch.{branch_name}.deleteMerged");
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        &key,
+    )
+    .await
+    .map_err(|e| {
+        BranchError::DelegatedCli(
+            CliError::fatal(format!("failed to read config '{key}': {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+    let Some(val) = raw else {
+        return Ok(true);
+    };
+    crate::internal::config::parse_git_config_bool(&val).ok_or_else(|| {
+        BranchError::DelegatedCli(
+            CliError::fatal(format!("bad boolean config value '{val}' for '{key}'"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
+        )
+    })
+}
+
+/// Delete local branches whose configured upstream matches `--delete-merged <pattern>`
+/// and whose tip is reachable from that upstream (Git 2.56 `branch --delete-merged`,
+/// `CFP-03` / `TC-0180` / `t/t3200-branch.sh#188`).
+async fn delete_merged_branches_impl(
+    args: &BranchArgs,
+    dry_run: bool,
+) -> Result<BranchOutput, BranchError> {
+    let matchers = resolve_delete_merged_matchers(&args.delete_merged).await?;
+    let branch_patterns = args.positional_list_patterns();
+    let current_branch = match Head::current().await {
+        Head::Branch(name) => Some(name),
+        Head::Detached(_) => None,
+    };
+
+    let mut local_branches: Vec<Branch> = Branch::list_branches_result(None)
+        .await
+        .map_err(map_branch_store_error)?
+        .into_iter()
+        .filter(|b| !b.name.starts_with("refs/"))
+        .collect();
+    local_branches.sort_by(|a, b| a.name.cmp(&b.name));
+
+    // Pre-resolve every local branch's upstream once so both candidate selection
+    // and local-upstream protection use the same snapshot.
+    let mut upstreams: HashMap<String, ResolvedBranchUpstream> = HashMap::new();
+    for branch in &local_branches {
+        if let Some(up) = resolve_upstream_for_delete_merged(&branch.name).await? {
+            upstreams.insert(branch.name.clone(), up);
+        }
+    }
+
+    let mut reachable_cache: HashMap<ObjectHash, HashSet<ObjectHash>> = HashMap::new();
+    let mut push_specs_cache: HashMap<String, Vec<String>> = HashMap::new();
+    let mut initial_candidates: Vec<(String, ObjectHash)> = Vec::new();
+    let mut skipped_by_config: Vec<String> = Vec::new();
+
+    for branch in &local_branches {
+        if !branch_patterns.is_empty()
+            && !matches_any_branch_pattern(&branch.name, &branch_patterns, args.ignore_case)
+        {
+            continue;
+        }
+        let Some(upstream) = upstreams.get(&branch.name) else {
+            continue;
+        };
+        if !matchers.iter().any(|matcher| {
+            matcher.matches(
+                &upstream.upstream_full,
+                &upstream.upstream_short,
+                args.ignore_case,
+            )
+        }) {
+            continue;
+        }
+        if branch::is_ai_managed_branch(&branch.name) {
+            continue;
+        }
+        if current_branch.as_deref() == Some(branch.name.as_str()) {
+            continue;
+        }
+        if checked_out_elsewhere_or_refuse(&branch.name)
+            .await?
+            .is_some()
+        {
+            continue;
+        }
+
+        // Skip branches where pushing to `branch.<name>.remote` would update
+        // the branch's own upstream ref (determined from `remote.<r>.push` and
+        // `remote.<r>.fetch`).
+        if upstream.remote != "." {
+            if !push_specs_cache.contains_key(&upstream.remote) {
+                let specs = read_remote_refspecs(&upstream.remote, "push").await?;
+                push_specs_cache.insert(upstream.remote.clone(), specs);
+            }
+            let push_specs = push_specs_cache
+                .get(&upstream.remote)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let pushed_targets = map_branch_through_push_refspecs(push_specs, &branch.name);
+            let would_update_upstream = pushed_targets.iter().any(|pushed_ref| {
+                pushed_ref == &upstream.merge_full
+                    || map_ref_through_fetch_refspecs(&upstream.fetch_specs, pushed_ref).as_deref()
+                        == Some(upstream.upstream_full.as_str())
+            });
+            if would_update_upstream {
+                continue;
+            }
+        }
+
+        // Check if branch tip is reachable from its upstream tip.
+        let is_merged = if branch.commit == upstream.upstream_commit {
+            true
+        } else {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                reachable_cache.entry(upstream.upstream_commit)
+            {
+                let reachable = get_reachable_commits(upstream.upstream_commit.to_string(), None)
+                    .await
+                    .map_err(BranchError::DelegatedCli)?;
+                entry.insert(reachable.into_iter().map(|c| c.id).collect());
+            }
+            reachable_cache
+                .get(&upstream.upstream_commit)
+                .is_some_and(|set| set.contains(&branch.commit))
+        };
+        if !is_merged {
+            continue;
+        }
+
+        if !read_branch_delete_merged_flag(&branch.name).await? {
+            skipped_by_config.push(branch.name.clone());
+            continue;
+        }
+
+        initial_candidates.push((branch.name.clone(), branch.commit));
+    }
+
+    // Pass 2: a branch is not deleted if it is the local upstream of any branch
+    // not in `initial_candidates`. If such a spared local-upstream branch has
+    // its own local upstream deleted by this operation, clear its upstream.
+    let candidate_names: HashSet<String> = initial_candidates
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut protected_local_upstreams: HashSet<String> = HashSet::new();
+    for branch in &local_branches {
+        if candidate_names.contains(&branch.name) {
+            continue;
+        }
+        if let Some(upstream) = upstreams.get(&branch.name)
+            && let Some(local_up) = &upstream.local_upstream_name
+        {
+            protected_local_upstreams.insert(local_up.clone());
+        }
+    }
+
+    let to_delete: Vec<(String, ObjectHash)> = initial_candidates
+        .iter()
+        .filter(|(name, _)| !protected_local_upstreams.contains(name))
+        .cloned()
+        .collect();
+    let deleted_names: HashSet<String> = to_delete.iter().map(|(name, _)| name.clone()).collect();
+
+    let spared_to_clear_upstream: Vec<String> = initial_candidates
+        .iter()
+        .filter(|(name, _)| protected_local_upstreams.contains(name))
+        .filter(|(name, _)| {
+            upstreams
+                .get(name)
+                .and_then(|up| up.local_upstream_name.as_deref())
+                .is_some_and(|local_up| deleted_names.contains(local_up))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+
+    if !dry_run {
+        for (name, _) in &to_delete {
+            Branch::delete_branch_result(name, None)
+                .await
+                .map_err(map_branch_store_error)?;
+            for suffix in ["remote", "merge", "deleteMerged", "description"] {
+                let key = format!("branch.{name}.{suffix}");
+                ConfigKv::unset_all(&key)
+                    .await
+                    .map_err(|e| branch_config_write_error(&key, e))?;
+            }
+        }
+        for spared in &spared_to_clear_upstream {
+            for suffix in ["remote", "merge"] {
+                let key = format!("branch.{spared}.{suffix}");
+                ConfigKv::unset_all(&key)
+                    .await
+                    .map_err(|e| branch_config_write_error(&key, e))?;
+            }
+        }
+    }
+
+    let deleted = to_delete
+        .into_iter()
+        .map(|(name, commit)| BranchDeleteMergedEntry {
+            name,
+            commit: commit.to_string(),
+        })
+        .collect();
+
+    Ok(BranchOutput::DeleteMerged {
+        dry_run,
+        deleted,
+        skipped_by_config,
+    })
 }
 
 /// For `--merged`/`--no-merged`: resolve each target spec and return the union

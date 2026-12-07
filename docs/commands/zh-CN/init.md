@@ -370,3 +370,7 @@ reinit warns with git's ignored initial-branch line.
 仓库命令会在运行前校验 `core.repositoryformatversion` 与 `extensions.*`：版本大于 1、版本 0 携带 `extensions.objectformat`、或版本 1 携带未支持扩展都会以 `LBR-REPO-002` 失败；`config` 豁免以便修复。
 
 版本 1 还校验 `extensions.objectformat` 与 `core.objectformat` 一致（非法或不一致为 `LBR-REPO-002`）以及 `extensions.refstorage`（接受 `files`，`reftable` 不支持，其它值非法）。
+## Wave AE 补充说明（`GIC-16`）
+
+- 使用非 SHA-1 对象格式（`sha256` / `blake3`）初始化仓库时，写入 `core.repositoryformatversion=1` 与 `extensions.objectformat=<format>`（`TC-1706`）。
+- 识别并接受 Git 的 `extensions.noop`（及 `extensions.noop-no-arg`）无操作扩展。

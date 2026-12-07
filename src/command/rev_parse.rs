@@ -68,9 +68,17 @@ pub struct RevParseArgs {
     pub show_ref_storage_format: bool,
 
     /// Show a non-ambiguous short object name. Accepts an optional length
-    /// (e.g. `--short=8`) to request a specific abbreviation.
-    #[clap(long, num_args = 0..=1, require_equals = true, default_missing_value = "7", conflicts_with_all = ["abbrev_ref", "show_toplevel"])]
-    pub short: Option<String>,
+    /// (e.g. `--short=8`) to request a specific abbreviation; repeatable (last wins).
+    /// When passed without a value, consults `core.abbrev` (defaulting to 7).
+    #[clap(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        action = clap::ArgAction::Append,
+        conflicts_with_all = ["abbrev_ref", "show_toplevel"]
+    )]
+    pub short: Vec<String>,
 
     /// Show the branch name instead of the commit hash.
     #[clap(long = "abbrev-ref", conflicts_with_all = ["show_toplevel", "short"])]
@@ -352,7 +360,7 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
     // are combined with the output-filter flags is ill-defined (e.g. `--short
     // --no-revs HEAD -- file` prints nothing at all), so Libra rejects that
     // combination with a clear usage error rather than guessing.
-    if (args.verify || args.short.is_some()) && any_filter {
+    if (args.verify || !args.short.is_empty()) && any_filter {
         return Err(CliError::command_usage(
             "the output-filter flags (--flags/--no-flags/--revs-only/--no-revs) \
              cannot be combined with --verify or --short"
@@ -395,7 +403,13 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
         || args.is_shallow_repository
         || args.show_prefix
         || args.show_cdup;
-    let single_revision = (args.verify || args.short.is_some()) && !is_query_mode;
+    let single_revision = (args.verify || !args.short.is_empty()) && !is_query_mode;
+
+    // Validate `--short` / `core.abbrev` up front so invalid length values
+    // surface their exact exit-128 diagnostic instead of being rewritten into
+    // `Needed a single revision`.
+    let full_oid_len = git_internal::hash::get_hash_kind().hex_len();
+    let resolved_short_len = resolve_requested_short_len(&args.short, full_oid_len).await?;
 
     // Resolve one revision per pre-`--` SPEC:
     //   * a query mode runs once with a placeholder it ignores;
@@ -463,13 +477,15 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
             }
             continue;
         }
-        match resolve_rev_parse(spec, &args).await {
+        match resolve_rev_parse(spec, &args, resolved_short_len).await {
             Ok(result) => results.push(result),
             Err(error) => {
                 // The single-revision modes fail with exit 128 when the argument
                 // does not name exactly one object; with the global `-q`/`--quiet`
                 // they fail silently with exit code 1 instead of printing.
-                if single_revision {
+                // Genuine I/O, corruption, or CLI usage failures propagate verbatim
+                // so storage/pack-index errors are never masked.
+                if single_revision && error.stable_code() == StableErrorCode::CliInvalidTarget {
                     if output.quiet {
                         return Err(CliError::silent_exit(1));
                     }
@@ -497,20 +513,30 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
     }
     let stdout = std::io::stdout();
     let mut writer = stdout.lock();
+    if args.sq && !is_query_mode {
+        for result in &results {
+            if matches!(result.mode, "symbolic_full_name" | "abbrev_ref") && result.value.is_empty()
+            {
+                continue;
+            }
+            write_rev_parse_raw(&mut writer, &sq_quote(&result.value))?;
+        }
+        if saw_dashdash && !single_revision {
+            write_rev_parse_raw(&mut writer, &sq_quote("--"))?;
+            for p in &post_paths {
+                write_rev_parse_raw(&mut writer, &sq_quote(p))?;
+            }
+        }
+        flush_rev_parse_output(&mut writer)?;
+        return Ok(());
+    }
     for result in &results {
-        if result.mode == "symbolic_full_name" && result.value.is_empty() {
-            // `--symbolic-full-name` of a valid object that is not a ref prints
-            // nothing at all (not even a blank line), matching Git.
+        if matches!(result.mode, "symbolic_full_name" | "abbrev_ref") && result.value.is_empty() {
+            // `--symbolic-full-name` / `--abbrev-ref` of a valid object that is
+            // not a ref prints nothing at all (not even a blank line), matching Git.
             continue;
         }
-        // `--sq` shell-quotes the resolved object name (the `resolve`/`short`
-        // modes), matching Git; the repository-query modes are left verbatim.
-        let value = if args.sq && matches!(result.mode, "resolve" | "short") {
-            sq_quote(&result.value)
-        } else {
-            result.value.clone()
-        };
-        write_rev_parse_output(&mut writer, &value)?;
+        write_rev_parse_output(&mut writer, &result.value)?;
     }
     // After the resolved revisions, Git prints the `--` separator and each path
     // after it verbatim (so an argv can be reconstructed). The single-revision
@@ -635,6 +661,13 @@ async fn run_rev_parse_filter(args: &RevParseArgs, output: &OutputConfig) -> Cli
     }
     let stdout = std::io::stdout();
     let mut writer = stdout.lock();
+    if args.sq {
+        for token in &tokens {
+            write_rev_parse_raw(&mut writer, &sq_quote(token))?;
+        }
+        flush_rev_parse_output(&mut writer)?;
+        return Ok(());
+    }
     for token in &tokens {
         write_rev_parse_output(&mut writer, token)?;
     }
@@ -642,11 +675,32 @@ async fn run_rev_parse_filter(args: &RevParseArgs, output: &OutputConfig) -> Cli
 }
 
 /// Single-quote a value for safe shell consumption (Git's `--sq`): wrap the
-/// whole value in single quotes and escape any embedded single quote as
-/// `'\''`. Applied unconditionally (Git quotes even values with no special
-/// characters).
+/// whole value in single quotes, escape any embedded single quote as `'\''`,
+/// and append Git's trailing space (`quote.c::sq_quote_buf` / `builtin/rev-parse.c`).
 fn sq_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    format!("'{}' ", value.replace('\'', "'\\''"))
+}
+
+fn write_rev_parse_raw<W: Write>(writer: &mut W, value: &str) -> CliResult<()> {
+    match writer.write_all(value.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(
+            CliError::fatal(format!("failed to write rev-parse output: {error}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        ),
+    }
+}
+
+fn flush_rev_parse_output<W: Write>(writer: &mut W) -> CliResult<()> {
+    match writer.flush() {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(
+            CliError::fatal(format!("failed to flush rev-parse output: {error}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        ),
+    }
 }
 
 fn write_rev_parse_output<W: Write>(writer: &mut W, value: &str) -> CliResult<()> {
@@ -660,7 +714,73 @@ fn write_rev_parse_output<W: Write>(writer: &mut W, value: &str) -> CliResult<()
     }
 }
 
-async fn resolve_rev_parse(spec: &str, args: &RevParseArgs) -> CliResult<RevParseOutput> {
+/// Resolve the effective abbreviation length requested by repeatable
+/// `--short[=<n>]` (last value wins) and cascaded `core.abbrev` config when
+/// bare `--short` is specified (`DEFER-RP-01`, `DEFER-RP-03`).
+async fn resolve_requested_short_len(
+    short_args: &[String],
+    full_len: usize,
+) -> CliResult<Option<usize>> {
+    const MIN_ABBREV: usize = 4;
+
+    let Some(last) = short_args.last() else {
+        return Ok(None);
+    };
+
+    if last.is_empty() {
+        // Bare `--short`: consult cascaded `core.abbrev` (system -> global -> local -> `-c`).
+        let configured = crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            "core.abbrev",
+        )
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!("failed to read core.abbrev configuration: {err}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let Some(raw_cfg) = configured else {
+            return Ok(Some(SHORT_HASH_LEN));
+        };
+        let trimmed = raw_cfg.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty() || matches!(lower.as_str(), "auto" | "true" | "yes") {
+            return Ok(Some(SHORT_HASH_LEN));
+        }
+        if matches!(lower.as_str(), "no" | "false") {
+            return Ok(Some(full_len));
+        }
+        let parsed: i64 = trimmed.parse().map_err(|_| {
+            CliError::fatal(format!(
+                "bad numeric config value '{trimmed}' for 'core.abbrev'"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
+        if parsed < MIN_ABBREV as i64 {
+            return Err(
+                CliError::fatal(format!("abbrev length out of range: {parsed}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+        let clamped = usize::try_from(parsed).unwrap_or(full_len).min(full_len);
+        return Ok(Some(clamped));
+    }
+
+    let parsed: usize = last.parse().map_err(|_| {
+        CliError::fatal(format!("invalid --short length: '{last}'"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
+    Ok(Some(parsed.max(MIN_ABBREV).min(full_len)))
+}
+
+async fn resolve_rev_parse(
+    spec: &str,
+    args: &RevParseArgs,
+    resolved_short_len: Option<usize>,
+) -> CliResult<RevParseOutput> {
     if let Some(mode) = &args.show_object_format {
         let value = match mode.as_str() {
             // Libra has one storage/input/output hash, so all three report it.
@@ -847,18 +967,14 @@ async fn resolve_rev_parse(spec: &str, args: &RevParseArgs) -> CliResult<RevPars
     )
     .await
     .map_err(|err| rev_parse_target_error(spec, err))?;
-    let value = if let Some(short_len) = &args.short {
-        let requested_len: usize = short_len.parse().map_err(|_| {
-            CliError::command_usage(format!("invalid --short length: '{short_len}'"))
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-        })?;
+    let value = if let Some(requested_len) = resolved_short_len {
         resolve_short_commit(&object_id, Some(requested_len)).await?
     } else {
         object_id.to_string()
     };
 
     Ok(RevParseOutput {
-        mode: if args.short.is_some() {
+        mode: if resolved_short_len.is_some() {
             "short"
         } else {
             "resolve"
@@ -885,6 +1001,12 @@ async fn resolve_abbrev_ref(spec: &str) -> CliResult<String> {
         return Ok(branch.name);
     }
 
+    if let Some(tag_name) = spec.strip_prefix("refs/tags/")
+        && find_tag_ref_named(spec, tag_name).await?
+    {
+        return Ok(tag_name.to_string());
+    }
+
     if let Some(short_name) = spec.strip_prefix("refs/remotes/")
         && resolve_remote_tracking_ref(spec, short_name).await?
     {
@@ -898,13 +1020,46 @@ async fn resolve_abbrev_ref(spec: &str) -> CliResult<String> {
         return Ok(branch.name);
     }
 
+    if find_tag_ref_named(spec, spec).await? {
+        return Ok(spec.to_string());
+    }
+
     if resolve_remote_tracking_ref(spec, spec).await? {
         return Ok(spec.to_string());
     }
 
-    Err(CliError::failure(format!("not a symbolic ref: '{spec}'"))
-        .with_stable_code(StableErrorCode::CliInvalidTarget)
-        .with_hint("use 'libra rev-parse <rev>' to resolve it to a commit hash."))
+    // Not a ref: per Git's `t1500`/`t1506` (`DEFER-RP-02`), a valid non-symbolic
+    // OID or commit expression prints nothing (exit 0), while an unresolvable
+    // spec fails with exit 128 and genuine I/O / corruption errors propagate.
+    match util::resolve_object_spec_with_options_typed(
+        spec,
+        util::ObjectSpecOptions {
+            auto_merge: false,
+            relative_tree_path: true,
+        },
+    )
+    .await
+    {
+        Ok(_) => return Ok(String::new()),
+        Err(CommitBaseError::ReadFailure(detail)) => {
+            return Err(
+                CliError::fatal(format!("failed to resolve '{spec}': {detail}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            );
+        }
+        Err(CommitBaseError::CorruptReference(detail)) => {
+            return Err(
+                CliError::fatal(format!("failed to resolve '{spec}': {detail}"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt),
+            );
+        }
+        Err(CommitBaseError::HeadUnborn | CommitBaseError::InvalidReference(_)) => {}
+        Err(error @ CommitBaseError::Ambiguous { .. }) => {
+            return Err(rev_parse_target_error(spec, error));
+        }
+    }
+
+    Err(unresolvable_symbolic_spec(spec))
 }
 
 /// Resolve `spec` for `--symbolic`: print it in a form as close to the original
@@ -2228,6 +2383,7 @@ async fn format_ref_selection_entry(
     oid: &str,
     negated: bool,
     args: &RevParseArgs,
+    resolved_short_len: Option<usize>,
 ) -> CliResult<RevParseOutput> {
     let prefix = if negated { "^" } else { "" };
     if args.symbolic_full_name {
@@ -2256,11 +2412,7 @@ async fn format_ref_selection_entry(
             value: format!("{prefix}{short}"),
         });
     }
-    if let Some(short_len) = &args.short {
-        let requested_len: usize = short_len.parse().map_err(|_| {
-            CliError::command_usage(format!("invalid --short length: '{short_len}'"))
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-        })?;
+    if let Some(requested_len) = resolved_short_len {
         let hash = crate::internal::object_format::parse_repo_oid(oid).map_err(|source| {
             CliError::fatal(format!(
                 "reference '{full_name}' has invalid object id '{oid}': {source}"
@@ -2287,6 +2439,8 @@ async fn run_rev_parse_ref_stream(
     any_filter: bool,
     output: &OutputConfig,
 ) -> CliResult<()> {
+    let full_oid_len = git_internal::hash::get_hash_kind().hex_len();
+    let resolved_short_len = resolve_requested_short_len(&args.short, full_oid_len).await?;
     let (items, post_paths, saw_dashdash) = extract_rev_parse_stream(args)?;
     let hidden_rules = validate_and_load_rev_parse_hidden_rules(&items).await?;
 
@@ -2341,7 +2495,14 @@ async fn run_rev_parse_ref_stream(
                             && !pending_hidden.is_some_and(|rules| ref_is_hidden(&full_name, rules))
                         {
                             results.push(
-                                format_ref_selection_entry(&full_name, &oid, negated, args).await?,
+                                format_ref_selection_entry(
+                                    &full_name,
+                                    &oid,
+                                    negated,
+                                    args,
+                                    resolved_short_len,
+                                )
+                                .await?,
                             );
                         }
                     }
@@ -2358,7 +2519,14 @@ async fn run_rev_parse_ref_stream(
                         {
                             let full_name = format!("refs/heads/{short}");
                             results.push(
-                                format_ref_selection_entry(&full_name, oid, negated, args).await?,
+                                format_ref_selection_entry(
+                                    &full_name,
+                                    oid,
+                                    negated,
+                                    args,
+                                    resolved_short_len,
+                                )
+                                .await?,
                             );
                         }
                     }
@@ -2374,7 +2542,14 @@ async fn run_rev_parse_ref_stream(
                         {
                             let full_name = format!("refs/tags/{short}");
                             results.push(
-                                format_ref_selection_entry(&full_name, oid, negated, args).await?,
+                                format_ref_selection_entry(
+                                    &full_name,
+                                    oid,
+                                    negated,
+                                    args,
+                                    resolved_short_len,
+                                )
+                                .await?,
                             );
                         }
                     }
@@ -2390,7 +2565,14 @@ async fn run_rev_parse_ref_stream(
                         {
                             let full_name = format!("refs/remotes/{short}");
                             results.push(
-                                format_ref_selection_entry(&full_name, oid, negated, args).await?,
+                                format_ref_selection_entry(
+                                    &full_name,
+                                    oid,
+                                    negated,
+                                    args,
+                                    resolved_short_len,
+                                )
+                                .await?,
                             );
                         }
                     }
@@ -2408,7 +2590,14 @@ async fn run_rev_parse_ref_stream(
                             && !pending_hidden.is_some_and(|rules| ref_is_hidden(&full_name, rules))
                         {
                             results.push(
-                                format_ref_selection_entry(&full_name, &oid, negated, args).await?,
+                                format_ref_selection_entry(
+                                    &full_name,
+                                    &oid,
+                                    negated,
+                                    args,
+                                    resolved_short_len,
+                                )
+                                .await?,
                             );
                         }
                     }
@@ -2477,7 +2666,7 @@ async fn run_rev_parse_ref_stream(
                         }
                     }
                 } else {
-                    let mut resolved = resolve_rev_parse(spec, args).await?;
+                    let mut resolved = resolve_rev_parse(spec, args, resolved_short_len).await?;
                     if negated && !resolved.value.is_empty() {
                         resolved.value = format!("^{}", resolved.value);
                     }
@@ -2513,16 +2702,28 @@ async fn run_rev_parse_ref_stream(
 
     let stdout = std::io::stdout();
     let mut writer = stdout.lock();
+    if args.sq {
+        for result in &results {
+            if matches!(result.mode, "symbolic_full_name" | "abbrev_ref") && result.value.is_empty()
+            {
+                continue;
+            }
+            write_rev_parse_raw(&mut writer, &sq_quote(&result.value))?;
+        }
+        if saw_dashdash && print_path && !args.verify {
+            write_rev_parse_raw(&mut writer, &sq_quote("--"))?;
+            for p in &post_paths {
+                write_rev_parse_raw(&mut writer, &sq_quote(p))?;
+            }
+        }
+        flush_rev_parse_output(&mut writer)?;
+        return Ok(());
+    }
     for result in &results {
-        if result.mode == "symbolic_full_name" && result.value.is_empty() {
+        if matches!(result.mode, "symbolic_full_name" | "abbrev_ref") && result.value.is_empty() {
             continue;
         }
-        let value = if args.sq && matches!(result.mode, "resolve" | "short") {
-            sq_quote(&result.value)
-        } else {
-            result.value.clone()
-        };
-        write_rev_parse_output(&mut writer, &value)?;
+        write_rev_parse_output(&mut writer, &result.value)?;
     }
     if saw_dashdash && print_path && !args.verify {
         write_rev_parse_output(&mut writer, "--")?;
@@ -2559,7 +2760,7 @@ mod tests {
     #[test]
     fn test_rev_parse_args_default() {
         let args = RevParseArgs::try_parse_from(["rev-parse"]).unwrap();
-        assert!(args.short.is_none());
+        assert!(args.short.is_empty());
         assert!(!args.abbrev_ref);
         assert!(!args.show_toplevel);
         assert!(args.spec.is_empty());
@@ -2568,10 +2769,15 @@ mod tests {
     #[test]
     fn test_rev_parse_args_short_head() {
         let args = RevParseArgs::try_parse_from(["rev-parse", "--short", "HEAD"]).unwrap();
-        // `--short` without `=<n>` takes its default_missing_value ("7"); "HEAD"
-        // is consumed as the positional spec.
-        assert_eq!(args.short.as_deref(), Some("7"));
+        // Bare `--short` records `""` so execution consults `core.abbrev`
+        // (defaulting to 7); "HEAD" is consumed as the positional spec.
+        assert_eq!(args.short, vec!["".to_string()]);
         assert_eq!(args.spec, vec!["HEAD".to_string()]);
+
+        let repeated =
+            RevParseArgs::try_parse_from(["rev-parse", "--short=5", "--short=10", "HEAD"]).unwrap();
+        assert_eq!(repeated.short, vec!["5".to_string(), "10".to_string()]);
+        assert_eq!(repeated.spec, vec!["HEAD".to_string()]);
     }
 
     #[test]

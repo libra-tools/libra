@@ -1270,3 +1270,6 @@ flag only affects the human rendering layer.
 - Decoration resolution adds `ReferenceKind::Other` and `Stash`, preserves left-to-right `--clear-decorations` CLI ordering (clearing earlier decoration filters while retaining later ones), and fails closed on invalid `log.initialDecorationSet` values (`LSD-10`).
 - Supports `color.decorate.stash`, `color.decorate.grafted`, canonical SGR ordering, and `refs/stash` + grafted decorations (`LSD-14`).
 - `-L` supports `+count` and `-count` line counts, tree-based EOF and cannot-be-traced checks, plus `--full-diff` with Git's pre-path exit-128 guard when combined with `-L` (`LSD-16`).
+## Wave AE Notes (`DFP-28`)
+
+- Applies per-driver `diff.<driver>.xfuncname` and `diff.<driver>.funcname` hunk-header patterns in `libra log -p`.

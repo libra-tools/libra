@@ -310,3 +310,6 @@ Git 将分支引用存储为 `.git/refs/heads/` 下的单独文件。这在规�
 
 - 在 `--edit-description`、创建分支、`-f`、`-m` 与 `-c` 场景下，即使上一个分支已被删除，`@{-1}` 仍展开为原记录分支名（`RBT-08`）。
 - `refs/heads/*` 符号引用现纳入分支列表、`--format`、`--sort`、`-v` 与 `-vv` 枚举输出（`t3203#32/#33`；`RBT-11`）。
+## Wave AE 补充说明（`CFP-03`）
+
+- 新增 `--delete-merged <pattern>` 删除已合并本地分支，并配套 `--dry-run` / `--no-dry-run` 预览开关（后出现优先）。

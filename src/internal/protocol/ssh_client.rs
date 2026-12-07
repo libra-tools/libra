@@ -18,8 +18,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::instrument::WithSubscriber;
 
 use super::{
-    DiscoveryResult, FetchStream, generate_upload_pack_content_with_capabilities,
-    is_missing_shallow_capability, is_shallow_advertisement_changed, parse_discovered_references,
+    DiscoveryResult, FetchStream, current_active_network_filter,
+    generate_upload_pack_content_with_capabilities_and_filter, is_missing_shallow_capability,
+    is_shallow_advertisement_changed, parse_discovered_references,
     verify_shallow_advertisement_unchanged,
 };
 use crate::git_protocol::{
@@ -1336,6 +1337,9 @@ pub struct SshClient {
     /// When `Some`, spawn the expanded `ext::` command vector directly instead
     /// of invoking `ssh` (issues/1048, ADR-I1048-03).
     ext_spec: Option<String>,
+    /// Optional custom remote receive-pack executable (`--receive-pack`/`--exec`
+    /// or `remote.<name>.receivepack`).
+    receive_pack: Option<String>,
 }
 
 impl SshClient {
@@ -1369,7 +1373,14 @@ impl SshClient {
             ssh_command_override: None,
             github_port_443_offered: std::sync::atomic::AtomicBool::new(false),
             ext_spec: Some(spec.to_string()),
+            receive_pack: None,
         })
+    }
+
+    /// Override the remote `git-receive-pack` executable for SSH pushes.
+    pub fn with_receive_pack(mut self, receive_pack: Option<String>) -> Self {
+        self.receive_pack = receive_pack.filter(|s| !s.trim().is_empty());
+        self
     }
 
     /// Set the path to the SSH private key for authentication.
@@ -1512,6 +1523,7 @@ impl SshClient {
             ssh_command_override: None,
             github_port_443_offered: std::sync::atomic::AtomicBool::new(false),
             ext_spec: None,
+            receive_pack: None,
         })
     }
 
@@ -1539,6 +1551,7 @@ impl SshClient {
             ssh_command_override: None,
             github_port_443_offered: std::sync::atomic::AtomicBool::new(false),
             ext_spec: None,
+            receive_pack: None,
         })
     }
 
@@ -1567,7 +1580,7 @@ impl SshClient {
 
         let service_cmd = match service {
             ServiceType::UploadPack => "git-upload-pack",
-            ServiceType::ReceivePack => "git-receive-pack",
+            ServiceType::ReceivePack => self.receive_pack.as_deref().unwrap_or("git-receive-pack"),
         };
         // Build: ssh [opts] user@host "git-upload-pack '/repo/path'"
         let mut cmd = tokio::process::Command::new(self.ssh_binary());
@@ -1904,6 +1917,27 @@ impl SshClient {
         depth: Option<usize>,
         expected_boundaries: Option<&[String]>,
     ) -> Result<FetchStream, IoError> {
+        let active_filter = current_active_network_filter();
+        self.fetch_objects_with_expected_shallow_boundaries_and_filter(
+            have,
+            want,
+            shallow,
+            depth,
+            expected_boundaries,
+            active_filter.as_deref(),
+        )
+        .await
+    }
+
+    pub(crate) async fn fetch_objects_with_expected_shallow_boundaries_and_filter(
+        &self,
+        have: &[String],
+        want: &[String],
+        shallow: &[String],
+        depth: Option<usize>,
+        expected_boundaries: Option<&[String]>,
+        filter: Option<&str>,
+    ) -> Result<FetchStream, IoError> {
         match self
             .fetch_objects_with_expected_shallow_boundaries_inner(
                 have,
@@ -1911,6 +1945,7 @@ impl SshClient {
                 shallow,
                 depth,
                 expected_boundaries,
+                filter,
             )
             .await
         {
@@ -1926,6 +1961,7 @@ impl SshClient {
                             shallow,
                             depth,
                             expected_boundaries,
+                            filter,
                         )
                         .await
                     }
@@ -1943,14 +1979,16 @@ impl SshClient {
         shallow: &[String],
         depth: Option<usize>,
         expected_boundaries: Option<&[String]>,
+        filter: Option<&str>,
     ) -> Result<FetchStream, IoError> {
         self.upload_pack_exchange(expected_boundaries, |discovery| {
-            generate_upload_pack_content_with_capabilities(
+            generate_upload_pack_content_with_capabilities_and_filter(
                 have,
                 want,
                 shallow,
                 depth,
                 &discovery.capabilities,
+                filter,
             )
         })
         .await
@@ -4189,7 +4227,7 @@ pub(crate) mod tests {
     #[test]
     fn missing_shallow_capability_survives_ssh_cleanup_context() {
         let missing_capability = || {
-            generate_upload_pack_content_with_capabilities(
+            super::super::generate_upload_pack_content_with_capabilities(
                 &[],
                 &["1".repeat(40)],
                 &[],

@@ -207,3 +207,7 @@ unborn `HEAD`), symbolic remote `HEAD` deref/`--no-deref`, `--stdin`
 `symref-*` commands and C-style quoting, direct detached remote `HEAD`
 visibility across `branch`/`show-ref`/`for-each-ref`, and malformed/dangling
 tag refs whose object exists in the store.
+## Wave AE Notes (`CSN-03`, `PLM-01`)
+
+- Supports `refs/replace/*` and dynamic `GIT_REPLACE_REF_BASE` ref updates synchronized with `libra replace` (`CSN-03`).
+- Handles C-style quoted path/ref tokens (including escaped LF) in `--stdin` transactions (`PLM-01`).

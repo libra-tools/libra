@@ -194,3 +194,7 @@ tracked-dir/alpha.txt\0tracked-dir/bravo.txt\0
 ## Wave AD 补充说明（`PLM-05`）
 
 - 端到端支持经 [`libra update-index --assume-unchanged`](update-index.md) 标记的 `CE_VALID` 索引条目，并在 `-v` 模式下对齐 Git 以小写状态字母展示（`PLM-05` / `#540`）。
+## Wave AE 补充说明（`PLM-06`）
+
+- 新增 `--recurse-submodules` 并提供与 Git 对齐的互斥选项诊断（如与 `--others`/`--ignored`/`--unmerged` 组合）。
+- 支持 `%(objecttype)`、`%(objectsize)` 与 `%(objectsize:padded)` 格式化原子（`TC-3345`、`TC-3405`）。

@@ -6,7 +6,7 @@ use std::fs;
 
 use tempfile::tempdir;
 
-use super::{create_committed_repo_via_cli, run_libra_command};
+use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
 
 fn stdout_trimmed(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
@@ -3111,5 +3111,237 @@ fn rt02_streaming_large_file_and_spool_rollback_cleanup() {
     assert!(
         leftover_spools_after.is_empty(),
         "rollback spool dir must be cleaned up on success: {leftover_spools_after:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PLM-07 (#543): multi-tree `read-tree -m -u` (2-way / 3-way) and `--empty`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plm07_twoway_merge_preserves_local_edits_and_deletions_tc3157() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("a.txt"), "base-a\n").unwrap();
+    fs::write(p.join("b.txt"), "same-b\n").unwrap();
+    fs::write(p.join("del_keep.txt"), "stay-deleted\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "simple"], p),
+        "switch simple",
+    );
+    fs::write(p.join("a.txt"), "simple-a\n").unwrap();
+    fs::write(p.join("c.txt"), "only-simple\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add simple");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "simple", "--no-verify"], p),
+        "commit simple",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    fs::write(p.join("a.txt"), "main-a\n").unwrap();
+    fs::write(p.join("d.txt"), "only-main\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main", "--no-verify"], p),
+        "commit main",
+    );
+
+    // Carry an unstaged edit on unchanged `b.txt` AND a staged deletion on unchanged `del_keep.txt` (TC-3157).
+    fs::write(p.join("b.txt"), "local-unstaged-b\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["rm", "del_keep.txt"], p),
+        "stage delete del_keep.txt",
+    );
+    let rt = run_libra_command(&["read-tree", "--quiet", "-m", "-u", "HEAD", "simple"], p);
+    assert_cli_success(&rt, "read-tree --quiet -m -u HEAD simple");
+    assert!(rt.stdout.is_empty() && rt.stderr.is_empty());
+
+    assert_eq!(fs::read_to_string(p.join("a.txt")).unwrap(), "simple-a\n");
+    assert_eq!(
+        fs::read_to_string(p.join("b.txt")).unwrap(),
+        "local-unstaged-b\n",
+        "local edit on unchanged b.txt must survive 2-way merge"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("c.txt")).unwrap(),
+        "only-simple\n"
+    );
+    assert!(
+        !p.join("d.txt").exists(),
+        "d.txt removed in simple must be deleted"
+    );
+    assert!(
+        !p.join("del_keep.txt").exists(),
+        "staged deletion of unchanged del_keep.txt must be preserved"
+    );
+    let ls = run_libra_command(&["ls-files", "-s"], p);
+    let ls_out = String::from_utf8_lossy(&ls.stdout);
+    assert!(
+        !ls_out.contains("del_keep.txt"),
+        "staged deletion kept in index: {ls_out}"
+    );
+    assert!(
+        !ls_out.lines().any(|line| line.ends_with("\td.txt")),
+        "d.txt removed from index: {ls_out}"
+    );
+    assert!(ls_out.contains("c.txt"), "c.txt added to index: {ls_out}");
+
+    // Dirty target file `a.txt` must fail closed without clobbering.
+    assert_cli_success(
+        &run_libra_command(&["read-tree", "--reset", "-u", "HEAD"], p),
+        "reset to HEAD",
+    );
+    fs::write(p.join("a.txt"), "dirty-local\n").unwrap();
+    let dirty = run_libra_command(&["read-tree", "-m", "-u", "HEAD", "simple"], p);
+    assert_eq!(dirty.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&dirty.stderr).contains("Entry 'a.txt' not uptodate"),
+        "stderr={}",
+        String::from_utf8_lossy(&dirty.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("a.txt")).unwrap(),
+        "dirty-local\n"
+    );
+}
+
+#[test]
+fn plm07_threeway_merge_stages_123_and_clean_fast_forward() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("conflict.txt"), "base\n").unwrap();
+    fs::write(p.join("keep.txt"), "keep\n").unwrap();
+    fs::write(p.join("del_theirs.txt"), "del-t\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    let base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "theirs"], p),
+        "switch theirs",
+    );
+    fs::write(p.join("conflict.txt"), "theirs\n").unwrap();
+    fs::write(p.join("only_theirs.txt"), "from-theirs\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["rm", "del_theirs.txt"], p),
+        "rm del_theirs",
+    );
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add theirs");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], p),
+        "commit theirs",
+    );
+    let theirs = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    fs::write(p.join("conflict.txt"), "ours\n").unwrap();
+    fs::write(p.join("only_ours.txt"), "from-ours\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add ours");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "ours", "--no-verify"], p),
+        "commit ours",
+    );
+    let ours = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Dirty conflicting file refuses before writing anything.
+    fs::write(p.join("conflict.txt"), "dirty-conflict\n").unwrap();
+    let dirty = run_libra_command(&["read-tree", "-m", "-u", &base, &ours, &theirs], p);
+    assert_eq!(dirty.status.code(), Some(128));
+    assert!(String::from_utf8_lossy(&dirty.stderr).contains("Entry 'conflict.txt' not uptodate"));
+
+    // Clean 3-way merge writes stages 1/2/3 for conflict.txt, stages 1/2 for del_theirs.txt,
+    // stage 0 for keep/only_ours/only_theirs, and updates worktree for only_theirs.txt while keeping ours on conflict.txt.
+    assert_cli_success(
+        &run_libra_command(&["read-tree", "--reset", "-u", &ours], p),
+        "reset to ours",
+    );
+    let m3 = run_libra_command(&["read-tree", "-m", "-u", &base, &ours, &theirs], p);
+    assert_cli_success(&m3, "read-tree -m -u base ours theirs");
+
+    let ls = run_libra_command(&["ls-files", "-s"], p);
+    let ls_out = String::from_utf8_lossy(&ls.stdout);
+    assert!(
+        ls_out.contains(" 1\tconflict.txt"),
+        "missing stage 1: {ls_out}"
+    );
+    assert!(
+        ls_out.contains(" 2\tconflict.txt"),
+        "missing stage 2: {ls_out}"
+    );
+    assert!(
+        ls_out.contains(" 3\tconflict.txt"),
+        "missing stage 3: {ls_out}"
+    );
+    assert!(
+        ls_out.contains(" 1\tdel_theirs.txt"),
+        "missing stage 1 del: {ls_out}"
+    );
+    assert!(
+        ls_out.contains(" 2\tdel_theirs.txt"),
+        "missing stage 2 del: {ls_out}"
+    );
+    assert!(
+        ls_out.contains(" 0\tonly_theirs.txt"),
+        "missing stage 0 only_theirs: {ls_out}"
+    );
+    assert!(
+        ls_out.contains(" 0\tonly_ours.txt"),
+        "missing stage 0 only_ours: {ls_out}"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("conflict.txt")).unwrap(),
+        "ours\n"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("only_theirs.txt")).unwrap(),
+        "from-theirs\n"
+    );
+    assert!(
+        p.join("del_theirs.txt").exists(),
+        "non-aggressive 3-way keeps del_theirs in worktree"
+    );
+}
+
+#[test]
+fn plm07_empty_and_arg_count_validation() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    // Multi-tree without -m fails with exit 128.
+    let no_m = run_libra_command(&["read-tree", "HEAD", "HEAD"], p);
+    assert_eq!(no_m.status.code(), Some(128));
+    // 4 trees fails with exit 128.
+    let too_many = run_libra_command(&["read-tree", "-m", "HEAD", "HEAD", "HEAD", "HEAD"], p);
+    assert_eq!(too_many.status.code(), Some(128));
+    // --prefix with 2 trees fails with exit 128.
+    let prefix_two = run_libra_command(&["read-tree", "--prefix=sub/", "HEAD", "HEAD"], p);
+    assert_eq!(prefix_two.status.code(), Some(128));
+
+    // --empty clears index cleanly.
+    assert_cli_success(
+        &run_libra_command(&["read-tree", "--empty"], p),
+        "read-tree --empty",
+    );
+    let ls = run_libra_command(&["ls-files", "-s"], p);
+    assert!(
+        String::from_utf8_lossy(&ls.stdout).trim().is_empty(),
+        "index must be empty after read-tree --empty"
     );
 }

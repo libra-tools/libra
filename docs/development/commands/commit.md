@@ -217,3 +217,4 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
 - 2026-12-06（Wave AC `CSN-06` / `CSN-10`）：① `CSN-06` 落地沙箱化 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 级联（空 `core.hooksPath` 禁用）、`GIT_EDITOR` 透传、原子 `$1` 暂存与 Git 对齐的 `--no-verify`（仍运行 `prepare-commit-msg`，`LIBRA_NO_HOOKS=1` 跳过全部）；② `CSN-10` 提取共享 `verify_commit_signature_detailed` / `extract_unsigned_commit_payload` 服务新命令 `verify-commit` 与 `log`/`show --show-signature`。
 
 - 2026-12-06（Wave AD `DFP-04` / `SAA-05`）：① `DFP-04`（`#785`）在 `commit` 提交后摘要中排除 `rewrite` 行以对齐 `t7524`；② `SAA-05`（`#728`）在冲突 `revert` 后执行 `commit -a` 时使用 `MERGE_MSG` 默认 revert 消息。
+- 2026-12-06（Wave AE `CSN-05`/`07`/`08`/`11`/`12`）：对齐 `template_untouched` + `Signed-off-by`（`rest_is_empty`，`TC-0993`）、`--date` `@<unix> <+HHMM>` 与 approxidate（`TC-2288`，关闭 `DEFER-CS-06`）、`--dry-run -p`/交互预览（`TC-0917`，关闭 `REL-CS-02`）、空正文 `amend!` 拒止（`TC-0966`/`0967`）以及 `-t` + `prepare-commit-msg` 钩子与默认 cleanup 未改编辑器检查（`TC-1001`）。

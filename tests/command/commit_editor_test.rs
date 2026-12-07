@@ -721,7 +721,7 @@ fn verbose_without_editor_preserves_diff_config_read_error_before_commit() {
     )
     .unwrap();
 
-    let out = run_libra(
+    let out = run_libra_env(
         &[
             "commit",
             "-v",
@@ -731,6 +731,7 @@ fn verbose_without_editor_preserves_diff_config_read_error_before_commit() {
             "--no-gpg-sign",
         ],
         &repo,
+        &[("LIBRA_NO_HOOKS", "1")],
     );
     assert_eq!(out.status.code(), Some(128));
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -3792,4 +3793,301 @@ while [ ! -f '{sn_go}' ]; do sleep 0.01; done
             );
         }
     }
+}
+
+/// CSN-05 (#765 / `TC-0993`, `t/t7500-commit-template-squash-signoff.sh#8`):
+/// appending only blank lines and/or `Signed-off-by:` trailers to an untouched
+/// template must still abort with `LBR-REPO-003` (creating no commit), while
+/// replacing the template with only `Signed-off-by:` aborts as empty message
+/// and adding real non-trailer text succeeds.
+#[cfg(unix)]
+#[test]
+fn commit_template_with_signoff_only_aborts_tc0993() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+
+    let tpl = temp.path().join("template");
+    fs::write(&tpl, "template line\n").unwrap();
+    let tpl_str = tpl.to_str().unwrap();
+
+    // Editor mimicking `t7500/add-signed-off`: appends `Signed-off-by:` to the template.
+    let add_signoff_ed = temp.path().join("add-signed-off.sh");
+    fs::write(
+        &add_signoff_ed,
+        "#!/bin/sh\nprintf '\\nSigned-off-by: Test User <test@example.com>\\n' >> \"$1\"\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&add_signoff_ed).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&add_signoff_ed, perms).unwrap();
+    let add_signoff_str = add_signoff_ed.to_string_lossy().into_owned();
+
+    // AC1: `--allow-empty --template <file>` with editor appending only `Signed-off-by:` aborts.
+    let out = run_libra_env(
+        &["commit", "--allow-empty", "--template", tpl_str],
+        &repo,
+        &[("GIT_EDITOR", &add_signoff_str)],
+    );
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "template + Signed-off-by only must abort: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-REPO-003") && stderr.contains("did not edit the message"),
+        "expected LBR-REPO-003 unedited template error, got:\n{stderr}"
+    );
+    // No commit should have been created (HEAD remains unborn).
+    let head = run_libra(&["rev-parse", "HEAD"], &repo);
+    assert!(!head.status.success(), "HEAD must remain unborn on abort");
+
+    // AC2: replacing template with only whitespace + `Signed-off-by:` aborts as empty message.
+    let only_signoff_ed = temp.path().join("only-signoff.sh");
+    fs::write(
+        &only_signoff_ed,
+        "#!/bin/sh\nprintf '   \\nSigned-off-by: Test User <test@example.com>\\n' > \"$1\"\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&only_signoff_ed).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&only_signoff_ed, perms).unwrap();
+    let only_signoff_str = only_signoff_ed.to_string_lossy().into_owned();
+
+    let out_empty = run_libra_env(
+        &["commit", "--allow-empty", "--template", tpl_str],
+        &repo,
+        &[("GIT_EDITOR", &only_signoff_str)],
+    );
+    assert_ne!(
+        out_empty.status.code(),
+        Some(0),
+        "Signed-off-by-only replacement must abort"
+    );
+    let stderr_empty = String::from_utf8_lossy(&out_empty.stderr);
+    assert!(
+        stderr_empty.contains("LBR-REPO-003")
+            && stderr_empty.contains("aborting commit due to empty commit message"),
+        "expected empty message error with LBR-REPO-003, got:\n{stderr_empty}"
+    );
+
+    // AC4: adding real text plus `Signed-off-by:` succeeds.
+    let real_edit_ed = temp.path().join("real-edit.sh");
+    fs::write(
+        &real_edit_ed,
+        "#!/bin/sh\nprintf '\\nreal commit body\\n\\nSigned-off-by: Test User <test@example.com>\\n' >> \"$1\"\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&real_edit_ed).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&real_edit_ed, perms).unwrap();
+    let real_edit_str = real_edit_ed.to_string_lossy().into_owned();
+
+    let out_ok = run_libra_env(
+        &["commit", "--allow-empty", "--template", tpl_str],
+        &repo,
+        &[("GIT_EDITOR", &real_edit_str)],
+    );
+    assert_eq!(
+        out_ok.status.code(),
+        Some(0),
+        "real edit + Signed-off-by must succeed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let msg = last_commit_message(&repo);
+    assert!(msg.contains("template line"), "{msg}");
+    assert!(msg.contains("real commit body"), "{msg}");
+    assert!(
+        msg.contains("Signed-off-by: Test User <test@example.com>"),
+        "{msg}"
+    );
+
+    // AC4: `--allow-empty-message` still allows template + `Signed-off-by:` only.
+    let out_allow = run_libra_env(
+        &[
+            "commit",
+            "--allow-empty",
+            "--allow-empty-message",
+            "--template",
+            tpl_str,
+        ],
+        &repo,
+        &[("GIT_EDITOR", &add_signoff_str)],
+    );
+    assert_eq!(
+        out_allow.status.code(),
+        Some(0),
+        "--allow-empty-message must allow template + signoff: {}",
+        String::from_utf8_lossy(&out_allow.stderr)
+    );
+}
+
+/// CSN-12 (#793 / `TC-1000` & `TC-1001`, `t/t7505-prepare-commit-msg-hook.sh#7`):
+/// `commit -t "$(libra rev-parse --git-dir)/template"` under default cleanup
+/// with `prepare-commit-msg` in `.git/hooks`, `.libra/hooks`, or `core.hooksPath`
+/// rewriting `$1` via atomic `mv "$1.tmp" "$1"` and checking `GIT_EDITOR` succeeds
+/// with a no-op editor (`GIT_EDITOR=:`), while leaving the template unedited
+/// without a rewriting hook still aborts (`LBR-REPO-003`).
+#[cfg(unix)]
+#[test]
+fn commit_template_with_prepare_commit_msg_hook_tc1001_and_tc1000() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_exec(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, body).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    fn head_body(repo: &Path) -> String {
+        let out = run_libra(&["cat-file", "commit", "HEAD"], repo);
+        assert!(
+            out.status.success(),
+            "cat-file commit HEAD failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let raw = String::from_utf8_lossy(&out.stdout);
+        raw.split_once("\n\n")
+            .map(|(_, body)| body.to_string())
+            .expect("commit message separator")
+    }
+
+    // Subcase 1 (TC-1001 via `.git/hooks/prepare-commit-msg` + `rev-parse --git-dir` + `mv "$1.tmp" "$1"`).
+    let temp1 = tempdir().unwrap();
+    let repo1 = temp1.path().join("repo1");
+    init_repo(&repo1);
+    stage_file(&repo1, "a.txt", "one\n");
+
+    let git_dir_out = run_libra(&["rev-parse", "--git-dir"], &repo1);
+    assert!(git_dir_out.status.success(), "rev-parse --git-dir failed");
+    let git_dir = String::from_utf8_lossy(&git_dir_out.stdout)
+        .trim()
+        .to_string();
+    let tpl_rel = format!("{git_dir}/template");
+    fs::write(repo1.join(&tpl_rel), "template line\n").unwrap();
+
+    // Negative control without hook: `GIT_EDITOR=:` leaves template untouched -> LBR-REPO-003.
+    let neg = run_libra_env(&["commit", "-t", &tpl_rel], &repo1, &[("GIT_EDITOR", ":")]);
+    assert_ne!(
+        neg.status.code(),
+        Some(0),
+        "negative control without rewriting hook must abort"
+    );
+    let neg_err = String::from_utf8_lossy(&neg.stderr);
+    assert!(
+        neg_err.contains("LBR-REPO-003") && neg_err.contains("did not edit the message"),
+        "expected TemplateUnedited LBR-REPO-003, got:\n{neg_err}"
+    );
+
+    // Install `.git/hooks/prepare-commit-msg` rewriting template subject to `template` via atomic rename.
+    let hook_body = "\
+#!/bin/sh
+if test \"$2\" = \"template\" && test \"$GIT_EDITOR\" = \":\"; then
+    printf 'template\\n' > \"$1.tmp\"
+    mv \"$1.tmp\" \"$1\"
+fi
+";
+    write_exec(&repo1.join(".git/hooks/prepare-commit-msg"), hook_body);
+
+    let ok_git_hook = run_libra_env(&["commit", "-t", &tpl_rel], &repo1, &[("GIT_EDITOR", ":")]);
+    assert_eq!(
+        ok_git_hook.status.code(),
+        Some(0),
+        "TC-1001 (.git/hooks/prepare-commit-msg) must succeed: {}",
+        String::from_utf8_lossy(&ok_git_hook.stderr)
+    );
+    assert_eq!(head_body(&repo1).trim_end_matches('\n'), "template");
+
+    // Subcase 2 (TC-1001 via `.libra/hooks/prepare-commit-msg`).
+    let temp2 = tempdir().unwrap();
+    let repo2 = temp2.path().join("repo2");
+    init_repo(&repo2);
+    stage_file(&repo2, "b.txt", "two\n");
+    let tpl2 = temp2.path().join("template2");
+    fs::write(&tpl2, "template line\n").unwrap();
+    write_exec(&repo2.join(".libra/hooks/prepare-commit-msg"), hook_body);
+
+    let ok_libra_hook = run_libra_env(
+        &["commit", "-t", tpl2.to_str().unwrap()],
+        &repo2,
+        &[("GIT_EDITOR", ":")],
+    );
+    assert_eq!(
+        ok_libra_hook.status.code(),
+        Some(0),
+        "TC-1001 (.libra/hooks/prepare-commit-msg) must succeed: {}",
+        String::from_utf8_lossy(&ok_libra_hook.stderr)
+    );
+    assert_eq!(head_body(&repo2).trim_end_matches('\n'), "template");
+
+    // Subcase 3 (TC-1001 via `core.hooksPath`).
+    let temp3 = tempdir().unwrap();
+    let repo3 = temp3.path().join("repo3");
+    init_repo(&repo3);
+    stage_file(&repo3, "c.txt", "three\n");
+    let custom_hooks = repo3.join("my-hooks");
+    write_exec(&custom_hooks.join("prepare-commit-msg"), hook_body);
+    assert!(
+        run_libra(&["config", "core.hooksPath", "my-hooks"], &repo3)
+            .status
+            .success()
+    );
+    let tpl3 = temp3.path().join("template3");
+    fs::write(&tpl3, "template line\n").unwrap();
+
+    let ok_hooks_path = run_libra_env(
+        &["commit", "-t", tpl3.to_str().unwrap()],
+        &repo3,
+        &[("GIT_EDITOR", ":")],
+    );
+    assert_eq!(
+        ok_hooks_path.status.code(),
+        Some(0),
+        "TC-1001 (core.hooksPath) must succeed: {}",
+        String::from_utf8_lossy(&ok_hooks_path.stderr)
+    );
+    assert_eq!(head_body(&repo3).trim_end_matches('\n'), "template");
+
+    // Subcase 4 (TC-1000): `--cleanup=verbatim --no-status -t expect -a` commits verbatim byte-for-byte.
+    stage_file(&repo3, "d.txt", "initial\n");
+    assert!(
+        run_libra(&["commit", "--no-verify", "-m", "seed"], &repo3)
+            .status
+            .success()
+    );
+    fs::write(repo3.join("d.txt"), "modified\n").unwrap();
+    let expect_bytes = "  leading space\n# comment line\n\n\ntrailing blank\n\n";
+    let expect_file = repo3.join("expect");
+    fs::write(&expect_file, expect_bytes).unwrap();
+    // Remove hook so verbatim template is untouched.
+    fs::remove_file(custom_hooks.join("prepare-commit-msg")).unwrap();
+
+    let tc1000 = run_libra_env(
+        &[
+            "commit",
+            "--cleanup=verbatim",
+            "--no-status",
+            "-t",
+            "expect",
+            "-a",
+        ],
+        &repo3,
+        &[("GIT_EDITOR", ":")],
+    );
+    assert_eq!(
+        tc1000.status.code(),
+        Some(0),
+        "TC-1000 verbatim -t expect -a must succeed: {}",
+        String::from_utf8_lossy(&tc1000.stderr)
+    );
+    assert_eq!(head_body(&repo3), expect_bytes);
 }

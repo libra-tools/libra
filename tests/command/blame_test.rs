@@ -843,6 +843,8 @@ async fn blame_runs_with_sha1() {
         show_name: false,
         minimal: false,
         no_minimal: false,
+        indent_heuristic: false,
+        no_indent_heuristic: false,
         ignore_whitespace: false,
         detect_moves: None,
         detect_copies: Vec::new(),
@@ -886,6 +888,8 @@ async fn blame_runs_with_sha256() {
         show_name: false,
         minimal: false,
         no_minimal: false,
+        indent_heuristic: false,
+        no_indent_heuristic: false,
         ignore_whitespace: false,
         detect_moves: None,
         detect_copies: Vec::new(),
@@ -1011,6 +1015,8 @@ async fn blame_root_flag_is_accepted_noop() {
         show_name: false,
         minimal: false,
         no_minimal: false,
+        indent_heuristic: false,
+        no_indent_heuristic: false,
         ignore_whitespace: false,
         detect_moves: None,
         detect_copies: Vec::new(),
@@ -6650,8 +6656,14 @@ fn issue_548_reverse_flag_stub() {
         assert_eq!(l.stdout, g.stdout, "non-reverse {args:?} parity");
     }
 
-    // Without `--reverse`, `A0..A3` range syntax remains rejected fail-closed.
-    let non_rev_range = run_libra_command(&["blame", "A0..A3", "--", "file.t"], lp);
+    // Two-dot `A0..A3` range syntax matches Git (`^A0 A3`), while triple-dot
+    // `A0...A3` remains rejected fail-closed.
+    let g_range = run_isolated_git(&["blame", "A0..A3", "--", "file.t"], gp, &[]);
+    let l_range = run_libra_command(&["blame", "A0..A3", "--", "file.t"], lp);
+    assert_cli_success(&l_range, "non-reverse blame A0..A3");
+    assert_eq!(l_range.stdout, g_range.stdout, "non-reverse A0..A3 parity");
+
+    let non_rev_range = run_libra_command(&["blame", "A0...A3", "--", "file.t"], lp);
     assert_eq!(non_rev_range.status.code(), Some(129));
     assert!(non_rev_range.stdout.is_empty());
     let (_stderr, report) = parse_cli_error_stderr(&non_rev_range.stderr);
@@ -7583,4 +7595,217 @@ fn issue_673_blame_show_email_flags_and_config_t8002() {
         let (_stderr, report) = parse_cli_error_stderr(&bad.stderr);
         assert_eq!(report.error_code, "LBR-CLI-002");
     }
+}
+
+/// DFP-21 (#855 / t4061#10 & #12): `libra blame` accepts `--indent-heuristic`
+/// and `--no-indent-heuristic` (last-one-wins, defaulting to
+/// `diff.indentHeuristic` config / `true`), matching Git's attribution on
+/// `spaces.txt` for both `old..new -- spaces.txt` and `diff.indentHeuristic`.
+#[test]
+fn dfp21_blame_indent_heuristic_t4061() {
+    let old_spaces = "1\n2\na\n  b\n  c\n  d\n3\n4\n";
+    let new_spaces = "1\n2\na\n  b\n  c\na\n  b\n  c\n  d\n3\n4\n";
+    let date = "1700000000 +0000";
+    let env = [
+        ("GIT_AUTHOR_NAME", "A U Thor"),
+        ("GIT_AUTHOR_EMAIL", "author@example.com"),
+        ("GIT_AUTHOR_DATE", date),
+        ("GIT_COMMITTER_NAME", "A U Thor"),
+        ("GIT_COMMITTER_EMAIL", "author@example.com"),
+        ("GIT_COMMITTER_DATE", date),
+        ("TZ", "UTC"),
+    ];
+
+    let libra_repo = tempdir().expect("libra tempdir");
+    let git_repo = tempdir().expect("git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    assert_cli_success(&run_libra_command(&["init", "."], lp), "libra init");
+    assert!(
+        run_isolated_git(&["init", "-q", "-b", "main"], gp, &env)
+            .status
+            .success()
+    );
+
+    fs::write(lp.join("spaces.txt"), old_spaces).expect("write libra old");
+    fs::write(gp.join("spaces.txt"), old_spaces).expect("write git old");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "spaces.txt"], lp, &env),
+        "libra add old",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "old", "--no-verify"], lp, &env),
+        "libra commit old",
+    );
+    assert!(
+        run_isolated_git(&["add", "spaces.txt"], gp, &env)
+            .status
+            .success()
+    );
+    assert!(
+        run_isolated_git(&["commit", "-q", "-m", "old"], gp, &env)
+            .status
+            .success()
+    );
+
+    let l_old = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+        .trim()
+        .to_string();
+    let g_old = String::from_utf8_lossy(&run_isolated_git(&["rev-parse", "HEAD"], gp, &env).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(lp.join("spaces.txt"), new_spaces).expect("write libra new");
+    fs::write(gp.join("spaces.txt"), new_spaces).expect("write git new");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "spaces.txt"], lp, &env),
+        "libra add new",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "new", "--no-verify"], lp, &env),
+        "libra commit new",
+    );
+    assert!(
+        run_isolated_git(&["add", "spaces.txt"], gp, &env)
+            .status
+            .success()
+    );
+    assert!(
+        run_isolated_git(&["commit", "-q", "-m", "new"], gp, &env)
+            .status
+            .success()
+    );
+
+    let l_new = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+        .trim()
+        .to_string();
+    let g_new = String::from_utf8_lossy(&run_isolated_git(&["rev-parse", "HEAD"], gp, &env).stdout)
+        .trim()
+        .to_string();
+
+    let l_range = format!("{l_old}..{l_new}");
+    let g_range = format!("{g_old}..{g_new}");
+
+    // Control: Git --indent-heuristic and --no-indent-heuristic differ on spaces.txt.
+    let g_indent = run_isolated_git(
+        &["blame", "--indent-heuristic", &g_range, "--", "spaces.txt"],
+        gp,
+        &env,
+    );
+    let g_no_indent = run_isolated_git(
+        &[
+            "blame",
+            "--no-indent-heuristic",
+            &g_range,
+            "--",
+            "spaces.txt",
+        ],
+        gp,
+        &env,
+    );
+    assert!(g_indent.status.success() && g_no_indent.status.success());
+    assert_ne!(
+        g_indent.stdout, g_no_indent.stdout,
+        "Git control must distinguish --indent-heuristic from --no-indent-heuristic"
+    );
+
+    let normalize_hashes = |raw: &[u8], old_oid: &str, new_oid: &str| -> String {
+        String::from_utf8_lossy(raw)
+            .replace(&old_oid[..8], "OLD00000")
+            .replace(&old_oid[..7], "OLD0000")
+            .replace(&new_oid[..8], "NEW00000")
+            .replace(&new_oid[..7], "NEW0000")
+    };
+
+    // TC-1275 (t4061#10): --indent-heuristic
+    let l_indent = run_libra_command_with_env(
+        &["blame", "--indent-heuristic", &l_range, "--", "spaces.txt"],
+        lp,
+        &env,
+    );
+    assert_cli_success(&l_indent, "blame --indent-heuristic");
+    assert_eq!(
+        normalize_hashes(&l_indent.stdout, &l_old, &l_new),
+        normalize_hashes(&g_indent.stdout, &g_old, &g_new),
+        "t4061#10 --indent-heuristic must match Git verbatim"
+    );
+
+    // TC-1276 (t4061#12): --no-indent-heuristic
+    let l_no_indent = run_libra_command_with_env(
+        &[
+            "blame",
+            "--no-indent-heuristic",
+            &l_range,
+            "--",
+            "spaces.txt",
+        ],
+        lp,
+        &env,
+    );
+    assert_cli_success(&l_no_indent, "blame --no-indent-heuristic");
+    assert_eq!(
+        normalize_hashes(&l_no_indent.stdout, &l_old, &l_new),
+        normalize_hashes(&g_no_indent.stdout, &g_old, &g_new),
+        "t4061#12 --no-indent-heuristic must match Git verbatim"
+    );
+
+    // Default (unset diff.indentHeuristic) matches Git (heuristic ON).
+    let l_default = run_libra_command_with_env(&["blame", &l_range, "--", "spaces.txt"], lp, &env);
+    assert_cli_success(&l_default, "blame default indent heuristic");
+    assert_eq!(l_default.stdout, l_indent.stdout);
+
+    // Last-one-wins CLI ordering.
+    let l_last_on = run_libra_command_with_env(
+        &[
+            "blame",
+            "--no-indent-heuristic",
+            "--indent-heuristic",
+            &l_range,
+            "--",
+            "spaces.txt",
+        ],
+        lp,
+        &env,
+    );
+    assert_cli_success(&l_last_on, "blame --no-indent-heuristic --indent-heuristic");
+    assert_eq!(l_last_on.stdout, l_indent.stdout);
+
+    let l_last_off = run_libra_command_with_env(
+        &[
+            "blame",
+            "--indent-heuristic",
+            "--no-indent-heuristic",
+            &l_range,
+            "--",
+            "spaces.txt",
+        ],
+        lp,
+        &env,
+    );
+    assert_cli_success(
+        &l_last_off,
+        "blame --indent-heuristic --no-indent-heuristic",
+    );
+    assert_eq!(l_last_off.stdout, l_no_indent.stdout);
+
+    // Config `diff.indentHeuristic=false` disables heuristic, overridden by CLI.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "diff.indentHeuristic", "false"], lp),
+        "set diff.indentHeuristic=false",
+    );
+    let l_cfg_off = run_libra_command_with_env(&["blame", &l_range, "--", "spaces.txt"], lp, &env);
+    assert_cli_success(&l_cfg_off, "blame with diff.indentHeuristic=false");
+    assert_eq!(l_cfg_off.stdout, l_no_indent.stdout);
+
+    let l_cfg_overridden = run_libra_command_with_env(
+        &["blame", "--indent-heuristic", &l_range, "--", "spaces.txt"],
+        lp,
+        &env,
+    );
+    assert_cli_success(
+        &l_cfg_overridden,
+        "blame --indent-heuristic overrides config",
+    );
+    assert_eq!(l_cfg_overridden.stdout, l_indent.stdout);
 }

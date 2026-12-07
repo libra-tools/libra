@@ -512,3 +512,6 @@ pull 冲突退出码为 **1**；可快进脏工作区/未跟踪冲突拒绝为 *
 ## Wave AD 补充说明（`MP2-12`）
 
 - `libra pull --verify-signatures` 与 `libra merge --verify-signatures` 保持一致，明确区分 `UntrustedMergeSignature` 与 `BadMergeSignature`（`MP2-12` / `#1004`）。
+## Wave AE 补充说明（`CFP-24`、`MP2-08`）
+
+- 支持无目标标签 refspec DWIM（`libra pull origin v1.0`），并在未设置 `pull.ff` 时继承 `merge.ff`（关闭 `DEFER-I997-01`）。

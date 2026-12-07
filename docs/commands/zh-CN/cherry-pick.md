@@ -339,3 +339,6 @@ Cherry-pick revision 使用 sidecar Change ID 投影和类型化 predecessor 谱
 ## Wave AD 补充说明（`MP2-21`）
 
 - 发生冲突的 `libra cherry-pick` 与 `libra cherry-pick -n` / `--no-commit` 现统一返回对齐 Git 的退出码 `1`（`MP2-21` / `#1028`）。
+## Wave AE 补充说明（`PLM-07`）
+
+- 对齐冲突提示文案（`could not apply <short>... <subject>` 与 Git 风格恢复提示）、未出生 HEAD `--abort` 清理、`--continue` 空补丁 `--empty` 处理以及 `-x`/`-s` 页脚格式。

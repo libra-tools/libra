@@ -2,10 +2,7 @@
 //! pairs supplied on standard input (plumbing counterpart to `diff-tree --raw -z`,
 //! DFP-08 / #810).
 
-use std::{
-    io::{self, Read, Write},
-    str::FromStr,
-};
+use std::io::{self, Read, Write};
 
 use clap::Parser;
 use git_internal::{hash::ObjectHash, internal::object::types::ObjectType};
@@ -481,11 +478,13 @@ fn parse_raw_oid(raw: &str) -> CliResult<Option<ObjectHash>> {
     if raw.bytes().all(|b| b == b'0') && !raw.is_empty() {
         return Ok(None);
     }
-    ObjectHash::from_str(raw).map(Some).map_err(|_| {
-        CliError::fatal(format!("invalid object id in diff-pairs record: '{raw}'"))
-            .with_stable_code(StableErrorCode::CliInvalidArguments)
-            .with_exit_code(128)
-    })
+    crate::internal::object_format::parse_repo_oid(raw)
+        .map(Some)
+        .map_err(|_| {
+            CliError::fatal(format!("invalid object id in diff-pairs record: '{raw}'"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128)
+        })
 }
 
 fn parse_raw_status(raw: &str) -> CliResult<(char, Option<u32>)> {
@@ -1474,8 +1473,10 @@ mod tests {
 
         // 4. Synthetic loose object declaring a 10 GiB payload is rejected from its header
         //    BEFORE allocating or decompressing the body.
-        let bomb_hash = ObjectHash::from_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-            .expect("valid synthetic sha1");
+        let bomb_hash = crate::internal::object_format::parse_repo_oid(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .expect("valid synthetic sha1");
         let bomb_hex = bomb_hash.to_string();
         let bomb_path = objects_dir.join(&bomb_hex[..2]).join(&bomb_hex[2..]);
         std::fs::create_dir_all(bomb_path.parent().expect("parent")).expect("mkdir");

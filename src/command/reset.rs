@@ -220,6 +220,7 @@ struct ResetStats {
 #[derive(Debug, Clone)]
 struct ResetExecution {
     output: ResetOutput,
+    notices: Vec<String>,
     warnings: Vec<String>,
 }
 
@@ -397,6 +398,11 @@ async fn execute_safe_inner(
         .await
         .map_err(CliError::from)?;
     render_reset_output(&result.output, output)?;
+    if !output.quiet && !output.is_json() {
+        for notice in result.notices {
+            eprintln!("{notice}");
+        }
+    }
     for warning in result.warnings {
         emit_post_envelope_warning(warning);
     }
@@ -1627,6 +1633,7 @@ async fn run_reset(
                 files_restored: 0,
                 pathspecs: changed_paths,
             },
+            notices: Vec::new(),
             warnings: Vec::new(),
         });
     }
@@ -1667,6 +1674,7 @@ async fn run_reset(
                     files_restored: 0,
                     pathspecs: Vec::new(),
                 },
+                notices: Vec::new(),
                 warnings: Vec::new(),
             });
         }
@@ -1712,12 +1720,16 @@ async fn run_reset(
     // A merge-autostash promotion failure leaves both merge sidecars and must
     // not touch cherry-pick/revert state.
     let mut skip_sequence_conclusion = false;
+    let mut reset_notices = Vec::new();
     if conclude_sequences {
         match stopped_merge {
             Ok(None) => {}
             Ok(Some(snapshot)) => {
                 match crate::command::merge::conclude_stopped_merge(snapshot).await {
-                    Ok(notes) => reset_stats.warnings.extend(notes),
+                    Ok(concluded) => {
+                        reset_notices.extend(concluded.notices);
+                        reset_stats.warnings.extend(concluded.warnings);
+                    }
                     Err(warning) => {
                         reset_stats.warnings.push(warning);
                         skip_sequence_conclusion = true;
@@ -1773,6 +1785,7 @@ async fn run_reset(
             files_restored: reset_stats.files_restored,
             pathspecs: Vec::new(),
         },
+        notices: reset_notices,
         warnings: reset_stats.warnings,
     })
 }
@@ -2788,12 +2801,8 @@ fn write_guarded_worktree_value(
             })?;
         }
         Ok(metadata) if metadata.is_dir() => {
-            fs::remove_dir(&full_path).map_err(|error| {
-                ResetError::WorktreeRestore(format!(
-                    "failed to replace directory {}: {error}",
-                    full_path.display()
-                ))
-            })?;
+            let workdir = util::request_working_dir();
+            remove_non_submodule_dir_nofollow(&workdir, relative_path)?;
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -6975,12 +6984,8 @@ fn install_target_entry_noreplace(
         && meta.is_dir()
         && !meta.file_type().is_symlink()
     {
-        fs::remove_dir(full_path).map_err(|e| {
-            ResetError::WorktreeRestore(format!(
-                "failed to clear empty directory {}: {e}",
-                full_path.display()
-            ))
-        })?;
+        let mut discarded = Vec::new();
+        remove_empty_dir_tree_recording_nofollow(workdir, rel_path, &mut discarded)?;
     }
     if target_mode == 0o120000 {
         #[cfg(unix)]
@@ -7202,6 +7207,43 @@ fn rollback_hard_reset_from_manifest(
                 })?;
             }
         }
+    }
+
+    // Pass 1 (CSR2-14): if Phase 3 installed a regular file or symlink over a
+    // pre-existing directory (e.g. `hello/` replaced by file `hello`), remove
+    // that installed entry and recreate the directory FIRST so nested removed
+    // subdirectories and backed-up child files inside `hello/` can restore.
+    let mut dir_replacement_indices: Vec<usize> = manifest
+        .resources
+        .iter()
+        .enumerate()
+        .filter(|(_, res)| {
+            !matches!(
+                res.outcome,
+                recovery::ResourceRecoveryOutcome::Unreconciled
+                    | recovery::ResourceRecoveryOutcome::RolledBack
+            ) && res
+                .pre_identity
+                .as_ref()
+                .is_some_and(|id| id.kind == crate::utils::beneath::EntryKind::Directory)
+                && res.installed_identity.is_some()
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    dir_replacement_indices.sort_by_key(|&idx| {
+        std::cmp::Reverse(
+            Path::new(&manifest.resources[idx].path)
+                .components()
+                .count(),
+        )
+    });
+    for idx in dir_replacement_indices {
+        restore_resource_from_backup(
+            workdir,
+            gitdir,
+            &manifest.op_uuid,
+            &mut manifest.resources[idx],
+        )?;
     }
 
     // Recreate any empty directories removed during Phase 2 shallowest-first
@@ -7677,6 +7719,21 @@ async fn perform_hard_reset_durable(
             candidate_paths.insert(rel.clone());
             continue;
         }
+        // CSR2-14 (`t7104#2`): if a target file or symlink must replace a
+        // non-empty real directory (e.g. `hello/`), enumerate every descendant
+        // without following symlinks (refusing nested `.git`/`.libra`
+        // submodules) so Phase 2 backs up and removes children deepest-first
+        // before removing the directory and installing `rel`.
+        if let Ok(meta) = fs::symlink_metadata(workdir.join(rel))
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            for child in collect_blocking_dir_descendants_nofollow(&workdir, rel)? {
+                candidate_paths.insert(child);
+            }
+            candidate_paths.insert(rel.clone());
+            continue;
+        }
         let blob: git_internal::internal::object::blob::Blob = load_object(oid)
             .map_err(|e| object_load_error("blob", oid.to_string(), e.to_string()))?;
         let matches = worktree_entry_matches_beneath(&workdir, rel, *mode, &blob.data)?;
@@ -7822,8 +7879,19 @@ async fn perform_hard_reset_durable(
 
     let mut fd_post_write_handle: Option<(usize, PathBuf, fs::File)> = None;
     let mut files_restored = 0usize;
+    let mut blocking_removed_dirs: Vec<recovery::RemovedEmptyDirRecord> = Vec::new();
 
-    for idx in 0..manifest.resources.len() {
+    // Remove deepest paths before their ancestor directories (CSR2-14) so a
+    // non-empty directory `hello/` has all its backed-up descendants removed
+    // before `hello/` itself is emptied and unlinked.
+    let mut phase2_order: Vec<usize> = (0..manifest.resources.len()).collect();
+    phase2_order.sort_by(|&a, &b| {
+        let depth_a = Path::new(&manifest.resources[a].path).components().count();
+        let depth_b = Path::new(&manifest.resources[b].path).components().count();
+        depth_b.cmp(&depth_a).then_with(|| a.cmp(&b))
+    });
+
+    for idx in phase2_order {
         let rel_path = PathBuf::from(&manifest.resources[idx].path);
         let full_path = workdir.join(&rel_path);
         let pre_existed = manifest.resources[idx].pre_existed;
@@ -7918,8 +7986,21 @@ async fn perform_hard_reset_durable(
             }
 
             // Re-verify physical identity (dev/ino/nlink/mode/kind/sha256).
+            // For directories whose descendants were legitimately removed earlier
+            // in Phase 2, `nlink` may decrement when nested subdirs are pruned,
+            // so compare `(dev, ino, mode, kind)` for directories while keeping
+            // full equality for files and symlinks.
             let now_id = capture_worktree_physical_identity(&workdir, &rel_path, "re-inspect")?;
-            if now_id != manifest.resources[idx].pre_identity {
+            let identity_matches = match (&manifest.resources[idx].pre_identity, &now_id) {
+                (Some(pre), Some(cur)) if pre.kind == EntryKind::Directory => {
+                    pre.dev == cur.dev
+                        && pre.ino == cur.ino
+                        && pre.mode == cur.mode
+                        && pre.kind == cur.kind
+                }
+                _ => now_id == manifest.resources[idx].pre_identity,
+            };
+            if !identity_matches {
                 let detail = match (&manifest.resources[idx].pre_identity, &now_id) {
                     (Some(pre), Some(cur)) if pre.dev == cur.dev && pre.ino == cur.ino => {
                         "concurrent in-place write on same inode".to_string()
@@ -7941,7 +8022,15 @@ async fn perform_hard_reset_durable(
             // can place the target atomically with no-replace.
             match pre_kind {
                 Some(EntryKind::Directory) => {
-                    let _ = fs::remove_dir(&full_path);
+                    if let Err(err) = remove_empty_dir_tree_recording_nofollow(
+                        &workdir,
+                        &rel_path,
+                        &mut blocking_removed_dirs,
+                    ) {
+                        manifest.removed_empty_dirs.extend(blocking_removed_dirs);
+                        let _ = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
+                        return Err(err);
+                    }
                 }
                 Some(_) => {
                     fs::remove_file(&full_path).map_err(|e| {
@@ -7968,16 +8057,20 @@ async fn perform_hard_reset_durable(
     let mut removed_empty_dirs = Vec::new();
     let warnings =
         remove_empty_directories_with_warnings_recording(&workdir, Some(&mut removed_empty_dirs))?;
-    manifest.removed_empty_dirs = removed_empty_dirs
-        .into_iter()
-        .map(|d| recovery::RemovedEmptyDirRecord {
-            path: d.path.to_string_lossy().into_owned(),
-            #[cfg(unix)]
-            unix_mode: d.unix_mode,
-            #[cfg(not(unix))]
-            unix_mode: 0o755,
-        })
-        .collect();
+    manifest.removed_empty_dirs = blocking_removed_dirs;
+    manifest
+        .removed_empty_dirs
+        .extend(
+            removed_empty_dirs
+                .into_iter()
+                .map(|d| recovery::RemovedEmptyDirRecord {
+                    path: d.path.to_string_lossy().into_owned(),
+                    #[cfg(unix)]
+                    unix_mode: d.unix_mode,
+                    #[cfg(not(unix))]
+                    unix_mode: 0o755,
+                }),
+        );
 
     manifest.phase = ResetRecoveryPhase::BackedUp;
     manifest.updated_at_ms = recovery::now_millis();
@@ -9359,6 +9452,234 @@ fn write_worktree_entry(path: &Path, mode: TreeItemMode, content: &[u8]) -> Resu
     })
 }
 
+/// Enumerate every non-directory descendant inside a real worktree directory
+/// `dir_rel` without ever following symbolic links (`CSR2-14` / `t7104#2`).
+/// Refuses directories containing nested `.git` or `.libra` repository
+/// metadata so submodules / nested repos are never taken over.
+fn collect_blocking_dir_descendants_nofollow(
+    workdir: &Path,
+    dir_rel: &Path,
+) -> Result<Vec<PathBuf>, ResetError> {
+    validate_guarded_relative_path(dir_rel)?;
+    let mut descendants = Vec::new();
+
+    #[cfg(unix)]
+    {
+        let root_fd = crate::utils::beneath::open_root(workdir).map_err(|e| {
+            ResetError::WorktreeRead(format!("open worktree root {}: {e}", workdir.display()))
+        })?;
+        let start_fd = crate::utils::beneath::open_beneath(&root_fd, dir_rel).map_err(|e| {
+            ResetError::WorktreeRead(format!("open directory {}: {e}", dir_rel.display()))
+        })?;
+        let mut stack = vec![(dir_rel.to_path_buf(), start_fd)];
+        while let Some((cur_rel, cur_fd)) = stack.pop() {
+            let dup = cur_fd.try_clone().map_err(|e| {
+                ResetError::WorktreeRead(format!("clone fd for {}: {e}", cur_rel.display()))
+            })?;
+            for entry in crate::utils::beneath::read_dir_fd(dup).map_err(|e| {
+                ResetError::WorktreeRead(format!("read directory {}: {e}", cur_rel.display()))
+            })? {
+                let entry = entry.map_err(|e| {
+                    ResetError::WorktreeRead(format!(
+                        "read directory entry in {}: {e}",
+                        cur_rel.display()
+                    ))
+                })?;
+                if entry.name == ".git" || entry.name == ".libra" {
+                    return Err(ResetError::WorktreeRestore(format!(
+                        "refusing to replace directory '{}' containing nested repository metadata '{}'",
+                        dir_rel.display(),
+                        cur_rel.join(&entry.name).display()
+                    )));
+                }
+                let child_rel = cur_rel.join(&entry.name);
+                let meta = crate::utils::beneath::lstat_beneath(&cur_fd, Path::new(&entry.name))
+                    .map_err(|e| {
+                        ResetError::WorktreeRead(format!("inspect {}: {e}", child_rel.display()))
+                    })?;
+                if meta.is_dir && !meta.is_symlink {
+                    let sub_fd =
+                        crate::utils::beneath::open_beneath(&cur_fd, Path::new(&entry.name))
+                            .map_err(|e| {
+                                ResetError::WorktreeRead(format!(
+                                    "open directory {}: {e}",
+                                    child_rel.display()
+                                ))
+                            })?;
+                    stack.push((child_rel, sub_fd));
+                } else {
+                    descendants.push(child_rel);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut stack = vec![dir_rel.to_path_buf()];
+        while let Some(cur_rel) = stack.pop() {
+            let cur_abs = workdir.join(&cur_rel);
+            for entry in fs::read_dir(&cur_abs).map_err(|e| {
+                ResetError::WorktreeRead(format!("read directory {}: {e}", cur_rel.display()))
+            })? {
+                let entry = entry.map_err(|e| {
+                    ResetError::WorktreeRead(format!(
+                        "read directory entry in {}: {e}",
+                        cur_rel.display()
+                    ))
+                })?;
+                let name = entry.file_name();
+                if name == ".git" || name == ".libra" {
+                    return Err(ResetError::WorktreeRestore(format!(
+                        "refusing to replace directory '{}' containing nested repository metadata",
+                        dir_rel.display()
+                    )));
+                }
+                let child_rel = cur_rel.join(&name);
+                let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
+                    ResetError::WorktreeRead(format!("inspect {}: {e}", child_rel.display()))
+                })?;
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    stack.push(child_rel);
+                } else {
+                    descendants.push(child_rel);
+                }
+            }
+        }
+    }
+
+    Ok(descendants)
+}
+
+/// Remove a real directory `dir_rel` and any nested empty subdirectories beneath
+/// it deepest-first without following symlinks, recording each removed directory
+/// and its Unix permissions so rollback can restore them cleanly (`CSR2-14`).
+fn remove_empty_dir_tree_recording_nofollow(
+    workdir: &Path,
+    dir_rel: &Path,
+    recorded: &mut Vec<crate::internal::worktree_io::recovery::RemovedEmptyDirRecord>,
+) -> Result<(), ResetError> {
+    use crate::internal::worktree_io::recovery::{self, RemovedEmptyDirRecord};
+
+    validate_guarded_relative_path(dir_rel)?;
+    let full = workdir.join(dir_rel);
+    match fs::symlink_metadata(&full) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(ResetError::WorktreeRead(format!(
+                "inspect directory {}: {e}",
+                dir_rel.display()
+            )));
+        }
+    }
+
+    // Walk nested directories without following symlinks and collect post-order
+    // (deepest-first) removal list. Any non-directory entry still inside fails
+    // closed instead of silently deleting concurrent writes.
+    let mut post_order: Vec<(PathBuf, u32)> = Vec::new();
+    let mut stack: Vec<(PathBuf, bool)> = vec![(dir_rel.to_path_buf(), false)];
+    while let Some((cur_rel, visited)) = stack.pop() {
+        let cur_abs = workdir.join(&cur_rel);
+        let meta = match fs::symlink_metadata(&cur_abs) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(ResetError::WorktreeRead(format!(
+                    "inspect directory {}: {e}",
+                    cur_rel.display()
+                )));
+            }
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(ResetError::WorktreeRestore(format!(
+                "unexpected non-directory '{}' inside blocking directory '{}'",
+                cur_rel.display(),
+                dir_rel.display()
+            )));
+        }
+        #[cfg(unix)]
+        let unix_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o7777
+        };
+        #[cfg(not(unix))]
+        let unix_mode = 0o755u32;
+
+        if visited {
+            post_order.push((cur_rel, unix_mode));
+            continue;
+        }
+        stack.push((cur_rel.clone(), true));
+        for entry in fs::read_dir(&cur_abs).map_err(|e| {
+            ResetError::WorktreeRead(format!("read directory {}: {e}", cur_rel.display()))
+        })? {
+            let entry = entry.map_err(|e| {
+                ResetError::WorktreeRead(format!("read entry in {}: {e}", cur_rel.display()))
+            })?;
+            let child_rel = cur_rel.join(entry.file_name());
+            let child_meta = fs::symlink_metadata(entry.path()).map_err(|e| {
+                ResetError::WorktreeRead(format!("inspect {}: {e}", child_rel.display()))
+            })?;
+            if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
+                stack.push((child_rel, false));
+            } else {
+                return Err(ResetError::WorktreeRestore(format!(
+                    "blocking directory '{}' still contains '{}'",
+                    dir_rel.display(),
+                    child_rel.display()
+                )));
+            }
+        }
+    }
+
+    for (rel, unix_mode) in post_order {
+        let abs = workdir.join(&rel);
+        fs::remove_dir(&abs).map_err(|e| {
+            ResetError::WorktreeRestore(format!(
+                "failed to remove directory {}: {e}",
+                rel.display()
+            ))
+        })?;
+        recorded.push(RemovedEmptyDirRecord {
+            path: rel.to_string_lossy().into_owned(),
+            unix_mode,
+        });
+    }
+    if let Some(parent) = full.parent() {
+        let _ = recovery::fsync_dir(parent);
+    }
+    Ok(())
+}
+
+/// Recursively delete a real non-submodule worktree directory at `dir_rel`
+/// without ever following symbolic links (`CSR2-14`), refusing any directory
+/// containing `.git` or `.libra`.
+fn remove_non_submodule_dir_nofollow(workdir: &Path, dir_rel: &Path) -> Result<(), ResetError> {
+    let descendants = collect_blocking_dir_descendants_nofollow(workdir, dir_rel)?;
+    for rel in descendants {
+        let abs = workdir.join(&rel);
+        match fs::symlink_metadata(&abs) {
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                fs::remove_file(&abs).map_err(|e| {
+                    ResetError::WorktreeRestore(format!("failed to remove {}: {e}", rel.display()))
+                })?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(ResetError::WorktreeRead(format!(
+                    "failed to inspect {}: {e}",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    let mut discarded = Vec::new();
+    remove_empty_dir_tree_recording_nofollow(workdir, dir_rel, &mut discarded)
+}
+
 #[cfg(unix)]
 fn write_worktree_symlink(path: &Path, target: &[u8]) -> Result<(), ResetError> {
     use std::{
@@ -9368,10 +9689,18 @@ fn write_worktree_symlink(path: &Path, target: &[u8]) -> Result<(), ResetError> 
 
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            return Err(ResetError::WorktreeRestore(format!(
-                "cannot replace directory {} with symlink",
-                path.display()
-            )));
+            let workdir = util::request_working_dir();
+            if let Ok(rel) = path.strip_prefix(&workdir) {
+                remove_non_submodule_dir_nofollow(&workdir, rel)?;
+            } else {
+                fs::remove_dir(path).map_err(|error| {
+                    ResetError::WorktreeRestore(format!(
+                        "failed to replace directory {} with symlink: {}",
+                        path.display(),
+                        error
+                    ))
+                })?;
+            }
         }
         Ok(_) => fs::remove_file(path).map_err(|error| {
             ResetError::WorktreeRestore(format!(
@@ -10288,12 +10617,14 @@ mod tests {
         fs::write("z_conflict/keep.txt", b"keep\n").expect("write keep.txt inside z_conflict");
         let pre_index = fs::read(path::index()).expect("read pre-mutation index");
 
+        let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "content");
         let reset_forward =
             ResetArgs::try_parse_from(["reset", "--hard", &commit2.to_string()]).unwrap();
         let err = execute_safe(reset_forward, &OutputConfig::default()).await;
         assert!(
             err.is_err(),
-            "expected reset --hard to fail on z_conflict dir"
+            "expected reset --hard to fail on injected stat-refresh error and roll back"
         );
 
         assert_eq!(Head::current_commit().await, Some(commit1));
@@ -10343,12 +10674,14 @@ mod tests {
             fs::write("z_conflict/keep.txt", b"keep\n").expect("write keep.txt inside z_conflict");
             let pre_index = fs::read(path::index()).expect("read pre-mutation index");
 
+            let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+            let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "content");
             let reset_forward =
                 ResetArgs::try_parse_from(["reset", "--hard", &commit2.to_string()]).unwrap();
             let err = execute_safe(reset_forward, &OutputConfig::default()).await;
             assert!(
                 err.is_err(),
-                "expected reset --hard to fail on z_conflict dir"
+                "expected reset --hard to fail on injected stat-refresh error and roll back"
             );
 
             assert_eq!(Head::current_commit().await, Some(commit1));
@@ -10404,12 +10737,14 @@ mod tests {
             fs::write("z_conflict/keep.txt", b"keep\n").expect("write keep.txt inside z_conflict");
             let pre_index = fs::read(path::index()).expect("read pre-mutation index");
 
+            let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+            let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "content");
             let reset_forward =
                 ResetArgs::try_parse_from(["reset", "--hard", &commit2.to_string()]).unwrap();
             let err = execute_safe(reset_forward, &OutputConfig::default()).await;
             assert!(
                 err.is_err(),
-                "expected reset --hard to fail on z_conflict dir"
+                "expected reset --hard to fail on injected stat-refresh error and roll back"
             );
 
             assert_eq!(Head::current_commit().await, Some(commit1));
@@ -10483,12 +10818,14 @@ mod tests {
             fs::write("z_conflict/keep.txt", b"keep\n").expect("write keep.txt inside z_conflict");
             let pre_index = fs::read(path::index()).expect("read pre-mutation index");
 
+            let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+            let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "content");
             let reset_forward =
                 ResetArgs::try_parse_from(["reset", "--hard", &commit2.to_string()]).unwrap();
             let err = execute_safe(reset_forward, &OutputConfig::default()).await;
             assert!(
                 err.is_err(),
-                "expected reset --hard to fail on z_conflict dir"
+                "expected reset --hard to fail on injected stat-refresh error and roll back"
             );
 
             assert_eq!(Head::current_commit().await, Some(commit1));

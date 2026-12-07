@@ -133,6 +133,23 @@ pub struct BlameArgs {
     #[clap(long = "no-minimal", overrides_with = "minimal")]
     pub no_minimal: bool,
 
+    /// Shift diff hunk boundaries using Git's indentation heuristic when
+    /// attributing lines (enabled by default unless `diff.indentHeuristic=false`
+    /// or `--no-indent-heuristic`; last flag wins).
+    #[clap(
+        long = "indent-heuristic",
+        overrides_with_all = ["indent_heuristic", "no_indent_heuristic"]
+    )]
+    pub indent_heuristic: bool,
+
+    /// Disable Git's indentation heuristic when attributing lines (overrides
+    /// `--indent-heuristic` and `diff.indentHeuristic`).
+    #[clap(
+        long = "no-indent-heuristic",
+        overrides_with_all = ["indent_heuristic", "no_indent_heuristic"]
+    )]
+    pub no_indent_heuristic: bool,
+
     /// Suppress the author name and timestamp columns from the default output.
     #[clap(short = 's')]
     pub suppress: bool,
@@ -602,6 +619,38 @@ async fn resolve_blame_show_email(args: &BlameArgs) -> CliResult<bool> {
     }
 }
 
+async fn resolve_blame_indent_heuristic(args: &BlameArgs) -> Result<bool, BlameError> {
+    let config_default = match crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "diff.indentHeuristic",
+    )
+    .await
+    {
+        Ok(Some(raw)) => match crate::internal::config::parse_git_config_bool(&raw) {
+            Some(flag) => flag,
+            None => {
+                return Err(BlameError::InvalidArguments(format!(
+                    "bad boolean config value '{raw}' for 'diff.indentHeuristic'"
+                )));
+            }
+        },
+        Ok(None) => true,
+        Err(err) => {
+            return Err(BlameError::Shallow(format!(
+                "failed to read config 'diff.indentHeuristic': {err:#}"
+            )));
+        }
+    };
+
+    if args.indent_heuristic {
+        Ok(true)
+    } else if args.no_indent_heuristic {
+        Ok(false)
+    } else {
+        Ok(config_default)
+    }
+}
+
 /// Display options for formatting the commit hash column in human output.
 struct HashColumnStyle {
     has_caret_boundary: bool,
@@ -857,6 +906,28 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
 /// Partition revision tokens into at most one positive revision and at most
 /// one `^<rev>` excluded boundary revision, rejecting unsupported revision
 /// syntax fail-closed.
+fn parse_two_dot_range(tok: &str) -> Result<Option<(String, String)>, BlameError> {
+    if !tok.contains("..") {
+        return Ok(None);
+    }
+    if tok.contains("...") {
+        return Err(BlameError::InvalidArguments(format!(
+            "unsupported revision range syntax '{tok}'"
+        )));
+    }
+    let Some((left, right)) = tok.split_once("..") else {
+        return Ok(None);
+    };
+    if right.contains("..") || (left.is_empty() && right.is_empty()) {
+        return Err(BlameError::InvalidArguments(format!(
+            "unsupported revision range syntax '{tok}'"
+        )));
+    }
+    let excl = if left.is_empty() { "HEAD" } else { left };
+    let pos = if right.is_empty() { "HEAD" } else { right };
+    Ok(Some((excl.to_string(), pos.to_string())))
+}
+
 fn partition_revision_tokens(
     tokens: &[String],
 ) -> Result<(Option<String>, Vec<String>), BlameError> {
@@ -880,12 +951,20 @@ fn partition_revision_tokens(
                 ));
             }
             excluded.push(rev.to_string());
-        } else {
-            if tok.contains("..") {
-                return Err(BlameError::InvalidArguments(format!(
-                    "unsupported revision range syntax '{tok}'"
-                )));
+        } else if let Some((excl, pos)) = parse_two_dot_range(tok)? {
+            if !excluded.is_empty() {
+                return Err(BlameError::InvalidArguments(
+                    "multiple excluded revisions are not supported".to_string(),
+                ));
             }
+            if positive.is_some() {
+                return Err(BlameError::InvalidArguments(
+                    "too many revision arguments".to_string(),
+                ));
+            }
+            excluded.push(excl);
+            positive = Some(pos);
+        } else {
             if positive.is_some() {
                 return Err(BlameError::InvalidArguments(
                     "too many revision arguments".to_string(),
@@ -1076,6 +1155,25 @@ async fn resolve_blame_target(
     }
 
     if let [first, second] = positionals {
+        if let Some((excl, pos)) = parse_two_dot_range(first)?
+            && !path_exists_in_head_or_workdir(first).await
+        {
+            let pos_oid = get_target_commit(&pos)
+                .await
+                .map_err(|_| BlameError::InvalidRevision(pos.clone()))?;
+            let excl_oid = get_target_commit(&excl)
+                .await
+                .map_err(|_| BlameError::InvalidRevision(excl.clone()))?;
+            return Ok((
+                BlameTargetSpec {
+                    positive: Some(pos),
+                    excluded: vec![excl],
+                    path: second.clone(),
+                },
+                pos_oid,
+                vec![excl_oid],
+            ));
+        }
         if let Ok(first_oid) = get_target_commit(first).await {
             let spec = resolve_target_spec_with(
                 positionals,
@@ -3007,6 +3105,7 @@ fn walk_blame_history(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn walk_blame_history_with_options(
     store: &dyn BlameObjectStore,
@@ -3024,6 +3123,43 @@ fn walk_blame_history_with_options(
     minimal: bool,
     limits: BlameLimits,
 ) -> Result<(), BlameError> {
+    walk_blame_history_with_heuristic(
+        store,
+        cache,
+        commit_id,
+        commit_obj,
+        target_file,
+        blame_lines,
+        excluded_commits,
+        ignored_commits,
+        first_parent,
+        shallow,
+        copy_move,
+        ignore_whitespace,
+        minimal,
+        true,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_blame_history_with_heuristic(
+    store: &dyn BlameObjectStore,
+    cache: &mut BlameObjectCache,
+    commit_id: ObjectHash,
+    commit_obj: &Commit,
+    target_file: &str,
+    blame_lines: &mut [LineBlame],
+    excluded_commits: &std::collections::HashSet<ObjectHash>,
+    ignored_commits: &std::collections::HashSet<ObjectHash>,
+    first_parent: bool,
+    shallow: &ShallowSet,
+    copy_move: CopyMoveConfig,
+    ignore_whitespace: bool,
+    minimal: bool,
+    indent_heuristic: bool,
+    limits: BlameLimits,
+) -> Result<(), BlameError> {
     let mut copy_budget = CopyScanBudget::new(limits.max_copy_scan_bytes);
     walk_blame_history_from_seeds(
         store,
@@ -3037,6 +3173,7 @@ fn walk_blame_history_with_options(
         copy_move,
         ignore_whitespace,
         minimal,
+        indent_heuristic,
         limits,
         0,
         &mut copy_budget,
@@ -3048,6 +3185,7 @@ fn walk_blame_history_with_options(
 /// `-C -C -C` and shared walk/copy budgets), then continues tracing any
 /// migrated source files backwards from `HEAD`. Lines that cannot be attributed
 /// to `HEAD` stay `LineOrigin::Uncommitted`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn walk_staged_blame_history(
     store: &dyn BlameObjectStore,
@@ -3065,6 +3203,47 @@ fn walk_staged_blame_history(
     copy_move: CopyMoveConfig,
     ignore_whitespace: bool,
     minimal: bool,
+    limits: BlameLimits,
+) -> Result<(), BlameError> {
+    walk_staged_blame_history_with_heuristic(
+        store,
+        cache,
+        head_id,
+        head_commit,
+        target_file,
+        staged_lines,
+        index,
+        blame_lines,
+        excluded_commits,
+        ignored_commits,
+        first_parent,
+        shallow,
+        copy_move,
+        ignore_whitespace,
+        minimal,
+        true,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_staged_blame_history_with_heuristic(
+    store: &dyn BlameObjectStore,
+    cache: &mut BlameObjectCache,
+    head_id: ObjectHash,
+    head_commit: &Commit,
+    target_file: &str,
+    staged_lines: &[String],
+    index: &Index,
+    blame_lines: &mut [LineBlame],
+    excluded_commits: &std::collections::HashSet<ObjectHash>,
+    ignored_commits: &std::collections::HashSet<ObjectHash>,
+    first_parent: bool,
+    shallow: &ShallowSet,
+    copy_move: CopyMoveConfig,
+    ignore_whitespace: bool,
+    minimal: bool,
+    indent_heuristic: bool,
     limits: BlameLimits,
 ) -> Result<(), BlameError> {
     if copy_move.copy_level == 0 {
@@ -3138,6 +3317,7 @@ fn walk_staged_blame_history(
         copy_move,
         ignore_whitespace,
         minimal,
+        indent_heuristic,
         limits,
         1,
         &mut copy_budget,
@@ -3157,6 +3337,7 @@ fn walk_blame_history_from_seeds(
     copy_move: CopyMoveConfig,
     ignore_whitespace: bool,
     minimal: bool,
+    indent_heuristic: bool,
     limits: BlameLimits,
     initial_steps: usize,
     copy_budget: &mut CopyScanBudget,
@@ -3260,11 +3441,19 @@ fn walk_blame_history_from_seeds(
                     } else {
                         (&parent_lines, &current_lines)
                     };
-                    let equal_pairs = if minimal {
+                    let raw_pairs = if minimal {
                         raw_myers_equal_pairs(diff_parent, diff_current)
                     } else {
                         compute_equal_pairs(compute_diff(diff_parent, diff_current))
                     };
+                    let equal_pairs = crate::command::diff::compact_equal_pairs(
+                        diff_parent,
+                        &parent_lines,
+                        diff_current,
+                        &current_lines,
+                        &raw_pairs,
+                        indent_heuristic,
+                    );
                     let mut migrated_any = false;
                     for &(old_line, new_line) in &equal_pairs {
                         let Some(final_indices) = new_line
@@ -4546,6 +4735,7 @@ fn load_reverse_blob_lines(
 /// and propagating each line forward until the last commit in which it still
 /// existed (marking lines attributed to `start_id` as boundary, matching Git's
 /// `--reverse`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn walk_reverse_blame_chain(
     store: &dyn BlameObjectStore,
@@ -4555,6 +4745,37 @@ fn walk_reverse_blame_chain(
     target_file: &str,
     ignore_whitespace: bool,
     minimal: bool,
+    limits: BlameLimits,
+) -> Result<
+    (
+        Vec<LineBlame>,
+        std::collections::HashMap<ObjectHash, ObjectHash>,
+    ),
+    BlameError,
+> {
+    walk_reverse_blame_chain_with_heuristic(
+        store,
+        cache,
+        chain,
+        start_rev_label,
+        target_file,
+        ignore_whitespace,
+        minimal,
+        true,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_reverse_blame_chain_with_heuristic(
+    store: &dyn BlameObjectStore,
+    cache: &mut BlameObjectCache,
+    chain: &[ObjectHash],
+    start_rev_label: &str,
+    target_file: &str,
+    ignore_whitespace: bool,
+    minimal: bool,
+    indent_heuristic: bool,
     limits: BlameLimits,
 ) -> Result<
     (
@@ -4661,11 +4882,19 @@ fn walk_reverse_blame_chain(
         };
 
         // Match Git's `blame.c` reverse diff direction (`file_p = next`, `file_o = cur`).
-        let equal_pairs = if minimal {
+        let raw_pairs = if minimal {
             raw_myers_equal_pairs(diff_next, diff_cur)
         } else {
             compute_equal_pairs(compute_diff(diff_next, diff_cur))
         };
+        let equal_pairs = crate::command::diff::compact_equal_pairs(
+            diff_next,
+            &next_lines,
+            diff_cur,
+            &cur_lines,
+            &raw_pairs,
+            indent_heuristic,
+        );
 
         let mut cur_to_final: Vec<Vec<usize>> = vec![Vec::new(); cur_lines.len()];
         for (final_idx, blame) in blame_lines.iter().enumerate() {
@@ -4740,8 +4969,9 @@ async fn run_reverse_blame_with_limits(
         limits.max_walk_steps,
     )?;
 
+    let indent_heuristic = resolve_blame_indent_heuristic(args).await?;
     let mut cache = BlameObjectCache::with_limits(limits);
-    let (blame_lines, reverse_next) = walk_reverse_blame_chain(
+    let (blame_lines, reverse_next) = walk_reverse_blame_chain_with_heuristic(
         &store,
         &mut cache,
         &chain,
@@ -4749,6 +4979,7 @@ async fn run_reverse_blame_with_limits(
         &spec.path,
         args.ignore_whitespace,
         args.minimal,
+        indent_heuristic,
         limits,
     )?;
 
@@ -4950,11 +5181,12 @@ async fn run_blame_with_limits(
             .collect::<Vec<_>>()
     };
 
+    let indent_heuristic = resolve_blame_indent_heuristic(args).await?;
     let excluded_commits =
         collect_excluded_ancestors(&store, &excluded_ids, &shallow, limits.max_walk_steps)?;
 
     if let Some(snapshot) = staged_snapshot {
-        walk_staged_blame_history(
+        walk_staged_blame_history_with_heuristic(
             &store,
             &mut cache,
             commit_id,
@@ -4970,10 +5202,11 @@ async fn run_blame_with_limits(
             copy_move,
             args.ignore_whitespace,
             args.minimal,
+            indent_heuristic,
             limits,
         )?;
     } else {
-        walk_blame_history_with_options(
+        walk_blame_history_with_heuristic(
             &store,
             &mut cache,
             commit_id,
@@ -4987,6 +5220,7 @@ async fn run_blame_with_limits(
             copy_move,
             args.ignore_whitespace,
             args.minimal,
+            indent_heuristic,
             limits,
         )?;
     }
@@ -5743,6 +5977,14 @@ mod tests {
         assert_eq!(spec.excluded, vec!["HEAD~1".to_string()]);
         assert_eq!(spec.path, "file.txt");
 
+        // Two-dot range `A..B -- file` expands to `^A B -- file`.
+        let spec =
+            resolve_target_spec_with(&["HEAD~1..HEAD".into()], &["file.txt".into()], rev, path)
+                .expect("HEAD~1..HEAD -- file");
+        assert_eq!(spec.positive.as_deref(), Some("HEAD"));
+        assert_eq!(spec.excluded, vec!["HEAD~1".to_string()]);
+        assert_eq!(spec.path, "file.txt");
+
         // Reject unsupported forms fail-closed
         for (pos, dd) in [
             (vec!["^HEAD"], vec![]),
@@ -5750,7 +5992,8 @@ mod tests {
             (vec!["^"], vec!["file.txt"]),
             (vec!["^HEAD", "^HEAD~1"], vec!["file.txt"]),
             (vec!["HEAD", "HEAD~1"], vec!["file.txt"]),
-            (vec!["HEAD~1..HEAD"], vec!["file.txt"]),
+            (vec!["HEAD~1...HEAD"], vec!["file.txt"]),
+            (vec![".."], vec!["file.txt"]),
         ] {
             let pos: Vec<String> = pos.into_iter().map(str::to_string).collect();
             let dd: Vec<String> = dd.into_iter().map(str::to_string).collect();
@@ -8111,6 +8354,8 @@ mod tests {
             no_abbrev: false,
             minimal: false,
             no_minimal: false,
+            indent_heuristic: false,
+            no_indent_heuristic: false,
             suppress: false,
             raw_timestamp: false,
             abbrev: None,

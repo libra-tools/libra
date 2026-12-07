@@ -129,3 +129,7 @@ libra update-ref --create-reflog -m "automated update" HEAD <oid>
 | `--create-reflog` | 兼容 no-op（始终写 reflog） | 强制创建 reflog |
 
 Wave AC（`RBT-02`）已全量关闭 #479 `DEFER-04` 与 `DEFER-UR-01..07`：全面支持可写 worktree 作用域伪引用、任意 `refs/*` 命名空间（含 `refs/notes/*` 同步）、`HEAD` 边界操作（`--no-deref HEAD`、`-d HEAD`、unborn `HEAD`）、符号 remote `HEAD` 解引用与 `--no-deref`、`--stdin` `symref-*` 命令与 C 风格引号、direct detached remote `HEAD` 在 `branch`/`show-ref`/`for-each-ref` 中的可见性，以及对象存在时的畸形/悬空 tag ref 写入。
+## Wave AE 补充说明（`CSN-03`、`PLM-01`）
+
+- 支持 `refs/replace/*` 与动态 `GIT_REPLACE_REF_BASE` 引用更新并与 `libra replace` 同步（`CSN-03`）。
+- `--stdin` 事务支持 C 风格引号路径/引用解码（含转义 LF，`PLM-01`）。

@@ -597,3 +597,10 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 
 - 提交后的摘要输出不再包含 `rewrite` 汇总行，对齐 Git（`t7524`；`DFP-04`）。
 - 在冲突 [`libra revert`](revert.md) 后执行 `libra commit -a`（未指定 `-m`/`-F`）时，自动使用 `MERGE_MSG` 中的默认 revert 提交消息（`SAA-05`）。
+## Wave AE 补充说明（`CSN-05`、`CSN-07`、`CSN-08`、`CSN-11`、`CSN-12`）
+
+- 将未改模板判定对齐 Git 的 `rest_is_empty` 语义，拒绝仅包含原模板与 `Signed-off-by:` 尾部的提交信息（`TC-0993`；`CSN-05`）。
+- `--date` 接受 `@<unix> <+HHMM>` 原始时间戳（`TC-2288`）及剩余 Git approxidate 格式（`CSN-07`）。
+- 支持 `--dry-run -p` 与交互预览模式（`TC-0917`；`CSN-08`）。
+- 除非显式传入 `--allow-empty-message`，否则拒绝空正文的 `amend!` fixup 提交（`TC-0966`、`TC-0967`；`CSN-11`）。
+- `-t`/`--template` 正确执行 `prepare-commit-msg` 钩子并在默认 cleanup 下保持未改编辑器检查（`TC-1001`；`CSN-12`）。

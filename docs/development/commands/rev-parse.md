@@ -90,3 +90,4 @@ rev-parse resolves MERGE_AUTOSTASH while held.
 Triple-dot specs resolve to the symmetric-difference tuple: right tip, left tip, then every best merge base prefixed with `^`.
 
 - 2026-12-06（Wave AD `PLM-10` / `#947`）：`--show-ref-format` 别名支持 SQLite/Redb 双后端报告（`sqlite`/`redb`），并新增 `--all`、`--branches`、`--tags`、`--remotes`、`--glob`、`--exclude`、`--exclude-hidden`、`--not` 引用选择伪选项。
+- 2026-12-06（Wave AE `PLM-04` / `#539`）：可重复 `--short[=<n>]` 与 `core.abbrev`、`--abbrev-ref` 原始 OID 处理、`--sq` 输出及 `search_checked` 错误传播。

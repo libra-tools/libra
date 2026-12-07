@@ -15503,3 +15503,354 @@ fn root_format_patch_propagates_corrupt_tree_read_error() {
         "expected contextual tree read error, got:\n{stderr}"
     );
 }
+
+/// DFP-25 (#891 / TC-1504): `format-patch --description-file <path>` composes
+/// cover letters across all `--cover-from-description` modes, overrides
+/// `branch.<name>.description`, works on detached HEAD, carries a non-empty
+/// `From:` header, and exits 128 without writing patch files when unreadable.
+#[test]
+fn dfp25_format_patch_description_file_t4014() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "A U Thor"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "author@example.com"], p),
+        "user.email",
+    );
+    fs::write(p.join("a.txt"), "base\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "topic"], p),
+        "checkout -b topic",
+    );
+    fs::write(p.join("b.txt"), "feature\n").expect("write b.txt");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], p), "add b.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "feature commit", "--no-verify"], p),
+        "commit feature",
+    );
+
+    // Configure a competing `branch.topic.description` to confirm `--description-file` overrides it.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "branch.topic.description",
+                "branch subject\n\nbranch body",
+            ],
+            p,
+        ),
+        "set branch.topic.description",
+    );
+    let desc_path = p.join("description.txt");
+    fs::write(&desc_path, "subject from file\n\nbody from file\n").expect("write description.txt");
+
+    // TC-1504: `--cover-from-description auto --description-file description.txt`
+    let auto_out = run_libra_command(
+        &[
+            "format-patch",
+            "--stdout",
+            "--cover-letter",
+            "--cover-from-description",
+            "auto",
+            "--description-file",
+            "description.txt",
+            "main",
+        ],
+        p,
+    );
+    assert_cli_success(
+        &auto_out,
+        "format-patch --cover-from-description auto --description-file",
+    );
+    let auto_str = String::from_utf8_lossy(&auto_out.stdout);
+    assert!(
+        auto_str.contains("From: A U Thor <author@example.com>\n"),
+        "cover letter must carry non-empty From header:\n{auto_str}"
+    );
+    assert!(
+        auto_str.contains("Subject: [PATCH 0/1] subject from file\n"),
+        "expected subject from file:\n{auto_str}"
+    );
+    assert!(
+        auto_str.contains("\nbody from file\n"),
+        "expected body from file:\n{auto_str}"
+    );
+    assert!(
+        !auto_str.contains("*** BLURB HERE ***")
+            && !auto_str.contains("*** SUBJECT HERE ***")
+            && !auto_str.contains("branch subject")
+            && !auto_str.contains("branch body"),
+        "--description-file must override branch description and replace placeholders:\n{auto_str}"
+    );
+
+    // `default` and `message`: keep `*** SUBJECT HERE ***`, put full file text in blurb.
+    for mode in ["default", "message"] {
+        let out = run_libra_command(
+            &[
+                "format-patch",
+                "--stdout",
+                "--cover-letter",
+                "--cover-from-description",
+                mode,
+                "--description-file",
+                "description.txt",
+                "main",
+            ],
+            p,
+        );
+        assert_cli_success(&out, &format!("mode={mode}"));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("Subject: [PATCH 0/1] *** SUBJECT HERE ***\n"));
+        assert!(text.contains("\nsubject from file\n\nbody from file\n"));
+        assert!(!text.contains("*** BLURB HERE ***"));
+    }
+
+    // `subject`: unconditional first-paragraph subject + remainder blurb.
+    let subj_out = run_libra_command(
+        &[
+            "format-patch",
+            "--stdout",
+            "--cover-letter",
+            "--cover-from-description",
+            "subject",
+            "--description-file",
+            "description.txt",
+            "main",
+        ],
+        p,
+    );
+    assert_cli_success(&subj_out, "mode=subject");
+    let subj_str = String::from_utf8_lossy(&subj_out.stdout);
+    assert!(subj_str.contains("Subject: [PATCH 0/1] subject from file\n"));
+    assert!(subj_str.contains("\nbody from file\n"));
+
+    // `none`: keeps both placeholders even with `--description-file` (and skips reading it).
+    let none_out = run_libra_command(
+        &[
+            "format-patch",
+            "--stdout",
+            "--cover-letter",
+            "--cover-from-description",
+            "none",
+            "--description-file",
+            "does-not-exist.txt",
+            "main",
+        ],
+        p,
+    );
+    assert_cli_success(&none_out, "mode=none with missing description-file");
+    let none_str = String::from_utf8_lossy(&none_out.stdout);
+    assert!(none_str.contains("Subject: [PATCH 0/1] *** SUBJECT HERE ***\n"));
+    assert!(none_str.contains("*** BLURB HERE ***"));
+
+    // Works with `format.coverFromDescription=auto` config on detached HEAD.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "format.coverFromDescription", "auto"], p),
+        "set format.coverFromDescription=auto",
+    );
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["checkout", &head_oid], p),
+        "detach HEAD",
+    );
+    let detached_out = run_libra_command(
+        &[
+            "format-patch",
+            "--stdout",
+            "--cover-letter",
+            "--description-file",
+            "description.txt",
+            "main",
+        ],
+        p,
+    );
+    assert_cli_success(&detached_out, "detached HEAD with --description-file");
+    let detached_str = String::from_utf8_lossy(&detached_out.stdout);
+    assert!(detached_str.contains("Subject: [PATCH 0/1] subject from file\n"));
+    assert!(detached_str.contains("\nbody from file\n"));
+
+    // Missing/unreadable file exits 128 and writes zero patch files.
+    let out_dir = p.join("missing_desc_out");
+    let missing_out = run_libra_command(
+        &[
+            "format-patch",
+            "-o",
+            out_dir.to_str().expect("utf8"),
+            "--cover-letter",
+            "--description-file",
+            "does-not-exist.txt",
+            "main",
+        ],
+        p,
+    );
+    assert_eq!(
+        missing_out.status.code(),
+        Some(128),
+        "missing --description-file must exit 128; stderr={}",
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&missing_out.stderr)
+            .contains("unable to read branch description file"),
+        "expected read error diagnostic:\n{}",
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+    assert!(
+        !out_dir.exists(),
+        "failed --description-file must write zero patch files"
+    );
+}
+
+/// DFP-28 (#913): `format-patch` honors per-driver `diff.<driver>.xfuncname`
+/// and `diff.<driver>.funcname` (including `-c` overrides) while keeping the
+/// default `utils::funcname` heuristic when no custom driver matches.
+#[test]
+fn dfp28_format_patch_custom_driver_xfuncname_and_funcname() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Func Author"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "func@example.com"], p),
+        "user.email",
+    );
+
+    fs::write(p.join(".gitattributes"), "*.custom diff=mycustom\n").expect("write .gitattributes");
+    let base_custom = "\
+top_default_line
+  == SECTION Alpha ==
+line1
+line2
+line3
+line4
+line5
+";
+    let edited_custom = "\
+top_default_line
+  == SECTION Alpha ==
+line1
+line2
+line3
+line4
+line5_edited
+";
+    let base_plain = "A\n B\n C\n 1\n 2\n 3\n 4\n 5\n";
+    let edited_plain = "A\n B\n C\n 1\n 2\n 3\n 4\n 5_edited\n";
+    fs::write(p.join("demo.custom"), base_custom).expect("write demo.custom");
+    fs::write(p.join("plain.txt"), base_plain).expect("write plain.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes", "demo.custom", "plain.txt"], p),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    fs::write(p.join("demo.custom"), edited_custom).expect("edit demo.custom");
+    fs::write(p.join("plain.txt"), edited_plain).expect("edit plain.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "demo.custom", "plain.txt"], p),
+        "add edit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "edit", "--no-verify"], p),
+        "commit edit",
+    );
+
+    // 1. `diff.mycustom.xfuncname` configured in repo config.
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "diff.mycustom.xfuncname", "^  == .* ==$"],
+            p,
+        ),
+        "set xfuncname",
+    );
+    let fp_x = run_libra_command(&["format-patch", "--stdout", "-1"], p);
+    assert_cli_success(&fp_x, "format-patch with xfuncname");
+    let fp_x_str = String::from_utf8_lossy(&fp_x.stdout);
+    assert!(
+        fp_x_str.contains("@@   == SECTION Alpha ==\n"),
+        "format-patch must emit custom xfuncname header:\n{fp_x_str}"
+    );
+    assert!(
+        fp_x_str.contains("@@ A\n"),
+        "default heuristic must still apply to plain.txt:\n{fp_x_str}"
+    );
+
+    // 2. Fallback to `diff.mycustom.funcname` when `xfuncname` is unset.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "diff.mycustom.xfuncname"], p),
+        "unset xfuncname",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "diff.mycustom.funcname", "^  == .* ==$"],
+            p,
+        ),
+        "set funcname",
+    );
+    let fp_f = run_libra_command(&["format-patch", "--stdout", "-1"], p);
+    assert_cli_success(&fp_f, "format-patch with funcname fallback");
+    assert!(
+        String::from_utf8_lossy(&fp_f.stdout).contains("@@   == SECTION Alpha ==\n"),
+        "format-patch must honor diff.<driver>.funcname fallback:\n{}",
+        String::from_utf8_lossy(&fp_f.stdout)
+    );
+
+    // 3. `-c diff.mycustom.xfuncname=...` override works on both SQLite and Redb.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "diff.mycustom.funcname"], p),
+        "unset funcname",
+    );
+    let fp_cli = run_libra_command(
+        &[
+            "-c",
+            "diff.mycustom.xfuncname=^  == .* ==$",
+            "format-patch",
+            "--stdout",
+            "-1",
+        ],
+        p,
+    );
+    assert_cli_success(&fp_cli, "format-patch with -c xfuncname");
+    assert!(
+        String::from_utf8_lossy(&fp_cli.stdout).contains("@@   == SECTION Alpha ==\n"),
+        "format-patch must honor -c diff.<driver>.xfuncname:\n{}",
+        String::from_utf8_lossy(&fp_cli.stdout)
+    );
+
+    // 4. Root commit `format-patch --root` stays clean with custom driver configured.
+    let fp_root = run_libra_command(
+        &[
+            "-c",
+            "diff.mycustom.xfuncname=^  == .* ==$",
+            "format-patch",
+            "--stdout",
+            "--root",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&fp_root, "format-patch --root with custom driver");
+    assert!(
+        String::from_utf8_lossy(&fp_root.stdout).contains("@@   == SECTION Alpha ==\n"),
+        "format-patch --root series must apply xfuncname on modified commits"
+    );
+}

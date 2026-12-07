@@ -683,3 +683,7 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 - **`--single-branch [--branch] --mirror`（`CFP-12`）**：`--single-branch` 与 `--mirror`（无论是否搭配 `-b`/`--branch`）组合时仅镜像所选分支引用。
 - **`clone -c remote.<name>.fetch=<refspec>`（`CFP-15`）**：通过 `-c` 传入的 `remote.<name>.fetch` 会在首次克隆拉取中生效并持久化到目标仓库配置。
 - **分离 HEAD `--single-branch` 与空 `remote.<name>.fetch`（`CFP-16`）**：对分离 HEAD 源执行 `--single-branch` 克隆不再合成 `_detached/*` 引用；当 `remote.<name>.fetch` 为空时仅拉取 `HEAD`。
+## Wave AE 补充说明（`CFP-10`、`CFP-11`）
+
+- 支持通用重复 `--filter` 组合（`--filter=combine:...`）、输出 Git 兼容的 `GIT_TRACE` `pack-objects --filter=combine` 跟踪行，并接入网络传输的 `--filter` 协商（`CFP-10`）。
+- 对齐 `sparse:oid=` 错误文案（如 `'main:no-such-name'`），并在 Git、Libra 与网络远端统一校验稀疏过滤器（`CFP-11`）。

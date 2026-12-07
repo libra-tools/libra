@@ -271,3 +271,71 @@ fn mktree_z_preserves_non_utf8_paths_and_all_entry_modes_matching_git() {
         "mktree with C-quoted octal non-UTF-8 path must match Git"
     );
 }
+
+/// PLM-01 AC1 / GAW-03 AC4 / TC-0142 (`t5004-archive-corner-cases.sh#11`):
+/// `write-tree --prefix=00/` + `mktree` building a 256-subtree × 256-file
+/// (= 65,536 files + 256 directories) tree and archiving it into a ZIP64 archive
+/// (`archive -o many.zip <tree>`), plus TC-0143 verification.
+#[test]
+fn plm01_gaw03_tc0142_mktree_write_tree_prefix_archive_many_zip() {
+    let dir = tempdir().expect("tc0142 tempdir");
+    let root = dir.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    // Stage 256 files under `00/00`..`00/ff` via `update-index --index-info`.
+    let empty_blob_out = run_libra_with_stdin(&["hash-object", "-w", "--stdin"], root, b"");
+    assert_cli_success(&empty_blob_out, "hash-object empty blob");
+    let empty_blob = String::from_utf8_lossy(&empty_blob_out.stdout)
+        .trim()
+        .to_string();
+
+    let mut index_info = String::new();
+    for i in 0u16..256 {
+        index_info.push_str(&format!("100644 {empty_blob}\t00/{i:02x}\n"));
+    }
+    let ui = run_libra_with_stdin(
+        &["update-index", "--index-info"],
+        root,
+        index_info.as_bytes(),
+    );
+    assert_cli_success(&ui, "update-index --index-info 256 entries");
+
+    // Extract the `00/` subtree OID via `write-tree --prefix=00/`.
+    let wt = run_libra_command(&["write-tree", "--prefix=00/"], root);
+    assert_cli_success(&wt, "write-tree --prefix=00/");
+    let subtree_oid = String::from_utf8_lossy(&wt.stdout).trim().to_string();
+
+    // Replicate the 256-entry subtree 256 times (00..ff) via `libra mktree` -> 65,536 files + 256 dirs.
+    let mut mktree_in = String::new();
+    for i in 0u16..256 {
+        mktree_in.push_str(&format!("040000 tree {subtree_oid}\t{i:02x}\n"));
+    }
+    let mt = run_libra_with_stdin(&["mktree"], root, mktree_in.as_bytes());
+    assert_cli_success(&mt, "mktree 256 subtrees");
+    let big_tree_oid = String::from_utf8_lossy(&mt.stdout).trim().to_string();
+
+    // Archive the 65,536-file tree into `many.zip` (ZIP64 entry count > 65535!).
+    let zip_path = root.join("many.zip");
+    let arch = run_libra_command(
+        &[
+            "archive",
+            "--format=zip",
+            "-o",
+            zip_path.to_str().unwrap(),
+            &big_tree_oid,
+        ],
+        root,
+    );
+    assert_cli_success(&arch, "archive -o many.zip <65536-file tree>");
+    assert!(zip_path.is_file(), "many.zip must be created");
+
+    // Verify the resulting ZIP archive contains all 65,536 files + 256 directory entries (65,792 total).
+    let file = fs::File::open(&zip_path).expect("open many.zip");
+    let reader = zip::ZipArchive::new(file).expect("parse many.zip as valid ZIP64");
+    assert_eq!(
+        reader.len(),
+        65_536 + 256,
+        "many.zip must contain 65536 files + 256 directories"
+    );
+}

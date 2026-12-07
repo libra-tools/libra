@@ -10538,10 +10538,10 @@ async fn commit_date_approxidate() {
         "AC3 author date"
     );
 
-    // AC4 & AC5: bogus date `seventeen` and unsupported `last friday` fail with LBR-CLI-002 + SNAP-EQ.
+    // AC4: bogus dates `seventeen` and `last funday` fail with LBR-CLI-002 + SNAP-EQ.
     for (label, bad_date) in [
         ("AC4 seventeen", "seventeen"),
-        ("AC5 last friday", "last friday"),
+        ("AC4 last funday", "last funday"),
     ] {
         #[cfg(feature = "storage-sqlite")]
         let snap_pre = cs_capture_snap_if_sqlite(root).await;
@@ -10571,6 +10571,23 @@ async fn commit_date_approxidate() {
         )
         .await;
     }
+
+    // CSN-07 (`DEFER-CS-06`): `last friday` is now accepted by `commit --date`.
+    let last_fri = run_libra_command_with_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--amend",
+            "--no-edit",
+            "--date",
+            "last friday",
+        ],
+        root,
+        &[("TZ", "UTC")],
+    );
+    assert_cli_success(&last_fri, "CSN-07 last friday");
+    let (_, tz_fri) = extract_sig_ts_and_offset(root, "author ");
+    assert_eq!(tz_fri, "+0000");
 }
 
 #[tokio::test]
@@ -14207,4 +14224,368 @@ fn commit_summary_ignores_rewrites_t7524() {
         commit_summary, stat_plain_summary,
         "commit summary must match plain diff --cached --stat (ignoring rewrites):\n{commit_stdout}"
     );
+}
+
+/// CSN-07 (#769 / `DEFER-CS-06`, `TC-2288`, `t/t3400-rebase.sh#29`):
+/// verifies `@<unix> <+HHMM>` across `--date`/`GIT_AUTHOR_DATE`/`GIT_COMMITTER_DATE`
+/// plus rebase preservation, bare `@<unix>` local offset resolution, remaining
+/// `DEFER-CS-06` approxidate forms, invalid `@` rejection (`LBR-CLI-002`, exit 129),
+/// and `config --type=expiry-date` isolation.
+#[test]
+fn commit_date_raw_at_timestamp_and_defer_cs06_approxidate() {
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    fs::write(root.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "commit base",
+    );
+
+    // Create a side branch to test `t3400-rebase.sh#29` (`TC-2288`) preservation.
+    assert_cli_success(
+        &run_libra_command(&["branch", "topic"], root),
+        "create topic",
+    );
+    fs::write(root.join("main.txt"), "main\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "main.txt"], root), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "main move"], root),
+        "commit main move",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "topic"], root),
+        "switch topic",
+    );
+    fs::write(root.join("old.txt"), "old\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "old.txt"], root), "add old");
+    let old_one = run_libra_command_with_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--date=@12345 +0400",
+            "-m",
+            "Old one",
+        ],
+        root,
+        &[("TZ", "UTC")],
+    );
+    assert_cli_success(&old_one, "TC-2288 commit --date=@12345 +0400");
+    assert_eq!(
+        extract_sig_ts_and_offset(root, "author "),
+        ("12345".to_string(), "+0400".to_string()),
+        "TC-2288 author date must be exact 12345 +0400"
+    );
+
+    // Rebase `topic` onto `main` and confirm author timestamp/offset `12345 +0400` survives.
+    let rebase = run_libra_command(&["rebase", "main"], root);
+    assert_cli_success(&rebase, "TC-2288 rebase onto main");
+    assert_eq!(
+        extract_sig_ts_and_offset(root, "author "),
+        ("12345".to_string(), "+0400".to_string()),
+        "TC-2288 rebased commit must preserve 12345 +0400"
+    );
+
+    // `GIT_AUTHOR_DATE` and `GIT_COMMITTER_DATE` with `@12345 +0400`.
+    let env_at = run_libra_command_with_env(
+        &["commit", "--no-verify", "--allow-empty", "-m", "env at"],
+        root,
+        &[
+            ("TZ", "UTC"),
+            ("GIT_AUTHOR_DATE", "@12345 +0400"),
+            ("GIT_COMMITTER_DATE", "@54321 -0230"),
+        ],
+    );
+    assert_cli_success(&env_at, "GIT_*_DATE @<unix> <tz>");
+    assert_eq!(
+        extract_sig_ts_and_offset(root, "author "),
+        ("12345".to_string(), "+0400".to_string())
+    );
+    assert_eq!(
+        extract_sig_ts_and_offset(root, "committer "),
+        ("54321".to_string(), "-0230".to_string())
+    );
+
+    // Bare `@12345` resolves local timezone offset at that epoch.
+    let bare_sh = run_libra_command_with_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--allow-empty",
+            "--date=@12345",
+            "-m",
+            "bare shanghai",
+        ],
+        root,
+        &[("TZ", "Asia/Shanghai"), ("GIT_COMMITTER_DATE", "@12345")],
+    );
+    assert_cli_success(&bare_sh, "bare @12345 under Asia/Shanghai");
+    assert_eq!(
+        extract_sig_ts_and_offset(root, "author "),
+        ("12345".to_string(), "+0800".to_string())
+    );
+    assert_eq!(
+        extract_sig_ts_and_offset(root, "committer "),
+        ("12345".to_string(), "+0800".to_string())
+    );
+
+    // AC3: `DEFER-CS-06` approxidate forms (`Oct 12 1979 00:00:00` exact check + relative/keywords/weekdays).
+    let oct = run_libra_command_with_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--allow-empty",
+            "--date=Oct 12 1979 00:00:00",
+            "-m",
+            "oct",
+        ],
+        root,
+        &[("TZ", "UTC")],
+    );
+    assert_cli_success(&oct, "Oct 12 1979 00:00:00");
+    assert_eq!(
+        extract_sig_ts_and_offset(root, "author "),
+        ("308534400".to_string(), "+0000".to_string())
+    );
+
+    for expr in [
+        "2.weeks.ago",
+        "2 weeks ago",
+        "yesterday",
+        "today",
+        "now",
+        "noon",
+        "midnight",
+        "last friday",
+        "friday",
+        "12 Oct 1979",
+    ] {
+        let out = run_libra_command_with_env(
+            &[
+                "commit",
+                "--no-verify",
+                "--allow-empty",
+                "--date",
+                expr,
+                "-m",
+                expr,
+            ],
+            root,
+            &[("TZ", "UTC")],
+        );
+        assert_cli_success(&out, &format!("approxidate --date='{expr}'"));
+        let (_, tz) = extract_sig_ts_and_offset(root, "author ");
+        assert_eq!(tz, "+0000", "expected UTC offset for {expr}");
+    }
+
+    // Malformed `@` dates must fail closed with LBR-CLI-002 (exit 129) and zero HEAD change.
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    for bad in ["@abc +0400", "@12345 +9999", "@", "@abc"] {
+        let out = run_libra_command_with_env(
+            &[
+                "commit",
+                "--no-verify",
+                "--allow-empty",
+                "--date",
+                bad,
+                "-m",
+                "bad",
+            ],
+            root,
+            &[("TZ", "UTC"), ("LIBRA_ERROR_JSON", "1")],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "malformed date {bad:?} must exit 129"
+        );
+        let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(
+            report.error_code, "LBR-CLI-002",
+            "malformed date {bad:?} must emit LBR-CLI-002, got:\n{stderr}"
+        );
+    }
+    let head_after =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_before, head_after, "invalid dates must not move HEAD");
+
+    // `config --type=expiry-date` must NOT be widened by `commit --date` forms.
+    assert_cli_success(
+        &run_libra_command(&["config", "gc.testExpiry", "last friday"], root),
+        "set gc.testExpiry",
+    );
+    let expiry_out = run_libra_command(
+        &["config", "--get", "--type=expiry-date", "gc.testExpiry"],
+        root,
+    );
+    assert!(
+        !expiry_out.status.success(),
+        "config --type=expiry-date must reject 'last friday'"
+    );
+}
+
+/// CSN-08 (#773 / `REL-CS-02`, `TC-0917`, `t/t7514-commit-patch.sh#3`):
+/// verifies `commit --dry-run -p`, `--short -p`, `--porcelain -p`, `--long -p`,
+/// and `--dry-run --interactive` invoke interactive staging/hunk editing,
+/// render preview status, skip hooks, leave live `.libra/index`/worktree/HEAD
+/// byte-for-byte unchanged, and leave no temporary index files in `.libra/`.
+#[cfg(unix)]
+#[test]
+fn commit_patch_and_interactive_dry_run_preview_tc0917() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    fs::write(root.join("file"), "a\nb\nc\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file"], root), "add file");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "initial"], root),
+        "initial commit",
+    );
+    fs::write(root.join("file"), "a\nB\nc\n").unwrap();
+
+    // Install a failing pre-commit hook to confirm dry-run interactive never invokes hooks.
+    let hooks_dir = root.join(".libra/hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let pre_commit = hooks_dir.join("pre-commit");
+    fs::write(&pre_commit, "#!/bin/sh\nexit 99\n").unwrap();
+    let mut perms = fs::metadata(&pre_commit).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&pre_commit, perms).unwrap();
+
+    let index_before = fs::read(root.join(".libra/index")).unwrap();
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+
+    // AC1 & AC2: `t7514#3` (`TC-0917`): `echo e | GIT_EDITOR=": >editor_was_started" libra commit --dry-run -p -m commit3 file`.
+    let tc0917 = run_libra_command_with_stdin_and_env(
+        &["commit", "--dry-run", "-p", "-m", "commit3", "file"],
+        root,
+        "e\n",
+        &[("GIT_EDITOR", ": >editor_was_started")],
+    );
+    assert_cli_success(&tc0917, "TC-0917 commit --dry-run -p edit hunk");
+    assert!(
+        root.join("editor_was_started").exists(),
+        "TC-0917: $GIT_EDITOR must have been started for hunk edit"
+    );
+    let tc0917_stdout = String::from_utf8_lossy(&tc0917.stdout);
+    assert!(
+        tc0917_stdout.contains("Changes to be committed:") && tc0917_stdout.contains("file"),
+        "TC-0917 dry-run status preview must include staged 'file':\n{tc0917_stdout}"
+    );
+    fs::remove_file(root.join("editor_was_started")).unwrap();
+
+    assert_eq!(
+        fs::read(root.join(".libra/index")).unwrap(),
+        index_before,
+        "AC2: live .libra/index must be byte-for-byte unchanged after --dry-run -p"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("file")).unwrap(),
+        "a\nB\nc\n",
+        "AC2: worktree file must be unchanged"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        head_before,
+        "AC2: HEAD must be unchanged"
+    );
+    let leftover_temp_files: Vec<String> = fs::read_dir(root.join(".libra"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".tmp") || name.contains("ADD_EDIT"))
+        .collect();
+    assert!(
+        leftover_temp_files.is_empty(),
+        "AC2: no leftover temporary index or patch file may remain in .libra/: {leftover_temp_files:?}"
+    );
+
+    // AC1 negative: rejecting hunk (`n`) means nothing would be committed -> non-zero exit + live state unchanged.
+    let dry_none = run_libra_command_with_stdin(
+        &["commit", "--dry-run", "-p", "-m", "commit3", "file"],
+        root,
+        "n\n",
+    );
+    assert!(
+        !dry_none.status.success(),
+        "dry-run -p with no selected hunks must exit non-zero"
+    );
+    assert_eq!(fs::read(root.join(".libra/index")).unwrap(), index_before);
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        head_before
+    );
+
+    // AC2: `--short -p`, `--porcelain -p`, and `--long -p` preview selected hunks without mutating index/HEAD.
+    for flag in ["--short", "--porcelain", "--long"] {
+        let out = run_libra_command_with_stdin(
+            &["commit", flag, "-p", "-m", "preview", "file"],
+            root,
+            "y\n",
+        );
+        assert_cli_success(&out, &format!("commit {flag} -p"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if flag == "--long" {
+            assert!(
+                stdout.contains("Changes to be committed:") && stdout.contains("file"),
+                "{flag} -p preview missing staged file:\n{stdout}"
+            );
+        } else {
+            assert!(
+                stdout.lines().any(|l| l == "M  file"),
+                "{flag} -p preview expected 'M  file':\n{stdout}"
+            );
+        }
+        assert_eq!(fs::read(root.join(".libra/index")).unwrap(), index_before);
+        assert_eq!(
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+            head_before
+        );
+    }
+
+    // AC2: `--dry-run --interactive` stages via menu (`2`, `1`, empty, `7`) and previews without mutating live index/HEAD.
+    let interactive_dry = run_libra_command_with_stdin(
+        &[
+            "commit",
+            "--dry-run",
+            "--interactive",
+            "-m",
+            "preview",
+            "file",
+        ],
+        root,
+        "2\n1\n\n7\n",
+    );
+    assert_cli_success(&interactive_dry, "commit --dry-run --interactive");
+    let inter_stdout = String::from_utf8_lossy(&interactive_dry.stdout);
+    assert!(
+        inter_stdout.contains("Changes to be committed:") && inter_stdout.contains("file"),
+        "--dry-run --interactive preview missing staged file:\n{inter_stdout}"
+    );
+    assert_eq!(fs::read(root.join(".libra/index")).unwrap(), index_before);
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        head_before
+    );
+
+    // AC4: `--json` with `-p`/`--interactive` remains cleanly rejected (`LBR-CLI-002`).
+    for flag in ["-p", "--interactive"] {
+        let json_err = run_libra_command_with_env(
+            &["commit", "--json", "--dry-run", flag, "-m", "preview"],
+            root,
+            &[("LIBRA_ERROR_JSON", "1")],
+        );
+        assert!(!json_err.status.success(), "--json {flag} must fail");
+        let (_, report) = parse_cli_error_stderr(&json_err.stderr);
+        assert_eq!(report.error_code, "LBR-CLI-002");
+    }
 }

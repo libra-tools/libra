@@ -376,68 +376,920 @@ fn prepare_batch_notes_sync(
 
 enum StagedReplaceAction {
     Write {
-        file_path: PathBuf,
-        stage_path: PathBuf,
+        full_ref: String,
+        base: String,
+        oid_hex: String,
+        stage_file_name: String,
         prior_bytes: Option<Vec<u8>>,
     },
     Delete {
-        file_path: PathBuf,
+        full_ref: String,
+        base: String,
+        oid_hex: String,
         prior_bytes: Vec<u8>,
     },
 }
 
-fn validate_replace_dir_no_symlink(storage_dir: &Path) -> CliResult<PathBuf> {
-    let refs_dir = storage_dir.join("refs");
-    match std::fs::symlink_metadata(&refs_dir) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(CliError::io(format!(
-                "refusing to follow symlinked refs directory '{}'",
-                refs_dir.display()
-            )));
-        }
-        Ok(meta) if !meta.is_dir() => {
-            return Err(CliError::io(format!(
-                "refs path '{}' is not a directory",
-                refs_dir.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(CliError::io(format!(
-                "failed to inspect refs directory '{}': {err}",
-                refs_dir.display()
-            )));
-        }
-    }
+const MAX_REPLACE_INTENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REPLACE_LOOSE_REF_BYTES: usize = 4096;
 
-    let replace_dir = refs_dir.join("replace");
-    match std::fs::symlink_metadata(&replace_dir) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(CliError::io(format!(
-                "refusing to follow symlinked replace ref directory '{}'",
-                replace_dir.display()
-            )));
-        }
-        Ok(meta) if !meta.is_dir() => {
-            return Err(CliError::io(format!(
-                "replace ref path '{}' is not a directory",
-                replace_dir.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(CliError::io(format!(
-                "failed to inspect replace ref directory '{}': {err}",
-                replace_dir.display()
-            )));
-        }
-    }
-
-    Ok(replace_dir)
+/// Race-resistant pinned handle to `<storage_dir>/<sanitized_base>`.
+///
+/// On Unix, traverses every path component of `sanitized_base` strictly via
+/// `openat(dir_fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` so
+/// symlinked parent directories (`refs`, `refs/replace`, or custom
+/// `GIT_REPLACE_REF_BASE` segments) fail closed and subsequent leaf reads,
+/// atomic writes, staging, publication, unlinks, and listings never
+/// re-traverse pathnames. On non-Unix platforms without directory-FD pinning,
+/// [`PinnedReplaceDir::open`] fails closed with [`std::io::ErrorKind::Unsupported`].
+pub(crate) struct PinnedReplaceDir {
+    #[cfg(unix)]
+    dir_fd: std::os::fd::OwnedFd,
 }
 
+fn validate_single_leaf_name(leaf: &str, label: &str) -> std::io::Result<()> {
+    if leaf.is_empty()
+        || leaf == "."
+        || leaf == ".."
+        || leaf.contains('/')
+        || leaf.contains('\\')
+        || leaf.contains('\0')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid {label} leaf name '{leaf}'"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn clear_errno() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    unsafe {
+        *libc::__errno() = 0;
+    }
+}
+
+#[cfg(unix)]
+fn cstring_for_os(s: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(s.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        )
+    })
+}
+
+#[cfg(unix)]
+fn open_dir_fd_path(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let c_path = cstring_for_os(path.as_os_str())?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn open_subdir_no_follow(
+    parent_fd: std::os::fd::BorrowedFd<'_>,
+    segment: &str,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let c_seg = std::ffi::CString::new(segment).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory segment contains NUL byte",
+        )
+    })?;
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_seg.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to traverse symlinked or non-directory replace ref path segment '{segment}'"
+                ),
+            ));
+        }
+        return Err(err);
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn fsync_fd_best_effort(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    let rc = unsafe { libc::fsync(fd) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        // Some filesystems (e.g. certain FUSE/tmpfs/read-only mounts) return EINVAL for dir fsync.
+        if !matches!(err.raw_os_error(), Some(libc::EINVAL)) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+impl PinnedReplaceDir {
+    /// Open (and optionally create) `<storage_dir>/<base>` while verifying no
+    /// intermediate segment is a symlink. Returns `Ok(None)` when `create` is
+    /// `false` and an intermediate or leaf directory does not yet exist.
+    pub(crate) fn open(
+        storage_dir: &Path,
+        raw_base: &str,
+        create: bool,
+    ) -> std::io::Result<Option<Self>> {
+        let base = libra_core::internal::replace::sanitize_replace_ref_base(raw_base)
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsFd, AsRawFd};
+            let mut cur_fd = match open_dir_fd_path(storage_dir) {
+                Ok(fd) => fd,
+                Err(err) if !create && err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
+            for segment in base.split('/') {
+                validate_single_leaf_name(segment, "replace base segment")?;
+                match open_subdir_no_follow(cur_fd.as_fd(), segment) {
+                    Ok(next) => cur_fd = next,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        if !create {
+                            return Ok(None);
+                        }
+                        let c_seg = std::ffi::CString::new(segment).map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "directory segment contains NUL byte",
+                            )
+                        })?;
+                        let rc =
+                            unsafe { libc::mkdirat(cur_fd.as_raw_fd(), c_seg.as_ptr(), 0o777) };
+                        if rc < 0 {
+                            let mk_err = std::io::Error::last_os_error();
+                            if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                                return Err(mk_err);
+                            }
+                        } else {
+                            fsync_fd_best_effort(cur_fd.as_raw_fd())?;
+                        }
+                        cur_fd = open_subdir_no_follow(cur_fd.as_fd(), segment)?;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(Some(Self { dir_fd: cur_fd }))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = (storage_dir, base, create);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "race-resistant pinned replace-ref directory operations require Unix openat/O_NOFOLLOW support",
+            ))
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn unsupported_non_unix<T>() -> std::io::Result<T> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "race-resistant pinned replace-ref directory operations require Unix openat/O_NOFOLLOW support",
+        ))
+    }
+
+    pub(crate) fn read_leaf_bounded(
+        &self,
+        leaf: &str,
+        max_bytes: usize,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        validate_single_leaf_name(leaf, "replace ref")?;
+
+        #[cfg(unix)]
+        let file = {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let c_leaf = std::ffi::CString::new(leaf).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "leaf name contains NUL byte",
+                )
+            })?;
+            let fd = unsafe {
+                libc::openat(
+                    self.dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing to follow symlink replace ref '{leaf}'"),
+                    ));
+                }
+                return Err(err);
+            }
+            unsafe { std::fs::File::from_raw_fd(fd) }
+        };
+
+        #[cfg(not(unix))]
+        let file: std::fs::File = Self::unsupported_non_unix()?;
+
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("replace ref '{leaf}' is not a regular file"),
+            ));
+        }
+        if meta.len() > max_bytes as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("replace ref '{leaf}' exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take((max_bytes as u64) + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("replace ref '{leaf}' exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+        Ok(Some(bytes))
+    }
+
+    pub(crate) fn read_leaf_oid_for_reconcile(
+        &self,
+        leaf: &str,
+    ) -> std::io::Result<Option<String>> {
+        let Some(bytes) = self.read_leaf_bounded(leaf, MAX_REPLACE_LOOSE_REF_BYTES)? else {
+            return Ok(None);
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("replace ref '{leaf}' is not valid UTF-8: {err}"),
+            )
+        })?;
+        let oid = parse_repo_oid(text.trim()).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("replace ref '{leaf}' has invalid OID: {err}"),
+            )
+        })?;
+        Ok(Some(oid.to_string()))
+    }
+
+    pub(crate) fn create_stage_leaf(&self, stage_name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        validate_single_leaf_name(stage_name, "staged replace ref")?;
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let c_stage = std::ffi::CString::new(stage_name).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "stage name contains NUL byte",
+                )
+            })?;
+            let fd = unsafe {
+                libc::openat(
+                    self.dir_fd.as_raw_fd(),
+                    c_stage.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o666,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let res = file.write_all(bytes).and_then(|()| file.sync_all());
+            drop(file);
+            if let Err(err) = res {
+                unsafe {
+                    libc::unlinkat(self.dir_fd.as_raw_fd(), c_stage.as_ptr(), 0);
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = bytes;
+            Self::unsupported_non_unix()
+        }
+    }
+
+    pub(crate) fn publish_stage_leaf(
+        &self,
+        stage_name: &str,
+        target_leaf: &str,
+    ) -> std::io::Result<()> {
+        validate_single_leaf_name(stage_name, "staged replace ref")?;
+        validate_single_leaf_name(target_leaf, "replace ref")?;
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let c_stage = std::ffi::CString::new(stage_name).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "stage name contains NUL byte",
+                )
+            })?;
+            let c_leaf = std::ffi::CString::new(target_leaf).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "leaf name contains NUL byte",
+                )
+            })?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let st_rc = unsafe {
+                libc::fstatat(
+                    self.dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if st_rc == 0 {
+                let kind = st.st_mode & libc::S_IFMT;
+                if kind == libc::S_IFLNK {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing to replace symlink replace ref '{target_leaf}'"),
+                    ));
+                }
+                if kind != libc::S_IFREG {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("replace ref '{target_leaf}' is not a regular file"),
+                    ));
+                }
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+            }
+            let rn_rc = unsafe {
+                libc::renameat(
+                    self.dir_fd.as_raw_fd(),
+                    c_stage.as_ptr(),
+                    self.dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                )
+            };
+            if rn_rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            fsync_fd_best_effort(self.dir_fd.as_raw_fd())?;
+            Ok(())
+        }
+
+        #[cfg(not(unix))]
+        Self::unsupported_non_unix()
+    }
+
+    pub(crate) fn probe_writable(&self, probe_name: &str) -> std::io::Result<()> {
+        validate_single_leaf_name(probe_name, "replace ref probe")?;
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let c_probe = std::ffi::CString::new(probe_name).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "probe name contains NUL byte",
+                )
+            })?;
+            let fd = unsafe {
+                libc::openat(
+                    self.dir_fd.as_raw_fd(),
+                    c_probe.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            unsafe {
+                libc::close(fd);
+                libc::unlinkat(self.dir_fd.as_raw_fd(), c_probe.as_ptr(), 0);
+            }
+            Ok(())
+        }
+
+        #[cfg(not(unix))]
+        Self::unsupported_non_unix()
+    }
+
+    pub(crate) fn write_leaf_atomic(&self, leaf: &str, bytes: &[u8]) -> std::io::Result<()> {
+        validate_single_leaf_name(leaf, "replace ref")?;
+
+        #[cfg(unix)]
+        {
+            let pid = std::process::id();
+            let seq = REPLACE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".replace-tmp.{pid}.{seq}");
+            self.create_stage_leaf(&tmp_name, bytes)?;
+            if let Err(err) = self.publish_stage_leaf(&tmp_name, leaf) {
+                let _ = self.unlink_leaf(&tmp_name);
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = bytes;
+            Self::unsupported_non_unix()
+        }
+    }
+
+    pub(crate) fn unlink_leaf(&self, leaf: &str) -> std::io::Result<bool> {
+        validate_single_leaf_name(leaf, "replace ref")?;
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let c_leaf = std::ffi::CString::new(leaf).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "leaf name contains NUL byte",
+                )
+            })?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let st_rc = unsafe {
+                libc::fstatat(
+                    self.dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if st_rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(false);
+                }
+                return Err(err);
+            }
+            let kind = st.st_mode & libc::S_IFMT;
+            if kind != libc::S_IFREG {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to unlink non-regular replace ref '{leaf}'"),
+                ));
+            }
+            let rc = unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), c_leaf.as_ptr(), 0) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(false);
+                }
+                return Err(err);
+            }
+            fsync_fd_best_effort(self.dir_fd.as_raw_fd())?;
+            Ok(true)
+        }
+
+        #[cfg(not(unix))]
+        Self::unsupported_non_unix()
+    }
+
+    /// Snapshot all valid `<oid> -> <target_oid>` entries from this pinned
+    /// directory without re-traversing any pathnames.
+    pub(crate) fn list_oid_entries_bounded(&self) -> std::io::Result<Vec<(String, ObjectHash)>> {
+        let mut names: Vec<String> = Vec::new();
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let dup_fd = unsafe { libc::fcntl(self.dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let dirp = unsafe { libc::fdopendir(dup_fd) };
+            if dirp.is_null() {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    libc::close(dup_fd);
+                }
+                return Err(err);
+            }
+            struct DirGuard(*mut libc::DIR);
+            impl Drop for DirGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        libc::closedir(self.0);
+                    }
+                }
+            }
+            let _guard = DirGuard(dirp);
+            loop {
+                clear_errno();
+                let ent = unsafe { libc::readdir(dirp) };
+                if ent.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error().unwrap_or(0) != 0 {
+                        return Err(err);
+                    }
+                    break;
+                }
+                let name_cstr = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+                if let Ok(name) = name_cstr.to_str()
+                    && parse_repo_oid(name).is_ok()
+                {
+                    names.push(name.to_string());
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        return Self::unsupported_non_unix();
+
+        names.sort();
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(bytes) = self.read_leaf_bounded(&name, MAX_REPLACE_LOOSE_REF_BYTES)?
+                && let Ok(text) = std::str::from_utf8(&bytes)
+                && let Ok(dst) = parse_repo_oid(text.trim())
+            {
+                out.push((name, dst));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One pending replace-ref mirror entry recorded durably in
+/// `<storage_dir>/replace-ref-intent.json` BEFORE committing the ref DB
+/// transaction. Stores ONLY logical validated identifiers — NEVER raw
+/// filesystem paths — so recovery always derives target files strictly under
+/// the caller-provided `storage_dir/<sanitized_base>/<oid_hex>`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReplaceRefIntentEntry {
+    pub(crate) base: String,
+    pub(crate) oid_hex: String,
+    #[serde(default)]
+    pub(crate) stage_file_name: Option<String>,
+}
+
+/// Durable write-ahead intent journal stored beside `replace-ref.lock`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReplaceRefIntentJournal {
+    pub(crate) version: u32,
+    pub(crate) entries: Vec<ReplaceRefIntentEntry>,
+}
+
+fn validate_intent_entry(entry: &ReplaceRefIntentEntry) -> CliResult<(String, String)> {
+    let base =
+        libra_core::internal::replace::sanitize_replace_ref_base(&entry.base).map_err(|err| {
+            CliError::io(format!(
+                "invalid replace-ref intent base '{}': {err}",
+                entry.base
+            ))
+        })?;
+    validate_single_leaf_name(&entry.oid_hex, "replace-ref intent OID")
+        .map_err(|err| CliError::io(err.to_string()))?;
+    parse_repo_oid(&entry.oid_hex).map_err(|err| {
+        CliError::io(format!(
+            "invalid replace-ref intent OID '{}': {err}",
+            entry.oid_hex
+        ))
+    })?;
+    if let Some(stage_name) = &entry.stage_file_name {
+        validate_single_leaf_name(stage_name, "replace-ref intent stage file")
+            .map_err(|err| CliError::io(err.to_string()))?;
+        if !stage_name.starts_with(".update-ref-stage.") {
+            return Err(CliError::io(format!(
+                "refusing non-stage filename '{stage_name}' in replace-ref intent journal"
+            )));
+        }
+    }
+    let full_ref = format!("{base}/{}", entry.oid_hex);
+    Ok((base, full_ref))
+}
+
+/// Derive the durable intent journal path beside `lock_path`
+/// (`<parent>/replace-ref-intent.json`, completely outside `refs/`).
+pub(crate) fn replace_ref_intent_path(lock_path: &Path) -> PathBuf {
+    lock_path.with_file_name("replace-ref-intent.json")
+}
+
+/// Read a bounded regular file without following symlinks (`O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`).
+fn read_bounded_no_follow(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to follow symlink {label} '{}'", path.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+
+    let file = match open_opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label} '{}' is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{label} '{}' exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64) + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{label} '{}' exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+pub(crate) fn write_replace_ref_intent(
+    intent_path: &Path,
+    entries: &[ReplaceRefIntentEntry],
+) -> CliResult<()> {
+    for entry in entries {
+        validate_intent_entry(entry)?;
+    }
+    let journal = ReplaceRefIntentJournal {
+        version: 1,
+        entries: entries.to_vec(),
+    };
+    let bytes = serde_json::to_vec(&journal).map_err(|err| {
+        CliError::io(format!(
+            "failed to serialize replace-ref intent journal '{}': {err}",
+            intent_path.display()
+        ))
+    })?;
+    if bytes.len() > MAX_REPLACE_INTENT_BYTES {
+        return Err(CliError::io(format!(
+            "replace-ref intent journal size {} exceeds maximum of {MAX_REPLACE_INTENT_BYTES} bytes",
+            bytes.len()
+        )));
+    }
+    libra_core::utils::atomic_write::write_atomic(intent_path, &bytes, true).map_err(|err| {
+        CliError::io(format!(
+            "failed to persist replace-ref intent journal '{}': {err}",
+            intent_path.display()
+        ))
+    })
+}
+
+pub(crate) fn clear_replace_ref_intent(intent_path: &Path) -> CliResult<()> {
+    libra_core::utils::atomic_write::remove_durably(intent_path).map_err(|err| {
+        CliError::io(format!(
+            "failed to clear replace-ref intent journal '{}': {err}",
+            intent_path.display()
+        ))
+    })
+}
+
+/// Replay any pending `replace-ref-intent.json` left behind by a crashed
+/// process or failed compensation, converging every recorded loose replace-ref
+/// file (and removing any orphaned staged temp file) strictly under the
+/// caller-trusted `storage_dir/<sanitized_base>/` via [`PinnedReplaceDir`]
+/// before clearing the intent journal.
+///
+/// Callers MUST already hold [`ReplaceRefStoreLock`] for the corresponding lock
+/// file.
+pub(crate) async fn reconcile_replace_ref_intent_with_reader<F, Fut>(
+    storage_dir: &Path,
+    intent_path: &Path,
+    mut read_db_ref: F,
+) -> CliResult<bool>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = CliResult<Option<String>>>,
+{
+    let Some(raw) =
+        read_bounded_no_follow(intent_path, MAX_REPLACE_INTENT_BYTES, "replace-ref intent")
+            .map_err(|err| {
+                CliError::io(format!(
+                    "failed to read replace-ref intent journal '{}': {err}",
+                    intent_path.display()
+                ))
+            })?
+    else {
+        return Ok(false);
+    };
+    let journal: ReplaceRefIntentJournal = serde_json::from_slice(&raw).map_err(|err| {
+        CliError::io(format!(
+            "corrupt replace-ref intent journal '{}': {err}",
+            intent_path.display()
+        ))
+    })?;
+    if journal.version != 1 {
+        return Err(CliError::io(format!(
+            "unsupported replace-ref intent journal version {} in '{}'",
+            journal.version,
+            intent_path.display()
+        )));
+    }
+
+    for entry in &journal.entries {
+        let (base, full_ref) = validate_intent_entry(entry)?;
+        let db_target = read_db_ref(full_ref).await?;
+        let need_create = db_target.is_some();
+        let maybe_dir = PinnedReplaceDir::open(storage_dir, &base, need_create).map_err(|err| {
+            CliError::io(format!(
+                "failed to open replace ref base '{base}' under '{}': {err}",
+                storage_dir.display()
+            ))
+        })?;
+        if let Some(pinned) = maybe_dir {
+            if let Some(stage_name) = &entry.stage_file_name {
+                pinned.unlink_leaf(stage_name).map_err(|err| {
+                    CliError::io(format!(
+                        "failed to clean orphaned staged replace ref '{stage_name}': {err}"
+                    ))
+                })?;
+            }
+            match db_target {
+                Some(db_oid) => {
+                    let payload = format!("{db_oid}\n");
+                    pinned
+                        .write_leaf_atomic(&entry.oid_hex, payload.as_bytes())
+                        .map_err(|err| {
+                            CliError::io(format!(
+                                "failed to reconcile loose replace ref '{base}/{}': {err}",
+                                entry.oid_hex
+                            ))
+                        })?;
+                }
+                None => {
+                    pinned.unlink_leaf(&entry.oid_hex).map_err(|err| {
+                        CliError::io(format!(
+                            "failed to remove stale loose replace ref '{base}/{}': {err}",
+                            entry.oid_hex
+                        ))
+                    })?;
+                }
+            }
+        }
+    }
+
+    clear_replace_ref_intent(intent_path)?;
+    Ok(true)
+}
+
+/// Production wrapper around [`reconcile_replace_ref_intent_with_reader`] reading
+/// authoritative ref targets from the active SQLite/Redb `GitStore`.
+pub(crate) async fn reconcile_replace_ref_intent(
+    storage_dir: &Path,
+    intent_path: &Path,
+) -> CliResult<bool> {
+    reconcile_replace_ref_intent_with_reader(storage_dir, intent_path, |full_ref| async move {
+        read_generic_ref_in_store(&full_ref).await
+    })
+    .await
+}
+
+#[cfg(test)]
+fn validate_replace_base_dir_no_symlink(
+    storage_dir: &Path,
+    sanitized_base: &str,
+) -> CliResult<PathBuf> {
+    let mut current = storage_dir.to_path_buf();
+    for (idx, segment) in sanitized_base.split('/').enumerate() {
+        current.push(segment);
+        let label = if idx == 0 && segment == "refs" {
+            "refs directory"
+        } else {
+            "replace ref directory"
+        };
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(CliError::io(format!(
+                    "refusing to follow symlinked {label} '{}'",
+                    current.display()
+                )));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(CliError::io(format!(
+                    "replace ref path '{}' is not a directory",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(CliError::io(format!(
+                    "failed to inspect {label} '{}': {err}",
+                    current.display()
+                )));
+            }
+        }
+    }
+    Ok(current)
+}
+
+#[cfg(test)]
+fn validate_replace_dir_no_symlink(storage_dir: &Path) -> CliResult<()> {
+    validate_replace_base_dir_no_symlink(storage_dir, REPLACE_PREFIX.trim_end_matches('/'))
+        .map(|_| ())
+}
+
+fn active_replace_bases_for_update_ref() -> Vec<String> {
+    let mut bases = vec![REPLACE_PREFIX.trim_end_matches('/').to_string()];
+    if let Ok(custom) = libra_core::internal::replace::resolve_replace_ref_base()
+        && custom.starts_with("refs/")
+        && !bases.iter().any(|existing| existing == &custom)
+    {
+        bases.push(custom);
+    }
+    bases
+}
+
+#[cfg(test)]
 fn validate_replace_file_no_symlink(file_path: &Path) -> CliResult<()> {
     match std::fs::symlink_metadata(file_path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(CliError::io(format!(
@@ -457,36 +1309,143 @@ fn validate_replace_file_no_symlink(file_path: &Path) -> CliResult<()> {
     }
 }
 
-/// Pre-staged `.libra/refs/replace/<oid>` filesystem updates prepared BEFORE
+static REPLACE_REF_IN_PROCESS_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
+
+/// Cross-process and in-process exclusive lock serializing replace-ref
+/// mutations across the ref DB and loose `.libra/<replace-base>/*` files.
+///
+/// Field declaration order is intentional: `file` drops (unlocking the OS
+/// exclusive lock) strictly before `_in_process` is released. The lock file is
+/// intentionally kept on disk so competing processes always synchronize on the
+/// exact same inode rather than racing across unlinked paths.
+pub(crate) struct ReplaceRefStoreLock {
+    file: std::fs::File,
+    _in_process: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for ReplaceRefStoreLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+impl ReplaceRefStoreLock {
+    pub(crate) async fn acquire(lock_path: PathBuf) -> CliResult<Self> {
+        let in_process = REPLACE_REF_IN_PROCESS_LOCK.clone().lock_owned().await;
+        let path_for_err = lock_path.clone();
+        let file = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+            if let Some(parent) = lock_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            #[cfg(not(unix))]
+            {
+                match std::fs::symlink_metadata(&lock_path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to follow symlink replace-ref lock '{}'",
+                                lock_path.display()
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            let file = opts.open(&lock_path)?;
+            if !file.metadata()?.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "replace-ref lock '{}' is not a regular file",
+                        lock_path.display()
+                    ),
+                ));
+            }
+            file.lock()?;
+            Ok(file)
+        })
+        .await
+        .map_err(|err| {
+            CliError::io(format!(
+                "failed to join replace-ref lock task for '{}': {err}",
+                path_for_err.display()
+            ))
+        })?
+        .map_err(|err| {
+            CliError::io(format!(
+                "failed to acquire replace-ref lock '{}': {err}",
+                path_for_err.display()
+            ))
+        })?;
+        Ok(Self {
+            file,
+            _in_process: in_process,
+        })
+    }
+}
+
+/// Structured outcome of a failed [`PreStagedReplaceBatch::finalize`] call so
+/// callers reconcile the ref DB to the actual loose-ref disk state instead of
+/// blindly rolling back refs whose loose-file restore failed.
+struct FinalizeReplaceFailure {
+    error: CliError,
+    /// Replace refs whose loose-file restore failed, mapped to the actual
+    /// verified on-disk OID (`Some(oid)` or `None` if absent).
+    stuck_loose_refs: HashMap<String, Option<String>>,
+    /// Replace refs whose loose-file restore failed AND whose on-disk state
+    /// could not be verified cleanly (forcing durable intent preservation).
+    unverified_loose_refs: Vec<String>,
+}
+
+/// Pre-staged `.libra/<replace-base>/<oid>` filesystem updates prepared BEFORE
 /// committing the database ref transaction.
 ///
-/// - Any symlinked `refs` / `refs/replace` / `<oid>` component, unwritable
-///   directory, or I/O failure is detected BEFORE any DB mutation occurs.
-/// - If the DB transaction rejects or fails, `Drop` deletes all staged temp
-///   files (and removes a newly created empty `refs/replace` directory).
-/// - After DB commit, `finalize` re-verifies no symlink was introduced and
-///   performs atomic same-directory `rename` / `remove_file`; if an extreme OS
-///   race causes an error, already-applied files are restored to their
-///   snapshots and the caller runs a CAS-guarded compensating DB rollback.
+/// - Holds [`ReplaceRefStoreLock`] across recovery, preparation, DB commit,
+///   loose-file publication, and any rollback so concurrent `update-ref` and
+///   `replace` invocations never interleave DB writes and loose-file mutations.
+/// - Reconciles any leftover `<storage_dir>/replace-ref-intent.json` from a
+///   crashed prior run against the authoritative ref DB before staging.
+/// - Persists a durable `replace-ref-intent.json` before DB commit so a crash
+///   between DB commit and loose-file publication automatically converges on
+///   recovery.
+/// - On `finalize` failure, tracks every loose-file restore outcome and reports
+///   any stuck or unverified loose refs so compensating DB rollback never
+///   diverges from disk.
 struct PreStagedReplaceBatch {
-    storage_dir: Option<PathBuf>,
-    replace_dir: Option<PathBuf>,
-    created_replace_dir: bool,
+    pinned_dirs: HashMap<String, PinnedReplaceDir>,
+    intent_path: Option<PathBuf>,
+    preserve_intent_on_drop: bool,
     actions: Vec<StagedReplaceAction>,
     committed: bool,
+    _lock: Option<ReplaceRefStoreLock>,
 }
 
 impl PreStagedReplaceBatch {
-    fn prepare(commands: &[UpdateRefBatchCommand]) -> CliResult<Self> {
+    async fn prepare(commands: &[UpdateRefBatchCommand]) -> CliResult<Self> {
         let mut batch = Self {
-            storage_dir: None,
-            replace_dir: None,
-            created_replace_dir: false,
+            pinned_dirs: HashMap::new(),
+            intent_path: None,
+            preserve_intent_on_drop: false,
             actions: Vec::new(),
             committed: false,
+            _lock: None,
         };
 
-        let mut replace_ops: Vec<(String, Option<String>)> = Vec::new();
+        let bases = active_replace_bases_for_update_ref();
+        let mut replace_ops: Vec<(String, String, String, Option<String>)> = Vec::new();
         for cmd in commands {
             if cmd.op.is_verify() || cmd.op.is_symref() {
                 continue;
@@ -494,7 +1453,12 @@ impl PreStagedReplaceBatch {
             let UpdateRefBatchTarget::Generic { name } = &cmd.target else {
                 continue;
             };
-            let Some(suffix) = name.strip_prefix(REPLACE_PREFIX) else {
+            let matched = bases.iter().find_map(|base| {
+                let prefix = format!("{base}/");
+                name.strip_prefix(&prefix)
+                    .map(|suffix| (base.clone(), suffix))
+            });
+            let Some((base, suffix)) = matched else {
                 continue;
             };
             if suffix.is_empty() || suffix.contains('/') || parse_repo_oid(suffix).is_err() {
@@ -507,10 +1471,20 @@ impl PreStagedReplaceBatch {
                 UpdateRefBatchOp::Delete { .. } => None,
                 _ => continue,
             };
-            replace_ops.push((suffix.to_string(), new_oid_opt));
+            replace_ops.push((name.clone(), base, suffix.to_string(), new_oid_opt));
         }
 
         if replace_ops.is_empty() {
+            // Even for non-replace update-ref calls, heal any pending crashed
+            // replace-ref intent journal if one is present on disk.
+            if let Ok(storage_dir) = crate::internal::worktree_scope::request_storage_dir() {
+                let lock_path = storage_dir.join("replace-ref.lock");
+                let intent_path = replace_ref_intent_path(&lock_path);
+                if std::fs::symlink_metadata(&intent_path).is_ok() {
+                    let _lock = ReplaceRefStoreLock::acquire(lock_path).await?;
+                    reconcile_replace_ref_intent(&storage_dir, &intent_path).await?;
+                }
+            }
             return Ok(batch);
         }
 
@@ -518,185 +1492,275 @@ impl PreStagedReplaceBatch {
             crate::internal::worktree_scope::request_storage_dir().map_err(|err| {
                 CliError::io(format!("failed to locate repository storage dir: {err}"))
             })?;
-        let replace_dir = validate_replace_dir_no_symlink(&storage_dir)?;
-        let dir_existed = std::fs::symlink_metadata(&replace_dir).is_ok();
-        batch.storage_dir = Some(storage_dir.clone());
-        batch.replace_dir = Some(replace_dir.clone());
+        let lock_path = storage_dir.join("replace-ref.lock");
+        let intent_path = replace_ref_intent_path(&lock_path);
+        batch._lock = Some(ReplaceRefStoreLock::acquire(lock_path).await?);
+        // Recover any prior crashed replace/update-ref operation before staging.
+        reconcile_replace_ref_intent(&storage_dir, &intent_path).await?;
 
-        let mut dir_writability_probed = false;
+        let mut probed_bases: std::collections::HashSet<String> = std::collections::HashSet::new();
         let pid = std::process::id();
 
-        for (suffix, new_oid_opt) in replace_ops {
-            let file_path = replace_dir.join(&suffix);
-            validate_replace_file_no_symlink(&file_path)?;
-            match new_oid_opt {
-                Some(new_oid) => {
-                    if std::fs::symlink_metadata(&replace_dir).is_err() {
-                        let refs_dir = storage_dir.join("refs");
-                        if std::fs::symlink_metadata(&refs_dir).is_err() {
-                            std::fs::create_dir(&refs_dir).map_err(|err| {
-                                CliError::io(format!(
-                                    "failed to create refs directory '{}': {err}",
-                                    refs_dir.display()
-                                ))
-                            })?;
-                        }
-                        validate_replace_dir_no_symlink(&storage_dir)?;
-                        std::fs::create_dir(&replace_dir).map_err(|err| {
-                            CliError::io(format!(
-                                "failed to create replace ref directory '{}': {err}",
-                                replace_dir.display()
-                            ))
-                        })?;
-                        if !dir_existed {
-                            batch.created_replace_dir = true;
-                        }
+        for (full_ref, base, suffix, new_oid_opt) in replace_ops {
+            let need_create = new_oid_opt.is_some();
+            if !batch.pinned_dirs.contains_key(&base) {
+                match PinnedReplaceDir::open(&storage_dir, &base, need_create) {
+                    Ok(Some(pinned)) => {
+                        batch.pinned_dirs.insert(base.clone(), pinned);
                     }
-                    let prior_bytes = match std::fs::read(&file_path) {
-                        Ok(bytes) => Some(bytes),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(err) => {
-                            return Err(CliError::io(format!(
-                                "failed to inspect existing replace ref '{}': {err}",
-                                file_path.display()
-                            )));
-                        }
-                    };
-                    let seq = REPLACE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let stage_path =
-                        replace_dir.join(format!(".update-ref-stage.{pid}.{seq}.{suffix}"));
-                    let mut file = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&stage_path)
-                        .map_err(|err| {
-                            CliError::io(format!(
-                                "failed to stage replace ref '{}': {err}",
-                                file_path.display()
-                            ))
-                        })?;
-                    let payload = format!("{new_oid}\n");
-                    if let Err(err) = file
-                        .write_all(payload.as_bytes())
-                        .and_then(|()| file.sync_all())
-                    {
-                        let _ = std::fs::remove_file(&stage_path);
+                    Ok(None) => {
+                        // Delete requested and base directory does not exist: no loose file to remove.
+                        continue;
+                    }
+                    Err(err) => {
                         return Err(CliError::io(format!(
-                            "failed to write staged replace ref '{}': {err}",
-                            file_path.display()
+                            "failed to open replace ref directory '{base}': {err}"
                         )));
                     }
-                    drop(file);
-                    dir_writability_probed = true;
+                }
+            }
+            let Some(pinned) = batch.pinned_dirs.get(&base) else {
+                continue;
+            };
+            match new_oid_opt {
+                Some(new_oid) => {
+                    let prior_bytes = pinned
+                        .read_leaf_bounded(&suffix, MAX_REPLACE_LOOSE_REF_BYTES)
+                        .map_err(|err| {
+                            CliError::io(format!(
+                                "failed to inspect existing replace ref '{full_ref}': {err}"
+                            ))
+                        })?;
+                    let seq = REPLACE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let stage_file_name = format!(".update-ref-stage.{pid}.{seq}.{suffix}");
+                    let payload = format!("{new_oid}\n");
+                    pinned
+                        .create_stage_leaf(&stage_file_name, payload.as_bytes())
+                        .map_err(|err| {
+                            CliError::io(format!("failed to stage replace ref '{full_ref}': {err}"))
+                        })?;
+                    probed_bases.insert(base.clone());
                     batch.actions.push(StagedReplaceAction::Write {
-                        file_path,
-                        stage_path,
+                        full_ref,
+                        base,
+                        oid_hex: suffix,
+                        stage_file_name,
                         prior_bytes,
                     });
                 }
                 None => {
-                    let prior_bytes = match std::fs::read(&file_path) {
-                        Ok(bytes) => bytes,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(err) => {
-                            return Err(CliError::io(format!(
-                                "failed to inspect replace ref '{}' before delete: {err}",
-                                file_path.display()
-                            )));
-                        }
+                    let Some(prior_bytes) = pinned
+                        .read_leaf_bounded(&suffix, MAX_REPLACE_LOOSE_REF_BYTES)
+                        .map_err(|err| {
+                            CliError::io(format!(
+                                "failed to inspect replace ref '{full_ref}' before delete: {err}"
+                            ))
+                        })?
+                    else {
+                        continue;
                     };
-                    if !dir_writability_probed {
+                    if !probed_bases.contains(&base) {
                         let seq = REPLACE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-                        let probe_path = replace_dir.join(format!(".update-ref-probe.{pid}.{seq}"));
-                        std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&probe_path)
-                            .map_err(|err| {
-                                CliError::io(format!(
-                                    "replace ref directory '{}' is not writable: {err}",
-                                    replace_dir.display()
-                                ))
-                            })?;
-                        let _ = std::fs::remove_file(&probe_path);
-                        dir_writability_probed = true;
+                        let probe_name = format!(".update-ref-probe.{pid}.{seq}");
+                        pinned.probe_writable(&probe_name).map_err(|err| {
+                            CliError::io(format!(
+                                "replace ref directory '{base}' is not writable: {err}"
+                            ))
+                        })?;
+                        probed_bases.insert(base.clone());
                     }
                     batch.actions.push(StagedReplaceAction::Delete {
-                        file_path,
+                        full_ref,
+                        base,
+                        oid_hex: suffix,
                         prior_bytes,
                     });
                 }
             }
+        }
+
+        if !batch.actions.is_empty() {
+            let entries: Vec<ReplaceRefIntentEntry> = batch
+                .actions
+                .iter()
+                .map(|action| match action {
+                    StagedReplaceAction::Write {
+                        base,
+                        oid_hex,
+                        stage_file_name,
+                        ..
+                    } => ReplaceRefIntentEntry {
+                        base: base.clone(),
+                        oid_hex: oid_hex.clone(),
+                        stage_file_name: Some(stage_file_name.clone()),
+                    },
+                    StagedReplaceAction::Delete { base, oid_hex, .. } => ReplaceRefIntentEntry {
+                        base: base.clone(),
+                        oid_hex: oid_hex.clone(),
+                        stage_file_name: None,
+                    },
+                })
+                .collect();
+            write_replace_ref_intent(&intent_path, &entries)?;
+            batch.intent_path = Some(intent_path);
         }
 
         Ok(batch)
     }
 
-    fn finalize(&mut self) -> Result<(), CliError> {
-        if let Some(storage_dir) = &self.storage_dir {
-            validate_replace_dir_no_symlink(storage_dir)?;
-        }
-        for (applied_count, action) in self.actions.iter().enumerate() {
-            let res = match action {
-                StagedReplaceAction::Write {
-                    file_path,
-                    stage_path,
-                    ..
-                } => validate_replace_file_no_symlink(file_path).and_then(|()| {
-                    std::fs::rename(stage_path, file_path).map_err(|err| {
-                        CliError::io(format!(
-                            "failed to publish replace ref '{}': {err}",
-                            file_path.display()
-                        ))
-                    })
-                }),
-                StagedReplaceAction::Delete { file_path, .. } => {
-                    validate_replace_file_no_symlink(file_path).and_then(|()| {
-                        match std::fs::remove_file(file_path) {
-                            Ok(()) => Ok(()),
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                            Err(err) => Err(CliError::io(format!(
-                                "failed to remove replace ref '{}': {err}",
-                                file_path.display()
-                            ))),
-                        }
-                    })
+    fn finalize(&mut self) -> Result<(), Box<FinalizeReplaceFailure>> {
+        self.finalize_with_ops(|pinned_dirs, action| match action {
+            StagedReplaceAction::Write {
+                full_ref,
+                base,
+                oid_hex,
+                stage_file_name,
+                ..
+            } => match pinned_dirs.get(base) {
+                Some(pinned) => {
+                    pinned
+                        .publish_stage_leaf(stage_file_name, oid_hex)
+                        .map_err(|err| {
+                            CliError::io(format!(
+                                "failed to publish replace ref '{full_ref}': {err}"
+                            ))
+                        })
                 }
-            };
+                None => Err(CliError::io(format!(
+                    "missing pinned replace ref directory for '{base}'"
+                ))),
+            },
+            StagedReplaceAction::Delete {
+                full_ref,
+                base,
+                oid_hex,
+                ..
+            } => match pinned_dirs.get(base) {
+                Some(pinned) => pinned.unlink_leaf(oid_hex).map(|_| ()).map_err(|err| {
+                    CliError::io(format!("failed to remove replace ref '{full_ref}': {err}"))
+                }),
+                None => Err(CliError::io(format!(
+                    "missing pinned replace ref directory for '{base}'"
+                ))),
+            },
+        })
+    }
+
+    fn finalize_with_ops<F>(
+        &mut self,
+        mut apply_action: F,
+    ) -> Result<(), Box<FinalizeReplaceFailure>>
+    where
+        F: FnMut(&HashMap<String, PinnedReplaceDir>, &StagedReplaceAction) -> CliResult<()>,
+    {
+        for (applied_count, action) in self.actions.iter().enumerate() {
+            let res = apply_action(&self.pinned_dirs, action);
             if let Err(err) = res {
-                // Best-effort restore of every file already modified in this batch.
-                for prev in self.actions[..applied_count].iter().rev() {
-                    match prev {
+                // Restore every file modified in this batch — INCLUDING the
+                // failing action itself (`..=applied_count`), because a
+                // post-rename / post-unlink `fsync(dir_fd)` error can occur
+                // AFTER the leaf mutation already landed on disk. Track exact
+                // restore/verification outcomes so DB compensation reconciles
+                // to true on-disk loose-ref state and preserves intent unless
+                // every action's disk state is confirmed.
+                let mut stuck_loose_refs: HashMap<String, Option<String>> = HashMap::new();
+                let mut unverified_loose_refs: Vec<String> = Vec::new();
+                let mut restore_notes: Vec<String> = Vec::new();
+                for (idx, prev) in self.actions[..=applied_count].iter().enumerate().rev() {
+                    let (full_ref, base, oid_hex, expected_prior) = match prev {
                         StagedReplaceAction::Write {
-                            file_path,
+                            full_ref,
+                            base,
+                            oid_hex,
                             prior_bytes,
                             ..
-                        } => match prior_bytes {
-                            Some(bytes) => {
-                                let _ = crate::utils::atomic_write::write_atomic(
-                                    file_path, bytes, true,
-                                );
-                            }
-                            None => {
-                                let _ = std::fs::remove_file(file_path);
-                            }
-                        },
+                        } => (full_ref, base, oid_hex, prior_bytes.as_deref()),
                         StagedReplaceAction::Delete {
-                            file_path,
+                            full_ref,
+                            base,
+                            oid_hex,
                             prior_bytes,
-                        } => {
-                            let _ = crate::utils::atomic_write::write_atomic(
-                                file_path,
-                                prior_bytes,
-                                true,
-                            );
+                        } => (full_ref, base, oid_hex, Some(prior_bytes.as_slice())),
+                    };
+
+                    if idx == applied_count {
+                        // Fast check on the failing action: if the leaf is
+                        // confirmed still equal to its pre-mutation bytes, no
+                        // disk mutation occurred and no restore write is needed.
+                        let unchanged = self.pinned_dirs.get(base).is_some_and(|pinned| {
+                            matches!(
+                                pinned.read_leaf_bounded(oid_hex, MAX_REPLACE_LOOSE_REF_BYTES),
+                                Ok(ref current) if current.as_deref() == expected_prior
+                            )
+                        });
+                        if unchanged {
+                            continue;
+                        }
+                    }
+
+                    let restore_res = match self.pinned_dirs.get(base) {
+                        Some(pinned) => match expected_prior {
+                            Some(bytes) => pinned.write_leaf_atomic(oid_hex, bytes),
+                            None => pinned.unlink_leaf(oid_hex).map(|_| ()),
+                        },
+                        None => Err(std::io::Error::other(format!(
+                            "missing pinned replace ref directory for '{base}'"
+                        ))),
+                    };
+                    if let Err(restore_err) = restore_res {
+                        restore_notes.push(format!(
+                            "failed to restore loose replace ref '{full_ref}': {restore_err}"
+                        ));
+                        let inspect = match self.pinned_dirs.get(base) {
+                            Some(pinned) => pinned.read_leaf_oid_for_reconcile(oid_hex),
+                            None => Err(std::io::Error::other(format!(
+                                "missing pinned replace ref directory for '{base}'"
+                            ))),
+                        };
+                        match inspect {
+                            Ok(actual_oid) => {
+                                stuck_loose_refs.insert(full_ref.clone(), actual_oid);
+                            }
+                            Err(inspect_err) => {
+                                restore_notes.push(format!(
+                                    "failed to verify loose replace ref '{full_ref}': {inspect_err}"
+                                ));
+                                unverified_loose_refs.push(full_ref.clone());
+                            }
                         }
                     }
                 }
-                return Err(err);
+                let combined_err = if restore_notes.is_empty() {
+                    err
+                } else {
+                    CliError::io(format!("{err}; {}", restore_notes.join("; ")))
+                };
+                return Err(Box::new(FinalizeReplaceFailure {
+                    error: combined_err,
+                    stuck_loose_refs,
+                    unverified_loose_refs,
+                }));
             }
         }
         self.committed = true;
+        Ok(())
+    }
+
+    fn clear_intent_after_commit(&mut self) -> CliResult<()> {
+        if let Some(intent_path) = self.intent_path.take() {
+            clear_replace_ref_intent(&intent_path)?;
+        }
+        Ok(())
+    }
+
+    fn preserve_intent_for_recovery(&mut self) {
+        self.preserve_intent_on_drop = true;
+    }
+
+    fn clear_intent_after_confirmed_rollback(&mut self) -> CliResult<()> {
+        if let Some(intent_path) = self.intent_path.take() {
+            clear_replace_ref_intent(&intent_path)?;
+        }
         Ok(())
     }
 }
@@ -707,14 +1771,127 @@ impl Drop for PreStagedReplaceBatch {
             return;
         }
         for action in &self.actions {
-            if let StagedReplaceAction::Write { stage_path, .. } = action {
-                let _ = std::fs::remove_file(stage_path);
+            if let StagedReplaceAction::Write {
+                base,
+                stage_file_name,
+                ..
+            } = action
+                && let Some(pinned) = self.pinned_dirs.get(base)
+            {
+                let _ = pinned.unlink_leaf(stage_file_name);
             }
         }
-        if self.created_replace_dir
-            && let Some(dir) = &self.replace_dir
+        if !self.preserve_intent_on_drop
+            && let Some(intent_path) = &self.intent_path
         {
-            let _ = std::fs::remove_dir(dir);
+            let _ = clear_replace_ref_intent(intent_path);
+        }
+    }
+}
+
+pub(crate) async fn read_replace_ref_in_store(full_ref: &str) -> CliResult<Option<String>> {
+    if !full_ref.starts_with("refs/") {
+        return Ok(None);
+    }
+    read_generic_ref_in_store(full_ref).await
+}
+
+async fn read_generic_ref_in_store(full_ref: &str) -> CliResult<Option<String>> {
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        StorageBackendKind::Redb => {
+            let git_store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|error| {
+                    CliError::fatal(error.to_string())
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            git_store.get_generic_ref(full_ref).await.map_err(|error| {
+                CliError::io(format!(
+                    "failed to read replace ref '{full_ref}' from store: {error}"
+                ))
+            })
+        }
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::storage::GitStore;
+                let db = crate::internal::worktree_scope::request_db()
+                    .await
+                    .map_err(|error| {
+                        CliError::fatal(error.to_string())
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                let git_store = crate::storage::SqliteGitStore::from_connection(db, true);
+                git_store.get_generic_ref(full_ref).await.map_err(|error| {
+                    CliError::io(format!(
+                        "failed to read replace ref '{full_ref}' from store: {error}"
+                    ))
+                })
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                Err(
+                    CliError::fatal("sqlite storage backend is not compiled in".to_string())
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            }
+        }
+    }
+}
+
+/// Synchronize a `refs/<replace-base>/<oid>` entry into the repository ref
+/// database (SQLite or Redb) when mutated by `libra replace` so `update-ref`,
+/// `rev-parse`, `show-ref`, and `for-each-ref` observe the exact same state.
+///
+/// Callers must hold [`ReplaceRefStoreLock`] for the repository across both
+/// this DB sync and the companion loose-file write/unlink. In addition to lock
+/// serialization, this function reads the current DB state and enforces an
+/// explicit compare-and-swap (`UpdateRefExpected::MustNotExist` / `Exact`) on
+/// the DB transaction so any unguarded concurrent ref mutation fails closed
+/// before the loose file is touched.
+pub(crate) async fn sync_replace_ref_in_store(
+    full_ref: &str,
+    new_oid: Option<&str>,
+) -> CliResult<()> {
+    if !full_ref.starts_with("refs/") {
+        return Ok(());
+    }
+    let scope = WorktreeScope::for_request();
+    let hash_kind = git_internal::hash::get_hash_kind();
+    let current_db_oid = read_generic_ref_in_store(full_ref).await?;
+    let op = match (new_oid, current_db_oid) {
+        (Some(oid), Some(prev)) => UpdateRefBatchOp::Update {
+            new_oid: oid.to_string(),
+            expected: Some(UpdateRefExpected::Exact(prev)),
+        },
+        (Some(oid), None) => UpdateRefBatchOp::Update {
+            new_oid: oid.to_string(),
+            expected: Some(UpdateRefExpected::MustNotExist),
+        },
+        (None, Some(prev)) => UpdateRefBatchOp::Delete {
+            expected: Some(UpdateRefExpected::Exact(prev)),
+        },
+        (None, None) => return Ok(()),
+    };
+    let request = UpdateRefBatchRequest {
+        worktree_id: scope.worktree_id().map(str::to_string),
+        hash_kind,
+        reflog_meta: make_batch_log_meta("replace".to_string()),
+        commands: vec![UpdateRefBatchCommand {
+            target: UpdateRefBatchTarget::Generic {
+                name: full_ref.to_string(),
+            },
+            op,
+            no_deref: true,
+        }],
+        notes_sync: Vec::new(),
+    };
+    match apply_raw_batch_via_store(&request).await? {
+        UpdateRefBatchOutcome::Applied(_) => Ok(()),
+        UpdateRefBatchOutcome::Rejected { rejection, .. } => {
+            Err(map_tx_error(rejection_to_tx_error(rejection)))
         }
     }
 }
@@ -825,12 +2002,31 @@ async fn snapshot_no_deref_symrefs(
     Ok(prior)
 }
 
+#[cfg(test)]
 fn build_compensating_rollback_request(
     original: &UpdateRefBatchRequest,
     outcomes: &[UpdateRefCommandOutcome],
     pre_no_deref_symrefs: &std::collections::HashMap<usize, String>,
 ) -> CliResult<UpdateRefBatchRequest> {
+    build_compensating_rollback_request_with_loose_reconcile(
+        original,
+        outcomes,
+        pre_no_deref_symrefs,
+        &HashMap::new(),
+        &[],
+    )
+}
+
+fn build_compensating_rollback_request_with_loose_reconcile(
+    original: &UpdateRefBatchRequest,
+    outcomes: &[UpdateRefCommandOutcome],
+    pre_no_deref_symrefs: &std::collections::HashMap<usize, String>,
+    stuck_loose_refs: &HashMap<String, Option<String>>,
+    unverified_loose_refs: &[String],
+) -> CliResult<UpdateRefBatchRequest> {
     let mut rollback_cmds = Vec::new();
+    let mut reconciled_stuck_refs: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     for (idx, (cmd, outcome)) in original
         .commands
         .iter()
@@ -843,6 +2039,44 @@ fn build_compensating_rollback_request(
         }
         if outcome.old.is_none() && outcome.new.is_none() {
             continue;
+        }
+        if let UpdateRefBatchTarget::Generic { name } = &cmd.target {
+            if unverified_loose_refs.iter().any(|u| u == name) {
+                // On-disk state could not be verified: keep the committed DB
+                // value intact and preserve `replace-ref-intent.json` so
+                // recovery converges loose disk -> DB on next run.
+                continue;
+            }
+            if let Some(disk_oid) = stuck_loose_refs.get(name) {
+                // Only emit one reconciling command per stuck replace ref
+                // (from the final committed outcome.new -> actual disk_oid).
+                if !reconciled_stuck_refs.insert(name.clone()) {
+                    continue;
+                }
+                if disk_oid == &outcome.new {
+                    // DB already matches the stuck loose file on disk.
+                    continue;
+                }
+                let expected_direct = match &outcome.new {
+                    Some(new_oid) => Some(UpdateRefExpected::Exact(new_oid.clone())),
+                    None => Some(UpdateRefExpected::MustNotExist),
+                };
+                let op = match disk_oid {
+                    Some(oid) => UpdateRefBatchOp::Update {
+                        new_oid: oid.clone(),
+                        expected: expected_direct,
+                    },
+                    None => UpdateRefBatchOp::Delete {
+                        expected: expected_direct,
+                    },
+                };
+                rollback_cmds.push(UpdateRefBatchCommand {
+                    target: cmd.target.clone(),
+                    op,
+                    no_deref: cmd.no_deref,
+                });
+                continue;
+            }
         }
 
         let expected_sym = || match &outcome.new {
@@ -1089,6 +2323,54 @@ async fn apply_raw_batch_via_store(
     }
 }
 
+/// Production intent-preservation decision after `PreStagedReplaceBatch::finalize`
+/// fails and compensating DB rollback finishes.
+///
+/// Only clears `replace-ref-intent.json` when DB rollback succeeded AND every
+/// loose ref was durably restored (`stuck_loose_refs` and `unverified_loose_refs`
+/// are both empty). Otherwise preserves the durable intent journal on disk for
+/// automatic recovery.
+fn finalize_failure_reconcile_intent(
+    staged_replace: &mut PreStagedReplaceBatch,
+    finalize_err: FinalizeReplaceFailure,
+    rollback_result: Result<(), String>,
+) -> CliError {
+    let all_confirmed = rollback_result.is_ok()
+        && finalize_err.stuck_loose_refs.is_empty()
+        && finalize_err.unverified_loose_refs.is_empty();
+    if all_confirmed {
+        if let Err(clear_err) = staged_replace.clear_intent_after_confirmed_rollback() {
+            staged_replace.preserve_intent_for_recovery();
+            return CliError::io(format!("{}; {clear_err}", finalize_err.error));
+        }
+        return finalize_err.error;
+    }
+    staged_replace.preserve_intent_for_recovery();
+    let mut details = vec![finalize_err.error.to_string()];
+    if let Err(rb_detail) = rollback_result {
+        details.push(rb_detail);
+    }
+    if !finalize_err.stuck_loose_refs.is_empty() {
+        let mut stuck_keys: Vec<&str> = finalize_err
+            .stuck_loose_refs
+            .keys()
+            .map(String::as_str)
+            .collect();
+        stuck_keys.sort_unstable();
+        details.push(format!(
+            "undurable stuck loose replace ref(s) preserved in recovery intent: {}",
+            stuck_keys.join(", ")
+        ));
+    }
+    if !finalize_err.unverified_loose_refs.is_empty() {
+        details.push(format!(
+            "unverified loose replace ref(s) preserved in recovery intent: {}",
+            finalize_err.unverified_loose_refs.join(", ")
+        ));
+    }
+    CliError::io(details.join("; "))
+}
+
 /// Execute a batch atomically on either SQLite or Redb via [`GitStore`]:
 /// 1. Pre-read & validate any `refs/notes/*` targets into `notes_sync` so the
 ///    `notes` table updates inside the SAME atomic DB transaction as the refs.
@@ -1101,7 +2383,7 @@ async fn apply_batch_via_store(
     request: &UpdateRefBatchRequest,
 ) -> CliResult<Vec<UpdateRefCommandOutcome>> {
     let notes_sync = prepare_batch_notes_sync(&request.commands)?;
-    let mut staged_replace = PreStagedReplaceBatch::prepare(&request.commands)?;
+    let mut staged_replace = PreStagedReplaceBatch::prepare(&request.commands).await?;
     let pre_no_deref_symrefs = if staged_replace.actions.is_empty() {
         std::collections::HashMap::new()
     } else {
@@ -1113,11 +2395,13 @@ async fn apply_batch_via_store(
 
     match apply_raw_batch_via_store(&effective_request).await? {
         UpdateRefBatchOutcome::Applied(outcomes) => {
-            if let Err(err) = staged_replace.finalize() {
-                let rollback_result = match build_compensating_rollback_request(
+            if let Err(finalize_err) = staged_replace.finalize() {
+                let rollback_result = match build_compensating_rollback_request_with_loose_reconcile(
                     &effective_request,
                     &outcomes,
                     &pre_no_deref_symrefs,
+                    &finalize_err.stuck_loose_refs,
+                    &finalize_err.unverified_loose_refs,
                 ) {
                     Ok(rollback_req)
                         if rollback_req.commands.is_empty()
@@ -1137,10 +2421,17 @@ async fn apply_batch_via_store(
                         "failed to prepare compensating rollback: {build_err}"
                     )),
                 };
-                if let Err(rb_detail) = rollback_result {
-                    return Err(CliError::io(format!("{err}; {rb_detail}")));
-                }
-                return Err(err);
+                return Err(finalize_failure_reconcile_intent(
+                    &mut staged_replace,
+                    *finalize_err,
+                    rollback_result,
+                ));
+            }
+            if let Err(clear_err) = staged_replace.clear_intent_after_commit() {
+                // DB and all loose files are already converged; preserve the
+                // intent journal so the next run cleanly removes it.
+                staged_replace.preserve_intent_for_recovery();
+                return Err(clear_err);
             }
             Ok(outcomes)
         }
@@ -3346,5 +4637,563 @@ mod tests {
                 no_deref: true,
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn replace_ref_intent_reconciles_crash_states_and_cleans_orphaned_stage_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage_dir = dir.path().join(".libra");
+        let replace_dir = storage_dir.join("refs").join("replace");
+        std::fs::create_dir_all(&replace_dir).expect("mkdir refs/replace");
+        let lock_path = storage_dir.join("replace-ref.lock");
+        let intent_path = replace_ref_intent_path(&lock_path);
+
+        let obj_committed = "1111111111111111111111111111111111111111";
+        let target_committed = "2222222222222222222222222222222222222222";
+        let obj_aborted = "3333333333333333333333333333333333333333";
+        let stale_target = "4444444444444444444444444444444444444444";
+
+        let loose_committed = replace_dir.join(obj_committed);
+        let stage_orphan = replace_dir.join(format!(".update-ref-stage.99.0.{obj_committed}"));
+        std::fs::write(&stage_orphan, format!("{target_committed}\n")).expect("write stage");
+
+        // Simulate crash after DB commit for `obj_committed` (loose missing)
+        // and crash leaving stale loose file for `obj_aborted` (DB has None).
+        let loose_aborted = replace_dir.join(obj_aborted);
+        std::fs::write(&loose_aborted, format!("{stale_target}\n")).expect("write stale loose");
+
+        write_replace_ref_intent(
+            &intent_path,
+            &[
+                ReplaceRefIntentEntry {
+                    base: "refs/replace".to_string(),
+                    oid_hex: obj_committed.to_string(),
+                    stage_file_name: Some(format!(".update-ref-stage.99.0.{obj_committed}")),
+                },
+                ReplaceRefIntentEntry {
+                    base: "refs/replace".to_string(),
+                    oid_hex: obj_aborted.to_string(),
+                    stage_file_name: None,
+                },
+            ],
+        )
+        .expect("write intent");
+
+        let _lock = ReplaceRefStoreLock::acquire(lock_path)
+            .await
+            .expect("acquire lock");
+        let recovered = reconcile_replace_ref_intent_with_reader(
+            &storage_dir,
+            &intent_path,
+            |full_ref| async move {
+                if full_ref == format!("refs/replace/{obj_committed}") {
+                    Ok(Some(target_committed.to_string()))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .await
+        .expect("reconcile intent");
+        assert!(recovered, "recovery must report active intent replayed");
+        assert_eq!(
+            std::fs::read_to_string(&loose_committed)
+                .expect("loose committed created")
+                .trim(),
+            target_committed
+        );
+        assert!(
+            !stage_orphan.exists(),
+            "orphaned staged temp file must be removed during recovery"
+        );
+        assert!(
+            !loose_aborted.exists(),
+            "stale loose file absent from DB must be removed during recovery"
+        );
+        assert!(
+            !intent_path.exists(),
+            "intent journal must be cleared once every entry converges"
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_ref_intent_rejects_crafted_traversal_non_stage_and_oversized_journals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage_dir = dir.path().join(".libra");
+        let replace_dir = storage_dir.join("refs").join("replace");
+        std::fs::create_dir_all(&replace_dir).expect("mkdir refs/replace");
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "keep-me").expect("write victim");
+        let lock_path = storage_dir.join("replace-ref.lock");
+        let intent_path = replace_ref_intent_path(&lock_path);
+
+        // 1. Crafted journal with path-traversal base must fail closed and leave victim intact.
+        let bad_base_json = r#"{"version":1,"entries":[{"base":"../..","oid_hex":"1111111111111111111111111111111111111111"}]}"#;
+        std::fs::write(&intent_path, bad_base_json).expect("write bad base intent");
+        let err = reconcile_replace_ref_intent_with_reader(&storage_dir, &intent_path, |_| async {
+            Ok(None)
+        })
+        .await
+        .expect_err("traversal base must be rejected");
+        assert!(err.to_string().contains("invalid replace-ref intent base"));
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("victim intact"),
+            "keep-me"
+        );
+
+        // 2. Crafted journal with non-stage stage_file_name (or traversal) must fail closed.
+        let bad_stage_json = r#"{"version":1,"entries":[{"base":"refs/replace","oid_hex":"1111111111111111111111111111111111111111","stage_file_name":"../../../victim.txt"}]}"#;
+        std::fs::write(&intent_path, bad_stage_json).expect("write bad stage intent");
+        let err = reconcile_replace_ref_intent_with_reader(&storage_dir, &intent_path, |_| async {
+            Ok(None)
+        })
+        .await
+        .expect_err("traversal stage_file_name must be rejected");
+        assert!(
+            err.to_string()
+                .contains("invalid replace-ref intent stage file")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("victim intact"),
+            "keep-me"
+        );
+
+        let non_stage_json = r#"{"version":1,"entries":[{"base":"refs/replace","oid_hex":"1111111111111111111111111111111111111111","stage_file_name":"2222222222222222222222222222222222222222"}]}"#;
+        std::fs::write(&intent_path, non_stage_json).expect("write non-stage intent");
+        let err = reconcile_replace_ref_intent_with_reader(&storage_dir, &intent_path, |_| async {
+            Ok(None)
+        })
+        .await
+        .expect_err("non-stage filename must be rejected");
+        assert!(err.to_string().contains("refusing non-stage filename"));
+        let _ = std::fs::remove_file(&intent_path);
+
+        // 3. Writer enforces MAX_REPLACE_INTENT_BYTES before persisting.
+        let one_entry = ReplaceRefIntentEntry {
+            base: "refs/replace".to_string(),
+            oid_hex: "1111111111111111111111111111111111111111".to_string(),
+            stage_file_name: Some(
+                ".update-ref-stage.1.1.1111111111111111111111111111111111111111".to_string(),
+            ),
+        };
+        let oversized_count = (MAX_REPLACE_INTENT_BYTES / 120) + 1000;
+        let many = vec![one_entry; oversized_count];
+        let err = write_replace_ref_intent(&intent_path, &many)
+            .expect_err("oversized intent journal must fail closed before writing");
+        assert!(err.to_string().contains("exceeds maximum"));
+        assert!(
+            !intent_path.exists(),
+            "oversized intent must not be written"
+        );
+    }
+
+    #[test]
+    fn compensating_rollback_reconciles_stuck_loose_refs_and_skips_unverified_refs() {
+        let ref_restored = "refs/replace/1111111111111111111111111111111111111111".to_string();
+        let ref_stuck_new = "refs/replace/2222222222222222222222222222222222222222".to_string();
+        let ref_stuck_other = "refs/replace/3333333333333333333333333333333333333333".to_string();
+        let ref_unverified = "refs/replace/4444444444444444444444444444444444444444".to_string();
+
+        let oid_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let oid_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let oid_disk = "cccccccccccccccccccccccccccccccccccccccc".to_string();
+
+        let req = UpdateRefBatchRequest {
+            worktree_id: None,
+            hash_kind: git_internal::hash::HashKind::Sha1,
+            reflog_meta: make_batch_log_meta("test".to_string()),
+            commands: vec![
+                UpdateRefBatchCommand {
+                    target: UpdateRefBatchTarget::Generic {
+                        name: ref_restored.clone(),
+                    },
+                    op: UpdateRefBatchOp::Update {
+                        new_oid: oid_new.clone(),
+                        expected: Some(UpdateRefExpected::Exact(oid_old.clone())),
+                    },
+                    no_deref: true,
+                },
+                UpdateRefBatchCommand {
+                    target: UpdateRefBatchTarget::Generic {
+                        name: ref_stuck_new.clone(),
+                    },
+                    op: UpdateRefBatchOp::Update {
+                        new_oid: oid_new.clone(),
+                        expected: Some(UpdateRefExpected::Exact(oid_old.clone())),
+                    },
+                    no_deref: true,
+                },
+                UpdateRefBatchCommand {
+                    target: UpdateRefBatchTarget::Generic {
+                        name: ref_stuck_other.clone(),
+                    },
+                    op: UpdateRefBatchOp::Update {
+                        new_oid: oid_new.clone(),
+                        expected: Some(UpdateRefExpected::Exact(oid_old.clone())),
+                    },
+                    no_deref: true,
+                },
+                UpdateRefBatchCommand {
+                    target: UpdateRefBatchTarget::Generic {
+                        name: ref_unverified.clone(),
+                    },
+                    op: UpdateRefBatchOp::Update {
+                        new_oid: oid_new.clone(),
+                        expected: Some(UpdateRefExpected::Exact(oid_old.clone())),
+                    },
+                    no_deref: true,
+                },
+            ],
+            notes_sync: Vec::new(),
+        };
+        let outcomes = vec![
+            UpdateRefCommandOutcome {
+                old: Some(oid_old.clone()),
+                new: Some(oid_new.clone()),
+            },
+            UpdateRefCommandOutcome {
+                old: Some(oid_old.clone()),
+                new: Some(oid_new.clone()),
+            },
+            UpdateRefCommandOutcome {
+                old: Some(oid_old.clone()),
+                new: Some(oid_new.clone()),
+            },
+            UpdateRefCommandOutcome {
+                old: Some(oid_old.clone()),
+                new: Some(oid_new.clone()),
+            },
+        ];
+
+        let mut stuck = HashMap::new();
+        stuck.insert(ref_stuck_new.clone(), Some(oid_new.clone()));
+        stuck.insert(ref_stuck_other.clone(), Some(oid_disk.clone()));
+        let unverified = vec![ref_unverified.clone()];
+
+        let rb = build_compensating_rollback_request_with_loose_reconcile(
+            &req,
+            &outcomes,
+            &HashMap::new(),
+            &stuck,
+            &unverified,
+        )
+        .expect("build reconciling rollback");
+
+        // 1. `ref_unverified` must be skipped (preserved in intent for recovery).
+        // 2. `ref_stuck_new` already matches disk (`oid_new`) so DB stays at `oid_new`.
+        // 3. `ref_stuck_other` must reconcile DB from `oid_new` -> `oid_disk`.
+        // 4. `ref_restored` (cleanly restored on disk) rolls back `oid_new` -> `oid_old`.
+        assert_eq!(rb.commands.len(), 2);
+        assert_eq!(
+            rb.commands[0],
+            UpdateRefBatchCommand {
+                target: UpdateRefBatchTarget::Generic {
+                    name: ref_stuck_other,
+                },
+                op: UpdateRefBatchOp::Update {
+                    new_oid: oid_disk,
+                    expected: Some(UpdateRefExpected::Exact(oid_new.clone())),
+                },
+                no_deref: true,
+            }
+        );
+        assert_eq!(
+            rb.commands[1],
+            UpdateRefBatchCommand {
+                target: UpdateRefBatchTarget::Generic { name: ref_restored },
+                op: UpdateRefBatchOp::Update {
+                    new_oid: oid_old,
+                    expected: Some(UpdateRefExpected::Exact(oid_new)),
+                },
+                no_deref: true,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finalize_post_mutation_failures_restore_track_stuck_and_preserve_unverified_intent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Post-rename fsync failure on failing Write action restores BOTH
+        //    previously published actions AND the failing action itself.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let storage = dir.path().join(".libra");
+            let replace_dir = storage.join("refs").join("replace");
+            std::fs::create_dir_all(&replace_dir).expect("mkdir refs/replace");
+            let lock_path = storage.join("replace-ref.lock");
+            let intent_path = replace_ref_intent_path(&lock_path);
+
+            let obj0 = "1111111111111111111111111111111111111111";
+            let old0 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let new0 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            let obj1 = "2222222222222222222222222222222222222222";
+            let new1 = "cccccccccccccccccccccccccccccccccccccccc";
+
+            std::fs::write(replace_dir.join(obj0), format!("{old0}\n")).expect("seed obj0");
+            let pinned = PinnedReplaceDir::open(&storage, "refs/replace", false)
+                .expect("open pinned")
+                .expect("dir exists");
+            let stage0 = format!(".update-ref-stage.1.0.{obj0}");
+            let stage1 = format!(".update-ref-stage.1.1.{obj1}");
+            pinned
+                .create_stage_leaf(&stage0, format!("{new0}\n").as_bytes())
+                .expect("stage0");
+            pinned
+                .create_stage_leaf(&stage1, format!("{new1}\n").as_bytes())
+                .expect("stage1");
+            write_replace_ref_intent(
+                &intent_path,
+                &[
+                    ReplaceRefIntentEntry {
+                        base: "refs/replace".to_string(),
+                        oid_hex: obj0.to_string(),
+                        stage_file_name: Some(stage0.clone()),
+                    },
+                    ReplaceRefIntentEntry {
+                        base: "refs/replace".to_string(),
+                        oid_hex: obj1.to_string(),
+                        stage_file_name: Some(stage1.clone()),
+                    },
+                ],
+            )
+            .expect("write intent");
+
+            let mut pinned_dirs = HashMap::new();
+            pinned_dirs.insert("refs/replace".to_string(), pinned);
+            let mut batch = PreStagedReplaceBatch {
+                pinned_dirs,
+                intent_path: Some(intent_path.clone()),
+                preserve_intent_on_drop: false,
+                actions: vec![
+                    StagedReplaceAction::Write {
+                        full_ref: format!("refs/replace/{obj0}"),
+                        base: "refs/replace".to_string(),
+                        oid_hex: obj0.to_string(),
+                        stage_file_name: stage0,
+                        prior_bytes: Some(format!("{old0}\n").into_bytes()),
+                    },
+                    StagedReplaceAction::Write {
+                        full_ref: format!("refs/replace/{obj1}"),
+                        base: "refs/replace".to_string(),
+                        oid_hex: obj1.to_string(),
+                        stage_file_name: stage1,
+                        prior_bytes: None,
+                    },
+                ],
+                committed: false,
+                _lock: None,
+            };
+
+            let mut step = 0usize;
+            let failure = batch
+                .finalize_with_ops(|dirs, action| {
+                    let cur = step;
+                    step += 1;
+                    let StagedReplaceAction::Write {
+                        base,
+                        oid_hex,
+                        stage_file_name,
+                        ..
+                    } = action
+                    else {
+                        unreachable!();
+                    };
+                    let p = dirs.get(base).expect("pinned dir");
+                    p.publish_stage_leaf(stage_file_name, oid_hex)
+                        .expect("publish stage");
+                    if cur == 1 {
+                        // Simulate directory fsync failure AFTER rename already landed.
+                        return Err(CliError::io("simulated post-rename fsync failure"));
+                    }
+                    Ok(())
+                })
+                .expect_err("post-rename fsync failure must return FinalizeReplaceFailure");
+
+            assert!(failure.stuck_loose_refs.is_empty());
+            assert!(failure.unverified_loose_refs.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(replace_dir.join(obj0))
+                    .expect("obj0 restored")
+                    .trim(),
+                old0,
+                "action 0 must be restored to prior OID"
+            );
+            assert!(
+                !replace_dir.join(obj1).exists(),
+                "failing action 1 (which mutated disk before fsync error) must be unlinked back to None"
+            );
+            // When both loose-file restore and DB rollback succeed (both maps
+            // empty), the production guard clears the intent journal cleanly.
+            let _ = finalize_failure_reconcile_intent(&mut batch, *failure, Ok(()));
+            drop(batch);
+            assert!(
+                !intent_path.exists(),
+                "intent journal must be cleared when restore and DB rollback both succeed"
+            );
+        }
+
+        // 2. Post-unlink fsync failure on Delete when dir is read-only records
+        //    actual disk state (`None`) in `stuck_loose_refs`.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let storage = dir.path().join(".libra");
+            let replace_dir = storage.join("refs").join("replace");
+            std::fs::create_dir_all(&replace_dir).expect("mkdir refs/replace");
+            let lock_path = storage.join("replace-ref.lock");
+            let intent_path = replace_ref_intent_path(&lock_path);
+
+            let obj = "3333333333333333333333333333333333333333";
+            let old = "dddddddddddddddddddddddddddddddddddddddd";
+            let full_ref = format!("refs/replace/{obj}");
+            std::fs::write(replace_dir.join(obj), format!("{old}\n")).expect("seed obj");
+            let pinned = PinnedReplaceDir::open(&storage, "refs/replace", false)
+                .expect("open pinned")
+                .expect("dir exists");
+            write_replace_ref_intent(
+                &intent_path,
+                &[ReplaceRefIntentEntry {
+                    base: "refs/replace".to_string(),
+                    oid_hex: obj.to_string(),
+                    stage_file_name: None,
+                }],
+            )
+            .expect("write intent");
+
+            let mut pinned_dirs = HashMap::new();
+            pinned_dirs.insert("refs/replace".to_string(), pinned);
+            let mut batch = PreStagedReplaceBatch {
+                pinned_dirs,
+                intent_path: Some(intent_path.clone()),
+                preserve_intent_on_drop: false,
+                actions: vec![StagedReplaceAction::Delete {
+                    full_ref: full_ref.clone(),
+                    base: "refs/replace".to_string(),
+                    oid_hex: obj.to_string(),
+                    prior_bytes: format!("{old}\n").into_bytes(),
+                }],
+                committed: false,
+                _lock: None,
+            };
+
+            let replace_dir_ro = replace_dir.clone();
+            let failure = batch
+                .finalize_with_ops(move |dirs, action| {
+                    let StagedReplaceAction::Delete { base, oid_hex, .. } = action else {
+                        unreachable!();
+                    };
+                    let p = dirs.get(base).expect("pinned dir");
+                    assert!(p.unlink_leaf(oid_hex).expect("unlink landed"));
+                    // Lock dir read-only so restore cannot recreate the deleted leaf.
+                    std::fs::set_permissions(
+                        &replace_dir_ro,
+                        std::fs::Permissions::from_mode(0o555),
+                    )
+                    .expect("chmod 0555");
+                    Err(CliError::io("simulated post-unlink fsync failure"))
+                })
+                .expect_err("post-unlink fsync failure must error");
+
+            assert_eq!(
+                failure.stuck_loose_refs.get(&full_ref),
+                Some(&None),
+                "stuck_loose_refs must record actual absent disk state for failing Delete action"
+            );
+            assert!(failure.unverified_loose_refs.is_empty());
+            // Exercise the production `finalize_failure_reconcile_intent` guard
+            // directly with a successful DB rollback (`Ok(())`): it MUST still
+            // preserve `replace-ref-intent.json` because `stuck_loose_refs` is
+            // non-empty (undurable loose-ref state after failed restore).
+            let decision_err = finalize_failure_reconcile_intent(&mut batch, *failure, Ok(()));
+            assert!(
+                decision_err
+                    .to_string()
+                    .contains("undurable stuck loose replace ref(s) preserved in recovery intent"),
+                "guard error must report preserved stuck intent: {decision_err}"
+            );
+            drop(batch);
+            assert!(
+                intent_path.exists(),
+                "replace-ref-intent.json must remain preserved by production guard when stuck_loose_refs is non-empty"
+            );
+            std::fs::set_permissions(&replace_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 0755");
+        }
+
+        // 3. Unreadable/symlinked failing leaf is recorded in `unverified_loose_refs`
+        //    and preserves `replace-ref-intent.json` across `Drop` when marked for recovery.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let storage = dir.path().join(".libra");
+            let replace_dir = storage.join("refs").join("replace");
+            std::fs::create_dir_all(&replace_dir).expect("mkdir refs/replace");
+            let lock_path = storage.join("replace-ref.lock");
+            let intent_path = replace_ref_intent_path(&lock_path);
+            let outside = dir.path().join("outside");
+            std::fs::write(&outside, "outside").expect("write outside");
+
+            let obj = "4444444444444444444444444444444444444444";
+            let full_ref = format!("refs/replace/{obj}");
+            let pinned = PinnedReplaceDir::open(&storage, "refs/replace", false)
+                .expect("open pinned")
+                .expect("dir exists");
+            let stage = format!(".update-ref-stage.2.0.{obj}");
+            pinned
+                .create_stage_leaf(&stage, b"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n")
+                .expect("stage");
+            write_replace_ref_intent(
+                &intent_path,
+                &[ReplaceRefIntentEntry {
+                    base: "refs/replace".to_string(),
+                    oid_hex: obj.to_string(),
+                    stage_file_name: Some(stage.clone()),
+                }],
+            )
+            .expect("write intent");
+
+            let mut pinned_dirs = HashMap::new();
+            pinned_dirs.insert("refs/replace".to_string(), pinned);
+            let mut batch = PreStagedReplaceBatch {
+                pinned_dirs,
+                intent_path: Some(intent_path.clone()),
+                preserve_intent_on_drop: false,
+                actions: vec![StagedReplaceAction::Write {
+                    full_ref: full_ref.clone(),
+                    base: "refs/replace".to_string(),
+                    oid_hex: obj.to_string(),
+                    stage_file_name: stage,
+                    prior_bytes: None,
+                }],
+                committed: false,
+                _lock: None,
+            };
+
+            // Plant a symlink at target leaf so finalize rejects it AND verification
+            // fails closed via O_NOFOLLOW -> must mark unverified & preserve intent!
+            std::os::unix::fs::symlink(&outside, replace_dir.join(obj)).expect("symlink leaf");
+            let failure = batch
+                .finalize()
+                .expect_err("symlinked target leaf must fail finalize");
+            assert_eq!(
+                failure.unverified_loose_refs,
+                vec![full_ref],
+                "unreadable/symlinked failing leaf must be recorded in unverified_loose_refs"
+            );
+            // Exercise the production `finalize_failure_reconcile_intent` guard
+            // with `Ok(())` DB rollback: it MUST preserve intent for unverified refs.
+            let decision_err = finalize_failure_reconcile_intent(&mut batch, *failure, Ok(()));
+            assert!(
+                decision_err
+                    .to_string()
+                    .contains("unverified loose replace ref(s) preserved in recovery intent"),
+                "guard error must report preserved unverified intent: {decision_err}"
+            );
+            drop(batch);
+            assert!(
+                intent_path.exists(),
+                "replace-ref-intent.json must stay preserved on disk when recovery is unverified"
+            );
+        }
     }
 }

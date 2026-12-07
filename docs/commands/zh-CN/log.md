@@ -912,3 +912,6 @@ libra log --format=format:
 - 装饰解析新增 `ReferenceKind::Other` 与 `Stash`，按从左到右命令行顺序处理 `--clear-decorations`（清除之前、保留之后的装饰选项），并对非法 `log.initialDecorationSet` fail-closed（`LSD-10`）。
 - 支持 `color.decorate.stash`、`color.decorate.grafted`、规范 SGR 顺序以及 `refs/stash` 与 grafted 装饰（`LSD-14`）。
 - `-L` 支持 `+count`/`-count` 行数范围、基于树的 EOF 与无法追踪校验，并新增 `--full-diff`（与 `-L` 组合时在路径解析前以退出码 128 拒绝；`LSD-16`）。
+## Wave AE 补充说明（`DFP-28`）
+
+- `libra log -p` 接入按驱动配置的 `diff.<driver>.xfuncname` 与 `diff.<driver>.funcname` 块头函数名规则。

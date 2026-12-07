@@ -21,7 +21,7 @@ use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 
 use super::{
     assert_cli_success, loose_object_path, parse_cli_error_stderr, parse_json_stdout,
-    run_libra_command, run_libra_command_with_stdin_and_env,
+    run_libra_command, run_libra_command_with_env, run_libra_command_with_stdin_and_env,
 };
 
 /// Spawn `libra init --vault false` in a tempdir and return the `TempDir` (kept
@@ -4900,4 +4900,122 @@ async fn cat_file_batch_empty_line_missing() {
             .expect("size field in batch-command info output");
         assert_eq!(reported_size, expected_size.as_str());
     }
+}
+
+#[test]
+fn csn03_cat_file_resolves_replace_refs_and_honors_git_no_replace_objects() {
+    let f1 = cf_f1_repo();
+    let p = &f1.path;
+
+    // Add a second commit so we have two distinct commits and a blob.
+    std::fs::write(p.join("hello"), "Replaced Content").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "hello"], p), "add hello 2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second commit"], p),
+        "commit 2",
+    );
+
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD~1"], p).stdout)
+        .trim()
+        .to_string();
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let blob2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:hello"], p).stdout)
+        .trim()
+        .to_string();
+
+    let c2_size = String::from_utf8_lossy(&run_libra_command(&["cat-file", "-s", &c2], p).stdout)
+        .trim()
+        .to_string();
+    let c2_raw = run_libra_command(&["cat-file", "commit", &c2], p).stdout;
+    let c1_raw_orig = run_libra_command(&["cat-file", "commit", &c1], p).stdout;
+    let c1_size_orig =
+        String::from_utf8_lossy(&run_libra_command(&["cat-file", "-s", &c1], p).stdout)
+            .trim()
+            .to_string();
+
+    // Replace c1 with c2.
+    assert_cli_success(
+        &run_libra_command(&["replace", &c1, &c2], p),
+        "replace c1->c2",
+    );
+
+    // Single-object modes: -t, -s, -e, -p, `<type> <object>`.
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["cat-file", "-t", &c1], p).stdout).trim(),
+        "commit"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["cat-file", "-s", &c1], p).stdout).trim(),
+        c2_size
+    );
+    assert_cli_success(
+        &run_libra_command(&["cat-file", "-e", &c1], p),
+        "cat-file -e c1",
+    );
+    assert_eq!(
+        run_libra_command(&["cat-file", "-p", &c1], p).stdout,
+        c2_raw
+    );
+    assert_eq!(
+        run_libra_command(&["cat-file", "commit", &c1], p).stdout,
+        c2_raw
+    );
+
+    // t6050#21: `--batch` and `--batch-check` keep queried OID `c1` in header,
+    // while returning replacement `c2`'s type, size, and body!
+    let batch =
+        run_libra_with_stdin_bytes(p, &["cat-file", "--batch"], format!("{c1}\n").as_bytes());
+    assert_cli_success(&batch, "cat-file --batch replaced");
+    let mut expected_batch = format!("{c1} commit {c2_size}\n").into_bytes();
+    expected_batch.extend_from_slice(&c2_raw);
+    expected_batch.push(b'\n');
+    assert_eq!(batch.stdout, expected_batch);
+
+    let batch_check = run_libra_with_stdin_bytes(
+        p,
+        &["cat-file", "--batch-check"],
+        format!("{c1}\n").as_bytes(),
+    );
+    assert_cli_success(&batch_check, "cat-file --batch-check replaced");
+    assert_eq!(
+        String::from_utf8_lossy(&batch_check.stdout),
+        format!("{c1} commit {c2_size}\n")
+    );
+
+    // Cross-type replace (`-f`): c1 replaced by blob2.
+    assert_cli_success(
+        &run_libra_command(&["replace", "-f", &c1, &blob2], p),
+        "cross-type replace c1->blob2",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["cat-file", "-t", &c1], p).stdout).trim(),
+        "blob"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["cat-file", "-s", &c1], p).stdout).trim(),
+        "16"
+    );
+    assert_eq!(
+        run_libra_command(&["cat-file", "-p", &c1], p).stdout,
+        b"Replaced Content"
+    );
+    // `--batch-all-objects` inspects raw ODB entries (no replace), matching Git!
+    let all_check = run_libra_command(&["cat-file", "--batch-all-objects", "--batch-check"], p);
+    assert_cli_success(&all_check, "--batch-all-objects --batch-check");
+    let all_text = String::from_utf8_lossy(&all_check.stdout);
+    assert!(
+        all_text.contains(&format!("{c1} commit {c1_size_orig}\n")),
+        "--batch-all-objects must report raw ODB entry for {c1}, got:\n{all_text}"
+    );
+
+    // `GIT_NO_REPLACE_OBJECTS=1` restores original c1 across -t/-s/-p/--batch.
+    let raw_p = run_libra_command_with_env(
+        &["cat-file", "-p", &c1],
+        p,
+        &[("GIT_NO_REPLACE_OBJECTS", "1")],
+    );
+    assert_cli_success(&raw_p, "cat-file -p with GIT_NO_REPLACE_OBJECTS=1");
+    assert_eq!(raw_p.stdout, c1_raw_orig);
 }

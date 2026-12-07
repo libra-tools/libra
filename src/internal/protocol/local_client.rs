@@ -711,9 +711,20 @@ impl LocalClient {
                 })?;
                 // Advertise `symref=HEAD:<target>` like `git-upload-pack` so
                 // `ls-remote --symref` still prints HEAD's target for Git repos.
-                let capabilities = git_repo_head_symref(&self.repo_path)
+                let mut capabilities = git_repo_head_symref(&self.repo_path)
                     .into_iter()
                     .collect::<Vec<_>>();
+                if matches!(service, ServiceType::ReceivePack)
+                    && let Some(seed) = read_git_repo_receive_cert_nonce_seed(&self.repo_path)
+                {
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let nonce =
+                        super::local_push::generate_cert_nonce(&seed, &self.repo_path, now_secs);
+                    capabilities.push(format!("push-cert={nonce}"));
+                }
                 Ok(DiscoveryResult {
                     refs,
                     capabilities,
@@ -826,6 +837,25 @@ impl LocalClient {
                             crate::internal::object_format::as_str(repo_hash_kind)
                         ));
                     }
+                    if matches!(service, ServiceType::ReceivePack)
+                        && let Some(seed) = ConfigKv::get("receive.certNonceSeed")
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|e| e.value)
+                            .filter(|s| !s.is_empty())
+                    {
+                        let now_secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let nonce = super::local_push::generate_cert_nonce(
+                            &seed,
+                            &self.repo_path,
+                            now_secs,
+                        );
+                        capabilities.push(format!("push-cert={nonce}"));
+                    }
                     let source_shallow =
                         ShallowSet::load_at_for_kind(&self.shallow_file_path(), repo_hash_kind)
                             .map_err(|error| {
@@ -886,6 +916,9 @@ impl LocalClient {
         unshallow: bool,
         filter: Option<ObjectFilter>,
     ) -> Result<FetchStream, IoError> {
+        if let Some(active_filter) = filter.as_ref() {
+            crate::utils::trace::emit_pack_objects_filter_trace(&active_filter.config_value());
+        }
         match self.source_type {
             RepoType::GitRepo => {
                 // In-process fetch: walk reachable OIDs into a temporary spool
@@ -1130,6 +1163,17 @@ impl LocalClient {
                         });
                     }
 
+                    let mut exempt_oids: HashSet<ObjectHash> = HashSet::new();
+                    for entry in &direct_entries {
+                        exempt_oids.insert(entry.hash);
+                    }
+                    for entry in &tag_entries {
+                        exempt_oids.insert(entry.hash);
+                    }
+                    for oid in &commit_seeds {
+                        exempt_oids.insert(*oid);
+                    }
+
                     let mut all_entries = Vec::new();
                     all_entries.extend(commit_entries);
                     all_entries.extend(tree_entries);
@@ -1138,7 +1182,7 @@ impl LocalClient {
                     all_entries.extend(direct_entries);
 
                     let all_entries = match filter {
-                        Some(filter) => apply_object_filter(all_entries, filter),
+                        Some(filter) => apply_object_filter(all_entries, filter, &exempt_oids),
                         None => all_entries,
                     };
                     encode_entries_to_fetch_response(
@@ -1395,6 +1439,39 @@ fn git_repo_head_symref(repo_path: &Path) -> Option<String> {
     let head = fs::read_to_string(repo_path.join("HEAD")).ok()?;
     let target = head.trim().strip_prefix("ref: ")?.trim().to_string();
     Some(format!("symref=HEAD:{target}"))
+}
+
+/// Read `receive.certNonceSeed` from a foreign Git repository's `config` file.
+pub(crate) fn read_git_repo_receive_cert_nonce_seed(repo_path: &Path) -> Option<String> {
+    let config_path = if repo_path.join("config").is_file() {
+        repo_path.join("config")
+    } else {
+        repo_path.join(".git").join("config")
+    };
+    let contents = fs::read_to_string(config_path).ok()?;
+    let mut in_receive = false;
+    let mut result = None;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_receive = section.eq_ignore_ascii_case("receive");
+            continue;
+        }
+        if in_receive
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("certnonceseed")
+        {
+            let val = v.trim().trim_matches('"').to_string();
+            if !val.is_empty() {
+                result = Some(val);
+            }
+        }
+    }
+    result
 }
 
 /// Recursively collect loose refs under `dir` into `out`, keyed by their full
@@ -1664,6 +1741,7 @@ fn collect_git_repo_object_spool(
         &source_shallow,
     )?;
 
+    let exempt_commits: HashSet<ObjectHash> = commit_seeds.iter().copied().collect();
     let mut tree_roots: Vec<ObjectHash> = Vec::new();
     let mut included_oids: Vec<ObjectHash> = included.iter().copied().collect();
     included_oids.sort_by_key(ToString::to_string);
@@ -1675,7 +1753,9 @@ fn collect_git_repo_object_spool(
             GitError::CustomError(format!("internal walk missed included commit {oid}"))
         })?;
         tree_roots.push(graph.tree_id);
-        spool.push(*oid, ObjectType::Commit)?;
+        if exempt_commits.contains(oid) || filter.is_none_or(|f| f.allows_commit()) {
+            spool.push(*oid, ObjectType::Commit)?;
+        }
     }
 
     let shallow = shallow_boundaries_for_depth(
@@ -1724,57 +1804,86 @@ fn collect_git_repo_object_spool(
                 spool.push(tree_oid, ObjectType::Tree)?;
             }
         }
-        Some(ObjectFilter::BlobNone) => {
-            let mut tree_queue: VecDeque<ObjectHash> = tree_roots.into_iter().collect();
-            while let Some(tree_oid) = tree_queue.pop_front() {
-                if !seen.insert(tree_oid) {
-                    continue;
-                }
-                let tree = Tree::from_bytes(&storage.get(&tree_oid)?, tree_oid)?;
-                for item in &tree.tree_items {
-                    if matches!(item.mode, TreeItemMode::Tree) {
-                        tree_queue.push_back(item.id);
-                    }
-                }
-                spool.push(tree_oid, ObjectType::Tree)?;
-            }
-        }
-        Some(ObjectFilter::BlobNoneTreeDepth1) => {
-            for tree_oid in tree_roots {
-                if seen.insert(tree_oid) {
-                    spool.push(tree_oid, ObjectType::Tree)?;
-                }
-            }
-        }
-        Some(ObjectFilter::SparseOid { rules, .. }) => {
-            let mut tree_queue: VecDeque<(ObjectHash, String)> = tree_roots
-                .into_iter()
-                .map(|root| (root, String::new()))
-                .collect();
-            let mut seen_tree_paths: HashSet<(ObjectHash, String)> = HashSet::new();
-            while let Some((tree_oid, prefix)) = tree_queue.pop_front() {
-                if !seen_tree_paths.insert((tree_oid, prefix.clone())) {
-                    continue;
-                }
-                let first_visit = seen.insert(tree_oid);
-                let tree = Tree::from_bytes(&storage.get(&tree_oid)?, tree_oid)?;
-                for item in &tree.tree_items {
-                    let path = if prefix.is_empty() {
-                        item.name.clone()
+        Some(active_filter) => {
+            let walk_needed = active_filter.min_tree_depth_limit() != Some(0)
+                && (active_filter.may_keep_tree_at_or_below(0)
+                    || active_filter.may_keep_blob_at_or_below(1));
+            if walk_needed {
+                let track_paths = active_filter.has_sparse_oid();
+                let needs_size = active_filter.needs_blob_size();
+                let mut tree_queue: VecDeque<(ObjectHash, u32, String)> = tree_roots
+                    .into_iter()
+                    .map(|root| (root, 0, String::new()))
+                    .collect();
+                let mut best_depth: HashMap<(ObjectHash, String), u32> = HashMap::new();
+                while let Some((tree_oid, depth, prefix)) = tree_queue.pop_front() {
+                    let key_prefix = if track_paths {
+                        prefix.clone()
                     } else {
-                        format!("{prefix}/{}", item.name)
+                        String::new()
                     };
-                    if matches!(item.mode, TreeItemMode::Tree) {
-                        tree_queue.push_back((item.id, path));
-                    } else if matches!(item.mode, TreeItemMode::Blob)
-                        && rules.iter().any(|rule| sparse_rule_matches(rule, &path))
-                        && seen.insert(item.id)
+                    if best_depth
+                        .get(&(tree_oid, key_prefix.clone()))
+                        .is_some_and(|&prev| prev <= depth)
                     {
-                        spool.push(item.id, ObjectType::Blob)?;
+                        continue;
                     }
-                }
-                if first_visit {
-                    spool.push(tree_oid, ObjectType::Tree)?;
+                    best_depth.insert((tree_oid, key_prefix), depth);
+
+                    if active_filter.allows_tree_at_depth(depth) && seen.insert(tree_oid) {
+                        spool.push(tree_oid, ObjectType::Tree)?;
+                    }
+
+                    let child_depth = depth.saturating_add(1);
+                    if !active_filter.should_descend_to_depth(child_depth) {
+                        continue;
+                    }
+
+                    let tree = Tree::from_bytes(&storage.get(&tree_oid)?, tree_oid)?;
+                    for item in &tree.tree_items {
+                        match item.mode {
+                            TreeItemMode::Tree => {
+                                let child_prefix = if track_paths {
+                                    if prefix.is_empty() {
+                                        item.name.clone()
+                                    } else {
+                                        format!("{prefix}/{}", item.name)
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                tree_queue.push_back((item.id, child_depth, child_prefix));
+                            }
+                            // A gitlink points at a commit in another repository.
+                            TreeItemMode::Commit => {}
+                            _ => {
+                                if seen.contains(&item.id) {
+                                    continue;
+                                }
+                                let child_path = if track_paths {
+                                    if prefix.is_empty() {
+                                        item.name.clone()
+                                    } else {
+                                        format!("{prefix}/{}", item.name)
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                if !active_filter.may_allow_blob_at(child_depth, &child_path) {
+                                    continue;
+                                }
+                                let allowed = if needs_size {
+                                    let blob_size = storage.get(&item.id)?.len() as u64;
+                                    active_filter.allows_blob(child_depth, blob_size, &child_path)
+                                } else {
+                                    true
+                                };
+                                if allowed && seen.insert(item.id) {
+                                    spool.push(item.id, ObjectType::Blob)?;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1783,9 +1892,11 @@ fn collect_git_repo_object_spool(
     // include-tag: like `git-upload-pack`, also send an annotated tag object
     // whose target commit is being sent, so the receiver can create
     // `refs/tags/<name>` for tags it auto-follows.
-    include_reachable_tags_to_spool(
-        storage, repo_path, &have_set, &mut seen, &mut spool, hash_kind,
-    )?;
+    if filter.is_none_or(|f| f.allows_tag()) {
+        include_reachable_tags_to_spool(
+            storage, repo_path, &have_set, &mut seen, &mut spool, hash_kind,
+        )?;
+    }
 
     let spool = spool.finish()?;
     Ok((spool, shallow, unshallow_out))
@@ -2124,104 +2235,130 @@ fn direct_object_entry(oid: &ObjectHash) -> Option<Entry> {
     }
 }
 
-/// Match one sparse-rule line against a repository path.
-///
-/// `/x` is anchored at the root (the file itself or everything under `x/`);
-/// an unanchored rule matches any path whose trailing components match.
-fn sparse_rule_matches(rule: &str, path: &str) -> bool {
-    let rule = rule.trim();
-    if rule.is_empty() || rule.starts_with('#') || rule.starts_with('!') {
-        return false;
-    }
-    if let Some(anchored) = rule.strip_prefix('/') {
-        let anchored = anchored.trim_end_matches('/');
-        return path == anchored || path.starts_with(&format!("{anchored}/"));
-    }
-    let rule = rule.trim_end_matches('/');
-    path == rule
-        || path.ends_with(&format!("/{rule}"))
-        || path.split('/').any(|component| component == rule)
-}
-
 /// Apply `filter` to a pack's object list.
 ///
-/// Tree-depth filtering depends on the commit set, so the surviving root trees
-/// are computed from the commit entries carried by the same pack.
-fn apply_object_filter(entries: Vec<Entry>, filter: ObjectFilter) -> Vec<Entry> {
-    match filter {
-        ObjectFilter::BlobNone => entries
-            .into_iter()
-            .filter(|entry| filter.keeps(entry.obj_type))
-            .collect(),
-        ObjectFilter::SparseOid { rules, .. } => {
-            let mut roots = std::collections::HashSet::new();
-            let mut trees = std::collections::HashMap::new();
-            for entry in &entries {
-                match entry.obj_type {
-                    ObjectType::Commit => {
-                        if let Ok(commit) = Commit::from_bytes(&entry.data, entry.hash) {
-                            roots.insert(commit.tree_id);
-                        }
-                    }
-                    ObjectType::Tree => {
-                        if let Ok(tree) = Tree::from_bytes(&entry.data, entry.hash) {
-                            trees.insert(entry.hash, tree);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let mut keep = std::collections::HashSet::new();
-            let mut pending: Vec<(ObjectHash, String)> = roots
-                .into_iter()
-                .map(|root| (root, String::new()))
-                .collect();
-            while let Some((tree_id, prefix)) = pending.pop() {
-                let Some(tree) = trees.get(&tree_id) else {
-                    continue;
-                };
-                for item in &tree.tree_items {
-                    let path = if prefix.is_empty() {
-                        item.name.clone()
-                    } else {
-                        format!("{prefix}/{}", item.name)
-                    };
-                    if matches!(item.mode, TreeItemMode::Tree) {
-                        pending.push((item.id, path));
-                    } else if matches!(item.mode, TreeItemMode::Blob)
-                        && rules.iter().any(|rule| sparse_rule_matches(rule, &path))
-                    {
-                        keep.insert(item.id);
+/// Explicitly wanted tip objects (`exempt_oids`: direct wants, wanted tags, and
+/// wanted commit tips) remain exempt from filtering so refs stay valid, while
+/// all reachable trees, blobs, and ancestor objects are evaluated against all
+/// constituent filters (depth, size, object type, sparse rules, and `combine:`).
+fn apply_object_filter(
+    entries: Vec<Entry>,
+    filter: ObjectFilter,
+    exempt_oids: &HashSet<ObjectHash>,
+) -> Vec<Entry> {
+    let walk_needed = filter.min_tree_depth_limit() != Some(0)
+        && (filter.may_keep_tree_at_or_below(0) || filter.may_keep_blob_at_or_below(1));
+
+    let mut kept_trees: HashSet<ObjectHash> = HashSet::new();
+    let mut kept_blobs: HashSet<ObjectHash> = HashSet::new();
+
+    if walk_needed {
+        let mut roots: Vec<ObjectHash> = Vec::new();
+        let mut trees: HashMap<ObjectHash, Tree> = HashMap::new();
+        let mut blob_sizes: HashMap<ObjectHash, u64> = HashMap::new();
+        for entry in &entries {
+            match entry.obj_type {
+                ObjectType::Commit => {
+                    if let Ok(commit) = Commit::from_bytes(&entry.data, entry.hash) {
+                        roots.push(commit.tree_id);
                     }
                 }
+                ObjectType::Tree => {
+                    if let Ok(tree) = Tree::from_bytes(&entry.data, entry.hash) {
+                        trees.insert(entry.hash, tree);
+                    }
+                }
+                ObjectType::Blob => {
+                    blob_sizes.insert(entry.hash, entry.data.len() as u64);
+                }
+                _ => {}
             }
-            entries
-                .into_iter()
-                .filter(|entry| match entry.obj_type {
-                    ObjectType::Blob => keep.contains(&entry.hash),
-                    _ => true,
-                })
-                .collect()
         }
-        ObjectFilter::BlobNoneTreeDepth1 => {
-            let mut roots = std::collections::HashSet::new();
-            for entry in &entries {
-                if entry.obj_type == ObjectType::Commit
-                    && let Ok(commit) = Commit::from_bytes(&entry.data, entry.hash)
-                {
-                    roots.insert(commit.tree_id);
+
+        let track_paths = filter.has_sparse_oid();
+        let mut queue: VecDeque<(ObjectHash, u32, String)> = roots
+            .into_iter()
+            .map(|root| (root, 0, String::new()))
+            .collect();
+        let mut best_depth: HashMap<(ObjectHash, String), u32> = HashMap::new();
+
+        while let Some((tree_oid, depth, prefix)) = queue.pop_front() {
+            let key_prefix = if track_paths {
+                prefix.clone()
+            } else {
+                String::new()
+            };
+            if best_depth
+                .get(&(tree_oid, key_prefix.clone()))
+                .is_some_and(|&prev| prev <= depth)
+            {
+                continue;
+            }
+            best_depth.insert((tree_oid, key_prefix), depth);
+
+            if filter.allows_tree_at_depth(depth) {
+                kept_trees.insert(tree_oid);
+            }
+
+            let child_depth = depth.saturating_add(1);
+            if !filter.should_descend_to_depth(child_depth) {
+                continue;
+            }
+
+            let Some(tree) = trees.get(&tree_oid) else {
+                continue;
+            };
+            for item in &tree.tree_items {
+                match item.mode {
+                    TreeItemMode::Tree => {
+                        let child_prefix = if track_paths {
+                            if prefix.is_empty() {
+                                item.name.clone()
+                            } else {
+                                format!("{prefix}/{}", item.name)
+                            }
+                        } else {
+                            String::new()
+                        };
+                        queue.push_back((item.id, child_depth, child_prefix));
+                    }
+                    TreeItemMode::Commit => {}
+                    _ => {
+                        let child_path = if track_paths {
+                            if prefix.is_empty() {
+                                item.name.clone()
+                            } else {
+                                format!("{prefix}/{}", item.name)
+                            }
+                        } else {
+                            String::new()
+                        };
+                        if let Some(&size) = blob_sizes.get(&item.id)
+                            && filter.allows_blob(child_depth, size, &child_path)
+                        {
+                            kept_blobs.insert(item.id);
+                        }
+                    }
                 }
             }
-            entries
-                .into_iter()
-                .filter(|entry| match entry.obj_type {
-                    ObjectType::Blob => false,
-                    ObjectType::Tree => roots.contains(&entry.hash),
-                    _ => true,
-                })
-                .collect()
         }
     }
+
+    entries
+        .into_iter()
+        .filter(|entry| {
+            if exempt_oids.contains(&entry.hash) {
+                return true;
+            }
+            match entry.obj_type {
+                ObjectType::Commit => filter.allows_commit(),
+                ObjectType::Tag => filter.allows_tag(),
+                ObjectType::Tree => kept_trees.contains(&entry.hash),
+                ObjectType::Blob => kept_blobs.contains(&entry.hash),
+                _ => true,
+            }
+        })
+        .collect()
 }
 
 fn append_sideband_frame(out: &mut BytesMut, channel: u8, payload: &[u8]) {

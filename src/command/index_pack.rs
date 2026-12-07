@@ -80,9 +80,8 @@ pub struct IndexPackArgs {
 
     #[arg(
         long = "fix-thin",
-        help = "Accept Git's --fix-thin (thin-pack completion) flag as a no-op: Libra requires \
-                self-contained packs and does not resolve external delta bases, and never \
-                produces thin packs, so on the packs it indexes there is nothing to complete"
+        help = "Complete a thin pack read from --stdin by resolving external delta bases \
+                from the local object store and appending them to the pack"
     )]
     pub fix_thin: bool,
 }
@@ -111,14 +110,13 @@ pub fn execute_safe(args: IndexPackArgs, output: &OutputConfig) -> CliResult<()>
         fix_thin,
     } = args;
 
-    // `--fix-thin` is accepted for Git CLI compatibility but is a no-op. A thin
-    // pack carries `REF_DELTA` objects whose base objects live outside the pack;
-    // completing it means resolving those bases from the repository and appending
-    // them. Libra's pack decoder (git-internal) has no external-base resolver — it
-    // requires self-contained packs — and Libra never produces thin packs, so any
-    // pack that indexes successfully already had no external delta bases to add.
-    // This matches Git, where `--fix-thin` on a complete pack does nothing.
-    let _ = fix_thin;
+    if fix_thin && !stdin {
+        return Err(
+            CliError::fatal("the option '--fix-thin' requires '--stdin'")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
+        );
+    }
 
     let index_file = match index_file {
         Some(index_file) => index_file,
@@ -180,6 +178,19 @@ pub fn execute_safe(args: IndexPackArgs, output: &OutputConfig) -> CliResult<()>
         read_stdin_to_pack_file(&pack_file)?;
     }
 
+    let hash_kind = git_internal::hash::get_hash_kind();
+    if fix_thin {
+        let storage = crate::utils::util::try_objects_storage().ok();
+        if let Err(err) = libra_core::internal::index_pack::complete_thin_pack_file(
+            &pack_file,
+            storage.as_ref(),
+            hash_kind,
+        ) {
+            let _ = std::fs::remove_file(&pack_file);
+            return Err(index_pack_error(err).with_exit_code(128));
+        }
+    }
+
     std::fs::File::open(&pack_file).map_err(|e| {
         CliError::fatal(format!(
             "could not open '{}' for reading: {}",
@@ -203,8 +214,13 @@ pub fn execute_safe(args: IndexPackArgs, output: &OutputConfig) -> CliResult<()>
                 .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
         None => {
-            build_index_v1(&pack_file, &index_file).map_err(index_pack_error)?;
-            1
+            if crate::internal::object_format::pack_index_is_v2(hash_kind) {
+                build_index_v2(&pack_file, &index_file).map_err(index_pack_error)?;
+                2
+            } else {
+                build_index_v1(&pack_file, &index_file).map_err(index_pack_error)?;
+                1
+            }
         }
     };
 

@@ -11,6 +11,8 @@ use git_internal::hash::ObjectHash;
 use crate::utils::util;
 
 pub const REPLACE_REF_DIR: &str = "refs/replace";
+pub const NO_REPLACE_OBJECTS_ENV: &str = "GIT_NO_REPLACE_OBJECTS";
+pub const REPLACE_REF_BASE_ENV: &str = "GIT_REPLACE_REF_BASE";
 const MAX_REPLACE_DEPTH: usize = 8;
 
 pub type ReplaceMap = HashMap<ObjectHash, ObjectHash>;
@@ -19,6 +21,9 @@ static EMPTY_REPLACE_MAP: std::sync::LazyLock<std::sync::Arc<ReplaceMap>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(HashMap::new()));
 
 fn replace_map() -> std::sync::Arc<ReplaceMap> {
+    if peel_suppressed() {
+        return EMPTY_REPLACE_MAP.clone();
+    }
     let Some(dir) = replace_dir() else {
         return EMPTY_REPLACE_MAP.clone();
     };
@@ -56,14 +61,42 @@ where
     SUPPRESS_PEEL.scope(true, fut).await
 }
 
+/// Conditionally run `fut` with `refs/replace` peeling suppressed on the current task.
+pub async fn with_peel_suppressed_if<F, R>(suppressed: bool, fut: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    if suppressed {
+        SUPPRESS_PEEL.scope(true, fut).await
+    } else {
+        fut.await
+    }
+}
+
+/// Returns `true` when replace object peeling is suppressed (via `--no-replace-objects`,
+/// [`with_peel_suppressed`], or `GIT_NO_REPLACE_OBJECTS` in the environment).
+pub fn is_peel_suppressed() -> bool {
+    peel_suppressed()
+}
+
 fn peel_suppressed() -> bool {
-    SUPPRESS_PEEL
+    if SUPPRESS_PEEL
         .try_with(|suppressed| *suppressed)
         .unwrap_or(false)
+    {
+        return true;
+    }
+    // Git's `environment.c` / `git.c`: presence of `GIT_NO_REPLACE_OBJECTS` in
+    // the environment (regardless of value, including `"0"` or `""`) disables
+    // replace refs.
+    std::env::var_os(NO_REPLACE_OBJECTS_ENV).is_some()
 }
 
 /// Signature of the effective replacement map.
 pub fn effective_replace_signature() -> String {
+    if peel_suppressed() {
+        return String::new();
+    }
     if let Ok(signature) = PINNED_SNAPSHOT.try_with(|map| signature_of(map)) {
         return signature;
     }
@@ -161,12 +194,107 @@ pub fn load_replace_map(dir: &Path) -> HashMap<ObjectHash, ObjectHash> {
     map
 }
 
-/// Resolve the repository's `refs/replace` directory.
-pub fn replace_dir() -> Option<PathBuf> {
-    if let Some(pinned) = crate::internal::worktree_scope::WorktreeScope::request_scope() {
-        return Some(pinned.storage.join(REPLACE_REF_DIR));
+/// Parse and sanitize `GIT_REPLACE_REF_BASE`, returning the normalized relative
+/// ref directory without trailing slashes (e.g. `"refs/replace"` or `"refs/my/sub"`).
+///
+/// - When `GIT_REPLACE_REF_BASE` is unset or empty, returns `Ok("refs/replace")`.
+/// - Rejects absolute paths, backslashes, NUL bytes, empty/`.`/`..` segments,
+///   and invalid Git refname components fail-closed.
+pub fn resolve_replace_ref_base() -> Result<String, String> {
+    let raw = match std::env::var(REPLACE_REF_BASE_ENV) {
+        Ok(value) if !value.is_empty() => value,
+        Ok(_) | Err(std::env::VarError::NotPresent) => return Ok(REPLACE_REF_DIR.to_string()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!("{REPLACE_REF_BASE_ENV} is not valid UTF-8"));
+        }
+    };
+    sanitize_replace_ref_base(&raw)
+}
+
+/// Sanitize a raw `GIT_REPLACE_REF_BASE` string into a safe relative ref path
+/// (without trailing slashes).
+pub fn sanitize_replace_ref_base(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("invalid {REPLACE_REF_BASE_ENV}: '{raw}'"));
     }
-    util::try_get_storage_path(None)
+    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err(format!("invalid {REPLACE_REF_BASE_ENV}: '{raw}'"));
+    }
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!("invalid {REPLACE_REF_BASE_ENV}: '{raw}'"));
+        }
+    }
+    let probe = format!("{trimmed}/0000000000000000000000000000000000000000");
+    if !util::is_valid_refname(&probe) {
+        return Err(format!("'{probe}' is not a valid ref name"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Active replace ref prefix with trailing slash (e.g. `"refs/replace/"`), or
+/// `None` if `GIT_REPLACE_REF_BASE` is invalid.
+pub fn replace_ref_prefix() -> Option<String> {
+    resolve_replace_ref_base()
         .ok()
-        .map(|root| root.join(REPLACE_REF_DIR))
+        .map(|base| format!("{base}/"))
+}
+
+/// Join a validated relative ref base onto `storage_root` component-by-component.
+pub fn join_replace_base(storage_root: &Path, sanitized_base: &str) -> PathBuf {
+    let mut dir = storage_root.to_path_buf();
+    for segment in sanitized_base.split('/') {
+        dir.push(segment);
+    }
+    dir
+}
+
+/// Resolve the repository's active replace ref directory (honoring `GIT_REPLACE_REF_BASE`).
+pub fn replace_dir() -> Option<PathBuf> {
+    let base = resolve_replace_ref_base().ok()?;
+    let storage =
+        if let Some(pinned) = crate::internal::worktree_scope::WorktreeScope::request_scope() {
+            pinned.storage
+        } else {
+            util::try_get_storage_path(None).ok()?
+        };
+    Some(join_replace_base(&storage, &base))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_replace_ref_base_accepts_valid_and_rejects_escapes() {
+        assert_eq!(
+            sanitize_replace_ref_base("refs/replace/"),
+            Ok("refs/replace".to_string())
+        );
+        assert_eq!(
+            sanitize_replace_ref_base("refs/custom/sub///"),
+            Ok("refs/custom/sub".to_string())
+        );
+        assert_eq!(
+            sanitize_replace_ref_base("refs/my-replace"),
+            Ok("refs/my-replace".to_string())
+        );
+        assert!(sanitize_replace_ref_base("custom-replace").is_err());
+        assert!(sanitize_replace_ref_base("").is_err());
+        assert!(sanitize_replace_ref_base("/etc/passwd").is_err());
+        assert!(sanitize_replace_ref_base("../escape/").is_err());
+        assert!(sanitize_replace_ref_base("refs/../escape").is_err());
+        assert!(sanitize_replace_ref_base("refs/./replace").is_err());
+        assert!(sanitize_replace_ref_base("refs//replace").is_err());
+        assert!(sanitize_replace_ref_base("refs\\replace").is_err());
+        assert!(sanitize_replace_ref_base("refs/bad space").is_err());
+    }
+
+    #[tokio::test]
+    async fn with_peel_suppressed_if_scopes_correctly() {
+        assert!(!with_peel_suppressed_if(false, async { is_peel_suppressed() }).await);
+        assert!(with_peel_suppressed_if(true, async { is_peel_suppressed() }).await);
+        assert!(with_peel_suppressed(async { is_peel_suppressed() }).await);
+    }
 }

@@ -182,8 +182,9 @@ pub struct LsFilesArgs {
 
     /// Format each entry with a custom format string instead of the default
     /// layout. Supported placeholders: `%(path)`, `%(objectmode)`,
-    /// `%(objectname)`, `%(stage)`, `%(eolinfo:index)`, `%(eolinfo:worktree)`,
-    /// `%(eolattr)`, `%xNN` (hex byte escape, e.g. `%x09`), and `%%`.
+    /// `%(objectname)`, `%(objecttype)`, `%(objectsize)`, `%(objectsize:padded)`,
+    /// `%(stage)`, `%(eolinfo:index)`, `%(eolinfo:worktree)`, `%(eolattr)`,
+    /// `%xNN` (hex byte escape, e.g. `%x09`), and `%%`.
     #[clap(long = "format", value_name = "FORMAT", overrides_with = "format")]
     pub format: Option<String>,
 
@@ -196,6 +197,13 @@ pub struct LsFilesArgs {
         overrides_with = "with_tree"
     )]
     pub with_tree: Option<String>,
+
+    /// Recursively call `ls-files` on each active/populated submodule in the
+    /// repository. Cannot be combined with `--error-unmatch`, `--with-tree`,
+    /// `-o`/`--others`, `-d`/`--deleted`, `-m`/`--modified`, `-u`/`--unmerged`,
+    /// or `-i`/`--ignored`.
+    #[clap(long = "recurse-submodules")]
+    pub recurse_submodules: bool,
 
     /// Limit output to files matching the given pathspec(s)
     #[clap(value_name = "pathspec")]
@@ -285,6 +293,9 @@ enum FormatToken {
     Path,
     ObjectMode,
     ObjectName,
+    ObjectType,
+    ObjectSize,
+    ObjectSizePadded,
     Stage,
     EolInfoIndex,
     EolInfoWorktree,
@@ -301,7 +312,7 @@ fn bad_format_error(detail: impl std::fmt::Display) -> CliError {
         .with_stable_code(StableErrorCode::CliInvalidArguments)
         .with_exit_code(128)
         .with_hint(
-            "supported --format placeholders: %(path), %(objectmode), %(objectname), %(stage), %(eolinfo:index), %(eolinfo:worktree), %(eolattr), %xNN, %%",
+            "supported --format placeholders: %(path), %(objectmode), %(objectname), %(objecttype), %(objectsize), %(objectsize:padded), %(stage), %(eolinfo:index), %(eolinfo:worktree), %(eolattr), %xNN, %%",
         )
 }
 
@@ -362,6 +373,9 @@ impl CompiledFormat {
                         "path" => FormatToken::Path,
                         "objectmode" => FormatToken::ObjectMode,
                         "objectname" => FormatToken::ObjectName,
+                        "objecttype" => FormatToken::ObjectType,
+                        "objectsize" => FormatToken::ObjectSize,
+                        "objectsize:padded" => FormatToken::ObjectSizePadded,
                         "stage" => FormatToken::Stage,
                         "eolinfo:index" => FormatToken::EolInfoIndex,
                         "eolinfo:worktree" => FormatToken::EolInfoWorktree,
@@ -397,15 +411,23 @@ impl CompiledFormat {
             .any(|t| matches!(t, FormatToken::EolAttr))
     }
 
+    fn needs_object_size(&self) -> bool {
+        self.tokens
+            .iter()
+            .any(|t| matches!(t, FormatToken::ObjectSize | FormatToken::ObjectSizePadded))
+    }
+
     fn render_entry(
         &self,
         entry: &FileEntry,
         display: &str,
         abbrev: Option<usize>,
         eol_ctx: &EolContext,
+        storage: Option<&crate::utils::client_storage::ClientStorage>,
         out: &mut Vec<u8>,
     ) {
         let mut eol_cache = EntryEolCache::default();
+        let mut cached_size: Option<Option<usize>> = None;
         for token in &self.tokens {
             match token {
                 FormatToken::Literal(bytes) => out.extend_from_slice(bytes),
@@ -422,6 +444,46 @@ impl CompiledFormat {
                             None => hash,
                         };
                         out.extend_from_slice(rendered.as_bytes());
+                    }
+                }
+                FormatToken::ObjectType => {
+                    let obj_type = match entry.mode.as_deref() {
+                        Some("160000") => "commit",
+                        Some("040000") => "tree",
+                        Some(_) => "blob",
+                        None => "",
+                    };
+                    out.extend_from_slice(obj_type.as_bytes());
+                }
+                FormatToken::ObjectSize | FormatToken::ObjectSizePadded => {
+                    let size_opt = *cached_size.get_or_insert_with(|| {
+                        if matches!(entry.mode.as_deref(), Some("160000" | "040000") | None) {
+                            return None;
+                        }
+                        if let Some(hash_str) = entry.hash.as_deref()
+                            && let Ok(oid) =
+                                crate::internal::object_format::parse_repo_oid(hash_str)
+                            && let Some(store) = storage
+                            && let Ok(bytes) = store.get(&oid)
+                        {
+                            return Some(bytes.len());
+                        }
+                        entry.stat.as_ref().map(|s| s.size as usize)
+                    });
+                    match (token, size_opt) {
+                        (FormatToken::ObjectSize, Some(sz)) => {
+                            let _ = write!(out, "{sz}");
+                        }
+                        (FormatToken::ObjectSize, None) => {
+                            out.push(b'-');
+                        }
+                        (FormatToken::ObjectSizePadded, Some(sz)) => {
+                            let _ = write!(out, "{sz:>7}");
+                        }
+                        (FormatToken::ObjectSizePadded, None) => {
+                            out.extend_from_slice(b"      -");
+                        }
+                        _ => {}
                     }
                 }
                 FormatToken::Stage => {
@@ -485,6 +547,32 @@ pub async fn execute_safe(args: LsFilesArgs, output: &OutputConfig) -> CliResult
 }
 
 fn validate_format_combinations(args: &LsFilesArgs, json: bool) -> CliResult<()> {
+    if args.recurse_submodules {
+        if args.error_unmatch {
+            return Err(CliError::fatal(
+                "ls-files --recurse-submodules does not support --error-unmatch",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128)
+            .with_hint("omit --error-unmatch when using --recurse-submodules"));
+        }
+        if args.with_tree.is_some()
+            || args.others
+            || args.deleted
+            || args.modified
+            || args.unmerged
+            || args.ignored
+        {
+            return Err(
+                CliError::fatal("ls-files --recurse-submodules unsupported mode")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(128)
+                    .with_hint(
+                        "--recurse-submodules only supports cached listing (-c/-s/-t/-v/--stage/--format)",
+                    ),
+            );
+        }
+    }
     if args.format.is_some() {
         if args.short || args.stage || args.others || args.tag || args.deduplicate || args.eol {
             return Err(CliError::fatal(
@@ -512,6 +600,88 @@ fn validate_format_combinations(args: &LsFilesArgs, json: bool) -> CliResult<()>
         .with_hint("omit --with-tree or remove -s/--stage/-u/--unmerged"));
     }
     Ok(())
+}
+
+const MAX_SUBMODULE_RECURSION_DEPTH: usize = 16;
+
+/// Locate a populated submodule's index file (`.libra/index`, `.git/index`, or
+/// a `.git` gitfile pointing to a gitdir with `index`), returning `None` if the
+/// submodule is unpopulated or has no readable index.
+fn find_populated_submodule_index(sub_workdir: &Path) -> Option<std::path::PathBuf> {
+    let libra_idx = sub_workdir.join(".libra").join("index");
+    if libra_idx.is_file() {
+        return Some(libra_idx);
+    }
+    let git_entry = sub_workdir.join(".git");
+    let meta = fs::symlink_metadata(&git_entry).ok()?;
+    if meta.is_dir() {
+        let idx = git_entry.join("index");
+        return idx.is_file().then_some(idx);
+    }
+    if meta.is_file() {
+        let text = fs::read_to_string(&git_entry).ok()?;
+        let line = text.lines().next()?.trim();
+        let raw_dir = line
+            .strip_prefix("gitdir:")
+            .or_else(|| line.strip_prefix("libradir:"))?
+            .trim();
+        if raw_dir.is_empty() {
+            return None;
+        }
+        let gitdir = if Path::new(raw_dir).is_absolute() {
+            std::path::PathBuf::from(raw_dir)
+        } else {
+            sub_workdir.join(raw_dir)
+        };
+        let idx = gitdir.join("index");
+        return idx.is_file().then_some(idx);
+    }
+    None
+}
+
+/// Recursively collect cached entries from a populated submodule's index under
+/// `prefix/` (matching Git's `ls-files --recurse-submodules`). Returns `true`
+/// if the submodule was populated and recursed, `false` if unpopulated (in
+/// which case the caller emits the gitlink entry itself).
+fn collect_submodule_cached_entries(
+    sub_workdir: &Path,
+    prefix: &str,
+    depth: usize,
+    entries: &mut Vec<FileEntry>,
+) -> bool {
+    if depth >= MAX_SUBMODULE_RECURSION_DEPTH {
+        return false;
+    }
+    let Some(idx_path) = find_populated_submodule_index(sub_workdir) else {
+        return false;
+    };
+    let Ok(sub_index) = Index::load(&idx_path) else {
+        return false;
+    };
+    for stage in 0u8..=3u8 {
+        for sub_entry in sub_index.tracked_entries(stage) {
+            let full_path = format!("{prefix}/{}", sub_entry.name);
+            if sub_entry.mode == 0o160000 {
+                let nested_workdir = sub_workdir.join(&sub_entry.name);
+                if collect_submodule_cached_entries(&nested_workdir, &full_path, depth + 1, entries)
+                {
+                    continue;
+                }
+            }
+            let status = if stage > 0 { "unmerged" } else { "cached" };
+            entries.push(FileEntry {
+                path: full_path,
+                hash: Some(sub_entry.hash.to_string()),
+                mode: Some(format!("{:06o}", sub_entry.mode)),
+                stage: Some(stage as u32),
+                status: status.to_string(),
+                skip_worktree: sub_entry.flags.skip_worktree,
+                assume_valid: sub_entry.flags.assume_valid,
+                stat: Some(CachedStat::from_entry(sub_entry)),
+            });
+        }
+    }
+    true
 }
 
 fn tree_item_mode_to_index_mode(mode: TreeItemMode) -> u32 {
@@ -701,6 +871,17 @@ async fn run_ls_files(
         for stage in stages {
             for entry in index.tracked_entries(*stage) {
                 let worktree_path = workdir.join(&entry.name);
+                if _args.recurse_submodules
+                    && entry.mode == 0o160000
+                    && collect_submodule_cached_entries(
+                        &worktree_path,
+                        &entry.name,
+                        0,
+                        &mut entries,
+                    )
+                {
+                    continue;
+                }
                 // `-i`: among cached entries, list only those matching an exclude
                 // pattern — standard sources under `--exclude-standard`,
                 // `--exclude-per-directory`, or an explicit `-x`/`-X` pattern
@@ -1822,13 +2003,27 @@ fn render_output(
         worktree_root: if need_worktree_eol { pinned_root } else { None },
     };
 
+    let need_object_size = compiled_format.is_some_and(CompiledFormat::needs_object_size);
+    let obj_storage = if need_object_size {
+        util::try_objects_storage().ok()
+    } else {
+        None
+    };
+
     let mut stdout = std::io::stdout().lock();
     let mut format_buf = Vec::new();
     for entry in entries {
         let display = display_path(&entry.path, &cwd_relative, args.full_name);
         if let Some(compiled) = compiled_format {
             format_buf.clear();
-            compiled.render_entry(entry, &display, args.abbrev, &eol_ctx, &mut format_buf);
+            compiled.render_entry(
+                entry,
+                &display,
+                args.abbrev,
+                &eol_ctx,
+                obj_storage.as_ref(),
+                &mut format_buf,
+            );
             stdout
                 .write_all(&format_buf)
                 .map_err(|source| stdout_write_error("write ls-files output", source))?;

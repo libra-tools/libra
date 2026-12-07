@@ -7055,7 +7055,7 @@ const MAX_SIMPLIFY_EXTERNAL_ANCESTOR_VISITS: usize = 4096;
 /// - Rewrites parents through omitted single-parent chains, deduplicates
 ///   parents, prunes redundant ancestors in the simplified DAG, and retains
 ///   undecorated merge commits with `>= 2` distinct non-redundant parents.
-/// - Rewrites `commit.parent_commit_ids` in memory on kept commits so
+/// - Rewrites commit parents in memory on kept commits so // SHALLOW-DISPLAY
 ///   `--parents`, `%p`/`%P`, `--graph`, `--children`, and `--json` all display
 ///   the simplified parent graph.
 fn simplify_history_by_decoration(
@@ -7241,7 +7241,7 @@ fn simplify_history_by_decoration(
     for mut entry in traversed {
         let id = entry.commit.id;
         if kept.contains(&id) {
-            entry.commit.parent_commit_ids = rewritten_parents.remove(&id).unwrap_or_default();
+            entry.commit.parent_commit_ids = rewritten_parents.remove(&id).unwrap_or_default(); // SHALLOW-DISPLAY
             out.push(entry);
         }
     }
@@ -7964,6 +7964,7 @@ pub(crate) async fn generate_diff_with_options(
             diff_filter_allows(&options.diff_filter, status)
         });
     }
+    let mut driver_funcname_cache: HashMap<String, Option<regex::Regex>> = HashMap::new();
     for item in &mut diffs {
         let path = match options.relative.as_deref() {
             Some(prefix) => PathBuf::from(format!("{prefix}/{}", item.path)),
@@ -8005,19 +8006,23 @@ pub(crate) async fn generate_diff_with_options(
                 .unwrap_or_default();
             item.data = diff::rewrite_unified_diff_histogram(&item.data, &old_text, &new_text);
         }
-        // DIFF-11 (#913): attach default hunk-header function context for
-        // `format-patch`, `show`, and `log -p` (per-driver `xfuncname` remains
-        // deferred in DEFER-DIFF-15).
+        // DFP-28 / DIFF-11 (#913): attach hunk-header function context for
+        // `format-patch`, `show`, and `log -p`, honoring `.gitattributes`
+        // `diff=<driver>` + `diff.<driver>.xfuncname`/`funcname` with fallback
+        // to the default `utils::funcname` rule.
         if item.data.contains("\n@@ ")
             && let Some(old_hash) = old_map.get(&path)
         {
             let old_bytes = load_commit_blob_content(old_hash)?;
             let old_text = String::from_utf8_lossy(&old_bytes);
+            let regex =
+                diff::resolve_funcname_regex_for_path(&path, &mut driver_funcname_cache).await;
+            let replace_existing = regex.is_some();
             item.data = diff::append_function_context_with_regex(
                 std::mem::take(&mut item.data),
                 &old_text,
-                None,
-                false,
+                regex,
+                replace_existing,
             );
         }
         if options.full_index {
@@ -9571,8 +9576,8 @@ mod tests {
             simplify_history_by_decoration(traversed, &shallow, &refs, tip_id, &args, &[], false);
         let ids: Vec<ObjectHash> = simplified.iter().map(|c| c.commit.id).collect();
         assert_eq!(ids, vec![tip_id, mid_id, root_id]);
-        assert_eq!(simplified[0].commit.parent_commit_ids, vec![mid_id]);
-        assert_eq!(simplified[1].commit.parent_commit_ids, vec![root_id]);
-        assert!(simplified[2].commit.parent_commit_ids.is_empty());
+        assert_eq!(simplified[0].commit.parent_commit_ids, vec![mid_id]); // SHALLOW-DISPLAY
+        assert_eq!(simplified[1].commit.parent_commit_ids, vec![root_id]); // SHALLOW-DISPLAY
+        assert!(simplified[2].commit.parent_commit_ids.is_empty()); // SHALLOW-DISPLAY
     }
 }

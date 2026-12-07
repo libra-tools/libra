@@ -10474,3 +10474,380 @@ fn cherry_pick_serializes_with_checkout_via_branch_attach_lock() {
         "linked worktree HEAD must now be on branch `other`"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PLM-07 (#543): Git conflict advice, selective --skip, unborn --abort,
+// sequencer option persistence, and t3511 -s/-x footer formatting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plm07_conflict_advice_no_commit_and_selective_skip() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], p),
+        "switch side",
+    );
+    fs::write(p.join("tracked.txt"), "side-change\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], p), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "picked", "--no-verify"], p),
+        "commit picked",
+    );
+    let picked = cp_rev_parse(p, "HEAD");
+    fs::write(p.join("extra.txt"), "extra\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "extra.txt"], p), "add extra");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "commit second",
+    );
+    let second = cp_rev_parse(p, "HEAD");
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    fs::write(p.join("tracked.txt"), "main-change\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], p), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main-diverge", "--no-verify"], p),
+        "commit main",
+    );
+
+    // 1. --no-commit conflict emits `could not apply <short>... picked`, does NOT mention --continue/--skip, and sets no CHERRY_PICK_HEAD.
+    let nc = run_libra_command(&["cherry-pick", "--no-commit", &picked], p);
+    assert_eq!(nc.status.code(), Some(1));
+    let nc_err = String::from_utf8_lossy(&nc.stderr);
+    assert!(
+        nc_err.contains(&format!("could not apply {}... picked", &picked[..7])),
+        "stderr={nc_err}"
+    );
+    assert!(!nc_err.contains("--continue"), "stderr={nc_err}");
+    assert!(!nc_err.contains("--skip"), "stderr={nc_err}");
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "CHERRY_PICK_HEAD"], p)
+            .status
+            .success(),
+        "cherry-pick --no-commit must not set CHERRY_PICK_HEAD"
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD"], p),
+        "reset after nc",
+    );
+
+    // 2. Normal cherry-pick conflict emits `could not apply <short>... picked` + --continue/--skip/--abort hints.
+    let cp = run_libra_command(&["cherry-pick", &picked, &second], p);
+    assert_eq!(cp.status.code(), Some(1));
+    let cp_err = String::from_utf8_lossy(&cp.stderr);
+    assert!(
+        cp_err.contains(&format!("could not apply {}... picked", &picked[..7])),
+        "stderr={cp_err}"
+    );
+    assert!(
+        cp_err.contains("After resolving the conflicts"),
+        "stderr={cp_err}"
+    );
+    assert!(
+        cp_err.contains("libra cherry-pick --continue"),
+        "stderr={cp_err}"
+    );
+    assert!(
+        cp_err.contains("libra cherry-pick --skip"),
+        "stderr={cp_err}"
+    );
+    assert!(
+        cp_err.contains("libra cherry-pick --abort"),
+        "stderr={cp_err}"
+    );
+
+    // 3. Selective --skip advice (TC-0428): while stopped on conflict, launching another cherry-pick advises --skip.
+    let mid_stopped = run_libra_command(&["cherry-pick", &second], p);
+    assert!(!mid_stopped.status.success());
+    let mid_stopped_err = String::from_utf8_lossy(&mid_stopped.stderr);
+    assert!(
+        mid_stopped_err.contains("--skip"),
+        "expected --skip advice: {mid_stopped_err}"
+    );
+
+    // Resolve and commit externally (stop_concluded = true): launching another cherry-pick omits --skip.
+    fs::write(p.join("tracked.txt"), "resolved\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], p),
+        "stage resolved",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "manual resolution", "--no-verify"], p),
+        "manual commit",
+    );
+    let mid_concluded = run_libra_command(&["cherry-pick", &second], p);
+    assert!(!mid_concluded.status.success());
+    let mid_concluded_err = String::from_utf8_lossy(&mid_concluded.stderr);
+    assert!(
+        !mid_concluded_err.contains("--skip"),
+        "concluded stop must omit --skip advice: {mid_concluded_err}"
+    );
+    assert_cli_success(&run_libra_command(&["cherry-pick", "--quit"], p), "quit");
+}
+
+#[test]
+fn plm07_unborn_abort_refuses_branch_yet_to_be_born_tc0470() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("tracked.txt"), "mod\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "c2",
+    );
+    let c2 = cp_rev_parse(p, "HEAD");
+    fs::write(p.join("fresh.txt"), "fresh\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "fresh.txt"], p), "add fresh");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], p),
+        "c3",
+    );
+    let c3 = cp_rev_parse(p, "HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "unborn-tc0470"], p),
+        "switch orphan",
+    );
+    let conflict = run_libra_command(&["cherry-pick", &c2, &c3], p);
+    assert!(!conflict.status.success());
+
+    // Abort while HEAD is still unborn fails with `cannot abort from a branch yet to be born`.
+    let abort = run_libra_command(&["cherry-pick", "--abort"], p);
+    assert_eq!(abort.status.code(), Some(128));
+    let abort_err = String::from_utf8_lossy(&abort.stderr);
+    assert!(
+        abort_err.contains("cannot abort from a branch yet to be born"),
+        "expected Git unborn abort message, got: {abort_err}"
+    );
+
+    // Skipping the conflicted commit still works cleanly and lands c3 as root commit.
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--skip"], p),
+        "skip works after refused unborn abort",
+    );
+    assert_eq!(log_subjects(p), vec!["c3"]);
+}
+
+#[test]
+fn plm07_continue_nil_patch_and_option_persistence() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], p),
+        "switch side",
+    );
+    fs::write(p.join("tracked.txt"), "side\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side-commit", "--no-verify"], p),
+        "commit side",
+    );
+    let side = cp_rev_parse(p, "HEAD");
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    fs::write(p.join("tracked.txt"), "main\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], p), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main-commit", "--no-verify"], p),
+        "commit main",
+    );
+
+    // 1. Default pick resolved to nil patch (ours) stops on --continue and allows --skip (TC-0438/0449).
+    let cp = run_libra_command(&["cherry-pick", &side], p);
+    assert!(!cp.status.success());
+    fs::write(p.join("tracked.txt"), "main\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], p),
+        "resolve to ours",
+    );
+    let cont = run_libra_command(&["cherry-pick", "--continue"], p);
+    assert!(
+        !cont.status.success(),
+        "nil resolution without --keep-redundant-commits must stop"
+    );
+    assert!(
+        String::from_utf8_lossy(&cont.stderr).contains("The previous cherry-pick is now empty"),
+        "stderr={}",
+        String::from_utf8_lossy(&cont.stderr)
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--skip"], p),
+        "skip nil patch",
+    );
+
+    // 2. `--keep-redundant-commits -x -s` persists through conflict + `--continue` (TC-0430/0440/0485).
+    let cp2 = run_libra_command(
+        &["cherry-pick", "--keep-redundant-commits", "-x", "-s", &side],
+        p,
+    );
+    assert!(!cp2.status.success());
+    fs::write(p.join("tracked.txt"), "main\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], p),
+        "resolve to ours",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--continue"], p),
+        "--continue remembers --keep-redundant-commits -x -s",
+    );
+    let msg = cp_head_message(p);
+    assert!(
+        msg.contains(&format!("(cherry picked from commit {side})")),
+        "{msg}"
+    );
+    assert!(msg.contains("Signed-off-by:"), "{msg}");
+}
+
+#[test]
+fn plm07_dash_x_and_signoff_footer_formatting_t3511() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "user.email",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "src"], p),
+        "switch src",
+    );
+    // 1. One-line subject with no trailing NL.
+    fs::write(p.join("f1.txt"), "1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f1.txt"], p), "add f1");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--cleanup=verbatim",
+                "-m",
+                "one-liner",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit f1",
+    );
+    let c1 = cp_rev_parse(p, "HEAD");
+
+    // 2. Commit with existing `(cherry picked from commit ...)` footer.
+    fs::write(p.join("f2.txt"), "2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f2.txt"], p), "add f2");
+    let msg2 = format!("has-x-footer\n\n(cherry picked from commit {c1})");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--cleanup=verbatim", "-m", &msg2, "--no-verify"],
+            p,
+        ),
+        "commit f2",
+    );
+    let c2 = cp_rev_parse(p, "HEAD");
+
+    // 3. Commit ending with committer's own Signed-off-by.
+    fs::write(p.join("f3.txt"), "3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f3.txt"], p), "add f3");
+    let msg3 = "has-sob\n\nSigned-off-by: Test User <test@example.com>\n";
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--cleanup=verbatim", "-m", msg3, "--no-verify"],
+            p,
+        ),
+        "commit f3",
+    );
+    let c3 = cp_rev_parse(p, "HEAD");
+
+    // 4. Commit with dirty whitespace for `-x` cleanup (TC-0530).
+    fs::write(p.join("f4.txt"), "4\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f4.txt"], p), "add f4");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--cleanup=verbatim",
+                "-m",
+                "msg   \n\n\nbody   \n\n",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit f4",
+    );
+    let c4 = cp_rev_parse(p, "HEAD");
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+
+    let head_body = || {
+        let raw = cp_head_message(p);
+        raw.split_once("\n\n")
+            .map(|(_, body)| body.trim_end_matches('\n').to_string())
+            .unwrap_or(raw)
+    };
+
+    // TC-0488/0525: -x -s on one-liner inserts blank line before footer, no blank line between -x and -s.
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "-x", "-s", &c1], p),
+        "pick c1",
+    );
+    assert_eq!(
+        head_body(),
+        format!(
+            "one-liner\n\n(cherry picked from commit {c1})\nSigned-off-by: Test User <test@example.com>"
+        )
+    );
+
+    // TC-0498/0499/0529: existing `(cherry picked from ...)` treated as conforming footer (single \n).
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "-s", &c2], p),
+        "pick c2 -s",
+    );
+    assert_eq!(
+        head_body(),
+        format!(
+            "has-x-footer\n\n(cherry picked from commit {c1})\nSigned-off-by: Test User <test@example.com>"
+        )
+    );
+
+    // TC-0494: -s refrains from duplicating trailing committer SOB.
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "-s", &c3], p),
+        "pick c3 -s",
+    );
+    assert_eq!(
+        head_body(),
+        "has-sob\n\nSigned-off-by: Test User <test@example.com>"
+    );
+
+    // TC-0495: -x -s adds SOB after -x even when trailing SOB already matched committer.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD~1"], p),
+        "reset c3",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "-x", "-s", &c3], p),
+        "pick c3 -x -s",
+    );
+    assert_eq!(
+        head_body(),
+        format!(
+            "has-sob\n\nSigned-off-by: Test User <test@example.com>\n(cherry picked from commit {c3})\nSigned-off-by: Test User <test@example.com>"
+        )
+    );
+
+    // TC-0530: -x cleans trailing spaces and extra blank lines.
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "-x", &c4], p),
+        "pick c4 -x",
+    );
+    assert_eq!(
+        head_body(),
+        format!("msg\n\nbody\n\n(cherry picked from commit {c4})")
+    );
+}

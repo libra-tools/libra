@@ -83,8 +83,14 @@ enum RevertError {
         parents: usize,
     },
 
-    #[error("revert produced conflicts in: {paths}")]
-    Conflicts { paths: String },
+    #[error("{}", format_could_not_revert(.commit, .subject))]
+    Conflicts {
+        commit: String,
+        subject: String,
+        #[allow(dead_code)]
+        paths: String,
+        no_commit: bool,
+    },
 
     #[error(
         "a revert is already in progress; finish it with 'libra revert --continue', skip the current commit with '--skip', or cancel with '--abort'"
@@ -155,6 +161,28 @@ enum RevertError {
 
     #[error("{0}")]
     Editor(String),
+}
+
+fn format_could_not_revert(commit: &str, subject: &str) -> String {
+    if subject.is_empty() {
+        format!("could not revert {commit}...")
+    } else {
+        format!("could not revert {commit}... {subject}")
+    }
+}
+
+fn revert_conflict_display(commit_id: &ObjectHash) -> (String, String) {
+    let short_oid = short_display_hash(&commit_id.to_string()).to_string();
+    let subject = load_object::<Commit>(commit_id)
+        .ok()
+        .and_then(|commit| {
+            let (body, _) = parse_commit_msg(&commit.message);
+            body.lines()
+                .find(|line| !line.trim().is_empty())
+                .map(|line| line.trim().to_string())
+        })
+        .unwrap_or_default();
+    (short_oid, subject)
 }
 
 /// `--edit`: open the configured editor on `initial` and return the raw edited
@@ -354,11 +382,23 @@ impl From<RevertError> for CliError {
                 .with_stable_code(stable_code)
                 .with_exit_code(128)
                 .with_hint("choose a parent number within the merge commit's parent count"),
-            RevertError::Conflicts { .. } => CliError::failure(message)
-                .with_stable_code(stable_code)
-                .with_hint("resolve the conflicts, then run 'libra revert --continue'")
-                .with_hint("or skip this commit with 'libra revert --skip'")
-                .with_hint("or cancel with 'libra revert --abort'"),
+            RevertError::Conflicts { no_commit, .. } => {
+                let err = CliError::failure(message)
+                    .with_stable_code(stable_code)
+                    .with_exit_code(1);
+                if no_commit {
+                    err.with_hint(
+                        "after resolving the conflicts, mark the corrected paths with 'libra add <paths>' or 'libra rm <paths>'",
+                    )
+                } else {
+                    err.with_hint(
+                        "After resolving the conflicts, mark them with \"libra add/rm <pathspec>\", then run \"libra revert --continue\".",
+                    )
+                    .with_hint(
+                        "You can instead skip this commit with \"libra revert --skip\", or abort with \"libra revert --abort\".",
+                    )
+                }
+            }
             RevertError::InvalidCleanup(_) => CliError::fatal(message)
                 .with_stable_code(stable_code)
                 .with_hint("valid modes: strip, whitespace, verbatim, scissors, default"),
@@ -720,7 +760,10 @@ async fn revert_sequence(
                 last = Some((commit_id.to_string(), revert_commit_id));
             }
             SingleRevertOutcome::Conflicted { conflicted_paths } => {
-                if let Some(orig_head) = orig_head {
+                let (short_oid, subject) = revert_conflict_display(commit_id);
+                if !params.no_commit
+                    && let Some(orig_head) = orig_head
+                {
                     RevertState {
                         orig_head,
                         reverted_commit: commit_id.to_string(),
@@ -743,7 +786,10 @@ async fn revert_sequence(
                     .await?;
                 }
                 return Err(RevertError::Conflicts {
+                    commit: short_oid,
+                    subject,
                     paths: conflicted_paths.join(", "),
+                    no_commit: params.no_commit,
                 });
             }
         }
@@ -2373,10 +2419,13 @@ mod tests {
         );
         assert_eq!(
             RevertError::Conflicts {
+                commit: "deadbee".to_string(),
+                subject: "bad change".to_string(),
                 paths: "src/main.rs".to_string(),
+                no_commit: false,
             }
             .to_string(),
-            "revert produced conflicts in: src/main.rs",
+            "could not revert deadbee... bad change",
         );
         assert_eq!(
             RevertError::LoadObject("ignored".to_string()).to_string(),
@@ -2449,7 +2498,10 @@ mod tests {
         );
         assert_eq!(
             RevertError::Conflicts {
+                commit: "deadbee".to_string(),
+                subject: "bad change".to_string(),
                 paths: "ignored".to_string(),
+                no_commit: false,
             }
             .stable_code(),
             StableErrorCode::ConflictUnresolved,

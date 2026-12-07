@@ -972,6 +972,11 @@ pub struct ApplyArgs {
     #[clap(long = "directory", value_name = "DIR")]
     pub directory: Option<String>,
 
+    /// Action to take when a patch introduces whitespace errors
+    /// (`nowarn`, `warn`, `fix`, `strip`, `error`, or `error-all`).
+    #[clap(long = "whitespace", value_name = "ACTION")]
+    pub whitespace: Option<String>,
+
     /// Strip `<n>` leading path components from each patched path (like
     /// `git apply -p<n>`; default 1).
     #[clap(short = 'p', value_name = "N", default_value_t = 1)]
@@ -990,6 +995,44 @@ struct ApplyOutput {
     files: Vec<String>,
     /// Whether the working tree was written (false for `--check`/`--stat`).
     applied: bool,
+}
+
+fn parse_apply_whitespace_option(raw: &str) -> Result<WhitespaceMode, String> {
+    match raw {
+        "nowarn" => Ok(WhitespaceMode::Nowarn),
+        "warn" => Ok(WhitespaceMode::Warn),
+        "fix" => Ok(WhitespaceMode::Fix),
+        "strip" => Ok(WhitespaceMode::Strip),
+        "error" => Ok(WhitespaceMode::Error),
+        "error-all" => Ok(WhitespaceMode::ErrorAll),
+        other => Err(format!("unrecognized whitespace option '{other}'")),
+    }
+}
+
+async fn resolve_apply_whitespace_mode(cli: Option<&str>) -> CliResult<WhitespaceMode> {
+    if let Some(raw) = cli {
+        return parse_apply_whitespace_option(raw).map_err(|msg| {
+            CliError::command_usage(msg).with_stable_code(StableErrorCode::CliInvalidArguments)
+        });
+    }
+    match crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "apply.whitespace",
+    )
+    .await
+    {
+        Ok(Some(raw)) => parse_apply_whitespace_option(raw.trim()).map_err(|msg| {
+            CliError::fatal(msg)
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+        }),
+        Ok(None) => Ok(WhitespaceMode::Default),
+        Err(err) => Err(CliError::fatal(format!(
+            "failed to read config 'apply.whitespace': {err:#}"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::IoReadFailed)),
+    }
 }
 
 pub async fn execute(args: ApplyArgs) {
@@ -1038,6 +1081,8 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
         ));
     }
 
+    let whitespace_mode = resolve_apply_whitespace_mode(args.whitespace.as_deref()).await?;
+
     // Git compatibility no-op switches (ADR-AP-05): binary payloads are always
     // parsed with full literal/delta, preimage, size, and path-safety checks.
     let _ = (args.binary, args.allow_binary_replacement);
@@ -1045,6 +1090,11 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
     let directory = normalize_optional_directory(args.directory.as_deref()).map_err(usage_error)?;
 
     let named_patches = read_patches(&args.patches).map_err(usage_error)?;
+    let patch_source_label = if named_patches.len() == 1 {
+        named_patches[0].source.clone()
+    } else {
+        "patch".to_string()
+    };
     let mut patch_text = preprocess_named_patches_pipeline(
         &named_patches,
         args.strip,
@@ -1141,6 +1191,54 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
         return Ok(());
     }
 
+    let effective_ws = match whitespace_mode {
+        WhitespaceMode::Default => {
+            if should_apply {
+                WhitespaceMode::Warn
+            } else {
+                WhitespaceMode::Nowarn
+            }
+        }
+        other => other,
+    };
+    let base_ws_rule = if effective_ws != WhitespaceMode::Nowarn {
+        crate::command::diff::options::configured_core_whitespace()
+            .await
+            .map_err(|err| CliError::from(err).with_exit_code(128))?
+    } else {
+        crate::command::diff::options::WhitespaceRule::default()
+    };
+    let ws_issues = if effective_ws != WhitespaceMode::Nowarn {
+        scan_patch_whitespace_issues_with_rules(
+            &patch_text,
+            args.strip,
+            directory.as_deref(),
+            base_ws_rule,
+            &patch_source_label,
+        )
+        .map_err(map_parse_error)?
+    } else {
+        Vec::new()
+    };
+    let apply_patch_text = if should_apply && effective_ws.fixes_whitespace() {
+        Cow::Owned(
+            fix_patch_whitespace_with_rules(
+                &patch_text,
+                args.strip,
+                directory.as_deref(),
+                base_ws_rule,
+            )
+            .map_err(map_parse_error)?,
+        )
+    } else {
+        Cow::Borrowed(patch_text.as_str())
+    };
+    let prepare_ws_mode = if should_apply {
+        effective_ws
+    } else {
+        WhitespaceMode::Default
+    };
+
     let cached_index = if args.cached {
         let index_path = crate::utils::path::index();
         Some(
@@ -1151,12 +1249,14 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
         None
     };
     let prepared = match prepare_patch_for_apply_inner(
-        &patch_text,
+        apply_patch_text.as_ref(),
         args.strip,
         &workdir,
         args.three_way,
         directory.as_deref(),
         cached_index.as_ref(),
+        prepare_ws_mode,
+        base_ws_rule,
     ) {
         Ok(prepared) => prepared,
         Err(PatchPreparationError::DoesNotApply(detail)) => {
@@ -1181,6 +1281,49 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
         Err(PatchPreparationError::Invalid(message)) => return Err(usage_error(message)),
     };
     let files = prepared.targets();
+
+    if !ws_issues.is_empty()
+        && matches!(
+            effective_ws,
+            WhitespaceMode::Error | WhitespaceMode::ErrorAll
+        )
+    {
+        let count = ws_issues.len();
+        let noun = if count == 1 { "line adds" } else { "lines add" };
+        let max_items = if effective_ws == WhitespaceMode::Error {
+            Some(5)
+        } else {
+            None
+        };
+        let diag_lines = format_whitespace_diagnostics(
+            &ws_issues,
+            max_items,
+            format!("error: {count} {noun} whitespace errors."),
+        );
+        if output.is_json() {
+            return Err(CliError::fatal(diag_lines.join("\n"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        for line in diag_lines {
+            eprintln!("{line}");
+        }
+        return Err(CliError::silent_exit(128));
+    }
+
+    if !ws_issues.is_empty() && !output.is_json() && !output.quiet {
+        let count = ws_issues.len();
+        let summary = if should_apply && effective_ws.fixes_whitespace() {
+            let line_noun = if count == 1 { "line" } else { "lines" };
+            format!("warning: {count} {line_noun} applied after fixing whitespace errors.")
+        } else {
+            let noun = if count == 1 { "line adds" } else { "lines add" };
+            format!("warning: {count} {noun} whitespace errors.")
+        };
+        for line in format_whitespace_diagnostics(&ws_issues, Some(5), summary) {
+            eprintln!("{line}");
+        }
+    }
 
     if !should_apply {
         if output.is_json() {
@@ -1863,35 +2006,32 @@ pub(crate) fn preprocess_patch_pipeline(
 }
 
 struct WhitespaceIssue {
+    source: String,
     patch_line: usize,
-    reason: &'static str,
+    reason: String,
     payload: String,
 }
 
-fn added_line_whitespace_reason(line: &str) -> Option<&'static str> {
-    let has_trailing = line.ends_with([' ', '\t']);
-    let bytes = line.as_bytes();
-    let mut saw_space = false;
-    let mut has_space_before_tab = false;
-    for &b in bytes {
-        match b {
-            b' ' => saw_space = true,
-            b'\t' => {
-                if saw_space {
-                    has_space_before_tab = true;
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-    if has_trailing {
-        Some("trailing whitespace.")
-    } else if has_space_before_tab {
-        Some("space before tab in indent.")
-    } else {
-        None
-    }
+fn section_whitespace_rule(
+    headers: &SectionHeaders,
+    section: &str,
+    strip: u32,
+    directory: Option<&str>,
+    base_rule: crate::command::diff::options::WhitespaceRule,
+) -> Result<crate::command::diff::options::WhitespaceRule, String> {
+    let target_path = headers
+        .single_target(section, strip, directory)
+        .ok()
+        .or_else(|| headers.display_target(directory));
+    let rule = match target_path.as_deref() {
+        Some(path) => crate::command::diff::options::resolve_whitespace_rule_for_path(
+            base_rule,
+            Path::new(path),
+        ),
+        None => base_rule,
+    };
+    crate::command::diff::options::validate_whitespace_rule(rule).map_err(|err| err.to_string())?;
+    Ok(rule)
 }
 
 /// Scan validated text hunks for default Git whitespace errors (`blank-at-eol`,
@@ -1900,11 +2040,34 @@ fn scan_patch_whitespace_issues(
     patch_text: &str,
     strip: u32,
 ) -> Result<Vec<WhitespaceIssue>, String> {
+    scan_patch_whitespace_issues_with_rules(
+        patch_text,
+        strip,
+        None,
+        crate::command::diff::options::WhitespaceRule::default(),
+        "patch",
+    )
+}
+
+/// Scan validated text hunks honoring `core.whitespace` and `.gitattributes`
+/// rules (`blank-at-eol`, `space-before-tab`, `indent-with-non-tab`,
+/// `tab-in-indent`, `blank-at-eof`, `cr-at-eol`, `incomplete-line`, `tabwidth`).
+fn scan_patch_whitespace_issues_with_rules(
+    patch_text: &str,
+    strip: u32,
+    directory: Option<&str>,
+    base_rule: crate::command::diff::options::WhitespaceRule,
+    source: &str,
+) -> Result<Vec<WhitespaceIssue>, String> {
     let mut issues = Vec::new();
     let mut budget = PatchMemoryBudget::new(MAX_TOTAL_PATCH_DECODED_BYTES);
     for (section_start_line, section) in split_file_patches_with_lines(patch_text) {
         let headers = parse_section_headers_metadata(&section, strip, &mut budget)?;
         if !headers.has_hunks {
+            continue;
+        }
+        let rule = section_whitespace_rule(&headers, &section, strip, directory, base_rule)?;
+        if rule.disabled {
             continue;
         }
         let raw_lines: Vec<&str> = section.split_inclusive('\n').collect();
@@ -1929,31 +2092,44 @@ fn scan_patch_whitespace_issues(
             let mut new_rem = hdr.new_count;
             let mut hunk_trailing_blank: Option<usize> = None;
             let mut saw_trailing_context = false;
+            let mut last_added: Option<(usize, String, bool)> = None;
             while old_rem > 0 || new_rem > 0 {
                 let Some(&body_raw) = raw_lines.get(idx) else {
                     return Err("corrupt patch: truncated hunk".to_string());
                 };
                 let patch_line = section_start_line + idx;
-                let (body_content, _) = split_line_eol(body_raw);
+                let (body_content, body_eol) = split_line_eol(body_raw);
                 if let Some(added_payload) = body_content.strip_prefix('+') {
                     if new_rem == 0 {
                         return Err("corrupt patch: hunk line count mismatch".to_string());
                     }
                     new_rem -= 1;
                     saw_trailing_context = false;
-                    if let Some(reason) = added_line_whitespace_reason(added_payload) {
+                    let has_cr = body_eol == "\r\n";
+                    let check_slice = if has_cr {
+                        Cow::Owned(format!("{added_payload}\r"))
+                    } else {
+                        Cow::Borrowed(added_payload)
+                    };
+                    let problems =
+                        crate::command::diff::whitespace_problems(check_slice.as_ref(), rule);
+                    if !problems.is_empty() {
                         issues.push(WhitespaceIssue {
+                            source: source.to_string(),
                             patch_line,
-                            reason,
-                            payload: added_payload.to_string(),
+                            reason: format!("{}.", problems.join(", ")),
+                            payload: check_slice.into_owned(),
                         });
                         hunk_trailing_blank = None;
-                    } else if added_payload.is_empty() {
+                        last_added = Some((patch_line, added_payload.to_string(), true));
+                    } else if rule.blank_at_eof && added_payload.is_empty() {
                         if hunk_trailing_blank.is_none() {
                             hunk_trailing_blank = Some(patch_line);
                         }
+                        last_added = Some((patch_line, added_payload.to_string(), false));
                     } else {
                         hunk_trailing_blank = None;
+                        last_added = Some((patch_line, added_payload.to_string(), false));
                     }
                 } else if body_content.starts_with('-') {
                     if old_rem == 0 {
@@ -1962,6 +2138,7 @@ fn scan_patch_whitespace_issues(
                     old_rem -= 1;
                     saw_trailing_context = false;
                     hunk_trailing_blank = None;
+                    last_added = None;
                 } else if body_content.starts_with(' ') || body_content.is_empty() {
                     if old_rem == 0 || new_rem == 0 {
                         return Err("corrupt patch: hunk line count mismatch".to_string());
@@ -1970,8 +2147,32 @@ fn scan_patch_whitespace_issues(
                     new_rem -= 1;
                     saw_trailing_context = true;
                     hunk_trailing_blank = None;
+                    last_added = None;
                 } else if body_content.starts_with('\\') {
-                    // No-newline marker.
+                    // `\ No newline at end of file` on a deleted/context line
+                    // (or mid-hunk) is never a whitespace error.
+                    if let Some((added_line, added_text, already_flagged)) = last_added.take() {
+                        if hunk_trailing_blank == Some(added_line) {
+                            hunk_trailing_blank = None;
+                        }
+                        if rule.incomplete_line {
+                            if already_flagged {
+                                if let Some(last) = issues.last_mut()
+                                    && last.patch_line == added_line
+                                {
+                                    let base = last.reason.trim_end_matches('.');
+                                    last.reason = format!("{base}, no newline at the end of file.");
+                                }
+                            } else {
+                                issues.push(WhitespaceIssue {
+                                    source: source.to_string(),
+                                    patch_line: added_line,
+                                    reason: "no newline at the end of file.".to_string(),
+                                    payload: added_text,
+                                });
+                            }
+                        }
+                    }
                 } else {
                     return Err(format!(
                         "corrupt patch: unexpected line in hunk: '{body_content}'"
@@ -1979,16 +2180,46 @@ fn scan_patch_whitespace_issues(
                 }
                 idx += 1;
             }
+            if let Some(&after_raw) = raw_lines.get(idx)
+                && split_line_eol(after_raw).0.starts_with('\\')
+            {
+                idx += 1;
+                if let Some((added_line, added_text, already_flagged)) = last_added.take() {
+                    if hunk_trailing_blank == Some(added_line) {
+                        hunk_trailing_blank = None;
+                    }
+                    if rule.incomplete_line {
+                        if already_flagged {
+                            if let Some(last) = issues.last_mut()
+                                && last.patch_line == added_line
+                            {
+                                let base = last.reason.trim_end_matches('.');
+                                last.reason = format!("{base}, no newline at the end of file.");
+                            }
+                        } else {
+                            issues.push(WhitespaceIssue {
+                                source: source.to_string(),
+                                patch_line: added_line,
+                                reason: "no newline at the end of file.".to_string(),
+                                payload: added_text,
+                            });
+                        }
+                    }
+                }
+            }
             last_hunk_trailing_blank_line = if saw_trailing_context {
                 None
             } else {
                 hunk_trailing_blank
             };
         }
-        if let Some(eof_line) = last_hunk_trailing_blank_line {
+        if rule.blank_at_eof
+            && let Some(eof_line) = last_hunk_trailing_blank_line
+        {
             issues.push(WhitespaceIssue {
+                source: source.to_string(),
                 patch_line: eof_line,
-                reason: "new blank line at EOF.",
+                reason: "new blank line at EOF.".to_string(),
                 payload: String::new(),
             });
         }
@@ -2004,10 +2235,20 @@ fn format_whitespace_diagnostics(
     let mut lines = Vec::new();
     let limit = max_items.unwrap_or(issues.len()).min(issues.len());
     for issue in &issues[..limit] {
-        lines.push(format!("patch:{}: {}", issue.patch_line, issue.reason));
-        if !issue.payload.is_empty() {
+        lines.push(format!(
+            "{}:{}: {}",
+            issue.source, issue.patch_line, issue.reason
+        ));
+        if issue.reason == "new blank line at EOF." {
+            lines.push("+".to_string());
+        } else if !issue.payload.is_empty() {
             lines.push(format!("+{}", issue.payload));
         }
+    }
+    if issues.len() > limit {
+        let squelched = issues.len() - limit;
+        let noun = if squelched == 1 { "error" } else { "errors" };
+        lines.push(format!("warning: squelched {squelched} whitespace {noun}"));
     }
     lines.push(summary);
     lines
@@ -2018,10 +2259,25 @@ fn format_whitespace_diagnostics(
 /// hunks, preserving line endings (`\r\n` vs `\n`), context lines, deleted
 /// lines, headers, binary sections, and verified SVN empty deletions.
 fn fix_patch_whitespace(patch_text: &str, strip: u32) -> Result<String, String> {
+    fix_patch_whitespace_with_rules(
+        patch_text,
+        strip,
+        None,
+        crate::command::diff::options::WhitespaceRule::default(),
+    )
+}
+
+fn fix_patch_whitespace_with_rules(
+    patch_text: &str,
+    strip: u32,
+    directory: Option<&str>,
+    base_rule: crate::command::diff::options::WhitespaceRule,
+) -> Result<String, String> {
     let mut out = String::with_capacity(patch_text.len());
     let mut budget = PatchMemoryBudget::new(MAX_TOTAL_PATCH_DECODED_BYTES);
     for section in split_file_patches(patch_text) {
-        let fixed = fix_section_whitespace(&section, strip, &mut budget)?;
+        let fixed =
+            fix_section_whitespace_with_rule(&section, strip, directory, base_rule, &mut budget)?;
         out.push_str(&fixed);
         if out.len() > MAX_PATCH_BYTES {
             return Err(format!(
@@ -2033,13 +2289,19 @@ fn fix_patch_whitespace(patch_text: &str, strip: u32) -> Result<String, String> 
     Ok(out)
 }
 
-fn fix_section_whitespace(
+fn fix_section_whitespace_with_rule(
     section: &str,
     strip: u32,
+    directory: Option<&str>,
+    base_rule: crate::command::diff::options::WhitespaceRule,
     budget: &mut PatchMemoryBudget,
 ) -> Result<String, String> {
     let headers = parse_section_headers_metadata(section, strip, budget)?;
     if !headers.has_hunks {
+        return Ok(section.to_string());
+    }
+    let rule = section_whitespace_rule(&headers, section, strip, directory, base_rule)?;
+    if rule.disabled {
         return Ok(section.to_string());
     }
     let raw_lines: Vec<&str> = section.split_inclusive('\n').collect();
@@ -2080,10 +2342,11 @@ fn fix_section_whitespace(
                     return Err("corrupt patch: hunk line count mismatch".to_string());
                 }
                 new_rem -= 1;
-                let fixed_payload = fix_added_line_whitespace(added_payload);
+                let (fixed_payload, fixed_eol) =
+                    fix_added_line_whitespace_with_rule(added_payload, body_eol, rule);
                 out.push('+');
                 out.push_str(&fixed_payload);
-                out.push_str(body_eol);
+                out.push_str(fixed_eol);
             } else if body_content.starts_with('-') {
                 if old_rem == 0 {
                     return Err("corrupt patch: hunk line count mismatch".to_string());
@@ -2116,61 +2379,118 @@ fn fix_section_whitespace(
     Ok(out)
 }
 
-/// Apply Git's default `--whitespace=fix` transformation to a single added line
-/// payload (without its leading `'+'` or trailing line ending):
-/// - strip trailing ASCII spaces and tabs (`blank-at-eol`),
-/// - normalize spaces followed by a tab in the leading indentation into
-///   8-column tab stops (`space-before-tab`).
-fn fix_added_line_whitespace(line: &str) -> Cow<'_, str> {
-    let trimmed = line.trim_end_matches([' ', '\t']);
+/// Apply Git's `--whitespace=fix` transformation to a single added line
+/// payload according to `rule`.
+fn fix_added_line_whitespace_with_rule<'a>(
+    line: &'a str,
+    eol: &'a str,
+    rule: crate::command::diff::options::WhitespaceRule,
+) -> (Cow<'a, str>, &'a str) {
+    let tabwidth = rule.tabwidth.max(1);
+    let fixed_eol = if rule.blank_at_eol && !rule.cr_at_eol && eol == "\r\n" {
+        "\n"
+    } else {
+        eol
+    };
+    let trimmed = if rule.blank_at_eol {
+        line.trim_end_matches([' ', '\t'])
+    } else {
+        line
+    };
     let bytes = trimmed.as_bytes();
     let mut indent_end = 0usize;
     let mut has_space_before_tab = false;
+    let mut has_tab = false;
     let mut saw_space = false;
+    let mut consecutive_spaces = 0usize;
+    let mut has_indent_with_spaces = false;
     while indent_end < bytes.len() {
         match bytes[indent_end] {
             b' ' => {
                 saw_space = true;
+                consecutive_spaces += 1;
+                if consecutive_spaces >= tabwidth {
+                    has_indent_with_spaces = true;
+                }
                 indent_end += 1;
             }
             b'\t' => {
+                has_tab = true;
                 if saw_space {
                     has_space_before_tab = true;
                 }
                 saw_space = false;
+                consecutive_spaces = 0;
                 indent_end += 1;
             }
             _ => break,
         }
     }
-    if !has_space_before_tab {
-        return Cow::Borrowed(trimmed);
+
+    if rule.tab_in_indent && has_tab {
+        let mut fixed = String::with_capacity(trimmed.len() + tabwidth);
+        let mut col = 0usize;
+        for &b in &bytes[..indent_end] {
+            match b {
+                b' ' => {
+                    fixed.push(' ');
+                    col += 1;
+                }
+                b'\t' => {
+                    let spaces = tabwidth - (col % tabwidth);
+                    for _ in 0..spaces {
+                        fixed.push(' ');
+                    }
+                    col += spaces;
+                }
+                _ => break,
+            }
+        }
+        fixed.push_str(&trimmed[indent_end..]);
+        return (Cow::Owned(fixed), fixed_eol);
     }
 
-    let mut fixed = String::with_capacity(trimmed.len());
-    let mut col = 0usize;
-    let mut pending_spaces = 0usize;
-    for &b in &bytes[..indent_end] {
-        match b {
-            b' ' => pending_spaces += 1,
-            b'\t' => {
-                let total = col + pending_spaces;
-                let next_stop = (total / 8 + 1) * 8;
-                let tabs = (next_stop - col) / 8;
-                for _ in 0..tabs {
-                    fixed.push('\t');
+    if (rule.indent_with_non_tab && has_indent_with_spaces)
+        || (rule.space_before_tab && has_space_before_tab)
+    {
+        let mut fixed = String::with_capacity(trimmed.len());
+        let mut col = 0usize;
+        let mut pending_spaces = 0usize;
+        for &b in &bytes[..indent_end] {
+            match b {
+                b' ' => pending_spaces += 1,
+                b'\t' => {
+                    let total = col + pending_spaces;
+                    let next_stop = (total / tabwidth + 1) * tabwidth;
+                    let tabs = (next_stop - col) / tabwidth;
+                    for _ in 0..tabs {
+                        fixed.push('\t');
+                    }
+                    col = next_stop;
+                    pending_spaces = 0;
                 }
-                col = next_stop;
-                pending_spaces = 0;
+                _ => break,
             }
-            _ => break,
         }
+        if rule.indent_with_non_tab {
+            let tabs = pending_spaces / tabwidth;
+            let rem_spaces = pending_spaces % tabwidth;
+            for _ in 0..tabs {
+                fixed.push('\t');
+            }
+            for _ in 0..rem_spaces {
+                fixed.push(' ');
+            }
+        } else {
+            for _ in 0..pending_spaces {
+                fixed.push(' ');
+            }
+        }
+        fixed.push_str(&trimmed[indent_end..]);
+        return (Cow::Owned(fixed), fixed_eol);
     }
-    for _ in 0..pending_spaces {
-        fixed.push(' ');
-    }
-    fixed.push_str(&trimmed[indent_end..]);
-    Cow::Owned(fixed)
+
+    (Cow::Borrowed(trimmed), fixed_eol)
 }
 
 /// Keep only sections matching `--include` (when any) and not matching
@@ -3433,6 +3753,7 @@ pub(crate) fn prepare_patch_for_apply(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_patch_for_apply_inner(
     patch_text: &str,
     strip: u32,
@@ -3440,13 +3761,15 @@ fn prepare_patch_for_apply_inner(
     three_way: bool,
     directory: Option<&str>,
     cached_index: Option<&git_internal::internal::index::Index>,
+    whitespace: WhitespaceMode,
+    base_ws_rule: crate::command::diff::options::WhitespaceRule,
 ) -> Result<PreparedPatch, PatchPreparationError> {
     let resolver_mode = if three_way {
         BaseResolverMode::LocalBounded
     } else {
         BaseResolverMode::None
     };
-    prepare_patch_with_options_and_budget(
+    prepare_patch_with_context_and_budget_and_rule(
         patch_text,
         strip,
         workdir,
@@ -3454,6 +3777,9 @@ fn prepare_patch_for_apply_inner(
         three_way,
         directory,
         cached_index,
+        None,
+        whitespace,
+        base_ws_rule,
         MAX_TOTAL_PATCH_DECODED_BYTES,
     )
 }
@@ -3494,6 +3820,35 @@ fn prepare_patch_with_context_and_budget(
     cached_index: Option<&git_internal::internal::index::Index>,
     context: Option<usize>,
     whitespace: WhitespaceMode,
+    budget_limit: usize,
+) -> Result<PreparedPatch, PatchPreparationError> {
+    prepare_patch_with_context_and_budget_and_rule(
+        patch_text,
+        strip,
+        workdir,
+        resolver_mode,
+        allow_binary_threeway,
+        directory,
+        cached_index,
+        context,
+        whitespace,
+        crate::command::diff::options::WhitespaceRule::default(),
+        budget_limit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_patch_with_context_and_budget_and_rule(
+    patch_text: &str,
+    strip: u32,
+    workdir: &Path,
+    resolver_mode: BaseResolverMode<'_>,
+    allow_binary_threeway: bool,
+    directory: Option<&str>,
+    cached_index: Option<&git_internal::internal::index::Index>,
+    context: Option<usize>,
+    whitespace: WhitespaceMode,
+    base_ws_rule: crate::command::diff::options::WhitespaceRule,
     budget_limit: usize,
 ) -> Result<PreparedPatch, PatchPreparationError> {
     let invalid = PatchPreparationError::Invalid;
@@ -3952,6 +4307,7 @@ fn prepare_patch_with_context_and_budget(
                 &resolver_mode,
                 context,
                 whitespace,
+                base_ws_rule,
                 &mut budget,
             )
             .map_err(map_reason)?;
@@ -4043,6 +4399,91 @@ fn prepare_patch_with_context_and_budget(
                 &resolver_mode,
                 context,
                 whitespace,
+                base_ws_rule,
+                &mut budget,
+            )
+            .map_err(map_reason)?;
+            let content = applied.content;
+            let mode = applied
+                .mode
+                .or_else(|| results.get(&from).and_then(|entry| entry.mode));
+            if from_was_symlink && !mode.is_some_and(|m| m & 0o170000 != 0o120000) {
+                symlink_targets.insert(to.clone());
+            }
+            if applied.conflicted {
+                conflicted.push(to.clone());
+            }
+            if applied.clean_merge {
+                clean_merges.push(to.clone());
+            }
+            if let Some(mut sides) = applied.conflict_sides {
+                sides.theirs_mode = sides.theirs_mode.or(mode);
+                store_conflict_sides(&mut conflict_side_map, &mut budget, to.clone(), sides)?;
+            }
+            store_entry(
+                &mut order,
+                &mut results,
+                &mut all_touched_targets,
+                &mut symlink_targets,
+                &mut budget,
+                to,
+                SectionEntry {
+                    content: Some(content),
+                    permissions,
+                    mode,
+                    mode_only: false,
+                },
+            )?;
+            continue;
+        }
+
+        // ---- Non-rename cross-path sections (e.g. `diff --no-index pre post`:
+        // `diff --git a/pre b/post` with neither side `/dev/null` and no
+        // `rename from`/`copy from` headers; DFP-22 / #856). ----
+        if let Some((from, to)) = headers
+            .cross_path_pair(section, strip, dir_ref)
+            .map_err(PatchPreparationError::Invalid)?
+        {
+            validate_target_virtual(
+                &from,
+                workdir,
+                &root,
+                cached_index,
+                &mut pending_file_ancestors,
+            )
+            .map_err(invalid)?;
+            validate_target_virtual(
+                &to,
+                workdir,
+                &root,
+                cached_index,
+                &mut pending_file_ancestors,
+            )
+            .map_err(invalid)?;
+            all_touched_targets.insert(from.clone());
+            all_touched_targets.insert(to.clone());
+            let from_was_symlink = symlink_targets.contains(&from)
+                || results
+                    .get(&from)
+                    .and_then(|entry| entry.mode)
+                    .is_some_and(|mode| mode & 0o170000 == 0o120000);
+            let (base, permissions) = load_base(
+                &root,
+                cached_index,
+                &results,
+                &mut symlink_targets,
+                &mut budget,
+                &from,
+            )?;
+            let applied = apply_section_content(
+                section,
+                &mut headers,
+                base,
+                &to,
+                &resolver_mode,
+                context,
+                whitespace,
+                base_ws_rule,
                 &mut budget,
             )
             .map_err(map_reason)?;
@@ -4219,6 +4660,7 @@ fn prepare_patch_with_context_and_budget(
             &resolver_mode,
             context,
             whitespace,
+            base_ws_rule,
             &mut budget,
         )
         .map_err(map_reason)?;
@@ -4360,13 +4802,13 @@ fn apply_text_patch(
     base_text: &str,
     patch: &diffy::Patch<'_, str>,
     context: Option<usize>,
-    whitespace: WhitespaceMode,
+    fix_blank_at_eof: bool,
 ) -> Result<String, ()> {
-    if context.is_none() && !whitespace.fixes_whitespace() {
+    if context.is_none() && !fix_blank_at_eof {
         return diffy::apply(base_text, patch).map_err(|_| ());
     }
     if context.is_some()
-        && !whitespace.fixes_whitespace()
+        && !fix_blank_at_eof
         && let Ok(applied) = diffy::apply(base_text, patch)
     {
         return Ok(applied);
@@ -4497,11 +4939,7 @@ fn apply_text_patch(
 
         // `--whitespace=fix`/`strip` `blank-at-eof`: when the final hunk reaches EOF
         // with zero trailing context, strip trailing newly-added blank lines.
-        if whitespace.fixes_whitespace()
-            && is_last_hunk
-            && matched_trail == 0
-            && pos + pre_len == lines.len()
-        {
+        if fix_blank_at_eof && is_last_hunk && matched_trail == 0 && pos + pre_len == lines.len() {
             let trailing_added = hunk_lines
                 .iter()
                 .rev()
@@ -4543,6 +4981,7 @@ fn apply_section_content(
     resolver_mode: &BaseResolverMode<'_>,
     context: Option<usize>,
     whitespace: WhitespaceMode,
+    base_ws_rule: crate::command::diff::options::WhitespaceRule,
     budget: &mut PatchMemoryBudget,
 ) -> Result<SectionApplied, SectionApplyError> {
     let mode = headers
@@ -4628,7 +5067,13 @@ fn apply_section_content(
     budget
         .check_live_fits(expected_output, "prepared patch output")
         .map_err(SectionApplyError::Invalid)?;
-    match apply_text_patch(base_text, &patch, context, whitespace) {
+    let ws_rule = crate::command::diff::options::resolve_whitespace_rule_for_path(
+        base_ws_rule,
+        Path::new(target),
+    );
+    let fix_blank_at_eof =
+        whitespace.fixes_whitespace() && !ws_rule.disabled && ws_rule.blank_at_eof;
+    match apply_text_patch(base_text, &patch, context, fix_blank_at_eof) {
         Ok(result) => Ok(SectionApplied {
             content: result.into_bytes(),
             mode,
@@ -4667,7 +5112,8 @@ fn apply_section_content(
             budget
                 .check_live_fits(theirs_bound, "three-way patch reconstruction")
                 .map_err(SectionApplyError::Invalid)?;
-            let Ok(theirs) = apply_text_patch(&recorded_base, &patch, context, whitespace) else {
+            let Ok(theirs) = apply_text_patch(&recorded_base, &patch, context, fix_blank_at_eof)
+            else {
                 return Err(SectionApplyError::DoesNotApply(format!(
                     "patch does not apply to '{target}'"
                 )));
@@ -4748,6 +5194,12 @@ pub(crate) fn patch_targets_with_directory(
             continue;
         }
         if let (Some(from), Some(to)) = headers.copy_pair(dir_ref) {
+            resolve_safe(&from, &workdir)?;
+            resolve_safe(&to, &workdir)?;
+            push(to);
+            continue;
+        }
+        if let Some((from, to)) = headers.cross_path_pair(section, strip, dir_ref)? {
             resolve_safe(&from, &workdir)?;
             resolve_safe(&to, &workdir)?;
             push(to);
@@ -4976,6 +5428,60 @@ impl SectionHeaders {
                 .clone()
                 .map(|path| project_target(path, directory)),
         )
+    }
+
+    /// For a git-style patch with differing non-`/dev/null` old and new paths
+    /// and no explicit `rename from`/`copy from` headers (e.g. a `diff --no-index`
+    /// two-file patch `diff --git a/pre b/post`), return `(source, dest)` after
+    /// `-p<strip>` stripping and optional `--directory` projection (`DFP-22`).
+    fn cross_path_pair(
+        &self,
+        section: &str,
+        strip: u32,
+        directory: Option<&str>,
+    ) -> Result<Option<(String, String)>, String> {
+        if !self.is_git_diff
+            || self.rename_from.is_some()
+            || self.copy_from.is_some()
+            || self.new_file_mode.is_some()
+            || self.deleted_file_mode.is_some()
+            || self.svn_empty_delete_target.is_some()
+        {
+            return Ok(None);
+        }
+        let (old_path, new_path) = if self.has_hunks {
+            let normalized = normalize_section_header_crlf_for_diffy(section);
+            let patch = diffy::Patch::from_str(normalized.as_ref())
+                .map_err(|error| format!("malformed patch: {error}"))?;
+            let (old_raw, new_raw) = (patch.original(), patch.modified());
+            if old_raw == Some("/dev/null") || new_raw == Some("/dev/null") {
+                return Ok(None);
+            }
+            let Some(old_raw) = old_raw else {
+                return Ok(None);
+            };
+            let Some(new_raw) = new_raw else {
+                return Ok(None);
+            };
+            let old_stripped = strip_validated_raw_path(old_raw, strip)?.ok_or_else(|| {
+                format!("cannot strip {strip} path component(s) from '{old_raw}'")
+            })?;
+            let new_stripped = strip_validated_raw_path(new_raw, strip)?.ok_or_else(|| {
+                format!("cannot strip {strip} path component(s) from '{new_raw}'")
+            })?;
+            (old_stripped, new_stripped)
+        } else if let (Some(old), Some(new)) = (&self.git_old, &self.git_new) {
+            (old.clone(), new.clone())
+        } else {
+            return Ok(None);
+        };
+        if old_path == new_path {
+            return Ok(None);
+        }
+        Ok(Some((
+            project_target(old_path, directory),
+            project_target(new_path, directory),
+        )))
     }
 
     fn display_target(&self, directory: Option<&str>) -> Option<String> {

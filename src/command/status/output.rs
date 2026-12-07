@@ -197,22 +197,44 @@ pub(super) async fn render_status_to_writer(
     // Standard human format
     render_human_status(data, args, &mut buffer)?;
     if args.verbose > 0 {
-        let staged = crate::command::diff::status_staged_diff_text()
+        let staged = crate::command::diff::status_staged_diff_text(args.verbose >= 2)
             .await
             .map_err(|error| CliError::failure(error.to_string()))?;
         if args.verbose == 1 {
-            buffer.push(b'\n');
-            buffer.extend_from_slice(staged.as_bytes());
+            if !staged.is_empty() {
+                if !buffer.ends_with(b"\n\n") {
+                    buffer.push(b'\n');
+                }
+                buffer.extend_from_slice(staged.as_bytes());
+                if !staged.ends_with('\n') {
+                    buffer.push(b'\n');
+                }
+            }
         } else {
-            buffer.extend_from_slice(b"\nChanges to be committed:\n");
-            buffer.extend_from_slice(staged.as_bytes());
-            buffer.extend_from_slice(
-                b"--------------------------------------------------\nChanges not staged for commit:\n",
-            );
             let unstaged = crate::command::diff::status_worktree_diff_text()
                 .await
                 .map_err(|error| CliError::failure(error.to_string()))?;
-            buffer.extend_from_slice(unstaged.as_bytes());
+            if !staged.is_empty() || !unstaged.is_empty() {
+                if !buffer.ends_with(b"\n\n") {
+                    buffer.push(b'\n');
+                }
+                if !staged.is_empty() {
+                    buffer.extend_from_slice(b"Changes to be committed:\n");
+                    buffer.extend_from_slice(staged.as_bytes());
+                    if !staged.ends_with('\n') {
+                        buffer.push(b'\n');
+                    }
+                }
+                if !unstaged.is_empty() {
+                    buffer.extend_from_slice(
+                        b"--------------------------------------------------\nChanges not staged for commit:\n",
+                    );
+                    buffer.extend_from_slice(unstaged.as_bytes());
+                    if !unstaged.ends_with('\n') {
+                        buffer.push(b'\n');
+                    }
+                }
+            }
         }
     }
     writer.write_all(&buffer).map_err(write_error)?;

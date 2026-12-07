@@ -268,3 +268,7 @@ When **no** explicit positive revision is given and `<file>` is absent from `HEA
 | Non-existent or non-commit `--ignore-rev` (e.g. `X^{tree}`), or missing object OID in `--ignore-revs-file` | `LBR-CLI-003` | 129 |
 | History walk, copy-scan, tree enumeration, reverse traversal (16 MiB/blob, 200,000 lines, 256 MiB cumulative scan), or ignored-hunk fuzzy matching budget exceeded (64 KiB/line, 4 MiB / 16,384 lines per hunk, 16 MiB cumulative, 64M similarity ops) | `LBR-REPO-003` | 128 |
 | Failed to read the commit, tree, index, tag, or staged blob object | `LBR-REPO-002` | 128 |
+## Wave AE Notes (`DFP-21`)
+
+- Adds `--indent-heuristic` and `--no-indent-heuristic` (last-wins; overrides `diff.indentHeuristic`) for hunk/line attribution parity (`t4061`).
+- Supports `old..new` commit range specifications in `libra blame old..new <file>`.

@@ -15,7 +15,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 | 卡片 | Issue | 优先级 | 类型 | 依赖 | 状态 | 标题 |
 | --- | ---: | --- | --- | --- | --- | --- |
 | `DFP-01` | `#529` | `P0` | `implementation` | DFP-24, DFP-25, DFP-26, DFP-27, DFP-28 | `pending` | Close format-patch #529 residuals (--base in rev list, --all, hunk headers, exit 128, am rerere/--empty/--abort, FP-12/TC-0072 audit) |
-| `DFP-02` | `#544` | `P1` | `implementation` | DFP-05 | `pending` | Close diff-files #544 residuals (apply --whitespace=error & t4124 rules, DEFER-DFF-02 option audit, DFF-03 closeout) |
+| `DFP-02` | `#544` | `P1` | `implementation` | DFP-05 | `done / locally-accepted` | Close diff-files #544 residuals (apply --whitespace=error & t4124 rules, DEFER-DFF-02 option audit, DFF-03 closeout) |
 | `DFP-03` | `#555` | `P1` | `implementation` | DFP-08, DFP-01 | `pending` | Close diff-tree #555 residuals (DEFER-DTR-05 options, D-layout .libra decisions, t4103/t4150 verification & DTR-05/CLOSE-555) |
 | `DFP-04` | `#785` | `P1` | `implementation` | - | `done / locally-accepted` | Complete diff -B/--break-rewrites binary rewrite, --summary rewrite line, explicit thresholds, and commit summary parity (#785) |
 | `DFP-05` | `#806` | `P0` | `implementation` | - | `done / locally-accepted` | Fix diff-files -s/--no-patch clearing all prior format flags before trailing -p (TC-1063 / #806) |
@@ -33,15 +33,15 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 | `DFP-17` | `#847` | `P2` | `verify_and_test` | DFP-09, DFP-16 | `done / locally-accepted` | Verify and test attached -X<param> dirstat options with -M and -C -C (t4047#7/#11/#15 / #847) |
 | `DFP-18` | `#849` | `P0` | `implementation` | - | `done / locally-accepted` | Auto-route outside-repo two-path libra diff to --no-index and honor GIT_CEILING_DIRECTORIES (#849) |
 | `DFP-19` | `#850` | `P1` | `verify_and_test` | DFP-18 | `done / locally-accepted` | Verify and test outside-repo diff --quiet --ignore-all-space under GIT_CEILING_DIRECTORIES (t4035#21 / #850) |
-| `DFP-20` | `#853` | `P1` | `implementation` | - | `pending` | Fix rm -f on tracked file replaced by directory to complete diff -I t4013#216 (#853) |
-| `DFP-21` | `#855` | `P1` | `implementation` | - | `pending` | Add --[no-]indent-heuristic to blame, diff-tree, and diff-index (t4061#10/#12/#16/#18/#22 / #855) |
-| `DFP-22` | `#856` | `P1` | `implementation` | - | `pending` | Support applying non-rename cross-path --no-index patches (a/pre -> b/post) in libra apply (t4065#5 / #856) |
+| `DFP-20` | `#853` | `P1` | `implementation` | - | `done / locally-accepted` | Fix rm -f on tracked file replaced by directory to complete diff -I t4013#216 (#853) |
+| `DFP-21` | `#855` | `P1` | `implementation` | - | `done / locally-accepted` | Add --[no-]indent-heuristic to blame, diff-tree, and diff-index (t4061#10/#12/#16/#18/#22 / #855) |
+| `DFP-22` | `#856` | `P1` | `implementation` | - | `done / locally-accepted` | Support applying non-rename cross-path --no-index patches (a/pre -> b/post) in libra apply (t4065#5 / #856) |
 | `DFP-23` | `#859` | `P1` | `implementation` | - | `done / locally-accepted` | Pass live worktree path to GIT_EXTERNAL_DIFF and verify typechange & --output (t4020#5/#6 / #859) |
 | `DFP-24` | `#886` | `P1` | `implementation` | - | `done / locally-accepted` | Fold long From: (and general) headers at 78 columns under --no-encode-email-headers (TC-1469 / #886) |
-| `DFP-25` | `#891` | `P1` | `implementation` | - | `pending` | Implement format-patch --description-file <path> cover-letter composition (TC-1504 / #891) |
+| `DFP-25` | `#891` | `P1` | `implementation` | - | `done / locally-accepted` | Implement format-patch --description-file <path> cover-letter composition (TC-1504 / #891) |
 | `DFP-26` | `#905` | `P1` | `implementation` | - | `done / locally-accepted` | Emit diffstat --summary lines (rename/create/delete/mode) in format-patch cover letters and patches (#905) |
 | `DFP-27` | `#906` | `P1` | `implementation` | - | `done / locally-accepted` | Align invalid format.coverFromDescription and --cover-from-description exit code to 128 and Git diagnostic (#906) |
-| `DFP-28` | `#913` | `P1` | `implementation` | - | `pending` | Wire per-driver diff.<driver>.funcname/xfuncname into format-patch, show, and log -p (#913) |
+| `DFP-28` | `#913` | `P1` | `implementation` | - | `done / locally-accepted` | Wire per-driver diff.<driver>.funcname/xfuncname into format-patch, show, and log -p (#913) |
 
 ## 任务卡明细
 
@@ -101,7 +101,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-02] Issue #544: Close diff-files #544 residuals (apply --whitespace=error & t4124 rules, DEFER-DFF-02 option audit, DFF-03 closeout)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: `DFP-05`
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AE, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: `DFP-05`
 - **基线现状（`bf950be`）**：`DFF-01` (bare paths for `diff-files -p target`, TC-3086..3090), `DFF-02` (`-p`/`-s`/`--no-patch`/`--raw`), `DFF-04` (`--patch-with-raw`, `--no-ext-diff`, stat-dirty double-LF), and `DIFF-05/05B/05C` (9 `diff-files` stat/summary formats) are landed on `bf950be`. Still missing: (1) `src/command/apply.rs:1659-1680` only implements `WhitespaceMode::Default` and `WhitespaceMode::Fix` — `--whitespace=error`, `error-all`, `warn`, `nowarn`, and `strip` (`DEFER-AP-02` / `DEFER-DFF-01`) are unimplemented, blocking Body Scenario 1, Comments #1, #3, and Comment #5 (TC-3086..3090 downstream `apply --whitespace=error`/`--check`); (2) the 4 unenumerated 0.23.49 `diff-files` option rejections (`DEFER-DFF-02`) and audit card `DFF-03` remain unresolved.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Scenario 1 & `DEFER-DFF-01` / `DEFER-AP-02`: `error: 1 line adds whitespace errors.` (7 upstream cases; `libra apply --whitespace=error` unimplemented).
@@ -128,11 +128,11 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   4. Add end-to-end tests in `tests/command/apply_test.rs` and `tests/command/diff_plumbing_test.rs` covering `t4124#81..#85` (`diff-files -p target | apply --whitespace=error`/`--check`), incomplete context/EOF lines, and `DFF-03` closeout checks.
   5. Update `COMPATIBILITY.md:214,263`, `docs/commands/{apply,diff-files}.md`, `docs/commands/zh-CN/{apply,diff-files}.md`, `docs/development/commands/{apply,diff-files}.md`, and sync `../libra-backend` (`--only apply diff-files`).
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra apply` accepts `--whitespace=<nowarn|warn|fix|error|error-all|strip>` with Git-compatible checking of `blank-at-eol`, `space-before-tab`, `indent-with-non-tab`, `tab-in-indent`, `blank-at-eof`, `cr-at-eol` (honoring `core.whitespace` and `.gitattributes`).
-  - [ ] AC2: `libra apply --whitespace=error` rejects patches introducing whitespace errors with `error: N line(s) add(s) whitespace errors.` (exit 128) and leaves index/worktree untouched; incomplete context lines and corrected incomplete EOF lines (`\ No newline at end of file`) are NOT falsely flagged as whitespace errors (`t4124-apply-ws-rule.sh`, Body Scenario 1, Comments #1 & #3).
-  - [ ] AC3: Downstream `t4124-apply-ws-rule.sh` #81-#85 (TC-3086..3090, Comment #5) pass end-to-end: `libra diff-files -p target` generates the patch and `libra apply --whitespace=error` / `--check` validates it identically to Git.
-  - [ ] AC4: All 4 previously unenumerated 0.23.49 `diff-files` option rejections (`DEFER-DFF-02`) are audited from the upstream t4000/t4124/t201x matrix and either implemented in `DiffFilesArgs` or explicitly documented as unsupported in `COMPATIBILITY.md:263` (`DFF-03` closeout satisfied).
-  - [ ] AC5: Both SQLite and pure-Redb nextest runs pass, and `COMPATIBILITY.md`, `docs/commands/{diff-files,apply}.md` (EN + zh-CN), and `../libra-backend` are synced.
+  - [x] AC1: `libra apply` accepts `--whitespace=<nowarn|warn|fix|error|error-all|strip>` with Git-compatible checking of `blank-at-eol`, `space-before-tab`, `indent-with-non-tab`, `tab-in-indent`, `blank-at-eof`, `cr-at-eol` (honoring `core.whitespace` and `.gitattributes`).
+  - [x] AC2: `libra apply --whitespace=error` rejects patches introducing whitespace errors with `error: N line(s) add(s) whitespace errors.` (exit 128) and leaves index/worktree untouched; incomplete context lines and corrected incomplete EOF lines (`\ No newline at end of file`) are NOT falsely flagged as whitespace errors (`t4124-apply-ws-rule.sh`, Body Scenario 1, Comments #1 & #3).
+  - [x] AC3: Downstream `t4124-apply-ws-rule.sh` #81-#85 (TC-3086..3090, Comment #5) pass end-to-end: `libra diff-files -p target` generates the patch and `libra apply --whitespace=error` / `--check` validates it identically to Git.
+  - [x] AC4: All 4 previously unenumerated 0.23.49 `diff-files` option rejections (`DEFER-DFF-02`) are audited from the upstream t4000/t4124/t201x matrix and either implemented in `DiffFilesArgs` or explicitly documented as unsupported in `COMPATIBILITY.md:263` (`DFF-03` closeout satisfied).
+  - [x] AC5: Both SQLite and pure-Redb nextest runs pass, and `COMPATIBILITY.md`, `docs/commands/{diff-files,apply}.md` (EN + zh-CN), and `../libra-backend` are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test diff_plumbing_test`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test diff_plumbing_test`
@@ -681,7 +681,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-20] Issue #853: Fix rm -f on tracked file replaced by directory to complete diff -I t4013#216 (#853)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AE, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`DIFF-22` and `DIFF-49` implemented `-I<regex>` hunk suppression across patch, raw, name-only, name-status, `--quiet`, and `--exit-code` (covering Body ACs #1-#3 and Comment #1 TC-1318 / `t4015#61`). Still broken on `bf950be`: Body AC #4 (`t4013-diff-various.sh#216` cleanup `libra rm -f file2` after tracked `file2` is replaced by a directory on disk) fails in `src/command/remove.rs:265-272, 528` (`matched_directory_prefixes` flags `workdir.join(&path).is_dir()` even when `file2` is an exact tracked file entry with no tracked children under `file2/`), and `remove.rs:428-435` calls `fs::remove_file(&path)` which fails with `IsADirectory` (`EISDIR`). `DIFF-22R` release gate also remains pending.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body AC #4: `t/t4013-diff-various.sh#216` (TC-1261) cleanup runs `git rm -f file2` after tracked file `file2` is replaced by an empty directory on disk, currently failing at `src/command/remove.rs:267-272, 428-435, 528` (`not removing 'file2' recursively without -r` and `EISDIR`).
@@ -697,9 +697,9 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   3. Add an integration test in `tests/command/diff_test.rs` and `tests/command/remove_test.rs` reproducing the entire `t4013-diff-various.sh#216` sequence (including replacing tracked `file2` with an empty directory, running `diff --raw/--name-only/--name-status --ignore-blank-lines -I".*"`, `diff --quiet -I".*"`, and cleanup `libra rm -f file2`), plus a control test ensuring `libra rm dir` without `-r` on a directory with tracked children still fails.
   4. Verify `COMPATIBILITY.md:218,260` accurately reflect `rm -f` and `diff -I` behavior; sync `docs/commands/{rm,diff}.md` (EN + zh-CN) and `../libra-backend` if updated.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: When a tracked file `file2` has been replaced on disk by an empty directory, `libra rm -f file2` (without `-r`) removes `file2` from the index (and removes the empty directory or handles `IsADirectory` matching Git's `rm.c`), exiting 0 instead of `not removing 'file2' recursively without -r` or `EISDIR` (Body AC #4 TC-1261 / `t4013-diff-various.sh#216`).
-  - [ ] AC2: Genuine recursive directory removal (`libra rm dir` where tracked files exist at `dir/...` without `-r`) STILL fails with `not removing 'dir' recursively without -r`.
-  - [ ] AC3: Full `t4013-diff-various.sh#216` flow (`diff --raw/--name-only/--name-status --ignore-blank-lines -I".*"`, `diff --quiet -I".*"`, and cleanup `rm -f file2`) plus `t4015#61` (`diff -I. --exit-code`) pass on both SQLite and pure-Redb (`DIFF-22R` closeout satisfied).
+  - [x] AC1: When a tracked file `file2` has been replaced on disk by an empty directory, `libra rm -f file2` (without `-r`) removes `file2` from the index (and removes the empty directory or handles `IsADirectory` matching Git's `rm.c`), exiting 0 instead of `not removing 'file2' recursively without -r` or `EISDIR` (Body AC #4 TC-1261 / `t4013-diff-various.sh#216`).
+  - [x] AC2: Genuine recursive directory removal (`libra rm dir` where tracked files exist at `dir/...` without `-r`) STILL fails with `not removing 'dir' recursively without -r`.
+  - [x] AC3: Full `t4013-diff-various.sh#216` flow (`diff --raw/--name-only/--name-status --ignore-blank-lines -I".*"`, `diff --quiet -I".*"`, and cleanup `rm -f file2`) plus `t4015#61` (`diff -I. --exit-code`) pass on both SQLite and pure-Redb (`DIFF-22R` closeout satisfied).
 - **验证命令**：
   - `cargo nextest run --test command_test remove_test`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test remove_test`
@@ -709,7 +709,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-21] Issue #855: Add --[no-]indent-heuristic to blame, diff-tree, and diff-index (t4061#10/#12/#16/#18/#22 / #855)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AE, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`DIFF-10` implemented `--indent-heuristic` / `--no-indent-heuristic` in `src/command/diff.rs:623` (covering Body TC-1272 and Comments #1-#2 TC-1273/1274). Still missing on `bf950be`: (1) `BlameArgs` (`src/command/blame.rs:78`) has NO `--indent-heuristic` or `--no-indent-heuristic` flags and `compute_equal_pairs` (`blame.rs:209-245`) does not apply indent-heuristic hunk compaction (Comments #3-#4 TC-1275/1276); (2) `DiffTreeArgs` (`src/command/diff_plumbing.rs:47-123`) and `DiffIndexArgs` (`src/command/diff_plumbing.rs:128-159`) both lack `--indent-heuristic` / `--no-indent-heuristic` (Comments #5-#7 TC-1279/1280/1283).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Comment #3: TC-1275 (`t/t4061-diff-indent.sh#10`) `libra blame --indent-heuristic old..new -- spaces.txt` rejected (`BlameArgs` lacks `--indent-heuristic`).
@@ -737,10 +737,10 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   4. Add integration tests in `tests/command/blame_test.rs` (`t4061#10` & `#12`: `spaces.txt` attribution with `--indent-heuristic` vs `--no-indent-heuristic`) and `tests/command/diff_plumbing_test.rs` (`t4061#16`, `#18`, `#22`: `diff-tree` and `diff-index` with `--indent-heuristic` and `--no-indent-heuristic`).
   5. Update `COMPATIBILITY.md:261,262,267`, `docs/commands/{blame,diff-tree,diff-index}.md`, `docs/commands/zh-CN/{blame,diff-tree,diff-index}.md`, `docs/development/commands/{blame,diff-tree,diff-index}.md`, and sync `../libra-backend` (`--only blame diff-tree diff-index`).
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra blame` accepts `--indent-heuristic` and `--no-indent-heuristic` (last-one-wins, defaulting to `diff.indentHeuristic` config / `true`), applying Git's indent-heuristic hunk shifting to parent-vs-child diff alignment so `blame --indent-heuristic old..new -- spaces.txt` and `blame --no-indent-heuristic old..new -- spaces.txt` match Git attribution (Comments #3-#4: TC-1275 / `t4061#10`, TC-1276 / `t4061#12`).
-  - [ ] AC2: `libra diff-tree` accepts `--indent-heuristic` and `--no-indent-heuristic` (last-one-wins) and forwards them to the shared diff engine so `diff-tree --[no-]indent-heuristic -p old new -- spaces.txt` matches Git (Comments #5-#6: TC-1279 / `t4061#16`, TC-1280 / `t4061#18`).
-  - [ ] AC3: `libra diff-index` accepts `--indent-heuristic` and `--no-indent-heuristic` (last-one-wins) and forwards them to the shared diff engine so `diff-index --indent-heuristic -p old -- spaces.txt` matches Git (Comment #7: TC-1283 / `t4061#22`).
-  - [ ] AC4: Both SQLite and pure-Redb nextest runs pass, and `COMPATIBILITY.md:261,262,267`, `docs/commands/{blame,diff-tree,diff-index}.md` (EN + zh-CN), and `../libra-backend` are synced.
+  - [x] AC1: `libra blame` accepts `--indent-heuristic` and `--no-indent-heuristic` (last-one-wins, defaulting to `diff.indentHeuristic` config / `true`), applying Git's indent-heuristic hunk shifting to parent-vs-child diff alignment so `blame --indent-heuristic old..new -- spaces.txt` and `blame --no-indent-heuristic old..new -- spaces.txt` match Git attribution (Comments #3-#4: TC-1275 / `t4061#10`, TC-1276 / `t4061#12`).
+  - [x] AC2: `libra diff-tree` accepts `--indent-heuristic` and `--no-indent-heuristic` (last-one-wins) and forwards them to the shared diff engine so `diff-tree --[no-]indent-heuristic -p old new -- spaces.txt` matches Git (Comments #5-#6: TC-1279 / `t4061#16`, TC-1280 / `t4061#18`).
+  - [x] AC3: `libra diff-index` accepts `--indent-heuristic` and `--no-indent-heuristic` (last-one-wins) and forwards them to the shared diff engine so `diff-index --indent-heuristic -p old -- spaces.txt` matches Git (Comment #7: TC-1283 / `t4061#22`).
+  - [x] AC4: Both SQLite and pure-Redb nextest runs pass, and `COMPATIBILITY.md:261,262,267`, `docs/commands/{blame,diff-tree,diff-index}.md` (EN + zh-CN), and `../libra-backend` are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test blame_test`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test blame_test`
@@ -751,7 +751,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-22] Issue #856: Support applying non-rename cross-path --no-index patches (a/pre -> b/post) in libra apply (t4065#5 / #856)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AE, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`DIFF-43` fixed `libra diff --no-index pre post` to emit `diff --git a/pre b/post`, `--- a/pre`, `+++ b/post` (Body AC #1), but explicitly excluded `libra apply`. On `bf950be`, `src/command/apply.rs:6373-6379` (`patch_target`) unconditionally selects `new_raw` (`post`) for non-deletion git diffs when no `rename from`/`rename to` metadata is present, causing `libra apply diff` after `mv post expected_post` to fail with `error: cannot inspect patch target 'post': No such file or directory` (failing Body AC #2-#3 / TC-1301 / `t4065#5`).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body AC #2 & AC #3: `libra apply diff` fails on the `diff --git a/pre b/post` patch generated by `libra diff --no-index --anchored=a --anchored=c pre post` after `mv post expected_post` (`error: cannot inspect patch target 'post': No such file or directory`, TC-1301 / `t4065-diff-anchored.sh#5`).
@@ -767,9 +767,9 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   4. Add an integration test in `tests/command/apply_test.rs` (and `tests/command/diff_test.rs`) reproducing `t4065-diff-anchored.sh#5` verbatim: `libra diff --no-index --anchored=a --anchored=c pre post`, move `post` to `expected_post`, run `libra apply`, and assert `post == expected_post` and `pre` remains intact.
   5. Update `COMPATIBILITY.md:214` if needed to document `--no-index` cross-path patch application.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra apply` applies a `diff --git a/<old> b/<new>` patch (with `--- a/<old>` and `+++ b/<new>` and NO `rename from`/`rename to` headers, as produced by `diff --no-index pre post`) by reading source content from `<old>` (`pre`) and writing the patched output to `<new>` (`post`) even when `<new>` does not exist on disk (Body AC #2 & AC #3: TC-1301 / `t4065-diff-anchored.sh#5`).
-  - [ ] AC2: Existing `libra apply` semantics for same-path modify, add (`/dev/null` -> `b/f`), delete (`a/f` -> `/dev/null`), and explicit `rename from`/`rename to` patches remain unchanged and preserve path-traversal safety checks on both `<old>` and `<new>`.
-  - [ ] AC3: End-to-end test `libra diff --no-index --anchored=a --anchored=c pre post >diff && mv post expected_post && libra apply diff` leaves `post` byte-identical to `expected_post` on both SQLite and pure-Redb.
+  - [x] AC1: `libra apply` applies a `diff --git a/<old> b/<new>` patch (with `--- a/<old>` and `+++ b/<new>` and NO `rename from`/`rename to` headers, as produced by `diff --no-index pre post`) by reading source content from `<old>` (`pre`) and writing the patched output to `<new>` (`post`) even when `<new>` does not exist on disk (Body AC #2 & AC #3: TC-1301 / `t4065-diff-anchored.sh#5`).
+  - [x] AC2: Existing `libra apply` semantics for same-path modify, add (`/dev/null` -> `b/f`), delete (`a/f` -> `/dev/null`), and explicit `rename from`/`rename to` patches remain unchanged and preserve path-traversal safety checks on both `<old>` and `<new>`.
+  - [x] AC3: End-to-end test `libra diff --no-index --anchored=a --anchored=c pre post >diff && mv post expected_post && libra apply diff` leaves `post` byte-identical to `expected_post` on both SQLite and pure-Redb.
 - **验证命令**：
   - `cargo nextest run --test command_test apply_test`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test apply_test`
@@ -828,7 +828,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-25] Issue #891: Implement format-patch --description-file <path> cover-letter composition (TC-1504 / #891)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AE, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`FPG-24`, `FPG-25`, `FPG-33`, and `FPG-60` implemented `branch.<name>.description`, `format.coverFromDescription`, `--cover-from-description`, and non-empty cover-letter `From:` (`src/command/format_patch.rs:193, 1027, 2319-2360, 3625-3635`), covering Body and Comment #1. Still missing on `bf950be`: `--description-file <path>` does NOT exist anywhere in `FormatPatchArgs` (`src/command/format_patch.rs`), causing `libra format-patch --stdout --cover-letter --description-file description.txt main` to fail with `LBR-CLI-002` exit 129 (Comment #2 TC-1504).
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Comment #2: TC-1504 (`t/t4014-format-patch.sh` "cover letter with --description-file") — `--description-file <path>` CLI option is missing from `FormatPatchArgs` (rejected with `LBR-CLI-002`) and not composed with `--cover-from-description` and `branch.<name>.description`.
@@ -846,10 +846,10 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   4. Add integration tests in `tests/command/format_patch_test.rs` mirroring `t4014` "cover letter with --description-file" (TC-1504: `--cover-from-description auto --description-file description.txt` with `subject from file\n\nbody from file`, asserting `*** BLURB HERE ***` is absent, subject and body appear, and `--description-file` overrides `branch.<name>.description`), plus missing-file error test.
   5. Update `COMPATIBILITY.md:257`, `docs/commands/format-patch.md`, `docs/commands/zh-CN/format-patch.md`, `docs/development/commands/format-patch.md`, and sync `../libra-backend` (`--only format-patch`).
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `libra format-patch` accepts `--description-file <path>` (reading the file contents as the cover-letter description, failing cleanly with exit 128 on missing/unreadable file; Comment #2 TC-1504 / `t4014`).
-  - [ ] AC2: `--description-file <path>` overrides `branch.<name>.description` and composes with `--cover-from-description <default|auto|subject|message|none>` and `format.coverFromDescription` per Git's exact precedence (`default`: blurb replaced, `*** SUBJECT HERE ***` kept; `auto`/`subject`: first paragraph used as subject when short / unconditionally for `subject`, rest as blurb; `message`: full text in blurb and subject per Git; `none`: placeholders kept).
-  - [ ] AC3: Cover letter carries a non-empty `From: Name <email>` header, and all `t4014` cover-letter cases (Body TC-1484, Comment #1 TC-1485, Comment #2 TC-1504) pass on both SQLite and pure-Redb.
-  - [ ] AC4: `COMPATIBILITY.md:257`, `docs/commands/format-patch.md` (EN + zh-CN), `docs/development/commands/format-patch.md`, and `../libra-backend` (`--only format-patch`) are synced.
+  - [x] AC1: `libra format-patch` accepts `--description-file <path>` (reading the file contents as the cover-letter description, failing cleanly with exit 128 on missing/unreadable file; Comment #2 TC-1504 / `t4014`).
+  - [x] AC2: `--description-file <path>` overrides `branch.<name>.description` and composes with `--cover-from-description <default|auto|subject|message|none>` and `format.coverFromDescription` per Git's exact precedence (`default`: blurb replaced, `*** SUBJECT HERE ***` kept; `auto`/`subject`: first paragraph used as subject when short / unconditionally for `subject`, rest as blurb; `message`: full text in blurb and subject per Git; `none`: placeholders kept).
+  - [x] AC3: Cover letter carries a non-empty `From: Name <email>` header, and all `t4014` cover-letter cases (Body TC-1484, Comment #1 TC-1485, Comment #2 TC-1504) pass on both SQLite and pure-Redb.
+  - [x] AC4: `COMPATIBILITY.md:257`, `docs/commands/format-patch.md` (EN + zh-CN), `docs/development/commands/format-patch.md`, and `../libra-backend` (`--only format-patch`) are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test format_patch_test`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test format_patch_test`
@@ -911,7 +911,7 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
 
 ### [DFP-28] Issue #913: Wire per-driver diff.<driver>.funcname/xfuncname into format-patch, show, and log -p (#913)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AE, 2026-12-06) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
 - **基线现状（`bf950be`）**：`DIFF-11` added default hunk-header function context across `diff`, `show`, `log -p`, and `format-patch`, and wired `.gitattributes` `diff=<driver>` + `diff.<driver>.xfuncname`/`funcname` for `diff` (`src/command/diff/compare.rs:1089-1135`). Still missing on `bf950be`: `src/command/log.rs:6852-6866` (`generate_diff_with_options`, shared by `format-patch`, `show`, and `log -p`) hard-codes `None` as the regex parameter to `diff::append_function_context_with_regex`, explicitly deferring per-driver `funcname`/`xfuncname` to `DEFER-DIFF-15`.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Expected behavior #1 & #2 & `DEFER-DIFF-15`: user-supplied per-driver `diff.<driver>.funcname` / `xfuncname` pattern support in `format-patch`, `show`, and `log -p` (`src/command/log.rs:6852-6866` passes `None` regex).
@@ -930,9 +930,9 @@ Audited all 28 open Diff, Diff-Files, Diff-Tree & Format-Patch issues (#529, #54
   3. Add integration tests across `tests/command/format_patch_test.rs`, `tests/command/log_test.rs`, and `tests/command/show_test.rs` configuring `.gitattributes` `*.custom diff=mycustom` + `diff.mycustom.xfuncname` (and `funcname` fallback), asserting `@@ ... @@ <custom_header>` appears in `format-patch -p`, `show`, and `log -p` (plus root-commit `format-patch --root`).
   4. Update `COMPATIBILITY.md:257,260` and `docs/commands/{diff,format-patch,log,show}.md` (EN + zh-CN) if `DEFER-DIFF-15` was documented, and sync `../libra-backend` if docs changed.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: With `.gitattributes` mapping `*.ext diff=<driver>` and `diff.<driver>.xfuncname` or `diff.<driver>.funcname` configured, `libra format-patch`, `libra show`, and `libra log -p` (as well as `libra diff`) all emit the driver-matched function context after the closing `@@` of hunk headers (Body Expected #1 & #2; closes `DEFER-DIFF-15`).
-  - [ ] AC2: When no custom driver matches, default `utils::funcname` heuristic continues emitting `@@ -4,3 +4,6 @@ C` (and stays empty when no suitable preceding line exists; Body Expected #3 & AC #1-#3).
-  - [ ] AC3: Driver config lookup uses storage-agnostic `ConfigKv` (honoring `-c` overrides and working identically on both SQLite and pure-Redb) and passes `diff_test`, `format_patch_test`, `log_test`, and `show_test`.
+  - [x] AC1: With `.gitattributes` mapping `*.ext diff=<driver>` and `diff.<driver>.xfuncname` or `diff.<driver>.funcname` configured, `libra format-patch`, `libra show`, and `libra log -p` (as well as `libra diff`) all emit the driver-matched function context after the closing `@@` of hunk headers (Body Expected #1 & #2; closes `DEFER-DIFF-15`).
+  - [x] AC2: When no custom driver matches, default `utils::funcname` heuristic continues emitting `@@ -4,3 +4,6 @@ C` (and stays empty when no suitable preceding line exists; Body Expected #3 & AC #1-#3).
+  - [x] AC3: Driver config lookup uses storage-agnostic `ConfigKv` (honoring `-c` overrides and working identically on both SQLite and pure-Redb) and passes `diff_test`, `format_patch_test`, `log_test`, and `show_test`.
 - **验证命令**：
   - `cargo nextest run --test command_test format_patch_test`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test format_patch_test`

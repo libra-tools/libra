@@ -11202,3 +11202,147 @@ fn test_reset_cli_respects_git_index_lock_hard_and_mixed() {
         "successful reset --hard must not leave a stale .libra/index.lock behind"
     );
 }
+
+/// CSR2-14 (`t/t7104-reset-hard.sh#2-#3`, TC-2555..2556):
+/// `reset --hard` restores an unmerged stage-2 file (or symlink) `hello` over
+/// a non-empty non-submodule directory `hello/` (including nested subdirs and
+/// untracked files), keeps index/cache-tree consistent, and refuses to delete
+/// a directory containing nested `.git` / `.libra` repository metadata.
+#[test]
+fn reset_hard_replaces_non_empty_dir_over_unmerged_stage2_t7104_csr214() {
+    // 1. Exact `t7104#2-#3` scenario: unmerged D/F conflict leaves `hello` in stage 2
+    //    and non-empty directory `hello/` on disk -> `reset --hard` replaces `hello/`
+    //    with file `hello`, and `add before hello later && write-tree` matches `HEAD^{tree}`.
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("before"), "before\n").unwrap();
+    fs::write(root.join("hello"), "hello file\n").unwrap();
+    fs::write(root.join("later"), "later\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], root),
+        "switch side",
+    );
+    assert_cli_success(&run_libra_command(&["rm", "hello"], root), "rm hello");
+    fs::create_dir_all(root.join("hello/sub")).unwrap();
+    fs::write(root.join("hello/world"), "world\n").unwrap();
+    fs::write(root.join("hello/sub/deep"), "deep\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "hello becomes dir", "--no-verify"], root),
+        "commit side",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    fs::write(root.join("hello"), "hello modified on main\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "hello"], root),
+        "add modified hello",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "modify hello", "--no-verify"], root),
+        "commit main",
+    );
+    let head_tree =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], root).stdout)
+            .trim()
+            .to_string();
+
+    // Merge creates a file/directory conflict where `hello` has stage 2 and `hello/` dir exists.
+    let merge_out = run_libra_command(&["merge", "side"], root);
+    assert!(!merge_out.status.success(), "D/F merge must conflict");
+    // Also place an untracked file inside the blocking `hello/` directory.
+    fs::create_dir_all(root.join("hello/untracked_sub")).unwrap();
+    fs::write(root.join("hello/untracked_sub/junk"), "junk\n").unwrap();
+
+    let reset_out = run_libra_command(&["reset", "--hard"], root);
+    assert_cli_success(&reset_out, "t7104 reset --hard over non-empty hello/");
+
+    let meta = fs::symlink_metadata(root.join("hello")).expect("lstat hello");
+    assert!(
+        meta.is_file(),
+        "hello must be a regular file after reset --hard"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("hello")).unwrap(),
+        "hello modified on main\n"
+    );
+    assert_cli_success(
+        &run_libra_command(&["add", "before", "hello", "later"], root),
+        "add before hello later",
+    );
+    let written_tree = String::from_utf8_lossy(&run_libra_command(&["write-tree"], root).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(
+        written_tree, head_tree,
+        "t7104#3: write-tree after reset --hard must match HEAD^{{tree}}"
+    );
+
+    // 2. Symlink target replacing a non-empty blocking directory.
+    #[cfg(unix)]
+    {
+        let repo_sym = tempdir().expect("tempdir sym");
+        let r = repo_sym.path();
+        init_repo_via_cli(r);
+        configure_identity_via_cli(r);
+        std::os::unix::fs::symlink("dest", r.join("hello")).unwrap();
+        assert_cli_success(&run_libra_command(&["add", "hello"], r), "add symlink");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "symlink hello", "--no-verify"], r),
+            "commit symlink",
+        );
+        fs::remove_file(r.join("hello")).unwrap();
+        fs::create_dir_all(r.join("hello/nested")).unwrap();
+        fs::write(r.join("hello/nested/file"), "x\n").unwrap();
+
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard"], r),
+            "reset --hard symlink over non-empty dir",
+        );
+        assert!(
+            fs::symlink_metadata(r.join("hello"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(r.join("hello")).unwrap(), Path::new("dest"));
+    }
+
+    // 3. Safety invariant: a blocking directory containing nested `.git` or `.libra`
+    //    must be REFUSED rather than silently deleted.
+    for marker in [".git", ".libra"] {
+        let repo_nested = tempdir().expect("tempdir nested");
+        let r = repo_nested.path();
+        init_repo_via_cli(r);
+        configure_identity_via_cli(r);
+        fs::write(r.join("hello"), "tracked\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "hello"], r), "add hello");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "hello", "--no-verify"], r),
+            "commit hello",
+        );
+        fs::remove_file(r.join("hello")).unwrap();
+        fs::create_dir_all(r.join("hello").join(marker)).unwrap();
+        fs::write(r.join("hello").join(marker).join("sentinel"), "precious\n").unwrap();
+
+        let refused = run_libra_command(&["reset", "--hard"], r);
+        assert!(
+            !refused.status.success(),
+            "reset --hard must refuse deleting nested repo directory with {marker}"
+        );
+        assert_eq!(
+            fs::read_to_string(r.join("hello").join(marker).join("sentinel")).unwrap(),
+            "precious\n",
+            "nested {marker} sentinel must survive refusal"
+        );
+    }
+}

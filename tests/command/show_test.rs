@@ -3461,3 +3461,114 @@ fn show_textconv_and_no_textconv_blob_tc1332_tc1333() {
         "--no-textconv commit show should skip textconv: {commit_no_tc_str}"
     );
 }
+
+/// DFP-28 (#913): `libra show` honors per-driver `diff.<driver>.xfuncname` and
+/// `diff.<driver>.funcname` (including `-c` overrides) while keeping default
+/// `utils::funcname` heuristic when no custom driver matches.
+#[test]
+fn dfp28_show_custom_driver_xfuncname_and_funcname() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let repo = work.path();
+    assert_cli_success(&run_libra_command(&["init", "."], repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Show Func"], repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "show@example.com"], repo),
+        "user.email",
+    );
+
+    fs::write(repo.join(".gitattributes"), "*.custom diff=mycustom\n")
+        .expect("write .gitattributes");
+    fs::write(
+        repo.join("demo.custom"),
+        "top_default\n  == FUNC Main ==\nl1\nl2\nl3\nl4\nl5\n",
+    )
+    .expect("write base demo.custom");
+    fs::write(repo.join("plain.txt"), "DefaultFn\n 1\n 2\n 3\n 4\n 5\n")
+        .expect("write base plain.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes", "demo.custom", "plain.txt"], repo),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], repo),
+        "commit base",
+    );
+
+    fs::write(
+        repo.join("demo.custom"),
+        "top_default\n  == FUNC Main ==\nl1\nl2\nl3\nl4\nl5_mod\n",
+    )
+    .expect("edit demo.custom");
+    fs::write(
+        repo.join("plain.txt"),
+        "DefaultFn\n 1\n 2\n 3\n 4\n 5_mod\n",
+    )
+    .expect("edit plain.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "demo.custom", "plain.txt"], repo),
+        "add edit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "edit", "--no-verify"], repo),
+        "commit edit",
+    );
+
+    // 1. `diff.mycustom.xfuncname` in repo config.
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "diff.mycustom.xfuncname", "^  == .* ==$"],
+            repo,
+        ),
+        "set xfuncname",
+    );
+    let show_x = run_libra_command(&["show", "HEAD"], repo);
+    assert_cli_success(&show_x, "show HEAD with xfuncname");
+    let show_x_str = String::from_utf8_lossy(&show_x.stdout);
+    assert!(
+        show_x_str.contains("@@   == FUNC Main ==\n"),
+        "show must emit custom xfuncname header:\n{show_x_str}"
+    );
+    assert!(
+        show_x_str.contains("@@ DefaultFn\n"),
+        "show must keep default funcname for plain.txt:\n{show_x_str}"
+    );
+
+    // 2. Fallback to `diff.mycustom.funcname`.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "diff.mycustom.xfuncname"], repo),
+        "unset xfuncname",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "diff.mycustom.funcname", "^  == .* ==$"],
+            repo,
+        ),
+        "set funcname",
+    );
+    let show_f = run_libra_command(&["show", "HEAD"], repo);
+    assert_cli_success(&show_f, "show HEAD with funcname");
+    assert!(
+        String::from_utf8_lossy(&show_f.stdout).contains("@@   == FUNC Main ==\n"),
+        "show must honor funcname fallback:\n{}",
+        String::from_utf8_lossy(&show_f.stdout)
+    );
+
+    // 3. `-c diff.mycustom.xfuncname=...` override.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "diff.mycustom.funcname"], repo),
+        "unset funcname",
+    );
+    let show_cli = run_libra_command(
+        &["-c", "diff.mycustom.xfuncname=^  == .* ==$", "show", "HEAD"],
+        repo,
+    );
+    assert_cli_success(&show_cli, "show HEAD with -c xfuncname");
+    assert!(
+        String::from_utf8_lossy(&show_cli.stdout).contains("@@   == FUNC Main ==\n"),
+        "show must honor -c xfuncname:\n{}",
+        String::from_utf8_lossy(&show_cli.stdout)
+    );
+}

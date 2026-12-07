@@ -15219,3 +15219,304 @@ fn external_diff_live_worktree_output_and_typechange_t4020() {
         );
     }
 }
+
+/// DFP-20 (#853 / t4013#216 & t4015#61): full `t4013#216` sequence with
+/// `--raw`/`--name-only`/`--name-status --ignore-blank-lines -I".*"`,
+/// `--quiet -I".*"`, cleanup `libra rm -f file2` on a tracked file replaced by
+/// an empty directory, plus `t4015#61` `diff -I. --exit-code`.
+#[test]
+fn dfp20_t4013_216_diff_ignore_matching_and_rm_f_cleanup() {
+    let repo = tempdir().expect("tempdir");
+    let lp = repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+
+    fs::write(lp.join("init"), "init\n").expect("write init");
+    assert_cli_success(&run_libra_command(&["add", "init"], lp), "add init");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
+        "commit init",
+    );
+
+    fs::write(lp.join("file1"), "a\n").expect("write file1");
+    fs::write(lp.join("file2"), "b\n").expect("write file2");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1", "file2"], lp),
+        "add file1 file2",
+    );
+    fs::remove_file(lp.join("file1")).expect("rm file1");
+    fs::remove_file(lp.join("file2")).expect("rm file2");
+    fs::create_dir(lp.join("file2")).expect("mkdir file2");
+
+    for flag in ["--raw", "--name-only", "--name-status"] {
+        let out = run_libra_command(&["diff", flag, "--ignore-blank-lines", "-I.*"], lp);
+        assert_cli_success(&out, &format!("diff {flag} --ignore-blank-lines -I.*"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("file1") && stdout.contains("file2"),
+            "expected file1 and file2 in {flag} output:\n{stdout}"
+        );
+    }
+
+    let quiet = run_libra_command(&["diff", "--quiet", "-I.*"], lp);
+    assert_eq!(
+        quiet.status.code(),
+        Some(1),
+        "diff --quiet -I.* must exit 1"
+    );
+    assert!(quiet.stdout.is_empty());
+
+    // Cleanup `libra rm -f file2` succeeds without `-r` and without EISDIR.
+    let rm_f = run_libra_command(&["rm", "-f", "file2"], lp);
+    assert_cli_success(&rm_f, "rm -f file2 cleanup");
+    assert!(!lp.join("file2").exists(), "empty dir file2 removed");
+    let tracked =
+        String::from_utf8_lossy(&run_libra_command(&["ls-files"], lp).stdout).into_owned();
+    assert!(!tracked.lines().any(|l| l == "file2"));
+
+    // t4015#61: `diff -I. --exit-code` exits 0 when all changed lines match `-I.`.
+    assert_cli_success(
+        &run_libra_command(&["rm", "-f", "file1"], lp),
+        "rm -f file1",
+    );
+    fs::write(lp.join("init"), "changed\n").expect("edit init");
+    let t4015 = run_libra_command(&["diff", "-I.", "--exit-code"], lp);
+    assert_eq!(
+        t4015.status.code(),
+        Some(0),
+        "diff -I. --exit-code must exit 0"
+    );
+    assert!(t4015.stdout.is_empty());
+}
+
+/// DFP-22 (#856 / t4065#5): end-to-end `libra diff --no-index --anchored=a
+/// --anchored=c pre post` piped into `libra apply` after `mv post expected_post`.
+#[test]
+fn dfp22_no_index_anchored_roundtrip_apply() {
+    let repo = tempdir().expect("tempdir");
+    let lp = repo.path();
+    init_repo_via_cli(lp);
+
+    let pre = "a\nb\nc\n";
+    let post = "a\nnew\nc\n";
+    fs::write(lp.join("pre"), pre).expect("write pre");
+    fs::write(lp.join("post"), post).expect("write post");
+
+    let diff_out = run_libra_command(
+        &[
+            "diff",
+            "--no-index",
+            "--anchored=a",
+            "--anchored=c",
+            "pre",
+            "post",
+        ],
+        lp,
+    );
+    assert_eq!(diff_out.status.code(), Some(1));
+    let diff_text = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(diff_text.contains("diff --git a/pre b/post"), "{diff_text}");
+    fs::write(lp.join("diff"), &diff_out.stdout).expect("write diff");
+
+    fs::rename(lp.join("post"), lp.join("expected_post")).expect("mv post expected_post");
+    let apply_out = run_libra_command(&["apply", "diff"], lp);
+    assert_cli_success(&apply_out, "libra apply diff");
+    assert_eq!(
+        fs::read_to_string(lp.join("post")).expect("read post"),
+        fs::read_to_string(lp.join("expected_post")).expect("read expected_post")
+    );
+    assert_eq!(fs::read_to_string(lp.join("pre")).expect("read pre"), pre);
+}
+
+/// GIC-11 (#834 / t4030#17 & #18): `diff --stat` (and other non-patch modes)
+/// skips `diff.<driver>.textconv` so `diff=fail` prints `Bin 2 -> 4 bytes`
+/// matching Git byte-for-byte, while `--stat -p`, `--stat --textconv`, and
+/// `status -v` (`t4030#17`) still invoke textconv.
+#[cfg(unix)]
+#[test]
+fn issue_834_t4030_status_verbose_and_diffstat_skips_textconv() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let libra_repo = tempdir().expect("libra tempdir");
+    let git_repo = tempdir().expect("git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    assert!(
+        diff08_git(gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.name", "Test User"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.email", "test@example.com"])
+            .status
+            .success()
+    );
+
+    let helper_script = "#!/bin/sh\ntr '\\000' '\\n' < \"$1\"\n";
+    for root in [lp, gp] {
+        let helper = root.join("helper");
+        fs::write(&helper, helper_script).expect("write helper");
+        let mut perms = fs::metadata(&helper).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&helper, perms).expect("chmod helper");
+        fs::write(root.join(".gitattributes"), "file diff=foo\n").expect("write .gitattributes");
+        fs::write(root.join("file"), b"\x001").expect("write file c1");
+    }
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "diff.foo.textconv", "./helper"], lp),
+        "libra config foo",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "diff.fail.textconv", "false"], lp),
+        "libra config fail",
+    );
+    assert!(
+        diff08_git(gp, &["config", "diff.foo.textconv", "./helper"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "diff.fail.textconv", "false"])
+            .status
+            .success()
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes", "file"], lp),
+        "libra add c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], lp),
+        "libra commit c1",
+    );
+    assert!(
+        diff08_git(gp, &["add", ".gitattributes", "file"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "c1"])
+            .status
+            .success()
+    );
+
+    fs::write(lp.join("file"), b"\x001\x002").expect("write libra file c2");
+    fs::write(gp.join("file"), b"\x001\x002").expect("write git file c2");
+    assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], lp),
+        "libra commit c2",
+    );
+    assert!(diff08_git(gp, &["add", "file"]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "c2"])
+            .status
+            .success()
+    );
+
+    let l_c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+        .trim()
+        .to_string();
+
+    // t4030#17: `reset --soft HEAD^` -> `status -v` produces textconv diff -> `reset --soft HEAD@{1}`
+    assert_cli_success(
+        &run_libra_command(&["reset", "--soft", "HEAD^"], lp),
+        "libra reset --soft HEAD^",
+    );
+    assert!(
+        diff08_git(gp, &["reset", "--soft", "HEAD^"])
+            .status
+            .success()
+    );
+    let l_sv = run_libra_command(&["status", "-v"], lp);
+    let g_sv = diff08_git(gp, &["status", "-v"]);
+    assert_cli_success(&l_sv, "libra status -v");
+    assert!(g_sv.status.success());
+    let l_sv_str = String::from_utf8_lossy(&l_sv.stdout);
+    let g_sv_str = String::from_utf8_lossy(&g_sv.stdout);
+    let l_diff_part = l_sv_str
+        .find("diff --git ")
+        .map(|i| &l_sv_str[i..])
+        .expect("libra status -v must contain diff --git");
+    let g_diff_part = g_sv_str
+        .find("diff --git ")
+        .map(|i| &g_sv_str[i..])
+        .expect("git status -v must contain diff --git");
+    assert_eq!(
+        l_diff_part, g_diff_part,
+        "t4030#17 status -v textconv diff must match Git byte-for-byte"
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--soft", "HEAD@{1}"], lp),
+        "libra reset --soft HEAD@{1}",
+    );
+    assert!(
+        diff08_git(gp, &["reset", "--soft", "HEAD@{1}"])
+            .status
+            .success()
+    );
+    let l_restored = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(l_restored, l_c2, "HEAD@{{1}} must restore c2");
+
+    // t4030#18: switch `.gitattributes` to `file diff=fail` — non-patch modes skip textconv!
+    fs::write(lp.join(".gitattributes"), "file diff=fail\n").expect("write libra fail attr");
+    fs::write(gp.join(".gitattributes"), "file diff=fail\n").expect("write git fail attr");
+
+    let l_stat = run_libra_command(&["diff", "--stat", "HEAD^", "HEAD"], lp);
+    let g_stat = diff08_git(gp, &["diff", "--stat", "HEAD^", "HEAD"]);
+    assert_cli_success(&l_stat, "libra diff --stat with diff=fail");
+    assert!(g_stat.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_stat.stdout),
+        String::from_utf8_lossy(&g_stat.stdout),
+        "t4030#18 diff --stat must skip textconv and print Bin 2 -> 4 bytes matching Git"
+    );
+
+    // Other non-patch modes must also skip textconv and exit 0 with `diff=fail`.
+    for mode_flag in [
+        "--numstat",
+        "--shortstat",
+        "--raw",
+        "--name-only",
+        "--name-status",
+        "--summary",
+    ] {
+        let out = run_libra_command(&["diff", mode_flag, "HEAD^", "HEAD"], lp);
+        assert_cli_success(&out, &format!("diff {mode_flag} must skip textconv"));
+    }
+
+    // Explicit `--stat -p` and `--stat --textconv` DO invoke textconv (failing under `diff=fail`).
+    let stat_p_fail = run_libra_command(&["diff", "--stat", "-p", "HEAD^", "HEAD"], lp);
+    assert!(
+        !stat_p_fail.status.success(),
+        "diff --stat -p must run textconv and fail under diff=fail"
+    );
+    let stat_tc_fail = run_libra_command(&["diff", "--stat", "--textconv", "HEAD^", "HEAD"], lp);
+    assert!(
+        !stat_tc_fail.status.success(),
+        "diff --stat --textconv must run textconv and fail under diff=fail"
+    );
+
+    // With working driver `diff=foo`, `--stat -p` and `--stat --textconv` succeed with converted output.
+    fs::write(lp.join(".gitattributes"), "file diff=foo\n").expect("restore foo attr");
+    let stat_p_ok = run_libra_command(&["diff", "--stat", "-p", "HEAD^", "HEAD"], lp);
+    assert_cli_success(&stat_p_ok, "diff --stat -p with diff=foo");
+    let stat_p_str = String::from_utf8_lossy(&stat_p_ok.stdout);
+    assert!(
+        stat_p_str.contains("file |") && stat_p_str.contains("+2"),
+        "diff --stat -p should emit both stat and textconv patch:\n{stat_p_str}"
+    );
+    let stat_tc_ok = run_libra_command(&["diff", "--stat", "--textconv", "HEAD^", "HEAD"], lp);
+    assert_cli_success(&stat_tc_ok, "diff --stat --textconv with diff=foo");
+}

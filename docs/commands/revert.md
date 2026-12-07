@@ -322,3 +322,7 @@ conflict markers label the reverted side as parent of the abbreviated commit
 - Supports `--reference` / `--no-reference` (last wins) and `revert.reference` config to format generated revert messages using Git's `reference` style (`<abbrev> (<subject>, <date>)`) instead of the full commit hash.
 - Seeds `MERGE_MSG` with the default revert message on conflict so concluding a conflicted revert via `libra commit -a` uses the default revert commit message.
 - Supports `libra revert -` as shorthand for reverting `@{-1}` (previous checkout target).
+## Wave AE Notes (`PLM-07`)
+
+- Emits Git-aligned `error: could not revert <short>... <subject>` diagnostics with exit code `1` on conflict.
+- Keeps `--no-commit` (`-n`) conflicts stateless without leaving persisted revert sequencer state (`REVERT_HEAD`).

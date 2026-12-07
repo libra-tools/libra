@@ -141,6 +141,11 @@ pub(crate) fn ensure_no_untracked_conflicts(
         worktree::untracked_workdir_paths(current_index).map_err(PullMergeError::IndexLoad)?;
     for untracked in &untracked_paths {
         for path in paths {
+            if untracked != path && untracked.starts_with(path) {
+                return Err(PullMergeError::UntrackedDirectoryOverwrite {
+                    dir: path.display().to_string(),
+                });
+            }
             if worktree::paths_conflict(untracked, path) {
                 return Err(PullMergeError::UntrackedOverwrite {
                     path: untracked.display().to_string(),
@@ -389,6 +394,15 @@ pub(crate) fn reset_workdir_tracked_only(
     let workdir = util::working_dir();
     let untracked_paths =
         worktree::untracked_workdir_paths(current_index).map_err(PullMergeError::IndexLoad)?;
+    for untracked in &untracked_paths {
+        for target_path in new_index.tracked_files() {
+            if untracked != &target_path && untracked.starts_with(&target_path) {
+                return Err(PullMergeError::UntrackedDirectoryOverwrite {
+                    dir: target_path.display().to_string(),
+                });
+            }
+        }
+    }
     if let Some(conflict) = worktree::untracked_overwrite_path(&untracked_paths, new_index) {
         return Err(PullMergeError::UntrackedOverwrite {
             path: conflict.display().to_string(),
@@ -401,31 +415,37 @@ pub(crate) fn reset_workdir_tracked_only(
         .filter(|path| !is_gitlink_index_path(new_index, path).unwrap_or(false))
         .cloned()
         .collect();
-    let removals: Vec<PathBuf> = current_index
+    let mut removals: Vec<PathBuf> = current_index
         .tracked_files()
         .into_iter()
         .filter(|path| !new_tracked_paths.contains(path))
         .filter(|path| !is_gitlink_index_path(current_index, path).unwrap_or(false))
         .collect();
+    // Delete deepest entries first so nested directories empty cleanly before
+    // a dir->file/symlink replacement runs (CSR2-14 / `#1008`).
+    removals.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
     refuse_symlink_traversal(&workdir, &writes, &removals)?;
-    for path_buf in current_index.tracked_files() {
-        if !new_tracked_paths.contains(&path_buf) {
-            // A submodule directory is not Libra's to delete, and a gitlink can
-            // only leave the index through a decision the ADR-MG-01 guard
-            // already refused — so never unlink one here.
-            if is_gitlink_index_path(current_index, &path_buf)? {
-                continue;
-            }
-            let full_path = workdir.join(&path_buf);
-            // `exists()` FOLLOWS symlinks, so a dangling tracked link would
-            // survive and then block the write of a path beneath it (MG-04: a
-            // tracked symlink `foo` giving way to the directory `foo/`).
-            if fs::symlink_metadata(&full_path).is_ok() {
+    for path_buf in &removals {
+        let full_path = workdir.join(path_buf);
+        // `exists()` FOLLOWS symlinks, so a dangling tracked link would
+        // survive and then block the write of a path beneath it (MG-04: a
+        // tracked symlink `foo` giving way to the directory `foo/`).
+        if let Ok(meta) = fs::symlink_metadata(&full_path) {
+            if meta.file_type().is_dir() {
+                fs::remove_dir(&full_path).map_err(|error| {
+                    PullMergeError::WorkdirReset(format!("failed to remove directory: {error}"))
+                })?;
+            } else {
                 fs::remove_file(&full_path).map_err(|error| {
                     PullMergeError::WorkdirReset(format!("failed to remove file: {error}"))
                 })?;
-                prune_empty_parents(&workdir, &path_buf);
             }
+            prune_empty_parents(&workdir, path_buf);
         }
     }
 

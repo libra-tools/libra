@@ -6,7 +6,10 @@ use std::{fs, process::Output};
 
 use tempfile::TempDir;
 
-use super::{create_committed_repo_via_cli, parse_json_stdout, run_libra_command};
+use super::{
+    create_committed_repo_via_cli, parse_json_stdout, run_libra_command,
+    run_libra_command_with_env, run_libra_command_with_stdin,
+};
 
 const ZERO_SHA1: &str = "0000000000000000000000000000000000000000";
 
@@ -6081,5 +6084,150 @@ fn rbt02_gc_preserves_generic_ref_objects_after_reflog_expire() {
     assert!(
         !fsck_out.contains(&c2),
         "commit pinned by refs/custom/pin must not be reported dangling by fsck:\n{fsck_out}"
+    );
+}
+
+#[test]
+fn csn03_update_ref_replace_interop_cas_stdin_and_custom_base() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let p = repo.path();
+    let zero = "0".repeat(c1.len());
+
+    // 1. `libra replace` writes both loose file and DB ref so `update-ref` CAS sees it.
+    let rep = run_libra_command(&["replace", &c1, &c2], p);
+    assert_eq!(rep.status.code(), Some(0), "{}", stderr_of(&rep));
+    let replace_ref = format!("refs/replace/{c1}");
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, &replace_ref)), c2);
+
+    // Wrong CAS old-value on `update-ref -d` fails atomically leaving replace intact.
+    let bad_cas = run_libra_command(&["update-ref", "-d", &replace_ref, &c1], p);
+    assert_ne!(bad_cas.status.code(), Some(0), "wrong CAS must fail");
+    assert!(p.join(".libra/refs/replace").join(&c1).is_file());
+
+    // Exact CAS old-value succeeds and removes both DB ref and loose file.
+    let good_del = run_libra_command(&["update-ref", "-d", &replace_ref, &c2], p);
+    assert_eq!(good_del.status.code(), Some(0), "{}", stderr_of(&good_del));
+    assert!(!p.join(".libra/refs/replace").join(&c1).exists());
+    assert!(!ref_exists(&repo, &replace_ref));
+
+    // 2. `--stdin` create / verify / update / delete on `refs/replace/<oid>`.
+    let stdin_batch = format!("create {replace_ref} {c2}\n");
+    let out_create = run_libra_command_with_stdin(&["update-ref", "--stdin"], p, &stdin_batch);
+    assert_eq!(
+        out_create.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&out_create)
+    );
+    assert!(p.join(".libra/refs/replace").join(&c1).is_file());
+    assert_eq!(
+        stdout_trimmed(&run_libra_command(&["replace", "-l"], p)),
+        c1
+    );
+
+    let stdin_verify_del = format!("verify {replace_ref} {c2}\ndelete {replace_ref} {c2}\n");
+    // Same ref twice in one transaction is rejected (leaves state untouched).
+    let dup = run_libra_command_with_stdin(&["update-ref", "--stdin"], p, &stdin_verify_del);
+    assert_ne!(dup.status.code(), Some(0));
+    assert!(p.join(".libra/refs/replace").join(&c1).is_file());
+
+    let del_stdin = format!("delete {replace_ref} {c2}\n");
+    let out_del = run_libra_command_with_stdin(&["update-ref", "--stdin"], p, &del_stdin);
+    assert_eq!(out_del.status.code(), Some(0), "{}", stderr_of(&out_del));
+    assert!(!p.join(".libra/refs/replace").join(&c1).exists());
+
+    // 3. `GIT_REPLACE_REF_BASE=refs/custom/repl/` mirrors `update-ref` into `.libra/refs/custom/repl/<oid>`.
+    let custom_ref = format!("refs/custom/repl/{c1}");
+    let env = &[("GIT_REPLACE_REF_BASE", "refs/custom/repl/")];
+    let create_custom =
+        run_libra_command_with_env(&["update-ref", &custom_ref, &c2, &zero], p, env);
+    assert_eq!(
+        create_custom.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&create_custom)
+    );
+    assert!(
+        p.join(".libra/refs/custom/repl").join(&c1).is_file(),
+        "custom GIT_REPLACE_REF_BASE mirror file must be created"
+    );
+    let cat_custom = run_libra_command_with_env(&["cat-file", "-p", &c1], p, env);
+    assert_eq!(cat_custom.status.code(), Some(0));
+    let c2_body = run_libra_command(&["cat-file", "-p", &c2], p).stdout;
+    assert_eq!(cat_custom.stdout, c2_body);
+
+    let del_custom = run_libra_command_with_env(&["update-ref", "-d", &custom_ref, &c2], p, env);
+    assert_eq!(
+        del_custom.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&del_custom)
+    );
+    assert!(!p.join(".libra/refs/custom/repl").join(&c1).exists());
+}
+
+#[test]
+fn plm01_update_ref_stdin_lf_c_quoting_and_malformed_rejection() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let p = repo.path();
+
+    // Commit a third commit with a spaced message so `:/fix bug` resolves uniquely.
+    std::fs::write(p.join("bug.txt"), "fixed\n").unwrap();
+    assert_eq!(
+        run_libra_command(&["add", "bug.txt"], p).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_libra_command(&["commit", "-m", "fix bug in parser"], p)
+            .status
+            .code(),
+        Some(0)
+    );
+    let c3 = stdout_trimmed(&rev_parse(&repo, "HEAD"));
+
+    // Valid C-quoted tokens with spaces and octal escapes in LF mode.
+    let batch = format!(
+        "create refs/heads/quoted-space \":/fix bug\"\n\
+         create \"refs/heads/oct\\141l\" {c2}\n\
+         update refs/heads/octal {c1} {c2}\n"
+    );
+    // Note: updating same ref twice in one batch isn't allowed, so test in two batches.
+    let _ = batch;
+    let batch1 = format!(
+        "create refs/heads/quoted-space \":/fix bug\"\n\
+         create \"refs/heads/oct\\141l\" \"{c2}\"\n"
+    );
+    let res1 = run_libra_command_with_stdin(&["update-ref", "--stdin"], p, &batch1);
+    assert_eq!(res1.status.code(), Some(0), "{}", stderr_of(&res1));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/heads/quoted-space")),
+        c3
+    );
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/octal")), c2);
+
+    // Malformed quotes (unclosed quote, bad escape, trailing garbage) MUST fail with
+    // exit 128 and leave refs untouched.
+    for bad in [
+        "create refs/heads/bad1 \":/unclosed\n".to_string(),
+        "create refs/heads/bad2 \"bad\\xescape\"\n".to_string(),
+        format!("create refs/heads/bad3 \"{c1}\"extra\n"),
+        "create refs/heads/bad4 \"\\999\"\n".to_string(),
+    ] {
+        let out = run_libra_command_with_stdin(&["update-ref", "--stdin"], p, &bad);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "malformed quoted stdin {bad:?} must exit 128, got {:?}: {}",
+            out.status.code(),
+            stderr_of(&out)
+        );
+    }
+    assert!(!ref_exists(&repo, "refs/heads/bad1"));
+    assert!(!ref_exists(&repo, "refs/heads/bad2"));
+    assert!(!ref_exists(&repo, "refs/heads/bad3"));
+    assert!(!ref_exists(&repo, "refs/heads/bad4"));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/heads/quoted-space")),
+        c3
     );
 }

@@ -288,7 +288,7 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
         .collect::<Vec<_>>();
     remove_list.sort();
     remove_list.dedup();
-    let matched_dirs = matched_directory_prefixes(&compiled, &remove_list, &workdir);
+    let matched_dirs = matched_directory_prefixes(&compiled, &remove_list);
 
     if let Some(dir) = matched_dirs.first()
         && !args.recursive
@@ -431,15 +431,6 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
         }
     }
 
-    let paths = remove_list
-        .iter()
-        .map(|path| RemovePathOutput {
-            path: path.clone(),
-            removed_from_index: !args.dry_run,
-            removed_from_disk: !args.cached && !args.dry_run,
-        })
-        .collect();
-
     for path_str in remove_list.iter() {
         if !args.dry_run {
             for stage in 0..=3 {
@@ -448,9 +439,26 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
             unmerged_paths.remove(path_str);
         }
     }
+    let mut kept_on_disk = std::collections::HashSet::new();
     if !args.cached && !args.dry_run {
         for path_str in &remove_list {
             let path = workdir.join(path_str);
+            let is_dir_on_disk = fs::symlink_metadata(&path)
+                .await
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false);
+            if is_dir_on_disk {
+                // Tracked file replaced on disk by a directory (e.g. t4013#216
+                // `rm file2 && mkdir file2 && rm -f file2`): remove if empty,
+                // or leave non-empty directories intact while still dropping
+                // the index entry.
+                if fs::remove_dir(&path).await.is_ok() {
+                    util::clear_empty_dir(&path);
+                } else {
+                    kept_on_disk.insert(path_str.clone());
+                }
+                continue;
+            }
             if let Err(e) = fs::remove_file(&path).await
                 && e.kind() != std::io::ErrorKind::NotFound
             {
@@ -462,6 +470,14 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
             util::clear_empty_dir(&path);
         }
     }
+    let paths = remove_list
+        .iter()
+        .map(|path| RemovePathOutput {
+            path: path.clone(),
+            removed_from_index: !args.dry_run,
+            removed_from_disk: !args.cached && !args.dry_run && !kept_on_disk.contains(path),
+        })
+        .collect();
     let directories = remove_dir_list
         .iter()
         .map(|path| RemoveDirectoryOutput {
@@ -541,7 +557,6 @@ const fn broken_pipe_exit_code() -> i32 {
 fn matched_directory_prefixes(
     pathspecs: &PathspecSet,
     matched_tracked_files: &[String],
-    workdir: &std::path::Path,
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for root in pathspecs.positive_prefix_roots() {
@@ -551,7 +566,16 @@ fn matched_directory_prefixes(
             } else {
                 root.path().to_path_buf()
             };
-            if workdir.join(&path).is_dir() && !dirs.contains(&path) {
+            let has_tracked_descendant = if path == std::path::Path::new(".") {
+                !matched_tracked_files.is_empty()
+            } else {
+                let p_str = path_to_string(&path);
+                let prefix = format!("{}/", p_str.trim_end_matches('/'));
+                matched_tracked_files
+                    .iter()
+                    .any(|file| file.starts_with(&prefix))
+            };
+            if has_tracked_descendant && !dirs.contains(&path) {
                 dirs.push(path);
             }
             continue;
@@ -596,7 +620,7 @@ fn directory_prefixes_for_removal(
             .filter(|path| workdir.join(path).is_dir())
             .collect();
     }
-    matched_directory_prefixes(pathspecs, matched_tracked_files, workdir)
+    matched_directory_prefixes(pathspecs, matched_tracked_files)
         .into_iter()
         .filter(|path| path != std::path::Path::new(".") && !path.as_os_str().is_empty())
         .filter(|path| workdir.join(path).is_dir())

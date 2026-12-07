@@ -465,10 +465,11 @@ impl RemoteClient {
         hash_kind: HashKind,
         filter: Option<ObjectFilter>,
     ) -> Result<FetchStream, IoError> {
+        let filter_spec = filter.as_ref().map(ObjectFilter::config_value);
         match self {
             RemoteClient::Http(client) => {
                 client
-                    .fetch_objects_with_capabilities(
+                    .fetch_objects_with_capabilities_and_filter(
                         have,
                         want,
                         shallow,
@@ -476,6 +477,7 @@ impl RemoteClient {
                         advertised_capabilities,
                         version,
                         hash_kind,
+                        filter_spec.as_deref(),
                     )
                     .await
             }
@@ -486,23 +488,25 @@ impl RemoteClient {
             }
             RemoteClient::Git(client) => {
                 client
-                    .fetch_objects_with_expected_shallow_boundaries(
+                    .fetch_objects_with_expected_shallow_boundaries_and_filter(
                         have,
                         want,
                         shallow,
                         depth,
                         Some(expected_shallow_boundaries),
+                        filter_spec.as_deref(),
                     )
                     .await
             }
             RemoteClient::Ssh(client) => {
                 client
-                    .fetch_objects_with_expected_shallow_boundaries(
+                    .fetch_objects_with_expected_shallow_boundaries_and_filter(
                         have,
                         want,
                         shallow,
                         depth,
                         Some(expected_shallow_boundaries),
+                        filter_spec.as_deref(),
                     )
                     .await
             }
@@ -1400,10 +1404,14 @@ pub struct FetchOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FetchRefspec {
     source: String,
-    destination: String,
+    /// Explicit destination ref (`Some(...)` when `<src>:<dst>` was supplied),
+    /// or `None` when the refspec omitted `:dst` so the destination is derived
+    /// after source resolution (configured refmap / default tracking ref /
+    /// `FETCH_HEAD`-only for tags and non-branch refs).
+    destination: Option<String>,
     force: bool,
     /// The user wrote a short source name (no `refs/` prefix); resolve it as
-    /// branch, then tag, then advertised full OID (ADR-I997-01).
+    /// branch, then tag, then `refs/<name>`, then advertised full OID (ADR-I997-01).
     source_was_short: bool,
     /// The user wrote a short destination (`heads/`, `tags/`, `remotes/`, or a
     /// bare name); a tag source maps a bare destination into `refs/tags/`.
@@ -1416,12 +1424,17 @@ struct FetchRefPlan {
     destination: String,
     force: bool,
     /// Extra objects to want alongside `reference` (e.g. the annotated tag
-    /// object when a tag source targets a branch destination).
+    /// object when a tag source targets a branch destination or `FETCH_HEAD`).
     extra_wants: Vec<String>,
     /// When false, objects and FETCH_HEAD still update, but no tracking ref is
     /// written. `git fetch <remote> <ref>` does this when the remote's
-    /// configured refspec does not map the requested ref (single-branch clone).
+    /// configured refspec does not map the requested ref (single-branch clone,
+    /// anonymous repo, or destination-less tag/non-branch refspec).
     update_tracking: bool,
+    /// True when this plan came from an explicit CLI `<src>:<dst>` refspec
+    /// (suppresses the redundant `-> FETCH_HEAD` stderr line while still
+    /// writing the mergeable `FETCH_HEAD` entry).
+    explicit_destination: bool,
 }
 
 /// Typed classification for [`FetchError::InvalidRemoteSpec`] so that callers
@@ -1825,9 +1838,6 @@ pub async fn execute_safe(mut args: FetchArgs, output: &OutputConfig) -> CliResu
     if args.multiple {
         return run_multiple_remote_fetch(args, output).await;
     }
-    if args.refspecs.len() > 1 {
-        return run_multi_refspec_fetch(args, output).await;
-    }
     let outcome = run_fetch(args, output).await?;
     let result = outcome.output;
     // FETCH_HEAD records fetched refs for succeeding remotes; `--dry-run`,
@@ -2011,71 +2021,6 @@ async fn run_multiple_remote_fetch(args: FetchArgs, output: &OutputConfig) -> Cl
     Ok(())
 }
 
-/// Fetch several command-line refspecs in one invocation.
-///
-/// Every refspec is parsed before anything is fetched (an invalid one refuses
-/// the whole command with no write), each is then fetched through the ordinary
-/// single-refspec path, and `FETCH_HEAD` is recorded once in command-line order.
-async fn run_multi_refspec_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<()> {
-    let dry_run = args.dry_run;
-    let append = args.append;
-    let no_write_fetch_head = args.no_write_fetch_head;
-    let porcelain = args.porcelain;
-    let set_upstream = args.set_upstream;
-    let refspecs = args.refspecs.clone();
-
-    // Parse everything up front so a bad refspec cannot leave a partial fetch.
-    for spec in &refspecs {
-        parse_fetch_refspec(spec, "origin").map_err(CliError::from)?;
-    }
-    if set_upstream {
-        emit_warning("multiple branches detected, incompatible with --set-upstream");
-    }
-
-    let all_refspecs = refspecs.clone();
-    let mut combined: Option<FetchOutput> = None;
-    for spec in refspecs {
-        let mut single = args.clone();
-        single.refspecs = vec![spec];
-        // `--set-upstream` is handled above for the multi-refspec form.
-        single.set_upstream = false;
-        let partial = run_fetch(single, output).await?;
-        combined = Some(match combined {
-            None => partial.output,
-            Some(mut accumulated) => {
-                accumulated.remotes.extend(partial.output.remotes);
-                accumulated
-            }
-        });
-        if let Some(error) = partial.first_failure {
-            if let Some(result) = combined.as_ref() {
-                for remote in &result.remotes {
-                    remote.release_pack_pin();
-                }
-                if porcelain {
-                    render_fetch_porcelain(result, output)?;
-                }
-            }
-            return Err(error);
-        }
-    }
-    let mut result = combined.ok_or_else(|| CliError::command_usage("no refspec to fetch"))?;
-    // The JSON `refspec` field carries every command-line refspec, in order.
-    result.refspec = Some(all_refspecs.join(" "));
-
-    if !dry_run && !no_write_fetch_head {
-        write_fetch_head(&result, append).map_err(CliError::from)?;
-    }
-    for remote in &result.remotes {
-        remote.release_pack_pin();
-    }
-    if porcelain {
-        render_fetch_porcelain(&result, output)
-    } else {
-        render_fetch_output(&result, output, dry_run, !no_write_fetch_head)
-    }
-}
-
 /// Render Git's `--porcelain` format: one `<flag> <old-oid> <new-oid>
 /// <local-ref>` line per ref update, single-space separated, with no human
 /// summary columns.
@@ -2247,8 +2192,10 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
         no_all: _,
         write_fetch_head: _,
     } = args;
-    // The multi-refspec caller runs this once per refspec.
-    let refspec = refspecs.first().cloned();
+    let is_multi_refspec = refspecs.len() > 1;
+    let refspec = (!is_multi_refspec)
+        .then(|| refspecs.first().cloned())
+        .flatten();
 
     // `--no-progress` forces progress reporting off (the "Receiving objects"
     // spinner and any NDJSON progress events), mirroring `git fetch
@@ -2444,19 +2391,28 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
         .with_hint("use 'libra remote -v' to inspect configured remotes"));
     };
     // For an anonymous spec we suppress tracking-ref updates (matching
-    // `--refmap=`), so only `FETCH_HEAD` is written — unless the command-line
-    // refspec names an explicit destination, which is written as asked.
-    let cli_has_explicit_destination = refspec.as_deref().is_some_and(|spec| {
-        let body = spec.strip_prefix('+').unwrap_or(spec);
-        body.split_once(':').is_some()
-    });
+    // `--refmap=`), so only `FETCH_HEAD` is written — unless a command-line
+    // refspec names an explicit destination, which `single_branch_fetch_plans`
+    // always writes as asked.
+    let cli_has_explicit_destination = !is_multi_refspec
+        && refspec.as_deref().is_some_and(|spec| {
+            let body = spec.strip_prefix('+').unwrap_or(spec);
+            body.split_once(':').is_some()
+        });
     let effective_refmap = if anonymous && refmap.is_none() && !cli_has_explicit_destination {
         Some(String::new())
     } else {
         refmap
     };
 
-    if let Some(requested) = refspec.as_deref() {
+    if is_multi_refspec {
+        for requested in &refspecs {
+            parse_fetch_refspec(requested, &remote_config.name).map_err(CliError::from)?;
+        }
+        if set_upstream {
+            emit_warning("multiple branches detected, incompatible with --set-upstream");
+        }
+    } else if let Some(requested) = refspec.as_deref() {
         parse_fetch_refspec(requested, &remote_config.name).map_err(CliError::from)?;
     } else if !effective_refmap.as_ref().is_some_and(|m| m.is_empty()) {
         // For anonymous no-refspec fetches we do not validate a configured
@@ -2476,11 +2432,21 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
 
     let prune = resolve_prune_mode(&remote_config.name, prune_cli).await?;
     let remote_name_for_set_upstream = remote.clone();
-    let (mut result, rejection_err) = fetch_repository_with_result_reusing_with_rejections(
+    let (mut result, _, rejection_err) = fetch_repository_with_result_internal(
         remote_config,
-        refspec.clone(),
-        refspec.is_some(),
-        true,
+        if is_multi_refspec {
+            FetchPlanMode::MultiRefspec {
+                refspecs: refspecs.clone(),
+                refmap: effective_refmap.as_deref(),
+            }
+        } else {
+            FetchPlanMode::Standard {
+                branch: refspec.clone(),
+                single_branch: refspec.is_some(),
+                refmap: effective_refmap.as_deref(),
+                empty_config_fetches_head_only: true,
+            }
+        },
         depth,
         dry_run,
         tag_cli,
@@ -2490,7 +2456,6 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
         notes,
         output,
         update_head_ok,
-        effective_refmap.as_deref(),
         &negotiation_tip,
         unshallow,
         &[],
@@ -2521,8 +2486,9 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
 
     // `--set-upstream`: after a successful single-branch fetch from a named
     // remote, record the current branch's upstream, matching Git's
-    // `fetch --set-upstream`. Writes are suppressed under `--dry-run`.
-    if set_upstream && !dry_run {
+    // `fetch --set-upstream`. Writes are suppressed under `--dry-run` and
+    // multi-refspec fetches (warned above).
+    if set_upstream && !is_multi_refspec && !dry_run {
         apply_fetch_set_upstream(&remote_name_for_set_upstream, refspec.as_deref(), output).await?;
     }
 
@@ -2984,7 +2950,7 @@ fn complete_refspec_destination(destination: &str) -> String {
     format!("refs/heads/{destination}")
 }
 
-fn parse_fetch_refspec(raw: &str, remote: &str) -> Result<FetchRefspec, FetchError> {
+fn parse_fetch_refspec(raw: &str, _remote: &str) -> Result<FetchRefspec, FetchError> {
     if raw.is_empty() || raw.matches(':').count() > 1 {
         return Err(FetchError::InvalidRefspec {
             refspec: raw.to_string(),
@@ -3015,36 +2981,48 @@ fn parse_fetch_refspec(raw: &str, remote: &str) -> Result<FetchRefspec, FetchErr
         }
         None => (body, None),
     };
-    // Keep a short source verbatim: `resolve_refspec_source` tries branch, then
-    // tag, then the advertised full OID (ADR-I997-01).
-    let source = if source_raw.starts_with("refs/")
-        || source_raw == "HEAD"
-        || (destination_raw.is_none() && !source_raw.contains('*'))
-    {
-        // A branch-only source keeps its historical `refs/heads/` completion;
-        // tag DWIM is only needed with an explicit destination (I997-01).
-        normalize_branch_ref(source_raw)
-    } else {
-        source_raw.to_string()
+    // Keep short source names verbatim regardless of whether a destination was
+    // supplied (CFP-24 / MP2-08 / DEFER-I997-01): `resolve_refspec_source`
+    // always runs Git's DWIM order: `refs/heads/<name>` -> `refs/tags/<name>`
+    // -> `refs/<name>` -> advertised full OID.
+    let source_was_short = !source_raw.starts_with("refs/") && source_raw != "HEAD";
+    let source = source_raw.to_string();
+    let short_source_ok = source_was_short
+        && !source_raw.contains('*')
+        && refspec_ref_is_valid(&format!("refs/heads/{source_raw}"));
+    if !(refspec_ref_is_valid(&source) || short_source_ok) {
+        return Err(FetchError::InvalidRefspec {
+            refspec: raw.to_string(),
+            reason:
+                "source/destination must be valid full refs with matching optional '*' wildcards"
+                    .to_string(),
+        });
+    }
+
+    let Some(destination_raw) = destination_raw else {
+        return Ok(FetchRefspec {
+            source,
+            destination: None,
+            force,
+            source_was_short,
+            destination_was_short: false,
+        });
     };
-    let destination = match destination_raw {
-        // Git's `get_local_ref` completes a short destination: `heads/`,
-        // `tags/` and `remotes/` gain a `refs/` prefix, anything else becomes a
-        // local branch (`remote.c:2118-2132`).
-        Some(destination) => complete_refspec_destination(destination),
-        None => default_fetch_destination(remote, &source)?,
-    };
+
+    // Git's `get_local_ref` completes a short destination: `heads/`, `tags/` and
+    // `remotes/` gain a `refs/` prefix, anything else becomes a local branch
+    // (`remote.c:2118-2132`).
+    let destination = complete_refspec_destination(destination_raw);
+    let destination_was_short = !destination_raw.starts_with("refs/")
+        && destination_raw != "HEAD"
+        && !destination_raw.contains('*')
+        && !["heads/", "tags/", "remotes/"]
+            .iter()
+            .any(|prefix| destination_raw.starts_with(prefix));
 
     let source_wildcards = source.matches('*').count();
     let destination_wildcards = destination.matches('*').count();
-    let short_source_ok = !source_raw.starts_with("refs/")
-        && source_raw != "HEAD"
-        && !source_raw.contains('*')
-        && refspec_ref_is_valid(&format!("refs/heads/{source_raw}"));
-    if !(refspec_ref_is_valid(&source) || short_source_ok)
-        || !refspec_ref_is_valid(&destination)
-        || source_wildcards != destination_wildcards
-    {
+    if !refspec_ref_is_valid(&destination) || source_wildcards != destination_wildcards {
         return Err(FetchError::InvalidRefspec {
             refspec: raw.to_string(),
             reason:
@@ -3055,21 +3033,14 @@ fn parse_fetch_refspec(raw: &str, remote: &str) -> Result<FetchRefspec, FetchErr
     if is_mirror_wildcard_refspec(&source, &destination) {
         return Ok(FetchRefspec {
             source,
-            destination,
+            destination: Some(destination),
             force,
-            source_was_short: !source_raw.starts_with("refs/") && source_raw != "HEAD",
-            destination_was_short: destination_raw.is_none_or(|value| {
-                !value.starts_with("refs/")
-                    && value != "HEAD"
-                    && !value.contains('*')
-                    && !["heads/", "tags/", "remotes/"]
-                        .iter()
-                        .any(|prefix| value.starts_with(prefix))
-            }),
+            source_was_short,
+            destination_was_short,
         });
     }
     if destination.starts_with("refs/tags/")
-        && (source.starts_with("refs/") || source == "HEAD")
+        && !source_was_short
         && !source.starts_with("refs/tags/")
     {
         return Err(FetchError::InvalidRefspec {
@@ -3081,17 +3052,10 @@ fn parse_fetch_refspec(raw: &str, remote: &str) -> Result<FetchRefspec, FetchErr
 
     Ok(FetchRefspec {
         source,
-        destination,
+        destination: Some(destination),
         force,
-        source_was_short: !source_raw.starts_with("refs/") && source_raw != "HEAD",
-        destination_was_short: destination_raw.is_none_or(|value| {
-            !value.starts_with("refs/")
-                && value != "HEAD"
-                && !value.contains('*')
-                && !["heads/", "tags/", "remotes/"]
-                    .iter()
-                    .any(|prefix| value.starts_with(prefix))
-        }),
+        source_was_short,
+        destination_was_short,
     })
 }
 
@@ -3114,9 +3078,10 @@ pub(crate) async fn validate_configured_fetch_refspecs(remote: &str) -> Result<(
     configured_fetch_refspecs(remote).await.map(|_| ())
 }
 
-/// Resolve a non-wildcard refspec source (ADR-I997-01): explicit `refs/*`,
-/// short name (branch then tag then advertised full OID), returning the base
-/// ref and its peeled commit (annotated tags only).
+/// Resolve a non-wildcard refspec source (ADR-I997-01 / CFP-24):
+/// explicit `refs/*` / `HEAD`, or short name in Git's DWIM order
+/// (`refs/heads/<name>` -> `refs/tags/<name>` -> `refs/<name>` -> advertised
+/// full OID), returning the base ref and its peeled commit (annotated tags).
 fn resolve_refspec_source<'a>(
     spec: &FetchRefspec,
     refs: &'a [DiscRef],
@@ -3124,14 +3089,17 @@ fn resolve_refspec_source<'a>(
     let base = if spec.source_was_short && !spec.source.starts_with("refs/") {
         let branch = format!("refs/heads/{}", spec.source);
         let tag = format!("refs/tags/{}", spec.source);
+        let generic = format!("refs/{}", spec.source);
         refs.iter()
             .find(|reference| reference._ref == branch)
             .or_else(|| refs.iter().find(|reference| reference._ref == tag))
+            .or_else(|| refs.iter().find(|reference| reference._ref == generic))
             .or_else(|| {
                 refs.iter().find(|reference| {
                     !reference._ref.ends_with("^{}") && reference._hash == spec.source
                 })
             })
+            .or_else(|| refs.iter().find(|reference| reference._hash == spec.source))
     } else {
         refs.iter().find(|reference| reference._ref == spec.source)
     }
@@ -3146,66 +3114,14 @@ fn resolve_refspec_source<'a>(
     Ok((base, peeled))
 }
 
-fn expand_refspec(
+fn build_single_fetch_ref_plan(
     spec: &FetchRefspec,
-    refs: &[DiscRef],
+    base: &DiscRef,
+    peeled: Option<String>,
     remote: &str,
-) -> Result<Vec<FetchRefPlan>, FetchError> {
-    let mut plans = Vec::new();
-    if let Some((source_prefix, source_suffix)) = spec.source.split_once('*') {
-        let (destination_prefix, destination_suffix) = spec
-            .destination
-            .split_once('*')
-            .ok_or_else(|| FetchError::InvalidRefspec {
-                refspec: format!("{}:{}", spec.source, spec.destination),
-                reason: "destination wildcard is missing".to_string(),
-            })?;
-        for reference in refs {
-            if reference._ref.ends_with("^{}") || reference._ref == "HEAD" {
-                continue;
-            }
-            if is_mirror_wildcard_refspec(&spec.source, &spec.destination)
-                && reference._ref.starts_with("refs/tags/")
-            {
-                continue;
-            }
-            if let Some(middle) = reference
-                ._ref
-                .strip_prefix(source_prefix)
-                .and_then(|value| value.strip_suffix(source_suffix))
-            {
-                let destination = format!("{destination_prefix}{middle}{destination_suffix}");
-                if !refspec_ref_is_valid(&destination) {
-                    return Err(FetchError::InvalidRefspec {
-                        refspec: format!("{}:{}", spec.source, spec.destination),
-                        reason: format!(
-                            "wildcard expansion produced invalid destination '{destination}'"
-                        ),
-                    });
-                }
-                validate_fetch_destination(
-                    &destination,
-                    &format!("{}:{}", spec.source, spec.destination),
-                )?;
-                plans.push(FetchRefPlan {
-                    reference: reference.clone(),
-                    destination,
-                    force: spec.force,
-                    extra_wants: Vec::new(),
-                    update_tracking: true,
-                });
-            }
-        }
-    } else {
-        let (base, peeled) = resolve_refspec_source(spec, refs).map_err(|err| match err {
-            FetchError::RemoteBranchNotFound { branch, .. } => FetchError::RemoteBranchNotFound {
-                branch,
-                remote: remote.to_string(),
-            },
-            other => other,
-        })?;
-        let is_tag = base._ref.starts_with("refs/tags/");
-        let mut destination = spec.destination.clone();
+) -> Result<FetchRefPlan, FetchError> {
+    let is_tag = base._ref.starts_with("refs/tags/");
+    if let Some(mut destination) = spec.destination.clone() {
         if is_tag && spec.destination_was_short {
             let short = destination
                 .strip_prefix("refs/heads/")
@@ -3216,7 +3132,7 @@ fn expand_refspec(
         let tag_destination = destination.starts_with("refs/tags/");
         if tag_destination && !is_tag {
             return Err(FetchError::InvalidRefspec {
-                refspec: format!("{}:{}", spec.source, spec.destination),
+                refspec: format!("{}:{}", spec.source, destination),
                 reason: "a refs/tags/* destination requires a refs/tags/* source".to_string(),
             });
         }
@@ -3235,7 +3151,7 @@ fn expand_refspec(
                 extra_wants.push(base._hash.clone());
             }
         }
-        plans.push(FetchRefPlan {
+        return Ok(FetchRefPlan {
             reference: DiscRef {
                 _ref: base._ref.clone(),
                 _hash: effective_hash,
@@ -3244,7 +3160,136 @@ fn expand_refspec(
             force: spec.force,
             extra_wants,
             update_tracking: true,
+            explicit_destination: true,
         });
+    }
+
+    // No explicit `:dest`: branches/MRs derive their default tracking ref
+    // (which callers may suppress via `--refmap=` or anonymous fetch), while
+    // tags and other refs fetch into `FETCH_HEAD` only (`update_tracking = false`),
+    // peeling annotated tags to their commit OID for `FETCH_HEAD` while wanting
+    // both the tag object and peeled commit.
+    if is_tag {
+        let effective_hash = peeled.clone().unwrap_or_else(|| base._hash.clone());
+        let mut extra_wants = Vec::new();
+        if peeled.is_some() {
+            extra_wants.push(base._hash.clone());
+        }
+        return Ok(FetchRefPlan {
+            reference: DiscRef {
+                _ref: base._ref.clone(),
+                _hash: effective_hash,
+            },
+            destination: base._ref.clone(),
+            force: spec.force,
+            extra_wants,
+            update_tracking: false,
+            explicit_destination: false,
+        });
+    }
+
+    if let Ok(destination) = default_fetch_destination(remote, &base._ref) {
+        return Ok(FetchRefPlan {
+            reference: base.clone(),
+            destination,
+            force: spec.force,
+            extra_wants: Vec::new(),
+            update_tracking: true,
+            explicit_destination: false,
+        });
+    }
+
+    Ok(FetchRefPlan {
+        reference: base.clone(),
+        destination: base._ref.clone(),
+        force: spec.force,
+        extra_wants: Vec::new(),
+        update_tracking: false,
+        explicit_destination: false,
+    })
+}
+
+fn expand_refspec(
+    spec: &FetchRefspec,
+    refs: &[DiscRef],
+    remote: &str,
+) -> Result<Vec<FetchRefPlan>, FetchError> {
+    let mut plans = Vec::new();
+    if let Some((source_prefix, source_suffix)) = spec.source.split_once('*') {
+        if let Some(spec_destination) = spec.destination.as_deref() {
+            let (destination_prefix, destination_suffix) = spec_destination
+                .split_once('*')
+                .ok_or_else(|| FetchError::InvalidRefspec {
+                    refspec: format!("{}:{spec_destination}", spec.source),
+                    reason: "destination wildcard is missing".to_string(),
+                })?;
+            for reference in refs {
+                if reference._ref.ends_with("^{}") || reference._ref == "HEAD" {
+                    continue;
+                }
+                if is_mirror_wildcard_refspec(&spec.source, spec_destination)
+                    && reference._ref.starts_with("refs/tags/")
+                {
+                    continue;
+                }
+                if let Some(middle) = reference
+                    ._ref
+                    .strip_prefix(source_prefix)
+                    .and_then(|value| value.strip_suffix(source_suffix))
+                {
+                    let destination = format!("{destination_prefix}{middle}{destination_suffix}");
+                    if !refspec_ref_is_valid(&destination) {
+                        return Err(FetchError::InvalidRefspec {
+                            refspec: format!("{}:{spec_destination}", spec.source),
+                            reason: format!(
+                                "wildcard expansion produced invalid destination '{destination}'"
+                            ),
+                        });
+                    }
+                    validate_fetch_destination(
+                        &destination,
+                        &format!("{}:{spec_destination}", spec.source),
+                    )?;
+                    plans.push(FetchRefPlan {
+                        reference: reference.clone(),
+                        destination,
+                        force: spec.force,
+                        extra_wants: Vec::new(),
+                        update_tracking: true,
+                        explicit_destination: true,
+                    });
+                }
+            }
+        } else {
+            for reference in refs {
+                if reference._ref.ends_with("^{}") || reference._ref == "HEAD" {
+                    continue;
+                }
+                if reference
+                    ._ref
+                    .strip_prefix(source_prefix)
+                    .and_then(|value| value.strip_suffix(source_suffix))
+                    .is_some()
+                {
+                    let peeled = refs
+                        .iter()
+                        .find(|entry| entry._ref == format!("{}^{{}}", reference._ref))
+                        .map(|entry| entry._hash.clone());
+                    plans.push(build_single_fetch_ref_plan(
+                        spec, reference, peeled, remote,
+                    )?);
+                }
+            }
+        }
+    } else {
+        let (base, peeled) = resolve_refspec_source(spec, refs).map_err(|err| match err {
+            FetchError::RemoteBranchNotFound { branch, .. } => FetchError::RemoteBranchNotFound {
+                branch,
+                remote: remote.to_string(),
+            },
+            other => other,
+        })?;
+        plans.push(build_single_fetch_ref_plan(spec, base, peeled, remote)?);
     }
     Ok(plans)
 }
@@ -3260,6 +3305,7 @@ fn remote_head_only_fetch_plans(remote: &str, refs: &[DiscRef]) -> Vec<FetchRefP
                 force: true,
                 extra_wants: Vec::new(),
                 update_tracking: false,
+                explicit_destination: false,
             }]
         })
         .unwrap_or_default()
@@ -3306,6 +3352,7 @@ async fn build_fetch_ref_plans(
                         force: true,
                         extra_wants: Vec::new(),
                         update_tracking: true,
+                        explicit_destination: false,
                     })
             })
             .collect::<Vec<_>>()
@@ -3320,10 +3367,11 @@ async fn build_fetch_ref_plans(
     deduplicate_fetch_ref_plans(plans)
 }
 
-/// `git fetch <remote> <ref>` on a single-branch clone: when the configured
-/// refspec maps the requested ref, update that tracking ref. When it does not,
-/// still fetch the objects and record FETCH_HEAD, but do not create a new
-/// remote-tracking branch.
+/// `git fetch <remote> <ref>` on a single-branch clone or CLI refspec: when the
+/// configured refspec / `--refmap` maps the resolved ref, update that tracking
+/// ref. When it does not (e.g. `refs/tags/c1`, anonymous `.`, or `--refmap=""`),
+/// still fetch the objects and record `FETCH_HEAD`, without creating an
+/// unwanted tracking ref.
 async fn single_branch_fetch_plans(
     remote: &str,
     refs: &[DiscRef],
@@ -3338,7 +3386,7 @@ async fn single_branch_fetch_plans(
     // refspecs (FETCH_HEAD only), but NEVER suppresses an explicit `src:dst`
     // destination supplied on the command line (Git parity, CFP-06).
     let suppress_tracking = refmap == Some("");
-    if raw.contains(':') {
+    if parsed.destination.is_some() {
         return expand_refspec(&parsed, refs, remote);
     }
     // `--refmap=<spec>` replaces the configured mapping used to derive the
@@ -3359,47 +3407,96 @@ async fn single_branch_fetch_plans(
         }
         return Ok(plans);
     }
-    let Some(reference) = refs
-        .iter()
-        .find(|reference| reference._ref == parsed.source)
-        .cloned()
-    else {
-        return Err(FetchError::RemoteBranchNotFound {
-            branch: short_remote_ref(&parsed.source).to_string(),
+    if parsed.source.contains('*') {
+        let expanded_sources = expand_refspec(&parsed, refs, remote)?;
+        let mut plans = Vec::new();
+        for mut source_plan in expanded_sources {
+            let mut single_refs = vec![source_plan.reference.clone()];
+            if let Some(peeled) = refs
+                .iter()
+                .find(|entry| entry._ref == format!("{}^{{}}", source_plan.reference._ref))
+            {
+                single_refs.push(peeled.clone());
+            }
+            let mut mapped = Vec::new();
+            for spec in &configured {
+                match expand_refspec(spec, &single_refs, remote) {
+                    Ok(mut found) => {
+                        for item in &mut found {
+                            item.explicit_destination = false;
+                        }
+                        mapped.extend(found);
+                    }
+                    Err(FetchError::RemoteBranchNotFound { .. }) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if mapped.is_empty() {
+                source_plan.update_tracking = false;
+                source_plan.explicit_destination = false;
+                plans.push(source_plan);
+            } else {
+                plans.extend(mapped);
+            }
+        }
+        return Ok(plans);
+    }
+    let (base, peeled) = resolve_refspec_source(&parsed, refs).map_err(|err| match err {
+        FetchError::RemoteBranchNotFound { branch, .. } => FetchError::RemoteBranchNotFound {
+            branch,
             remote: remote.to_string(),
+        },
+        other => other,
+    })?;
+    let mut requested = vec![base.clone()];
+    if let Some(peeled_hash) = &peeled {
+        requested.push(DiscRef {
+            _ref: format!("{}^{{}}", base._ref),
+            _hash: peeled_hash.clone(),
         });
-    };
-    let requested = [reference.clone()];
+    }
     let mut plans = Vec::new();
     for spec in &configured {
         match expand_refspec(spec, &requested, remote) {
-            Ok(expanded) => plans.extend(expanded),
+            Ok(mut expanded) => {
+                for plan in &mut expanded {
+                    plan.explicit_destination = false;
+                }
+                plans.extend(expanded);
+            }
             Err(FetchError::RemoteBranchNotFound { .. }) => {}
             Err(error) => return Err(error),
         }
     }
     if plans.is_empty() {
-        plans.push(FetchRefPlan {
-            reference,
-            destination: parsed.destination,
-            force: false,
-            extra_wants: Vec::new(),
-            update_tracking: false,
-        });
+        let mut fallback = build_single_fetch_ref_plan(&parsed, base, peeled, remote)?;
+        fallback.update_tracking = false;
+        fallback.explicit_destination = false;
+        plans.push(fallback);
     }
     Ok(plans)
 }
 
 fn deduplicate_fetch_ref_plans(plans: Vec<FetchRefPlan>) -> Result<Vec<FetchRefPlan>, FetchError> {
     let mut deduplicated = Vec::<FetchRefPlan>::new();
-    for plan in plans {
-        if let Some(index) = deduplicated
-            .iter()
-            .position(|existing| existing.destination == plan.destination)
+    for mut plan in plans {
+        if plan.update_tracking
+            && let Some(index) = deduplicated.iter().position(|existing| {
+                existing.update_tracking && existing.destination == plan.destination
+            })
         {
             let existing = &mut deduplicated[index];
             if existing.reference._ref == plan.reference._ref {
                 existing.force |= plan.force;
+                if plan.explicit_destination {
+                    // Explicit duplicate `left:b1 left:b1` collapses to one
+                    // ref update and one FETCH_HEAD entry (matching Git).
+                    continue;
+                }
+                // Destination-less duplicate `left left` updates the tracking
+                // ref once while preserving both CLI FETCH_HEAD lines in order.
+                plan.update_tracking = false;
+                deduplicated.push(plan);
                 continue;
             }
             return Err(FetchError::InvalidRefspec {
@@ -3437,6 +3534,7 @@ pub(crate) async fn configured_remote_tracking_branch_names(
                         force: true,
                         extra_wants: Vec::new(),
                         update_tracking: true,
+                        explicit_destination: false,
                     })
             })
             .collect()
@@ -3822,6 +3920,13 @@ enum FetchPlanMode<'a> {
         refmap: Option<&'a str>,
         empty_config_fetches_head_only: bool,
     },
+    /// Multiple explicit CLI refspecs in one atomic fetch (CFP-25 / `#1000`):
+    /// one remote discovery, full up-front validation & expansion, one pack
+    /// transfer, one atomic ref transaction, and one ordered `FETCH_HEAD`.
+    MultiRefspec {
+        refspecs: Vec<String>,
+        refmap: Option<&'a str>,
+    },
     /// Pull from an anonymous repository without a refspec (ADR-PL-07 / PL-10):
     /// reuse a single discovery to fetch the remote's advertised `HEAD`
     /// (symbolic or detached) without writing any remote-tracking ref.
@@ -3919,6 +4024,64 @@ pub(crate) async fn fetch_remote_head_for_pull(
         remote: remote_name,
     })?;
     Ok((result, head_oid))
+}
+
+/// Fetch a single explicit refspec for `libra pull` (CFP-24 / MP2-08 /
+/// `DEFER-I997-01`).
+///
+/// Returns `(result, untracked_oid)`: when the refspec resolved to a tag,
+/// arbitrary `refs/<other>`, OID, or unmapped ref fetched into `FETCH_HEAD`
+/// only (`update_tracking == false`), `untracked_oid` carries its resolved
+/// (and for annotated tags, peeled) commit OID so `pull` can integrate it
+/// directly without expecting a `refs/remotes/<remote>/<ref>` branch ref.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_refspec_for_pull(
+    remote_config: RemoteConfig,
+    refspec: String,
+    depth: Option<usize>,
+    notes: bool,
+    output: &OutputConfig,
+) -> Result<(FetchRepositoryResult, Option<String>), FetchError> {
+    let (result, untracked_oid, rejection_error) = fetch_repository_with_result_internal(
+        remote_config,
+        FetchPlanMode::Standard {
+            branch: Some(refspec),
+            single_branch: true,
+            refmap: None,
+            empty_config_fetches_head_only: false,
+        },
+        depth,
+        false,
+        None,
+        false,
+        false,
+        false,
+        notes,
+        output,
+        false,
+        &[],
+        false,
+        &[],
+        None,
+        None,
+        false,
+        false,
+    )
+    .await?;
+    if let Some(error) = rejection_error {
+        result.release_pack_pin();
+        return Err(error);
+    }
+    Ok((result, untracked_oid))
+}
+
+/// Write `.libra/FETCH_HEAD` for a single fetched remote result (used by
+/// `libra pull` so `FETCH_HEAD` stays synchronized with the fetched ref).
+pub(crate) fn write_fetch_head_for_single_remote(
+    remote: &FetchRepositoryResult,
+) -> Result<(), FetchError> {
+    let body = format_fetch_head_for_remotes(std::slice::from_ref(remote));
+    write_fetch_head_body(&body, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4053,31 +4216,45 @@ async fn fetch_repository_with_result_internal(
         _ => None,
     };
     let skip_ref_updates = remote_head_only || direct_oid.is_some();
-    let (branch, single_branch, refmap, empty_config_fetches_head_only) = match plan_mode {
-        FetchPlanMode::Standard {
-            branch,
-            single_branch,
-            refmap,
-            empty_config_fetches_head_only,
-        } => (
-            branch,
-            single_branch,
-            refmap,
-            empty_config_fetches_head_only,
-        ),
-        FetchPlanMode::RemoteHeadOnly | FetchPlanMode::DirectOid { .. } => {
-            (None, true, None, false)
-        }
+    let (branch, multi_refspecs, single_branch, refmap, empty_config_fetches_head_only) =
+        match plan_mode {
+            FetchPlanMode::Standard {
+                branch,
+                single_branch,
+                refmap,
+                empty_config_fetches_head_only,
+            } => (
+                branch,
+                Vec::new(),
+                single_branch,
+                refmap,
+                empty_config_fetches_head_only,
+            ),
+            FetchPlanMode::MultiRefspec { refspecs, refmap } => {
+                (None, refspecs, true, refmap, false)
+            }
+            FetchPlanMode::RemoteHeadOnly | FetchPlanMode::DirectOid { .. } => {
+                (None, Vec::new(), true, None, false)
+            }
+        };
+    let is_multi_refspec = !multi_refspecs.is_empty();
+    let cli_prune_refspecs: Vec<String> = if is_multi_refspec {
+        multi_refspecs.clone()
+    } else {
+        branch.iter().cloned().collect()
     };
-    let cli_prune_refspec = branch.clone();
-    let explicit_refspec = single_branch && branch.is_some();
+    let explicit_refspec = is_multi_refspec || (single_branch && branch.is_some());
     let explicit_destination = branch.as_deref().is_some_and(|spec| {
         let body = spec.strip_prefix('+').unwrap_or(spec);
         body.contains(':')
     });
 
     if !skip_ref_updates {
-        if single_branch {
+        if is_multi_refspec {
+            for requested in &multi_refspecs {
+                parse_fetch_refspec(requested, &remote_config.name)?;
+            }
+        } else if single_branch {
             if let Some(requested) = branch.as_deref() {
                 parse_fetch_refspec(requested, &remote_config.name)?;
             }
@@ -4114,6 +4291,18 @@ async fn fetch_repository_with_result_internal(
                 remote: remote_config.name.clone(),
             });
         }
+        if is_multi_refspec {
+            for requested in &multi_refspecs {
+                let body = requested.strip_prefix('+').unwrap_or(requested);
+                let source = body.split_once(':').map(|(src, _)| src).unwrap_or(body);
+                if !source.contains('*') {
+                    return Err(FetchError::RemoteBranchNotFound {
+                        branch: short_remote_ref(source).to_string(),
+                        remote: remote_config.name.clone(),
+                    });
+                }
+            }
+        }
         // A single-branch request names one exact ref; an empty advertisement
         // means that ref is absent, so `pull`/`fetch` must report Git's
         // `couldn't find remote ref` instead of silently succeeding. Wildcard
@@ -4121,10 +4310,11 @@ async fn fetch_repository_with_result_internal(
         if single_branch
             && let Some(requested) = branch.as_deref()
             && !requested.contains('*')
-            && !requested.contains(':')
         {
+            let body = requested.strip_prefix('+').unwrap_or(requested);
+            let source = body.split_once(':').map(|(src, _)| src).unwrap_or(body);
             return Err(FetchError::RemoteBranchNotFound {
-                branch: short_remote_ref(requested).to_string(),
+                branch: short_remote_ref(source).to_string(),
                 remote: remote_config.name.clone(),
             });
         }
@@ -4175,6 +4365,7 @@ async fn fetch_repository_with_result_internal(
             force: true,
             extra_wants: Vec::new(),
             update_tracking: false,
+            explicit_destination: false,
         }]
     } else if remote_head_only {
         let Some(head_ref) = remote_head.clone() else {
@@ -4189,7 +4380,26 @@ async fn fetch_repository_with_result_internal(
             force: true,
             extra_wants: Vec::new(),
             update_tracking: false,
+            explicit_destination: false,
         }]
+    } else if is_multi_refspec {
+        let mut combined_plans = Vec::new();
+        for spec_raw in &multi_refspecs {
+            let mut spec_plans = single_branch_fetch_plans(
+                &remote_config.name,
+                &discovery.refs,
+                Some(spec_raw),
+                refmap,
+            )
+            .await?;
+            let spec_has_explicit_dest =
+                spec_raw.strip_prefix('+').unwrap_or(spec_raw).contains(':');
+            for plan in &mut spec_plans {
+                plan.explicit_destination = spec_has_explicit_dest;
+            }
+            combined_plans.extend(spec_plans);
+        }
+        deduplicate_fetch_ref_plans(combined_plans)?
     } else {
         build_fetch_ref_plans(
             &remote_config.name,
@@ -4350,7 +4560,7 @@ async fn fetch_repository_with_result_internal(
                 &remote_config.name,
                 &discovery.refs,
                 true,
-                cli_prune_refspec.as_deref(),
+                &cli_prune_refspecs,
             )
             .await?
         } else {
@@ -4428,7 +4638,7 @@ async fn fetch_repository_with_result_internal(
                 &remote_config.name,
                 &discovery.refs,
                 false,
-                cli_prune_refspec.as_deref(),
+                &cli_prune_refspecs,
             )
             .await?
         } else {
@@ -4715,7 +4925,7 @@ async fn fetch_repository_with_result_internal(
     /// destination is branch-like (`RB/I997-01` AC5): a tag may name a tree/blob,
     /// but a branch ref may not point at one.
     async fn ensure_tag_plan_targets_commit(plan: &FetchRefPlan) -> Result<(), FetchError> {
-        if plan.destination.starts_with("refs/tags/") {
+        if !plan.update_tracking || plan.destination.starts_with("refs/tags/") {
             return Ok(());
         }
         let Some(mut oid) =
@@ -4788,7 +4998,7 @@ async fn fetch_repository_with_result_internal(
             &ref_plans,
             &ref_heads,
             remote_head,
-            branch.clone(),
+            branch.clone().or_else(|| multi_refspecs.first().cloned()),
             discovery.capabilities.clone(),
             force,
             update_head_ok,
@@ -4911,7 +5121,7 @@ async fn fetch_repository_with_result_internal(
             &remote_config.name,
             &discovery.refs,
             false,
-            cli_prune_refspec.as_deref(),
+            &cli_prune_refspecs,
         )
         .await?
     } else {
@@ -4923,7 +5133,8 @@ async fn fetch_repository_with_result_internal(
     // `fetch.pruneTags` / `remote.<name>.pruneTags`) and no explicit refspec is
     // given (Git parity).
     let config_prune_tags = fetch_prune_tags_configured(&remote_config.name).await?;
-    let effective_prune_tags = (prune_tags || config_prune_tags) && prune && branch.is_none();
+    let effective_prune_tags =
+        (prune_tags || config_prune_tags) && prune && branch.is_none() && !is_multi_refspec;
     if effective_prune_tags {
         let pruned_tags = prune_stale_tags(&remote_config.name, &discovery.refs, dry_run).await?;
         if !pruned_tags.is_empty() && !crate::utils::output::structured_output_active() {
@@ -4933,6 +5144,14 @@ async fn fetch_repository_with_result_internal(
         }
     }
 
+    let resolved_direct_oid = if remote_head_only {
+        remote_head_oid
+    } else {
+        ref_plans
+            .iter()
+            .find(|plan| !plan.update_tracking)
+            .map(|plan| plan.reference._hash.clone())
+    };
     let (pack_keep_lock, keep_sentinel) = build_keep_handles(pack_pin, keep_lock);
     Ok((
         FetchRepositoryResult {
@@ -4948,7 +5167,7 @@ async fn fetch_repository_with_result_internal(
             pruned,
             fetch_head_records,
         },
-        remote_head_oid,
+        resolved_direct_oid,
         None,
     ))
 }
@@ -7071,7 +7290,8 @@ fn build_fetch_head_records(
             source_ref: plan.reference._ref.clone(),
             merge_candidate: explicit_refspec
                 || (plan.reference._ref == HEAD && !plan.update_tracking),
-            wrote_local_ref: plan.update_tracking && (!explicit_refspec || explicit_destination),
+            wrote_local_ref: plan.update_tracking
+                && (!explicit_refspec || explicit_destination || plan.explicit_destination),
         })
         .collect::<Vec<_>>();
     if tag_mode == TagFetchMode::All {
@@ -7102,8 +7322,12 @@ fn build_fetch_head_records(
 /// with `merge_candidate == false` (configured refspecs, `--all`, and `--tags`)
 /// render `not-for-merge` in the second field.
 fn format_fetch_head(result: &FetchOutput) -> String {
+    format_fetch_head_for_remotes(&result.remotes)
+}
+
+fn format_fetch_head_for_remotes(remotes: &[FetchRepositoryResult]) -> String {
     let mut lines = Vec::new();
-    for remote in &result.remotes {
+    for remote in remotes {
         let display_remote = remote.display_remote();
         for record in &remote.fetch_head_records {
             let marker = if record.merge_candidate {
@@ -7122,14 +7346,20 @@ fn format_fetch_head(result: &FetchOutput) -> String {
                 lines.push(format!("{}\t{marker}\t{display_remote}", record.oid));
                 continue;
             }
-            let branch = record
+            if let Some(branch) = record
                 .source_ref
                 .strip_prefix("refs/heads/")
                 .or_else(|| record.source_ref.strip_prefix("refs/mr/"))
-                .unwrap_or(&record.source_ref);
+            {
+                lines.push(format!(
+                    "{}\t{marker}\tbranch '{}' of {display_remote}",
+                    record.oid, branch
+                ));
+                continue;
+            }
             lines.push(format!(
-                "{}\t{marker}\tbranch '{}' of {display_remote}",
-                record.oid, branch
+                "{}\t{marker}\t'{}' of {display_remote}",
+                record.oid, record.source_ref
             ));
         }
     }
@@ -7139,8 +7369,12 @@ fn format_fetch_head(result: &FetchOutput) -> String {
 /// Write (or, with `append`, accumulate into) `.libra/FETCH_HEAD` via an atomic
 /// temp-file + rename, owner-only on Unix.
 fn write_fetch_head(result: &FetchOutput, append: bool) -> Result<(), FetchError> {
-    let path = fetch_head_path()?;
     let body = format_fetch_head(result);
+    write_fetch_head_body(&body, append)
+}
+
+fn write_fetch_head_body(body: &str, append: bool) -> Result<(), FetchError> {
+    let path = fetch_head_path()?;
 
     let mut content = String::new();
     if append && let Ok(existing) = fs::read_to_string(&path) {
@@ -7150,7 +7384,7 @@ fn write_fetch_head(result: &FetchOutput, append: bool) -> Result<(), FetchError
         }
     }
     if !body.is_empty() {
-        content.push_str(&body);
+        content.push_str(body);
         content.push('\n');
     }
 
@@ -7343,8 +7577,11 @@ fn collect_live_prune_destinations(
 ) -> HashSet<String> {
     let mut live = HashSet::new();
     for spec in active_specs {
+        let Some(spec_destination) = spec.destination.as_deref() else {
+            continue;
+        };
         if let Some((source_prefix, source_suffix)) = spec.source.split_once('*') {
-            let Some((dst_prefix, dst_suffix)) = spec.destination.split_once('*') else {
+            let Some((dst_prefix, dst_suffix)) = spec_destination.split_once('*') else {
                 continue;
             };
             for reference in advertised {
@@ -7363,7 +7600,7 @@ fn collect_live_prune_destinations(
                 }
             }
         } else if resolve_refspec_source(spec, advertised).is_ok() {
-            live.insert(spec.destination.clone());
+            live.insert(spec_destination.to_string());
         }
     }
     live
@@ -7375,15 +7612,15 @@ async fn prune_stale_refs_for_specs(
     advertised: &[DiscRef],
     dry_run: bool,
 ) -> Result<Vec<FetchPruneEntry>, FetchError> {
-    let wildcard_specs: Vec<&FetchRefspec> = active_specs
+    let wildcard_dests: Vec<&str> = active_specs
         .iter()
-        .filter(|spec| {
-            spec.source.contains('*')
-                && spec.destination.contains('*')
-                && !spec.destination.starts_with("refs/tags/")
+        .filter_map(|spec| {
+            let dest = spec.destination.as_deref()?;
+            (spec.source.contains('*') && dest.contains('*') && !dest.starts_with("refs/tags/"))
+                .then_some(dest)
         })
         .collect();
-    if wildcard_specs.is_empty() {
+    if wildcard_dests.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -7403,21 +7640,20 @@ async fn prune_stale_refs_for_specs(
         .iter()
         .filter(|remote| {
             let prefix = format!("refs/remotes/{remote}/");
-            wildcard_specs.iter().any(|spec| {
-                spec.destination.starts_with(&prefix)
-                    || spec.destination.starts_with("refs/remotes/*")
-            })
+            wildcard_dests
+                .iter()
+                .any(|dest| dest.starts_with(&prefix) || dest.starts_with("refs/remotes/*"))
         })
         .cloned()
         .collect();
     remote_scopes.sort();
 
-    let needs_custom_scope = wildcard_specs.iter().any(|spec| {
-        !is_exclusively_configured_remote_pattern(&spec.destination, &configured_remotes)
-    });
-    let prunes_local_heads = wildcard_specs
+    let needs_custom_scope = wildcard_dests
         .iter()
-        .any(|spec| spec.destination.starts_with("refs/heads/"));
+        .any(|dest| !is_exclusively_configured_remote_pattern(dest, &configured_remotes));
+    let prunes_local_heads = wildcard_dests
+        .iter()
+        .any(|dest| dest.starts_with("refs/heads/"));
 
     let mut candidates: Vec<StalePruneCandidate> = Vec::new();
     let mut seen_refs: HashSet<String> = HashSet::new();
@@ -7439,9 +7675,9 @@ async fn prune_stale_refs_for_specs(
             if full_ref == HEAD || full_ref.ends_with("/HEAD") {
                 continue;
             }
-            if wildcard_specs
+            if wildcard_dests
                 .iter()
-                .any(|spec| refspec_pattern_matches(&spec.destination, &full_ref))
+                .any(|dest| refspec_pattern_matches(dest, &full_ref))
                 && !live_destinations.contains(&full_ref)
                 && seen_refs.insert(full_ref.clone())
             {
@@ -7471,9 +7707,9 @@ async fn prune_stale_refs_for_specs(
             if full_ref == HEAD || full_ref.ends_with("/HEAD") {
                 continue;
             }
-            if wildcard_specs
+            if wildcard_dests
                 .iter()
-                .any(|spec| refspec_pattern_matches(&spec.destination, &full_ref))
+                .any(|dest| refspec_pattern_matches(dest, &full_ref))
                 && !live_destinations.contains(&full_ref)
                 && seen_refs.insert(full_ref.clone())
             {
@@ -7511,9 +7747,9 @@ async fn prune_stale_refs_for_specs(
                     continue;
                 }
                 let full_ref = format!("refs/heads/{}", branch.name);
-                if wildcard_specs
+                if wildcard_dests
                     .iter()
-                    .any(|spec| refspec_pattern_matches(&spec.destination, &full_ref))
+                    .any(|dest| refspec_pattern_matches(dest, &full_ref))
                     && !live_destinations.contains(&full_ref)
                     && seen_refs.insert(full_ref.clone())
                 {
@@ -7750,17 +7986,27 @@ async fn prune_after_fetch(
     remote_name: &str,
     advertised: &[DiscRef],
     dry_run: bool,
-    cli_refspec: Option<&str>,
+    cli_refspecs: &[String],
 ) -> Result<Vec<FetchPruneEntry>, FetchError> {
-    if let Some(raw) = cli_refspec {
-        let body = raw.strip_prefix('+').unwrap_or(raw);
-        if !body.contains(':') {
-            // A destination-less CLI refspec (e.g. `fetch --prune origin main`)
-            // never prunes any local refs (Git parity).
+    if !cli_refspecs.is_empty() {
+        let mut specs = Vec::new();
+        for raw in cli_refspecs {
+            let body = raw.strip_prefix('+').unwrap_or(raw);
+            if !body.contains(':') {
+                // A destination-less CLI refspec (e.g. `fetch --prune origin main`)
+                // never prunes any local refs (Git parity).
+                continue;
+            }
+            specs.push(parse_fetch_refspec(raw, remote_name)?);
+        }
+        if specs.is_empty() {
             return Ok(Vec::new());
         }
-        let spec = parse_fetch_refspec(raw, remote_name)?;
-        if is_mirror_wildcard_refspec(&spec.source, &spec.destination) {
+        if specs.iter().any(|spec| {
+            spec.destination
+                .as_deref()
+                .is_some_and(|dest| is_mirror_wildcard_refspec(&spec.source, dest))
+        }) {
             let live = advertised
                 .iter()
                 .filter(|reference| {
@@ -7770,17 +8016,18 @@ async fn prune_after_fetch(
                 .collect::<HashSet<_>>();
             return prune_stale_mirror_refs(&live, dry_run).await;
         }
-        return prune_stale_refs_for_specs(remote_name, &[spec], advertised, dry_run).await;
+        return prune_stale_refs_for_specs(remote_name, &specs, advertised, dry_run).await;
     }
 
     let specs = configured_fetch_refspecs(remote_name).await?;
     if specs.is_empty() {
         return Ok(Vec::new());
     }
-    if specs
-        .iter()
-        .any(|spec| is_mirror_wildcard_refspec(&spec.source, &spec.destination))
-    {
+    if specs.iter().any(|spec| {
+        spec.destination
+            .as_deref()
+            .is_some_and(|dest| is_mirror_wildcard_refspec(&spec.source, dest))
+    }) {
         let live = advertised
             .iter()
             .filter(|reference| {
@@ -10628,7 +10875,7 @@ mod tests {
             super::parse_fetch_refspec("+refs/*:refs/*", "origin").expect("mirror refspec parses");
         assert!(super::is_mirror_wildcard_refspec(
             &spec.source,
-            &spec.destination
+            spec.destination.as_deref().unwrap_or("")
         ));
         let advertised = vec![
             dr("aaa", "refs/heads/main"),
@@ -10965,6 +11212,7 @@ mod tests {
                 force: true,
                 extra_wants: Vec::new(),
                 update_tracking: true,
+                explicit_destination: false,
             },
             FetchRefPlan {
                 reference: DiscRef {
@@ -10975,6 +11223,7 @@ mod tests {
                 force: true,
                 extra_wants: Vec::new(),
                 update_tracking: true,
+                explicit_destination: false,
             },
         ];
         let records = build_fetch_head_records(&plans, &[], TagFetchMode::AutoFollow, false, false);
@@ -11003,6 +11252,7 @@ mod tests {
             force: true,
             extra_wants: Vec::new(),
             update_tracking: false,
+            explicit_destination: false,
         }];
         let tags = vec![DiscRef {
             _hash: "3".repeat(40),
@@ -13326,6 +13576,7 @@ mod tests {
             force: true,
             extra_wants: Vec::new(),
             update_tracking: true,
+            explicit_destination: false,
         }];
         let tags_to_persist = vec![DiscRef {
             _ref: "refs/tags/B".to_string(),

@@ -556,3 +556,8 @@ Allowing `--new` without `--old` would create an ambiguous comparison (new compa
 - `--color-moved` supports `blocks`, `dimmed-zebra`, `zebra`, and `plain` modes with `diff.colorMoved` config fallback and Git's `MIN_ALNUM_COUNT=20` rewind semantics unified across `diff`, `log`, and `show` (`DFP-15`).
 - `GIT_EXTERNAL_DIFF` passes the live working-tree path when diffing against the worktree, handles typechanges cleanly, and honors `--output` (`DFP-23`).
 - Working-tree `diff` honors `CE_VALID` (`update-index --assume-unchanged`) index entries (`PLM-05`).
+## Wave AE Notes (`DFP-02`, `DFP-28`, `GIC-11`)
+
+- Exposes `-p` / `--patch` explicitly alongside existing patch output modes (`DFP-02`).
+- Skips `textconv` filters during `--stat`-only diffs where patch text is not rendered (`t4030#18` / `TC-1173`; `GIC-11`).
+- Applies per-driver `diff.<driver>.xfuncname` and `diff.<driver>.funcname` hunk-header patterns (`DFP-28`).

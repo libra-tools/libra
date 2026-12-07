@@ -27,16 +27,20 @@ use std::{
 
 use crate::utils::atomic_stream::StreamingAtomicFile;
 
+/// POSIX creation permission bits for one tracked blob entry mode (`100755` ->
+/// `0o777`, `100644` -> `0o666`), letting the kernel apply the process `umask`.
+pub fn worktree_blob_create_mode(executable: bool) -> u32 {
+    if executable { 0o777 } else { 0o666 }
+}
+
 /// Platform-appropriate creation permissions for one entry mode.
 fn worktree_permissions(executable: bool) -> Option<Permissions> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        Some(Permissions::from_mode(if executable {
-            0o777
-        } else {
-            0o666
-        }))
+        Some(Permissions::from_mode(worktree_blob_create_mode(
+            executable,
+        )))
     }
     #[cfg(not(unix))]
     {

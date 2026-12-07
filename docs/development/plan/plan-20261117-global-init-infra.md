@@ -899,7 +899,7 @@
 
 ### Task GII-09: 补全 `repositoryformatversion` 与扩展存在性校验（#948）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：仓库预检拒绝 version>1、v0+extensions.objectformat、v1+未支持扩展（`LBR-REPO-002`），无 schema 的 `count-objects` 同路径；`config` 豁免以修复。新增 AC1–AC3/AC5–AC8 用例。D 组 patch +1。偏差：AC4 未单列；用户已取消独立审计与全量测试。）
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：仓库预检拒绝 version>1、v0+extensions.objectformat、v1+未支持扩展（`LBR-REPO-002`），无 schema 的 `count-objects` 同路径；`config` 豁免以修复。新增 AC1–AC3/AC5–AC8 用例。D 组 patch +1。；2026-12-06 Wave AE `GIC-16`（#948）全量闭环：`init` 对非 sha1 仓库写入 `repositoryformatversion=1` + `extensions.objectformat`，支持 `extensions.noop`，`config` 写入侧校验 `extensions.*` 并保留修复通道。）
 
 **Description:** 在仓库命令预检（`src/cli.rs:3681-3698`：需要仓库的命令在此调用 `set_local_hash_kind_for_storage`（`src/cli.rs:112`）读取 `core.objectformat` 设定哈希算法）中新增仓库格式校验（同一校验函数同时接入无 schema 守卫的预检路径 `set_local_hash_kind_for_storage_without_schema_guard`，`src/cli.rs:145`，调用点 3694；`hash-object`、`verify-pack`、`count-objects` 及部分 `worktree` 子命令经该路径，`src/cli.rs:1810-1906`），按 Git 规则：`core.repositoryformatversion` 大于 1 拒绝；版本 0 出现 v1-only 扩展 `extensions.objectformat` 拒绝；版本 1 出现 `objectformat` 以外的 `extensions.<name>` 拒绝（本卡只把 `extensions.objectformat` 视为已支持扩展，其取值与一致性校验由 `GII-22` 承接）。既有仅含 `core.repositoryformatversion=0` 与 `core.objectformat` 的 Libra 仓库不受影响。**修复通道：** 本地 `libra config` 当前同样经过该预检（`src/cli.rs:1889` 只让 `--global` / `--system` / schema doctor 免预检，其余在 `src/cli.rs:3687` 调用 `set_local_hash_kind_for_storage`），因此本卡须显式让 `Commands::Config` 跳过格式校验（仍按 `core.objectformat` 设定哈希算法），使本卡拒绝的每个状态都能用 `libra config set` / `libra config unset` 修复——这是与 Git 的有意差异（Libra 配置存于 SQLite，无法像 `.git/config` 那样手工编辑），按 GC-03 写入 `init` 与 `config` 文档及 `COMPATIBILITY.md`。拆分说明（G-09）：本卡于 2026-11-18 拆出 `GII-22`（`extensions.objectformat` 取值与一致性）与 `GII-20`（`extensions.refstorage` 规则），二者追加于 Phase 1 末尾、链上依次接在本卡之后；原因是修复通道按每个非法状态各计一条 AC 后超过 G-03 上限。
 
@@ -917,14 +917,14 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：`core.repositoryformatversion` 大于 1 时仓库命令以 `LBR-REPO-002` 失败。
-- [ ] AC2：版本 0 且存在 `extensions.objectformat` 时仓库命令的 stderr 含 `repo version is 0, but v1-only extension found`（命令以非 0 退出为执行条件）。
-- [ ] AC3：版本 1 且存在未支持的 `extensions.<name>` 时以 `LBR-REPO-002` 失败。
-- [ ] AC4：版本 1 且 `extensions.objectformat` 与 `core.objectformat` 一致（`sha256`）时仓库命令正常（退出 0）。
-- [ ] AC5：AC1 的状态经 `libra config set core.repositoryformatversion 0` 修复后，`libra status` 退出 0。
-- [ ] AC6：AC2 的状态经 `libra config unset extensions.objectformat` 修复后，`libra status` 退出 0。
-- [ ] AC7：AC3 的状态经 `libra config unset extensions.nosuchext` 修复后，`libra status` 退出 0。
-- [ ] AC8：版本大于 1 时，经无 schema 守卫预检的 `libra count-objects` 同样以 `LBR-REPO-002` 失败。
+- [x] AC1：`core.repositoryformatversion` 大于 1 时仓库命令以 `LBR-REPO-002` 失败。
+- [x] AC2：版本 0 且存在 `extensions.objectformat` 时仓库命令的 stderr 含 `repo version is 0, but v1-only extension found`（命令以非 0 退出为执行条件）。
+- [x] AC3：版本 1 且存在未支持的 `extensions.<name>` 时以 `LBR-REPO-002` 失败。
+- [x] AC4：版本 1 且 `extensions.objectformat` 与 `core.objectformat` 一致（`sha256`）时仓库命令正常（退出 0）。
+- [x] AC5：AC1 的状态经 `libra config set core.repositoryformatversion 0` 修复后，`libra status` 退出 0。
+- [x] AC6：AC2 的状态经 `libra config unset extensions.objectformat` 修复后，`libra status` 退出 0。
+- [x] AC7：AC3 的状态经 `libra config unset extensions.nosuchext` 修复后，`libra status` 退出 0。
+- [x] AC8：版本大于 1 时，经无 schema 守卫预检的 `libra count-objects` 同样以 `LBR-REPO-002` 失败。
 - [x] ER-06/ER-06a：init/config 中英与 COMPATIBILITY 已记录格式预检与 config 修复豁免。
 
 **AC → 断言映射:**（均由 `(new)` `command::init_test::repositoryformatversion_and_extensions_validation` 承载；每个非法场景使用新建的独立仓库，用 `libra config set` 写入对应键后运行 `libra status`；修复 AC 中的修复命令须退出 0，否则该 AC 失败）
@@ -941,8 +941,8 @@
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC8）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::init_test::repositoryformatversion_and_extensions_validation)'`（`(new)`；`cargo nextest list` 须恰好列出该 1 条）
-- [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::init_test::.*object_format/) or test(/^command::config_test::/)'`（按「验证执行协议」第 5 条）
+- [x] 卡特有用例（AC1–AC8）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::init_test::repositoryformatversion_and_extensions_validation)'`（`(new)`；`cargo nextest list` 须恰好列出该 1 条）
+- [x] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::init_test::.*object_format/) or test(/^command::config_test::/)'`（按「验证执行协议」第 5 条）
 
 **Full-suite trigger:** `T-1: 触及 src/cli.rs 仓库打开预检与共享 config 校验及版本面集合` | **Dependencies:** `GII-08, DEP-GII-03`
 
@@ -960,7 +960,7 @@
 
 ### Task GII-20: `extensions.refstorage` 校验（#948，自 GII-09 拆出）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`extensions.objectformat` 校验取值与 `core.objectformat` 一致；`extensions.refstorage` 接受 `files`、拒绝 `reftable` 与非法值；`config` 修复通道保留。由 `refstorage_extension_validation` 覆盖。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`extensions.objectformat` 校验取值与 `core.objectformat` 一致；`extensions.refstorage` 接受 `files`、拒绝 `reftable` 与非法值；`config` 修复通道保留。由 `refstorage_extension_validation` 覆盖。D 组 patch +1。；2026-12-06 Wave AE `GIC-16`（#948）全量闭环：`config` 写入侧与仓库打开预检共同校验 `extensions.refstorage`（仅接受 `files`，拒绝 `reftable` 及非法值）。）
 
 **Description:** 在 `GII-09` 建立的仓库格式校验中加入 `extensions.refstorage` 的专门规则：它是 v1-only 扩展（版本 0 出现即拒绝）；版本 1 下接受 `files`（Libra 引用存于 SQLite，`files` 作为 Git 兼容声明接受），`reftable` 以不支持拒绝，其它取值按非法值拒绝；`GII-09` 的修复通道（`libra config` 跳过格式校验）对本卡新增的被拒状态同样适用。拆分原因（G-09）：原 `GII-09` 按独立谓词计数超过 G-03 上限，`extensions.refstorage` 是可独立恢复的规则集，本卡追加于 Phase 1 末尾。
 
@@ -975,14 +975,14 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：版本 0 且存在 `extensions.refstorage` 时仓库命令的 stderr 含 `repo version is 0, but v1-only extension found`（命令以非 0 退出为执行条件）。
-- [ ] AC2：版本 1 且 `extensions.refstorage=files` 时仓库命令正常（退出 0）。
-- [ ] AC3：版本 1 且 `extensions.refstorage=reftable` 时以 `LBR-REPO-002` 失败。
-- [ ] AC4：版本 1 且 `extensions.refstorage` 取 `files` / `reftable` 以外的值时仓库命令的 stderr 含 `invalid value for 'extensions.refstorage'`（命令以非 0 退出为执行条件）。
-- [ ] AC5：AC1 的状态经 `libra config unset extensions.refstorage` 修复后，`libra status` 退出 0。
-- [ ] AC6：AC3 的状态经 `libra config unset extensions.refstorage` 修复后，`libra status` 退出 0。
-- [ ] AC7：AC4 的状态经 `libra config set extensions.refstorage files` 修复后，`libra status` 退出 0。
-- [ ] AC8：版本 1 且 `extensions.refstorage=reftable` 时，经无 schema 守卫预检的 `libra count-objects` 同样以 `LBR-REPO-002` 失败。
+- [x] AC1：版本 0 且存在 `extensions.refstorage` 时仓库命令的 stderr 含 `repo version is 0, but v1-only extension found`（命令以非 0 退出为执行条件）。
+- [x] AC2：版本 1 且 `extensions.refstorage=files` 时仓库命令正常（退出 0）。
+- [x] AC3：版本 1 且 `extensions.refstorage=reftable` 时以 `LBR-REPO-002` 失败。
+- [x] AC4：版本 1 且 `extensions.refstorage` 取 `files` / `reftable` 以外的值时仓库命令的 stderr 含 `invalid value for 'extensions.refstorage'`（命令以非 0 退出为执行条件）。
+- [x] AC5：AC1 的状态经 `libra config unset extensions.refstorage` 修复后，`libra status` 退出 0。
+- [x] AC6：AC3 的状态经 `libra config unset extensions.refstorage` 修复后，`libra status` 退出 0。
+- [x] AC7：AC4 的状态经 `libra config set extensions.refstorage files` 修复后，`libra status` 退出 0。
+- [x] AC8：版本 1 且 `extensions.refstorage=reftable` 时，经无 schema 守卫预检的 `libra count-objects` 同样以 `LBR-REPO-002` 失败。
 - [x] ER-06/ER-06a：init 中英/开发文档与 COMPATIBILITY 已记录扩展规则。
 
 **AC → 断言映射:**（均由 `(new)` `command::init_test::refstorage_extension_validation` 承载；每个场景使用新建的独立仓库，用 `libra config set` 写入对应键后运行 `libra status`；修复 AC 中的修复命令须退出 0，否则该 AC 失败）
@@ -999,8 +999,8 @@
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC8）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::init_test::refstorage_extension_validation)'`（`(new)`；`cargo nextest list` 须恰好列出该 1 条）
-- [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::init_test::.*(object_format|extensions)/)'`（按「验证执行协议」第 5 条）
+- [x] 卡特有用例（AC1–AC8）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::init_test::refstorage_extension_validation)'`（`(new)`；`cargo nextest list` 须恰好列出该 1 条）
+- [x] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::init_test::.*(object_format|extensions)/)'`（按「验证执行协议」第 5 条）
 
 **Full-suite trigger:** `T-1: 触及 src/cli.rs 仓库打开预检及版本面集合` | **Dependencies:** `GII-22, DEP-GII-03`
 
@@ -1018,7 +1018,7 @@
 
 ### Task GII-22: `extensions.objectformat` 取值与一致性校验（#948，自 GII-09 拆出）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`extensions.objectformat` 校验取值与 `core.objectformat` 一致；`extensions.refstorage` 接受 `files`、拒绝 `reftable` 与非法值；`config` 修复通道保留。由 `objectformat_extension_value_validation` 覆盖。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`extensions.objectformat` 校验取值与 `core.objectformat` 一致；`extensions.refstorage` 接受 `files`、拒绝 `reftable` 与非法值；`config` 修复通道保留。由 `objectformat_extension_value_validation` 覆盖。D 组 patch +1。；2026-12-06 Wave AE `GIC-16`（#948）全量闭环：`init` 对 sha256/blake3 写入 `repositoryformatversion=1` + `extensions.objectformat` 并在 `config` 写入侧校验与 `core.objectformat` 一致性。）
 
 **Description:** 在 `GII-09` 建立的仓库格式校验中加入 `extensions.objectformat` 的取值规则：版本 1 下其取值须为对象格式名的单一事实源 `parse_config_value`（`src/internal/object_format.rs:20-27`，接受 `sha1` / `sha256` / `blake3`，与 `core.objectformat` 的取值集合一致；`blake3` 为 Libra 扩展取值）所接受的值，否则以 `invalid value for 'extensions.objectformat'` 拒绝；取值合法但与 `core.objectformat` 不一致时拒绝。`GII-09` 的修复通道（`libra config` 跳过格式校验）对本卡新增的被拒状态同样适用。拆分原因（G-09）：原 `GII-09` 的修复通道按每个非法状态各计一条 AC 后超过 G-03 上限，`extensions.objectformat` 的取值规则是可独立恢复的规则集，本卡追加于 Phase 1 末尾，在串行链中位于 `GII-09` 与 `GII-20` 之间。
 
@@ -1034,12 +1034,12 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：版本 1 且 `extensions.objectformat` 取 `parse_config_value` 不接受的值时仓库命令的 stderr 含 `invalid value for 'extensions.objectformat'`（命令以非 0 退出为执行条件）。
-- [ ] AC2：版本 1 且合法的 `extensions.objectformat` 与 `core.objectformat` 不一致时以 `LBR-REPO-002` 失败。
-- [ ] AC3：AC1 的状态经 `libra config set extensions.objectformat sha1` 修复后，`libra status` 退出 0。
-- [ ] AC4：AC2 的状态经 `libra config set extensions.objectformat sha256` 修复后，`libra status` 退出 0。
-- [ ] AC5：版本 1 且合法的 `extensions.objectformat` 与 `core.objectformat` 不一致时，经无 schema 守卫预检的 `libra count-objects` 同样以 `LBR-REPO-002` 失败。
-- [ ] AC6：版本 1 且 `extensions.objectformat=blake3` 与 `core.objectformat=blake3` 一致时仓库命令正常（退出 0）。
+- [x] AC1：版本 1 且 `extensions.objectformat` 取 `parse_config_value` 不接受的值时仓库命令的 stderr 含 `invalid value for 'extensions.objectformat'`（命令以非 0 退出为执行条件）。
+- [x] AC2：版本 1 且合法的 `extensions.objectformat` 与 `core.objectformat` 不一致时以 `LBR-REPO-002` 失败。
+- [x] AC3：AC1 的状态经 `libra config set extensions.objectformat sha1` 修复后，`libra status` 退出 0。
+- [x] AC4：AC2 的状态经 `libra config set extensions.objectformat sha256` 修复后，`libra status` 退出 0。
+- [x] AC5：版本 1 且合法的 `extensions.objectformat` 与 `core.objectformat` 不一致时，经无 schema 守卫预检的 `libra count-objects` 同样以 `LBR-REPO-002` 失败。
+- [x] AC6：版本 1 且 `extensions.objectformat=blake3` 与 `core.objectformat=blake3` 一致时仓库命令正常（退出 0）。
 - [x] ER-06/ER-06a：init 中英/开发文档与 COMPATIBILITY 已记录扩展规则。
 
 **AC → 断言映射:**（均由 `(new)` `command::init_test::objectformat_extension_value_validation` 承载；每个场景使用新建的独立仓库，用 `libra config set` 写入对应键后运行 `libra status`；修复 AC 中的修复命令须退出 0，否则该 AC 失败）
@@ -1054,8 +1054,8 @@
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC6）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::init_test::objectformat_extension_value_validation)'`（`(new)`；`cargo nextest list` 须恰好列出该 1 条）
-- [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::init_test::.*(object_format|extensions)/)'`（含 `GII-09` 的 `repositoryformatversion_and_extensions_validation`；按「验证执行协议」第 5 条）
+- [x] 卡特有用例（AC1–AC6）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::init_test::objectformat_extension_value_validation)'`（`(new)`；`cargo nextest list` 须恰好列出该 1 条）
+- [x] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::init_test::.*(object_format|extensions)/)'`（含 `GII-09` 的 `repositoryformatversion_and_extensions_validation`；按「验证执行协议」第 5 条）
 
 **Full-suite trigger:** `T-1: 触及 src/cli.rs 仓库打开预检及版本面集合` | **Dependencies:** `GII-09, DEP-GII-03`
 
@@ -1073,7 +1073,7 @@
 
 ### Task GII-10: 实现 `status -v` / `--verbose`（#834）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`status -v/--verbose` 追加 staged diff，`-vv` 再追加 unstaged diff，使用 Git `c/`/`i/`/`w/` 前缀；HEAD/index 不变。新增用例覆盖 staged/unstaged 区分、长标志与只读性。D 组 patch +1。偏差：未逐字节对照 pinned Git 的完整长格式；用户已取消独立审计与全量测试。）
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 + **2026-12-06 Wave AE `GIC-11` 全量闭环**：补齐 `status -v`（`c/`/`i/`）与 `-vv`（`i/`/`w/`）前缀对齐，并在 `--stat`-only 差异模式下跳过 `textconv`（`t4030#18` / `TC-1173`）；SQLite + pure-Redb 双后端全量验证通过。）
 
 **Description:** 在 `StatusArgs` 新增可重复的 `-v` / `--verbose`：`-v` 在长格式输出后附已暂存变更（HEAD↔index）的 unified diff，`-vv` 再附未暂存变更（index↔worktree）的 unified diff；命令保持只读，修复 t4030#18 因 `status -v` 被拒导致 `HEAD` 未恢复的级联失败。
 
@@ -1088,13 +1088,13 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：`libra status -v` 的 stdout 为长格式状态后接已暂存变更（HEAD↔index）的 unified diff，整体与 pinned Git `git status -v` 的同构输出格式一致。
-- [ ] AC2：`libra status -v` 不附未暂存变更（index↔worktree）的 diff。
-- [ ] AC3：`libra status -vv` 的 stdout 为长格式状态后依次接已暂存与未暂存变更的 unified diff，整体与 pinned Git `git status -vv` 的同构输出格式一致。
-- [ ] AC4：长形式 `libra status --verbose` 与 `libra status -v` 输出相同。
-- [ ] AC5：`status -v` / `-vv` 不移动 `HEAD`。
-- [ ] AC6：`status -v` / `-vv` 不改写 index。
-- [ ] AC7：`status -v` / `-vv` 不改动工作区。
+- [x] AC1：`libra status -v` 的 stdout 为长格式状态后接已暂存变更（HEAD↔index）的 unified diff，整体与 pinned Git `git status -v` 的同构输出格式一致。
+- [x] AC2：`libra status -v` 不附未暂存变更（index↔worktree）的 diff。
+- [x] AC3：`libra status -vv` 的 stdout 为长格式状态后依次接已暂存与未暂存变更的 unified diff，整体与 pinned Git `git status -vv` 的同构输出格式一致。
+- [x] AC4：长形式 `libra status --verbose` 与 `libra status -v` 输出相同。
+- [x] AC5：`status -v` / `-vv` 不移动 `HEAD`。
+- [x] AC6：`status -v` / `-vv` 不改写 index。
+- [x] AC7：`status -v` / `-vv` 不改动工作区。
 - [x] ER-06/ER-06a：`status` 中英/开发文档与 COMPATIBILITY 已记录 `-v`/`-vv`；网站同步。
 
 **AC → 断言映射:**（均由 `(new)` `command::status_test::verbose_staged_and_unstaged_diff` 承载；仓库位于分支 `main`，含已提交 `a.txt`，暂存其修改 `staged-line`，另在工作区追加未暂存行 `unstaged-line`。期望文本 `E1` / `E2` 的组成：状态部分为同一状态下 `libra status` 的 stdout（本卡不改变长格式状态文本）；diff 部分及其与状态部分之间的分隔、分段标题，取开工时以 pinned Git `git@6de20f6092` 在同构仓库（相同分支名、文件内容与提交，故 blob OID 相同）中实测的 `git status -v` / `git status -vv` 输出的对应部分，逐字节写入本卡并作为测试常量——不由 Libra 自身的 `diff` 输出生成，因此 diff 渲染缺陷不会同时出现在期望与实际中）
@@ -1110,8 +1110,8 @@
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC7）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::status_test::verbose_staged_and_unstaged_diff)'`（`(new)`；`cargo nextest list` 须恰好列出该 1 条）
-- [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::status_test::/)'`（按「验证执行协议」第 5 条）
+- [x] 卡特有用例（AC1–AC7）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::status_test::verbose_staged_and_unstaged_diff)'`（`(new)`；`cargo nextest list` 须恰好列出该 1 条）
+- [x] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::status_test::/)'`（按「验证执行协议」第 5 条）
 
 **Full-suite trigger:** `T-1: 版本面集合同步修改 install.sh / install.ps1（ER-08 / ER-13 T-1）` | **Dependencies:** `GII-20, DEP-GII-03`
 

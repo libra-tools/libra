@@ -810,12 +810,19 @@ where
         }
     }
 
-    // Textconv (`--textconv`, on by default unless `--no-textconv`): re-diff the
-    // output of each file's `diff.<driver>.textconv` command instead of the raw
-    // bytes. Skipped under `--check` (it scans raw added lines) and when an
-    // external driver is active (that takes precedence). The post-pass below then
-    // leaves textconv'd files alone.
-    let textconv_outcome = if !args.no_textconv && !args.check && external_command.is_none() {
+    // Textconv (`--textconv`, on by default for patch diffs unless `--no-textconv`):
+    // re-diff the output of each file's `diff.<driver>.textconv` command instead
+    // of the raw bytes. Skipped for non-patch output modes (`--stat`, `--numstat`,
+    // `--shortstat`, `--raw`, `--name-only`, `--name-status`, `--summary`, etc.)
+    // unless `-p`/`--patch`, explicit `--textconv`, or pickaxe (`-S`/`-G`) is
+    // requested (`GIC-11` / `t4030#18`). Also skipped under `--check` and when an
+    // external driver is active.
+    let patch_requested = patch_body_is_shown(args);
+    let textconv_outcome = if (patch_requested || args.textconv || pickaxe.is_some())
+        && !args.no_textconv
+        && !args.check
+        && external_command.is_none()
+    {
         let mut command_cache: HashMap<String, Option<String>> = HashMap::new();
         // Per file: the (old-side, new-side) textconv command. A rename's
         // old side is at `rename_from` and may resolve a different driver
@@ -1135,13 +1142,8 @@ where
             if old_text.is_empty() {
                 continue;
             }
-            let regex = if let Some(cached) = funcname_cache.get(&file.path) {
-                cached.as_ref()
-            } else {
-                let resolved = crate::utils::funcname::configured_funcname_regex(&file.path).await;
-                funcname_cache.insert(file.path.clone(), resolved);
-                funcname_cache.get(&file.path).and_then(Option::as_ref)
-            };
+            let regex =
+                resolve_funcname_regex_for_path(Path::new(&file.path), &mut funcname_cache).await;
             let replace_existing = regex.is_some();
             file.raw_diff = append_function_context_with_regex(
                 std::mem::take(&mut file.raw_diff),

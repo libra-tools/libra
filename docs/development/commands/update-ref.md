@@ -53,3 +53,4 @@
 
 - 改进本命令前先阅读 [docs/development/commands/_general.md](_general.md)。
 - 保持 SQLite 与 Redb 双后端一一配对（遵守 RB-29b AST 守卫），ref 读/写/删与 reflog 必须在单事务/原子 CAS 内完成，且所有 `HEAD` 操作必须使用入口固定的 `WorktreeScope::for_request()`。
+- 2026-12-06（Wave AE `CSN-03` / `#758`、`PLM-01` / `#479`）：支持 `refs/replace/*` 及动态 `GIT_REPLACE_REF_BASE` 更新同步，以及 `--stdin` C 风格引号（含 LF）解码。

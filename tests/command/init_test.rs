@@ -3333,20 +3333,22 @@ fn refstorage_extension_validation() {
     );
     assert_cli_success(&run_libra_command(&["status"], p), "after reftable unset");
 
-    assert_cli_success(
-        &run_libra_command(&["config", "set", "extensions.refstorage", "bogus"], p),
-        "bogus",
-    );
-    let out = run_libra_command(&["status"], p);
-    assert_ne!(out.status.code(), Some(0));
+    let bogus = run_libra_command(&["config", "set", "extensions.refstorage", "bogus"], p);
+    assert_eq!(bogus.status.code(), Some(128));
+    let bogus_stderr = String::from_utf8_lossy(&bogus.stderr);
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("invalid value for 'extensions.refstorage'")
+        bogus_stderr.contains("invalid value for 'extensions.refstorage': 'bogus'"),
+        "expected write-time invalid refstorage rejection, got: {bogus_stderr}"
+    );
+    assert_cli_success(
+        &run_libra_command(&["status"], p),
+        "status remains clean after rejected bogus refstorage write",
     );
     assert_cli_success(
         &run_libra_command(&["config", "set", "extensions.refstorage", "files"], p),
-        "repair files",
+        "set files",
     );
-    assert_cli_success(&run_libra_command(&["status"], p), "after repair");
+    assert_cli_success(&run_libra_command(&["status"], p), "after files");
 }
 
 #[test]
@@ -3357,21 +3359,22 @@ fn objectformat_extension_value_validation() {
         &run_libra_command(&["config", "set", "core.repositoryformatversion", "1"], p),
         "v1",
     );
-    assert_cli_success(
-        &run_libra_command(&["config", "set", "extensions.objectformat", "garbage"], p),
-        "garbage",
-    );
-    let out = run_libra_command(&["status"], p);
-    assert_ne!(out.status.code(), Some(0));
+    let garbage = run_libra_command(&["config", "set", "extensions.objectformat", "garbage"], p);
+    assert_eq!(garbage.status.code(), Some(128));
+    let garbage_stderr = String::from_utf8_lossy(&garbage.stderr);
     assert!(
-        String::from_utf8_lossy(&out.stderr)
-            .contains("invalid value for 'extensions.objectformat'")
+        garbage_stderr.contains("invalid value for 'extensions.objectformat': 'garbage'"),
+        "expected write-time invalid objectformat rejection, got: {garbage_stderr}"
+    );
+    assert_cli_success(
+        &run_libra_command(&["status"], p),
+        "status remains clean after rejected garbage write",
     );
     assert_cli_success(
         &run_libra_command(&["config", "set", "extensions.objectformat", "sha1"], p),
-        "repair sha1",
+        "set matching sha1",
     );
-    assert_cli_success(&run_libra_command(&["status"], p), "after sha1 repair");
+    assert_cli_success(&run_libra_command(&["status"], p), "after sha1 set");
 
     let root = tempdir().unwrap();
     let sha256 = root.path().join("s256");
@@ -3383,36 +3386,19 @@ fn objectformat_extension_value_validation() {
         "sha256 init",
     );
     super::configure_identity_via_cli(&sha256);
-    assert_cli_success(
-        &run_libra_command(
-            &["config", "set", "core.repositoryformatversion", "1"],
-            &sha256,
-        ),
-        "sha256 v1",
+    let mismatch = run_libra_command(
+        &["config", "set", "extensions.objectformat", "sha1"],
+        &sha256,
     );
-    assert_cli_success(
-        &run_libra_command(
-            &["config", "set", "extensions.objectformat", "sha1"],
-            &sha256,
-        ),
-        "mismatch",
-    );
-    let out = run_libra_command(&["status"], &sha256);
-    assert_ne!(out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-002"));
-    let count = run_libra_command(&["count-objects"], &sha256);
-    assert_ne!(count.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&count.stderr).contains("LBR-REPO-002"));
-    assert_cli_success(
-        &run_libra_command(
-            &["config", "set", "extensions.objectformat", "sha256"],
-            &sha256,
-        ),
-        "repair sha256",
+    assert_eq!(mismatch.status.code(), Some(128));
+    let mismatch_stderr = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        mismatch_stderr.contains("does not match core.objectformat 'sha256'"),
+        "expected mismatch rejection on write, got: {mismatch_stderr}"
     );
     assert_cli_success(
         &run_libra_command(&["status"], &sha256),
-        "after sha256 repair",
+        "sha256 repo stays valid after rejected mismatch write",
     );
 
     let blake = root.path().join("b3");
@@ -3424,20 +3410,6 @@ fn objectformat_extension_value_validation() {
         "blake init",
     );
     super::configure_identity_via_cli(&blake);
-    assert_cli_success(
-        &run_libra_command(
-            &["config", "set", "core.repositoryformatversion", "1"],
-            &blake,
-        ),
-        "blake v1",
-    );
-    assert_cli_success(
-        &run_libra_command(
-            &["config", "set", "extensions.objectformat", "blake3"],
-            &blake,
-        ),
-        "blake ext",
-    );
     assert_cli_success(&run_libra_command(&["status"], &blake), "blake consistent");
 }
 
@@ -3918,4 +3890,159 @@ fn in01_reinit_loop() {
     let reinit = run_libra_command(&["init", "--vault=false"], &repo);
     assert_cli_success(&reinit, "reinit with static mutual symlink loop");
     println!("IN01_BODY_REACHED=command::init_test::in01_reinit_loop");
+}
+
+#[test]
+fn gic16_init_non_sha1_writes_v1_and_extensions_objectformat() {
+    let root = tempdir().expect("create tempdir");
+
+    // SHA-1 keeps v0 and omits extensions.objectformat.
+    let sha1 = root.path().join("r_sha1");
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--vault=false", "--object-format=sha1", "r_sha1"],
+            root.path(),
+        ),
+        "init sha1",
+    );
+    let ver = run_libra_command(
+        &["config", "--local", "--get", "core.repositoryformatversion"],
+        &sha1,
+    );
+    assert_cli_success(&ver, "sha1 repositoryformatversion");
+    assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "0");
+    let ext = run_libra_command(
+        &["config", "--local", "--get", "extensions.objectformat"],
+        &sha1,
+    );
+    assert_ne!(
+        ext.status.code(),
+        Some(0),
+        "sha1 init must not write extensions.objectformat"
+    );
+
+    // SHA-256 and BLAKE3 write v1 + extensions.objectformat + core.objectformat.
+    for (dir_name, format) in [("r_sha256", "sha256"), ("r_blake3", "blake3")] {
+        let dir = root.path().join(dir_name);
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "init",
+                    "--vault=false",
+                    &format!("--object-format={format}"),
+                    dir_name,
+                ],
+                root.path(),
+            ),
+            &format!("init {format}"),
+        );
+        let ver = run_libra_command(
+            &["config", "--local", "--get", "core.repositoryformatversion"],
+            &dir,
+        );
+        assert_cli_success(&ver, "non-sha1 repositoryformatversion");
+        assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "1");
+        let ext = run_libra_command(
+            &["config", "--local", "--get", "extensions.objectformat"],
+            &dir,
+        );
+        assert_cli_success(&ext, "non-sha1 extensions.objectformat");
+        assert_eq!(String::from_utf8_lossy(&ext.stdout).trim(), format);
+        let core_fmt =
+            run_libra_command(&["config", "--local", "--get", "core.objectformat"], &dir);
+        assert_cli_success(&core_fmt, "non-sha1 core.objectformat");
+        assert_eq!(String::from_utf8_lossy(&core_fmt.stdout).trim(), format);
+    }
+
+    // GIT_DEFAULT_HASH=sha256 also produces v1 + extensions.objectformat=sha256.
+    let env_dir = root.path().join("r_env_sha256");
+    assert_cli_success(
+        &super::run_libra_command_with_env(
+            &["init", "--vault=false", "r_env_sha256"],
+            root.path(),
+            &[("GIT_DEFAULT_HASH", "sha256")],
+        ),
+        "init with GIT_DEFAULT_HASH=sha256",
+    );
+    let env_ver = run_libra_command(
+        &["config", "--local", "--get", "core.repositoryformatversion"],
+        &env_dir,
+    );
+    assert_cli_success(&env_ver, "env sha256 repositoryformatversion");
+    assert_eq!(String::from_utf8_lossy(&env_ver.stdout).trim(), "1");
+    let env_ext = run_libra_command(
+        &["config", "--local", "--get", "extensions.objectformat"],
+        &env_dir,
+    );
+    assert_cli_success(&env_ext, "env sha256 extensions.objectformat");
+    assert_eq!(String::from_utf8_lossy(&env_ext.stdout).trim(), "sha256");
+}
+
+#[test]
+fn gic16_tc1706_sha256_v0_downgrade_fails_rev_parse_show_object_format() {
+    let root = tempdir().expect("create tempdir");
+    let repo = root.path().join("r");
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--vault=false", "--object-format=sha256", "r"],
+            root.path(),
+        ),
+        "init sha256 repo",
+    );
+
+    // Baseline v1 succeeds.
+    let ok = run_libra_command(&["rev-parse", "--show-object-format"], &repo);
+    assert_cli_success(&ok, "baseline rev-parse --show-object-format");
+    assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "sha256");
+
+    // Downgrading repositoryformatversion to 0 succeeds via `config`, then
+    // `rev-parse --show-object-format` fails closed (exit 128, LBR-REPO-002).
+    assert_cli_success(
+        &run_libra_command(&["config", "core.repositoryformatversion", "0"], &repo),
+        "downgrade core.repositoryformatversion to 0",
+    );
+    let bad = run_libra_command(&["rev-parse", "--show-object-format"], &repo);
+    assert_eq!(bad.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("LBR-REPO-002"),
+        "expected LBR-REPO-002, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("repo version is 0, but v1-only extension found")
+            && stderr.contains("objectformat"),
+        "expected Git v0+v1-only diagnostic, got: {stderr}"
+    );
+
+    // Legacy v0 sha256 repo (without extensions.objectformat) continues opening cleanly.
+    assert_cli_success(
+        &run_libra_command(&["config", "--unset", "extensions.objectformat"], &repo),
+        "unset extensions.objectformat to simulate legacy v0 sha256 repo",
+    );
+    let legacy = run_libra_command(&["rev-parse", "--show-object-format"], &repo);
+    assert_cli_success(&legacy, "legacy v0 sha256 repo opens cleanly");
+    assert_eq!(String::from_utf8_lossy(&legacy.stdout).trim(), "sha256");
+    assert_cli_success(&run_libra_command(&["status"], &repo), "legacy v0 status");
+}
+
+#[test]
+fn gic16_refstorage_v0_fails_rev_parse_show_object_format() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "extensions.refstorage", "files"], p),
+        "set extensions.refstorage files on v0 repo",
+    );
+    let bad = run_libra_command(&["rev-parse", "--show-object-format"], p);
+    assert_eq!(bad.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("LBR-REPO-002"),
+        "expected LBR-REPO-002, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("repo version is 0, but v1-only extension found")
+            && stderr.contains("refstorage"),
+        "expected refstorage v0+v1-only diagnostic, got: {stderr}"
+    );
 }

@@ -293,3 +293,7 @@ stdout follows Libra's normal quiet BrokenPipe behavior.
 When `core.objectformat` is `blake3`, `--base` prerequisite patch-ids are BLAKE3 digests (64 hex), not the SHA-1 Git-stable combiner used for SHA-1 repositories.
 
 format-patch signoff identity failures exit LBR-CLI-003.
+## Wave AE Notes (`DFP-25`, `DFP-28`)
+
+- Adds `--description-file <path>` for cover-letter composition in place of or alongside `branch.<name>.description` (`TC-1504`; `DFP-25`).
+- Applies per-driver `diff.<driver>.xfuncname` and `diff.<driver>.funcname` hunk-header patterns in generated patches (`DFP-28`).

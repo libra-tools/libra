@@ -372,3 +372,6 @@ listed in refname order; the current branch is marked but not moved
 
 - `@{-1}` (previous branch shorthand) expands to the recorded previous branch name even after that branch has been deleted across `--edit-description`, branch creation, `-f`, `-m`, and `-c` (`RBT-08`).
 - `refs/heads/*` symbolic references are enumerated in branch listings, `--format`, `--sort`, `-v`, and `-vv` (`t3203#32/#33`; `RBT-11`).
+## Wave AE Notes (`CFP-03`)
+
+- Adds `--delete-merged <pattern>` to remove local branches already merged into the target ref, paired with `--dry-run` / `--no-dry-run` preview controls (last-wins).

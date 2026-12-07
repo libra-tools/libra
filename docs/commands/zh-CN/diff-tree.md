@@ -51,6 +51,7 @@ raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），缺失侧�
 | `--combined-all-paths` | 在 combined raw 输出中列出所有父提交的原始路径名（需配合 `-c` 或 `--cc`）。 | `libra diff-tree -c --combined-all-paths --raw HEAD` |
 | `-z`, `--null` | 不对路径加引号并以 NUL 字节终止记录和字段（可直接通过管道传给 [`libra diff-pairs -z`](diff-pairs.md)）。 | `libra diff-tree -r -z HEAD~1 HEAD` |
 | `--output=<file>` | 将人读 diff 输出写入 `<file>` 而不输出到 stdout（`--json`/`--machine` 下忽略；写入失败以 `LBR-IO-002` / 退出 128 fail-closed）。 | `libra diff-tree --output out.diff HEAD` |
+| `--indent-heuristic`, `--no-indent-heuristic` | 启用或关闭 diff hunk 缩进启发式（后出现优先，覆写 `diff.indentHeuristic`；`DFP-21`）。 | `libra diff-tree -p --no-indent-heuristic HEAD` |
 | `-- <path>...` | 将 diff 限定到路径。 | `libra diff-tree a b -- src/` |
 | `--json` / `--machine` | 结构化 diff 输出（统一采用既有 `"diff"` 命令信封：Pretty JSON / 单行 NDJSON，不混入文本提交 id 头部）。 | `libra --json diff-tree a b` |
 

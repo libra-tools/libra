@@ -369,3 +369,4 @@ SQUASH_MSG 冲突段使用 core.commentChar（单字符，默认 #）。
 - `MP2-15`（`#1016`）：rename/directory 干净与冲突 `newfile~HEAD` 处理。
 - `MP2-17`（`#1024`）：传递性与双目录重命名 `CONFLICT (file location)` 及三路冲突保留。
 - `MP2-18`（`#1025`）：多头合并显式两头策略退出 `2` 与多 `-s` 策略回退链。
+- 2026-12-06（Wave AE `CFP-25`、`CSR2-14`、`MP2-06`/`19`/`20`）：外部策略接入多 `-s` 回退链与多头外部策略（关闭 `DEFER-MP-03`/`04`）、`FETCH_HEAD` octopus 展开、冲突合并不重写未变文件保留 mtime 与子集 `Auto-merging`（`TC-1976`）、`UntrackedDirectoryOverwrite` 保护及 `--quit`/多头失败 autostash stderr 对齐（`TC-1824`/`1825`/`1991`）。

@@ -55,3 +55,4 @@
 
 - 改进本命令前先阅读 [docs/development/commands/_general.md](_general.md)。
 - 必须继续复用 `command::diff` 引擎。
+- 2026-12-06（Wave AE `DFP-02` / `#544`、`DFP-21` / `#855`）：补齐 `-z`、`-U`/`--unified`、`--check`、空白忽略、`-R`/`--reverse`、`--no-ext-diff`、`--full-index`、`--binary`、`--diff-filter`、`--output`、`--ws-error-highlight` 与 `--[no-]indent-heuristic` 选项对齐。

@@ -9,7 +9,7 @@
 //! earlier per-command builders mishandled.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -134,6 +134,24 @@ pub enum ReadTreePrefixError {
     #[error("You need to resolve your current index first")]
     UnmergedIndex,
     /// Underlying tree-plumbing error while flattening the tree.
+    #[error(transparent)]
+    Plumbing(#[from] TreePlumbingError),
+}
+
+/// Errors specific to multi-tree `read-tree -m` 2-way and 3-way index merges
+/// (`PLM-07` / `DEFER-RT-02`).
+#[derive(Debug, thiserror::Error)]
+pub enum ReadTreeMergeError {
+    /// The current index contains unmerged stages (1–3).
+    #[error("You need to resolve your current index first")]
+    UnmergedIndex,
+    /// A staged local modification conflicts with the requested tree merge.
+    #[error("Entry '{path}' not uptodate. Cannot merge.")]
+    EntryNotUpToDate { path: String },
+    /// A staged entry or file/directory overlap would be overwritten by the merge.
+    #[error("Entry '{path}' would be overwritten by merge. Cannot merge.")]
+    EntryWouldBeOverwritten { path: String },
+    /// Underlying tree-plumbing error while flattening one of the trees.
     #[error(transparent)]
     Plumbing(#[from] TreePlumbingError),
 }
@@ -790,6 +808,381 @@ pub fn read_tree_into_index_with_prefix_and_reader<R: TreeObjectReader>(
         added_paths.push(path);
     }
     Ok((next, added_paths))
+}
+
+fn flatten_tree_specs_with_reader<R: TreeObjectReader>(
+    tree_id: &ObjectHash,
+    reader: &R,
+) -> Result<BTreeMap<String, (ObjectHash, u32)>, TreePlumbingError> {
+    let mut files: Vec<(String, TreeItem)> = Vec::new();
+    collect_tree_leaves_with_reader(tree_id, "", reader, &mut files)?;
+    let mut map = BTreeMap::new();
+    for (path, item) in files {
+        map.insert(path, (item.id, tree_mode_to_index_mode(item.mode)));
+    }
+    Ok(map)
+}
+
+fn make_stage_index_entry(
+    path: String,
+    spec: (ObjectHash, u32),
+    stage: u8,
+    skip_worktree: bool,
+) -> IndexEntry {
+    let mut entry = IndexEntry::new_from_blob(path, spec.0, 0);
+    entry.mode = spec.1;
+    entry.flags.stage = stage;
+    if stage == 0 && skip_worktree {
+        entry.flags.skip_worktree = true;
+        entry.flags.extended = entry.flags.extended_word().is_some();
+    }
+    entry
+}
+
+fn check_stage0_path_conflicts(index: &Index) -> Result<(), ReadTreeMergeError> {
+    let paths: Vec<String> = index
+        .tracked_entries(0)
+        .into_iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    let path_set: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+    for path in &paths {
+        for (idx, byte) in path.bytes().enumerate() {
+            if byte == b'/' && path_set.contains(&path[..idx]) {
+                return Err(ReadTreeMergeError::EntryWouldBeOverwritten { path: path.clone() });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Perform Git's 2-tree fast-forward merge (`read-tree -m <old_tree> <new_tree>`)
+/// into a new [`Index`] without mutating `current` (`PLM-07` / `DEFER-RT-02`).
+///
+/// Follows Git's `unpack-trees.c::twoway_merge` rules:
+/// - Rejects unmerged `current` indices (`stages 1..=3`).
+/// - Preserves local staged entries (and stat cache/flags) when `old_tree == new_tree`,
+///   when `current == new_tree`, or when the path is absent from both trees.
+/// - Fast-forwards `current == old_tree` entries to `new_tree` (preserving `skip_worktree`).
+/// - Rejects conflicting staged changes (`EntryNotUpToDate` / `EntryWouldBeOverwritten`).
+pub fn twoway_merge_trees_into_index_with_reader<R: TreeObjectReader>(
+    old_tree: &ObjectHash,
+    new_tree: &ObjectHash,
+    current: &Index,
+    reader: &R,
+) -> Result<Index, ReadTreeMergeError> {
+    if (1..=3).any(|stage| !current.tracked_entries(stage).is_empty()) {
+        return Err(ReadTreeMergeError::UnmergedIndex);
+    }
+    let old_map = flatten_tree_specs_with_reader(old_tree, reader)?;
+    let new_map = flatten_tree_specs_with_reader(new_tree, reader)?;
+    let mut cur_map: BTreeMap<String, &IndexEntry> = BTreeMap::new();
+    for entry in current.tracked_entries(0) {
+        cur_map.insert(entry.name.clone(), entry);
+    }
+
+    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+    for path in cur_map.keys() {
+        all_paths.insert(path.as_str());
+    }
+    for path in old_map.keys() {
+        all_paths.insert(path.as_str());
+    }
+    for path in new_map.keys() {
+        all_paths.insert(path.as_str());
+    }
+
+    let mut next = Index::new();
+    for path in all_paths {
+        let cur = cur_map.get(path).copied();
+        let old = old_map.get(path).copied();
+        let new = new_map.get(path).copied();
+        let cur_spec = cur.map(|e| (e.hash, e.mode));
+
+        match (cur, old, new) {
+            (None, None, None) => {}
+            // Case 1: added only in new_tree.
+            (None, None, Some(m)) => {
+                next.add(make_stage_index_entry(path.to_string(), m, 0, false));
+            }
+            // Case 2/3: absent from index and new_tree.
+            (None, Some(_), None) => {}
+            // Case 4/5: absent from index (staged deletion), present in old and new.
+            (None, Some(h), Some(m)) => {
+                if h == m {
+                    // Preserve staged deletion when old == new.
+                } else {
+                    return Err(ReadTreeMergeError::EntryWouldBeOverwritten {
+                        path: path.to_string(),
+                    });
+                }
+            }
+            // Case 6/7: locally added in index, absent from both trees.
+            (Some(i), None, None) => {
+                next.add(clone_index_entry(i));
+            }
+            // Case 8/9: present in index and new_tree, absent from old_tree.
+            (Some(i), None, Some(m)) => {
+                if cur_spec == Some(m) {
+                    next.add(clone_index_entry(i));
+                } else {
+                    return Err(ReadTreeMergeError::EntryWouldBeOverwritten {
+                        path: path.to_string(),
+                    });
+                }
+            }
+            // Case 10/11: present in index and old_tree, deleted in new_tree.
+            (Some(_), Some(h), None) => {
+                if cur_spec == Some(h) {
+                    // Clean deletion from new_tree.
+                } else {
+                    return Err(ReadTreeMergeError::EntryNotUpToDate {
+                        path: path.to_string(),
+                    });
+                }
+            }
+            // Case 12..21: present in all three.
+            (Some(i), Some(h), Some(m)) => {
+                if h == m || cur_spec == Some(m) {
+                    // Carry local index entry across unchanged or already-matching target.
+                    next.add(clone_index_entry(i));
+                } else if cur_spec == Some(h) {
+                    next.add(make_stage_index_entry(
+                        path.to_string(),
+                        m,
+                        0,
+                        i.flags.skip_worktree,
+                    ));
+                } else {
+                    return Err(ReadTreeMergeError::EntryNotUpToDate {
+                        path: path.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    check_stage0_path_conflicts(&next)?;
+    Ok(next)
+}
+
+/// Perform Git's 3-tree merge (`read-tree -m <base> <ours> <theirs>`) into a
+/// new [`Index`] without mutating `current` (`PLM-07` / `DEFER-RT-02`).
+///
+/// Resolves trivial paths directly into stage 0 and records divergent or
+/// non-aggressive deletion paths as unmerged stages 1 (`base`), 2 (`ours`),
+/// and 3 (`theirs`), matching Git's `unpack-trees.c::threeway_merge`.
+pub fn threeway_merge_trees_into_index_with_reader<R: TreeObjectReader>(
+    base_tree: &ObjectHash,
+    ours_tree: &ObjectHash,
+    theirs_tree: &ObjectHash,
+    current: &Index,
+    reader: &R,
+) -> Result<Index, ReadTreeMergeError> {
+    if (1..=3).any(|stage| !current.tracked_entries(stage).is_empty()) {
+        return Err(ReadTreeMergeError::UnmergedIndex);
+    }
+    let base_map = flatten_tree_specs_with_reader(base_tree, reader)?;
+    let ours_map = flatten_tree_specs_with_reader(ours_tree, reader)?;
+    let theirs_map = flatten_tree_specs_with_reader(theirs_tree, reader)?;
+    let mut cur_map: BTreeMap<String, &IndexEntry> = BTreeMap::new();
+    for entry in current.tracked_entries(0) {
+        cur_map.insert(entry.name.clone(), entry);
+    }
+    let current_is_empty = cur_map.is_empty();
+
+    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+    for path in cur_map.keys() {
+        all_paths.insert(path.as_str());
+    }
+    for path in base_map.keys() {
+        all_paths.insert(path.as_str());
+    }
+    for path in ours_map.keys() {
+        all_paths.insert(path.as_str());
+    }
+    for path in theirs_map.keys() {
+        all_paths.insert(path.as_str());
+    }
+
+    let mut next = Index::new();
+    for path in all_paths {
+        let cur = cur_map.get(path).copied();
+        let cur_spec = cur.map(|e| (e.hash, e.mode));
+        let o = base_map.get(path).copied();
+        let a = ours_map.get(path).copied();
+        let b = theirs_map.get(path).copied();
+
+        match (o, a, b) {
+            (None, None, None) => {
+                if let Some(i) = cur {
+                    next.add(clone_index_entry(i));
+                }
+            }
+            (None, Some(a_spec), None) => match cur {
+                Some(i) if cur_spec == Some(a_spec) => next.add(clone_index_entry(i)),
+                Some(_) => {
+                    return Err(ReadTreeMergeError::EntryNotUpToDate {
+                        path: path.to_string(),
+                    });
+                }
+                None if current_is_empty => {
+                    next.add(make_stage_index_entry(path.to_string(), a_spec, 0, false));
+                }
+                None => {
+                    return Err(ReadTreeMergeError::EntryNotUpToDate {
+                        path: path.to_string(),
+                    });
+                }
+            },
+            (None, None, Some(b_spec)) => match cur {
+                Some(i) if cur_spec == Some(b_spec) => next.add(clone_index_entry(i)),
+                Some(_) => {
+                    return Err(ReadTreeMergeError::EntryWouldBeOverwritten {
+                        path: path.to_string(),
+                    });
+                }
+                None => {
+                    next.add(make_stage_index_entry(path.to_string(), b_spec, 0, false));
+                }
+            },
+            (None, Some(a_spec), Some(b_spec)) => {
+                if a_spec == b_spec {
+                    match cur {
+                        Some(i) if cur_spec == Some(a_spec) => next.add(clone_index_entry(i)),
+                        Some(_) => {
+                            return Err(ReadTreeMergeError::EntryNotUpToDate {
+                                path: path.to_string(),
+                            });
+                        }
+                        None => {
+                            next.add(make_stage_index_entry(path.to_string(), a_spec, 0, false));
+                        }
+                    }
+                } else {
+                    if let Some(_) = cur
+                        && cur_spec != Some(a_spec)
+                    {
+                        return Err(ReadTreeMergeError::EntryNotUpToDate {
+                            path: path.to_string(),
+                        });
+                    }
+                    next.add(make_stage_index_entry(path.to_string(), a_spec, 2, false));
+                    next.add(make_stage_index_entry(path.to_string(), b_spec, 3, false));
+                }
+            }
+            (Some(_), None, None) => {
+                if cur.is_some() {
+                    return Err(ReadTreeMergeError::EntryNotUpToDate {
+                        path: path.to_string(),
+                    });
+                }
+            }
+            (Some(o_spec), Some(a_spec), None) => {
+                if let Some(_) = cur
+                    && cur_spec != Some(a_spec)
+                {
+                    return Err(ReadTreeMergeError::EntryNotUpToDate {
+                        path: path.to_string(),
+                    });
+                }
+                next.add(make_stage_index_entry(path.to_string(), o_spec, 1, false));
+                next.add(make_stage_index_entry(path.to_string(), a_spec, 2, false));
+            }
+            (Some(o_spec), None, Some(b_spec)) => {
+                if cur.is_some() {
+                    return Err(ReadTreeMergeError::EntryWouldBeOverwritten {
+                        path: path.to_string(),
+                    });
+                }
+                next.add(make_stage_index_entry(path.to_string(), o_spec, 1, false));
+                next.add(make_stage_index_entry(path.to_string(), b_spec, 3, false));
+            }
+            (Some(o_spec), Some(a_spec), Some(b_spec)) => {
+                if a_spec == b_spec {
+                    if o_spec == a_spec {
+                        // All three equal: preserve local index entry (or deletion) untouched.
+                        if let Some(i) = cur {
+                            next.add(clone_index_entry(i));
+                        } else if current_is_empty {
+                            next.add(make_stage_index_entry(path.to_string(), a_spec, 0, false));
+                        }
+                    } else {
+                        match cur {
+                            Some(i) if cur_spec == Some(a_spec) => next.add(clone_index_entry(i)),
+                            Some(_) => {
+                                return Err(ReadTreeMergeError::EntryNotUpToDate {
+                                    path: path.to_string(),
+                                });
+                            }
+                            None => {
+                                next.add(make_stage_index_entry(
+                                    path.to_string(),
+                                    a_spec,
+                                    0,
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                } else if o_spec == b_spec {
+                    // Only ours changed.
+                    match cur {
+                        Some(i) if cur_spec == Some(a_spec) => next.add(clone_index_entry(i)),
+                        Some(_) => {
+                            return Err(ReadTreeMergeError::EntryNotUpToDate {
+                                path: path.to_string(),
+                            });
+                        }
+                        None => {
+                            next.add(make_stage_index_entry(path.to_string(), a_spec, 0, false));
+                        }
+                    }
+                } else if o_spec == a_spec {
+                    // Only theirs changed: fast-forward to b_spec.
+                    match cur {
+                        Some(i) if cur_spec == Some(b_spec) => next.add(clone_index_entry(i)),
+                        Some(i) if cur_spec == Some(a_spec) => {
+                            next.add(make_stage_index_entry(
+                                path.to_string(),
+                                b_spec,
+                                0,
+                                i.flags.skip_worktree,
+                            ));
+                        }
+                        Some(_) => {
+                            return Err(ReadTreeMergeError::EntryNotUpToDate {
+                                path: path.to_string(),
+                            });
+                        }
+                        None if current_is_empty => {
+                            next.add(make_stage_index_entry(path.to_string(), b_spec, 0, false));
+                        }
+                        None => {
+                            return Err(ReadTreeMergeError::EntryNotUpToDate {
+                                path: path.to_string(),
+                            });
+                        }
+                    }
+                } else {
+                    // True 3-way conflict: write stages 1, 2, 3.
+                    if let Some(_) = cur
+                        && cur_spec != Some(a_spec)
+                    {
+                        return Err(ReadTreeMergeError::EntryNotUpToDate {
+                            path: path.to_string(),
+                        });
+                    }
+                    next.add(make_stage_index_entry(path.to_string(), o_spec, 1, false));
+                    next.add(make_stage_index_entry(path.to_string(), a_spec, 2, false));
+                    next.add(make_stage_index_entry(path.to_string(), b_spec, 3, false));
+                }
+            }
+        }
+    }
+
+    check_stage0_path_conflicts(&next)?;
+    Ok(next)
 }
 
 /// Register `dir` and all of its ancestors as (initially empty) directory keys,
@@ -1605,5 +1998,130 @@ mod tests {
         let computed = compute_tree_id_from_index(&index).expect("empty tree id");
         let expected = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
         assert_eq!(computed, expected);
+    }
+
+    #[test]
+    fn plm07_twoway_merge_rules_and_rejections() {
+        let mut reader = InMemoryTreeReader::new();
+        let b1 = reader.insert_blob(b"v1\n");
+        let b2 = reader.insert_blob(b"v2\n");
+        let b_local = reader.insert_blob(b"local\n");
+        let b_added = reader.insert_blob(b"added\n");
+
+        let old_tree = reader.insert_tree(vec![
+            TreeItem::new(TreeItemMode::Blob, b1, "ff.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, b1, "keep_staged.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, b1, "staged_del.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, b1, "removed.txt".to_string()),
+        ]);
+        let new_tree = reader.insert_tree(vec![
+            TreeItem::new(TreeItemMode::Blob, b2, "ff.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, b1, "keep_staged.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, b1, "staged_del.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, b_added, "new.txt".to_string()),
+        ]);
+
+        let mut cur = Index::new();
+        let mut add_entry = |name: &str, hash: ObjectHash| {
+            let mut e = IndexEntry::new_from_blob(name.to_string(), hash, 0);
+            e.mode = 0o100644;
+            cur.add(e);
+        };
+        add_entry("ff.txt", b1);
+        add_entry("keep_staged.txt", b_local);
+        add_entry("removed.txt", b1);
+        add_entry("local_only.txt", b_local);
+
+        let merged = twoway_merge_trees_into_index_with_reader(&old_tree, &new_tree, &cur, &reader)
+            .expect("clean two-way merge");
+        assert_eq!(merged.get("ff.txt", 0).map(|e| e.hash), Some(b2));
+        assert_eq!(
+            merged.get("keep_staged.txt", 0).map(|e| e.hash),
+            Some(b_local)
+        );
+        assert!(merged.get("staged_del.txt", 0).is_none());
+        assert!(merged.get("removed.txt", 0).is_none());
+        assert_eq!(
+            merged.get("local_only.txt", 0).map(|e| e.hash),
+            Some(b_local)
+        );
+        assert_eq!(merged.get("new.txt", 0).map(|e| e.hash), Some(b_added));
+
+        // Conflicting local modification on ff.txt must fail closed with EntryNotUpToDate.
+        let mut dirty = cur;
+        let mut bad = IndexEntry::new_from_blob("ff.txt".to_string(), b_local, 0);
+        bad.mode = 0o100644;
+        dirty.add(bad);
+        let err = match twoway_merge_trees_into_index_with_reader(
+            &old_tree, &new_tree, &dirty, &reader,
+        ) {
+            Ok(_) => panic!("conflicting local staged edit must fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            ReadTreeMergeError::EntryNotUpToDate { ref path } if path == "ff.txt"
+        ));
+    }
+
+    #[test]
+    fn plm07_threeway_merge_stages_and_non_aggressive_deletes() {
+        let mut reader = InMemoryTreeReader::new();
+        let base_b = reader.insert_blob(b"base\n");
+        let ours_b = reader.insert_blob(b"ours\n");
+        let theirs_b = reader.insert_blob(b"theirs\n");
+
+        let base_tree = reader.insert_tree(vec![
+            TreeItem::new(TreeItemMode::Blob, base_b, "conflict.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, base_b, "ff_theirs.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, base_b, "del_theirs.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, base_b, "del_ours.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, base_b, "del_both.txt".to_string()),
+        ]);
+        let ours_tree = reader.insert_tree(vec![
+            TreeItem::new(TreeItemMode::Blob, ours_b, "conflict.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, base_b, "ff_theirs.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, base_b, "del_theirs.txt".to_string()),
+        ]);
+        let theirs_tree = reader.insert_tree(vec![
+            TreeItem::new(TreeItemMode::Blob, theirs_b, "conflict.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, theirs_b, "ff_theirs.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, base_b, "del_ours.txt".to_string()),
+        ]);
+
+        let current = read_tree_into_index_with_reader(&ours_tree, &reader).expect("ours index");
+        let merged = threeway_merge_trees_into_index_with_reader(
+            &base_tree,
+            &ours_tree,
+            &theirs_tree,
+            &current,
+            &reader,
+        )
+        .expect("three-way merge");
+
+        assert_eq!(
+            merged.get("ff_theirs.txt", 0).map(|e| e.hash),
+            Some(theirs_b)
+        );
+        assert!(merged.get("del_both.txt", 0).is_none());
+        assert_eq!(merged.get("conflict.txt", 1).map(|e| e.hash), Some(base_b));
+        assert_eq!(merged.get("conflict.txt", 2).map(|e| e.hash), Some(ours_b));
+        assert_eq!(
+            merged.get("conflict.txt", 3).map(|e| e.hash),
+            Some(theirs_b)
+        );
+        // Non-aggressive Git 3-way merge leaves one-sided deletes as unmerged stages 1+2 / 1+3.
+        assert_eq!(
+            merged.get("del_theirs.txt", 1).map(|e| e.hash),
+            Some(base_b)
+        );
+        assert_eq!(
+            merged.get("del_theirs.txt", 2).map(|e| e.hash),
+            Some(base_b)
+        );
+        assert!(merged.get("del_theirs.txt", 3).is_none());
+        assert_eq!(merged.get("del_ours.txt", 1).map(|e| e.hash), Some(base_b));
+        assert!(merged.get("del_ours.txt", 2).is_none());
+        assert_eq!(merged.get("del_ours.txt", 3).map(|e| e.hash), Some(base_b));
     }
 }

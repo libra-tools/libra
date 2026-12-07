@@ -54,6 +54,7 @@ Plumbing raw records use full-width object ids (40-hex SHA-1 / 64-hex SHA-256) a
 | `--exit-code` | Exit 1 when there are differences instead of the default 0. | `libra diff-index --exit-code HEAD` |
 | `--quiet` | Print nothing and exit 1 when there are differences. | `libra diff-index --quiet HEAD` |
 | `-s`, `--no-patch` | Suppress the diff body entirely. | `libra diff-index -s HEAD` |
+| `--indent-heuristic`, `--no-indent-heuristic` | Enable or disable the diff hunk indent heuristic (last-wins; overrides `diff.indentHeuristic`; `DFP-21`). | `libra diff-index -p --no-indent-heuristic HEAD` |
 | `-- <path>...` | Limit the diff to paths. | `libra diff-index HEAD -- src/` |
 | `--json` / `--machine` | Structured diff output. | `libra --json diff-index HEAD` |
 

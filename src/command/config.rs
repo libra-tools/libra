@@ -804,6 +804,58 @@ fn refuse_local_core_objectformat_key(
     Ok(())
 }
 
+fn is_extensions_two_part_key(key: &str, expected_var: &str) -> bool {
+    let key = key.trim();
+    let Some((section, variable)) = key.split_once('.') else {
+        return false;
+    };
+    if variable.contains('.') {
+        return false;
+    }
+    section.eq_ignore_ascii_case("extensions") && variable.eq_ignore_ascii_case(expected_var)
+}
+
+/// Write-time validation for `extensions.objectformat` and `extensions.refstorage`
+/// (GIC-16 / #948). Keeps `Commands::Config` exempted from whole-repo v0+v1-extension
+/// preflight so `config core.repositoryformatversion 0` still succeeds while rejecting
+/// invalid extension values fail-closed before mutating the config store.
+async fn validate_extension_write(scope: ConfigScope, key: &str, value: &str) -> CliResult<()> {
+    if is_extensions_two_part_key(key, "objectformat") {
+        let parsed = crate::internal::object_format::parse_config_value(value).map_err(|_| {
+            CliError::fatal(format!(
+                "invalid value for 'extensions.objectformat': '{value}'"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        if scope == ConfigScope::Local
+            && let Ok(Some(stored)) =
+                ScopedConfig::get(ConfigScope::Local, "core.objectformat").await
+        {
+            let expected = crate::internal::object_format::as_str(parsed);
+            if !stored.value.eq_ignore_ascii_case(expected) {
+                return Err(CliError::fatal(format!(
+                    "extensions.objectformat '{value}' does not match core.objectformat '{}'",
+                    stored.value
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+        }
+        return Ok(());
+    }
+    if is_extensions_two_part_key(key, "refstorage") {
+        match value {
+            "files" | "reftable" => return Ok(()),
+            _ => {
+                return Err(CliError::fatal(format!(
+                    "invalid value for 'extensions.refstorage': '{value}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether `key` (a config key or a `--remove-section`/`--rename-section`
 /// section name) falls inside the reserved `upgrade.*` namespace.
 fn is_upgrade_namespace_key(key: &str) -> bool {
@@ -2402,6 +2454,10 @@ async fn handle_set(
         Some(value_type) => canonicalize_typed_value_for_store(&resolved_value, value_type)?,
         None => resolved_value,
     };
+
+    // GIC-16 (#948): reject invalid `extensions.objectformat` /
+    // `extensions.refstorage` writes fail-closed before touching the store.
+    validate_extension_write(scope, key, &resolved_value).await?;
 
     // A protected-input assignment has now resolved a value; perform the same
     // multi-value/scope checks before accessing the vault. Ordinary bare reads
@@ -5285,6 +5341,10 @@ async fn handle_import(scope: ConfigScope, output: &OutputConfig) -> CliResult<(
     let summary = import_git_config(scope).await.map_err(|e| {
         if e.contains("core.objectformat cannot be changed") {
             core_objectformat_mutation_error("config import")
+        } else if e.starts_with("fatal: invalid value for 'extensions.")
+            || e.starts_with("fatal: extensions.objectformat ")
+        {
+            CliError::from_legacy_string(e).with_stable_code(StableErrorCode::RepoCorrupt)
         } else if let Some(err) = map_scoped_set_guard_error(&e, scope_name(scope), None) {
             // The shared writer guard refused to replace an existing encrypted
             // ordinary value with plaintext (or could not roll that refusal
@@ -5512,6 +5572,9 @@ async fn apply_edited_config(
             .or_default()
             .push(entry.value.clone());
         old_encrypted.insert(entry.key.clone(), entry.encrypted);
+    }
+    for (key, value) in edited {
+        validate_extension_write(scope, key, value).await?;
     }
     let mut new_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (key, value) in edited {
@@ -6480,6 +6543,13 @@ async fn import_git_config(scope: ConfigScope) -> Result<ConfigImportSummary, St
             "core.objectformat cannot be changed after init; refuse importing a Git config that sets it"
                 .to_string(),
         );
+    }
+
+    // GIC-16 (#948): validate extension writes before mutating the store.
+    for (key, value) in &all_entries {
+        if let Err(err) = validate_extension_write(scope, key, value).await {
+            return Err(format!("fatal: {}", err.message()));
+        }
     }
 
     // Process entries

@@ -210,44 +210,486 @@ pub fn get_wire_hash_kind() -> HashKind {
 /// Only the smart-HTTP transport negotiates v2 today; every other transport and
 /// every fallback path reports [`ProtocolVersion::V0`] and keeps the legacy
 /// advertisement parser and request builders.
-/// Object filters this build honours on a local transfer. Remote negotiation
-/// (network clients) is tracked separately (`DEFER-CL-08`).
+/// Git's standard warning when the remote upload-pack server does not
+/// advertise the `filter` capability.
+pub const FILTER_NOT_RECOGNIZED_WARNING: &str = "filtering not recognized by server, ignoring";
+
+/// Maximum recursion depth for nested `combine:` filter expressions.
+const MAX_OBJECT_FILTER_COMBINE_DEPTH: usize = 64;
+
+tokio::task_local! {
+    static ACTIVE_NETWORK_FILTER: Option<String>;
+}
+
+/// Scope a canonical partial-clone wire filter spec across an async fetch/clone
+/// operation so network transports (`https_client`, `ssh_client`, `git_client`)
+/// negotiate and transmit `filter <spec>` lines on the wire.
+pub async fn with_active_network_filter<F, T>(filter: Option<String>, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    ACTIVE_NETWORK_FILTER.scope(filter, fut).await
+}
+
+/// Return the task-scoped partial-clone wire filter spec, if active.
+pub fn current_active_network_filter() -> Option<String> {
+    ACTIVE_NETWORK_FILTER.try_with(Clone::clone).ok().flatten()
+}
+
+/// Whether the remote advertised the `filter` capability for the negotiated
+/// protocol version (`V0`: `filter` token; `V2`: `filter` feature under `fetch=`).
+pub fn server_advertises_filter(capabilities: &[String], version: ProtocolVersion) -> bool {
+    match version {
+        ProtocolVersion::V0 => capabilities.iter().any(|cap| cap == "filter"),
+        ProtocolVersion::V2 => capabilities.iter().any(|cap| {
+            cap.strip_prefix("fetch=")
+                .is_some_and(|features| features.split(' ').any(|f| f == "filter"))
+        }),
+    }
+}
+
+/// Object filters honored during local pack generation and remote wire
+/// negotiation (`CFP-10` / `CFP-11`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjectFilter {
-    /// Git's `blob:none`: commits and trees only.
+    /// Git's `blob:none`: omit all blobs.
     BlobNone,
-    /// `blob:none` plus tree depth 1: commits and their root trees only.
-    BlobNoneTreeDepth1,
-    /// Git's `sparse:oid=<rev>:<path>`: every commit and tree, plus the blobs
-    /// whose path matches one of the sparse rules in `spec`.
+    /// Git's `blob:limit=<n>`: omit blobs whose size is `>= n` bytes.
+    BlobLimit(u64),
+    /// Git's `tree:<depth>`: omit trees and blobs at depth `>= depth`
+    /// (`0` = commit root tree, `1` = root-level entries, etc.).
+    TreeDepth(u32),
+    /// Git's `object:type=<commit|tag|tree|blob>`: keep only objects of this type.
+    ObjectType(git_internal::internal::object::types::ObjectType),
+    /// Git's `sparse:oid=<spec>`: keep commits and trees, plus blobs whose path
+    /// matches one of the sparse rules loaded from `spec` (`<rev>:<path>` or OID).
     SparseOid { spec: String, rules: Vec<String> },
+    /// Git's `combine:<f1>+<f2>+...`: intersection of all constituent filters.
+    Combine(Vec<ObjectFilter>),
+}
+
+/// Failure reason when parsing an `--filter=<spec>` string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectFilterParseError {
+    pub filter: String,
+    pub kind: &'static str,
 }
 
 impl ObjectFilter {
-    /// The `remote.<name>.partialclonefilter` value this filter records.
-    pub fn config_value(&self) -> &str {
+    /// Parse a single `--filter=<spec>` string into an [`ObjectFilter`].
+    pub fn parse_spec(raw: &str) -> Result<Self, ObjectFilterParseError> {
+        parse_object_filter_bounded(raw.trim(), 0)
+    }
+
+    /// Normalize one or more `--filter=<spec>` values into a single
+    /// [`ObjectFilter`], preserving order and cleanly deduplicating repeated
+    /// identical filters (so `--filter=blob:none --filter=blob:none` becomes
+    /// `blob:none` and `--filter=blob:none --filter=tree:1` becomes
+    /// `combine:blob:none+tree:1`).
+    pub fn parse_many(filters: &[String]) -> Result<Option<Self>, ObjectFilterParseError> {
+        let mut parts = Vec::new();
+        for raw in filters {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed = Self::parse_spec(trimmed)?;
+            append_flattened_unique(&mut parts, parsed);
+        }
+        match parts.len() {
+            0 => Ok(None),
+            1 => Ok(parts.pop()),
+            _ => Ok(Some(Self::Combine(parts))),
+        }
+    }
+
+    /// The canonical `remote.<name>.partialclonefilter` and wire `filter <spec>`
+    /// representation, URL-encoding `%` and `+` inside `combine:` sub-filters
+    /// per Git's `list-objects-filter-options.c`.
+    pub fn config_value(&self) -> String {
         match self {
-            ObjectFilter::BlobNone => "blob:none",
-            ObjectFilter::BlobNoneTreeDepth1 => "combine:blob:none+tree:1",
-            ObjectFilter::SparseOid { spec, .. } => spec,
+            Self::BlobNone => "blob:none".to_string(),
+            Self::BlobLimit(limit) => format!("blob:limit={limit}"),
+            Self::TreeDepth(depth) => format!("tree:{depth}"),
+            Self::ObjectType(obj_type) => {
+                format!("object:type={}", object_type_filter_name(*obj_type))
+            }
+            Self::SparseOid { spec, .. } => format!("sparse:oid={spec}"),
+            Self::Combine(parts) => {
+                let encoded = parts
+                    .iter()
+                    .map(|part| encode_combine_subfilter(&part.config_value()))
+                    .collect::<Vec<_>>()
+                    .join("+");
+                format!("combine:{encoded}")
+            }
+        }
+    }
+
+    /// Whether a non-exempt commit object passes this filter.
+    pub fn allows_commit(&self) -> bool {
+        match self {
+            Self::ObjectType(kind) => {
+                *kind == git_internal::internal::object::types::ObjectType::Commit
+            }
+            Self::Combine(parts) => parts.iter().all(Self::allows_commit),
+            Self::BlobNone | Self::BlobLimit(_) | Self::TreeDepth(_) | Self::SparseOid { .. } => {
+                true
+            }
+        }
+    }
+
+    /// Whether a non-exempt tag object passes this filter.
+    pub fn allows_tag(&self) -> bool {
+        match self {
+            Self::ObjectType(kind) => {
+                *kind == git_internal::internal::object::types::ObjectType::Tag
+            }
+            Self::Combine(parts) => parts.iter().all(Self::allows_tag),
+            Self::BlobNone | Self::BlobLimit(_) | Self::TreeDepth(_) | Self::SparseOid { .. } => {
+                true
+            }
+        }
+    }
+
+    /// Tightest `tree:<depth>` limit across all active sub-filters, if any.
+    pub fn min_tree_depth_limit(&self) -> Option<u32> {
+        match self {
+            Self::TreeDepth(limit) => Some(*limit),
+            Self::Combine(parts) => parts.iter().filter_map(Self::min_tree_depth_limit).min(),
+            Self::BlobNone | Self::BlobLimit(_) | Self::ObjectType(_) | Self::SparseOid { .. } => {
+                None
+            }
+        }
+    }
+
+    /// Whether any sub-filter is a `sparse:oid=` filter (requiring path tracking).
+    pub fn has_sparse_oid(&self) -> bool {
+        match self {
+            Self::SparseOid { .. } => true,
+            Self::Combine(parts) => parts.iter().any(Self::has_sparse_oid),
+            Self::BlobNone | Self::BlobLimit(_) | Self::TreeDepth(_) | Self::ObjectType(_) => false,
+        }
+    }
+
+    /// Whether any sub-filter inspects blob byte size (`blob:limit=<n>`).
+    pub fn needs_blob_size(&self) -> bool {
+        match self {
+            Self::BlobLimit(_) => true,
+            Self::Combine(parts) => parts.iter().any(Self::needs_blob_size),
+            Self::BlobNone | Self::TreeDepth(_) | Self::ObjectType(_) | Self::SparseOid { .. } => {
+                false
+            }
+        }
+    }
+
+    /// Whether a tree at `depth` (`0` = commit root tree) should be emitted.
+    pub fn allows_tree_at_depth(&self, depth: u32) -> bool {
+        match self {
+            Self::TreeDepth(limit) => depth < *limit,
+            Self::ObjectType(kind) => {
+                *kind == git_internal::internal::object::types::ObjectType::Tree
+            }
+            Self::Combine(parts) => parts.iter().all(|part| part.allows_tree_at_depth(depth)),
+            Self::BlobNone | Self::BlobLimit(_) | Self::SparseOid { .. } => true,
+        }
+    }
+
+    /// Whether any tree at any depth `>= depth` could ever be kept.
+    pub fn may_keep_tree_at_or_below(&self, depth: u32) -> bool {
+        match self {
+            Self::TreeDepth(limit) => depth < *limit,
+            Self::ObjectType(kind) => {
+                *kind == git_internal::internal::object::types::ObjectType::Tree
+            }
+            Self::Combine(parts) => parts
+                .iter()
+                .all(|part| part.may_keep_tree_at_or_below(depth)),
+            Self::BlobNone | Self::BlobLimit(_) | Self::SparseOid { .. } => true,
+        }
+    }
+
+    /// Whether any blob at any depth `>= depth` could ever be kept.
+    pub fn may_keep_blob_at_or_below(&self, depth: u32) -> bool {
+        match self {
+            Self::BlobNone => false,
+            Self::BlobLimit(limit) => *limit > 0,
+            Self::TreeDepth(limit) => depth < *limit,
+            Self::ObjectType(kind) => {
+                *kind == git_internal::internal::object::types::ObjectType::Blob
+            }
+            Self::SparseOid { rules, .. } => !rules.is_empty(),
+            Self::Combine(parts) => parts
+                .iter()
+                .all(|part| part.may_keep_blob_at_or_below(depth)),
+        }
+    }
+
+    /// Whether tree traversal needs to visit entries at `child_depth`.
+    pub fn should_descend_to_depth(&self, child_depth: u32) -> bool {
+        if self
+            .min_tree_depth_limit()
+            .is_some_and(|limit| child_depth >= limit)
+        {
+            return false;
+        }
+        self.may_keep_tree_at_or_below(child_depth) || self.may_keep_blob_at_or_below(child_depth)
+    }
+
+    /// Cheap pre-check before reading blob bytes for `blob:limit=<n>`.
+    pub fn may_allow_blob_at(&self, depth: u32, path: &str) -> bool {
+        match self {
+            Self::BlobNone => false,
+            Self::BlobLimit(limit) => *limit > 0,
+            Self::TreeDepth(limit) => depth < *limit,
+            Self::ObjectType(kind) => {
+                *kind == git_internal::internal::object::types::ObjectType::Blob
+            }
+            Self::SparseOid { rules, .. } => {
+                rules.iter().any(|rule| sparse_rule_matches(rule, path))
+            }
+            Self::Combine(parts) => parts.iter().all(|part| part.may_allow_blob_at(depth, path)),
+        }
+    }
+
+    /// Whether a blob at `depth`, with byte length `size` and repo-relative
+    /// `path`, passes this filter.
+    pub fn allows_blob(&self, depth: u32, size: u64, path: &str) -> bool {
+        match self {
+            Self::BlobNone => false,
+            Self::BlobLimit(limit) => size < *limit,
+            Self::TreeDepth(limit) => depth < *limit,
+            Self::ObjectType(kind) => {
+                *kind == git_internal::internal::object::types::ObjectType::Blob
+            }
+            Self::SparseOid { rules, .. } => {
+                rules.iter().any(|rule| sparse_rule_matches(rule, path))
+            }
+            Self::Combine(parts) => parts.iter().all(|part| part.allows_blob(depth, size, path)),
         }
     }
 
     /// Whether an object of `object_type` can survive this filter at all.
-    ///
-    /// `SparseOid` keeps every commit and tree, so only blobs are candidates;
-    /// the path match itself is resolved by `apply_object_filter`, which has the
-    /// pack's trees available.
     pub fn keeps(&self, object_type: git_internal::internal::object::types::ObjectType) -> bool {
-        match self {
-            ObjectFilter::BlobNone | ObjectFilter::SparseOid { .. } => {
-                object_type != git_internal::internal::object::types::ObjectType::Blob
+        use git_internal::internal::object::types::ObjectType;
+        match object_type {
+            ObjectType::Commit => self.allows_commit(),
+            ObjectType::Tag => self.allows_tag(),
+            ObjectType::Tree => self.may_keep_tree_at_or_below(0),
+            ObjectType::Blob => self.may_keep_blob_at_or_below(1),
+            _ => true,
+        }
+    }
+}
+
+/// Match one sparse-rule line against a repository-relative path.
+///
+/// `/x` is anchored at the root (the file itself or everything under `x/`);
+/// an unanchored rule matches any path whose trailing components match.
+pub(crate) fn sparse_rule_matches(rule: &str, path: &str) -> bool {
+    let rule = rule.trim();
+    if rule.is_empty() || rule.starts_with('#') || rule.starts_with('!') {
+        return false;
+    }
+    if let Some(anchored) = rule.strip_prefix('/') {
+        let anchored = anchored.trim_end_matches('/');
+        return path == anchored || path.starts_with(&format!("{anchored}/"));
+    }
+    let rule = rule.trim_end_matches('/');
+    path == rule
+        || path.ends_with(&format!("/{rule}"))
+        || path.split('/').any(|component| component == rule)
+}
+
+fn append_flattened_unique(out: &mut Vec<ObjectFilter>, filter: ObjectFilter) {
+    match filter {
+        ObjectFilter::Combine(parts) => {
+            for part in parts {
+                append_flattened_unique(out, part);
             }
-            ObjectFilter::BlobNoneTreeDepth1 => {
-                object_type != git_internal::internal::object::types::ObjectType::Blob
+        }
+        other => {
+            if !out.contains(&other) {
+                out.push(other);
             }
         }
     }
+}
+
+fn object_type_filter_name(
+    obj_type: git_internal::internal::object::types::ObjectType,
+) -> &'static str {
+    use git_internal::internal::object::types::ObjectType;
+    match obj_type {
+        ObjectType::Commit => "commit",
+        ObjectType::Tag => "tag",
+        ObjectType::Tree => "tree",
+        ObjectType::Blob => "blob",
+        _ => "unknown",
+    }
+}
+
+fn parse_object_filter_bounded(
+    raw: &str,
+    depth: usize,
+) -> Result<ObjectFilter, ObjectFilterParseError> {
+    use git_internal::internal::object::types::ObjectType;
+    if depth > MAX_OBJECT_FILTER_COMBINE_DEPTH || raw.is_empty() {
+        return Err(ObjectFilterParseError {
+            filter: raw.to_string(),
+            kind: "invalid filter-spec",
+        });
+    }
+    if raw == "blob:none" {
+        return Ok(ObjectFilter::BlobNone);
+    }
+    if let Some(limit_str) = raw.strip_prefix("blob:limit=") {
+        let limit = parse_blob_limit_bytes(limit_str).ok_or_else(|| ObjectFilterParseError {
+            filter: raw.to_string(),
+            kind: "invalid blob:limit value",
+        })?;
+        return Ok(ObjectFilter::BlobLimit(limit));
+    }
+    if let Some(depth_str) = raw.strip_prefix("tree:") {
+        let tree_depth = parse_tree_depth_u32(depth_str).ok_or_else(|| ObjectFilterParseError {
+            filter: raw.to_string(),
+            kind: "expected 'tree:<depth>'",
+        })?;
+        return Ok(ObjectFilter::TreeDepth(tree_depth));
+    }
+    if let Some(type_str) = raw.strip_prefix("object:type=") {
+        let obj_type = match type_str {
+            "commit" => ObjectType::Commit,
+            "tag" => ObjectType::Tag,
+            "tree" => ObjectType::Tree,
+            "blob" => ObjectType::Blob,
+            _ => {
+                return Err(ObjectFilterParseError {
+                    filter: raw.to_string(),
+                    kind: "invalid object:type value",
+                });
+            }
+        };
+        return Ok(ObjectFilter::ObjectType(obj_type));
+    }
+    if let Some(spec) = raw.strip_prefix("sparse:oid=") {
+        if spec.is_empty() {
+            return Err(ObjectFilterParseError {
+                filter: raw.to_string(),
+                kind: "expected oid after sparse:oid=",
+            });
+        }
+        return Ok(ObjectFilter::SparseOid {
+            spec: spec.to_string(),
+            rules: Vec::new(),
+        });
+    }
+    if raw.starts_with("sparse:path=") {
+        return Err(ObjectFilterParseError {
+            filter: raw.to_string(),
+            kind: "sparse:path filters support has been dropped",
+        });
+    }
+    if let Some(rest) = raw.strip_prefix("combine:") {
+        if rest.is_empty() {
+            return Err(ObjectFilterParseError {
+                filter: raw.to_string(),
+                kind: "expected something after combine:",
+            });
+        }
+        let mut parts = Vec::new();
+        for encoded_part in rest.split('+') {
+            if encoded_part.is_empty() {
+                return Err(ObjectFilterParseError {
+                    filter: raw.to_string(),
+                    kind: "invalid combine filter-spec",
+                });
+            }
+            let decoded =
+                decode_combine_subfilter(encoded_part).ok_or_else(|| ObjectFilterParseError {
+                    filter: raw.to_string(),
+                    kind: "invalid percent-encoding in combine filter-spec",
+                })?;
+            let sub = parse_object_filter_bounded(&decoded, depth + 1)?;
+            append_flattened_unique(&mut parts, sub);
+        }
+        return match parts.len() {
+            0 => Err(ObjectFilterParseError {
+                filter: raw.to_string(),
+                kind: "expected something after combine:",
+            }),
+            1 => Ok(parts.remove(0)),
+            _ => Ok(ObjectFilter::Combine(parts)),
+        };
+    }
+    Err(ObjectFilterParseError {
+        filter: raw.to_string(),
+        kind: "unsupported filter",
+    })
+}
+
+fn parse_blob_limit_bytes(raw: &str) -> Option<u64> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (digits, multiplier) = match raw.as_bytes().last().copied()? {
+        b'k' | b'K' => (&raw[..raw.len() - 1], 1024u64),
+        b'm' | b'M' => (&raw[..raw.len() - 1], 1024u64 * 1024),
+        b'g' | b'G' => (&raw[..raw.len() - 1], 1024u64 * 1024 * 1024),
+        _ => (raw, 1u64),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()?.checked_mul(multiplier)
+}
+
+fn parse_tree_depth_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u32>().ok()
+}
+
+/// URL-encode characters special to Git's `combine:` filter grammar (`%` and `+`,
+/// plus whitespace/control characters) per Git's `list-objects-filter-options.c`.
+fn encode_combine_subfilter(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte <= 0x20 || byte >= 0x7f || byte == b'%' || byte == b'+' {
+            out.push_str(&format!("%{byte:02x}"));
+        } else {
+            out.push(byte as char);
+        }
+    }
+    out
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_combine_subfilter(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            let hi = hex_nibble(*bytes.get(idx + 1)?)?;
+            let lo = hex_nibble(*bytes.get(idx + 2)?)?;
+            out.push((hi << 4) | lo);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -490,7 +932,7 @@ pub fn generate_upload_pack_content(
     shallow: &[String],
     depth: Option<usize>,
 ) -> Bytes {
-    generate_upload_pack_content_inner(have, want, shallow, depth, false)
+    generate_upload_pack_content_inner(have, want, shallow, depth, false, None)
 }
 
 /// Build a v0/v1 request using the server's advertised shallow capability.
@@ -501,16 +943,54 @@ pub fn generate_upload_pack_content_with_capabilities(
     depth: Option<usize>,
     advertised_capabilities: &[String],
 ) -> Result<Bytes, IoError> {
+    generate_upload_pack_content_with_capabilities_and_filter(
+        have,
+        want,
+        shallow,
+        depth,
+        advertised_capabilities,
+        None,
+    )
+}
+
+/// Build a v0/v1 upload-pack request using the server's advertised `shallow`
+/// and `filter` capabilities.
+///
+/// When `filter` is `Some(spec)` and the server advertises `filter`, the
+/// request negotiates the `filter` capability on the first `want` line and
+/// appends a `filter <spec>\n` pkt-line before the flush. When the server does
+/// not advertise `filter`, prints Git's standard fallback warning and omits
+/// the filter so the fetch degrades to a full pack.
+pub fn generate_upload_pack_content_with_capabilities_and_filter(
+    have: &[String],
+    want: &[String],
+    shallow: &[String],
+    depth: Option<usize>,
+    advertised_capabilities: &[String],
+    filter: Option<&str>,
+) -> Result<Bytes, IoError> {
     let supports_shallow = advertised_capabilities.iter().any(|cap| cap == "shallow");
     if !supports_shallow && (depth.is_some() || !shallow.is_empty()) {
         return Err(IoError::other(MissingShallowCapability));
     }
+    let effective_filter = match filter.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => {
+            if server_advertises_filter(advertised_capabilities, ProtocolVersion::V0) {
+                Some(spec)
+            } else {
+                eprintln!("warning: {FILTER_NOT_RECOGNIZED_WARNING}");
+                None
+            }
+        }
+        None => None,
+    };
     Ok(generate_upload_pack_content_inner(
         have,
         want,
         shallow,
         depth,
         supports_shallow,
+        effective_filter,
     ))
 }
 
@@ -533,6 +1013,7 @@ fn generate_upload_pack_content_inner(
     shallow: &[String],
     depth: Option<usize>,
     supports_shallow: bool,
+    filter: Option<&str>,
 ) -> Bytes {
     let mut buf = BytesMut::new();
     let mut write_first_line = false;
@@ -554,6 +1035,9 @@ fn generate_upload_pack_content_inner(
     ];
     if supports_shallow {
         requested_caps.push("shallow");
+    }
+    if filter.is_some() {
+        requested_caps.push("filter");
     }
     match get_wire_hash_kind() {
         HashKind::Sha1 => {}
@@ -584,6 +1068,10 @@ fn generate_upload_pack_content_inner(
     // Add deepen line if depth is specified
     if let Some(d) = depth {
         add_pkt_line_string(&mut buf, format!("deepen {d}\n").to_string());
+    }
+
+    if let Some(spec) = filter {
+        add_pkt_line_string(&mut buf, format!("filter {spec}\n"));
     }
 
     buf.extend(b"0000");
@@ -1185,5 +1673,89 @@ mod test {
         assert_eq!(discovery.shallow_boundaries, vec![lower]);
         verify_shallow_advertisement_unchanged(&discovery.shallow_boundaries, &["a".repeat(40)])
             .expect("canonical boundary must compare equal across advertisements");
+    }
+
+    #[test]
+    fn upload_pack_v0_filter_negotiation_respects_capability() {
+        let want = vec!["1".repeat(40)];
+        let caps_with_filter = vec!["shallow".to_string(), "filter".to_string()];
+        let body = generate_upload_pack_content_with_capabilities_and_filter(
+            &[],
+            &want,
+            &[],
+            None,
+            &caps_with_filter,
+            Some("combine:blob:none+tree:1"),
+        )
+        .expect("filtered v0 request");
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains(" filter "),
+            "first want line must negotiate filter capability: {text}"
+        );
+        assert!(
+            text.contains("filter combine:blob:none+tree:1\n"),
+            "must emit filter pkt-line before flush: {text}"
+        );
+        let filter_pos = text.find("filter combine:blob:none+tree:1\n").unwrap();
+        let flush_pos = text.find("0000").unwrap();
+        assert!(filter_pos < flush_pos, "filter line must precede flush");
+
+        let fallback = generate_upload_pack_content_with_capabilities_and_filter(
+            &[],
+            &want,
+            &[],
+            None,
+            &["shallow".to_string()],
+            Some("blob:none"),
+        )
+        .expect("fallback v0 request without filter capability");
+        let fallback_text = String::from_utf8_lossy(&fallback);
+        assert!(
+            !fallback_text.contains("filter blob:none"),
+            "must omit filter line when server did not advertise filter: {fallback_text}"
+        );
+        assert!(
+            !fallback_text.contains(" filter "),
+            "must not negotiate filter capability when unadvertised: {fallback_text}"
+        );
+    }
+
+    #[test]
+    fn object_filter_parse_dedup_and_url_encoding() {
+        let dup = ObjectFilter::parse_many(&["blob:none".to_string(), "blob:none".to_string()])
+            .expect("dedup duplicate filters");
+        assert_eq!(dup, Some(ObjectFilter::BlobNone));
+        assert_eq!(
+            dup.as_ref().map(ObjectFilter::config_value).as_deref(),
+            Some("blob:none")
+        );
+
+        let combined = ObjectFilter::parse_many(&["blob:none".to_string(), "tree:1".to_string()])
+            .expect("combine filters");
+        assert_eq!(
+            combined.as_ref().map(ObjectFilter::config_value).as_deref(),
+            Some("combine:blob:none+tree:1")
+        );
+
+        let limit = ObjectFilter::parse_spec("blob:limit=1k").expect("blob:limit=1k");
+        assert_eq!(limit, ObjectFilter::BlobLimit(1024));
+        assert_eq!(limit.config_value(), "blob:limit=1024");
+
+        let plus_sparse = ObjectFilter::parse_many(&[
+            "blob:limit=1k".to_string(),
+            "sparse:oid=main:sp+1".to_string(),
+        ])
+        .expect("combine with + in sparse:oid");
+        let encoded = plus_sparse.as_ref().unwrap().config_value();
+        assert_eq!(encoded, "combine:blob:limit=1024+sparse:oid=main:sp%2b1");
+        let roundtrip =
+            ObjectFilter::parse_spec(&encoded).expect("roundtrip percent-encoded combine");
+        assert_eq!(Some(roundtrip), plus_sparse);
+
+        assert!(ObjectFilter::parse_spec("sparse:path=/tmp/foo").is_err());
+        assert!(ObjectFilter::parse_spec("combine:").is_err());
+        assert!(ObjectFilter::parse_spec("object:type=bogus").is_err());
+        assert!(ObjectFilter::parse_spec("tree:-1").is_err());
     }
 }

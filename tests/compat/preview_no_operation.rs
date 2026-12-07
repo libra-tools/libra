@@ -69,6 +69,11 @@ const CLASSIFIED: &[(&str, &str, &str)] = &[
         "\"commit\", \"--dry-run\"",
     ),
     (
+        "branch.rs::BranchArgs",
+        "command::branch::branch_is_read_only_query",
+        "\"branch\", \"--delete-merged\", \"main\", \"--dry-run\"",
+    ),
+    (
         "merge.rs::MergeArgs",
         "Commands::Merge(args) if args.dry_run",
         "\"merge\", \"--dry-run\"",

@@ -2,25 +2,25 @@
 
 > 计划日期：2026-12-05；基线：`main@bf950be`（`v0.30.806`）。
 > 来源：在历史 793/793 路线图任务卡 100% 闭环并发布 `v0.30.806`、关闭全部 212 个经两轮严格核验已解决的 Open Issues 之后，将剩余全部 **203 个未关闭 Open Issues**（含正文缺口、评论新问题、历史延后/未勾选偏差项与架构评估项）零遗漏归入本日期计划。
-> 当前总进度：**113/203 `done / locally-accepted`，0 `in_progress`（partial），90 `pending`**（Wave AA：25 张 `done`；Wave AB：25 张 `done`；Wave AC：30 张 `done`，含 `DFP-17` 转 `done` 与新命令 `verify-commit` 落地；Wave AD：33 张 `done`，**100% 闭环 `SAA` 10/10**，新增顶层命令 `mktree` 与 `diff-pairs`）。
+> 当前总进度：**149/203 `done / locally-accepted`（73.4%），0 `in_progress`（partial），54 `pending`**（Wave AA：25 张 `done`；Wave AB：25 张 `done`；Wave AC：30 张 `done`，含 `DFP-17` 转 `done` 与新命令 `verify-commit` 落地；Wave AD：33 张 `done`，**100% 闭环 `SAA` 10/10**，新增顶层命令 `mktree` 与 `diff-pairs`；Wave AE：36 张 `done`，**100% 闭环 `BAT` 3/3**，新增全局 `--no-replace-objects`、`benchmark/memory/adapter/` 生产四臂适配器、`benchmark/worktree_fuse/abc_bench.sh` 首方 FUSE A/B/C 基准与 `NO-GO` 收口、`diff-files`/`read-tree`/`archive`/`push`/`fetch`/`commit`/`merge`/`replace` 全链路增强）。
 
 ## 子计划清单（12 份领域计划，合计 203 张任务卡）
 
 | 计划文件 | 前缀 | 卡片数 | 已完成 | 编码实现 | 核验补测 | 领域范围 |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| [plan-20261205-global-init-config-infra.md](plan-20261205-global-init-config-infra.md) | `GIC` | **18** | 4 | 14 | 3 | Global CLI, Init, Config, Status, Tracing, Aliases, Extensions & Cloud Infra |
+| [plan-20261205-global-init-config-infra.md](plan-20261205-global-init-config-infra.md) | `GIC` | **18** | 7 | 14 | 3 | Global CLI, Init, Config, Status, Tracing, Aliases, Extensions & Cloud Infra |
 | [plan-20261205-refs-branch-tag.md](plan-20261205-refs-branch-tag.md) | `RBT` | **13** | 12 | 13 | 0 | Refs, Branch, Tag, For-Each-Ref, Update-Ref & Symbolic-Ref |
-| [plan-20261205-checkout-switch-restore.md](plan-20261205-checkout-switch-restore.md) | `CSR2` | **15** | 7 | 14 | 1 | Checkout, Switch, Restore & Sparse-Checkout |
-| [plan-20261205-clone-fetch-push.md](plan-20261205-clone-fetch-push.md) | `CFP` | **26** | 11 | 26 | 0 | Clone, Partial-Clone, Fetch, Push & Remote |
-| [plan-20261205-merge-pull.md](plan-20261205-merge-pull.md) | `MP2` | **21** | 16 | 21 | 0 | Merge, Pull, fmt-merge-msg, Conflicts & Strategies |
-| [plan-20261205-diff-format-patch.md](plan-20261205-diff-format-patch.md) | `DFP` | **28** | 20 | 25 | 3 | Diff, Diff-Files, Diff-Tree & Format-Patch |
+| [plan-20261205-checkout-switch-restore.md](plan-20261205-checkout-switch-restore.md) | `CSR2` | **15** | 8 | 14 | 1 | Checkout, Switch, Restore & Sparse-Checkout |
+| [plan-20261205-clone-fetch-push.md](plan-20261205-clone-fetch-push.md) | `CFP` | **26** | 18 | 26 | 0 | Clone, Partial-Clone, Fetch, Push & Remote |
+| [plan-20261205-merge-pull.md](plan-20261205-merge-pull.md) | `MP2` | **21** | 20 | 21 | 0 | Merge, Pull, fmt-merge-msg, Conflicts & Strategies |
+| [plan-20261205-diff-format-patch.md](plan-20261205-diff-format-patch.md) | `DFP` | **28** | 26 | 25 | 3 | Diff, Diff-Files, Diff-Tree & Format-Patch |
 | [plan-20261205-log-show-describe-blame.md](plan-20261205-log-show-describe-blame.md) | `LSD` | **27** | 14 | 27 | 0 | Log, Show, Describe & Blame |
-| [plan-20261205-commit-signing-notes.md](plan-20261205-commit-signing-notes.md) | `CSN` | **14** | 4 | 14 | 0 | Commit, Hooks, GPG/SSH Signing, Notes & Replace |
+| [plan-20261205-commit-signing-notes.md](plan-20261205-commit-signing-notes.md) | `CSN` | **14** | 11 | 14 | 0 | Commit, Hooks, GPG/SSH Signing, Notes & Replace |
 | [plan-20261205-sequencer-am-apply.md](plan-20261205-sequencer-am-apply.md) | `SAA` | **10** | **10** | 9 | 1 | Cherry-Pick, Revert, Rebase, Am & Apply（**10/10 已全清**） |
-| [plan-20261205-grep-archive-worktree-reset-clean.md](plan-20261205-grep-archive-worktree-reset-clean.md) | `GAW` | **15** | 9 | 14 | 1 | Grep, Archive, Worktree, Reset, Clean, Rm, Mv & Submodule |
-| [plan-20261205-plumbing-misc.md](plan-20261205-plumbing-misc.md) | `PLM` | **13** | 6 | 12 | 1 | Plumbing (cat-file, rev-list, rev-parse, update-index, ls-files, read-tree, repack, check-ignore, fsck, var) |
-| [plan-20261205-bench-arch-tracking.md](plan-20261205-bench-arch-tracking.md) | `BAT` | **3** | 0 | 0 | 0 | Memory Benchmark Harness, FUSE Worktree Analysis & Meta Tracking Closeout |
-| **合计** | | **203** | **113** | **189** | **10** | 其余：`benchmark_or_analysis`=3, `tracking_closeout`=1 |
+| [plan-20261205-grep-archive-worktree-reset-clean.md](plan-20261205-grep-archive-worktree-reset-clean.md) | `GAW` | **15** | 10 | 14 | 1 | Grep, Archive, Worktree, Reset, Clean, Rm, Mv & Submodule |
+| [plan-20261205-plumbing-misc.md](plan-20261205-plumbing-misc.md) | `PLM` | **13** | 10 | 12 | 1 | Plumbing (cat-file, rev-list, rev-parse, update-index, ls-files, read-tree, repack, check-ignore, fsck, var) |
+| [plan-20261205-bench-arch-tracking.md](plan-20261205-bench-arch-tracking.md) | `BAT` | **3** | **3** | 0 | 0 | Memory Benchmark Harness, FUSE Worktree Analysis & Meta Tracking Closeout（**3/3 已全清**） |
+| **合计** | | **203** | **149** | **189** | **10** | 其余：`benchmark_or_analysis`=3, `tracking_closeout`=1 |
 
 ## 执行与关单门禁
 

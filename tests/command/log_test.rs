@@ -13675,3 +13675,117 @@ fn log_line_range_plus_count_eof_and_full_diff_guard_tc1737_tc1792() {
     let prev_str = String::from_utf8_lossy(&prev_ok.stdout);
     assert!(prev_str.contains("c2") && prev_str.contains("c1"));
 }
+
+/// DFP-28 (#913): `libra log -p` honors per-driver `diff.<driver>.xfuncname`
+/// and `diff.<driver>.funcname` (including `-c` overrides) while keeping the
+/// default `utils::funcname` heuristic when no custom driver matches.
+#[test]
+fn dfp28_log_patch_custom_driver_xfuncname_and_funcname() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let repo = work.path();
+    assert_cli_success(&run_libra_command(&["init", "."], repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Log Func"], repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "log@example.com"], repo),
+        "user.email",
+    );
+
+    std::fs::write(repo.join(".gitattributes"), "*.custom diff=mycustom\n")
+        .expect("write .gitattributes");
+    std::fs::write(
+        repo.join("demo.custom"),
+        "top_default\n  == BLOCK One ==\nl1\nl2\nl3\nl4\nl5\n",
+    )
+    .expect("write base demo.custom");
+    std::fs::write(repo.join("plain.txt"), "Header\n 1\n 2\n 3\n 4\n 5\n")
+        .expect("write base plain.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes", "demo.custom", "plain.txt"], repo),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], repo),
+        "commit base",
+    );
+
+    std::fs::write(
+        repo.join("demo.custom"),
+        "top_default\n  == BLOCK One ==\nl1\nl2\nl3\nl4\nl5_mod\n",
+    )
+    .expect("edit demo.custom");
+    std::fs::write(repo.join("plain.txt"), "Header\n 1\n 2\n 3\n 4\n 5_mod\n")
+        .expect("edit plain.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "demo.custom", "plain.txt"], repo),
+        "add edit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "edit", "--no-verify"], repo),
+        "commit edit",
+    );
+
+    // 1. Persisted `diff.mycustom.xfuncname`.
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "diff.mycustom.xfuncname", "^  == .* ==$"],
+            repo,
+        ),
+        "set xfuncname",
+    );
+    let log_x = run_libra_command(&["log", "-p", "-1"], repo);
+    assert_cli_success(&log_x, "log -p -1 with xfuncname");
+    let log_x_str = String::from_utf8_lossy(&log_x.stdout);
+    assert!(
+        log_x_str.contains("@@   == BLOCK One ==\n"),
+        "log -p must emit custom xfuncname header:\n{log_x_str}"
+    );
+    assert!(
+        log_x_str.contains("@@ Header\n"),
+        "log -p must keep default funcname for plain.txt:\n{log_x_str}"
+    );
+
+    // 2. Fallback to `diff.mycustom.funcname`.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "diff.mycustom.xfuncname"], repo),
+        "unset xfuncname",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "diff.mycustom.funcname", "^  == .* ==$"],
+            repo,
+        ),
+        "set funcname",
+    );
+    let log_f = run_libra_command(&["log", "-p", "-1"], repo);
+    assert_cli_success(&log_f, "log -p -1 with funcname");
+    assert!(
+        String::from_utf8_lossy(&log_f.stdout).contains("@@   == BLOCK One ==\n"),
+        "log -p must honor funcname fallback:\n{}",
+        String::from_utf8_lossy(&log_f.stdout)
+    );
+
+    // 3. `-c diff.mycustom.xfuncname=...` override.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "diff.mycustom.funcname"], repo),
+        "unset funcname",
+    );
+    let log_cli = run_libra_command(
+        &[
+            "-c",
+            "diff.mycustom.xfuncname=^  == .* ==$",
+            "log",
+            "-p",
+            "-1",
+        ],
+        repo,
+    );
+    assert_cli_success(&log_cli, "log -p -1 with -c xfuncname");
+    assert!(
+        String::from_utf8_lossy(&log_cli.stdout).contains("@@   == BLOCK One ==\n"),
+        "log -p must honor -c xfuncname:\n{}",
+        String::from_utf8_lossy(&log_cli.stdout)
+    );
+}

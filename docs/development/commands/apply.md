@@ -73,3 +73,4 @@ apply rebuilds full-index binary patches without payload.
 - 2026-12-06（Wave AC `SAA-09`）：畸形文本与二进制补丁统一输出 Git 精确的 `error: corrupt patch at <file>:<line>`（含 `<stdin>:<line>` 与 `--stat`/`--numstat`/`--summary`），并为 `--summary` 补齐带 Git 前缀折叠的 `rename`/`copy` 摘要行。
 
 - 2026-12-06（Wave AD `SAA-01` / `#547`）：共享补丁预处理管线扩展至完整 `WhitespaceMode`（`nowarn`/`warn`/`fix`/`strip`/`error`/`error-all`），同时支撑 `am --whitespace`。
+- 2026-12-06（Wave AE `DFP-22` / `#856`）：暴露 `--whitespace=<mode>`（遵守 `apply.whitespace` / `core.whitespace`），支持跨路径非重命名 `--no-index` 补丁（`a/pre -> b/post`，`t4065#5`）。

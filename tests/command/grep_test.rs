@@ -10106,3 +10106,67 @@ fn gaw09_grep_l_excludes_intent_to_add_and_assume_unchanged() {
         "grep -L --cached must also exclude intent-to-add entries"
     );
 }
+
+/// LF-02 / PLM-06 AC4: shared nested-repository boundary walker regression test
+/// in `grep --untracked` covering valid nested `.git` dir, empty nested `.git`,
+/// nested `.git` gitfile, and nested `.libra` repo.
+#[test]
+fn plm06_lf02_grep_untracked_respects_nested_repository_boundaries() {
+    let root_dir = tempdir().expect("tempdir");
+    let repo = root_dir.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("tracked.txt"), "top_needle\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], &repo),
+        "add tracked",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &repo),
+        "commit base",
+    );
+    fs::write(repo.join("untracked_top.txt"), "top_needle\n").unwrap();
+
+    // 1. Valid nested `.git` directory repo.
+    fs::create_dir_all(repo.join("nested_git/.git/objects")).unwrap();
+    fs::create_dir_all(repo.join("nested_git/.git/refs")).unwrap();
+    fs::write(repo.join("nested_git/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(repo.join("nested_git/secret.txt"), "top_needle\n").unwrap();
+
+    // 2. Empty nested `.git` repo.
+    fs::create_dir_all(repo.join("empty_git/.git/objects")).unwrap();
+    fs::create_dir_all(repo.join("empty_git/.git/refs")).unwrap();
+    fs::write(repo.join("empty_git/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    // 3. Nested `.git` gitfile.
+    let ext_gitdir = root_dir.path().join("ext_gitdir");
+    fs::create_dir_all(ext_gitdir.join("objects")).unwrap();
+    fs::create_dir_all(ext_gitdir.join("refs")).unwrap();
+    fs::write(ext_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(repo.join("nested_gitfile")).unwrap();
+    fs::write(
+        repo.join("nested_gitfile/.git"),
+        format!("gitdir: {}\n", ext_gitdir.display()),
+    )
+    .unwrap();
+    fs::write(repo.join("nested_gitfile/secret.txt"), "top_needle\n").unwrap();
+
+    // 4. Nested `.libra` repo.
+    let nested_libra = repo.join("nested_libra");
+    fs::create_dir_all(&nested_libra).unwrap();
+    super::init_repo_via_cli(&nested_libra);
+    fs::write(nested_libra.join("secret.txt"), "top_needle\n").unwrap();
+
+    let out = run_libra_command(&["grep", "--untracked", "top_needle"], &repo);
+    assert_cli_success(&out, "grep --untracked top_needle");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        vec!["tracked.txt:top_needle", "untracked_top.txt:top_needle",],
+        "grep --untracked must not descend into nested .git/.libra repositories: {text}"
+    );
+}

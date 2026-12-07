@@ -1392,7 +1392,10 @@ fn archive_directory_virtual_file_list_and_unsupported() {
         run_libra_command(&["archive", "--add-virtual-file=../escape:bad", "HEAD"], p);
     assert!(!unsafe_path.status.success(), "path traversal must fail");
 
-    let remote = run_libra_command(&["archive", "--remote=origin", "HEAD"], p);
+    let remote = run_libra_command(
+        &["archive", "--remote=https://example.com/repo.git", "HEAD"],
+        p,
+    );
     assert_eq!(remote.status.code(), Some(128));
     let (_, report) = parse_cli_error_stderr(&remote.stderr);
     assert_eq!(report.error_code, "LBR-UNSUPPORTED-001");
@@ -1585,6 +1588,19 @@ fn inspect_zip_entries(data: &[u8]) -> Vec<DetailedZipEntry> {
             unix_mode,
             last_modified,
         });
+    }
+    entries
+}
+
+fn parse_zip_entries(data: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).expect("valid ZIP archive");
+    let mut entries = Vec::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).expect("read ZIP entry");
+        let name = file.name().to_string();
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).expect("read ZIP entry data");
+        entries.push((name, content));
     }
     entries
 }
@@ -4005,14 +4021,24 @@ fn ar10_remote_explicit_tar() {
 #[test]
 fn ar10_nonlocal_remote_rejected() {
     let repo = create_archive_test_repo();
-    for remote in ["origin", "../other", "https://example.com/repo.git"] {
+    // HTTP(S) does not support upload-archive in Git either -> Unsupported (128).
+    let http = run_libra_command(
+        &["archive", "--remote=https://example.com/repo.git", "HEAD"],
+        repo.path(),
+    );
+    assert_eq!(http.status.code(), Some(128));
+    let (_, report) = parse_cli_error_stderr(&http.stderr);
+    assert_eq!(report.error_code, "LBR-UNSUPPORTED-001");
+
+    // Missing/unconfigured local remotes fail closed with exit 128 (`LBR-CLI-003`).
+    for remote in ["origin", "../other"] {
         let out = run_libra_command(
             &["archive", &format!("--remote={remote}"), "HEAD"],
             repo.path(),
         );
         assert_eq!(out.status.code(), Some(128));
         let (_, report) = parse_cli_error_stderr(&out.stderr);
-        assert_eq!(report.error_code, "LBR-UNSUPPORTED-001");
+        assert_eq!(report.error_code, "LBR-CLI-003");
     }
 }
 
@@ -4639,7 +4665,10 @@ fn ar19_global_config_schema_receipt_unchanged() {
     assert_cli_success(&out, "archive --list isolated global");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("localonly\n"));
-    assert!(!stdout.contains("globalonly\n"));
+    assert!(
+        stdout.contains("globalonly\n"),
+        "GAW-03 DEFER-AR-14: archive --list must cascade global tar.* filters read-only; stdout={stdout:?}"
+    );
 
     let (receipts_after, _) = IsolatedConfigScopesFixture::snapshot_scope(
         &fixture.global_dir,
@@ -4677,7 +4706,10 @@ fn ar19_system_config_schema_receipt_unchanged() {
     let out = fixture.run(&["archive", "--list"]);
     assert_cli_success(&out, "archive --list isolated system");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("systemonly\n"));
+    assert!(
+        stdout.contains("systemonly\n"),
+        "GAW-03 DEFER-AR-14: archive --list must cascade system tar.* filters read-only; stdout={stdout:?}"
+    );
 
     let (receipts_after, _) = IsolatedConfigScopesFixture::snapshot_scope(
         &fixture.system_dir,
@@ -5110,4 +5142,443 @@ fn archive_mtime_overflow_relative_date_returns_usage_error_without_panicking() 
         let (_, report) = parse_cli_error_stderr(&out.stderr);
         assert_eq!(report.error_code, "LBR-CLI-002");
     }
+}
+
+// ── GAW-03 / PLM-01 AC3: Full archive parity tests ───────────────────────────
+
+#[test]
+fn gaw03_tc0146_bare_repo_attr_pathspec_with_info_and_tree_attributes() {
+    let root = tempdir().expect("tempdir");
+    let work = root.path().join("work");
+    let bare = root.path().join("bare.git");
+    let outside = root.path().join("outside");
+    fs::create_dir_all(&work).expect("mkdir work");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+
+    assert_cli_success(&run_libra_command(&["init"], &work), "init work");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test"], &work),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], &work),
+        "user.email",
+    );
+    fs::create_dir_all(work.join("a")).expect("mkdir a");
+    fs::create_dir_all(work.join("b")).expect("mkdir b");
+    fs::write(work.join("a/a"), "alpha\n").expect("write a/a");
+    fs::write(work.join("a/b"), "beta\n").expect("write a/b");
+    fs::write(work.join("b/b"), "gamma\n").expect("write b/b");
+    fs::write(
+        work.join(".gitattributes"),
+        "b/b role=keep -skip\na/b skip\n",
+    )
+    .expect("write .gitattributes");
+    assert_cli_success(&run_libra_command(&["add", "."], &work), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &work),
+        "commit",
+    );
+
+    // Clone into a bare Libra repository (no working tree!).
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                work.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "clone --bare",
+    );
+    fs::create_dir_all(bare.join("info")).expect("mkdir bare/info");
+    fs::write(bare.join("info/attributes"), "a files_named_a\n").expect("write info/attributes");
+
+    // TC-0146: run `--git-dir=bare.git archive -v HEAD ':(attr:files_named_a)'`
+    // from an unrelated directory outside the bare repo.
+    let out = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "archive",
+            "-v",
+            "HEAD",
+            ":(attr:files_named_a)",
+        ],
+        &outside,
+    );
+    assert_cli_success(&out, "bare repo :(attr:files_named_a)");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "a/\na/a\n",
+        "TC-0146 stderr must list a/ and a/a"
+    );
+    let entries = parse_tar_entries_detailed(&out.stdout);
+    let paths: Vec<String> = entries
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.path_bytes).into_owned())
+        .collect();
+    assert!(paths.iter().any(|p| p == "a/a"), "missing a/a: {paths:?}");
+    assert!(
+        !paths.iter().any(|p| p == "a/b" || p == "b/b"),
+        "must exclude non-matching files: {paths:?}"
+    );
+
+    // Also verify `attr=val`, `-attr`, and `!attr` against committed tree `.gitattributes`.
+    let val_out = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "archive",
+            "-v",
+            "HEAD",
+            ":(attr:role=keep -skip !files_named_a)",
+        ],
+        &outside,
+    );
+    assert_cli_success(&val_out, "bare repo :(attr:role=keep -skip !files_named_a)");
+    assert_eq!(String::from_utf8_lossy(&val_out.stderr), "b/\nb/b\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn gaw03_tc0151_tc0152_cascaded_tar_filters_and_custom_command_execution() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = IsolatedConfigScopesFixture::new();
+    // Commit a file in fixture.repo_dir so HEAD exists.
+    assert_cli_success(
+        &fixture.run(&["config", "user.name", "FilterTester"]),
+        "user.name",
+    );
+    assert_cli_success(
+        &fixture.run(&["config", "user.email", "filter@example.com"]),
+        "user.email",
+    );
+    fs::write(fixture.repo_dir.join("hello.txt"), "hello custom filter\n").expect("write hello");
+    assert_cli_success(&fixture.run(&["add", "hello.txt"]), "add");
+    assert_cli_success(
+        &fixture.run(&["commit", "-m", "initial", "--no-verify"]),
+        "commit",
+    );
+
+    // Create a deterministic custom filter script that prepends `CUSTOM(<args>):` to tar stdin.
+    let filter_script = fixture._root.path().join("custom-filter.sh");
+    fs::write(
+        &filter_script,
+        "#!/bin/sh\nprintf 'CUSTOM(%s):' \"$*\"\ncat\n",
+    )
+    .expect("write filter script");
+    fs::set_permissions(&filter_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    // Configure global filter (remote-enabled) and local filter (not remote-enabled).
+    assert_cli_success(
+        &fixture.run(&[
+            "config",
+            "--global",
+            "tar.mywrap.command",
+            filter_script.to_str().unwrap(),
+        ]),
+        "set global tar.mywrap.command",
+    );
+    assert_cli_success(
+        &fixture.run(&["config", "--global", "tar.mywrap.remote", "true"]),
+        "set global tar.mywrap.remote=true",
+    );
+    assert_cli_success(
+        &fixture.run(&[
+            "config",
+            "tar.localwrap.command",
+            filter_script.to_str().unwrap(),
+        ]),
+        "set local tar.localwrap.command",
+    );
+
+    // 1. `--list` shows system, global, and local filters; `--remote=. --list` shows only remote=true.
+    let local_list = fixture.run(&["archive", "--list"]);
+    assert_cli_success(&local_list, "local --list");
+    let local_lines: Vec<&str> = std::str::from_utf8(&local_list.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert!(local_lines.contains(&"systemonly"));
+    assert!(local_lines.contains(&"globalonly"));
+    assert!(local_lines.contains(&"mywrap"));
+    assert!(local_lines.contains(&"localwrap"));
+
+    let remote_list = fixture.run(&["archive", "--remote=.", "--list"]);
+    assert_cli_success(&remote_list, "remote --list");
+    let remote_lines: Vec<&str> = std::str::from_utf8(&remote_list.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert!(remote_lines.contains(&"mywrap"));
+    assert!(!remote_lines.contains(&"localwrap"));
+
+    // 2. Execute `--format=mywrap -5` and verify prefix + valid tar payload after prefix.
+    let wrapped = fixture.run(&["archive", "--format=mywrap", "-5", "HEAD"]);
+    assert_cli_success(&wrapped, "custom filter --format=mywrap -5");
+    assert!(
+        wrapped.stdout.starts_with(b"CUSTOM(-5):"),
+        "expected CUSTOM(-5): prefix, got {:?}",
+        &wrapped.stdout[..wrapped.stdout.len().min(32)]
+    );
+    let inner_tar = &wrapped.stdout[b"CUSTOM(-5):".len()..];
+    let entries = parse_tar_entries_detailed(inner_tar);
+    assert!(entries.iter().any(|e| e.path_bytes == b"hello.txt"));
+
+    // 3. Auto-detect custom filter from `-o out.localwrap`.
+    let out_file = fixture.repo_dir.join("out.localwrap");
+    let auto_out = fixture.run(&["archive", "-o", out_file.to_str().unwrap(), "HEAD"]);
+    assert_cli_success(&auto_out, "-o out.localwrap");
+    let file_bytes = fs::read(&out_file).expect("read out.localwrap");
+    assert!(file_bytes.starts_with(b"CUSTOM():"));
+
+    // 4. Remote execution succeeds for `remote=true` filter and fails closed for non-remote filter.
+    let remote_ok = fixture.run(&["archive", "--remote=.", "--format=mywrap", "HEAD"]);
+    assert_cli_success(&remote_ok, "--remote=. --format=mywrap");
+    assert!(remote_ok.stdout.starts_with(b"CUSTOM():"));
+
+    let remote_denied = fixture.run(&["archive", "--remote=.", "--format=localwrap", "HEAD"]);
+    assert_eq!(
+        remote_denied.status.code(),
+        Some(128),
+        "non-remote custom filter must fail under --remote"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gaw03_non_dot_remote_local_named_remote_and_exec_pkt_line() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir().expect("tempdir");
+    let upstream = root.path().join("upstream");
+    let client = root.path().join("client");
+    fs::create_dir_all(&upstream).expect("mkdir upstream");
+    fs::create_dir_all(&client).expect("mkdir client");
+
+    assert_cli_success(&run_libra_command(&["init"], &upstream), "init upstream");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Up"], &upstream),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "up@example.com"], &upstream),
+        "user.email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "tar.upfmt.command", "cat"], &upstream),
+        "set upstream tar.upfmt.command",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "tar.upfmt.remote", "true"], &upstream),
+        "set upstream tar.upfmt.remote",
+    );
+    fs::write(upstream.join("remote_file.txt"), "from upstream\n").expect("write remote_file");
+    assert_cli_success(&run_libra_command(&["add", "."], &upstream), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "up commit", "--no-verify"], &upstream),
+        "commit",
+    );
+
+    assert_cli_success(&run_libra_command(&["init"], &client), "init client");
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", upstream.to_str().unwrap()],
+            &client,
+        ),
+        "remote add origin",
+    );
+
+    // 1. `--remote=<local-path> --list` projects upstream's remote-enabled filters.
+    let list_out = run_libra_command(
+        &[
+            "archive",
+            &format!("--remote={}", upstream.display()),
+            "--list",
+        ],
+        &client,
+    );
+    assert_cli_success(&list_out, "--remote=<path> --list");
+    let list_str = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        list_str.contains("upfmt\n"),
+        "expected upstream remote filter in --list: {list_str}"
+    );
+
+    // 2. `--remote=origin -o from-origin.zip HEAD` resolves named remote + infers zip format.
+    let zip_out = client.join("from-origin.zip");
+    let named = run_libra_command(
+        &[
+            "archive",
+            "--remote=origin",
+            "-o",
+            zip_out.to_str().unwrap(),
+            "HEAD",
+        ],
+        &client,
+    );
+    assert_cli_success(&named, "--remote=origin -o from-origin.zip HEAD");
+    let zip_entries = parse_zip_entries(&fs::read(&zip_out).expect("read zip"));
+    assert!(
+        zip_entries
+            .iter()
+            .any(|(name, body)| name == "remote_file.txt" && body == b"from upstream\n"),
+        "expected remote_file.txt in zip: {zip_entries:?}"
+    );
+
+    // 3. `--remote=<repo> --exec=<script>` speaks full Git upload-archive pkt-line protocol.
+    let fake_exec = root.path().join("fake-upload-archive.sh");
+    let spy_log = root.path().join("exec-args.log");
+    fs::write(
+        &fake_exec,
+        format!(
+            "#!/bin/sh\n\
+             echo \"DIR=$1\" > \"{}\"\n\
+             cat >> \"{}\"\n\
+             printf '0008ACK\\n0000'\n\
+             printf '0011\\002remote note\\n'\n\
+             printf '000e\\001PKT_BODY!'\n\
+             printf '0000'\n",
+            spy_log.display(),
+            spy_log.display()
+        ),
+    )
+    .expect("write fake upload-archive");
+    fs::set_permissions(&fake_exec, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let exec_out = run_libra_command(
+        &[
+            "archive",
+            &format!("--remote={}", upstream.display()),
+            &format!("--exec={}", fake_exec.display()),
+            "--format=tar",
+            "HEAD",
+        ],
+        &client,
+    );
+    assert_cli_success(&exec_out, "--remote + --exec pkt-line");
+    assert_eq!(exec_out.stdout, b"PKT_BODY!");
+    assert!(
+        String::from_utf8_lossy(&exec_out.stderr).contains("remote note"),
+        "sideband-2 stderr must be forwarded"
+    );
+    let logged = fs::read_to_string(&spy_log).expect("read spy log");
+    assert!(logged.contains("argument --format=tar\n"));
+    assert!(logged.contains("argument HEAD\n"));
+}
+
+#[test]
+fn gaw03_export_subst_and_pax_extended_headers() {
+    let repo = create_archive_test_repo();
+    let p = repo.path();
+
+    let long_dir = format!("{}/{}", "d".repeat(55), "e".repeat(55));
+    fs::create_dir_all(p.join(&long_dir)).expect("mkdir long_dir");
+    fs::write(p.join(&long_dir).join("deep.txt"), "deep pax file\n").expect("write deep.txt");
+    fs::write(
+        p.join("version.txt"),
+        "commit=$Format:%H$ short=$Format:%h$ subject=$Format:%s$\n",
+    )
+    .expect("write version.txt");
+    fs::write(p.join(".gitattributes"), "version.txt export-subst\n")
+        .expect("write .gitattributes");
+    #[cfg(unix)]
+    {
+        let long_target = "t".repeat(120);
+        std::os::unix::fs::symlink(&long_target, p.join("longlink")).expect("create long symlink");
+    }
+
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "subst and pax", "--no-verify"], p),
+        "commit",
+    );
+    let head_oid = rev_parse(p, "HEAD");
+    let tree_oid = rev_parse(p, "HEAD^{tree}");
+
+    // 1. Commit archive expands `$Format:...$` and emits POSIX PAX `'x'` headers.
+    let commit_tar = run_libra_command(&["archive", "--format=tar", "HEAD"], p);
+    assert_cli_success(&commit_tar, "archive HEAD");
+    let raw_headers = parse_raw_tar_headers(&commit_tar.stdout);
+    assert!(
+        raw_headers.iter().any(|h| h.typeflag == b'g'),
+        "commit archive must include pax_global_header"
+    );
+    assert!(
+        raw_headers.iter().any(|h| h.typeflag == b'x'),
+        "long path / long link must emit POSIX PAX extended header ('x')"
+    );
+    let entries = parse_tar_entries_detailed(&commit_tar.stdout);
+    let ver = entries
+        .iter()
+        .find(|e| e.path_bytes == b"version.txt")
+        .expect("version.txt in tar");
+    assert_eq!(
+        String::from_utf8_lossy(&ver.content),
+        format!(
+            "commit={head_oid} short={} subject=subst and pax\n",
+            &head_oid[..7]
+        )
+    );
+    let expected_deep = format!("{long_dir}/deep.txt");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.path_bytes == expected_deep.as_bytes() && e.content == b"deep pax file\n"),
+        "long path must round-trip cleanly via PAX 'path'"
+    );
+
+    // 2. Bare tree OID archive leaves `$Format:...$` untouched (no commit origin).
+    let tree_tar = run_libra_command(&["archive", "--format=tar", &tree_oid], p);
+    assert_cli_success(&tree_tar, "archive tree oid");
+    let tree_entries = parse_tar_entries_detailed(&tree_tar.stdout);
+    let tree_ver = tree_entries
+        .iter()
+        .find(|e| e.path_bytes == b"version.txt")
+        .expect("version.txt in tree tar");
+    assert_eq!(
+        String::from_utf8_lossy(&tree_ver.content),
+        "commit=$Format:%H$ short=$Format:%h$ subject=$Format:%s$\n"
+    );
+}
+
+#[test]
+fn gaw03_tc0129_repack_ad_followed_by_archive_zip() {
+    let repo = create_archive_test_repo();
+    let p = repo.path();
+    let big_payload = "0123456789abcdef".repeat(256); // 4 KiB > 1 KiB threshold
+    fs::write(p.join("big.bin"), &big_payload).expect("write big.bin");
+    assert_cli_success(&run_libra_command(&["add", "big.bin"], p), "add big.bin");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add big file", "--no-verify"], p),
+        "commit big.bin",
+    );
+
+    assert_cli_success(&run_libra_command(&["repack", "-A", "-d"], p), "repack -Ad");
+
+    let zip_path = p.join("tc0129.zip");
+    let out = run_libra_command(
+        &[
+            "-c",
+            "core.bigFileThreshold=1k",
+            "archive",
+            "--format=zip",
+            "-o",
+            zip_path.to_str().unwrap(),
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&out, "TC-0129 repack -Ad + archive --format=zip");
+    let entries = parse_zip_entries(&fs::read(&zip_path).expect("read tc0129.zip"));
+    assert!(
+        entries
+            .iter()
+            .any(|(name, body)| name == "big.bin" && body == big_payload.as_bytes()),
+        "TC-0129 zip must preserve big.bin after repack -Ad"
+    );
 }

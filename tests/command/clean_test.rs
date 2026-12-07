@@ -2102,3 +2102,88 @@ fn clean_fd_nested_file_pathspec_removes_only_matching_entries() {
     assert_cli_success(&rm_dir, "clean -fd dir");
     assert!(!root.join("dir").exists(), "whole dir must be removed");
 }
+
+/// LF-02 / PLM-06 AC4: shared nested-repository boundary walker regression test
+/// in `clean` covering valid nested `.git` dir, empty nested `.git`, nested `.git`
+/// gitfile, and nested `.libra` repo.
+#[test]
+fn plm06_lf02_clean_respects_nested_repository_boundaries() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+    fs::write(root.join("tracked.txt"), "base\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], root),
+        "add tracked",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    // 1. Valid nested `.git` directory repo.
+    fs::create_dir_all(root.join("nested_git/.git/objects")).unwrap();
+    fs::create_dir_all(root.join("nested_git/.git/refs")).unwrap();
+    fs::write(root.join("nested_git/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(root.join("nested_git/inner.txt"), "nested git\n").unwrap();
+
+    // 2. Empty nested `.git` directory (minimal valid gitdir with HEAD+objects+refs).
+    fs::create_dir_all(root.join("empty_git/.git/objects")).unwrap();
+    fs::create_dir_all(root.join("empty_git/.git/refs")).unwrap();
+    fs::write(root.join("empty_git/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    // 3. Nested `.git` gitfile pointing to an external gitdir.
+    let ext_gitdir = tempdir().expect("external gitdir");
+    fs::create_dir_all(ext_gitdir.path().join("objects")).unwrap();
+    fs::create_dir_all(ext_gitdir.path().join("refs")).unwrap();
+    fs::write(ext_gitdir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(root.join("nested_gitfile")).unwrap();
+    fs::write(
+        root.join("nested_gitfile/.git"),
+        format!("gitdir: {}\n", ext_gitdir.path().display()),
+    )
+    .unwrap();
+    fs::write(root.join("nested_gitfile/inner.txt"), "gitfile inner\n").unwrap();
+
+    // 4. Nested `.libra` repository.
+    let nested_libra = root.join("nested_libra");
+    fs::create_dir_all(&nested_libra).unwrap();
+    init_repo_via_cli(&nested_libra);
+    fs::write(nested_libra.join("inner.txt"), "libra inner\n").unwrap();
+
+    // 5. Regular untracked file & dir (must be removed by single `-fd`).
+    fs::write(root.join("loose.tmp"), "remove me\n").unwrap();
+    fs::create_dir_all(root.join("plain_dir")).unwrap();
+    fs::write(root.join("plain_dir/junk.txt"), "junk\n").unwrap();
+
+    // Single `-fd` removes plain untracked files/dirs while preserving ALL 4 nested repos!
+    let single = run_libra_command(&["clean", "-fd"], root);
+    assert_cli_success(&single, "clean -fd");
+    assert!(!root.join("loose.tmp").exists());
+    assert!(!root.join("plain_dir").exists());
+    assert!(
+        root.join("nested_git/inner.txt").is_file(),
+        "nested .git must survive single -fd"
+    );
+    assert!(
+        root.join("empty_git/.git/HEAD").is_file(),
+        "empty nested .git must survive single -fd"
+    );
+    assert!(
+        root.join("nested_gitfile/inner.txt").is_file(),
+        "nested .git gitfile must survive single -fd"
+    );
+    assert!(
+        root.join("nested_libra/inner.txt").is_file(),
+        "nested .libra must survive single -fd"
+    );
+
+    // Double `-ffd` removes the nested repositories too.
+    let double = run_libra_command(&["clean", "-ffd"], root);
+    assert_cli_success(&double, "clean -ffd");
+    assert!(!root.join("nested_git").exists());
+    assert!(!root.join("empty_git").exists());
+    assert!(!root.join("nested_gitfile").exists());
+    assert!(!root.join("nested_libra").exists());
+}

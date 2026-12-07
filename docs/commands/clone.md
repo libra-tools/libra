@@ -1045,3 +1045,7 @@ existing command hints and structured error fields retain their behavior.
 - **`--single-branch [--branch] --mirror` (`CFP-12`)**: `--single-branch` combined with `--mirror` (with or without `-b`/`--branch`) restricts the mirrored ref set to the selected branch.
 - **`clone -c remote.<name>.fetch=<refspec>` (`CFP-15`)**: configured fetch refspecs passed via `-c` apply to the initial clone fetch and persist to the cloned repository config.
 - **Detached-HEAD `--single-branch` & empty `remote.<name>.fetch` (`CFP-16`)**: cloning a detached-HEAD source with `--single-branch` no longer synthesizes `_detached/*` refs, and an empty `remote.<name>.fetch` fetches `HEAD` only.
+## Wave AE Notes (`CFP-10`, `CFP-11`)
+
+- Supports general repeated `--filter` combinations (`--filter=combine:...`), emits the Git-compatible `GIT_TRACE` `pack-objects --filter=combine` trace line, and negotiates `--filter` capabilities over network transports (`CFP-10`).
+- Aligns `sparse:oid=` error wording (for example `'main:no-such-name'`) and validates sparse filters consistently across Git, Libra, and network remotes (`CFP-11`).

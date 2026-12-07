@@ -1225,3 +1225,10 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
 
 - Post-commit summary output excludes rewrite summary lines, matching Git (`t7524`; `DFP-04`).
 - When concluding a conflicted [`libra revert`](revert.md) via `libra commit -a` (without `-m`/`-F`), `commit` uses the seeded `MERGE_MSG` default revert message (`SAA-05`).
+## Wave AE Notes (`CSN-05`, `CSN-07`, `CSN-08`, `CSN-11`, `CSN-12`)
+
+- Aligns untouched-template detection with Git's `rest_is_empty` semantics so a template plus only a `Signed-off-by:` trailer is rejected as an empty/untouched commit message (`TC-0993`; `CSN-05`).
+- `--date` accepts raw `@<unix> <+HHMM>` timestamps (`TC-2288`) and remaining Git approxidate forms (`CSN-07`).
+- Supports `--dry-run -p` and interactive preview modes (`TC-0917`; `CSN-08`).
+- Rejects empty-body `amend!` fixup commits unless `--allow-empty-message` is explicitly passed (`TC-0966`, `TC-0967`; `CSN-11`).
+- Runs the `prepare-commit-msg` hook properly with `-t`/`--template` and preserves unchanged-editor checks under default cleanup (`TC-1001`; `CSN-12`).

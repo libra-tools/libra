@@ -231,3 +231,6 @@ Symmetric-difference `A...B` (an omitted side resolves as `HEAD`) prints `<B_oid
 
 - `--show-ref-format` (alias of `--show-ref-storage-format`) reports the active dual-backend storage format (`sqlite` or `redb`).
 - Adds ref-selection pseudo-options `--all`, `--branches[=<pattern>]`, `--tags[=<pattern>]`, `--remotes[=<pattern>]`, `--glob=<pattern>`, `--exclude=<glob>`, `--exclude-hidden=<section>`, and `--not` (toggling `^` negation for subsequent revision outputs).
+## Wave AE Notes (`PLM-04`)
+
+- Supports repeatable `--short[=<n>]` (last-wins) honoring `core.abbrev`, raw OID handling under `--abbrev-ref`, and `--sq` shell-quoted output formatting.

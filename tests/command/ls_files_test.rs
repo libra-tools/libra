@@ -5503,3 +5503,201 @@ fn plm05_ls_files_v_lowercase_assume_valid_tags() {
     assert_cli_success(&vd_out, "ls-files -v -d on deleted assume-unchanged");
     assert_eq!(stdout_lines(&vd_out), vec!["r au.txt"]);
 }
+
+#[test]
+fn plm06_recurse_submodules_incompatibility_diagnostics_and_traversal() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // AC1: `--recurse-submodules --error-unmatch` exits 128 with exact Git diagnostic.
+    let err_unmatch = run_libra_command(
+        &["ls-files", "--recurse-submodules", "--error-unmatch"],
+        root,
+    );
+    assert_eq!(err_unmatch.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&err_unmatch.stderr);
+    assert!(
+        stderr.contains("--recurse-submodules does not support --error-unmatch"),
+        "unexpected stderr: {stderr}"
+    );
+
+    // AC1 / TC-3394: `--recurse-submodules` with `--with-tree`, `--others`, `--deleted`,
+    // `--modified`, `--unmerged`, or `--ignored` exits 128 with unsupported-mode diagnostic.
+    for incompatible in [
+        vec!["ls-files", "--recurse-submodules", "--with-tree=HEAD"],
+        vec!["ls-files", "--recurse-submodules", "--others"],
+        vec!["ls-files", "--recurse-submodules", "--deleted"],
+        vec!["ls-files", "--recurse-submodules", "--modified"],
+        vec!["ls-files", "--recurse-submodules", "--unmerged"],
+        vec![
+            "ls-files",
+            "--recurse-submodules",
+            "-i",
+            "-c",
+            "--exclude-standard",
+        ],
+    ] {
+        let out = run_libra_command(&incompatible, root);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{incompatible:?} must exit 128, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unsupported mode"),
+            "{incompatible:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Standalone `--recurse-submodules`: unpopulated gitlink emits gitlink path,
+    // while populated `.libra` submodule recurses into `<sub/inner.txt>`.
+    let unpop_oid = "1234567890abcdef1234567890abcdef12345678";
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{unpop_oid},unpop"),
+            ],
+            root,
+        ),
+        "stage unpopulated gitlink",
+    );
+
+    let sub_dir = root.join("submod");
+    fs::create_dir_all(&sub_dir).unwrap();
+    init_repo_via_cli(&sub_dir);
+    configure_identity_via_cli(&sub_dir);
+    fs::write(sub_dir.join("inner.txt"), "hello submodule\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "inner.txt"], &sub_dir),
+        "add sub inner",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sub init", "--no-verify"], &sub_dir),
+        "commit sub",
+    );
+    let sub_head =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &sub_dir).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_head},submod"),
+            ],
+            root,
+        ),
+        "stage populated gitlink",
+    );
+
+    let rec = run_libra_command(&["ls-files", "--recurse-submodules"], root);
+    assert_cli_success(&rec, "ls-files --recurse-submodules");
+    let lines = stdout_lines(&rec);
+    assert!(
+        lines.contains(&"submod/inner.txt".to_string()),
+        "got {lines:?}"
+    );
+    assert!(lines.contains(&"unpop".to_string()), "got {lines:?}");
+    assert!(
+        !lines.contains(&"submod".to_string()),
+        "populated gitlink should expand: {lines:?}"
+    );
+}
+
+#[test]
+fn plm06_tc3345_deleted_wildcard_and_tc3405_error_unmatch_multi_pathspec() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    // TC-3345 (t3010-ls-files-killed-modified.sh#7):
+    // `ls-files --deleted -- "path?/file?"` returns `path2/file2` and `path3/file3`
+    // even when parent directories `path2/` and `path3/` have been deleted.
+    for (dir, file) in [
+        ("path1", "file1"),
+        ("path2", "file2"),
+        ("path3", "file3"),
+        ("path4", "other"),
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join(file), format!("{dir}/{file}\n")).unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], root), "add path*");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "seed paths", "--no-verify"], root),
+        "commit path*",
+    );
+    fs::remove_dir_all(root.join("path2")).unwrap();
+    fs::remove_dir_all(root.join("path3")).unwrap();
+    fs::remove_file(root.join("path4/other")).unwrap();
+
+    let deleted = run_libra_command(&["ls-files", "--deleted", "--", "path?/file?"], root);
+    assert_cli_success(&deleted, "TC-3345 ls-files --deleted -- path?/file?");
+    assert_eq!(stdout_lines(&deleted), vec!["path2/file2", "path3/file3"]);
+
+    // TC-3405 (t3020-ls-files-error-unmatch.sh#3):
+    // `update-index --add foo bar` & commit -> `ls-files --error-unmatch foo bar` exits 0.
+    fs::write(root.join("foo"), "foo\n").unwrap();
+    fs::write(root.join("bar"), "bar\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--add", "foo", "bar"], root),
+        "update-index --add foo bar",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add foo bar", "--no-verify"], root),
+        "commit foo bar",
+    );
+    let eu = run_libra_command(&["ls-files", "--error-unmatch", "foo", "bar"], root);
+    assert_cli_success(&eu, "TC-3405 ls-files --error-unmatch foo bar");
+    assert_eq!(stdout_lines(&eu), vec!["bar", "foo"]);
+    assert!(eu.stderr.is_empty(), "zero false-negative stderr expected");
+}
+
+#[test]
+fn plm06_format_objectsize_padded_and_objecttype() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("ten.txt"), "0123456789\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "ten.txt"], root), "add ten.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "ten", "--no-verify"], root),
+        "commit ten",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,1234567890abcdef1234567890abcdef12345678,sub",
+            ],
+            root,
+        ),
+        "stage gitlink sub",
+    );
+
+    let out = run_libra_command(
+        &[
+            "ls-files",
+            "--format=%(objecttype)|%(objectsize)|[%(objectsize:padded)]|%(path)",
+        ],
+        root,
+    );
+    assert_cli_success(&out, "ls-files --format objectsize/objecttype");
+    assert_eq!(
+        stdout_lines(&out),
+        vec!["commit|-|[      -]|sub", "blob|11|[     11]|ten.txt"]
+    );
+}

@@ -43,6 +43,12 @@ plumbing raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），�
 | `-s`, `--no-patch` | 抑制差异输出，并按命令行从左到右顺序清除之前所有 11 项格式标志（`--raw`、`--stat`、`--numstat`、`--shortstat`、`--summary`、`--compact-summary`、`--dirstat`、`--cumulative`、`--dirstat-by-file`、`--patch-with-raw`、`--patch-with-stat` 以及 `-p`/`--patch`）：`--<format> -s` 抑制输出，`--no-patch --<format>` 保留后置格式，`--<format> -s -p` 仅输出补丁（与 `diff-files -p` 一致）。 | `libra diff-files -s` |
 | `--exit-code` | 有差异时退出 1（默认 0）。 | `libra diff-files --exit-code` |
 | `--quiet` | 不打印任何输出，有差异时退出 1。 | `libra diff-files --quiet` |
+| `-z`, `--null` | 不对路径加引号并以 NUL 字节终止记录/字段（`DFP-02`）。 | `libra diff-files -z` |
+| `-U<n>`, `--unified=<n>` | 生成带 `<n>` 行上下文的补丁（`DFP-02`）。 | `libra diff-files -p -U5` |
+| `--check` | 检查空白错误并在发现问题时非零退出（`DFP-02`）。 | `libra diff-files --check` |
+| `-b`/`--ignore-space-change`、`-w`/`--ignore-all-space`、`--ignore-space-at-eol`、`--ignore-cr-at-eol`、`--ignore-blank-lines` | 空白忽略差异控制项（`DFP-02`）。 | `libra diff-files -p -w` |
+| `--no-ext-diff`、`--full-index`、`--binary`、`-R`/`--reverse`、`--diff-filter=<spec>`、`--output=<file>`、`--ws-error-highlight=<kind>` | 共享 diff 格式化、过滤、禁用外部驱动与文件输出控制（`DFP-02`）。 | `libra diff-files -p --diff-filter=M --output out.diff` |
+| `--indent-heuristic`, `--no-indent-heuristic` | 启用或关闭 diff hunk 缩进启发式（后出现优先，覆写 `diff.indentHeuristic`；`DFP-21`）。 | `libra diff-files -p --no-indent-heuristic` |
 | `[--] <path>...` | 将 diff 限定到路径（支持裸位置参数或 `--` 之后）。 | `libra diff-files -p src/` |
 | `--json` / `--machine` | 结构化 diff 输出。 | `libra --json diff-files` |
 

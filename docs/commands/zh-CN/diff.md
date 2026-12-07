@@ -496,3 +496,8 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 - `--color-moved` 支持 `blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved` 配置与 `MIN_ALNUM_COUNT=20` 回退语义，并在 `diff`/`log`/`show` 三处统一（`DFP-15`）。
 - `GIT_EXTERNAL_DIFF` 在工作树比较时直接传递实时工作树路径，完整处理类型变更并遵守 `--output`（`DFP-23`）。
 - 工作树 `diff` 遵守 `CE_VALID`（`update-index --assume-unchanged`）索引标记（`PLM-05`）。
+## Wave AE 补充说明（`DFP-02`、`DFP-28`、`GIC-11`）
+
+- 显式暴露 `-p` / `--patch` 选项（`DFP-02`）。
+- 在仅输出 `--stat` 的模式下跳过 `textconv` 过滤器调用（`t4030#18` / `TC-1173`；`GIC-11`）。
+- 支持按驱动读取 `diff.<driver>.xfuncname` 与 `diff.<driver>.funcname` 块头函数名匹配规则（`DFP-28`）。

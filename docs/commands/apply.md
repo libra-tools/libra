@@ -145,3 +145,7 @@ With `--3way`, a payloadless full-index binary patch whose target does not match
 ## Wave AD Notes (`SAA-01`)
 
 - The shared patch preprocessing pipeline supports Git's full `WhitespaceMode` set (`nowarn`, `warn`, `fix`, `strip`, `error`, and `error-all`), used directly by `apply` and `am --whitespace`.
+## Wave AE Notes (`DFP-22`)
+
+- Exposes `--whitespace=<mode>` (`nowarn`, `warn`, `fix`, `strip`, `error`, `error-all`), honoring `apply.whitespace` and `core.whitespace` configuration rules.
+- Supports applying non-rename cross-path `--no-index` patches (`a/pre` -> `b/post`, `t4065#5`).

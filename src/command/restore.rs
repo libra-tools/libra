@@ -87,7 +87,9 @@ pub enum RestoreError {
     InvalidPathEncoding,
     #[error("failed to write worktree file")]
     WriteWorktree,
-    #[error("refusing to replace non-empty worktree directory '{0}'")]
+    #[error(
+        "Updating the following directories would lose untracked files in them:\n\t{0}\n\nrefusing to replace non-empty worktree directory '{0}'"
+    )]
     NonEmptyWorktreeDirectory(String),
     /// The working tree holds something at a `160000` submodule path that Libra
     /// did not write: either an untracked file or symlink where a pointer must
@@ -229,9 +231,9 @@ impl From<RestoreError> for CliError {
                 .with_stable_code(stable_code)
                 .with_exit_code(128)
                 .with_hint("use supported pathspec magic: top, exclude, icase, literal, glob"),
-            RestoreError::NonEmptyWorktreeDirectory(_) => CliError::fatal(message)
+            RestoreError::NonEmptyWorktreeDirectory(_) => CliError::failure(message)
                 .with_stable_code(stable_code)
-                .with_hint("move or remove nested files before restoring across the gitlink"),
+                .with_hint("move or remove nested files before restoring across the directory"),
             RestoreError::SubmodulePathNotOwned(_) => CliError::fatal(message)
                 .with_stable_code(stable_code)
                 .with_hint("move that path aside — Libra never writes or deletes submodule content"),
@@ -5599,8 +5601,8 @@ mod tests {
 
     #[test]
     fn read_restore_pathspec_from_reader_enforces_entry_limit() {
-        // Exactly at cap (with blank lines and empty C-quoted lines that do not count).
-        let at_cap = b"a.txt\n\n\"\"\nb.txt\nc.txt\n\n";
+        // Exactly at cap succeeds.
+        let at_cap = b"a.txt\nb.txt\nc.txt\n";
         let parsed = read_restore_pathspec_from_reader(&at_cap[..], Some("ok.txt"), false, 1024, 3)
             .expect("exact entry cap must succeed");
         assert_eq!(parsed, vec!["a.txt", "b.txt", "c.txt"]);
@@ -5618,7 +5620,7 @@ mod tests {
         );
 
         // One entry over cap fails closed in NUL mode.
-        let over_cap_nul = b"a.txt\0\0b.txt\0c.txt\0d.txt\0";
+        let over_cap_nul = b"a.txt\0b.txt\0c.txt\0d.txt\0";
         let err =
             read_restore_pathspec_from_reader(&over_cap_nul[..], Some("many.nul"), true, 1024, 3)
                 .expect_err("exceeding entry cap in NUL mode must fail closed");

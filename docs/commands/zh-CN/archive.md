@@ -6,7 +6,7 @@
 
 ```bash
 libra archive [OPTIONS] [TREEISH] [PATH]...
-libra archive [--remote=.] --list
+libra archive [--remote=<repo>] [--exec=<cmd>] --list
 ```
 
 ## 说明
@@ -24,7 +24,7 @@ TAR 与 ZIP 归档均按需发出显式目录条目（`0755`，末尾带 `/`）�
 - 直接树来源（如 `HEAD:` 或空 tree OID）的纯 tar / 压缩 tar 产出 10,240 个零字节。
 - 对空归档指定非空 `--prefix` 时，TAR 与 ZIP 均只发出对应的 prefix 目录条目（例如 `foo/`）。
 - 空 ZIP 目标产出可被标准解析器打开、条目集为空的有效 ZIP 归档。
-- 被归档 tree 内 `.gitattributes` / `.libra_attributes` 中的 `export-ignore` 命中的条目会被省略；所有匹配文件均被 `export-ignore` 排除时会产出合法空归档（而 pathspec 完全无匹配或 unborn `HEAD` 仍以 `LBR-CLI-003` 失败）。`export-subst` 尚未实现。
+- 被归档 tree 内 `.gitattributes` / `.libra_attributes` 中的 `export-ignore` 命中的条目会被省略；所有匹配文件均被 `export-ignore` 排除时会产出合法空归档（而 pathspec 完全无匹配或 unborn `HEAD` 仍以 `LBR-CLI-003` 失败）。启用 `export-subst` 时会在匹配文件内展开 Git `$Format:...$` 占位符（`GAW-03`）。
 - stdout 与 `-o` 写出失败（包括空归档写出失败）均返回 `LBR-IO-002` 错误；`-o` 采用同目录临时文件原子重命名，失败时不会破坏已有目标文件。
 
 ## 选项
@@ -41,23 +41,23 @@ TAR 与 ZIP 归档均按需发出显式目录条目（`0755`，末尾带 `/`）�
 | `--add-file=<file>` | | 将未跟踪的工作树普通文件按其相对路径加入归档（位于前方最近 `--prefix` 下）。可重复；不受 `[PATH]...` 过滤；拒绝符号链接、非常规文件、绝对路径与 `..`。 | 无 |
 | `--add-virtual-file=<path>:<content>` | | 添加内联文件，内容直接来自命令行而不读取工作树。支持 Git C 风格引号路径（如 `"a:b":content`）；可重复；拒绝空名、缺冒号、未闭引号、绝对路径、`..` 与 `.libra`。 | 无 |
 | `--worktree-attributes` | | 使用工作树根属性文件而不是归档树计算 `export-ignore`。 | false |
-| `--remote=<repo>` | | 从远端归档：目前仅支持当前仓库 `--remote=.`；与 `--add-file`/`--add-virtual-file` 互斥；默认拒绝不可达对象 OID（除非配置 `uploadarchive.allowUnreachable=true`）。其他值以 `LBR-UNSUPPORTED-001` 拒绝。 | 无 |
-| `--exec=<cmd>` | | 为 Git 兼容接受，但以 `LBR-UNSUPPORTED-001` 拒绝。 | N/A |
+| `--remote=<repo>` | | 从远端仓库归档（支持当前仓库 `.`、其他本地路径/URL 或已配置远端）；与 `--add-file`/`--add-virtual-file` 互斥；默认拒绝不可达对象 OID（除非配置 `uploadarchive.allowUnreachable=true`）（`GAW-03`）。 | 无 |
+| `--exec=<cmd>` | | 配合 `--remote=<repo>` 指定远端 `upload-archive` 可执行程序路径（`GAW-03`）。 | 默认 upload-archive |
 | `-0`..`-9` / `--compression-level <0-9>` | | `tar.gz`/`tar.bz2`/`zip` 的压缩级别（普通 `tar` 忽略）。`-0`..`-9` 与 `--compression-level` 混用时按命令行顺序最后值生效。ZIP 级别 0 使用 Stored、1–9 使用 Deflated；bzip2 将 0 映射为 1。 | 格式默认值 |
 | `--mtime <time>` | | 设置所有归档条目的修改时间，支持 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM:SS ±HHMM`、RFC 3339、ISO 8601 basic 数字偏移（`YYYY-MM-DDTHH:MM:SS±HHMM`）、相对时间或 Unix 时间戳。 | 提交 committer time / 树当前时间 |
 | `--end-of-options` | | archive 局部选项终止符：停止选项与 `-0`..`-9` 数字识别，后续 token 均作为位置参数处理。 | N/A |
 
 `--prefix <PREFIX>` 必须是相对路径。绝对前缀和包含 `..` 的前缀会被拒绝，以防止路径穿越。
 
-`PATH` 参数必须是相对且合法 UTF-8 路径，不得包含 `..`。普通名称、通配符以及 `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)` magic 均经共享 pathspec 引擎匹配（`--literal-pathspecs` 会将其转为字面）。
+`PATH` 参数必须是相对且合法 UTF-8 路径，不得包含 `..`。普通名称、通配符以及 `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)`/`:(attr:...)` magic（含在裸仓中基于归档树求值的 `:(attr:...)`，`GAW-03`/`PLM-01`）均经共享 pathspec 引擎匹配（`--literal-pathspecs` 会将其转为字面）。
 
 Unix 下 `tar`/`tar.gz`/`tar.bz2` 保留 `--output`、`--prefix`、`--add-file`、`--add-virtual-file` 中的原始非 UTF-8 字节；`zip` 支持非 UTF-8 `-o` 输出路径，并对非 UTF-8 归档条目路径以 `LBR-IO-002` fail-closed 拒绝。
 
-### 格式列表（`--list` / `--remote=. --list`）
+### 自定义 Tar 过滤器与格式列表（`--list` / `--remote=<repo> --list`）
 
-- 仓库外运行 `libra archive --list` 仅列出 Git 内建四项（`tar`、`tgz`、`tar.gz`、`zip`），不创建仓库，也不读取或修改 global/system 配置库；显式 `--format=tar.bz2`/`tbz2`/`tbz` 依然可用。
-- 仓库内运行 `libra archive --list` 严格只读本地仓库配置，追加去重且保留 subsection 大小写的 `tar.<name>.command` 过滤名称，绝不执行配置命令。
-- `--remote=. --list` 仅追加同时配置了 `tar.<name>.command` 与 `tar.<name>.remote=true` 的过滤名称。
+- 仓库外运行 `libra archive --list` 仅列出 Git 内建四项（`tar`、`tgz`、`tar.gz`、`zip`），不创建仓库；显式 `--format=tar.bz2`/`tbz2`/`tbz` 依然可用。
+- 通过 `tar.<name>.command` 配置的自定义 tar 过滤器按只读配置级联（local/global/system 与 `-c` 覆写）读取：在 `--list` 中按原 subsection 大小写列出，并在 `--format=<name>` 或由 `-o` 后缀推断命中时执行（`GAW-03`）。
+- `--remote=<repo> --list` 仅追加同时配置了 `tar.<name>.command` 与 `tar.<name>.remote=true` 的过滤名称。
 - `--list` 拒绝多余位置参数（含 `--end-of-options` 之后的 token）；非法过滤配置或读取失败时以非零退出且 stdout 无任何部分输出。
 
 ## 示例
@@ -87,7 +87,7 @@ libra archive --remote=. --list
 
 成功时，`libra archive` 会把归档字节写到 stdout，或原子写到 `--output <FILE>` 指定的路径，不打印额外成功消息。
 
-Tar 归档保留普通文件、可执行文件 mode、符号链接、显式目录、嵌套路径、空文件及 Unicode/原始 Unix 字节文件名，并按 10,240 字节标准块对齐；提交来源的 tar 包含记录 `comment=<commit-oid>` 的 `pax_global_header`。路径或符号链接目标超过 100 字节时自动使用 GNU LongName/LongLink 扩展。
+Tar 归档保留普通文件、可执行文件 mode、符号链接、显式目录、嵌套路径、空文件及 Unicode/原始 Unix 字节文件名，并按 10,240 字节标准块对齐；提交来源的 tar 包含记录 `comment=<commit-oid>` 的 `pax_global_header`。对于超长路径、超长符号链接目标与扩展元数据，writer 自动写入 POSIX PAX 扩展头（以及适用处的 GNU LongName/LongLink 扩展，`GAW-03`）。
 
 Zip 归档在 `-o` 模式下直接写入可 seek 的临时文件后原子重命名，stdout 模式下使用有界内存缓冲再写出。
 
@@ -100,8 +100,8 @@ Zip 归档在 `-o` 模式下直接写入可 seek 的临时文件后原子重命�
 | `--remote=.` 请求不可达对象且未启用 `uploadarchive.allowUnreachable=true` | `LBR-CLI-003` |
 | 未知 `--format <FMT>` 或 `--list` 多余位置参数 | `LBR-CLI-002` |
 | 不安全的 `--prefix`、`--add-file`、`--add-virtual-file` 或 `PATH` | `LBR-CLI-002` |
-| 非法 `--mtime`、非法 filter 配置或 `--remote=.` 与附加文件混用 | `LBR-CLI-002` |
-| 非 `.` 的 `--remote` 或 `--exec` | `LBR-UNSUPPORTED-001` |
+| 非法 `--mtime`、非法 filter 配置或 `--remote` 与附加文件混用 | `LBR-CLI-002` |
+| 不支持的远端传输或远端 `upload-archive` 执行失败 | `LBR-UNSUPPORTED-001` / `LBR-IO-001` |
 | `--add-file=<file>` 路径缺失或不可读 | `LBR-IO-001` |
 | `--add-file=<file>` 为符号链接、目录、FIFO 或非常规文件 | `LBR-CLI-002` |
 | 无法读取引用的仓库对象 | `LBR-REPO-002` |

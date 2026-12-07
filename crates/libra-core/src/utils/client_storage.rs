@@ -3593,7 +3593,8 @@ impl ClientStorage {
                                     return Ok(Vec::new());
                                 }
 
-                                let matches = self.ready_storage()?.search(base_ref).await;
+                                let matches =
+                                    self.ready_storage()?.search_checked(base_ref).await?;
                                 let mut commits = Vec::new();
                                 for hash in matches {
                                     match self.is_object_type_checked(&hash, ObjectType::Commit) {
@@ -3621,7 +3622,7 @@ impl ClientStorage {
             }
         }
 
-        let mut matches = self.ready_storage()?.search(obj_id).await;
+        let mut matches = self.ready_storage()?.search_checked(obj_id).await?;
         // The same object may exist in a loose object and one or more pack
         // indexes; collapse duplicates before returning so callers that count
         // matches never mistake a duplicate for genuine ambiguity (ADR-MX-04).
@@ -7158,6 +7159,37 @@ mod tests {
             .await
             .expect("a missing prefix hit stays an empty match");
         assert!(matches.is_empty(), "{matches:?}");
+    }
+
+    #[tokio::test]
+    async fn search_result_propagates_corrupt_pack_index_error() {
+        let dir = tempdir().unwrap();
+        let objects_dir = dir.path().join("objects");
+        let pack_dir = objects_dir.join("pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        // Write a truncated/corrupt .idx file alongside an empty .pack placeholder.
+        std::fs::write(
+            pack_dir.join("pack-0000000000000000000000000000000000000000.pack"),
+            b"PACK\x00\x00\x00\x02\x00\x00\x00\x00",
+        )
+        .unwrap();
+        std::fs::write(
+            pack_dir.join("pack-0000000000000000000000000000000000000000.idx"),
+            b"corrupt",
+        )
+        .unwrap();
+        let storage = ClientStorage::init_local_existing(objects_dir);
+        let err = storage
+            .search_result("abcdef")
+            .await
+            .expect_err("corrupt pack index must fail search_result via search_checked");
+        assert!(
+            matches!(
+                err,
+                GitError::IOError(_) | GitError::InvalidPackFile(_) | GitError::CustomError(_)
+            ),
+            "unexpected error variant: {err:?}"
+        );
     }
 
     #[test]

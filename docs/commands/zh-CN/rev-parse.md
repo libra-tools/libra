@@ -180,3 +180,6 @@ rev-parse resolves MERGE_AUTOSTASH while held.
 
 - `--show-ref-format`（`--show-ref-storage-format` 别名）按当前双后端存储输出 `sqlite` 或 `redb`。
 - 新增引用选择伪选项：`--all`、`--branches[=<pattern>]`、`--tags[=<pattern>]`、`--remotes[=<pattern>]`、`--glob=<pattern>`、`--exclude=<glob>`、`--exclude-hidden=<section>` 以及 `--not`（切换后续输出修订的 `^` 取反前缀）。
+## Wave AE 补充说明（`PLM-04`）
+
+- 支持可重复 `--short[=<n>]`（后出现优先）并遵守 `core.abbrev`、`--abbrev-ref` 原始 OID 处理以及 `--sq` shell 引号输出。

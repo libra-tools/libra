@@ -2380,6 +2380,9 @@ async fn run_interactive_merge(
                 aux_save.save()?;
                 state.stopped_sha = Some(stopped_ref);
                 state.save().await.map_err(RebaseError::StateSave)?;
+                if !crate::utils::output::structured_output_active() {
+                    emit_rebase_conflict_diagnostics(&stopped_ref, &subject, &paths, None);
+                }
                 return Err(RebaseError::ReplayConflict {
                     commit: stopped_ref.to_string(),
                     subject,
@@ -5742,26 +5745,12 @@ async fn continue_replay(
                     return Err(RebaseError::StateSave(e));
                 }
 
-                if emit_human {
-                    eprintln!(
-                        "error: could not apply {}: {}",
-                        short_object_id(&commit_id),
-                        subject
-                    );
-                    if let Some(message) = message.as_ref() {
-                        eprintln!("fatal: {}", message);
-                    }
-
-                    eprintln!("CONFLICT in {} file(s):", paths.len());
-                    for path in &paths {
-                        eprintln!("  {}", path.display());
-                    }
-                    eprintln!();
-                    eprintln!("After resolving conflicts, mark them with 'libra add <file>'");
-                    eprintln!("then run 'libra rebase --continue'");
-                    eprintln!("To skip this commit, run 'libra rebase --skip'");
-                    eprintln!(
-                        "To abort and return to the original branch, run 'libra rebase --abort'"
+                if emit_human || (!output.is_json() && !output.quiet) {
+                    emit_rebase_conflict_diagnostics(
+                        &commit_id,
+                        &subject,
+                        &paths,
+                        message.as_deref(),
                     );
                 }
                 return Err(RebaseError::ReplayConflict {
@@ -7198,6 +7187,67 @@ fn write_rebase_workdir_entry(
     write_workdir_blob(workdir, path, entry.mode, &blob.data)
 }
 
+fn emit_rebase_conflict_diagnostics(
+    commit_id: &ObjectHash,
+    subject: &str,
+    paths: &[PathBuf],
+    message: Option<&str>,
+) {
+    for path in paths {
+        eprintln!("Auto-merging {}", path.display());
+        eprintln!("CONFLICT (content): Merge conflict in {}", path.display());
+    }
+    eprintln!(
+        "error: could not apply {}... {}",
+        short_object_id(commit_id),
+        subject
+    );
+    if let Some(message) = message {
+        eprintln!("fatal: {}", message);
+    }
+    eprintln!("hint: Resolve all conflicts manually, mark them as resolved with");
+    eprintln!("hint: \"libra add/rm <conflicted_files>\", then run \"libra rebase --continue\".");
+    eprintln!("hint: You can instead skip this commit: run \"libra rebase --skip\".");
+    eprintln!(
+        "hint: To abort and get back to the state before \"libra rebase\", run \"libra rebase --abort\"."
+    );
+}
+
+fn prepare_rebase_workdir_target(workdir: &Path, path: &Path) -> Result<PathBuf, String> {
+    let mut cursor = workdir.to_path_buf();
+    if let Some(parent) = path.parent() {
+        for component in parent.components() {
+            cursor.push(component);
+            if let Ok(meta) = fs::symlink_metadata(&cursor)
+                && !meta.file_type().is_dir()
+            {
+                fs::remove_file(&cursor).map_err(|error| {
+                    format!(
+                        "failed to replace blocking non-directory ancestor {}: {error}",
+                        cursor.display()
+                    )
+                })?;
+            }
+        }
+    }
+    let file_path = workdir.join(path);
+    if let Some(parent) = file_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&file_path)
+        && meta.file_type().is_dir()
+    {
+        fs::remove_dir(&file_path).map_err(|error| {
+            format!(
+                "failed to replace directory {}: {error}",
+                file_path.display()
+            )
+        })?;
+    }
+    Ok(file_path)
+}
+
 fn write_workdir_blob(
     workdir: &Path,
     path: &Path,
@@ -7206,7 +7256,7 @@ fn write_workdir_blob(
 ) -> Result<(), String> {
     match mode {
         TreeItemMode::Blob | TreeItemMode::BlobExecutable => {
-            let file_path = workdir.join(path);
+            let file_path = prepare_rebase_workdir_target(workdir, path)?;
             crate::utils::worktree_blob::write_worktree_blob(
                 &file_path,
                 content,
@@ -7230,11 +7280,7 @@ fn write_workdir_blob(
 fn write_workdir_symlink(workdir: &Path, path: &Path, target: &[u8]) -> Result<(), String> {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
-    let file_path = workdir.join(path);
-    if let Some(parent) = file_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
-    }
+    let file_path = prepare_rebase_workdir_target(workdir, path)?;
     if fs::symlink_metadata(&file_path).is_ok() {
         fs::remove_file(&file_path)
             .map_err(|error| format!("failed to replace {}: {error}", file_path.display()))?;
@@ -8855,20 +8901,49 @@ fn reset_workdir_tracked_only(
     }
     let new_tracked_paths: HashSet<_> = new_index.tracked_files().into_iter().collect();
 
-    for path_buf in current_index.tracked_files() {
-        if !new_tracked_paths.contains(&path_buf) {
-            // A submodule directory is not Libra's to unlink, and a gitlink can
-            // only leave the index through a decision the ADR-MG-01 guard has
-            // already refused.
-            if current_index
-                .get(path_to_index_key(&path_buf)?, 0)
-                .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
-            {
-                continue;
-            }
-            let full_path = workdir.join(path_buf);
-            if full_path.exists() {
+    let mut dropped: Vec<PathBuf> = current_index
+        .tracked_files()
+        .into_iter()
+        .filter(|path_buf| !new_tracked_paths.contains(path_buf))
+        .collect();
+    // Delete deepest entries first so empty parent directories (e.g. `DS/`
+    // when transitioning a tracked directory into a symlink `DS`) can be
+    // pruned cleanly before writes materialize the replacement entry.
+    dropped.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    for path_buf in dropped {
+        // A submodule directory is not Libra's to unlink, and a gitlink can
+        // only leave the index through a decision the ADR-MG-01 guard has
+        // already refused.
+        if current_index
+            .get(path_to_index_key(&path_buf)?, 0)
+            .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
+        {
+            continue;
+        }
+        let full_path = workdir.join(&path_buf);
+        // Use `symlink_metadata` (not `exists()`), which does not follow
+        // symlinks and therefore also detects dangling symlinks that would
+        // otherwise block a symlink->directory transition.
+        if let Ok(meta) = fs::symlink_metadata(&full_path) {
+            if meta.file_type().is_dir() {
+                fs::remove_dir(&full_path).map_err(|e| e.to_string())?;
+            } else {
                 fs::remove_file(&full_path).map_err(|e| e.to_string())?;
+            }
+            let mut cursor = full_path.parent();
+            while let Some(parent) = cursor {
+                if parent == workdir || !parent.starts_with(&workdir) {
+                    break;
+                }
+                if fs::remove_dir(parent).is_err() {
+                    break;
+                }
+                cursor = parent.parent();
             }
         }
     }

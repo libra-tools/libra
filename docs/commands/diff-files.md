@@ -63,6 +63,12 @@ Plumbing raw records use full-width object ids (40-hex SHA-1 / 64-hex SHA-256) a
 | `-s`, `--no-patch` | Suppress diff output and clear all 11 prior format flags (`--raw`, `--stat`, `--numstat`, `--shortstat`, `--summary`, `--compact-summary`, `--dirstat`, `--cumulative`, `--dirstat-by-file`, `--patch-with-raw`, `--patch-with-stat`, plus `-p`/`--patch`) left-to-right: `--<format> -s` suppresses output, `--no-patch --<format>` keeps the trailing format, and `--<format> -s -p` emits patch-only output identical to `diff-files -p`. | `libra diff-files -s` |
 | `--exit-code` | Exit 1 when there are differences instead of the default 0. | `libra diff-files --exit-code` |
 | `--quiet` | Print nothing and exit 1 when there are differences. | `libra diff-files --quiet` |
+| `-z`, `--null` | Use NUL record/field terminators without pathname quoting (`DFP-02`). | `libra diff-files -z` |
+| `-U<n>`, `--unified=<n>` | Generate diffs with `<n>` lines of context (`DFP-02`). | `libra diff-files -p -U5` |
+| `--check` | Warn on whitespace errors and exit non-zero when found (`DFP-02`). | `libra diff-files --check` |
+| `-b`/`--ignore-space-change`, `-w`/`--ignore-all-space`, `--ignore-space-at-eol`, `--ignore-cr-at-eol`, `--ignore-blank-lines` | Whitespace-ignoring diff controls (`DFP-02`). | `libra diff-files -p -w` |
+| `--no-ext-diff`, `--full-index`, `--binary`, `-R`/`--reverse`, `--diff-filter=<spec>`, `--output=<file>`, `--ws-error-highlight=<kind>` | Shared diff formatting, filtering, external-diff suppression, and output controls (`DFP-02`). | `libra diff-files -p --diff-filter=M --output out.diff` |
+| `--indent-heuristic`, `--no-indent-heuristic` | Enable or disable the diff hunk indent heuristic (last-wins; overrides `diff.indentHeuristic`; `DFP-21`). | `libra diff-files -p --no-indent-heuristic` |
 | `[--] <path>...` | Limit the diff to paths (accepted as bare positional arguments or after `--`). | `libra diff-files -p src/` |
 | `--json` / `--machine` | Structured diff output. | `libra --json diff-files` |
 

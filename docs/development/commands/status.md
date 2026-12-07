@@ -107,3 +107,4 @@ flowchart TD
 ## 跟踪目录被普通文件替换时的宽容处理（CSR-13 / #714）
 
 `reconcile_df_replaced_blocked_paths` 在全部 4 个 `status` 采集入口对 `io_blocked` 进行后处理：当 `IoBlockedReason::IoError` 路径满足 `fs::symlink_metadata` 返回 `ErrorKind::NotADirectory` 且存在为普通文件的前导组件（例如已跟踪 `dir/file` 的父目录 `dir` 被普通文件替换）时，将该事件及其对应 `WorktreeReadFailed` 警告移除、将路径归入 `unstaged.deleted`（`--porcelain` 输出 ` D dir/file`），并在 `io_blocked` 清空后复位 `base_scan_blocked` / 刷新 `rename_scan_blocked`，避免误报 `LBR-IO-001`。回归：`checkout_test::tracked_dir_replaced_by_file_status_and_noop`。
+- 2026-12-06（Wave AE `GIC-11` / `#834`）：对齐 `status -v`（`c/`/`i/`）与 `-vv`（`i/`/`w/`）差异前缀，完成 `GII-10` 闭环。

@@ -280,11 +280,29 @@ fn merge_reset_promote_fail_injected() -> bool {
             == Some("fail")
 }
 
+/// Result of concluding a stopped merge after a user reset (MP2-06 / `#991`).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ConcludeStoppedMergeResult {
+    /// Verbatim human notices printed to stderr without a `warning: ` prefix
+    /// (e.g. Git's autostash preservation lines on `reset --hard`).
+    pub notices: Vec<String>,
+    /// Advisory warnings printed via `emit_post_envelope_warning`.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoreAutostashReason {
+    Quit,
+    ApplyConflict,
+}
+
 /// After a successful user reset: promote a held merge autostash into the
 /// stash list first, then drop merge-state.json. Promotion failure leaves
 /// both sidecars and stops later sequence conclusions (ADR-HF-03 item 5).
-pub(crate) async fn conclude_stopped_merge(snapshot: StoppedMerge) -> Result<Vec<String>, String> {
-    let mut notes = Vec::new();
+pub(crate) async fn conclude_stopped_merge(
+    snapshot: StoppedMerge,
+) -> Result<ConcludeStoppedMergeResult, String> {
+    let mut result = ConcludeStoppedMergeResult::default();
     if let Some(autostash) = snapshot.autostash {
         if merge_reset_promote_fail_injected() {
             return Err(merge_autostash_promote_warning("test-injected failure"));
@@ -305,10 +323,12 @@ pub(crate) async fn conclude_stopped_merge(snapshot: StoppedMerge) -> Result<Vec
             }
             Err(error) => return Err(merge_autostash_promote_warning(&error)),
         }
-        notes.push(
-            "Your changes are safe in the stash (stash@{0}).\nAfter resolving any conflicts, run \"libra stash pop\" to restore your local changes."
-                .to_string(),
-        );
+        result
+            .notices
+            .push("Autostash exists; creating a new stash entry.".to_string());
+        result
+            .notices
+            .push("Your changes are safe in the stash.".to_string());
     }
 
     if let Some(expected) = snapshot.merge_state_bytes {
@@ -336,11 +356,11 @@ pub(crate) async fn conclude_stopped_merge(snapshot: StoppedMerge) -> Result<Vec
     if let Err(error) =
         crate::internal::sequencer::clear(crate::internal::sequencer::SequenceKind::Merge).await
     {
-        notes.push(format!(
+        result.warnings.push(format!(
             "reset cleared merge-state.json, but the merge sequencer row could not be removed ({error})"
         ));
     }
-    Ok(notes)
+    Ok(result)
 }
 
 /// After a user `commit` that finished the merge: drop merge-state.json, then
@@ -469,12 +489,13 @@ pub(super) async fn resolve_pending_autostash_with(
         Err(crate::command::stash::StashError::MergeConflict(_)) => {
             // All-or-nothing apply: the merge result is intact. Promote the
             // stash into the visible list so nothing is lost.
-            if !output.quiet {
+            if !output.quiet && !output.is_json() {
                 eprintln!(
                     "Your local changes are stashed, however applying them resulted in conflicts."
                 );
             }
-            store_pending_autostash(output, &snapshot, &oid).await
+            store_pending_autostash(output, &snapshot, &oid, StoreAutostashReason::ApplyConflict)
+                .await
         }
         Err(error) => {
             crate::utils::error::emit_warning(format!(
@@ -490,6 +511,7 @@ pub(super) async fn store_pending_autostash(
     output: &OutputConfig,
     snapshot: &AutostashSnapshot,
     oid: &ObjectHash,
+    reason: StoreAutostashReason,
 ) -> Option<String> {
     match crate::command::stash::store_stash_commit(oid, "autostash").await {
         Ok(()) => {
@@ -505,10 +527,18 @@ pub(super) async fn store_pending_autostash(
                              manually"
                 )),
             }
-            if !output.quiet {
-                eprintln!(
-                    "Your changes are safe in the stash (stash@{{0}}).\nAfter resolving any conflicts, run \"libra stash pop\" to restore your local changes."
-                );
+            if !output.quiet && !output.is_json() {
+                match reason {
+                    StoreAutostashReason::Quit => {
+                        eprintln!("Autostash exists; creating a new stash entry.");
+                        eprintln!("Your changes are safe in the stash.");
+                    }
+                    StoreAutostashReason::ApplyConflict => {
+                        eprintln!(
+                            "Your changes are safe in the stash.\nAfter resolving any conflicts, run \"libra stash pop\" to restore your local changes."
+                        );
+                    }
+                }
             }
             Some("stashed".to_string())
         }

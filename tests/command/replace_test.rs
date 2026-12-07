@@ -579,3 +579,226 @@ fn replace_edit_and_convert_graft_file_matrix() {
         "malformed conversion keeps the grafts file"
     );
 }
+
+#[test]
+fn csn03_git_no_replace_objects_and_replace_ref_base_and_blob_replace() {
+    let repo = two_commit_repo();
+    let root = repo.path();
+    let head = stdout(&run_libra_command(&["rev-parse", "HEAD"], root))
+        .trim()
+        .to_string();
+    let base = stdout(&run_libra_command(&["rev-parse", "HEAD~1"], root))
+        .trim()
+        .to_string();
+
+    // Default `libra replace` with no args lists (initially empty).
+    let bare_list = run_libra_command(&["replace"], root);
+    assert_cli_success(&bare_list, "bare libra replace");
+    assert!(stdout(&bare_list).trim().is_empty());
+
+    // Create replacement in default `refs/replace/`.
+    assert_cli_success(
+        &run_libra_command(&["replace", &head, &base], root),
+        "create default replace",
+    );
+
+    // Bare `libra replace` lists the created replacement.
+    let listed = run_libra_command(&["replace"], root);
+    assert_cli_success(&listed, "bare libra replace after create");
+    assert_eq!(stdout(&listed).trim(), head);
+
+    // `show` and `log` and `cat-file -p` see replacement by default.
+    let log_replaced = stdout(&run_libra_command(&["log", "-n", "1"], root));
+    assert!(
+        log_replaced.contains("base"),
+        "log saw base: {log_replaced}"
+    );
+    assert!(
+        !log_replaced.contains("second"),
+        "log hid replaced second: {log_replaced}"
+    );
+    let show_replaced = stdout(&run_libra_command(&["show", "-s", &head], root));
+    assert!(
+        show_replaced.contains("base"),
+        "show saw base: {show_replaced}"
+    );
+
+    // `GIT_NO_REPLACE_OBJECTS` (any value, including "1", "0", "") suppresses peeling.
+    for val in ["1", "0", ""] {
+        let log_raw = run_libra_command_with_env(
+            &["log", "-n", "1"],
+            root,
+            &[("GIT_NO_REPLACE_OBJECTS", val)],
+        );
+        assert_cli_success(&log_raw, "log with GIT_NO_REPLACE_OBJECTS");
+        let text = stdout(&log_raw);
+        assert!(
+            text.contains("second"),
+            "GIT_NO_REPLACE_OBJECTS={val:?} must restore original commit: {text}"
+        );
+
+        let cat_raw = run_libra_command_with_env(
+            &["cat-file", "-p", &head],
+            root,
+            &[("GIT_NO_REPLACE_OBJECTS", val)],
+        );
+        assert_cli_success(&cat_raw, "cat-file -p with GIT_NO_REPLACE_OBJECTS");
+        assert!(stdout(&cat_raw).contains("second"));
+    }
+
+    // `GIT_NO_REPLACE_OBJECTS=1` does NOT prevent `replace -l` from listing refs.
+    let list_under_no_replace =
+        run_libra_command_with_env(&["replace", "-l"], root, &[("GIT_NO_REPLACE_OBJECTS", "1")]);
+    assert_cli_success(
+        &list_under_no_replace,
+        "replace -l under GIT_NO_REPLACE_OBJECTS",
+    );
+    assert_eq!(stdout(&list_under_no_replace).trim(), head);
+
+    // `GIT_REPLACE_REF_BASE` redirects to an isolated namespace.
+    let custom_env = &[("GIT_REPLACE_REF_BASE", "refs/custom/alt/")];
+    let empty_custom = run_libra_command_with_env(&["replace", "-l"], root, custom_env);
+    assert_cli_success(&empty_custom, "empty custom replace base");
+    assert!(stdout(&empty_custom).trim().is_empty());
+
+    // Under custom base, `head` is NOT replaced yet.
+    let cat_custom_before =
+        run_libra_command_with_env(&["cat-file", "-p", &head], root, custom_env);
+    assert_cli_success(&cat_custom_before, "cat-file under empty custom base");
+    assert!(stdout(&cat_custom_before).contains("second"));
+
+    // Create a replacement under custom base; verify loose file + `cat-file` + `replace -l`.
+    assert_cli_success(
+        &run_libra_command_with_env(&["replace", &base, &head], root, custom_env),
+        "create under custom replace base",
+    );
+    assert!(
+        root.join(".libra/refs/custom/alt").join(&base).is_file(),
+        "custom base replace file must exist"
+    );
+    let cat_custom_after = run_libra_command_with_env(&["cat-file", "-p", &base], root, custom_env);
+    assert_cli_success(&cat_custom_after, "cat-file under populated custom base");
+    assert!(stdout(&cat_custom_after).contains("second"));
+
+    // Invalid `GIT_REPLACE_REF_BASE` fails closed (traversal rejected).
+    let bad_base = run_libra_command_with_env(
+        &["replace", &head, &base],
+        root,
+        &[("GIT_REPLACE_REF_BASE", "../escape/")],
+    );
+    assert!(
+        !bad_base.status.success(),
+        "traversal GIT_REPLACE_REF_BASE must fail"
+    );
+
+    // Blob replacement via `<rev>:<path>` (t6050 blob replace).
+    fs::write(root.join("extra.txt"), "blob-b\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "extra.txt"], root), "add extra");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "third"], root),
+        "commit third",
+    );
+    assert_cli_success(
+        &run_libra_command(&["replace", "HEAD:tracked.txt", "HEAD:extra.txt"], root),
+        "replace blob via rev:path",
+    );
+    let blob_cat = run_libra_command(&["cat-file", "-p", "HEAD:tracked.txt"], root);
+    assert_cli_success(&blob_cat, "cat-file replaced blob");
+    assert_eq!(stdout(&blob_cat), "blob-b\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn csn03_signed_commit_replace_and_verify_commit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = two_commit_repo();
+    let root = repo.path();
+
+    // Fake GPG script that signs via deterministic marker and verifies cleanly
+    // (`--status-fd=1` expects `[GNUPG:]` machine status lines on stdout).
+    let fake_gpg = root.join("fake-gpg.sh");
+    fs::write(
+        &fake_gpg,
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+           *--verify*)\n\
+             echo '[GNUPG:] GOODSIG 1122334455667788 Test Signer <test@example.com>'\n\
+             echo '[GNUPG:] VALIDSIG 1122334455667788112233445566778811223344 2026-01-01 1700000000 0 4 0 1 8 00 1122334455667788112233445566778811223344'\n\
+             echo '[GNUPG:] TRUST_ULTIMATE 0 pgp'\n\
+             echo 'gpg: Good signature from \"Test Signer <test@example.com>\" [ultimate]' >&2\n\
+             exit 0\n\
+             ;;\n\
+           *)\n\
+             echo '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 1122334455667788' >&2\n\
+             printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nfake-sig-body\\n-----END PGP SIGNATURE-----\\n'\n\
+             exit 0\n\
+             ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let gpg_path = fake_gpg.to_string_lossy().to_string();
+    assert_cli_success(
+        &run_libra_command(&["config", "gpg.program", &gpg_path], root),
+        "set gpg.program",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.signingkey", "1122334455667788"], root),
+        "set user.signingkey",
+    );
+
+    fs::write(root.join("signed.txt"), "signed\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "signed.txt"], root),
+        "add signed",
+    );
+    let commit_out = run_libra_command(&["commit", "-S", "-m", "signed commit"], root);
+    assert_cli_success(&commit_out, "commit -S");
+    let signed_oid = stdout(&run_libra_command(&["rev-parse", "HEAD"], root))
+        .trim()
+        .to_string();
+
+    // `verify-commit HEAD` passes on the signed commit.
+    let verify_ok = run_libra_command(&["verify-commit", "HEAD"], root);
+    assert_cli_success(&verify_ok, "verify-commit signed HEAD");
+
+    // Create an unsigned commit and replace it with the signed commit (t6050#33 pattern).
+    fs::write(root.join("unsigned.txt"), "unsigned\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "unsigned.txt"], root),
+        "add unsigned",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-gpg-sign", "-m", "unsigned commit"], root),
+        "commit unsigned",
+    );
+    let unsigned_oid = stdout(&run_libra_command(&["rev-parse", "HEAD"], root))
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["replace", &unsigned_oid, &signed_oid], root),
+        "replace unsigned with signed",
+    );
+    // `cat-file -p` on the replaced unsigned commit now exposes the `gpgsig` header.
+    let cat_replaced = stdout(&run_libra_command(&["cat-file", "-p", &unsigned_oid], root));
+    assert!(
+        cat_replaced.contains("gpgsig "),
+        "replaced commit must carry gpgsig header:\n{cat_replaced}"
+    );
+    let verify_replaced = run_libra_command(&["verify-commit", &unsigned_oid], root);
+    assert_cli_success(&verify_replaced, "verify-commit replaced commit");
+
+    // With `GIT_NO_REPLACE_OBJECTS=1`, the original unsigned commit fails verify-commit.
+    let verify_raw = run_libra_command_with_env(
+        &["verify-commit", &unsigned_oid],
+        root,
+        &[("GIT_NO_REPLACE_OBJECTS", "1")],
+    );
+    assert!(
+        !verify_raw.status.success(),
+        "unsigned original commit must fail verify-commit under GIT_NO_REPLACE_OBJECTS=1"
+    );
+}

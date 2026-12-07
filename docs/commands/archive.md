@@ -6,7 +6,7 @@ Create an archive from a committed tree snapshot.
 
 ```bash
 libra archive [OPTIONS] [TREEISH] [PATH]...
-libra archive [--remote=.] --list
+libra archive [--remote=<repo>] [--exec=<cmd>] --list
 ```
 
 ## Description
@@ -24,7 +24,7 @@ Empty resolved trees and subtrees are valid archive targets:
 - Direct tree-sourced plain/compressed tar archives (such as `HEAD:` or an empty tree OID) emit 10,240 zero bytes.
 - Specifying a non-empty `--prefix` on an empty target emits an empty archive with a prefix directory (`foo/`) in both tar and ZIP formats.
 - Empty ZIP targets produce a valid empty ZIP with an empty entry list.
-- Entries whose path is matched by the `export-ignore` attribute in the archived tree's `.gitattributes` or `.libra_attributes` files are omitted from the archive, so export-ignore can produce an empty archive when every matched file is excluded (whereas an unmatched pathspec or unborn `HEAD` still fails with `LBR-CLI-003`). `export-subst` is not implemented.
+- Entries whose path is matched by the `export-ignore` attribute in the archived tree's `.gitattributes` or `.libra_attributes` files are omitted from the archive, so export-ignore can produce an empty archive when every matched file is excluded (whereas an unmatched pathspec or unborn `HEAD` still fails with `LBR-CLI-003`). `export-subst` expands Git `$Format:...$` placeholders when enabled on matching files (`GAW-03`).
 - For both stdout and `-o` targets (including empty archives), output write failures return an error (`LBR-IO-002`), and file writes use atomic staging so existing files are not corrupted on failure.
 
 ## Options
@@ -41,24 +41,24 @@ Empty resolved trees and subtrees are valid archive targets:
 | `--add-file=<file>` | | Add an untracked regular file from the working tree at its relative path (under the preceding `--prefix`). Repeatable; not subject to `[PATH]...`; rejects symlinks, non-regular files, absolute paths, and `..`. | none |
 | `--add-virtual-file=<path>:<content>` | | Add an inline file whose virtual file content comes from the command line without reading the working tree. Supports Git C-style quoted paths (`"a:b":content`); repeatable; rejects empty names, missing colons, unclosed quotes, absolute paths, `..`, and `.libra`. | none |
 | `--worktree-attributes` | | Evaluate `export-ignore` from the working tree root attribute files instead of the archived tree. | false |
-| `--remote=<repo>` | | Archive from a remote repository: only the current repository remote . is supported (`--remote=.`). Mutually exclusive with `--add-file`/`--add-virtual-file`; refuses unreachable OIDs unless `uploadarchive.allowUnreachable=true` is configured. Other remotes fail with `LBR-UNSUPPORTED-001`. | none |
-| `--exec=<cmd>` | | Accepted for Git parity but refused with `LBR-UNSUPPORTED-001`. | N/A |
+| `--remote=<repo>` | | Archive from a remote repository (current repository `.`, another local path/URL, or configured remote). Mutually exclusive with `--add-file`/`--add-virtual-file`; refuses unreachable OIDs unless `uploadarchive.allowUnreachable=true` is configured (`GAW-03`). | none |
+| `--exec=<cmd>` | | Path to the remote `upload-archive` command used with `--remote=<repo>` (`GAW-03`). | default upload-archive |
 | `-0`..`-9` / `--compression-level <0-9>` | | Compression level for `tar.gz`/`tar.bz2`/`zip` (ignored for plain `tar`). Repeated flags obey last-one-wins across `-0`..`-9` and `--compression-level`. ZIP level 0 uses Stored and 1–9 use Deflated; bzip2 maps 0 to 1. | format default |
 | `--mtime <time>` | | Set the modification time of all archive entries. Accepts `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS ±HHMM`, RFC 3339, ISO 8601 basic numeric offsets (`YYYY-MM-DDTHH:MM:SS±HHMM`), relative dates, or a Unix timestamp. | committer time (commit) / current time (tree) |
 | `--end-of-options` | | Supports archive-local --end-of-options: stops archive option parsing and numeric `-0`..`-9` recognition so trailing tokens are treated as positional arguments. | N/A |
 
 `--prefix <PREFIX>` must be relative. Absolute prefixes and prefixes containing `..` path components are rejected to prevent archive path traversal.
 
-`PATH` arguments must also be relative, valid UTF-8, and must not contain `..`. Directory pathspecs include all matching files below that directory. Plain names, wildcards, and the `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)` magic forms all match through the shared pathspec engine (`--literal-pathspecs` turns them literal).
+`PATH` arguments must also be relative, valid UTF-8, and must not contain `..`. Directory pathspecs include all matching files below that directory. Plain names, wildcards, and the `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)`/`:(attr:...)` magic forms (including `:(attr:...)` evaluated against the archived tree in bare repositories, `GAW-03`/`PLM-01`) all match through the shared pathspec engine (`--literal-pathspecs` turns them literal).
 
 On Unix, `tar`, `tar.gz`, and `tar.bz2` preserve raw non-UTF-8 bytes in `--output`, `--prefix`, `--add-file`, and `--add-virtual-file` paths. `zip` supports non-UTF-8 `--output` paths and fails closed with `LBR-IO-002` when any archive entry path is not valid UTF-8.
 
-### Format Listing (`--list` / `--remote=. --list`)
+### Custom Tar Filters & Format Listing (`--list` / `--remote=<repo> --list`)
 
-- Outside a repository, `libra archive --list` prints the built-in Git-compatible formats (`tar, tgz, tar.gz, zip`, one per line) without creating a repository or touching global/system configuration databases. Explicit `--format=tar.bz2` / `tbz2` / `tbz` remain supported.
-- Inside a repository, `libra archive --list` reads only repository-local configuration strictly read-only and appends deduplicated repository-local tar filter names configured via `tar.<name>.command` (preserving subsection case and never executing the command).
-- With `--remote=. --list`, only remote-enabled filters (`tar.<name>.remote=true` alongside a valid `tar.<name>.command`) are appended after the built-in formats.
-- In both local and remote modes, --list rejects extra command line parameters (including after `--end-of-options`) and fails closed with empty stdout on invalid filter config or repository config read errors.
+- Outside a repository, `libra archive --list` prints the built-in Git-compatible formats (`tar, tgz, tar.gz, zip`, one per line) without creating a repository; explicit `--format=tar.bz2` / `tbz2` / `tbz` remain supported.
+- Custom tar filter commands configured via `tar.<name>.command` (read via read-only config cascade including local/global/system and `-c` overrides) are both listed by `--list` (preserving subsection case) and executed when selected via `--format=<name>` or inferred from `-o` (`GAW-03`).
+- With `--remote=<repo> --list`, only remote-enabled filters (`tar.<name>.remote=true` alongside a valid `tar.<name>.command`) are appended after the built-in formats.
+- In both local and remote modes, `--list` rejects extra command line parameters (including after `--end-of-options`) and fails closed with empty stdout on invalid filter config or repository config read errors.
 
 ## Examples
 
@@ -87,7 +87,7 @@ libra archive --remote=. --list
 
 On success, `libra archive` writes archive bytes to stdout or atomically to the path passed with `--output <FILE>`. It does not print a separate success message.
 
-Tar archives preserve regular files, executable file modes, symlinks, explicit directories, nested paths, empty files, and Unicode/raw Unix filenames, padded to standard 10,240-byte tar records. Commit-sourced tar archives include a `pax_global_header` recording `comment=<commit-oid>`. The `tar`, `tar.gz`, and `tar.bz2` writers use GNU LongName/LongLink extensions when an archive path or symlink target exceeds the fixed 100-byte header fields.
+Tar archives preserve regular files, executable file modes, symlinks, explicit directories, nested paths, empty files, and Unicode/raw Unix filenames, padded to standard 10,240-byte tar records. Commit-sourced tar archives include a `pax_global_header` recording `comment=<commit-oid>`. The `tar`, `tar.gz`, and `tar.bz2` writers emit POSIX PAX extended headers (and GNU LongName/LongLink where applicable) for long paths, long link targets, and extended metadata (`GAW-03`).
 
 Zip archives write directly to seekable staged output files for `-o` (and buffer boundedly in memory for stdout).
 
@@ -100,8 +100,8 @@ Zip archives write directly to seekable staged output files for `-o` (and buffer
 | Unreachable OID with `--remote=.` when `uploadarchive.allowUnreachable` is not true | `LBR-CLI-003` |
 | Unknown `--format <FMT>` value or extra `--list` parameters | `LBR-CLI-002` |
 | Unsafe `--prefix`, `--add-file`, `--add-virtual-file`, or `PATH` | `LBR-CLI-002` |
-| Invalid `--mtime`, invalid filter config, or `--remote=.` combined with extra files | `LBR-CLI-002` |
-| Non-`.` `--remote` or `--exec` | `LBR-UNSUPPORTED-001` |
+| Invalid `--mtime`, invalid filter config, or `--remote` combined with extra files | `LBR-CLI-002` |
+| Unsupported remote transport or remote `upload-archive` failure | `LBR-UNSUPPORTED-001` / `LBR-IO-001` |
 | `--add-file=<file>` path is missing or unreadable | `LBR-IO-001` |
 | `--add-file=<file>` is a symlink, directory, FIFO, or non-regular file | `LBR-CLI-002` |
 | Referenced repository object cannot be read | `LBR-REPO-002` |

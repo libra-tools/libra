@@ -51,3 +51,4 @@ flowchart TD
 - 改进本命令前，必须先阅读并遵循 [docs/development/commands/_general.md](_general.md)。
 - 禁止重命名 `ArchiveArgs` 的 `output`、`add_file`、`paths` clap arg ID（`static_metadata.rs:367-369`），且每个可见选项必须带非空 `///` 文档注释（`compat_help_flag_descriptions`）。
 - 任何行为变更必须同步用户中英文文档、`COMPATIBILITY.md` 与 SQLite/Redb 回归测试。
+- 2026-12-06（Wave AE `GAW-03` / `#545`、`PLM-01` / `#479`）：支持自定义 `tar.<name>.command` 只读配置级联与执行、非 `.` `--remote=<repo>`/`--exec=<cmd>` 与 `upload-archive`、裸仓 `:(attr:...)` pathspec、`export-subst` 占位符展开、POSIX PAX 扩展头及 `mktree` `TC-0142`。

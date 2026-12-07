@@ -97,7 +97,21 @@ fn merge_quit_promotes_a_held_autostash_without_changing_the_conflict() {
     assert_eq!(stash_list_len(root), 0, "autostash starts held");
     assert!(root.join(".libra/merge-autostash.json").exists());
 
-    assert_cli_success(&run_libra_command(&["merge", "--quit"], root), "quit merge");
+    let quit_out = run_libra_command(&["merge", "--quit"], root);
+    assert_cli_success(&quit_out, "quit merge");
+    let quit_stderr = String::from_utf8_lossy(&quit_out.stderr);
+    assert!(
+        quit_stderr.contains("Autostash exists; creating a new stash entry."),
+        "MP2-06 AC2 (t7600#65 / TC-1825): missing verbatim autostash notice:\n{quit_stderr}"
+    );
+    assert!(
+        quit_stderr.contains("Your changes are safe in the stash."),
+        "MP2-06 AC2 (t7600#65 / TC-1825): missing verbatim safe-in-stash notice:\n{quit_stderr}"
+    );
+    assert!(
+        !quit_stderr.contains("warning: Autostash exists"),
+        "MP2-06 AC2: must not prefix autostash notice with warning::\n{quit_stderr}"
+    );
 
     assert!(!root.join(".libra/merge-state.json").exists());
     assert!(
