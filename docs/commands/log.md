@@ -1286,3 +1286,8 @@ flag only affects the human rendering layer.
 - **Valueless decoration config (`LSD-07`, `LSD-08`)**: valueless `log.decorate` resolves to `short` (`#950`), and valueless `log.excludeDecoration` emits exact Git `error: missing value for 'log.excludeDecoration'` to stderr with exit `0` and decorations preserved (`#951`).
 - **Reflog walking & `GIT_REFLOG_ACTION` (`LSD-27` / `#1040`)**: `GIT_REFLOG_ACTION` is honored across SQLite and Redb reflog writers with Git-exact rebase `%gs` subjects (`TC-3456` verified under Option B / `ADR-I1040-03`).
 - **Non-commit parent diagnostic (`GAW-05` / `#670`)**: emits Git-aligned `"not a commit"` diagnostics on commits with non-commit parent objects (`TC-3498` / `t6102#8`).
+
+## Wave AH Notes (`LSD-15`, `CSN-04`)
+
+- **Replace decoration & `GIT_REPLACE_REF_BASE` (`LSD-15` / `#960`)**: honors `GIT_REPLACE_REF_BASE` globally and colors the `(replaced)` decoration marker using `color.decorate.grafted` (`TC-1735`/`TC-1736`).
+- **Commit encoding transcoding (`CSN-04` / `#762`)**: decodes commits carrying `encoding <charset>` headers safely via `RawCommit` into `i18n.logOutputEncoding` (defaulting to UTF-8).

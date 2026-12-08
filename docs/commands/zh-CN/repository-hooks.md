@@ -28,7 +28,7 @@ PowerShell 模板，因此普通已初始化仓库仍可使用；自定义 Windo
 
 每个 hook 都会收到 `LIBRA_HOOK_NAME`、`LIBRA_DIR`（worktree 私有元数据
 目录）、`LIBRA_COMMON_DIR`（共享仓库元数据）、`LIBRA_HOOK_SOURCE`（原始
-选中文件）和 `LIBRA_WORK_TREE`。
+选中文件）、`LIBRA_WORK_TREE`、`GIT_DIR` 与 `GIT_WORK_TREE`（Wave AH `CSR2-09` / `#718`，与 `LIBRA_*` 一并导出以兼容 `post-checkout` 等 Git hook 脚本）。
 
 ## 生命周期
 

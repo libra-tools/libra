@@ -973,6 +973,155 @@ impl PinnedReplaceDir {
     }
 }
 
+/// Whether `sanitized_base` belongs to Git's `refs/replace*` loose replace
+/// namespace family (e.g. `refs/replace`, `refs/replace2`, `refs/replace2/sub`).
+pub(crate) fn is_replace_namespace_base(sanitized_base: &str) -> bool {
+    sanitized_base
+        .strip_prefix("refs/")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(|first| first.starts_with("replace"))
+}
+
+/// Discover all loose replace directories under `<storage_dir>/refs/` matching
+/// `refs/replace*` (including nested subdirectories, bounded in depth and count)
+/// plus the active validated `GIT_REPLACE_REF_BASE`, strictly using
+/// `openat(..., O_DIRECTORY | O_NOFOLLOW)` so symlinks are never traversed.
+pub(crate) fn list_loose_replace_namespaces_no_follow(
+    storage_dir: &Path,
+) -> std::io::Result<Vec<String>> {
+    const MAX_REPLACE_NAMESPACE_DEPTH: usize = 16;
+    const MAX_REPLACE_NAMESPACE_DIRS: usize = 256;
+
+    let mut namespaces: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsFd, AsRawFd};
+
+        fn read_dir_entry_names(
+            dir_fd: std::os::fd::BorrowedFd<'_>,
+        ) -> std::io::Result<Vec<String>> {
+            let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let dirp = unsafe { libc::fdopendir(dup_fd) };
+            if dirp.is_null() {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    libc::close(dup_fd);
+                }
+                return Err(err);
+            }
+            struct DirGuard(*mut libc::DIR);
+            impl Drop for DirGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        libc::closedir(self.0);
+                    }
+                }
+            }
+            let _guard = DirGuard(dirp);
+            let mut names = Vec::new();
+            loop {
+                clear_errno();
+                let ent = unsafe { libc::readdir(dirp) };
+                if ent.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error().unwrap_or(0) != 0 {
+                        return Err(err);
+                    }
+                    break;
+                }
+                let name_cstr = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+                if let Ok(name) = name_cstr.to_str()
+                    && name != "."
+                    && name != ".."
+                    && !name.starts_with('.')
+                {
+                    names.push(name.to_string());
+                }
+            }
+            names.sort();
+            Ok(names)
+        }
+
+        if let Ok(root_fd) = open_dir_fd_path(storage_dir)
+            && let Ok(refs_fd) = open_subdir_no_follow(root_fd.as_fd(), "refs")
+            && let Ok(top_names) = read_dir_entry_names(refs_fd.as_fd())
+        {
+            let mut stack: Vec<(std::os::fd::OwnedFd, String, usize)> = Vec::new();
+            for name in top_names {
+                if !name.starts_with("replace")
+                    || validate_single_leaf_name(&name, "replace namespace").is_err()
+                {
+                    continue;
+                }
+                let base = format!("refs/{name}");
+                if libra_core::internal::replace::sanitize_replace_ref_base(&base).is_err() {
+                    continue;
+                }
+                if let Ok(sub_fd) = open_subdir_no_follow(refs_fd.as_fd(), &name) {
+                    if seen.insert(base.clone()) {
+                        namespaces.push(base.clone());
+                    }
+                    if namespaces.len() >= MAX_REPLACE_NAMESPACE_DIRS {
+                        break;
+                    }
+                    stack.push((sub_fd, base, 1));
+                }
+            }
+
+            while let Some((dir_fd, prefix, depth)) = stack.pop() {
+                if depth >= MAX_REPLACE_NAMESPACE_DEPTH
+                    || namespaces.len() >= MAX_REPLACE_NAMESPACE_DIRS
+                {
+                    continue;
+                }
+                let Ok(children) = read_dir_entry_names(dir_fd.as_fd()) else {
+                    continue;
+                };
+                for child in children {
+                    if validate_single_leaf_name(&child, "replace namespace").is_err()
+                        || parse_repo_oid(&child).is_ok()
+                    {
+                        continue;
+                    }
+                    let next_base = format!("{prefix}/{child}");
+                    if libra_core::internal::replace::sanitize_replace_ref_base(&next_base).is_err()
+                    {
+                        continue;
+                    }
+                    if let Ok(sub_fd) = open_subdir_no_follow(dir_fd.as_fd(), &child) {
+                        if seen.insert(next_base.clone()) {
+                            namespaces.push(next_base.clone());
+                        }
+                        if namespaces.len() >= MAX_REPLACE_NAMESPACE_DIRS {
+                            break;
+                        }
+                        stack.push((sub_fd, next_base, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = storage_dir;
+    }
+
+    if let Ok(active) = libra_core::internal::replace::effective_replace_ref_dir()
+        && seen.insert(active.clone())
+    {
+        namespaces.push(active);
+    }
+
+    namespaces.sort();
+    Ok(namespaces)
+}
+
 /// One pending replace-ref mirror entry recorded durably in
 /// `<storage_dir>/replace-ref-intent.json` BEFORE committing the ref DB
 /// transaction. Stores ONLY logical validated identifiers — NEVER raw
@@ -1280,7 +1429,7 @@ fn validate_replace_dir_no_symlink(storage_dir: &Path) -> CliResult<()> {
 
 fn active_replace_bases_for_update_ref() -> Vec<String> {
     let mut bases = vec![REPLACE_PREFIX.trim_end_matches('/').to_string()];
-    if let Ok(custom) = libra_core::internal::replace::resolve_replace_ref_base()
+    if let Ok(custom) = libra_core::internal::replace::effective_replace_ref_dir()
         && custom.starts_with("refs/")
         && !bases.iter().any(|existing| existing == &custom)
     {
@@ -1453,11 +1602,38 @@ impl PreStagedReplaceBatch {
             let UpdateRefBatchTarget::Generic { name } = &cmd.target else {
                 continue;
             };
-            let matched = bases.iter().find_map(|base| {
-                let prefix = format!("{base}/");
-                name.strip_prefix(&prefix)
-                    .map(|suffix| (base.clone(), suffix))
-            });
+            let matched = bases
+                .iter()
+                .find_map(|base| {
+                    let prefix = format!("{base}/");
+                    name.strip_prefix(&prefix)
+                        .map(|suffix| (base.clone(), suffix))
+                })
+                .or_else(|| {
+                    let (base, suffix) = name.rsplit_once('/')?;
+                    if suffix.is_empty() || parse_repo_oid(suffix).is_err() {
+                        return None;
+                    }
+                    let sanitized =
+                        libra_core::internal::replace::sanitize_replace_ref_base(base).ok()?;
+                    if is_replace_namespace_base(&sanitized) {
+                        return Some((sanitized, suffix));
+                    }
+                    if matches!(cmd.op, UpdateRefBatchOp::Delete { .. })
+                        && let Ok(storage_dir) =
+                            crate::internal::worktree_scope::request_storage_dir()
+                        && let Ok(Some(pinned)) =
+                            PinnedReplaceDir::open(&storage_dir, &sanitized, false)
+                        && pinned
+                            .read_leaf_bounded(suffix, MAX_REPLACE_LOOSE_REF_BYTES)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    {
+                        return Some((sanitized, suffix));
+                    }
+                    None
+                });
             let Some((base, suffix)) = matched else {
                 continue;
             };

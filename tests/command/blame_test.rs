@@ -8123,3 +8123,46 @@ fn lsd01_rename_porcelain_previous_matches_git() {
         "porcelain must emit previous <c1> sub/code.c across rename: {porc}"
     );
 }
+
+#[test]
+fn gic02_blame_core_quotepath_porcelain_and_incremental() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let non_ascii = "caf\u{00e9}.txt";
+    std::fs::write(p.join(non_ascii), "line1\nline2\n").expect("write v1");
+    assert_cli_success(&run_libra_command(&["add", non_ascii], p), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], p),
+        "commit v1",
+    );
+    std::fs::write(p.join(non_ascii), "line1\nline2-mod\n").expect("write v2");
+    assert_cli_success(&run_libra_command(&["add", non_ascii], p), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v2", "--no-verify"], p),
+        "commit v2",
+    );
+
+    // Default (`core.quotePath=true`) quotes both `filename` and `previous` paths.
+    for flag in ["--porcelain", "--incremental"] {
+        let quoted = run_libra_command(&["blame", flag, non_ascii], p);
+        assert_cli_success(&quoted, &format!("blame {flag} default quotePath"));
+        let q_str = String::from_utf8_lossy(&quoted.stdout);
+        assert!(
+            q_str.contains("filename \"caf\\303\\251.txt\"\n"),
+            "blame {flag} default must quote filename:\n{q_str}"
+        );
+        assert!(
+            q_str.contains(" \"caf\\303\\251.txt\"\n"),
+            "blame {flag} default must quote previous path:\n{q_str}"
+        );
+
+        let unquoted =
+            run_libra_command(&["-c", "core.quotePath=false", "blame", flag, non_ascii], p);
+        assert_cli_success(&unquoted, &format!("blame {flag} quotePath=false"));
+        let u_str = String::from_utf8_lossy(&unquoted.stdout);
+        assert!(
+            u_str.contains(&format!("filename {non_ascii}\n")) && !u_str.contains("\\303\\251"),
+            "blame {flag} with core.quotePath=false must emit unquoted UTF-8 path:\n{u_str}"
+        );
+    }
+}

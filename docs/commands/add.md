@@ -568,7 +568,7 @@ overrides.
 | Interactive select | `git add -i` / `--interactive` | N/A | N/A |
 | Edit diff before staging | `git add -e` / `--edit` | N/A | N/A |
 | Chmod only | `git add --chmod=+x` | `libra add --chmod=+x` (non-regular index entries are refused with exit 1) | N/A |
-| Sparse checkout paths | `git add --sparse` | N/A | N/A |
+| Sparse checkout paths | `git add --sparse` | N/A | `libra add --sparse` |
 | Ignore file | `.gitignore` | N/A (jj uses `.gitignore`) | `.gitignore` + `.libraignore` |
 | Structured JSON output | N/A | N/A | `--json` / `--machine` |
 | Error hints | Minimal | N/A | Every error type has an actionable hint |
@@ -637,3 +637,7 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
 
 - **In-place hashing & parallel batching (`GIC-03` / `#611`)**: uses in-place object hashing (`tiered.rs` / `object.rs`) and hoisted ignore/pathspec evaluation with parallel staging batches for large `add` workloads.
 - **Object-index batch replay hook (`GII-16` AC3)**: debug builds support `LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH` to verify zero per-object enqueues and batched replay transactions.
+
+## Wave AH Notes (`CSR2-01`)
+
+- **Sparse-checkout boundary enforcement (`#551`)**: `add`, `add --chmod=+x`, and `add --renormalize` refuse paths outside the active `.libra/info/sparse-checkout` definition with no staged change unless `--sparse` is explicitly passed (`t3705#16` / `TC-0034`).

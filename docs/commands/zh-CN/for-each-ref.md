@@ -115,3 +115,8 @@ libra --json for-each-ref --remotes
 ## 结构化输出
 
 `--json` 和 `--machine` 返回标准 Libra 信封。`data` 是 entries 数组，每项包含 `refname`、`objectname` 和 `objecttype` 字段，并且对 symbolic refs（例如 `refs/remotes/<remote>/HEAD`）额外包含可选 `symref` 字段（target ref name）。
+
+## Wave AH 补充说明（`RBT-01`、`LSD-15`）
+
+- **`%(tag)` 与 `%(trailers[:opts])` 原子（`RBT-01` / `#533`）**：支持输出附注标签头名 `%(tag)` 与 RFC 822 消息 trailers（`%(trailers)` 及 `only`/`unfold`/`valueonly`/`separator=...`/`key=...` 选项，`TC-2853`/`TC-2932`）。
+- **自定义 replace 命名空间枚举与通配（`LSD-15` / `#960`）**：枚举 `refs/replace/*` 及自定义 `refs/replace*/*`（`GIT_REPLACE_REF_BASE`）松散替换引用，支持 `'refs/replace*/**'` 等 Git wildmatch 通配符（`TC-1736`）。

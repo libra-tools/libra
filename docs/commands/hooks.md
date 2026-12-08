@@ -412,3 +412,7 @@ other safely supported events as well.
 | `0` | Codex event recorded, skipped, or acknowledged after malformed/unbound ingress, a callback outside any Libra repository (including `SessionEnd`), or an advisory nonterminal capture failure; other providers may also return success after a normal skip |
 | `1` | Reserved for ordinary non-hook CLI failures; malformed hook input does not use this code |
 | `128` | A non-Codex hook rejected malformed ingress with `LBR-AGENT-008`, was invoked outside a Libra repository (`LBR-REPO-001`), found a damaged active repository (`LBR-REPO-003` / `LBR-REPO-002` / `LBR-IO-001`), encountered another fatal capture error, or a trusted Codex `SessionEnd` could not persist durable recovery evidence, was a redelivery of a still-retained terminal artifact, or arrived from a working directory other than the session's recorded one |
+
+## Wave AH Notes (`CSR2-09`)
+
+- **Git environment parity in repository hooks (`#718`)**: repository lifecycle hooks (see [Repository hooks](repository-hooks.md), including `post-checkout` on unborn and committed `checkout -b`) export `GIT_DIR` and `GIT_WORK_TREE` alongside `LIBRA_DIR` and `LIBRA_WORK_TREE`.

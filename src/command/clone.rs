@@ -894,8 +894,14 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
                     let path = format!("{prefix}{}", item.name);
                     if matches!(item.mode, TreeItemMode::Tree) {
                         walk(item.id, &format!("{path}/"), index)?;
-                    } else if matches!(item.mode, TreeItemMode::Blob) {
-                        let mut entry = git_internal::internal::index::IndexEntry {
+                    } else {
+                        let mode = match item.mode {
+                            TreeItemMode::BlobExecutable => 0o100755,
+                            TreeItemMode::Link => 0o120000,
+                            TreeItemMode::Commit => 0o160000,
+                            _ => 0o100644,
+                        };
+                        let entry = git_internal::internal::index::IndexEntry {
                             ctime: git_internal::internal::index::Time::from_system_time(
                                 std::time::UNIX_EPOCH,
                             ),
@@ -904,20 +910,13 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
                             ),
                             dev: 0,
                             ino: 0,
-                            mode: 0o100644,
+                            mode,
                             uid: 0,
                             gid: 0,
                             size: 0,
                             hash: item.id,
                             flags: git_internal::internal::index::Flags::new(path.len() as u16),
                             name: path.clone(),
-                        };
-                        entry.mode = if matches!(item.mode, TreeItemMode::BlobExecutable) {
-                            0o100755
-                        } else if matches!(item.mode, TreeItemMode::Link) {
-                            0o120000
-                        } else {
-                            0o100644
                         };
                         index.add(entry);
                     }
@@ -975,6 +974,21 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
     for dir in dirs {
         let _ = std::fs::remove_dir(&dir);
     }
+    // Persist `.libra/info/sparse-checkout` with the initial cone-mode root rules
+    // (`/*` and `!/*/`) so `sparse-checkout`, `checkout`, `switch`, `reset`,
+    // `restore`, `mv`, `rm`, `add`, and `merge` share one authoritative rule file.
+    let worktree_gitdir = crate::utils::util::try_get_worktree_gitdir(None).map_err(|source| {
+        CloneError::SetupFailed {
+            message: format!("failed to locate worktree metadata dir for --sparse: {source}"),
+        }
+    })?;
+    crate::internal::sparse_checkout::write_rules_file(
+        &worktree_gitdir,
+        &crate::internal::sparse_checkout::SparseCheckoutRules::cone_root_only(),
+    )
+    .map_err(|source| CloneError::SetupFailed {
+        message: format!("failed to write sparse-checkout rules for --sparse: {source}"),
+    })?;
     Ok(())
 }
 
@@ -4113,8 +4127,16 @@ async fn clone_into_destination(
     if args.sparse && !args.bare && !args.no_checkout {
         apply_sparse_cone_clone().await?;
         materialize_cone_entries()?;
-        let _ = ConfigKv::set("core.sparseCheckout", "true", false).await;
-        let _ = ConfigKv::set("core.sparseCheckoutCone", "true", false).await;
+        ConfigKv::set("core.sparseCheckout", "true", false)
+            .await
+            .map_err(|source| CloneError::SetupFailed {
+                message: format!("failed to set core.sparseCheckout=true: {source}"),
+            })?;
+        ConfigKv::set("core.sparseCheckoutCone", "true", false)
+            .await
+            .map_err(|source| CloneError::SetupFailed {
+                message: format!("failed to set core.sparseCheckoutCone=true: {source}"),
+            })?;
     }
 
     // lore.md 2.11: auto-register the source as an object alternate for a LOCAL

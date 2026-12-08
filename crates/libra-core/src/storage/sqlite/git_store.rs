@@ -466,6 +466,49 @@ impl SqliteGitStore {
             }
         }
 
+        // Enforce D/F namespace exclusivity for `refs/tags/*` inside the same
+        // SQLite write transaction so `refs/tags/foo` and `refs/tags/foo/bar`
+        // can never coexist.
+        if let (RefKey::Tag { name: tag_name }, Some(_)) = (key, new_target) {
+            let full_tag = if tag_name.starts_with("refs/tags/") {
+                tag_name.clone()
+            } else {
+                format!("refs/tags/{tag_name}")
+            };
+            let tag_rows = reference::Entity::find()
+                .filter(reference::Column::Kind.eq(ConfigKind::Tag))
+                .all(txn)
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "list tags for D/F conflict check",
+                        err,
+                    )
+                })?;
+            let existing_tags: Vec<String> = tag_rows
+                .into_iter()
+                .filter_map(|row| row.name)
+                .map(|n| {
+                    if n.starts_with("refs/tags/") {
+                        n
+                    } else {
+                        format!("refs/tags/{n}")
+                    }
+                })
+                .collect();
+            if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                &full_tag,
+                existing_tags.iter().map(String::as_str),
+                Some(full_tag.as_str()),
+            ) {
+                return Err(StorageBackendError::RefNamespaceConflict {
+                    target: full_tag,
+                    conflicting,
+                });
+            }
+        }
+
         // Apply ref mutation. Replace existing rows via delete+insert inside the
         // same write transaction when the target actually changes so SQLite's
         // AUTOINCREMENT `reference.id` monotonically advances for ABA safety.
@@ -2384,6 +2427,8 @@ impl GitStore for SqliteGitStore {
 
         let mut created_or_updated_local: Vec<(usize, String)> = Vec::new();
         let mut deleted_local: HashSet<String> = HashSet::new();
+        let mut created_or_updated_tags: Vec<(usize, String)> = Vec::new();
+        let mut deleted_tags: HashSet<String> = HashSet::new();
         let mut created_or_updated_generic: Vec<(usize, String)> = Vec::new();
         let mut deleted_generic: HashSet<String> = HashSet::new();
 
@@ -2550,6 +2595,25 @@ impl GitStore for SqliteGitStore {
                     deleted_local.insert(name.clone());
                 }
                 (
+                    UpdateRefBatchTarget::Tag { name },
+                    UpdateRefBatchOp::Update { .. } | UpdateRefBatchOp::Create { .. },
+                ) => {
+                    let full = if name.starts_with("refs/tags/") {
+                        name.clone()
+                    } else {
+                        format!("refs/tags/{name}")
+                    };
+                    created_or_updated_tags.push((idx, full));
+                }
+                (UpdateRefBatchTarget::Tag { name }, UpdateRefBatchOp::Delete { .. }) => {
+                    let full = if name.starts_with("refs/tags/") {
+                        name.clone()
+                    } else {
+                        format!("refs/tags/{name}")
+                    };
+                    deleted_tags.insert(full);
+                }
+                (
                     UpdateRefBatchTarget::Generic { name },
                     UpdateRefBatchOp::Update { .. } | UpdateRefBatchOp::Create { .. },
                 ) => created_or_updated_generic.push((idx, name.clone())),
@@ -2590,6 +2654,48 @@ impl GitStore for SqliteGitStore {
                         Some(*idx),
                         UpdateRefBatchRejection::NamespaceConflict {
                             ref_name: format!("refs/heads/{branch_name}"),
+                            conflicting,
+                        },
+                    )));
+                }
+            }
+        }
+
+        if !created_or_updated_tags.is_empty() {
+            let rows = reference::Entity::find()
+                .filter(reference::Column::Kind.eq(ConfigKind::Tag))
+                .all(&self.conn)
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "list tags for D/F", err)
+                })?;
+            let mut projected: Vec<String> = rows
+                .into_iter()
+                .filter_map(|r| r.name)
+                .map(|n| {
+                    if n.starts_with("refs/tags/") {
+                        n
+                    } else {
+                        format!("refs/tags/{n}")
+                    }
+                })
+                .filter(|n| !deleted_tags.contains(n))
+                .collect();
+            for (_, name) in &created_or_updated_tags {
+                if !projected.iter().any(|n| n == name) {
+                    projected.push(name.clone());
+                }
+            }
+            for (idx, tag_name) in &created_or_updated_tags {
+                if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                    tag_name,
+                    projected.iter().map(String::as_str),
+                    Some(tag_name.as_str()),
+                ) {
+                    return Ok(Some((
+                        Some(*idx),
+                        UpdateRefBatchRejection::NamespaceConflict {
+                            ref_name: tag_name.clone(),
                             conflicting,
                         },
                     )));
@@ -2711,6 +2817,7 @@ impl GitStore for SqliteGitStore {
         }
 
         let mut created_or_updated_local: Vec<(usize, String)> = Vec::new();
+        let mut created_or_updated_tags: Vec<(usize, String)> = Vec::new();
         let mut created_or_updated_generic: Vec<(usize, String)> = Vec::new();
         let mut created_or_updated_symref_shared: Vec<(usize, String)> = Vec::new();
         let mut outcomes: Vec<UpdateRefCommandOutcome> = Vec::with_capacity(req.commands.len());
@@ -3620,6 +3727,7 @@ impl GitStore for SqliteGitStore {
                         });
                     }
                     if let Some(new_oid) = new_value {
+                        created_or_updated_tags.push((idx, eff_full_ref.clone()));
                         match existing {
                             Some(row) => {
                                 let mut active: reference::ActiveModel = row.into();
@@ -3789,6 +3897,43 @@ impl GitStore for SqliteGitStore {
                         failed_index: Some(*idx),
                         rejection: UpdateRefBatchRejection::NamespaceConflict {
                             ref_name: format!("refs/heads/{branch_name}"),
+                            conflicting,
+                        },
+                    });
+                }
+            }
+        }
+
+        if !created_or_updated_tags.is_empty() {
+            let rows = reference::Entity::find()
+                .filter(reference::Column::Kind.eq(ConfigKind::Tag))
+                .all(&txn)
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "list tags for D/F", err)
+                })?;
+            let live_tags: Vec<String> = rows
+                .into_iter()
+                .filter_map(|r| r.name)
+                .map(|n| {
+                    if n.starts_with("refs/tags/") {
+                        n
+                    } else {
+                        format!("refs/tags/{n}")
+                    }
+                })
+                .collect();
+            for (idx, tag_name) in &created_or_updated_tags {
+                if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                    tag_name,
+                    live_tags.iter().map(String::as_str),
+                    Some(tag_name.as_str()),
+                ) {
+                    drop(txn);
+                    return Ok(UpdateRefBatchOutcome::Rejected {
+                        failed_index: Some(*idx),
+                        rejection: UpdateRefBatchRejection::NamespaceConflict {
+                            ref_name: tag_name.clone(),
                             conflicting,
                         },
                     });

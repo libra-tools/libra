@@ -657,3 +657,149 @@ fn test_add_patch_prompt_bytes_match_git() {
     );
     assert!(text.contains("y - stage this hunk"), "{text}");
 }
+
+/// GIC-06 (#663 AC3 / A663-01 / A663-02 / I663-02 V3): self-contained
+/// end-to-end reproduction of `t/t3701-add-interactive.sh`:
+/// - `#72`: `libra -C subdir add -p ..`
+/// - `#73`: `GIT_TRACE=$PWD/trace.out libra add -p .` emits `trace: built-in:`
+///   containing the passed arguments and NOT matching
+///   `^trace: (built-in|exec|run_command): .*not-changed`
+/// - `#124/#125/#126/#127/#130` (`TC-0038..TC-0042`): `add -p --no-auto-advance`
+///   navigation, decision revision, hunk summary, splitting, and selective
+///   multi-file staging with `GIT_TRACE` active.
+#[test]
+fn gic06_t3701_trace_and_no_auto_advance_tc0038_to_tc0042() {
+    let repo = create_committed_repo();
+    let root = repo.path();
+
+    // Setup tracked files: `changed.txt`, `not-changed`, and `subdir/nested.txt`.
+    fs::create_dir_all(root.join("subdir")).expect("mkdir subdir");
+    commit_file(root, "changed.txt", "before\n", "add changed");
+    commit_file(root, "not-changed", "stable\n", "add not-changed");
+    commit_file(root, "subdir/nested.txt", "nested0\n", "add nested");
+
+    // 1. t3701#72: `libra -C subdir add -p ..`
+    fs::write(root.join("changed.txt"), "after-72\n").expect("edit changed.txt");
+    let t72 = run_libra_command_with_stdin(&["-C", "subdir", "add", "-p", ".."], root, "y\n");
+    assert_cli_success(&t72, "t3701#72 -C subdir add -p ..");
+    assert!(
+        cached_diff(root).contains("+after-72"),
+        "t3701#72 should stage changed.txt via ..:\n{}",
+        cached_diff(root)
+    );
+    assert_cli_success(&run_libra_command(&["reset"], root), "reset after t72");
+
+    // 2. t3701#73: `GIT_TRACE=$PWD/trace.out libra add -p .`
+    let trace_dir = tempdir().expect("trace dir");
+    let trace_out = trace_dir.path().join("trace.out");
+    let trace_str = trace_out.to_str().expect("utf-8 trace path");
+    fs::write(root.join("changed.txt"), "after-73\n").expect("edit changed.txt for #73");
+    let t73 = run_libra_command_with_stdin_and_env(
+        &["add", "-p", "."],
+        root,
+        "y\n",
+        &[("GIT_TRACE", trace_str)],
+    );
+    assert_cli_success(&t73, "t3701#73 GIT_TRACE add -p .");
+    assert!(
+        trace_out.is_file(),
+        "trace.out must be created as regular file"
+    );
+    let trace_content = fs::read_to_string(&trace_out).expect("read trace.out");
+    let builtin_re =
+        regex::Regex::new(r"(?m)^trace: built-in: libra add -p \.$").expect("valid regex");
+    assert!(
+        builtin_re.is_match(&trace_content),
+        "t3701#73 trace must record built-in args, got:\n{trace_content}"
+    );
+    let forbidden_re = regex::Regex::new(r"(?m)^trace: (built-in|exec|run_command): .*not-changed")
+        .expect("valid regex");
+    assert!(
+        !forbidden_re.is_match(&trace_content),
+        "t3701#73 trace must not mention unmodified `not-changed`, got:\n{trace_content}"
+    );
+    let cached73 = cached_diff(root);
+    assert!(cached73.contains("+after-73"), "{cached73}");
+    assert!(!cached73.contains("not-changed"), "{cached73}");
+    assert_cli_success(&run_libra_command(&["reset"], root), "reset after t73");
+    fs::write(root.join("changed.txt"), "before\n").expect("restore changed.txt");
+
+    // 3. t3701#124..#127/#130 (TC-0038..TC-0042): `--no-auto-advance` flows with GIT_TRACE.
+    write_numbered(&root.join("alpha.txt"), 30);
+    write_numbered(&root.join("beta.txt"), 12);
+    assert_cli_success(
+        &run_libra_command(&["add", "alpha.txt", "beta.txt"], root),
+        "add alpha/beta",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add alpha beta", "--no-verify"], root),
+        "commit alpha/beta",
+    );
+    change_lines(
+        &root.join("alpha.txt"),
+        30,
+        &[(2, "A-hunk1"), (20, "A-hunk2")],
+    );
+    change_lines(&root.join("beta.txt"), 12, &[(4, "B-isl1"), (6, "B-isl2")]);
+
+    // TC-0038 (#124): `n`, navigate `>` to beta, `<` back to alpha, see `(was: n)`, revise to `y`.
+    let tc38 = run_libra_command_with_stdin(
+        &["add", "-p", "--no-auto-advance", "alpha.txt", "beta.txt"],
+        root,
+        "n\n>\n<\ny\nq\n",
+    );
+    assert_cli_success(&tc38, "TC-0038 (#124)");
+    assert!(stdout(&tc38).contains("(was: n)"), "{}", stdout(&tc38));
+    assert!(cached_diff(root).contains("+A-hunk1"));
+    assert!(!cached_diff(root).contains("+A-hunk2"));
+    assert_cli_success(&run_libra_command(&["reset"], root), "reset TC-0038");
+
+    // TC-0039 (#125): multi-hunk `j`/`k`/`g` navigation stays on hunk after `y`/`n`.
+    let tc39 = run_libra_command_with_stdin(
+        &["add", "-p", "--no-auto-advance", "alpha.txt"],
+        root,
+        "g2\ny\nk\nn\nq\n",
+    );
+    assert_cli_success(&tc39, "TC-0039 (#125)");
+    let out39 = stdout(&tc39);
+    assert!(out39.contains("(2/2) Stage this hunk (was: y)"), "{out39}");
+    assert!(out39.contains("(1/2) Stage this hunk (was: n)"), "{out39}");
+    assert!(cached_diff(root).contains("+A-hunk2"));
+    assert!(!cached_diff(root).contains("+A-hunk1"));
+    assert_cli_success(&run_libra_command(&["reset"], root), "reset TC-0039");
+
+    // TC-0040 (#126): `?` shows `HUNKS SUMMARY` only when all hunks are decided.
+    let tc40 = run_libra_command_with_stdin(
+        &["add", "-p", "--no-auto-advance", "alpha.txt"],
+        root,
+        "y\nJ\nn\n?\nq\n",
+    );
+    assert_cli_success(&tc40, "TC-0040 (#126)");
+    assert!(
+        stdout(&tc40).contains("HUNKS SUMMARY - Hunks: 2, USE: 1, SKIP: 1"),
+        "{}",
+        stdout(&tc40)
+    );
+    assert_cli_success(&run_libra_command(&["reset"], root), "reset TC-0040");
+
+    // TC-0041 (#127) & TC-0042 (#130): split + cross-file + GIT_TRACE recording args.
+    let trace_130 = trace_dir.path().join("trace-130.out");
+    let tc41_42 = run_libra_command_with_stdin_and_env(
+        &["add", "-p", "--no-auto-advance", "alpha.txt", "beta.txt"],
+        root,
+        "y\n>\ns\nn\nJ\ny\nq\n",
+        &[("GIT_TRACE", trace_130.to_str().expect("utf-8 trace_130"))],
+    );
+    assert_cli_success(&tc41_42, "TC-0041/TC-0042 (#127/#130)");
+    let cached42 = cached_diff(root);
+    assert!(cached42.contains("+A-hunk1"), "{cached42}");
+    assert!(!cached42.contains("+A-hunk2"), "{cached42}");
+    assert!(!cached42.contains("+B-isl1"), "{cached42}");
+    assert!(cached42.contains("+B-isl2"), "{cached42}");
+    let trace_130_body = fs::read_to_string(&trace_130).expect("read trace_130");
+    assert!(
+        trace_130_body
+            .contains("trace: built-in: libra add -p --no-auto-advance alpha.txt beta.txt"),
+        "expected built-in args in TC-0042 trace:\n{trace_130_body}"
+    );
+}

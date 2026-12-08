@@ -14332,3 +14332,159 @@ async fn branch_delete_fails_closed_when_sqlite_bisect_table_missing() {
         );
     }
 }
+
+/// CSR2-02 AC3 (#671): Upstream `t3200-branch.sh` #41–#43 (`TC-0220`, `TC-0221`,
+/// `TC-0222`) — deleting branches while on an unborn orphan branch:
+/// - Without upstream (unborn HEAD), `branch -d` refuses with `not fully merged`
+///   (never `fatal: cannot get HEAD commit`).
+/// - With a configured upstream that contains the branch, `branch -d` succeeds
+///   even when HEAD is unborn (matching Git `builtin/branch.c:check_branch_commit`).
+/// - With a configured upstream that does NOT contain the branch, `branch -d`
+///   refuses with `not fully merged`.
+#[test]
+fn csr2_02_t3200_orphan_branch_delete_sequences() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("a.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Branch merged into main, with upstream tracking main.
+    assert_cli_success(
+        &run_libra_command(&["branch", "merged-with-upstream", &c1], p),
+        "create merged-with-upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--set-upstream-to=main", "merged-with-upstream"],
+            p,
+        ),
+        "set upstream for merged-with-upstream",
+    );
+
+    // Advance main so c1 is strictly behind main.
+    fs::write(p.join("a.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "commit c2",
+    );
+
+    // Branch without upstream (at main).
+    assert_cli_success(
+        &run_libra_command(&["branch", "to-delete-no-upstream"], p),
+        "create to-delete-no-upstream",
+    );
+
+    // Diverged branch tracking main (NOT merged into main).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "unmerged-with-upstream", &c1], p),
+        "checkout -b unmerged-with-upstream",
+    );
+    fs::write(p.join("diverge.txt"), "diverge\n").expect("write diverge");
+    assert_cli_success(
+        &run_libra_command(&["add", "diverge.txt"], p),
+        "add diverge",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "diverge", "--no-verify"], p),
+        "commit diverge",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--set-upstream-to=main", "unmerged-with-upstream"],
+            p,
+        ),
+        "set upstream for unmerged-with-upstream",
+    );
+
+    // Switch to an unborn orphan branch (t3200#41-#43).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "orphan"], p),
+        "checkout --orphan orphan",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "HEAD"], p)
+            .status
+            .success(),
+        "HEAD must be unborn on orphan branch"
+    );
+
+    // 1. Unborn HEAD + no upstream: `branch -d` must fail with `not fully merged` (not `cannot get HEAD commit`).
+    let del_no_up = run_libra_command(&["branch", "-d", "to-delete-no-upstream"], p);
+    assert_eq!(
+        del_no_up.status.code(),
+        Some(1),
+        "branch -d on unborn HEAD without upstream must exit 1; stderr={}",
+        String::from_utf8_lossy(&del_no_up.stderr)
+    );
+    let stderr_no_up = String::from_utf8_lossy(&del_no_up.stderr);
+    assert!(
+        stderr_no_up.contains("not fully merged"),
+        "expected 'not fully merged' diagnostic, got: {stderr_no_up}"
+    );
+    assert!(
+        !stderr_no_up.contains("cannot get HEAD commit"),
+        "must not emit 'cannot get HEAD commit': {stderr_no_up}"
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["rev-parse", "--verify", "refs/heads/to-delete-no-upstream"],
+            p,
+        ),
+        "to-delete-no-upstream must still exist",
+    );
+
+    // 2. Unborn HEAD + merged into configured upstream (`main`): `branch -d` must succeed.
+    let del_merged_up = run_libra_command(&["branch", "-d", "merged-with-upstream"], p);
+    assert_cli_success(
+        &del_merged_up,
+        "branch -d merged-with-upstream on unborn HEAD must succeed",
+    );
+    assert!(
+        !run_libra_command(
+            &["rev-parse", "--verify", "refs/heads/merged-with-upstream"],
+            p
+        )
+        .status
+        .success(),
+        "merged-with-upstream must be deleted"
+    );
+
+    // 3. Unborn HEAD + NOT merged into configured upstream (`main`): `branch -d` must fail with `not fully merged`.
+    let del_unmerged_up = run_libra_command(&["branch", "-d", "unmerged-with-upstream"], p);
+    assert_eq!(
+        del_unmerged_up.status.code(),
+        Some(1),
+        "branch -d unmerged-with-upstream must exit 1; stderr={}",
+        String::from_utf8_lossy(&del_unmerged_up.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&del_unmerged_up.stderr).contains("not fully merged"),
+        "expected 'not fully merged', got: {}",
+        String::from_utf8_lossy(&del_unmerged_up.stderr)
+    );
+
+    // 4. `branch -D` force-deletes cleanly on unborn HEAD, and cleanup `checkout main` works.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "to-delete-no-upstream"], p),
+        "branch -D on unborn HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "main"], p),
+        "checkout back to main from unborn orphan",
+    );
+}

@@ -35,6 +35,7 @@ flowchart TD
 ## 实现历史
 
 - 2026-12-06 Wave AC（`CSN-10` / `#783`）：新增顶层 `libra verify-commit` 子命令（`--raw`/`--no-raw`、`-v`/`--verbose`/`--no-verbose`、`<COMMIT>...`、`--json`），并与 `log`/`show` 的 `--show-signature` / `log.showSignature` 共享 `verify_commit_signature_detailed` 与 `extract_unsigned_commit_payload`；集成测试落位 `tests/command/verify_commit_test.rs`。
+- 2026-12-08 Wave AH（`CSN-04` / `#762`）：原始载荷验签支持带 `encoding <charset>` 头与非 UTF-8 提交消息（`TC-0792`）。
 
 ## 当前状态
 

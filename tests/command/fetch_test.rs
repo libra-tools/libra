@@ -10678,3 +10678,294 @@ fn cfp19_remote_origin_fetch_clone_remote_add_and_overlapping_refspec_prune_tc13
         c2
     );
 }
+
+/// RBT-01 (#533 / TC-1370): `libra fetch --prune --tags <remote> <branch>`
+/// fetches new tags while pruning ZERO unrelated remote-tracking refs or tags.
+#[test]
+fn rbt01_fetch_prune_tags_with_branch_tc1370() {
+    use crate::command::{run_libra_command, run_libra_command_with_env};
+
+    let root = tempdir().unwrap();
+    let src = root.path().join("upstream");
+    assert_cli_success(
+        &run_libra_command(&["init", src.to_str().unwrap()], root.path()),
+        "init upstream",
+    );
+    let identity: &[(&str, &str)] = &[
+        ("LIBRA_COMMITTER_NAME", "t"),
+        ("LIBRA_COMMITTER_EMAIL", "t@t"),
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@t"),
+    ];
+    std::fs::write(src.join("a.txt"), "1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &src), "add a");
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "--no-gpg-sign", "-m", "c1"], &src, identity),
+        "commit c1",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "b1"], &src), "branch b1");
+    assert_cli_success(&run_libra_command(&["branch", "b2"], &src), "branch b2");
+    assert_cli_success(&run_libra_command(&["tag", "t1"], &src), "tag t1");
+    assert_cli_success(&run_libra_command(&["tag", "t2"], &src), "tag t2");
+
+    let dst = root.path().join("clone");
+    assert_cli_success(
+        &run_libra_command(&["init", dst.to_str().unwrap()], root.path()),
+        "init clone",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", src.to_str().unwrap()], &dst),
+        "remote add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--tags", "origin"], &dst),
+        "initial fetch --tags",
+    );
+
+    // Delete b2 and t2 upstream, and create a new tag t3.
+    assert_cli_success(&run_libra_command(&["branch", "-D", "b2"], &src), "del b2");
+    assert_cli_success(&run_libra_command(&["tag", "-d", "t2"], &src), "del t2");
+    assert_cli_success(&run_libra_command(&["tag", "t3"], &src), "tag t3");
+
+    // TC-1370: `fetch --prune --tags origin main` must fetch t3 and prune NOTHING.
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prune", "--tags", "origin", "main"], &dst),
+        "fetch --prune --tags origin main",
+    );
+    for surviving in [
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/b1",
+        "refs/remotes/origin/b2",
+        "refs/tags/t1",
+        "refs/tags/t2",
+        "refs/tags/t3",
+    ] {
+        assert!(
+            run_libra_command(&["show-ref", "--verify", surviving], &dst)
+                .status
+                .success(),
+            "TC-1370: expected {surviving} to exist after `fetch --prune --tags origin main`"
+        );
+    }
+}
+
+/// RBT-01 (#533 / TC-1371): `libra fetch --prune --tags <remote> <branch-refspec>`
+/// prunes strictly within the branch refspec destination while keeping local tags
+/// and fetching new upstream tags.
+#[test]
+fn rbt01_fetch_prune_tags_with_branch_refspec_tc1371() {
+    use crate::command::{run_libra_command, run_libra_command_with_env};
+
+    let root = tempdir().unwrap();
+    let src = root.path().join("upstream");
+    assert_cli_success(
+        &run_libra_command(&["init", src.to_str().unwrap()], root.path()),
+        "init upstream",
+    );
+    let identity: &[(&str, &str)] = &[
+        ("LIBRA_COMMITTER_NAME", "t"),
+        ("LIBRA_COMMITTER_EMAIL", "t@t"),
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@t"),
+    ];
+    std::fs::write(src.join("a.txt"), "1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &src), "add a");
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "--no-gpg-sign", "-m", "c1"], &src, identity),
+        "commit c1",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "b1"], &src), "branch b1");
+    assert_cli_success(&run_libra_command(&["branch", "b2"], &src), "branch b2");
+    assert_cli_success(&run_libra_command(&["tag", "t1"], &src), "tag t1");
+    assert_cli_success(&run_libra_command(&["tag", "t2"], &src), "tag t2");
+
+    let dst = root.path().join("clone");
+    assert_cli_success(
+        &run_libra_command(&["init", dst.to_str().unwrap()], root.path()),
+        "init clone",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", src.to_str().unwrap()], &dst),
+        "remote add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--tags", "origin"], &dst),
+        "initial fetch --tags",
+    );
+
+    assert_cli_success(&run_libra_command(&["branch", "-D", "b2"], &src), "del b2");
+    assert_cli_success(&run_libra_command(&["tag", "-d", "t2"], &src), "del t2");
+    assert_cli_success(&run_libra_command(&["tag", "t3"], &src), "tag t3");
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "fetch",
+                "--prune",
+                "--tags",
+                "origin",
+                "refs/heads/*:refs/remotes/origin/*",
+            ],
+            &dst,
+        ),
+        "fetch --prune --tags origin refs/heads/*:refs/remotes/origin/*",
+    );
+    assert!(
+        !run_libra_command(&["show-ref", "--verify", "refs/remotes/origin/b2"], &dst)
+            .status
+            .success(),
+        "TC-1371: stale tracking branch origin/b2 must be pruned"
+    );
+    for surviving in [
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/b1",
+        "refs/tags/t1",
+        "refs/tags/t2",
+        "refs/tags/t3",
+    ] {
+        assert!(
+            run_libra_command(&["show-ref", "--verify", surviving], &dst)
+                .status
+                .success(),
+            "TC-1371: expected {surviving} to survive branch-refspec prune"
+        );
+    }
+}
+
+/// RBT-01 (#533 / TC-1371): `libra fetch --prune` with a tag-destination refspec
+/// (`refs/tags/*:refs/tags/*`) and multi-refspec (`refs/heads/*:refs/remotes/origin/*`
+/// + `refs/tags/*:refs/tags/*`) prunes strictly within the named destination(s).
+#[test]
+fn rbt01_fetch_prune_tag_and_multi_refspec_tc1371() {
+    use crate::command::{run_libra_command, run_libra_command_with_env};
+
+    let root = tempdir().unwrap();
+    let src = root.path().join("upstream");
+    assert_cli_success(
+        &run_libra_command(&["init", src.to_str().unwrap()], root.path()),
+        "init upstream",
+    );
+    let identity: &[(&str, &str)] = &[
+        ("LIBRA_COMMITTER_NAME", "t"),
+        ("LIBRA_COMMITTER_EMAIL", "t@t"),
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@t"),
+    ];
+    std::fs::write(src.join("a.txt"), "1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &src), "add a");
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "--no-gpg-sign", "-m", "c1"], &src, identity),
+        "commit c1",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "b1"], &src), "branch b1");
+    assert_cli_success(&run_libra_command(&["branch", "b2"], &src), "branch b2");
+    assert_cli_success(&run_libra_command(&["tag", "t1"], &src), "tag t1");
+    assert_cli_success(&run_libra_command(&["tag", "t2"], &src), "tag t2");
+
+    // Clone A: tag-only wildcard destination refspec prunes stale tags only.
+    let clone_a = root.path().join("clone_a");
+    assert_cli_success(
+        &run_libra_command(&["init", clone_a.to_str().unwrap()], root.path()),
+        "init clone_a",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", src.to_str().unwrap()],
+            &clone_a,
+        ),
+        "remote add clone_a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--tags", "origin"], &clone_a),
+        "initial fetch clone_a",
+    );
+
+    // Clone B: multi-refspec (branches + tags) prunes both stale branches and stale tags.
+    let clone_b = root.path().join("clone_b");
+    assert_cli_success(
+        &run_libra_command(&["init", clone_b.to_str().unwrap()], root.path()),
+        "init clone_b",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", src.to_str().unwrap()],
+            &clone_b,
+        ),
+        "remote add clone_b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--tags", "origin"], &clone_b),
+        "initial fetch clone_b",
+    );
+
+    assert_cli_success(&run_libra_command(&["branch", "-D", "b2"], &src), "del b2");
+    assert_cli_success(&run_libra_command(&["tag", "-d", "t2"], &src), "del t2");
+    assert_cli_success(&run_libra_command(&["tag", "t3"], &src), "tag t3");
+
+    // Clone A: `fetch --prune origin refs/tags/*:refs/tags/*` prunes t2, fetches t3, keeps origin/b2.
+    assert_cli_success(
+        &run_libra_command(
+            &["fetch", "--prune", "origin", "refs/tags/*:refs/tags/*"],
+            &clone_a,
+        ),
+        "fetch --prune origin refs/tags/*:refs/tags/*",
+    );
+    assert!(
+        !run_libra_command(&["show-ref", "--verify", "refs/tags/t2"], &clone_a)
+            .status
+            .success(),
+        "stale tag refs/tags/t2 must be pruned by refs/tags/*:refs/tags/*"
+    );
+    for surviving in [
+        "refs/tags/t1",
+        "refs/tags/t3",
+        "refs/remotes/origin/b1",
+        "refs/remotes/origin/b2",
+    ] {
+        assert!(
+            run_libra_command(&["show-ref", "--verify", surviving], &clone_a)
+                .status
+                .success(),
+            "expected {surviving} to survive tag-only prune"
+        );
+    }
+
+    // Clone B: multi-refspec prunes BOTH origin/b2 and refs/tags/t2, while keeping b1, t1, t3.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "fetch",
+                "--prune",
+                "--tags",
+                "origin",
+                "refs/heads/*:refs/remotes/origin/*",
+                "refs/tags/*:refs/tags/*",
+            ],
+            &clone_b,
+        ),
+        "fetch --prune --tags multi-refspec",
+    );
+    assert!(
+        !run_libra_command(
+            &["show-ref", "--verify", "refs/remotes/origin/b2"],
+            &clone_b
+        )
+        .status
+        .success(),
+        "stale tracking branch origin/b2 must be pruned by multi-refspec"
+    );
+    assert!(
+        !run_libra_command(&["show-ref", "--verify", "refs/tags/t2"], &clone_b)
+            .status
+            .success(),
+        "stale tag refs/tags/t2 must be pruned by multi-refspec"
+    );
+    for surviving in ["refs/remotes/origin/b1", "refs/tags/t1", "refs/tags/t3"] {
+        assert!(
+            run_libra_command(&["show-ref", "--verify", surviving], &clone_b)
+                .status
+                .success(),
+            "expected {surviving} to survive multi-refspec prune"
+        );
+    }
+}

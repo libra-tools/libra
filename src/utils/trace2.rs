@@ -29,7 +29,7 @@ use std::{
     process::{Command, ExitStatus},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -123,6 +123,7 @@ struct Trace2State {
     sid: String,
     started_at: Instant,
     next_child_id: AtomicU64,
+    active_promisor_fetches: Arc<AtomicUsize>,
 }
 
 impl Trace2State {
@@ -139,6 +140,7 @@ impl Trace2State {
             sid: format!("{ts}-P{pid:08x}-{seq}"),
             started_at: Instant::now(),
             next_child_id: AtomicU64::new(0),
+            active_promisor_fetches: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -366,6 +368,7 @@ impl Drop for VirtualChildHandle {
 /// finished or dropped. Performs zero allocation and zero I/O when trace2 is inactive.
 pub struct PromisorFetchGuard {
     child: Option<VirtualChildHandle>,
+    active_counter: Option<Arc<AtomicUsize>>,
 }
 
 impl PromisorFetchGuard {
@@ -373,6 +376,14 @@ impl PromisorFetchGuard {
     pub fn finish(mut self, code: i32) {
         if let Some(child) = self.child.take() {
             child.finish(code);
+        }
+    }
+}
+
+impl Drop for PromisorFetchGuard {
+    fn drop(&mut self) {
+        if let Some(counter) = self.active_counter.take() {
+            counter.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -679,6 +690,13 @@ impl Trace2Session {
         command: &mut Command,
         trace_argv: &[&str],
     ) -> std::io::Result<ExitStatus> {
+        // Inherit `LIBRA_TRACE`/`GIT_TRACE` across child spawns (`DEFER-I663-05`)
+        // and emit a `trace: run_command:` line when tracing is active (`GIC-06`).
+        crate::utils::trace::propagate_trace_env(command);
+        if let Some((program, rest)) = trace_argv.split_first() {
+            crate::utils::trace::emit_run_command_trace(program, rest);
+        }
+
         let Some(state) = &self.state else {
             return command.status();
         };
@@ -851,6 +869,21 @@ pub fn record_perf_data(category: &str, key: &str, value: u64) {
     }
 }
 
+/// Emit a structured integer `data` record (`..{key}:{value}` in
+/// `GIT_TRACE2_PERF` and `{"event":"data",...}` in `GIT_TRACE2_EVENT`) on the
+/// active task-local trace2 session (`CFP-17`).
+#[allow(dead_code)]
+pub(crate) fn emit_data_int(category: &str, key: &str, value: u64) {
+    record_perf_data(category, key, value);
+}
+
+/// Emit a `promisor` / `fetch_count:<count>` `data` record to active trace2
+/// sinks (`CFP-17` / `t6421`).
+#[allow(dead_code)]
+pub(crate) fn emit_fetch_count(count: u64) {
+    emit_data_int("promisor", "fetch_count", count);
+}
+
 /// Record a string telemetry datum on the active task-local trace2 session
 /// (or `Trace2Session::from_env()` when called outside CLI scope).
 pub fn record_data_str(category: &str, key: &str, value: &str) {
@@ -882,8 +915,25 @@ pub fn start_virtual_git_child(git_args: &[&str]) -> Option<VirtualChildHandle> 
 /// `fetch.negotiationAlgorithm=noop` + `promisor` / `fetch_count:<N>` data line).
 pub fn start_promisor_fetch(remote_name: &str, object_count: u64) -> PromisorFetchGuard {
     let session = current_session().unwrap_or_else(|| Arc::new(Trace2Session::from_env()));
+    let Some(state) = session.state.as_ref() else {
+        return PromisorFetchGuard {
+            child: None,
+            active_counter: None,
+        };
+    };
     if !session.is_enabled() {
-        return PromisorFetchGuard { child: None };
+        return PromisorFetchGuard {
+            child: None,
+            active_counter: None,
+        };
+    }
+    let counter = Arc::clone(&state.active_promisor_fetches);
+    if counter.fetch_add(1, Ordering::AcqRel) > 0 {
+        counter.fetch_sub(1, Ordering::AcqRel);
+        return PromisorFetchGuard {
+            child: None,
+            active_counter: None,
+        };
     }
     let trace_argv = [
         "git",
@@ -899,7 +949,10 @@ pub fn start_promisor_fetch(remote_name: &str, object_count: u64) -> PromisorFet
     ];
     let child = session.start_virtual_child(&trace_argv);
     session.emit_data_intmax("promisor", "fetch_count", object_count);
-    PromisorFetchGuard { child }
+    PromisorFetchGuard {
+        child,
+        active_counter: Some(counter),
+    }
 }
 
 /// Run a traced subprocess using the active task-local session if present,
@@ -1189,5 +1242,47 @@ mod tests {
         assert_eq!(events[1]["value"], "3");
         assert_eq!(events[2]["event"], "child_exit");
         assert_eq!(events[2]["code"], 0);
+    }
+
+    #[tokio::test]
+    async fn emit_data_int_and_fetch_count_record_perf_and_event_data() {
+        let dir = tempdir().expect("tempdir");
+        let event_path = dir.path().join("data.jsonl");
+        let perf_path = dir.path().join("data.perf");
+        let session = Arc::new(Trace2Session::for_paths(
+            Some(event_path.clone()),
+            Some(perf_path.clone()),
+        ));
+
+        with_session(Arc::clone(&session), async {
+            emit_data_int("fetch", "total-rounds", 2);
+            emit_fetch_count(12);
+        })
+        .await;
+
+        let perf = std::fs::read_to_string(&perf_path).expect("read perf trace");
+        assert!(
+            perf.lines()
+                .any(|line| line.contains("| fetch") && line.contains("..total-rounds:2")),
+            "missing fetch total-rounds perf line:\n{perf}"
+        );
+        assert!(
+            perf.lines()
+                .any(|line| line.contains("| promisor") && line.contains("..fetch_count:12")),
+            "missing promisor fetch_count perf line:\n{perf}"
+        );
+
+        let event_text = std::fs::read_to_string(&event_path).expect("read event trace");
+        let events: Vec<Value> = event_text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid json line"))
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["category"], "fetch");
+        assert_eq!(events[0]["key"], "total-rounds");
+        assert_eq!(events[0]["value"], "2");
+        assert_eq!(events[1]["category"], "promisor");
+        assert_eq!(events[1]["key"], "fetch_count");
+        assert_eq!(events[1]["value"], "12");
     }
 }

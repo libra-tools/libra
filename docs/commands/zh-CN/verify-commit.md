@@ -109,3 +109,7 @@ error: commit '<rev>' not found.
 | 未提供 `<COMMIT>` 参数 | `LBR-CLI-001` | `129` |
 | 提交对象损坏无法加载 | `LBR-REPO-002` | `128` |
 | 不在 Libra 仓库中 | `LBR-REPO-001` | `128` |
+
+## Wave AH 补充说明（`CSN-04`）
+
+- **非 UTF-8 与 `encoding` 头提交验签（`#762`）**：直接基于原始提交载荷字节校验签名，完整保留 `encoding <charset>` 头与非 UTF-8 消息（`TC-0792`）。

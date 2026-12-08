@@ -5,7 +5,7 @@
 ## 兼容性
 
 - 级别：`intentionally-different`。
-- MATERIALIZING 形式 — 顶层 `sparse-checkout` 命令和 `clone --sparse` — 仍然拒绝（D10）。`mv --sparse` / `rm --sparse` 保持已接受 no-op（skip-worktree cone membership 仍未实现）。
+- 若需要基于 `.libra/info/sparse-checkout` 与 `skip-worktree` 的工作树稀疏物化（cone / non-cone 模式），请使用 [`libra sparse-checkout`](sparse-checkout.md) 与 `libra clone --sparse`（Wave AH `CSR2-01` / `CFP-17` 重开历史 D10 交付）；`mv --sparse` 与 `rm --sparse` 均已实现完整稀疏检出语义。`libra sparse-view` 继续作为严格只读、不改动工作树的显示过滤扩展。
 
 ## 设计
 
@@ -37,6 +37,6 @@ libra sparse-view disable                  # 关闭（保留 patterns）
 libra sparse-view clear                    # 删除所有 patterns 并禁用
 ```
 
-## 延后项（非 v1）
+## 职责边界
 
-Cone mode（自动包含父目录 + 完整子树）；任何 materialization（这是被拒绝的 D10 sparse-checkout）。
+`libra sparse-view` 刻意保持只读、永不物化或裁剪工作树文件；如需 cone/non-cone 工作树稀疏物化，请使用 [`libra sparse-checkout`](sparse-checkout.md)。

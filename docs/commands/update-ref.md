@@ -215,3 +215,7 @@ tag refs whose object exists in the store.
 ## Wave AG Notes (`CFP-19`)
 
 - Persists arbitrary `refs/*` custom namespaces (for example `refs/pull/42/head` and `refs/bundles/*`) in `generic_reference` across both SQLite and pure-Redb backends, advertised in local fetch and pruned cleanly (`TC-1382`, `TC-1384`).
+
+## Wave AH Notes (`LSD-15`)
+
+- **Custom replace ref namespaces (`#960`)**: supports creating, updating, and deleting loose replace refs across `refs/replace/*` and custom `GIT_REPLACE_REF_BASE` / `refs/replace*/*` namespaces (including `--stdin` cleanup pipelines from `for-each-ref 'refs/replace*/**'`).

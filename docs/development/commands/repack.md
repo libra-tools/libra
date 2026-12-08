@@ -46,3 +46,5 @@ flowchart TD
 - `cargo test --test command_test maintenance` 保持全绿（gc / incremental-repack 已改调共享写入器）。
 
 - 2026-12-06（Wave AD `PLM-08` / `#674`）：新增 `--cruft` / `--cruft-expiration`（写出 `.mtimes` v1 cruft pack）与 `-b` / `--write-bitmap-index`（写出 `.bitmap` v1 可达性位图索引，位于 `crates/libra-core/src/internal/pack_bitmap.rs`）。
+
+- 2026-12-08 Wave AH（`GIC-02` / `#557`）：接入级联 `repack.writeBitmaps` 配置。

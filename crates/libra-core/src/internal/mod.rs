@@ -53,6 +53,7 @@ pub mod source_scan;
 #[cfg(test)]
 mod source_scan_tests;
 pub mod sparse;
+pub mod sparse_checkout;
 #[doc(hidden)]
 pub mod status_io_worker;
 #[doc(hidden)]

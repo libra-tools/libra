@@ -62,7 +62,7 @@ fast-forward 与 already-up-to-date 不读取该配置。任意 clean/smudge fil
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会围绕整棵树改写工作区（或索引/stash），而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：`pull` 的稀疏重写尚未实现（请改用 `fetch` 配合支持稀疏视图的 `merge`/`checkout`/`switch`/`reset`/`restore`）。
 
 | 标志 / 参数 | 说明 | 示例 |
 |-----------------|-------------|---------|

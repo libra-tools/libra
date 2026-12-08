@@ -13,7 +13,7 @@ use git_internal::{
 use serde::Serialize;
 
 use super::{
-    branch, reset,
+    branch,
     restore::{self},
     status,
 };
@@ -1296,10 +1296,25 @@ fn target_index_for_commit(commit_id: &ObjectHash) -> Result<Index, SwitchError>
             ))
         })?;
 
-    let mut index = Index::new();
-    reset::rebuild_index_from_tree(&tree, &mut index, "").map_err(|e| {
+    // Build the path-only target index directly from tree entries without
+    // loading blob objects so partial clones (`--filter=blob:none --sparse`)
+    // never fail or trigger promisor fetches during preflight path checks.
+    let items = tree.get_plain_items_with_mode().map_err(|e| {
         repo_corrupt_switch_error(format!("failed to inspect target tree state: {e}"))
     })?;
+    let mut index = Index::new();
+    for (rel_path, hash, mode) in items {
+        let name = util::path_to_string(&rel_path);
+        let mut entry = git_internal::internal::index::IndexEntry::new_from_blob(name, hash, 0);
+        entry.mode = match mode {
+            TreeItemMode::Blob => 0o100644,
+            TreeItemMode::BlobExecutable => 0o100755,
+            TreeItemMode::Link => 0o120000,
+            TreeItemMode::Commit => 0o160000,
+            TreeItemMode::Tree => 0o040000,
+        };
+        index.add(entry);
+    }
     Ok(index)
 }
 

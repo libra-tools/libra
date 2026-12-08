@@ -276,3 +276,7 @@ When **no** explicit positive revision is given and `<file>` is absent from `HEA
 
 - **Full ignore-rev & reverse parity (`DEFER-548-02/04`)**: `--ignore-rev` and `--ignore-revs-file` support annotated tag peeling, repeated/mixed cascading, and merge-commit ignoring; `--reverse` supports non-`--first-parent` merge DAGs and lifts previously forbidden modifier combinations.
 - **Additional blame options (`DEFER-548-01/03/05`)**: supports `-L :<funcname>`, `-n` / `--show-number`, `--contents <FILE>`, `--color-lines`, `--color-by-age`, `--score-debug`, `--progress` / `--no-progress`, `--show-stats`, full porcelain `previous` headers, and Windows staged-worktree blame.
+
+## Wave AH Notes (`CSN-04`, `GIC-02`)
+
+- **Config & encoding parity**: honors cascaded `diff.indentHeuristic`, `core.quotePath` (`GIC-02` / `#557`), and `i18n.logOutputEncoding` (`CSN-04` / `#762`).

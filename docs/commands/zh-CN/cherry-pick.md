@@ -50,7 +50,7 @@ libra cherry-pick (--continue | --skip | --abort | --quit)
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会围绕整棵树改写工作区（或索引/stash），而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：`cherry-pick` 的稀疏重写尚未实现（请先 `sparse-checkout disable` 或在完整检出下运行）。
 
 ### `-n`, `--no-commit`
 

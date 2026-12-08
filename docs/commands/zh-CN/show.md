@@ -318,3 +318,7 @@ libra --json show HEAD              # 结构化 JSON 输出
 
 - 新增 `--full-diff` 与 `--no-color-moved-ws`（支持 `blocks`/`zebra`/`dimmed-zebra` 移动行着色，`DEFER-DIFF-14`）。
 - 全模式按文件应用 `--diff-filter`（覆盖根提交、含连字符过滤器值与未知类别 exit-`129` 诊断）。
+
+## Wave AH 补充说明（`CSN-04`、`GIC-02`）
+
+- **提交编码与路径引号**：经由 `RawCommit` 按 `i18n.logOutputEncoding` 转码带 `encoding <charset>` 头的提交（`CSN-04` / `#762`），并遵循级联 `core.quotePath` 配置（`GIC-02` / `#557`）。

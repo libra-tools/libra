@@ -296,6 +296,30 @@ fn render_human_status(
     args: &StatusArgs,
     buffer: &mut Vec<u8>,
 ) -> CliResult<()> {
+    if args.display_comment_prefix {
+        let mut raw = Vec::new();
+        render_human_status_inner(data, args, &mut raw)?;
+        for line in raw.split_inclusive(|&b| b == b'\n') {
+            if line == b"\n" {
+                buffer.extend_from_slice(b"#\n");
+            } else if line.starts_with(b"\t") {
+                buffer.push(b'#');
+                buffer.extend_from_slice(line);
+            } else {
+                buffer.extend_from_slice(b"# ");
+                buffer.extend_from_slice(line);
+            }
+        }
+        return Ok(());
+    }
+    render_human_status_inner(data, args, buffer)
+}
+
+fn render_human_status_inner(
+    data: &StatusData,
+    args: &StatusArgs,
+    buffer: &mut Vec<u8>,
+) -> CliResult<()> {
     let write_error =
         |err: io::Error| crate::utils::output::stdout_write_error("write status output", err);
 

@@ -756,6 +756,21 @@ enum TagError {
     #[error("tag '{0}' already exists")]
     AlreadyExists(String),
 
+    #[error(
+        "cannot lock ref 'refs/tags/{name}': '{conflicting}' exists; cannot create 'refs/tags/{name}'"
+    )]
+    NamespaceConflict { name: String, conflicting: String },
+
+    #[error("commit ancestry contains a cycle")]
+    AncestryCycle,
+
+    #[error("tag message preserved at {path}")]
+    WithPreservedEditMsg {
+        #[source]
+        inner: Box<TagError>,
+        path: std::path::PathBuf,
+    },
+
     #[allow(dead_code)]
     #[error("tag '{0}' not found")]
     NotFound(String),
@@ -982,6 +997,16 @@ impl From<TagError> for CliError {
                     .with_hint(format!("delete it first with 'libra tag -d {name}'."))
                     .with_hint("or choose a different tag name.")
             }
+            TagError::NamespaceConflict { .. } => CliError::fatal(message)
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+            TagError::AncestryCycle => CliError::fatal(message)
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt),
+            TagError::WithPreservedEditMsg { inner, path } => {
+                CliError::from(*inner)
+                    .with_hint(format!("The tag message has been left in {}", path.display()))
+            }
             TagError::NotFound(name) => CliError::fatal(format!("tag '{name}' not found"))
                 .with_stable_code(StableErrorCode::CliInvalidTarget)
                 .with_hint("use 'libra tag -l' to list available tags."),
@@ -1135,7 +1160,10 @@ fn resolve_tag_message(args: &TagArgs) -> Result<Option<String>, TagError> {
 /// instruction block; on save, comment lines are stripped (`git stripspace`
 /// semantics). An empty result aborts the tag, matching Git's "no tag message
 /// given" behavior.
-async fn compose_tag_message(name: &str, base: Option<&str>) -> Result<String, TagError> {
+async fn compose_tag_message(
+    name: &str,
+    base: Option<&str>,
+) -> Result<(String, std::path::PathBuf), TagError> {
     use std::io::IsTerminal;
 
     let body = base.unwrap_or("");
@@ -1164,6 +1192,11 @@ async fn compose_tag_message(name: &str, base: Option<&str>) -> Result<String, T
     // worktrees composing a tag message at the same time would truncate each
     // other's `TAG_EDITMSG`. The buffer is transient scratch, so it lives in
     // THIS worktree's gitdir (identical path for the main worktree).
+    //
+    // Pass `abort_on_failure = true` so a failing editor aborts tag creation;
+    // unlink `TAG_EDITMSG` ONLY in the caller after `run_create_tag` succeeds
+    // (RBT-01 / TC-2919), preserving the user's composed tag message on any
+    // subsequent failure (e.g. `refs/tags/*` D/F conflict or signing error).
     let path = crate::utils::util::request_worktree_gitdir_strict().join("TAG_EDITMSG");
     let raw = crate::command::editor::edit_message(&path, &template, &editor_cmd, true)
         .await
@@ -1173,7 +1206,7 @@ async fn compose_tag_message(name: &str, base: Option<&str>) -> Result<String, T
     if message.is_empty() {
         return Err(TagError::EmptyEditedMessage);
     }
-    Ok(message)
+    Ok((message, path))
 }
 
 /// Clean an edited tag-message buffer with `git stripspace` semantics (Git's
@@ -1258,7 +1291,7 @@ async fn create_tag(tag_name: &str, message: Option<String>, force: bool) {
 
 #[cfg(test)]
 async fn create_tag_safe(tag_name: &str, message: Option<String>, force: bool) -> CliResult<()> {
-    run_create_tag(tag_name, message, force, false, None, false)
+    run_create_tag(tag_name, message, force, false, None, None, false)
         .await
         .map(|_| ())
         .map_err(CliError::from)?;
@@ -1269,6 +1302,9 @@ fn map_create_tag_error(tag_name: &str, error: tag::CreateTagError) -> TagError 
     match error {
         tag::CreateTagError::AlreadyExists(existing_tag_name) => {
             TagError::AlreadyExists(existing_tag_name)
+        }
+        tag::CreateTagError::NamespaceConflict { name, conflicting } => {
+            TagError::NamespaceConflict { name, conflicting }
         }
         tag::CreateTagError::HeadUnborn => TagError::HeadUnborn,
         tag::CreateTagError::ResolveHead(source) => TagError::ResolveHead(source),
@@ -1456,24 +1492,40 @@ async fn run_tag_with_raw(
             &parsed_trailers,
         ))
     };
-    let message = if wants_editor {
-        Some(compose_tag_message(name, base_message.as_deref()).await?)
+    let (message, editmsg_path) = if wants_editor {
+        let (composed, path) = compose_tag_message(name, base_message.as_deref()).await?;
+        (Some(composed), Some(path))
     } else {
-        base_message
+        (base_message, None)
     };
-    Ok((
-        run_create_tag(
-            name,
-            message,
-            args.force,
-            should_sign,
-            target,
-            create_reflog,
-        )
-        .await?,
-        Vec::new(),
-        None,
-    ))
+    let created = match run_create_tag(
+        name,
+        message,
+        args.force,
+        should_sign,
+        args.local_user.as_deref(),
+        target,
+        create_reflog,
+    )
+    .await
+    {
+        Ok(output) => {
+            if let Some(path) = editmsg_path {
+                let _ = std::fs::remove_file(&path);
+            }
+            output
+        }
+        Err(err) => {
+            if let Some(path) = editmsg_path {
+                return Err(TagError::WithPreservedEditMsg {
+                    inner: Box::new(err),
+                    path,
+                });
+            }
+            return Err(err);
+        }
+    };
+    Ok((created, Vec::new(), None))
 }
 
 /// When overwriting an existing annotated tag via `-f` and the editor path
@@ -1762,13 +1814,26 @@ async fn run_create_tag(
     message: Option<String>,
     force: bool,
     sign: bool,
+    local_user: Option<&str>,
     target: Option<tag::TagTarget>,
     create_reflog: bool,
 ) -> Result<TagOutput, TagError> {
-    let created =
-        tag::create_with_target_and_reflog(tag_name, message, force, sign, target, create_reflog)
-            .await
-            .map_err(|error| map_create_tag_error(tag_name, error))?;
+    let prebuilt_tag = if sign && let Some(ref msg) = message {
+        maybe_build_external_signed_tag(tag_name, msg, local_user, target).await?
+    } else {
+        None
+    };
+    let created = tag::create_with_target_and_reflog_prebuilt(
+        tag_name,
+        message,
+        force,
+        sign,
+        target,
+        create_reflog,
+        prebuilt_tag,
+    )
+    .await
+    .map_err(|error| map_create_tag_error(tag_name, error))?;
     Ok(TagOutput::Create {
         name: created.name,
         hash: created.target.to_string(),
@@ -1780,6 +1845,905 @@ async fn run_create_tag(
         message: created.message,
         previous_hash: created.previous_target,
     })
+}
+
+const MAX_TAG_SIGNING_PROCESS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TAG_SIGNATURE_FILE_BYTES: usize = 1024 * 1024;
+const MAX_TAG_ALLOWED_SIGNERS_FILE_BYTES: usize = 1024 * 1024;
+const MAX_TAG_SSH_VERIFY_PRINCIPALS: usize = 64;
+const DEFAULT_TAG_SIGNING_TIMEOUT_MS: u64 = 30_000;
+
+fn tag_signing_timeout() -> std::time::Duration {
+    let ms = std::env::var("LIBRA_SIGNING_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_TAG_SIGNING_TIMEOUT_MS);
+    std::time::Duration::from_millis(ms)
+}
+
+fn write_tag_private_file(path: &std::path::Path, content: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content)?;
+    file.flush()?;
+    Ok(())
+}
+
+fn read_tag_regular_file_bounded(
+    path: &std::path::Path,
+    max_bytes: usize,
+    no_follow: bool,
+) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = libc::O_CLOEXEC;
+        if no_follow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    #[cfg(not(unix))]
+    if no_follow {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to follow symlink",
+            ));
+        }
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
+async fn read_tag_stream_bounded<R>(mut reader: R, limit: usize) -> Result<Vec<u8>, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("failed reading signing subprocess stream: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > limit {
+            return Err(format!(
+                "signing subprocess output exceeded maximum {limit} bytes"
+            ));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+struct TagSubprocessOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+async fn run_tag_signing_subprocess(
+    program: &str,
+    args: &[std::ffi::OsString],
+    stdin_payload: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Result<TagSubprocessOutput, String> {
+    use std::process::Stdio;
+
+    use tokio::io::AsyncWriteExt;
+
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run signing program '{program}': {e}"))?;
+    let child_stdin = child.stdin.take();
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("signing program '{program}' stdout pipe unavailable"))?;
+    let child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("signing program '{program}' stderr pipe unavailable"))?;
+
+    let io_future = async {
+        let write_fut = async move {
+            if let (Some(mut stdin), Some(payload)) = (child_stdin, stdin_payload) {
+                // Ignore BrokenPipe if the child exited early (e.g. invalid key).
+                match stdin.write_all(payload).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to write payload to signing program '{program}': {e}"
+                        ));
+                    }
+                }
+                let _ = stdin.shutdown().await;
+            }
+            Ok::<(), String>(())
+        };
+        let stdout_fut =
+            read_tag_stream_bounded(child_stdout, MAX_TAG_SIGNING_PROCESS_OUTPUT_BYTES);
+        let stderr_fut =
+            read_tag_stream_bounded(child_stderr, MAX_TAG_SIGNING_PROCESS_OUTPUT_BYTES);
+        let ((), stdout, stderr) = tokio::try_join!(write_fut, stdout_fut, stderr_fut)?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("failed waiting for signing program '{program}': {e}"))?;
+        Ok::<TagSubprocessOutput, String>(TagSubprocessOutput {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+
+    match tokio::time::timeout(timeout, io_future).await {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "signing program '{program}' timed out after {}ms",
+            timeout.as_millis()
+        )),
+    }
+}
+
+fn is_tag_literal_ssh_public_key(s: &str) -> bool {
+    let trimmed = s.trim();
+    matches!(
+        trimmed.split_ascii_whitespace().next(),
+        Some(
+            "ssh-ed25519"
+                | "ssh-rsa"
+                | "ssh-dss"
+                | "ecdsa-sha2-nistp256"
+                | "ecdsa-sha2-nistp384"
+                | "ecdsa-sha2-nistp521"
+                | "sk-ssh-ed25519@openssh.com"
+                | "sk-ecdsa-sha2-nistp256@openssh.com"
+        )
+    )
+}
+
+fn tag_ssh_key_file_is_public(path: &std::path::Path) -> bool {
+    let Ok(bytes) = read_tag_regular_file_bounded(path, 64 * 1024, false) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .is_some_and(is_tag_literal_ssh_public_key)
+}
+
+async fn resolve_tagger_signature() -> git_internal::internal::object::signature::Signature {
+    use git_internal::internal::object::signature::{Signature, SignatureType};
+
+    let name = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "user.name",
+    )
+    .await
+    .ok()
+    .flatten()
+    .filter(|v| !v.trim().is_empty())
+    .or_else(|| {
+        std::env::var("GIT_COMMITTER_NAME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    })
+    .unwrap_or_else(|| "user".to_string());
+    let email = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "user.email",
+    )
+    .await
+    .ok()
+    .flatten()
+    .filter(|v| !v.trim().is_empty())
+    .or_else(|| {
+        std::env::var("GIT_COMMITTER_EMAIL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    })
+    .unwrap_or_else(|| "user@example.com".to_string());
+    Signature::new(SignatureType::Tagger, name, email)
+}
+
+async fn external_gpg_sign_tag_payload(
+    program: &str,
+    payload: &[u8],
+    keyid: Option<&str>,
+    configured_key: Option<String>,
+    tagger: &git_internal::internal::object::signature::Signature,
+) -> Result<String, TagError> {
+    let signing_key = match keyid.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) => k.to_string(),
+        None => configured_key.unwrap_or_else(|| format!("{} <{}>", tagger.name, tagger.email)),
+    };
+    let args = [
+        std::ffi::OsString::from("--status-fd=2"),
+        std::ffi::OsString::from("-bsau"),
+        std::ffi::OsString::from(&signing_key),
+    ];
+    let output = run_tag_signing_subprocess(program, &args, Some(payload), tag_signing_timeout())
+        .await
+        .map_err(TagError::VaultSign)?;
+
+    let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        let detail = if stderr_text.is_empty() {
+            format!(
+                "gpg failed to sign the data (program '{program}' exited with {})",
+                output.status
+            )
+        } else {
+            format!("gpg failed to sign the data:\n{stderr_text}")
+        };
+        return Err(TagError::VaultSign(detail));
+    }
+
+    let has_sig_created = output.stderr.split(|&b| b == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        line.starts_with(b"[GNUPG:] SIG_CREATED ")
+    });
+    if !has_sig_created {
+        let detail = if stderr_text.is_empty() {
+            format!(
+                "gpg failed to sign the data: program '{program}' did not report [GNUPG:] SIG_CREATED"
+            )
+        } else {
+            format!("gpg failed to sign the data: missing [GNUPG:] SIG_CREATED:\n{stderr_text}")
+        };
+        return Err(TagError::VaultSign(detail));
+    }
+
+    let stdout_text = String::from_utf8(output.stdout).map_err(|_| {
+        TagError::VaultSign(format!(
+            "gpg failed to sign the data: program '{program}' produced non-UTF-8 signature output"
+        ))
+    })?;
+    let trimmed = stdout_text.trim_end_matches(['\r', '\n']);
+    if !trimmed.starts_with("-----BEGIN PGP SIGNATURE-----")
+        || !trimmed.ends_with("-----END PGP SIGNATURE-----")
+    {
+        let detail = if stderr_text.is_empty() {
+            format!(
+                "gpg failed to sign the data: program '{program}' did not produce a PGP signature block"
+            )
+        } else {
+            format!("gpg failed to sign the data: invalid PGP signature output:\n{stderr_text}")
+        };
+        return Err(TagError::VaultSign(detail));
+    }
+    Ok(format!("{trimmed}\n"))
+}
+
+async fn ssh_sign_tag_payload(payload: &[u8], keyid: Option<&str>) -> Result<String, TagError> {
+    let raw_key = match keyid.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) => k.to_string(),
+        None => crate::command::history_config::user_signing_key()
+            .await
+            .map_err(|e| TagError::VaultSign(e.to_string()))?
+            .ok_or_else(|| {
+                TagError::VaultSign(
+                    "gpg.format=ssh requires user.signingkey to be configured".to_string(),
+                )
+            })?,
+    };
+    let program = crate::command::history_config::gpg_ssh_program()
+        .await
+        .map_err(|e| TagError::VaultSign(e.to_string()))?
+        .unwrap_or_else(|| "ssh-keygen".to_string());
+
+    enum SshKeySource {
+        LiteralPublicKey(String),
+        FilePath {
+            path: std::path::PathBuf,
+            use_agent: bool,
+        },
+    }
+
+    let key_source = if let Some(literal) = raw_key.strip_prefix("key::") {
+        let literal = literal.trim();
+        if literal.is_empty() {
+            return Err(TagError::VaultSign(
+                "gpg.format=ssh literal public key after 'key::' is empty".to_string(),
+            ));
+        }
+        SshKeySource::LiteralPublicKey(literal.to_string())
+    } else if is_tag_literal_ssh_public_key(&raw_key) {
+        SshKeySource::LiteralPublicKey(raw_key.clone())
+    } else {
+        let expanded =
+            std::path::PathBuf::from(crate::command::config::expand_home_tilde(&raw_key));
+        if let Ok(meta) = std::fs::metadata(&expanded)
+            && !meta.is_file()
+        {
+            return Err(TagError::VaultSign(format!(
+                "SSH signing key '{}' is not a regular file",
+                expanded.display()
+            )));
+        }
+        let use_agent = tag_ssh_key_file_is_public(&expanded);
+        SshKeySource::FilePath {
+            path: expanded,
+            use_agent,
+        }
+    };
+
+    let use_agent = match &key_source {
+        SshKeySource::LiteralPublicKey(_) => true,
+        SshKeySource::FilePath { use_agent, .. } => *use_agent,
+    };
+    if use_agent
+        && std::env::var_os("SSH_AUTH_SOCK")
+            .filter(|v| !v.is_empty())
+            .is_none()
+    {
+        return Err(TagError::VaultSign(
+            "SSH signing with a public key requires ssh-agent (SSH_AUTH_SOCK is not set)"
+                .to_string(),
+        ));
+    }
+
+    let temp_dir = tempfile::tempdir().map_err(|e| {
+        TagError::VaultSign(format!(
+            "failed to create temporary directory for SSH signing: {e}"
+        ))
+    })?;
+    let payload_path = temp_dir.path().join("payload");
+    write_tag_private_file(&payload_path, payload)
+        .map_err(|e| TagError::VaultSign(format!("failed to write SSH signing payload: {e}")))?;
+
+    let key_path = match key_source {
+        SshKeySource::LiteralPublicKey(literal) => {
+            let pub_path = temp_dir.path().join("signing.pub");
+            write_tag_private_file(&pub_path, format!("{literal}\n").as_bytes()).map_err(|e| {
+                TagError::VaultSign(format!("failed to write literal SSH public key: {e}"))
+            })?;
+            pub_path
+        }
+        SshKeySource::FilePath { path, .. } => path,
+    };
+
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "-Y".into(),
+        "sign".into(),
+        "-n".into(),
+        "git".into(),
+        "-f".into(),
+        key_path.into_os_string(),
+    ];
+    if use_agent {
+        args.push("-U".into());
+    }
+    args.push(payload_path.into_os_string());
+
+    let output = run_tag_signing_subprocess(&program, &args, None, tag_signing_timeout())
+        .await
+        .map_err(TagError::VaultSign)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        drop(temp_dir);
+        return Err(TagError::VaultSign(if stderr.is_empty() {
+            format!(
+                "SSH signing program '{program}' failed with status {}",
+                output.status
+            )
+        } else {
+            format!("SSH signing program '{program}' failed: {stderr}")
+        }));
+    }
+
+    let sig_path = temp_dir.path().join("payload.sig");
+    let sig_bytes = read_tag_regular_file_bounded(&sig_path, MAX_TAG_SIGNATURE_FILE_BYTES, true)
+        .map_err(|e| TagError::VaultSign(format!("failed to read SSH signature output: {e}")))?;
+    drop(temp_dir);
+
+    let sig_text = String::from_utf8(sig_bytes).map_err(|_| {
+        TagError::VaultSign(format!(
+            "SSH signing program '{program}' produced non-UTF-8 signature output"
+        ))
+    })?;
+    let trimmed = sig_text.trim_end_matches(['\r', '\n']);
+    if !trimmed.starts_with("-----BEGIN SSH SIGNATURE-----")
+        || !trimmed.ends_with("-----END SSH SIGNATURE-----")
+    {
+        return Err(TagError::VaultSign(format!(
+            "SSH signing program '{program}' did not produce an SSH signature block"
+        )));
+    }
+    Ok(format!("{trimmed}\n"))
+}
+
+/// Build an externally signed annotated tag when `gpg.format=ssh`,
+/// `gpg.program`, `GNUPGHOME`, or `user.signingkey` is configured. Returns
+/// `Ok(None)` when external signing is unconfigured so `tag.rs` falls back to
+/// the repository vault PGP key.
+async fn maybe_build_external_signed_tag(
+    tag_name: &str,
+    message: &str,
+    local_user: Option<&str>,
+    target: Option<tag::TagTarget>,
+) -> Result<Option<tag::PrebuiltAnnotatedTag>, TagError> {
+    let gpg_format = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "gpg.format",
+    )
+    .await
+    .map_err(|e| TagError::VaultSign(format!("failed to read config 'gpg.format': {e:#}")))?;
+
+    enum ExternalSignerKind {
+        Ssh,
+        OpenPgp {
+            program: String,
+            configured_key: Option<String>,
+        },
+    }
+
+    let signer_kind = match gpg_format.as_deref() {
+        Some("ssh") => ExternalSignerKind::Ssh,
+        Some("x509") => {
+            return Err(TagError::VaultSign(
+                "gpg.format 'x509' is not supported".to_string(),
+            ));
+        }
+        Some(other) if other != "openpgp" => {
+            return Err(TagError::VaultSign(format!(
+                "invalid value for 'gpg.format': '{other}'"
+            )));
+        }
+        None | Some("openpgp") => {
+            let gpg_program = crate::command::config::resolve_gpg_program()
+                .await
+                .map_err(|e| {
+                    TagError::VaultSign(format!("failed to read config 'gpg.program': {e:#}"))
+                })?;
+            let configured_key = crate::command::history_config::user_signing_key()
+                .await
+                .map_err(|e| TagError::VaultSign(e.to_string()))?;
+            let gnupg_home_set = std::env::var_os("GNUPGHOME").is_some_and(|v| !v.is_empty());
+            if gpg_program.is_none() && !gnupg_home_set && configured_key.is_none() {
+                return Ok(None);
+            }
+            ExternalSignerKind::OpenPgp {
+                program: gpg_program.unwrap_or_else(|| "gpg".to_string()),
+                configured_key,
+            }
+        }
+        Some(_) => unreachable!(),
+    };
+
+    let resolved_target = match target {
+        Some(target) => target,
+        None => match crate::internal::head::Head::current_commit_result().await {
+            Ok(Some(head_commit_id)) => tag::TagTarget {
+                id: head_commit_id,
+                kind: ObjectType::Commit,
+            },
+            Ok(None) => return Err(TagError::HeadUnborn),
+            Err(source) => return Err(TagError::ResolveHead(source)),
+        },
+    };
+
+    let tagger = resolve_tagger_signature().await;
+    let normalized_msg = tag::normalize_signed_tag_message(message);
+    let unsigned_payload =
+        tag::build_unsigned_tag_payload(resolved_target, tag_name, &tagger, &normalized_msg)
+            .map_err(|err| map_create_tag_error(tag_name, err))?;
+
+    let armored = match signer_kind {
+        ExternalSignerKind::Ssh => ssh_sign_tag_payload(&unsigned_payload, local_user).await?,
+        ExternalSignerKind::OpenPgp {
+            program,
+            configured_key,
+        } => {
+            external_gpg_sign_tag_payload(
+                &program,
+                &unsigned_payload,
+                local_user,
+                configured_key,
+                &tagger,
+            )
+            .await?
+        }
+    };
+
+    let signed_msg = format!("{normalized_msg}{armored}");
+    let signed_tag = git_internal::internal::object::tag::Tag::new(
+        resolved_target.id,
+        resolved_target.kind,
+        tag_name.to_string(),
+        tagger,
+        signed_msg,
+    );
+    Ok(Some(tag::PrebuiltAnnotatedTag {
+        tag: signed_tag,
+        display_message: message.to_string(),
+    }))
+}
+
+fn parse_external_gpg_verify_ok(status_bytes: &[u8]) -> bool {
+    let mut sig_result_count = 0usize;
+    let mut saw_non_good = false;
+    let mut saw_trust_never = false;
+
+    for raw_line in status_bytes.split(|&b| b == b'\n') {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let Some(rest) = line.strip_prefix("[GNUPG:] ") else {
+            continue;
+        };
+        let Some(token) = rest.split(' ').next() else {
+            continue;
+        };
+        match token {
+            "GOODSIG" => {
+                sig_result_count += 1;
+            }
+            "BADSIG" | "ERRSIG" | "EXPSIG" | "EXPKEYSIG" | "REVKEYSIG" => {
+                sig_result_count += 1;
+                saw_non_good = true;
+            }
+            "TRUST_NEVER" => {
+                saw_trust_never = true;
+            }
+            _ => {}
+        }
+    }
+    sig_result_count == 1 && !saw_non_good && !saw_trust_never
+}
+
+async fn verify_external_gpg_tag_signature(
+    program: &str,
+    armored: &str,
+    payload: &[u8],
+) -> Result<bool, tag::VerifyTagError> {
+    let temp_dir = tempfile::tempdir().map_err(|e| {
+        tag::VerifyTagError::Vault(format!(
+            "failed to create temporary directory for GPG verification: {e}"
+        ))
+    })?;
+    let sig_path = temp_dir.path().join("signature.asc");
+    write_tag_private_file(&sig_path, armored.as_bytes()).map_err(|e| {
+        tag::VerifyTagError::Vault(format!("failed to write temporary GPG signature file: {e}"))
+    })?;
+
+    let args: Vec<std::ffi::OsString> = vec![
+        "--keyid-format=long".into(),
+        "--status-fd=1".into(),
+        "--verify".into(),
+        sig_path.into_os_string(),
+        "-".into(),
+    ];
+    let output = run_tag_signing_subprocess(program, &args, Some(payload), tag_signing_timeout())
+        .await
+        .map_err(tag::VerifyTagError::Vault);
+    drop(temp_dir);
+    let output = output?;
+
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(parse_external_gpg_verify_ok(&output.stdout))
+}
+
+fn format_tag_ssh_verify_time(tagger_timestamp: usize) -> Result<String, tag::VerifyTagError> {
+    use chrono::{Local, TimeZone, Utc};
+    let ts = i64::try_from(tagger_timestamp).map_err(|_| {
+        tag::VerifyTagError::Vault(
+            "tag has unrepresentable tagger timestamp for ssh signature verification".to_string(),
+        )
+    })?;
+    let utc_dt = Utc.timestamp_opt(ts, 0).single().ok_or_else(|| {
+        tag::VerifyTagError::Vault(format!(
+            "tag tagger timestamp {ts} is out of range for ssh signature verification"
+        ))
+    })?;
+    if let Some(local_dt) = Local.timestamp_opt(ts, 0).single()
+        && matches!(
+            Local.from_local_datetime(&local_dt.naive_local()),
+            chrono::LocalResult::Single(_)
+        )
+    {
+        return Ok(local_dt.format("%Y%m%d%H%M%S").to_string());
+    }
+    Ok(utc_dt.format("%Y%m%d%H%M%SZ").to_string())
+}
+
+fn extract_tag_allowed_signers_principals(
+    bytes: &[u8],
+    already_tried: &HashSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = already_tried.clone();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(principals_field) = trimmed.split_ascii_whitespace().next() else {
+            continue;
+        };
+        for principal in principals_field.split(',') {
+            let p = principal.trim();
+            if p.is_empty() || p.starts_with('!') || p.contains('*') || p.contains('?') {
+                continue;
+            }
+            if seen.insert(p.to_string()) {
+                if already_tried.len().saturating_add(out.len()) >= MAX_TAG_SSH_VERIFY_PRINCIPALS {
+                    return out;
+                }
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+async fn verify_ssh_tag_signature(
+    armored: &str,
+    payload: &[u8],
+    tagger_timestamp: usize,
+) -> Result<bool, tag::VerifyTagError> {
+    let Some(allowed_signers) = crate::command::history_config::gpg_ssh_allowed_signers_file()
+        .await
+        .map_err(|e| tag::VerifyTagError::Vault(e.to_string()))?
+    else {
+        return Err(tag::VerifyTagError::Vault(
+            "gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification"
+                .to_string(),
+        ));
+    };
+    if let Ok(meta) = std::fs::metadata(&allowed_signers)
+        && !meta.is_file()
+    {
+        return Err(tag::VerifyTagError::Vault(format!(
+            "gpg.ssh.allowedSignersFile '{allowed_signers}' is not a regular file"
+        )));
+    }
+    let program = crate::command::history_config::gpg_ssh_program()
+        .await
+        .map_err(|e| tag::VerifyTagError::Vault(e.to_string()))?
+        .unwrap_or_else(|| "ssh-keygen".to_string());
+    let verify_time_arg = format!(
+        "-Overify-time={}",
+        format_tag_ssh_verify_time(tagger_timestamp)?
+    );
+
+    let temp_dir = tempfile::tempdir().map_err(|e| {
+        tag::VerifyTagError::Vault(format!(
+            "failed to create temporary directory for SSH verification: {e}"
+        ))
+    })?;
+    let sig_path = temp_dir.path().join("signature.ssh");
+    write_tag_private_file(&sig_path, armored.as_bytes()).map_err(|e| {
+        tag::VerifyTagError::Vault(format!("failed to write temporary SSH signature file: {e}"))
+    })?;
+
+    let timeout = tag_signing_timeout();
+    let fp_args: Vec<std::ffi::OsString> = vec![
+        "-Y".into(),
+        "find-principals".into(),
+        "-f".into(),
+        allowed_signers.clone().into(),
+        "-s".into(),
+        sig_path.clone().into_os_string(),
+        verify_time_arg.clone().into(),
+    ];
+    let fp_out = run_tag_signing_subprocess(&program, &fp_args, None, timeout)
+        .await
+        .map_err(tag::VerifyTagError::Vault)?;
+
+    let mut principals: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if fp_out.status.success() {
+        for line in String::from_utf8_lossy(&fp_out.stdout).lines() {
+            let p = line.trim();
+            if !p.is_empty() && seen.insert(p.to_string()) {
+                if principals.len() >= MAX_TAG_SSH_VERIFY_PRINCIPALS {
+                    break;
+                }
+                principals.push(p.to_string());
+            }
+        }
+    }
+    if principals.is_empty() {
+        drop(temp_dir);
+        return Ok(false);
+    }
+
+    let effective_revocation = match crate::command::history_config::gpg_ssh_revocation_file()
+        .await
+        .map_err(|e| tag::VerifyTagError::Vault(e.to_string()))?
+    {
+        None => None,
+        Some(rev_path) => match std::fs::metadata(&rev_path) {
+            Ok(meta) if meta.is_file() => Some(rev_path),
+            Ok(_) => {
+                drop(temp_dir);
+                return Err(tag::VerifyTagError::Vault(format!(
+                    "gpg.ssh.revocationFile '{rev_path}' is not a regular file"
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                drop(temp_dir);
+                return Err(tag::VerifyTagError::Vault(format!(
+                    "failed to inspect gpg.ssh.revocationFile '{rev_path}': {e}"
+                )));
+            }
+        },
+    };
+
+    let build_verify_args = |principal: &str| {
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "-Y".into(),
+            "verify".into(),
+            "-n".into(),
+            "git".into(),
+            "-f".into(),
+            allowed_signers.clone().into(),
+            "-I".into(),
+            principal.into(),
+            "-s".into(),
+            sig_path.clone().into_os_string(),
+        ];
+        if let Some(ref rev) = effective_revocation {
+            args.push("-r".into());
+            args.push(rev.into());
+        }
+        args.push(verify_time_arg.clone().into());
+        args
+    };
+
+    let mut tried = HashSet::new();
+    for principal in &principals {
+        if !tried.insert(principal.clone()) {
+            continue;
+        }
+        let v_args = build_verify_args(principal);
+        let v_out = run_tag_signing_subprocess(&program, &v_args, Some(payload), timeout)
+            .await
+            .map_err(tag::VerifyTagError::Vault)?;
+        if v_out.status.success() {
+            drop(temp_dir);
+            return Ok(true);
+        }
+    }
+
+    if let Ok(allowed_bytes) = read_tag_regular_file_bounded(
+        std::path::Path::new(&allowed_signers),
+        MAX_TAG_ALLOWED_SIGNERS_FILE_BYTES,
+        false,
+    ) {
+        let fallback = extract_tag_allowed_signers_principals(&allowed_bytes, &tried);
+        for principal in fallback {
+            let v_args = build_verify_args(&principal);
+            let v_out = run_tag_signing_subprocess(&program, &v_args, Some(payload), timeout)
+                .await
+                .map_err(tag::VerifyTagError::Vault)?;
+            if v_out.status.success() {
+                drop(temp_dir);
+                return Ok(true);
+            }
+        }
+    }
+
+    drop(temp_dir);
+    Ok(false)
+}
+
+async fn verify_tag_external_or_vault(name: &str) -> Result<bool, tag::VerifyTagError> {
+    let tag_ref = tag::find_tag_ref(name)
+        .await
+        .map_err(|e| tag::VerifyTagError::LoadObject(e.to_string()))?
+        .ok_or_else(|| tag::VerifyTagError::NotFound(name.to_string()))?;
+    let target = tag_ref
+        .target
+        .ok_or_else(|| tag::VerifyTagError::NotFound(name.to_string()))?;
+    let object_id = crate::internal::object_format::parse_repo_oid(&target)
+        .map_err(|e| tag::VerifyTagError::LoadObject(e.to_string()))?;
+    let parsed_tag =
+        crate::command::load_object::<git_internal::internal::object::tag::Tag>(&object_id)
+            .map_err(|_| tag::VerifyTagError::NotAnnotated(name.to_string()))?;
+
+    let storage =
+        util::try_objects_storage().map_err(|e| tag::VerifyTagError::LoadObject(e.to_string()))?;
+    let resolved_id = libra_core::internal::replace::resolve(object_id);
+    let raw = storage
+        .get(&resolved_id)
+        .map_err(|e| tag::VerifyTagError::LoadObject(e.to_string()))?;
+    let Some((unsigned_payload, armored)) = tag::split_raw_tag_signature(&raw) else {
+        return Err(tag::VerifyTagError::NotSigned(name.to_string()));
+    };
+
+    if armored.starts_with("-----BEGIN SSH SIGNATURE-----") {
+        return verify_ssh_tag_signature(armored, unsigned_payload, parsed_tag.tagger.timestamp)
+            .await;
+    }
+
+    if !armored.starts_with("-----BEGIN PGP SIGNATURE-----")
+        && !armored.starts_with("-----BEGIN PGP MESSAGE-----")
+    {
+        return Ok(false);
+    }
+
+    let gpg_program = crate::command::config::resolve_gpg_program()
+        .await
+        .map_err(|e| {
+            tag::VerifyTagError::Vault(format!("failed to read config 'gpg.program': {e:#}"))
+        })?;
+    let gnupg_home_set = std::env::var_os("GNUPGHOME").is_some_and(|v| !v.is_empty());
+
+    if gpg_program.is_some() || gnupg_home_set {
+        let program = gpg_program.unwrap_or_else(|| "gpg".to_string());
+        return verify_external_gpg_tag_signature(&program, armored, unsigned_payload).await;
+    }
+
+    if crate::internal::vault::load_unseal_key().await.is_some() {
+        return tag::verify(name).await;
+    }
+
+    verify_external_gpg_tag_signature("gpg", armored, unsigned_payload).await
 }
 
 async fn load_tag_for_format(name: &str) -> Result<Option<tag::Tag>, TagError> {
@@ -1833,7 +2797,7 @@ async fn run_verify_tags(
     let mut failed: Vec<VerifyFailureEntry> = Vec::new();
 
     for name in names {
-        match tag::verify(name).await {
+        match verify_tag_external_or_vault(name).await {
             Ok(true) => {
                 verified.push(name.clone());
                 if load_raw && let Some(raw) = load_tag_for_format(name).await? {
@@ -1987,6 +2951,34 @@ async fn collect_tags_with_raw(
     // without requiring a commit endpoint).
     let commit_filters_active =
         contains.is_some() || no_contains.is_some() || merged.is_some() || no_merged.is_some();
+    // Precompute `--merged` / `--no-merged` reachable sets once up front so
+    // replace/graft cycles in the target commit are always detected (even when
+    // no tags match) and we avoid re-walking the target history per tag.
+    let map_ancestry_err = |err: tag::CommitAncestryError| match err {
+        tag::CommitAncestryError::Cycle => TagError::AncestryCycle,
+        other => TagError::Reachability(other.to_string()),
+    };
+    let merged_reachable: Option<HashSet<ObjectHash>> = match merged {
+        Some(target) => Some(
+            tag::collect_reachable_commits_checked(*target, None)
+                .map_err(map_ancestry_err)?
+                .into_iter()
+                .map(|c| c.id)
+                .collect(),
+        ),
+        None => None,
+    };
+    let no_merged_reachable: Option<HashSet<ObjectHash>> = match no_merged {
+        Some(target) => Some(
+            tag::collect_reachable_commits_checked(*target, None)
+                .map_err(map_ancestry_err)?
+                .into_iter()
+                .map(|c| c.id)
+                .collect(),
+        ),
+        None => None,
+    };
+
     let mut entries = Vec::with_capacity(tags.len());
     for tag in tags {
         // `tag -l <pattern>...` keeps tags matching any of the given fnmatch globs.
@@ -2009,11 +3001,10 @@ async fn collect_tags_with_raw(
             continue;
         };
         // `--contains`/`--no-contains`: walk the tag's peeled commit's history
-        // and keep (or drop) tags that reach the requested commit.
+        // with cycle detection and keep (or drop) tags that reach the target.
         if contains.is_some() || no_contains.is_some() {
-            let reachable = crate::command::log::get_reachable_commits(peeled.to_string(), None)
-                .await
-                .map_err(|error| TagError::Reachability(error.to_string()))?;
+            let reachable =
+                tag::collect_reachable_commits_checked(peeled, None).map_err(map_ancestry_err)?;
             let reaches = |target: &ObjectHash| reachable.iter().any(|commit| &commit.id == target);
             if let Some(target) = contains
                 && !reaches(target)
@@ -2026,28 +3017,17 @@ async fn collect_tags_with_raw(
                 continue;
             }
         }
-        // `--merged <commit>`: walk from the given commit and keep tags whose
-        // peeled commit is an ancestor (reachable from it).
-        // `--no-merged <commit>`: drop tags whose peeled commit is reachable.
-        if merged.is_some() || no_merged.is_some() {
-            if let Some(target) = merged {
-                let target_reachable =
-                    crate::command::log::get_reachable_commits(target.to_string(), None)
-                        .await
-                        .map_err(|error| TagError::Reachability(error.to_string()))?;
-                if !target_reachable.iter().any(|c| c.id == peeled) {
-                    continue;
-                }
-            }
-            if let Some(target) = no_merged {
-                let target_reachable =
-                    crate::command::log::get_reachable_commits(target.to_string(), None)
-                        .await
-                        .map_err(|error| TagError::Reachability(error.to_string()))?;
-                if target_reachable.iter().any(|c| c.id == peeled) {
-                    continue;
-                }
-            }
+        // `--merged <commit>` / `--no-merged <commit>`: test peeled commit
+        // membership against the precomputed cycle-checked reachable set.
+        if let Some(ref target_reachable) = merged_reachable
+            && !target_reachable.contains(&peeled)
+        {
+            continue;
+        }
+        if let Some(ref target_reachable) = no_merged_reachable
+            && target_reachable.contains(&peeled)
+        {
+            continue;
         }
         let entry = tag_to_list_entry(&tag, show_lines);
         entries.push((entry, retain_raw.then_some(tag)));

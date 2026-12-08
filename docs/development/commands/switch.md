@@ -45,6 +45,7 @@ flowchart TD
 - 2026-07-09（plan-20260708 P0-05）：源码核对确认旧 `switch --orphan` 会立即生成 `.librakeep` root commit，且 `checkout --orphan` 已从当前 CLI 参数消失；当前实现改为 unborn branch 语义：`HEAD` 指向尚未生成 ref 的 `refs/heads/<branch>`，index/worktree 保留，首个用户提交无 parent；同名分支和额外 start-point 均 fail-closed。回归守卫：`compat_switch_orphan_root`。
 - 2026-05-23 `28bb0785`（`test(reset+switch): pin traces locked-branch coverage (v0.17.746)`）：测试契约：pin traces locked-branch coverage (v0.17.746)；相关行为已有回归守卫，后续变更需要继续满足。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`CSR2-01`/`CFP-17`）：解除稀疏守卫并接入 `.libra/info/sparse-checkout` cone/non-cone 物化。
 
 ## 当前状态
 

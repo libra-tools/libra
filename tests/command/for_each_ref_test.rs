@@ -4878,3 +4878,235 @@ fn rbt04_for_each_ref_include_root_refs_tc3295_tc3297_tc3298() {
     ]);
     assert!(unborn.is_empty(), "unborn HEAD must be omitted: {unborn:?}");
 }
+
+/// LSD-15 (#960 / TC-1736): `for-each-ref` enumerates loose replace namespaces
+/// (`refs/replace/*`, `refs/replace2/*`, and custom `refs/replace*/*`), honors
+/// Git pathname globs (`refs/replace*/**`, `refs/replace`, `refs/replace/*`,
+/// `refs/*`), and pipes cleanly to `update-ref --stdin` for replace cleanup.
+#[test]
+fn for_each_ref_lists_replace_namespaces_and_globs() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("tracked.txt"), "second\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], p), "add second");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "commit second",
+    );
+
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD~1"], p).stdout)
+        .trim()
+        .to_string();
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Populate default `refs/replace/`, custom `refs/replace2/`, and a loose-only
+    // `refs/replace-extra/` directory.
+    assert_cli_success(
+        &run_libra_command(&["replace", &c2, &c1], p),
+        "replace in default namespace",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["replace", &c2, &c1],
+            p,
+            &[("GIT_REPLACE_REF_BASE", "refs/replace2/")],
+        ),
+        "replace in refs/replace2/",
+    );
+    let extra_dir = p.join(".libra/refs/replace-extra");
+    fs::create_dir_all(&extra_dir).unwrap();
+    fs::write(extra_dir.join(&c1), format!("{c2}\n")).unwrap();
+
+    let fer_lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("for-each-ref {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    let all_typed = fer_lines(&["for-each-ref", "--format=%(objecttype) %(refname)"]);
+    assert!(
+        all_typed.contains(&format!("commit refs/replace/{c2}")),
+        "expected default replace ref in full listing: {all_typed:?}"
+    );
+    assert!(
+        all_typed.contains(&format!("commit refs/replace2/{c2}")),
+        "expected refs/replace2 ref in full listing: {all_typed:?}"
+    );
+    assert!(
+        all_typed.contains(&format!("commit refs/replace-extra/{c1}")),
+        "expected loose refs/replace-extra ref in full listing: {all_typed:?}"
+    );
+    assert!(
+        all_typed.contains(&"commit refs/heads/main".to_string()),
+        "expected refs/heads/main in full listing: {all_typed:?}"
+    );
+
+    // `refs/replace*/**` matches all three replace namespaces and nothing else.
+    let glob_all_replace = fer_lines(&["for-each-ref", "--format=%(refname)", "refs/replace*/**"]);
+    let mut expected_replace = vec![
+        format!("refs/replace/{c2}"),
+        format!("refs/replace-extra/{c1}"),
+        format!("refs/replace2/{c2}"),
+    ];
+    expected_replace.sort();
+    assert_eq!(glob_all_replace, expected_replace);
+
+    // Exact prefix `refs/replace` must NOT match `refs/replace2` or `refs/replace-extra`.
+    assert_eq!(
+        fer_lines(&["for-each-ref", "--format=%(refname)", "refs/replace"]),
+        vec![format!("refs/replace/{c2}")]
+    );
+    assert_eq!(
+        fer_lines(&["for-each-ref", "--format=%(refname)", "refs/replace/*"]),
+        vec![format!("refs/replace/{c2}")]
+    );
+    assert_eq!(
+        fer_lines(&["for-each-ref", "--format=%(refname)", "refs/replace2"]),
+        vec![format!("refs/replace2/{c2}")]
+    );
+
+    // Single `*` does not cross `/` (matches Git `WM_PATHNAME`).
+    assert!(
+        fer_lines(&["for-each-ref", "--format=%(refname)", "refs/*"]).is_empty(),
+        "refs/* must not match multi-level refnames"
+    );
+
+    // Upstream `remove_replace_refs` cleanup idiom:
+    // `libra for-each-ref 'refs/replace*/**' --format='delete %(refname)' | libra update-ref --stdin`
+    let delete_script = run_libra_command(
+        &[
+            "for-each-ref",
+            "refs/replace*/**",
+            "--format=delete %(refname)",
+        ],
+        p,
+    );
+    assert_cli_success(&delete_script, "generate delete script");
+    let script_body = String::from_utf8_lossy(&delete_script.stdout);
+    let update_out = run_libra_command_with_stdin(&["update-ref", "--stdin"], p, &script_body);
+    assert_cli_success(&update_out, "update-ref --stdin delete refs/replace*/**");
+
+    assert!(
+        !p.join(".libra/refs/replace").join(&c2).exists(),
+        "default loose replace ref must be removed"
+    );
+    assert!(
+        !p.join(".libra/refs/replace2").join(&c2).exists(),
+        "refs/replace2 loose replace ref must be removed"
+    );
+    assert!(
+        !p.join(".libra/refs/replace-extra").join(&c1).exists(),
+        "refs/replace-extra loose replace ref must be removed"
+    );
+    assert!(
+        fer_lines(&["for-each-ref", "--format=%(refname)", "refs/replace*/**"]).is_empty(),
+        "all replace refs must be gone after update-ref --stdin cleanup"
+    );
+}
+
+/// RBT-01 (#533): `%(tag)` and `%(trailers[:opts])` / `%(contents:trailers[:opts])`
+/// work identically on branches, lightweight tags, and annotated tags.
+#[test]
+fn rbt01_for_each_ref_tag_and_trailers_atoms() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("t.txt"), "payload\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "t.txt"], p), "add t.txt");
+    let commit_msg = "Subject line\n\nBody text.\n\nSigned-off-by: Alice <alice@example.com>\nReviewed-by: Bob\n  continued\nnot a trailer\nCo-authored-by: Carol <carol@example.com>\n";
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", commit_msg, "--no-verify"], p),
+        "commit with trailers",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "lw-tag"], p), "lightweight tag");
+    let tag_msg =
+        "Release v1.0\n\nSigned-off-by: Tagger <tagger@example.com>\nAcked-by: Dave\n  folded\n";
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", tag_msg, "ann-tag"], p),
+        "annotated tag with trailers",
+    );
+
+    let fer = |args: &[&str]| -> String {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("for-each-ref {args:?}"));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // %(tag) is populated only for annotated tag objects.
+    assert_eq!(
+        fer(&["for-each-ref", "--format=%(refname:short)=%(tag)"]),
+        "main=\nann-tag=ann-tag\nlw-tag=\n"
+    );
+
+    // %(trailers) on commit (default keeps non-trailer lines in block + trailing newline).
+    assert_eq!(
+        fer(&["for-each-ref", "--format=%(trailers)", "refs/heads/main"]),
+        "Signed-off-by: Alice <alice@example.com>\nReviewed-by: Bob\n  continued\nnot a trailer\nCo-authored-by: Carol <carol@example.com>\n\n"
+    );
+    // %(trailers:only,unfold) filters non-trailers and unfolds continuations.
+    assert_eq!(
+        fer(&[
+            "for-each-ref",
+            "--format=%(trailers:only,unfold)",
+            "refs/heads/main",
+        ]),
+        "Signed-off-by: Alice <alice@example.com>\nReviewed-by: Bob continued\nCo-authored-by: Carol <carol@example.com>\n\n"
+    );
+    // %(trailers:only,unfold,valueonly,separator=%x2c )
+    assert_eq!(
+        fer(&[
+            "for-each-ref",
+            "--format=%(trailers:only,unfold,valueonly,separator=%x2c )",
+            "refs/heads/main",
+        ]),
+        "Alice <alice@example.com>, Bob continued, Carol <carol@example.com>\n"
+    );
+    // %(trailers:key=Signed-off-by,keyonly) and key_value_separator
+    assert_eq!(
+        fer(&[
+            "for-each-ref",
+            "--format=%(trailers:key=Signed-off-by,keyonly,separator=;)",
+            "refs/heads/main",
+        ]),
+        "Signed-off-by\n"
+    );
+    assert_eq!(
+        fer(&[
+            "for-each-ref",
+            "--format=%(trailers:key=Signed-off-by,key_value_separator= = ,separator=;)",
+            "refs/tags/ann-tag",
+        ]),
+        "Signed-off-by = Tagger <tagger@example.com>\n"
+    );
+    // %(contents:trailers:only,unfold,valueonly) alias on annotated tag
+    assert_eq!(
+        fer(&[
+            "for-each-ref",
+            "--format=%(contents:trailers:only,unfold,valueonly,separator=|)",
+            "refs/tags/ann-tag",
+        ]),
+        "Tagger <tagger@example.com>|Dave folded\n"
+    );
+
+    // Invalid %(trailers:...) option fails with exit 128.
+    let bad = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(trailers:bogus)",
+            "refs/heads/main",
+        ],
+        p,
+    );
+    assert_eq!(bad.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("unknown %(trailers) argument: bogus"),
+        "unexpected stderr: {stderr}"
+    );
+}

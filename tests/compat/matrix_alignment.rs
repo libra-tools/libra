@@ -588,145 +588,44 @@ mod sc01_support {
         serde_json::from_str(stderr.trim())
             .unwrap_or_else(|err| panic!("expected JSON stderr, got error {err}: {stderr}"))
     }
-
-    pub fn assert_declined_hit(output: &Output, label: &str) {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.code(),
-            Some(128),
-            "{label}: expected exit 128, stderr={stderr}"
-        );
-        assert!(
-            stderr.contains("LBR-UNSUPPORTED-001"),
-            "{label}: expected LBR-UNSUPPORTED-001, stderr={stderr}"
-        );
-    }
 }
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use sc01_support::{SC01_ARGVS, ScFixture, parse_json_stderr, prepend, snapshot_tree};
 
-use sc01_support::{
-    SC01_ARGVS, ScFixture, SnapshotEntry, assert_declined_hit, parse_json_stderr, prepend,
-    snapshot_tree,
-};
+// ---------------------------------------------------------------------------
+// Issue #551 (`CSR2-01`): top-level `sparse-checkout` is now an implemented
+// command (replacing legacy D10 refusal) while non-repo no-side-effect and
+// unknown/removed-command guards remain.
+// ---------------------------------------------------------------------------
 
 #[test]
-fn sc01_a01() {
-    let fixture = ScFixture::repo();
-    let output = fixture.run(&["sparse-checkout", "init", "--no-cone"], false);
-    assert_declined_hit(&output, "A01 in-repo init --no-cone");
-}
-
-#[test]
-fn sc01_a02() {
-    let fixture = ScFixture::non_repo();
-    let output = fixture.run(&["sparse-checkout", "init", "--no-cone"], false);
-    assert_declined_hit(&output, "A02 non-repo init --no-cone");
-}
-
-#[test]
-fn sc01_a03() {
-    let fixture = ScFixture::repo();
-    let output = fixture.run(&["sparse-checkout", "set", "a"], false);
-    assert_declined_hit(&output, "A03 in-repo set a");
-}
-
-#[test]
-fn sc01_a04() {
-    let fixture = ScFixture::non_repo();
-    let output = fixture.run(&["sparse-checkout", "set", "a"], false);
-    assert_declined_hit(&output, "A04 non-repo set a");
-}
-
-#[test]
-fn sc01_a05() {
-    let fixture = ScFixture::repo();
-    let output = fixture.run(&["sparse-checkout", "--help"], false);
-    assert_declined_hit(&output, "A05 in-repo --help");
-}
-
-#[test]
-fn sc01_a06() {
-    let fixture = ScFixture::non_repo();
-    let output = fixture.run(&["sparse-checkout", "--help"], false);
-    assert_declined_hit(&output, "A06 non-repo --help");
-}
-
-#[test]
-fn sc01_a07() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let output = fixture.run(argv, false);
-            assert_eq!(
-                output.status.code(),
-                Some(128),
-                "A07 default exit for {argv:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
-}
-
-#[test]
-fn sc01_a08() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let output = fixture.run(argv, true);
-            assert_eq!(
-                output.status.code(),
-                Some(8),
-                "A08 fine exit for {argv:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
-}
-
-#[test]
-fn sc01_a09() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let output = fixture.run(argv, false);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                stderr.contains("LBR-UNSUPPORTED-001"),
-                "A09 stderr missing LBR-UNSUPPORTED-001 for {argv:?}: {stderr}"
-            );
-        }
-    }
-}
-
-#[test]
-fn sc01_a10() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let output = fixture.run(argv, false);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let first_line = stderr.lines().next().unwrap_or_default();
-            assert!(
-                first_line.contains("D10"),
-                "A10 main message must reference D10 for {argv:?}: {first_line}"
-            );
-        }
-    }
-}
-
-#[test]
-fn sc01_a11() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let output = fixture.run(argv, false);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let first_line = stderr.lines().next().unwrap_or_default().to_lowercase();
-            assert!(
-                first_line.contains("does not materialize"),
-                "A11 main message must state non-materialization for {argv:?}: {first_line}"
-            );
-        }
-    }
+fn csr2_01_sparse_checkout_top_level_command_is_active() {
+    assert!(
+        !libra::cli::DECLINED_TOP_LEVEL_COMMANDS
+            .iter()
+            .any(|entry| entry.command == "sparse-checkout"),
+        "sparse-checkout must no longer be in DECLINED_TOP_LEVEL_COMMANDS after CSR2-01"
+    );
+    let repo_fixture = ScFixture::repo();
+    let help = repo_fixture.run(&["sparse-checkout", "--help"], false);
+    assert!(
+        help.status.success(),
+        "libra sparse-checkout --help must succeed: {}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let init = repo_fixture.run(&["sparse-checkout", "init", "--cone"], false);
+    assert!(
+        init.status.success(),
+        "libra sparse-checkout init --cone must succeed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(
+        repo_fixture
+            .work_dir
+            .join(".libra/info/sparse-checkout")
+            .is_file(),
+        "sparse-checkout init must create .libra/info/sparse-checkout"
+    );
 }
 
 #[test]
@@ -772,126 +671,6 @@ fn sc01_a14() {
     }
     assert_eq!(snapshot_tree(&fixture.work_dir), before_work);
     assert_eq!(snapshot_tree(&fixture.home_dir), before_home);
-}
-
-#[test]
-fn sc01_a15() {
-    let fixture = ScFixture::repo();
-    let filter_wt_index_objects = |snap: BTreeMap<PathBuf, SnapshotEntry>| {
-        snap.into_iter()
-            .filter(|(rel, _)| {
-                !rel.starts_with(Path::new(".libra"))
-                    || rel == Path::new(".libra/index")
-                    || rel.starts_with(Path::new(".libra/objects"))
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    let before = filter_wt_index_objects(snapshot_tree(&fixture.work_dir));
-    for argv in SC01_ARGVS {
-        let _ = fixture.run(argv, false);
-        let _ = fixture.run(&prepend("--json", argv), false);
-        let _ = fixture.run(&prepend("--machine", argv), false);
-    }
-    let after = filter_wt_index_objects(snapshot_tree(&fixture.work_dir));
-    assert_eq!(after, before);
-}
-
-#[test]
-fn sc01_a16() {
-    let fixture = ScFixture::repo();
-    let before_work = snapshot_tree(&fixture.work_dir);
-    let before_home = snapshot_tree(&fixture.home_dir);
-    for argv in SC01_ARGVS {
-        let _ = fixture.run(argv, false);
-        let _ = fixture.run(&prepend("--json", argv), false);
-        let _ = fixture.run(&prepend("--machine", argv), false);
-    }
-    assert_eq!(
-        snapshot_tree(&fixture.work_dir),
-        before_work,
-        "repo SQLite/WAL/SHM and config must remain byte-identical"
-    );
-    assert_eq!(
-        snapshot_tree(&fixture.home_dir),
-        before_home,
-        "isolated global config DB must remain byte-identical"
-    );
-}
-
-#[test]
-fn sc01_a17() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let _ = fixture.run(argv, false);
-            let _ = fixture.run(&prepend("--json", argv), false);
-            let _ = fixture.run(&prepend("--machine", argv), false);
-        }
-        for forbidden in [
-            ".libra/info/sparse-checkout",
-            ".libra/sparse-checkout",
-            ".git/info/sparse-checkout",
-            "sparse-checkout",
-        ] {
-            assert!(
-                !fixture.work_dir.join(forbidden).exists(),
-                "A17 forbidden sparse state file created: {forbidden}"
-            );
-        }
-    }
-}
-
-#[test]
-fn sc01_a18() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let output = fixture.run(&prepend("--json", argv), false);
-            let json = parse_json_stderr(&output);
-            assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
-        }
-    }
-}
-
-#[test]
-fn sc01_a19() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            for (fine, expected) in [(false, 128), (true, 8)] {
-                let output = fixture.run(&prepend("--json", argv), fine);
-                let json = parse_json_stderr(&output);
-                assert_eq!(output.status.code(), Some(expected));
-                assert_eq!(json["exit_code"], expected);
-            }
-        }
-    }
-}
-
-#[test]
-fn sc01_a20() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let output = fixture.run(&prepend("--machine", argv), false);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(stderr.lines().count(), 1, "machine stderr must be 1 line");
-            let json = parse_json_stderr(&output);
-            assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
-        }
-    }
-}
-
-#[test]
-fn sc01_a21() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            for (fine, expected) in [(false, 128), (true, 8)] {
-                let output = fixture.run(&prepend("--machine", argv), fine);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                assert_eq!(stderr.lines().count(), 1, "machine stderr must be 1 line");
-                let json = parse_json_stderr(&output);
-                assert_eq!(output.status.code(), Some(expected));
-                assert_eq!(json["exit_code"], expected);
-            }
-        }
-    }
 }
 
 #[test]
@@ -966,139 +745,6 @@ fn sc01_a28() {
             !stderr.contains("LBR-UNSUPPORTED-001"),
             "A28 non-top-level token {argv:?} must not trigger declined branch: {stderr}"
         );
-    }
-}
-
-fn sc05_hints_from_json(output: &std::process::Output) -> Vec<String> {
-    let json = parse_json_stderr(output);
-    assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
-    json["hints"]
-        .as_array()
-        .expect("SC-05 hints must be a JSON array")
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .expect("each SC-05 hint must be a string")
-                .to_string()
-        })
-        .collect()
-}
-
-#[test]
-fn sc05_a01() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let output = fixture.run(&prepend("--json", argv), false);
-            let hints = sc05_hints_from_json(&output);
-            assert!(
-                !hints.is_empty(),
-                "SC-05 A01 requires a first hint for {argv:?}"
-            );
-            assert!(
-                hints[0].contains("libra sparse-view set 'src/**' 'docs/**'"),
-                "SC-05 A01 first hint must provide sparse-view set with patterns: {}",
-                hints[0]
-            );
-        }
-    }
-}
-
-#[test]
-fn sc05_a02() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let output = fixture.run(&prepend("--json", argv), false);
-            let hints = sc05_hints_from_json(&output);
-            let first = hints[0].to_lowercase();
-            assert!(
-                first.contains("saves view config")
-                    && first.contains("display output only")
-                    && first.contains("does not materialize"),
-                "SC-05 A02 first hint must clarify saved view config, display-only filtering, and non-materialization: {}",
-                hints[0]
-            );
-        }
-    }
-}
-
-#[test]
-fn sc05_a03() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let output = fixture.run(&prepend("--json", argv), false);
-            let hints = sc05_hints_from_json(&output);
-            assert!(
-                hints.len() >= 2,
-                "SC-05 A03 requires a second hint for {argv:?}"
-            );
-            assert!(
-                hints[1].contains("libra update-index --skip-worktree <tracked-path>")
-                    && hints[1].to_lowercase().contains("already-tracked"),
-                "SC-05 A03 second hint must provide update-index --skip-worktree with tracked path: {}",
-                hints[1]
-            );
-        }
-    }
-}
-
-#[test]
-fn sc05_a04() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let output = fixture.run(&prepend("--json", argv), false);
-            let hints = sc05_hints_from_json(&output);
-            let second = hints[1].to_lowercase();
-            assert!(
-                hints[1].contains("libra add --sparse <tracked-path>")
-                    && second.contains("index-only")
-                    && second.contains("untracked paths fail"),
-                "SC-05 A04 second hint must provide add --sparse and index boundary: {}",
-                hints[1]
-            );
-        }
-    }
-}
-
-#[test]
-fn sc05_a05() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let json_output = fixture.run(&prepend("--json", argv), false);
-            let hints = sc05_hints_from_json(&json_output);
-            assert!(
-                hints.len() <= 2,
-                "SC-05 A05 allows at most two hints, got {}: {hints:?}",
-                hints.len()
-            );
-
-            let human_output = fixture.run(argv, false);
-            let stderr = String::from_utf8_lossy(&human_output.stderr);
-            let hint_lines = stderr
-                .lines()
-                .filter(|line| line.starts_with("Hint:"))
-                .count();
-            assert!(
-                hint_lines <= 2,
-                "SC-05 A05 human stderr allows at most two Hint lines, got {hint_lines}: {stderr}"
-            );
-        }
-    }
-}
-
-#[test]
-fn sc05_a06() {
-    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
-        for argv in SC01_ARGVS {
-            let output = fixture.run(&prepend("--json", argv), false);
-            let hints = sc05_hints_from_json(&output);
-            assert!(
-                hints
-                    .iter()
-                    .any(|hint| hint.contains("docs/commands/sparse-checkout.md")),
-                "SC-05 A06 hints must link to sparse policy documentation: {hints:?}"
-            );
-        }
     }
 }
 

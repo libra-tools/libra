@@ -1994,3 +1994,169 @@ fn dfp20_rm_force_tracked_file_replaced_by_directory() {
         "expected recursive refusal diagnostic, got:\n{stderr}"
     );
 }
+
+/// CSR2-01 AC4 (#551 / `t3602` TC-2671..2674): `libra rm` refuses out-of-cone
+/// `skip-worktree` paths without `--sparse`, supports mixed in-cone + out-of-cone
+/// pathspecs, and allows removing sparse files and directories with `--sparse`.
+#[test]
+fn csr2_01_rm_sparse_semantics() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::create_dir_all(p.join("in_cone")).expect("mkdir in_cone");
+    fs::create_dir_all(p.join("out_cone/sub")).expect("mkdir out_cone/sub");
+    fs::write(p.join("in_cone/a.txt"), "in-a\n").expect("write in a");
+    fs::write(p.join("out_cone/x.txt"), "out-x\n").expect("write out x");
+    fs::write(p.join("out_cone/sub/y.txt"), "out-y\n").expect("write out y");
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add all");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.sparseCheckout", "true"], p),
+        "core.sparseCheckout=true",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.sparseCheckoutCone", "true"], p),
+        "core.sparseCheckoutCone=true",
+    );
+    fs::create_dir_all(p.join(".libra/info")).expect("mkdir .libra/info");
+    fs::write(
+        p.join(".libra/info/sparse-checkout"),
+        "/*\n!/*/\n/in_cone/\n",
+    )
+    .expect("write sparse-checkout rules");
+    for sp in ["out_cone/x.txt", "out_cone/sub/y.txt"] {
+        assert_cli_success(
+            &run_libra_command(&["update-index", "--skip-worktree", sp], p),
+            "mark skip-worktree",
+        );
+    }
+    fs::remove_dir_all(p.join("out_cone")).expect("prune out_cone");
+
+    // 1. Plain `rm out_cone/x.txt` fails with exit 1 + sparse advisory; index entry survives.
+    let refuse = run_libra_command(&["rm", "out_cone/x.txt"], p);
+    assert_eq!(
+        refuse.status.code(),
+        Some(1),
+        "rm out-of-cone without --sparse must exit 1; stderr={}",
+        String::from_utf8_lossy(&refuse.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&refuse.stderr);
+    assert!(
+        stderr.contains("outside of your sparse-checkout definition")
+            && stderr.contains("--sparse"),
+        "expected sparse advisory, got:\n{stderr}"
+    );
+    assert!(super::skip_worktree_set(p, "out_cone/x.txt"));
+
+    // 2. Mixed `rm in_cone/a.txt out_cone/x.txt`: removes in_cone/a.txt, refuses out_cone/x.txt (exit 1).
+    let mixed = run_libra_command(&["rm", "in_cone/a.txt", "out_cone/x.txt"], p);
+    assert_eq!(mixed.status.code(), Some(1), "mixed rm must exit 1");
+    assert!(!p.join("in_cone/a.txt").exists(), "in-cone file removed");
+    assert!(
+        super::skip_worktree_set(p, "out_cone/x.txt"),
+        "out-of-cone entry preserved on mixed rm"
+    );
+
+    // 3. `rm --sparse out_cone/x.txt` removes the skip-worktree index entry cleanly.
+    assert_cli_success(
+        &run_libra_command(&["rm", "--sparse", "out_cone/x.txt"], p),
+        "rm --sparse out_cone/x.txt",
+    );
+    let ls1 = String::from_utf8_lossy(&run_libra_command(&["ls-files"], p).stdout).to_string();
+    assert!(!ls1.lines().any(|l| l == "out_cone/x.txt"));
+    assert!(ls1.lines().any(|l| l == "out_cone/sub/y.txt"));
+
+    // 4. `rm -r --sparse out_cone` removes remaining sparse directory entries.
+    assert_cli_success(
+        &run_libra_command(&["rm", "-r", "--sparse", "out_cone"], p),
+        "rm -r --sparse out_cone",
+    );
+    let ls2 = String::from_utf8_lossy(&run_libra_command(&["ls-files"], p).stdout).to_string();
+    assert!(
+        ls2.trim().is_empty(),
+        "expected empty index after removing all entries, got:\n{ls2}"
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn rm_sparse_refuses_symlink_or_junction_ancestor_even_with_force() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::create_dir_all(p.join("in_cone")).expect("mkdir in_cone");
+    fs::create_dir_all(p.join("out_cone/sub")).expect("mkdir out_cone/sub");
+    fs::write(p.join("in_cone/keep.txt"), "keep\n").expect("write keep");
+    fs::write(p.join("out_cone/sub/target.txt"), "tracked\n").expect("write target");
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add all");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["sparse-checkout", "set", "in_cone"], p),
+        "sparse-checkout set in_cone",
+    );
+
+    // Replace `out_cone` with a symlink (Unix) or directory junction (Windows)
+    // pointing to an external directory holding `sub/target.txt`.
+    let outside = tempdir().expect("outside dir");
+    fs::create_dir_all(outside.path().join("sub")).expect("mkdir outside/sub");
+    let external_file = outside.path().join("sub/target.txt");
+    fs::write(&external_file, "do-not-delete\n").expect("write external file");
+    if p.join("out_cone").exists() {
+        fs::remove_dir_all(p.join("out_cone")).expect("remove out_cone");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), p.join("out_cone"))
+        .expect("symlink out_cone -> outside");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &p.join("out_cone").to_string_lossy(),
+                &outside.path().to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J failed: {status}");
+    }
+
+    for args in [
+        &["rm", "--sparse", "out_cone/sub/target.txt"][..],
+        &["rm", "-f", "--sparse", "out_cone/sub/target.txt"][..],
+    ] {
+        let out = run_libra_command(args, p);
+        assert!(
+            !out.status.success(),
+            "{args:?} across symlinked ancestor must fail closed; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("beyond a symbolic link"),
+            "expected symlink refusal for {args:?}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&external_file).expect("external file must survive"),
+            "do-not-delete\n"
+        );
+        assert!(
+            super::skip_worktree_set(p, "out_cone/sub/target.txt"),
+            "index entry must remain intact when rm fails closed"
+        );
+    }
+}

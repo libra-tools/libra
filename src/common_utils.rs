@@ -31,7 +31,18 @@ pub fn format_commit_msg(msg: &str, gpg_sig: Option<&str>) -> String {
     }
 }
 
-pub use libra_core::utils::commit_msg::parse_commit_msg;
+/// Build the canonical commit header + body section with an optional
+/// `encoding <charset>` header (placed before `gpgsig`, matching Git's header
+/// order) and optional `gpgsig` block.
+pub fn format_commit_msg_with_headers(
+    msg: &str,
+    encoding: Option<&str>,
+    gpg_sig: Option<&str>,
+) -> String {
+    libra_core::utils::i18n::format_commit_headers_and_msg(msg, encoding, gpg_sig)
+}
+
+pub use libra_core::utils::commit_msg::{CommitMsgHeaders, parse_commit_headers, parse_commit_msg};
 
 /// Check whether the first line of `msg` matches the Conventional Commits 1.0 grammar.
 ///

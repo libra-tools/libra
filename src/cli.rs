@@ -55,14 +55,14 @@ const ROOT_AFTER_HELP: &str = concat!(
     "\
 Command Groups:
   Repository Setup        init, clone, config, completions
-  Working Tree            status, add, rm, mv, restore, clean, stash, dirty, layer, sparse-view, hydrate",
+  Working Tree            status, add, rm, mv, restore, clean, stash, dirty, layer, sparse-view, sparse-checkout, hydrate",
     media_group_entry!(),
     ", lfs, ls-files, check-ignore, check-attr, check-mailmap, worktree, submodule
   History Inspection      log, shortlog, show, show-ref, format-patch, ls-remote, ls-tree, diff, grep, blame, describe, notes, archive, revision
   Commit And Branching    commit, branch, switch, checkout, tag, merge, mergetool, rebase, reset, cherry-pick, revert, am, rerere, metadata
   Remote And Cloud        remote, fetch, pull, push, open, cloud, cache, credential, bundle, auth, login, logout, whoami, mega2
   AI And Automation       automation, memory, sandbox, agent, review, investigate, service
-  Maintenance And Plumbing fsck, gc, maintenance, repack, pack-refs, logfile, upgrade, cat-file, hash-object, write-tree, mktree, read-tree, update-index, update-ref, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
+  Maintenance And Plumbing fsck, gc, maintenance, repack, pack-refs, commit-graph, logfile, upgrade, cat-file, hash-object, write-tree, mktree, read-tree, update-index, update-ref, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
   Desktop                 ui
 
 Help Topics:
@@ -550,10 +550,15 @@ pub fn error_render_argv() -> Option<Vec<std::ffi::OsString>> {
     ERROR_RENDER_ARGV.lock().ok().and_then(|slot| slot.clone())
 }
 
-async fn expand_git_aliases(
-    mut argv: Vec<std::ffi::OsString>,
-) -> CliResult<Vec<std::ffi::OsString>> {
-    use crate::internal::config::{LocalIdentityTarget, read_cascaded_config_value_strict};
+enum AliasExpansionOutcome {
+    Argv(Vec<std::ffi::OsString>),
+    Shell(crate::internal::config::ShellAliasInvocation),
+}
+
+async fn expand_git_aliases(mut argv: Vec<std::ffi::OsString>) -> CliResult<AliasExpansionOutcome> {
+    use crate::internal::config::{
+        prepare_shell_alias_invocation, resolve_alias_value_with_git_fallback,
+    };
 
     let command = <Cli as clap::CommandFactory>::command();
     let builtins: std::collections::HashSet<String> = command
@@ -563,8 +568,32 @@ async fn expand_git_aliases(
                 .chain(sub.get_all_aliases().map(str::to_string))
         })
         .collect();
+
+    // Collect any inline leading `-c <key>=<value>` specs before the subcommand so
+    // `libra -c alias.foo='!echo hi' foo` resolves before clap parses `cli_config_overrides`.
+    let inline_overrides = collect_leading_cli_config_overrides(&argv)?;
+    let resolve_alias = |name: &str| {
+        let inline = inline_overrides.clone();
+        let name_owned = name.to_string();
+        async move {
+            let fut = resolve_alias_value_with_git_fallback(&name_owned);
+            if inline.is_empty() {
+                fut.await
+            } else {
+                crate::internal::config::with_cli_config_overrides(std::sync::Arc::new(inline), fut)
+                    .await
+            }
+        }
+    };
+
     for _ in 0..16 {
-        let Some(name) = argv.get(1).and_then(|arg| arg.to_str()) else {
+        let Some((cmd_idx, after_sep)) = find_subcommand_index(&argv) else {
+            break;
+        };
+        if after_sep {
+            break;
+        }
+        let Some(name) = argv.get(cmd_idx).and_then(|arg| arg.to_str()) else {
             break;
         };
         if name.starts_with('-')
@@ -573,47 +602,108 @@ async fn expand_git_aliases(
         {
             break;
         }
-        let key = format!("alias.{name}");
-        let Some(value) = read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, &key)
-            .await
-            .map_err(|error| {
-                CliError::fatal(format!("failed to read {key}: {error}"))
-                    .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
-            })?
+        let Some(value) = resolve_alias(name).await.map_err(|error| {
+            CliError::fatal(format!("failed to read alias.{name}: {error}"))
+                .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
+        })?
         else {
             break;
         };
         if value.starts_with('!') {
-            return Err(
-                CliError::command_usage(format!("shell alias '{name}' is not supported"))
-                    .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments),
-            );
+            let extra_args = argv[cmd_idx + 1..].to_vec();
+            return Ok(AliasExpansionOutcome::Shell(
+                prepare_shell_alias_invocation(&value, extra_args),
+            ));
         }
         let expanded = tokenize_alias_value(&value).map_err(|message| {
             CliError::command_usage(format!("invalid alias '{name}': {message}"))
                 .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
         })?;
-        argv.splice(1..2, expanded.into_iter().map(std::ffi::OsString::from));
+        argv.splice(
+            cmd_idx..=cmd_idx,
+            expanded.into_iter().map(std::ffi::OsString::from),
+        );
     }
-    if let Some(name) = argv.get(1).and_then(|arg| arg.to_str())
+
+    if let Some((cmd_idx, false)) = find_subcommand_index(&argv)
+        && let Some(name) = argv.get(cmd_idx).and_then(|arg| arg.to_str())
         && !name.starts_with('-')
         && !builtins.contains(name)
         && lookup_declined_top_level_command(name).is_none()
-        && read_cascaded_config_value_strict(
-            LocalIdentityTarget::CurrentRepo,
-            &format!("alias.{name}"),
-        )
-        .await
-        .ok()
-        .flatten()
-        .is_some()
+        && resolve_alias(name).await.ok().flatten().is_some()
     {
         return Err(
             CliError::command_usage("alias expansion exceeded 16 levels".to_string())
                 .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments),
         );
     }
-    Ok(argv)
+    Ok(AliasExpansionOutcome::Argv(argv))
+}
+
+fn collect_leading_cli_config_overrides(
+    argv: &[std::ffi::OsString],
+) -> CliResult<crate::internal::config::CliConfigOverrides> {
+    let Some((limit, _)) = find_subcommand_index(argv) else {
+        return Ok(crate::internal::config::CliConfigOverrides::default());
+    };
+    let mut specs = Vec::new();
+    let mut i = 1usize;
+    while i < limit {
+        let Some(arg) = argv[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if arg == "-c" {
+            if let Some(val) = argv.get(i + 1).and_then(|v| v.to_str()) {
+                specs.push(val.to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-c") {
+            let spec = rest.strip_prefix('=').unwrap_or(rest);
+            specs.push(spec.to_string());
+        }
+        i += 1;
+    }
+    if specs.is_empty() {
+        return Ok(crate::internal::config::CliConfigOverrides::default());
+    }
+    crate::internal::config::CliConfigOverrides::parse_all(&specs).map_err(|err| {
+        CliError::command_usage(err.to_string())
+            .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+    })
+}
+
+fn execute_shell_alias(inv: crate::internal::config::ShellAliasInvocation) -> CliResult<()> {
+    let mut cmd = crate::internal::config::build_shell_alias_command(&inv).map_err(|err| {
+        CliError::command_usage(format!("invalid shell alias invocation: {err}"))
+            .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+    })?;
+    crate::utils::trace::propagate_trace_env(&mut cmd);
+    crate::utils::trace::emit_shell_alias_trace(
+        cmd.get_program(),
+        &inv.shell_body,
+        &inv.extra_args,
+    );
+    let status = cmd.status().map_err(|err| {
+        CliError::fatal(format!("failed to execute shell alias: {err}"))
+            .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
+    })?;
+    if status.success() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let code = {
+        use std::os::unix::process::ExitStatusExt;
+        status
+            .code()
+            .or_else(|| status.signal().map(|sig| 128 + sig))
+            .unwrap_or(1)
+    };
+    #[cfg(not(unix))]
+    let code = status.code().unwrap_or(1);
+    Err(CliError::silent_exit(code))
 }
 
 fn tokenize_alias_value(value: &str) -> Result<Vec<String>, &'static str> {
@@ -749,11 +839,13 @@ fn extract_git_dir_and_work_tree_overrides(
     }
     if git_dir.is_none()
         && let Some(value) = std::env::var_os("GIT_DIR")
+        && !value.is_empty()
     {
         git_dir = Some(std::path::PathBuf::from(value));
     }
     if work_tree.is_none()
         && let Some(value) = std::env::var_os("GIT_WORK_TREE")
+        && !value.is_empty()
     {
         work_tree = Some(std::path::PathBuf::from(value));
     }
@@ -1107,6 +1199,12 @@ enum Commands {
     )]
     SparseView(command::sparse_view::SparseViewArgs),
     #[command(
+        name = "sparse-checkout",
+        about = "Reduce your working tree to a subset of tracked files",
+        after_help = command::sparse_checkout::SPARSE_CHECKOUT_EXAMPLES
+    )]
+    SparseCheckout(command::sparse_checkout::SparseCheckoutArgs),
+    #[command(
         about = "Branch/repo metadata key-value store (Libra extension)",
         after_help = command::metadata::METADATA_EXAMPLES
     )]
@@ -1393,6 +1491,12 @@ enum Commands {
         after_help = command::pack_refs::PACK_REFS_EXAMPLES
     )]
     PackRefs(command::pack_refs::PackRefsArgs),
+    #[command(
+        name = "commit-graph",
+        about = "Write and verify Git commit-graph files",
+        after_help = command::commit_graph::COMMIT_GRAPH_EXAMPLES
+    )]
+    CommitGraph(command::commit_graph::CommitGraphArgs),
     #[command(about = "Revert some existing commits")]
     Revert(command::revert::RevertArgs),
     #[command(
@@ -3676,17 +3780,9 @@ fn repair_invocation_refused_without_confirmation(
 async fn enforce_sparse_checkout_guard(command: &Commands) -> CliResult<()> {
     let guarded = matches!(
         command,
-        Commands::Checkout(_)
-            | Commands::Switch(_)
-            | Commands::Reset(_)
-            | Commands::Restore(_)
-            // `merge` decides for itself: a sparse checkout still supports the
-            // directory-rename shape (CL-20), and everything else is refused
-            // before any write.
-            | Commands::Pull(_)
-            | Commands::Rebase(_)
-            | Commands::CherryPick(_)
-            | Commands::Stash(_)
+        // `checkout`, `switch`, `reset`, `restore`, and `merge` now honor
+        // active `.libra/info/sparse-checkout` rules (`CFP-17` / `CSR2-01`).
+        Commands::Pull(_) | Commands::Rebase(_) | Commands::CherryPick(_) | Commands::Stash(_)
     );
     if !guarded {
         return Ok(());
@@ -3804,6 +3900,22 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
             )),
             Err(_) => Ok(CommandPreflight::sha1_without_repo()),
         },
+        Commands::CommitGraph(args)
+            if matches!(
+                &args.command,
+                command::commit_graph::CommitGraphSubcommand::Write(w) if w.object_dir.is_some()
+            ) || matches!(
+                &args.command,
+                command::commit_graph::CommitGraphSubcommand::Verify(v) if v.object_dir.is_some()
+            ) =>
+        {
+            match utils::util::try_get_storage_path(None) {
+                Ok(storage) => Ok(CommandPreflight::repo_hash_kind_without_schema_guard(
+                    storage,
+                )),
+                Err(_) => Ok(CommandPreflight::sha1_without_repo()),
+            }
+        }
         // `read-tree -n` / `--dry-run` (issues/543 RT-03) validates the
         // target tree and worktree plan without mutating the index, working
         // tree, database schema, or durable object-index repair queue.
@@ -4086,6 +4198,27 @@ fn command_scope(command: &Commands) -> CommandScope {
                 ReadOnly
             } else {
                 Worktree
+            }
+        }
+        Commands::SparseCheckout(args) => {
+            if matches!(
+                args.command,
+                command::sparse_checkout::SparseCheckoutSubcommand::List
+                    | command::sparse_checkout::SparseCheckoutSubcommand::CheckRules(_)
+            ) {
+                ReadOnly
+            } else {
+                Worktree
+            }
+        }
+        Commands::CommitGraph(args) => {
+            if matches!(
+                args.command,
+                command::commit_graph::CommitGraphSubcommand::Verify(_)
+            ) {
+                ReadOnly
+            } else {
+                Repository
             }
         }
         Commands::Layer(args) => {
@@ -4462,6 +4595,7 @@ fn command_has_existing_operation_boundary(command: &Commands) -> bool {
             | Commands::Config(_)
             | Commands::Repack(_)
             | Commands::PackRefs(_)
+            | Commands::CommitGraph(_)
             | Commands::Maintenance(_)
             | Commands::Gc(_)
             | Commands::File(_)
@@ -4533,6 +4667,11 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
             args.command,
             command::sparse_view::SparseViewCommand::List
                 | command::sparse_view::SparseViewCommand::Status
+        ),
+        Commands::SparseCheckout(args) => !matches!(
+            args.command,
+            command::sparse_checkout::SparseCheckoutSubcommand::List
+                | command::sparse_checkout::SparseCheckoutSubcommand::CheckRules(_)
         ),
         Commands::Layer(args) => !matches!(
             args.command,
@@ -4649,6 +4788,10 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::PackRefs(_)
         | Commands::Maintenance(_)
         | Commands::File(_) => true,
+        Commands::CommitGraph(args) => matches!(
+            args.command,
+            command::commit_graph::CommitGraphSubcommand::Write(_)
+        ),
         Commands::Cloud(args) => {
             !args.is_managed()
                 && !matches!(
@@ -4962,6 +5105,7 @@ fn command_holds_shared_maintenance_lock(command: &Commands) -> bool {
         Commands::Maintenance(_)
             | Commands::Repack(_)
             | Commands::PackRefs(_)
+            | Commands::CommitGraph(_)
             | Commands::Gc(_)
             | Commands::Cache(_)
             | Commands::File(_)
@@ -5476,15 +5620,290 @@ pub struct DeclinedTopLevelCommand {
 
 /// Centralized exact-match table for intentionally declined top-level commands
 /// (ADR-SC-01).
-pub const DECLINED_TOP_LEVEL_COMMANDS: &[DeclinedTopLevelCommand] = &[DeclinedTopLevelCommand {
-    command: "sparse-checkout",
-    message: "sparse-checkout is intentionally unsupported in Libra (D10): Libra does not materialize sparse working trees or evaluate core.sparseCheckout patterns",
-    hints: &[
-        "to filter display output only (saves view config, does not materialize the working tree), run: libra sparse-view set 'src/**' 'docs/**' (see docs/commands/sparse-checkout.md)",
-        "to mark an already-tracked index entry with skip-worktree and stage explicit updates (index-only; untracked paths fail), run: libra update-index --skip-worktree <tracked-path> and libra add --sparse <tracked-path>",
-    ],
-    docs_anchor: "D10",
-}];
+pub const DECLINED_TOP_LEVEL_COMMANDS: &[DeclinedTopLevelCommand] = &[];
+
+/// GIC-14 (#944 AC3): refuse worktree-required commands when global `--bare`
+/// is active without an explicit `--work-tree` / `GIT_WORK_TREE` override,
+/// before any command mutates HEAD, index, working tree, or `core.bare`.
+fn enforce_global_bare_worktree_guard(
+    command: &Commands,
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+    grep_resolution: &command::grep::argv::GrepArgvResolution,
+) -> CliResult<()> {
+    if !utils::util::global_bare_context_active() || utils::util::has_explicit_work_tree_override()
+    {
+        return Ok(());
+    }
+    if command_requires_work_tree(command, argv, root_cmd, grep_resolution) {
+        return Err(CliError::fatal("this operation must be run in a work tree")
+            .with_stable_code(utils::error::StableErrorCode::RepoStateInvalid));
+    }
+    Ok(())
+}
+
+/// Exhaustive Git `NEED_WORK_TREE` classification for global `--bare` preflight.
+fn command_requires_work_tree(
+    command: &Commands,
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+    grep_resolution: &command::grep::argv::GrepArgvResolution,
+) -> bool {
+    match command {
+        Commands::Status(_)
+        | Commands::Add(_)
+        | Commands::Commit(_)
+        | Commands::Checkout(_)
+        | Commands::Switch(_)
+        | Commands::Restore(_)
+        | Commands::Rm(_)
+        | Commands::Mv(_)
+        | Commands::Merge(_)
+        | Commands::Rebase(_)
+        | Commands::Stash(_)
+        | Commands::Clean(_)
+        | Commands::CherryPick(_)
+        | Commands::Revert(_)
+        | Commands::Am(_)
+        | Commands::Bisect(_)
+        | Commands::Submodule(_)
+        | Commands::Pull(_)
+        | Commands::DiffFiles(_)
+        | Commands::Mergetool(_)
+        | Commands::Rerere(_)
+        | Commands::Hydrate(_)
+        | Commands::Dirty(_)
+        | Commands::Layer(_)
+        | Commands::SparseCheckout(_) => true,
+
+        Commands::Diff(diff_args) => !diff_bypasses_work_tree(diff_args, argv, root_cmd),
+        Commands::Grep(grep_args) => !grep_bypasses_work_tree(grep_args, grep_resolution, argv),
+        Commands::Reset(reset_args) => {
+            !(reset_args.soft
+                && reset_args.pathspecs.is_empty()
+                && !reset_args.pathspec_separator
+                && reset_args.pathspec_from_file.is_none()
+                && !reset_args.patch)
+        }
+        Commands::Apply(apply_args) => {
+            !(apply_args.cached || apply_args.stat || apply_args.numstat || apply_args.summary)
+        }
+        Commands::DiffIndex(diff_index_args) => !diff_index_args.cached,
+
+        Commands::Init(_)
+        | Commands::Clone(_)
+        | Commands::Config(_)
+        | Commands::Lfs(_)
+        | Commands::LsFiles(_)
+        | Commands::Worktree(_)
+        | Commands::Log(_)
+        | Commands::Logfile(_)
+        | Commands::Upgrade(_)
+        | Commands::Ui(_)
+        | Commands::Cache(_)
+        | Commands::File(_)
+        | Commands::Alternates(_)
+        | Commands::Deps(_)
+        | Commands::SparseView(_)
+        | Commands::Metadata(_)
+        | Commands::Memory(_)
+        | Commands::Auth(_)
+        | Commands::Login(_)
+        | Commands::Whoami(_)
+        | Commands::Logout(_)
+        | Commands::Revision(_)
+        | Commands::Service(_)
+        | Commands::Shortlog(_)
+        | Commands::Show(_)
+        | Commands::ShowRef(_)
+        | Commands::FormatPatch(_)
+        | Commands::Mailinfo(_)
+        | Commands::ForEachRef(_)
+        | Commands::LsRemote(_)
+        | Commands::LsTree(_)
+        | Commands::SymbolicRef(_)
+        | Commands::Var(_)
+        | Commands::RevParse(_)
+        | Commands::RevList(_)
+        | Commands::Blame(_)
+        | Commands::Describe(_)
+        | Commands::Notes(_)
+        | Commands::CatFile(_)
+        | Commands::CheckIgnore(_)
+        | Commands::CheckAttr(_)
+        | Commands::CheckMailmap(_)
+        | Commands::FastExport(_)
+        | Commands::Bundle(_)
+        | Commands::FastImport(_)
+        | Commands::Completions(_)
+        | Commands::Archive(_)
+        | Commands::HashObject(_)
+        | Commands::WriteTree(_)
+        | Commands::Mktree(_)
+        | Commands::CommitTree(_)
+        | Commands::ReadTree(_)
+        | Commands::UpdateIndex(_)
+        | Commands::UpdateRef(_)
+        | Commands::VerifyCommit(_)
+        | Commands::VerifyPack(_)
+        | Commands::CountObjects(_)
+        | Commands::Branch(_)
+        | Commands::Tag(_)
+        | Commands::MergeFile(_)
+        | Commands::MergeBase(_)
+        | Commands::FmtMergeMsg(_)
+        | Commands::DiffTree(_)
+        | Commands::DiffPairs(_)
+        | Commands::Credential(_)
+        | Commands::Push(_)
+        | Commands::Fetch(_)
+        | Commands::Fsck(_)
+        | Commands::Gc(_)
+        | Commands::Maintenance(_)
+        | Commands::Repack(_)
+        | Commands::PackRefs(_)
+        | Commands::CommitGraph(_)
+        | Commands::Replace(_)
+        | Commands::Reflog(_)
+        | Commands::Op(_)
+        | Commands::Remote(_)
+        | Commands::Open(_)
+        | Commands::Cloud(_)
+        | Commands::Mega2(_)
+        | Commands::Automation(_)
+        | Commands::Sandbox(_)
+        | Commands::Agent(_)
+        | Commands::Review(_)
+        | Commands::Investigate(_)
+        | Commands::IndexPack(_)
+        | Commands::PackObjects(_)
+        | Commands::MultiPackIndex(_)
+        | Commands::ReceivePack(_)
+        | Commands::UploadPack(_)
+        | Commands::Hooks(_) => false,
+        #[cfg(feature = "fastcdc")]
+        Commands::Media(_) => false,
+    }
+}
+
+fn diff_bypasses_work_tree(
+    diff_args: &command::diff::DiffArgs,
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> bool {
+    if diff_args.no_index
+        || diff_args.staged
+        || (diff_args.old.is_some() && diff_args.new.is_some())
+    {
+        return true;
+    }
+    let Some((sub_idx, _)) = find_subcommand_index(argv) else {
+        return false;
+    };
+    let mut built = root_cmd.clone();
+    built.build();
+    let Some(diff_cmd) = built.find_subcommand("diff") else {
+        return false;
+    };
+    let mut positionals_before_dashdash = 0usize;
+    let mut has_dotdot_range = false;
+    let mut i = sub_idx + 1;
+    while i < argv.len() {
+        let Some(tok) = argv[i].to_str() else {
+            positionals_before_dashdash += 1;
+            i += 1;
+            continue;
+        };
+        if tok == "--" {
+            break;
+        }
+        if let Some(long_name) = tok.strip_prefix("--") {
+            if !long_name.contains('=') {
+                let takes_val = diff_cmd.get_arguments().any(|arg| {
+                    (arg.get_long() == Some(long_name)
+                        || arg
+                            .get_all_aliases()
+                            .is_some_and(|aliases| aliases.into_iter().any(|a| a == long_name)))
+                        && arg.get_num_args().is_some_and(|r| r.min_values() >= 1)
+                        && !arg.is_require_equals_set()
+                });
+                if takes_val {
+                    i = (i + 2).min(argv.len());
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('-') && tok.len() > 1 {
+            if tok.len() == 2 {
+                let short_ch = tok.chars().nth(1);
+                let takes_val = short_ch.is_some_and(|ch| {
+                    diff_cmd.get_arguments().any(|arg| {
+                        (arg.get_short() == Some(ch)
+                            || arg
+                                .get_all_short_aliases()
+                                .is_some_and(|aliases| aliases.into_iter().any(|a| a == ch)))
+                            && arg.get_num_args().is_some_and(|r| r.min_values() >= 1)
+                            && !arg.is_require_equals_set()
+                    })
+                });
+                if takes_val {
+                    i = (i + 2).min(argv.len());
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        positionals_before_dashdash += 1;
+        if tok.contains("..") {
+            has_dotdot_range = true;
+        }
+        i += 1;
+    }
+    has_dotdot_range || positionals_before_dashdash >= 2
+}
+
+fn grep_bypasses_work_tree(
+    grep_args: &command::grep::GrepArgs,
+    grep_resolution: &command::grep::argv::GrepArgvResolution,
+    argv: &[std::ffi::OsString],
+) -> bool {
+    if grep_args.no_index {
+        return true;
+    }
+    if let Some((sub_idx, _)) = find_subcommand_index(argv) {
+        for tok in &argv[sub_idx + 1..] {
+            let Some(s) = tok.to_str() else {
+                continue;
+            };
+            if s == "--" {
+                break;
+            }
+            if s == "--cached" || s == "--tree" || s.starts_with("--tree=") {
+                return true;
+            }
+        }
+    }
+    let has_explicit_pattern = grep_resolution.expr_tokens.iter().any(|tok| {
+        matches!(
+            tok.kind,
+            command::grep::argv::GrepExprTokenKind::Regexp(_)
+                | command::grep::argv::GrepExprTokenKind::PatternFile(_)
+        )
+    });
+    let before_dashdash = grep_resolution
+        .raw_positionals
+        .iter()
+        .take_while(|p| !matches!(p, command::grep::argv::GrepRawPositional::DashDash))
+        .count();
+    if has_explicit_pattern {
+        before_dashdash >= 1
+    } else {
+        before_dashdash >= 2
+    }
+}
 
 fn lookup_declined_top_level_command(name: &str) -> Option<&'static DeclinedTopLevelCommand> {
     DECLINED_TOP_LEVEL_COMMANDS
@@ -6867,7 +7286,16 @@ async fn parse_async_scoped_inner(
     // BEFORE alias expansion, rewrites, clap parsing, or any persistent config/
     // repository file open (ADR-CFG-02, ADR-CFG-05, CO-14, CO-27, CO-28, CO-15).
     reject_protected_root_config_overrides(&argv)?;
-    let argv = expand_git_aliases(argv).await?;
+    let argv_before_alias = argv.clone();
+    let argv = match expand_git_aliases(argv).await? {
+        AliasExpansionOutcome::Argv(expanded) => expanded,
+        AliasExpansionOutcome::Shell(inv) => return execute_shell_alias(inv),
+    };
+    if argv != argv_before_alias {
+        utils::trace::emit_expanded_builtin_trace(&argv);
+    } else {
+        utils::trace::emit_builtin_trace_if_not_emitted(&argv);
+    }
     remember_error_render_argv(&argv);
     let argv = extract_git_dir_and_work_tree_overrides(argv)?;
     let argv = rewrite_short_number_args(argv, "log");
@@ -6968,11 +7396,11 @@ async fn parse_async_scoped_inner(
                 ));
             }
         }
-        if args.bare {
-            crate::utils::util::set_global_bare_context(true);
-            if let Commands::Init(init) = &mut args.command {
-                init.bare = true;
-            }
+        crate::utils::util::set_global_bare_context(args.bare);
+        if args.bare
+            && let Commands::Init(init) = &mut args.command
+        {
+            init.bare = true;
         }
         if let Some(ref attr_source) = args.attr_source {
             crate::utils::attributes::set_cli_attr_source(Some(attr_source.clone()));
@@ -7199,6 +7627,7 @@ async fn parse_async_scoped_inner(
             if let Commands::Reset(reset_args) = &args.command {
                 command::reset::validate_core_bare_preflight(reset_args).await?;
             }
+            enforce_global_bare_worktree_guard(&args.command, &argv, &root_cmd, &grep_resolution)?;
             let recovery_gitdir = crate::internal::worktree_scope::WorktreeScope::request_scope()
                 .map(|scope| scope.gitdir)
                 .unwrap_or_else(|| storage.to_path_buf());
@@ -7461,6 +7890,9 @@ async fn parse_async_scoped_inner(
                 Commands::SparseView(cmd_args) => {
                     command::sparse_view::execute_safe(cmd_args, &output).await?
                 }
+                Commands::SparseCheckout(cmd_args) => {
+                    command::sparse_checkout::execute_safe(cmd_args, &output).await?
+                }
                 Commands::Metadata(cmd_args) => {
                     command::metadata::execute_safe(cmd_args, &output).await?
                 }
@@ -7680,6 +8112,9 @@ async fn parse_async_scoped_inner(
                 }
                 Commands::PackRefs(cmd_args) => {
                     command::pack_refs::execute_safe(cmd_args, &output).await?
+                }
+                Commands::CommitGraph(cmd_args) => {
+                    command::commit_graph::execute_safe(cmd_args, &output).await?
                 }
                 Commands::Diff(cmd_args) => command::diff::execute_safe(cmd_args, &output).await?,
                 Commands::Grep(cmd_args) => {
@@ -10600,6 +11035,21 @@ mod tests {
             ("sparse-view", vec!["libra", "sparse-view", "list"], false),
             ("sparse-view", vec!["libra", "sparse-view", "status"], false),
             ("sparse-view", vec!["libra", "sparse-view", "disable"], true),
+            (
+                "sparse-checkout",
+                vec!["libra", "sparse-checkout", "list"],
+                false,
+            ),
+            (
+                "sparse-checkout",
+                vec!["libra", "sparse-checkout", "check-rules"],
+                false,
+            ),
+            (
+                "sparse-checkout",
+                vec!["libra", "sparse-checkout", "disable"],
+                true,
+            ),
             ("layer", vec!["libra", "layer", "list"], false),
             ("layer", vec!["libra", "layer", "status"], false),
             (
@@ -10803,6 +11253,12 @@ mod tests {
             ("gc", vec!["libra", "gc"], true),
             ("repack", vec!["libra", "repack"], true),
             ("pack-refs", vec!["libra", "pack-refs"], true),
+            (
+                "commit-graph",
+                vec!["libra", "commit-graph", "verify"],
+                false,
+            ),
+            ("commit-graph", vec!["libra", "commit-graph", "write"], true),
             ("submodule", vec!["libra", "submodule", "status"], false),
             ("submodule", vec!["libra", "submodule", "summary"], false),
             (
@@ -11575,16 +12031,18 @@ mod tests {
             crate::utils::error::StableErrorCode::Unsupported
         );
 
-        // Declined top-level command after root `-c` still resolves to `sparse-checkout`.
+        // `sparse-checkout` after root `-c` now parses as a supported top-level
+        // command (`CSR2-01`), so missing subcommand yields a usage error rather
+        // than `Unsupported`.
         let sc_argv = os_vec(&["libra", "-c", "core.a=1", "sparse-checkout"]);
-        let sc_err = Cli::try_parse_from(sc_argv.clone()).expect_err("sparse-checkout declined");
+        let sc_err = Cli::try_parse_from(sc_argv.clone()).expect_err("sparse-checkout missing sub");
         let sc_classified = classify_parse_error(&sc_argv, &sc_err);
         assert_eq!(
             sc_classified.stable_code(),
-            crate::utils::error::StableErrorCode::Unsupported
+            crate::utils::error::StableErrorCode::CliInvalidArguments
         );
 
-        // Operand spelling `sparse-checkout` must NOT trigger declined top-level error;
+        // Operand spelling `sparse-checkout` must NOT confuse root `-c` parsing;
         // the real subcommand is `status`.
         let status_argv = os_vec(&["libra", "-c", "sparse-checkout", "status", "--bogus"]);
         let status_err = Cli::try_parse_from(status_argv.clone()).expect_err("status --bogus");
@@ -11996,13 +12454,12 @@ mod tests {
         const CANARY: &str = "CANARY_NO_OPEN_14";
 
         // 1. Task-local persistent-config-open observer proves ZERO persistent config
-        // DB opens occur across all five reserved namespaces, including an alias-like
+        // DB opens occur across the reserved namespaces (`include.path` and
+        // `includeIf.*` are now evaluated per `GIC-02`), including an alias-like
         // command name and a nonexistent `-C` directory.
         for (key, extra_args) in [
             ("core.objectformat", &["status"][..]),
             ("upgrade.mode", &["status"][..]),
-            ("include.path", &["my-alias-557"][..]),
-            ("includeIf.onbranch:main.path", &["status"][..]),
             ("auth.token.github", &["auth", "status"][..]),
         ] {
             let override_arg = format!("{key}={CANARY}");

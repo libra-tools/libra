@@ -927,22 +927,12 @@ pub(crate) async fn execute_safe_with_resolution(
     output: &OutputConfig,
     resolution: Option<&StatusArgvResolution>,
 ) -> CliResult<()> {
-    if crate::utils::util::global_bare_context_active() {
-        let cwd = std::env::current_dir().map_err(|error| {
-            CliError::fatal(format!("failed to read current directory: {error}"))
-                .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
-        })?;
-        let is_storage =
-            cwd.join(util::DATABASE).exists() || cwd.join("storage-format.json").exists();
-        if !is_storage {
-            return Err(CliError::repo_not_found());
-        }
-        return Err(
-            CliError::failure("this operation must be run in a work tree".to_string())
-                .with_stable_code(crate::utils::error::StableErrorCode::RepoStateInvalid),
-        );
-    }
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
+    if is_bare_repository().await? {
+        return Err(CliError::fatal("this operation must be run in a work tree")
+            .with_stable_code(StableErrorCode::RepoStateInvalid)
+            .with_hint("this command requires a working tree; bare repositories do not have one"));
+    }
 
     // Fail closed on invalid `status.*` config before any mode runs or any
     // output is produced; CLI flags keep precedence inside the resolver.
@@ -2174,24 +2164,19 @@ pub(crate) fn upstream_ahead_behind(
 // Bare repository detection
 // ---------------------------------------------------------------------------
 
-/// Shared-parser `core.bare` read (all git boolean spellings). FAILS CLOSED:
-/// an unparseable value or a config read failure refuses status rather than
-/// silently proceeding into worktree-status collection on a bare repository.
+/// Shared effective bare-repository classification (`GIC-17` / `GIC-14`).
+/// FAILS CLOSED on unparseable `core.bare` or config read failure, and honors
+/// `--work-tree` / `GIT_WORK_TREE` over global `--bare` and `core.bare=true`.
 async fn is_bare_repository() -> CliResult<bool> {
-    match ConfigKv::get("core.bare").await {
-        Ok(Some(entry)) => crate::internal::config::parse_git_bool(&entry.value).ok_or_else(|| {
-            CliError::fatal(format!(
-                "invalid core.bare value '{}': expected true/false/yes/no/on/off/1/0",
-                entry.value
-            ))
-            .with_stable_code(StableErrorCode::CliInvalidArguments)
-        }),
-        Ok(None) => Ok(false),
-        Err(error) => Err(CliError::fatal(format!(
-            "cannot read core.bare to classify this repository: {error}"
-        ))
-        .with_stable_code(StableErrorCode::IoReadFailed)),
-    }
+    util::is_effective_bare_repository()
+        .await
+        .map_err(|error| match error {
+            util::BareClassificationError::InvalidCoreBare(_) => CliError::fatal(error.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+            util::BareClassificationError::ReadFailed(_) => {
+                CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+            }
+        })
 }
 
 // ---------------------------------------------------------------------------

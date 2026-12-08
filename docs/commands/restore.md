@@ -75,7 +75,7 @@ Restored files carry the source entry's permission bits: `100755` is created exe
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would materialise the whole working tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true`, `libra restore` honors `.libra/info/sparse-checkout` rules, preserving `skip-worktree` bits on out-of-cone paths and materializing only in-cone entries (Wave AH `CSR2-01` / `CFP-17`).
 
 | Option | Short | Long | Description |
 |--------|-------|------|-------------|
@@ -336,3 +336,7 @@ reset and restore accept the main branch.
 
 - **Long-running `filter-process` (`CSR2-06` / `#705`)**: supports Git long-running `filter.<driver>.process` smudge/clean filters during working-tree restoration.
 - **Parallel checkout workers (`CSR2-07` / `CSR2-08`)**: honors `checkout.workers` / `checkout.thresholdForParallelism` and emits `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` events when restoring working-tree files in parallel.
+
+## Wave AH Notes (`CSR2-01`, `CFP-17`)
+
+- **Sparse-checkout aware restoration**: lifts the legacy CLI sparse guard so `libra restore` honors `.libra/info/sparse-checkout` rules and maintains `skip-worktree` on out-of-cone paths without forcing promisor fetches.

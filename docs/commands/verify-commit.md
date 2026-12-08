@@ -124,3 +124,7 @@ with `data.verified: false`, and the process exits with code `1`.
 | No `<COMMIT>` argument supplied | `LBR-CLI-001` | `129` |
 | Corrupt commit object cannot be loaded | `LBR-REPO-002` | `128` |
 | Not inside a Libra repository | `LBR-REPO-001` | `128` |
+
+## Wave AH Notes (`CSN-04`)
+
+- **Non-UTF-8 & `encoding` header signature verification (`#762`)**: verifies signatures directly against the raw commit payload bytes, preserving `encoding <charset>` headers and non-UTF-8 messages (`TC-0792`).

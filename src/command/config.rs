@@ -2733,6 +2733,33 @@ async fn render_get_value(
     Ok(decrypted)
 }
 
+async fn entry_matches_value_pattern_origin(
+    entry: &ConfigKvEntry,
+    origin: &ResolvedGetOrigin,
+    matcher: &ValueMatcher,
+    use_cascade: bool,
+) -> CliResult<bool> {
+    match origin {
+        ResolvedGetOrigin::Scope(scope) => {
+            entry_matches_value_pattern(entry, *scope, matcher, use_cascade).await
+        }
+        ResolvedGetOrigin::Command(_) => {
+            let value = if entry.is_valueless() {
+                ""
+            } else {
+                entry.value.as_str()
+            };
+            Ok(matcher.matches(value))
+        }
+    }
+}
+
+fn cli_include_read_error(err: anyhow::Error) -> CliError {
+    let raw = format!("{err:#}");
+    let body = raw.strip_prefix("fatal: ").unwrap_or(&raw).to_string();
+    CliError::fatal(body).with_stable_code(StableErrorCode::RepoCorrupt)
+}
+
 /// Match a value-pattern against an entry. Encrypted values match by their
 /// plaintext even though normal rendering keeps them redacted.
 async fn entry_matches_value_pattern(
@@ -3162,8 +3189,8 @@ async fn handle_get(
         let matches_upgrade_channel = key_regex.is_match(UPGRADE_CHANNEL_KEY);
         // Regex search across all keys. The third tuple element carries an
         // optional file origin override for projected `upgrade.channel` entries
-        // backed by `{LIBRA_HOME}/upgrade/settings.json`.
-        let mut entries: Vec<(ConfigKvEntry, ConfigScope, Option<PathBuf>)> = if use_cascade {
+        // backed by `{LIBRA_HOME}/upgrade/settings.json` or included config files.
+        let mut entries: Vec<(ConfigKvEntry, ResolvedGetOrigin, Option<PathBuf>)> = if use_cascade {
             let mut all_entries = Vec::new();
             for s in ConfigScope::SYSTEM_TO_LOCAL_ORDER {
                 let has_db = if s != ConfigScope::Local {
@@ -3188,26 +3215,46 @@ async fn handle_get(
                         if is_upgrade_namespace_key(&e.key) {
                             continue;
                         }
-                        all_entries.push((e, s, None));
+                        all_entries.push((e, ResolvedGetOrigin::Scope(s), None));
                     }
                 }
                 if s == ConfigScope::Global
                     && matches_upgrade_channel
                     && let Some(projected) = upgrade_channel_regexp_entry()?
                 {
-                    all_entries.push(projected);
+                    all_entries.push((
+                        projected.0,
+                        ResolvedGetOrigin::Scope(projected.1),
+                        projected.2,
+                    ));
+                }
+            }
+            let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            )
+            .await
+            .map_err(cli_include_read_error)?;
+            for cli_entry in cli_entries {
+                let canonical = cli_entry.identity.canonical_key();
+                if key_regex.is_match(&canonical) || key_regex.is_match(&cli_entry.raw_key) {
+                    let origin_file = cli_entry.origin_file.clone();
+                    all_entries.push((
+                        cli_entry.to_config_kv_entry(),
+                        ResolvedGetOrigin::Command(origin_file.clone()),
+                        origin_file,
+                    ));
                 }
             }
             all_entries
         } else {
             let mut explicit_not_found: Option<String> = None;
-            let mut explicit_entries: Vec<(ConfigKvEntry, ConfigScope, Option<PathBuf>)> =
+            let mut explicit_entries: Vec<(ConfigKvEntry, ResolvedGetOrigin, Option<PathBuf>)> =
                 match ScopedConfig::get_regexp(scope, key).await {
                     Ok(entries) => entries
                         .into_iter()
                         // Reserved namespace: suppress stale DB `upgrade.*` rows.
                         .filter(|e| !is_upgrade_namespace_key(&e.key))
-                        .map(|e| (e, scope, None))
+                        .map(|e| (e, ResolvedGetOrigin::Scope(scope), None))
                         .collect(),
                     Err(err)
                         if scope == ConfigScope::Global
@@ -3233,7 +3280,11 @@ async fn handle_get(
                 };
             if scope == ConfigScope::Global && matches_upgrade_channel {
                 if let Some(projected) = upgrade_channel_regexp_entry()? {
-                    explicit_entries.push(projected);
+                    explicit_entries.push((
+                        projected.0,
+                        ResolvedGetOrigin::Scope(projected.1),
+                        projected.2,
+                    ));
                 } else if let Some(err) = explicit_not_found {
                     return handle_explicit_read_error(
                         err,
@@ -3257,9 +3308,10 @@ async fn handle_get(
         };
         if let Some(matcher) = &value_matcher {
             let mut filtered = Vec::with_capacity(entries.len());
-            for (entry, scope, custom_origin) in entries {
-                if entry_matches_value_pattern(&entry, scope, matcher, use_cascade).await? {
-                    filtered.push((entry, scope, custom_origin));
+            for (entry, origin, custom_origin) in entries {
+                if entry_matches_value_pattern_origin(&entry, &origin, matcher, use_cascade).await?
+                {
+                    filtered.push((entry, origin, custom_origin));
                 }
             }
             entries = filtered;
@@ -3284,12 +3336,13 @@ async fn handle_get(
 
         // Build display values with decryption support
         let mut display_entries = Vec::new();
-        for (e, s, custom_origin) in &entries {
-            let val = apply_value_type(
-                render_get_value(e, reveal, *s, use_cascade).await?,
-                value_type,
-            )?;
-            display_entries.push((e, s, custom_origin.as_deref(), val));
+        for (e, origin, custom_origin) in &entries {
+            let raw = match origin {
+                ResolvedGetOrigin::Command(_) => e.value.clone(),
+                ResolvedGetOrigin::Scope(s) => render_get_value(e, reveal, *s, use_cascade).await?,
+            };
+            let val = apply_value_type(raw, value_type)?;
+            display_entries.push((e, origin, custom_origin.as_deref(), val));
         }
 
         if output.is_json() {
@@ -3299,18 +3352,24 @@ async fn handle_get(
                     "action": "get-regexp",
                     "pattern": key,
                     "scope": if use_cascade { "all" } else { scope_name(scope) },
-                    "entries": display_entries.iter().map(|(e, s, custom_origin, val)| {
-                        let fallback_origin = if custom_origin.is_none() {
-                            scope_origin_path(**s)
-                        } else {
-                            None
+                    "entries": display_entries.iter().map(|(e, origin, custom_origin, val)| {
+                        let origin_label = match origin {
+                            ResolvedGetOrigin::Scope(s) => {
+                                let fallback_origin = if custom_origin.is_none() {
+                                    scope_origin_path(*s)
+                                } else {
+                                    None
+                                };
+                                let origin_path = (*custom_origin).or(fallback_origin.as_deref());
+                                read_record_prefix_with_path(*s, origin_path, true, false, false)
+                            }
+                            ResolvedGetOrigin::Command(_) => origin.origin_label(),
                         };
-                        let origin_path = (*custom_origin).or(fallback_origin.as_deref());
                         serde_json::json!({
                             "key": e.key,
                             "value": val,
-                            "scope": scope_name(**s),
-                            "origin": read_record_prefix_with_path(**s, origin_path, true, false, false),
+                            "scope": origin.scope_label(),
+                            "origin": origin_label,
                             "encrypted": e.encrypted,
                         })
                     }).collect::<Vec<_>>(),
@@ -3318,15 +3377,21 @@ async fn handle_get(
                 output,
             )?;
         } else if !output.quiet {
-            for (e, s, custom_origin, val) in &display_entries {
-                let fallback_origin = if custom_origin.is_none() {
-                    scope_origin_path(**s)
-                } else {
-                    None
+            for (e, origin, custom_origin, val) in &display_entries {
+                let prefix = match origin {
+                    ResolvedGetOrigin::Scope(s) => {
+                        let fallback_origin = if custom_origin.is_none() {
+                            scope_origin_path(*s)
+                        } else {
+                            None
+                        };
+                        let origin_path = (*custom_origin).or(fallback_origin.as_deref());
+                        read_record_prefix_with_path(*s, origin_path, show_origin, show_scope, null)
+                    }
+                    ResolvedGetOrigin::Command(_) => {
+                        origin.record_prefix(show_origin, show_scope, null)
+                    }
                 };
-                let origin_path = (*custom_origin).or(fallback_origin.as_deref());
-                let prefix =
-                    read_record_prefix_with_path(**s, origin_path, show_origin, show_scope, null);
                 if null {
                     // `git config -z --get-regexp`: [prefix\0]key\nvalue\0.
                     // If name_only or valueless without --type: [prefix\0]key\0
@@ -3356,11 +3421,31 @@ async fn handle_get(
 
     if all {
         // Get all values for a specific key
-        let entries: Vec<(ConfigKvEntry, ConfigScope)> = if use_cascade {
-            get_all_cascaded(key).await.map_err(config_read_cli_error)?
+        let entries: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = if use_cascade {
+            let mut cascaded: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = get_all_cascaded(key)
+                .await
+                .map_err(config_read_cli_error)?
+                .into_iter()
+                .map(|(e, s)| (e, ResolvedGetOrigin::Scope(s)))
+                .collect();
+            let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            )
+            .await
+            .map_err(cli_include_read_error)?;
+            for cli_entry in cli_entries {
+                if cli_entry.identity.matches_key(key) {
+                    let origin = ResolvedGetOrigin::Command(cli_entry.origin_file.clone());
+                    cascaded.push((cli_entry.to_config_kv_entry(), origin));
+                }
+            }
+            cascaded
         } else {
             match ScopedConfig::get_all(scope, key).await {
-                Ok(entries) => entries.into_iter().map(|e| (e, scope)).collect(),
+                Ok(entries) => entries
+                    .into_iter()
+                    .map(|e| (e, ResolvedGetOrigin::Scope(scope)))
+                    .collect(),
                 Err(err) => {
                     return handle_explicit_read_error(
                         err,
@@ -3381,12 +3466,14 @@ async fn handle_get(
             Some(pattern) => Some(compile_value_matcher(pattern, fixed_value)?),
             None => None,
         };
-        let entries: Vec<(ConfigKvEntry, ConfigScope)> = match &value_matcher {
+        let entries: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = match &value_matcher {
             Some(matcher) => {
                 let mut filtered = Vec::with_capacity(entries.len());
-                for (entry, scope) in entries {
-                    if entry_matches_value_pattern(&entry, scope, matcher, use_cascade).await? {
-                        filtered.push((entry, scope));
+                for (entry, origin) in entries {
+                    if entry_matches_value_pattern_origin(&entry, &origin, matcher, use_cascade)
+                        .await?
+                    {
+                        filtered.push((entry, origin));
                     }
                 }
                 filtered
@@ -3416,12 +3503,13 @@ async fn handle_get(
 
         // Build display values with decryption support
         let mut display_entries = Vec::new();
-        for (e, s) in &entries {
-            let val = apply_value_type(
-                render_get_value(e, reveal, *s, use_cascade).await?,
-                value_type,
-            )?;
-            display_entries.push((e, s, val));
+        for (e, origin) in &entries {
+            let raw = match origin {
+                ResolvedGetOrigin::Command(_) => e.value.clone(),
+                ResolvedGetOrigin::Scope(s) => render_get_value(e, reveal, *s, use_cascade).await?,
+            };
+            let val = apply_value_type(raw, value_type)?;
+            display_entries.push((e, origin, val));
         }
 
         if output.is_json() {
@@ -3430,10 +3518,10 @@ async fn handle_get(
                 &serde_json::json!({
                     "action": "get-all",
                     "key": key,
-                    "entries": display_entries.iter().map(|(e, s, val)| serde_json::json!({
+                    "entries": display_entries.iter().map(|(e, origin, val)| serde_json::json!({
                         "value": val,
-                        "origin": read_record_prefix(**s, true, false, false),
-                        "scope": scope_name(**s),
+                        "origin": origin.origin_label(),
+                        "scope": origin.scope_label(),
                         "encrypted": e.encrypted,
                     })).collect::<Vec<_>>(),
                     "default_applied": false,
@@ -3441,8 +3529,8 @@ async fn handle_get(
                 output,
             )?;
         } else if !output.quiet {
-            for (_e, s, val) in &display_entries {
-                let prefix = read_record_prefix(**s, show_origin, show_scope, null);
+            for (_e, origin, val) in &display_entries {
+                let prefix = origin.record_prefix(show_origin, show_scope, null);
                 if null {
                     if !prefix.is_empty() {
                         print!("{prefix}\0");
@@ -3461,11 +3549,31 @@ async fn handle_get(
         let entry: Option<(ConfigKvEntry, ResolvedGetOrigin)> = if let Some(pattern) = value_pattern
         {
             let matcher = compile_value_matcher(pattern, fixed_value)?;
-            let candidates: Vec<(ConfigKvEntry, ConfigScope)> = if use_cascade {
-                get_all_cascaded(key).await.map_err(config_read_cli_error)?
+            let candidates: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = if use_cascade {
+                let mut all_cands: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = get_all_cascaded(key)
+                    .await
+                    .map_err(config_read_cli_error)?
+                    .into_iter()
+                    .map(|(e, s)| (e, ResolvedGetOrigin::Scope(s)))
+                    .collect();
+                let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+                    crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                )
+                .await
+                .map_err(cli_include_read_error)?;
+                for cli_entry in cli_entries {
+                    if cli_entry.identity.matches_key(key) {
+                        let origin = ResolvedGetOrigin::Command(cli_entry.origin_file.clone());
+                        all_cands.push((cli_entry.to_config_kv_entry(), origin));
+                    }
+                }
+                all_cands
             } else {
                 match ScopedConfig::get_all(scope, key).await {
-                    Ok(entries) => entries.into_iter().map(|e| (e, scope)).collect(),
+                    Ok(entries) => entries
+                        .into_iter()
+                        .map(|e| (e, ResolvedGetOrigin::Scope(scope)))
+                        .collect(),
                     Err(err) => {
                         return handle_explicit_read_error(
                             err,
@@ -3482,20 +3590,29 @@ async fn handle_get(
                 }
             };
             let mut selected = None;
-            for (entry, entry_scope) in candidates.into_iter().rev() {
-                if entry_matches_value_pattern(&entry, entry_scope, &matcher, use_cascade).await? {
-                    selected = Some((entry, ResolvedGetOrigin::Scope(entry_scope)));
+            for (entry, entry_origin) in candidates.into_iter().rev() {
+                if entry_matches_value_pattern_origin(&entry, &entry_origin, &matcher, use_cascade)
+                    .await?
+                {
+                    selected = Some((entry, entry_origin));
                     break;
                 }
             }
             selected
         } else if use_cascade {
-            if let Some(override_entry) =
-                crate::internal::config::current_cli_config_override_last(key)
+            let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            )
+            .await
+            .map_err(cli_include_read_error)?;
+            if let Some(override_entry) = cli_entries
+                .into_iter()
+                .rev()
+                .find(|entry| entry.identity.matches_key(key))
             {
-                let mut kv_entry = override_entry.to_config_kv_entry();
-                kv_entry.key = override_entry.identity.canonical_key();
-                Some((kv_entry, ResolvedGetOrigin::Command))
+                let origin = ResolvedGetOrigin::Command(override_entry.origin_file.clone());
+                let kv_entry = override_entry.to_config_kv_entry();
+                Some((kv_entry, origin))
             } else {
                 get_cascaded(key)
                     .await
@@ -3523,10 +3640,10 @@ async fn handle_get(
 
         let (display_value, origin) = match entry {
             Some((ref e, origin)) => {
-                let raw = match origin {
-                    ResolvedGetOrigin::Command => e.value.clone(),
+                let raw = match &origin {
+                    ResolvedGetOrigin::Command(_) => e.value.clone(),
                     ResolvedGetOrigin::Scope(s) => {
-                        render_get_value(e, reveal, s, use_cascade).await?
+                        render_get_value(e, reveal, *s, use_cascade).await?
                     }
                 };
                 let val = apply_value_type(raw, value_type)?;
@@ -4794,6 +4911,52 @@ async fn handle_list(
                 .with_stable_code(StableErrorCode::IoReadFailed));
             }
             entries.extend(upgrade_entries);
+        }
+    }
+
+    // DEFER-CFG-02 (#557): append active root `-c` overrides (and any included
+    // entries from `-c include.path` / `-c includeIf.*.path`) when listing in
+    // cascaded mode (never when an explicit `--local`/`--global`/`--system`
+    // scope was requested, matching Git).
+    if use_cascade {
+        let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        )
+        .await
+        .map_err(cli_include_read_error)?;
+        for cli_entry in cli_entries {
+            let kv = cli_entry.to_config_kv_entry();
+            let typed_value = match value_type {
+                Some(ty) => match canonicalize_typed_value(&kv.value, ty) {
+                    Ok(v) => Some(v),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            let origin = if show_origin {
+                Some(match &cli_entry.origin_file {
+                    Some(path) => format!("file:{}", quote_origin_path(path)),
+                    None => "command line:".to_string(),
+                })
+            } else {
+                None
+            };
+            let is_valueless = kv.is_valueless();
+            entries.push(ConfigListEntry {
+                key: kv.key,
+                value: if name_only {
+                    None
+                } else if let Some(v) = typed_value {
+                    Some(v)
+                } else if is_valueless {
+                    None
+                } else {
+                    Some(kv.value)
+                },
+                scope: Some("command".to_string()),
+                origin,
+                encrypted: Some(false),
+            });
         }
     }
 
@@ -6785,37 +6948,44 @@ fn should_skip_config_scope_read_error(scope: ConfigScope, error: &str) -> bool 
 // Output helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ResolvedGetOrigin {
-    Command,
+    Command(Option<PathBuf>),
     Scope(ConfigScope),
 }
 
 impl ResolvedGetOrigin {
-    fn scope_label(self) -> &'static str {
+    fn scope_label(&self) -> &'static str {
         match self {
-            Self::Command => "command",
-            Self::Scope(scope) => scope_name(scope),
+            Self::Command(_) => "command",
+            Self::Scope(scope) => scope_name(*scope),
         }
     }
 
-    fn origin_label(self) -> String {
+    fn origin_label(&self) -> String {
         match self {
-            Self::Command => "command line:".to_string(),
-            Self::Scope(scope) => read_record_prefix(scope, true, false, false),
+            Self::Command(Some(path)) => format!("file:{}", quote_origin_path(path)),
+            Self::Command(None) => "command line:".to_string(),
+            Self::Scope(scope) => read_record_prefix(*scope, true, false, false),
         }
     }
 
-    fn record_prefix(self, show_origin: bool, show_scope: bool, null: bool) -> String {
+    fn record_prefix(&self, show_origin: bool, show_scope: bool, null: bool) -> String {
         match self {
-            Self::Command => format_scope_origin_prefix(
-                Some("command"),
-                Some("command line:"),
-                show_scope,
-                show_origin,
-                null,
-            ),
-            Self::Scope(scope) => read_record_prefix(scope, show_origin, show_scope, null),
+            Self::Command(origin_path) => {
+                let origin_owned = match origin_path {
+                    Some(path) => format!("file:{}", quote_origin_path(path)),
+                    None => "command line:".to_string(),
+                };
+                format_scope_origin_prefix(
+                    Some("command"),
+                    Some(origin_owned.as_str()),
+                    show_scope,
+                    show_origin,
+                    null,
+                )
+            }
+            Self::Scope(scope) => read_record_prefix(*scope, show_origin, show_scope, null),
         }
     }
 }
@@ -6825,9 +6995,12 @@ fn has_active_cli_config_overrides() -> bool {
         .is_some_and(|overrides| !overrides.is_empty())
 }
 
-/// Pre-preflight guard rejecting unsupported root `-c` + `config` combinations
-/// before repository discovery, scope resolution, or command dispatch
-/// (ADR-CFG-03, CO-09).
+/// Pre-preflight guard validating `config` CLI syntax before repository
+/// discovery, scope resolution, or command dispatch.
+///
+/// Historically rejected `DEFER-CFG-02` combinations (`-c` with `--file`,
+/// `--get-all`, `--get-regexp`, `value-pattern`, `--list`); those combinations
+/// are now supported directly (`GIC-02` / `#557`).
 pub fn reject_unsupported_cli_config_overrides_preflight(args: &ConfigArgs) -> CliResult<()> {
     if is_schema_doctor_request(args) {
         validate_schema_doctor_args(args)?;
@@ -6837,8 +7010,6 @@ pub fn reject_unsupported_cli_config_overrides_preflight(args: &ConfigArgs) -> C
     reject_unsupported_cli_config_overrides_for_cmd(args, &cmd)
 }
 
-/// Reject unsupported `libra -c <key>=<value> config ...` combinations before
-/// any config DB read, file open, prompt, output, or write (ADR-CFG-03, CO-09).
 fn reject_unsupported_cli_config_overrides(
     args: &ConfigArgs,
     cmd: &ResolvedCommand,
@@ -6850,48 +7021,10 @@ fn reject_unsupported_cli_config_overrides(
 }
 
 fn reject_unsupported_cli_config_overrides_for_cmd(
-    args: &ConfigArgs,
-    cmd: &ResolvedCommand,
+    _args: &ConfigArgs,
+    _cmd: &ResolvedCommand,
 ) -> CliResult<()> {
-    if args.file.is_some() {
-        return Err(CliError::command_usage(
-            "global '-c' overrides cannot be combined with `config --file`",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint(
-            "read or edit the target file without root '-c', or query cascade scopes directly",
-        ));
-    }
-    match cmd {
-        ResolvedCommand::Get { regexp: true, .. } => Err(CliError::command_usage(
-            "global '-c' overrides cannot be combined with `config --get-regexp`",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint("use exact `libra -c <key>=<value> config get <key>` or remove root '-c'")),
-        ResolvedCommand::Get { all: true, .. } => Err(CliError::command_usage(
-            "global '-c' overrides cannot be combined with `config get --all` / `--get-all`",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint("use exact `libra -c <key>=<value> config get <key>` or remove root '-c'")),
-        ResolvedCommand::Get {
-            value_pattern: Some(_),
-            ..
-        } => Err(CliError::command_usage(
-            "global '-c' overrides cannot be combined with `config get` value-pattern filtering",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint(
-            "use exact `libra -c <key>=<value> config get <key>` without a value pattern, or remove root '-c'",
-        )),
-        ResolvedCommand::List { .. } => Err(CliError::command_usage(
-            "global '-c' overrides cannot be combined with `config list` / `--list`",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint(
-            "use exact `libra -c <key>=<value> config get <key>` or run `libra config list` without root '-c'",
-        )),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 fn scope_name(scope: ConfigScope) -> &'static str {

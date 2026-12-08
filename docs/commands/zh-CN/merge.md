@@ -236,7 +236,7 @@ Libra 接受 `conflict`，以及 `true`/`false` 的 Git 兼容布尔拼写（包
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会围绕整棵树改写工作区（或索引/stash），而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时，`libra merge` 遵循 `.libra/info/sparse-checkout` 规则并支持广义稀疏部分克隆三路合并（含文件修改与多目录重命名，`t6421#2/#3`），仅按需惰性预取必要 blob、保留干净 cone 外条目的 `skip-worktree` 位，并将未合并/冲突条目即使在 cone 外也物化到工作树以便解决冲突（Wave AH `CSR2-01` / `CFP-17`）。
 
 | 选项 | 说明 |
 |--------|-------------|
@@ -545,3 +545,8 @@ rename/rename 的目标与另一侧目录冲突时，落盘为 `one~HEAD` / `two
 ## Wave AF 补充说明（`CSN-13`）
 
 - **Scissors 截断块与 `core.commentChar`（`CSN-13` / `#982`）**：生成的 `MERGE_MSG` 与 `SQUASH_MSG` 输出 4 行 Git 风格 scissors 截断块并遵循 `core.commentChar`。
+
+## Wave AH 补充说明（`CSR2-01`、`CFP-17`）
+
+- **广义稀疏部分克隆合并（`#756`）**：支持稀疏部分克隆中含文件修改、删除与多目录重命名的通用三路合并（`t6421#2/#3`），仅按需惰性预取必要 blob 并输出 `GIT_TRACE2_PERF` `promisor`/`fetch_count` 遥测。
+- **cone 外冲突物化（`#551`）**：即使冲突路径位于 `.libra/info/sparse-checkout` 之外也将其物化到工作树，同时保持干净 cone 外条目的 `skip-worktree` 位。

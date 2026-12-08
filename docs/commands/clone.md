@@ -227,14 +227,13 @@ libra clone --shallow-since "2 weeks ago" git@github.com:user/repo.git
 Initialise a cone-mode sparse checkout during the clone: only the top-level files
 are materialised (the index is narrowed before anything is written, so a
 `--filter=blob:none` clone fetches only those blobs), while every deeper path stays in the index with the
-skip-worktree bit set (`libra ls-files -t` shows them as `S`). The clone records
-`core.sparseCheckout=true` and `core.sparseCheckoutCone=true`; cone rule files and
-rule management are not implemented yet, and the checkout-family commands
-(`checkout`, `switch`, `reset`, `restore`, `merge`, `pull`, `rebase`,
-`cherry-pick`, `stash`) fail closed with `LBR-UNSUPPORTED-001` in such a
-repository, except for `merge` of the directory-rename shape (our side moved a
-whole directory, their side only added files), which applies the rename and
-fetches every object it needs in a single promisor batch.
+skip-worktree bit set (`libra ls-files -t` shows them as `S`). The clone writes
+`.libra/info/sparse-checkout` and records `core.sparseCheckout=true` and
+`core.sparseCheckoutCone=true`. Since Wave AH (`CSR2-01` / `CFP-17`), manage
+active cones or patterns with [`libra sparse-checkout`](sparse-checkout.md);
+`checkout`, `switch`, `reset`, `restore`, and generalized partial-clone `merge`
+(with modifications and multiple directory renames, `t6421#2/#3`, plus
+`GIT_TRACE2_PERF` `promisor`/`fetch_count` telemetry) all honor the sparse rules.
 
 ```bash
 libra clone --sparse --filter=blob:none git@github.com:user/repo.git
@@ -495,11 +494,10 @@ depth (`1` = direct dependencies only). It implies `--notes` (the dependency
 graph must be fetched to compute the closure) and records
 `remote.<name>.fetchNotesDeps=true` so later `libra pull` keeps the graph fresh.
 
-This is **not** partial clone (`--filter`) and **not** `--sparse` (declined,
-D10): objects are never wire-filtered — the whole pack is downloaded and the
+This is **not** partial clone (`--filter`) and **not** `--sparse`:
+objects are never wire-filtered — the whole pack is downloaded and the
 whole tree stays on disk. Only the VIEW is narrowed (`ls-files`/`status`/`diff`
-scope to the closure); reducing on-disk footprint is deferred (D18, needs the
-D10 skip-worktree machinery). Only a **local Libra source** can travel the
+scope to the closure); reducing on-disk footprint for `--deps-of` remains deferred (D18). Only a **local Libra source** can travel the
 dependency graph in v1 (D17); a network or plain-Git source clones without
 dependency scoping (subject to `--depth` and the source's shallow boundaries)
 and warns. Conflicts with `--no-checkout`/`--bare`/
@@ -670,15 +668,11 @@ propagated to the fetch protocol layer. Local Libra sources fail closed with
 above) rather than rejected, so scripts that pass them still clone successfully.
 An already-shallow source retains its advertised boundaries without `--depth`.
 
-### `--sparse` is intentionally unsupported
+### `--sparse` flag
 
-Sparse-checkout (`git clone --sparse`, `git sparse-checkout`) is intentionally not
-implemented. Sparse cone/skip-worktree relies on Git-managed worktree configuration,
-while Libra has migrated config / HEAD / refs to SQLite. The bridge is not free, and
-the audit-driven decision is to keep `--sparse` deferred until there is a concrete
-monorepo subtree-checkout requirement that cannot be met by tiered cloud storage.
+Since Wave AH (`CSR2-01` / `CFP-17`), `libra clone --sparse` and top-level [`libra sparse-checkout`](sparse-checkout.md) are supported (reopening legacy decision **D10**). Cloning with `--sparse` initializes cone-mode sparse-checkout (`core.sparseCheckout=true`, `core.sparseCheckoutCone=true`), persists `.libra/info/sparse-checkout`, materializes top-level files while marking out-of-cone tracked entries `skip-worktree`, and integrates with `sparse-checkout`, `checkout`, `switch`, `reset`, `restore`, `merge`, `add`, `mv --sparse`, and `rm --sparse`.
 See [`docs/development/commands/_compatibility.md`](../development/commands/_compatibility.md)
-entry **D10** for the restart conditions.
+entry **D10** for the reopened implementation record.
 
 ### `--single-branch` flag
 
@@ -717,7 +711,7 @@ not, because its operation-log model fetches all refs by design.
 | Quiet mode | `-q` / `--quiet` | `--quiet` | `--quiet` (global flag) |
 | Verbose / progress | `--progress` / `--verbose` | N/A | `--progress` is a boolean clone flag; bare `--progress` emits a completion line on redirected stderr; `--progress=<mode>` selects an explicit global mode; `--verbose` N/A |
 | No checkout | `-n` / `--no-checkout` | N/A | `--no-checkout` |
-| Sparse checkout | `--sparse` | N/A | N/A |
+| Sparse checkout | `--sparse` | N/A | `--sparse` (cone-mode `.libra/info/sparse-checkout` + `skip-worktree`) |
 | Filter (partial clone) | `--filter=<spec>` | N/A | accepted no-op for Git remotes (ignored + warning; no new cutoff except `--depth`; source shallow boundaries preserved) |
 | Bundle URI | `--bundle-uri=<uri>` | N/A | `--bundle-uri=<uri>` (local path / `file://`, single bundle or bundle list) / `--no-bundle-uri` |
 | Vault signing bootstrap | N/A | N/A | Always enabled (matches init) |
@@ -1049,3 +1043,7 @@ existing command hints and structured error fields retain their behavior.
 - **Bare clone ref mapping & submodule filter propagation (`CFP-01` / `#530`)**: `clone --bare` maps remote `refs/heads/*` directly to local `refs/heads/*` without creating `refs/remotes/origin/*` (`DEFER-CLN-08`); submodule cloning honors `--[no-]also-filter-submodules`, `clone.filterSubmodules`, and `--reference-if-able` submodule alternate lookup.
 - **Custom upload-pack (`CFP-09` / `#744`)**: accepts `-u` / `--upload-pack <cmd>` for local and SSH transports and persists `remote.<name>.uploadpack` for subsequent `libra fetch` runs.
 - **Real `--reference` alternates (`CFP-14` / `#751`)**: honors `--reference` / `--reference-if-able` with `--no-local`, bare and non-bare targets, repeatable deduplicated references (including `-s`), gitfile resolution, real fetch alternate negotiation (`apply_alternates_to_negotiation`), and `--local --dissociate`.
+
+## Wave AH Notes (`CSR2-01`, `CFP-17`)
+
+- **Full sparse-checkout & partial-clone integration (`#551`, `#756`)**: `clone --sparse` writes `.libra/info/sparse-checkout` and works seamlessly with top-level [`libra sparse-checkout`](sparse-checkout.md), sparse `checkout`/`switch`/`reset`/`restore`, generalized sparse partial-clone `merge` (`t6421#2/#3`), and `GIT_TRACE2_PERF` `promisor`/`fetch_count` counters in `lazy_fetch_objects`.

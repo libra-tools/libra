@@ -108,6 +108,7 @@ flowchart TD
   - `DFP-17`：完整闭环重复 `--dirstat`/`-X<param>`/`--dirstat-by-file`/`--cumulative` 从左到右累加语义，覆盖 plain、`-M` 与 `-C -C`。
 - 2026-11-13（#478 LG-08，ADR-LG-06 第 1 条）：`--dirstat` 收敛到共享 `utils::diff_format::format_dirstat`（Git `gather_dirstat` 的 `sources != 1`、非顶层、permille 阈值与 `cumulative` 归并规则；`changes` 默认按补丁正文的字节 damage、`lines` 按增删行数（二进制每 64 字节折算）、`files` 每文件 1；百分比默认 3%、截断一位小数）；新增独立 `--cumulative`（等价 `--dirstat=cumulative`，单独给出即启用）与 `--dirstat-by-file`→`files[,<param>]` 合并；`show --dirstat`/`log --dirstat` 经 `log::compute_commit_dirstat` 复用同一渲染。回归：`test_diff_dirstat_matrix`、`test_show_dirstat`、`utils::diff_format::dirstat_*` 单测。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`GIC-02`/`GIC-14`）：接入级联 `diff.indentHeuristic`（默认 `true`）与 `core.quotePath`，明确全局 `--bare` 下裸能力边界。
 
 ## 当前状态
 

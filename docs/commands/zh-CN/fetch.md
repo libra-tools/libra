@@ -280,7 +280,7 @@ Git 的出厂默认同样是 `fetch.prune = false`，只是开启它是一个常
 - `--depth N` 将获取限制为每个远程分支的最新 `N` 个提交。
 - 它可与 `--all` 组合：跨所有已配置远程的 shallow fetch 是 `libra fetch --all --depth N`。
 - `fetch --depth N` 可以给原本完整的仓库增加浅边界。远端引用不变时，以相同深度重复 fetch 是幂等的：Libra 将服务器通告的浅边界持久化在 `.libra/shallow` 中，并在后续 upload-pack 协商期间发送它们。
-- Sparse checkout（`clone --sparse`）**不**属于此契约；见 [`docs/development/commands/_compatibility.md`](../../development/commands/_compatibility.md)，了解为什么有意延后 sparse-checkout。
+- Sparse checkout（`clone --sparse` 与 [`libra sparse-checkout`](sparse-checkout.md)）独立于浅克隆 `--depth` 契约管理；详见 [`docs/development/commands/_compatibility.md`](../../development/commands/_compatibility.md) 条目 **D10** 的稀疏检出交付记录。
 
 Shallow fetch 会引入通常的 Git “shallow boundary” 注意事项（blame、log、merge-base 计算可能看不到边界之外的提交）。用户可用 `--depth` 请求额外的深度限制；不带此选项时，fetch 会请求源中可用的全部历史，但源本身可能已浅。完整历史仍是 monorepo 和 AI 代理工作流的推荐姿态。对于确实需要完整历史的场景，分层云存储（S3/R2 + LRU caching）仍是带宽解决方案。
 
@@ -564,3 +564,9 @@ ext:: runs the command as an argument vector and does not use a shell
 - **自定义 upload-pack（`CFP-09`）**：本地与 SSH 传输消费 `remote.<name>.uploadpack`。
 - **Alternates 协商（`CFP-14`）**：通过 `apply_alternates_to_negotiation` 将已登记 alternates 纳入协商 `have`，避免 `--reference` 克隆重复传输共享对象。
 - **任意 `refs/*` 命名空间（`CFP-19`）**：支持 SQLite/Redb `generic_reference` 任意 `refs/*` 自定义命名空间（如 `refs/pull/42/head`）的本地广告、拉取与 `--prune` 清理（`TC-1382`、`TC-1384`）。
+
+## Wave AH 补充说明（`RBT-01`、`CFP-17`、`GIC-06`）
+
+- **`--prune-tags` 与通配 `refs/tags/*` 清理（`RBT-01` / `#533`）**：支持 `fetch --prune-tags` 与按 refspec 作用域清理标签（`fetch --prune --tags <remote> <refspec>`，`TC-1370`/`TC-1371`）。
+- **Promisor `GIT_TRACE2_PERF` 计数（`CFP-17` / `#756`）**：在 `lazy_fetch_objects` 中输出 `promisor`/`fetch_count` 性能事件。
+- **`LIBRA_TRACE` / `GIT_TRACE` 并行抓取追踪（`GIC-06` / `#663`）**：抓取追踪统一走 `LIBRA_TRACE` > `GIT_TRACE` 优先级并支持 `LIBRA_TRACE=0` 关闭。

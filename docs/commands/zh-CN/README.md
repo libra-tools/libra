@@ -21,18 +21,19 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `--machine` | | 严格机器模式（隐含 `--json=ndjson --no-pager --color=never --quiet`） |
 | `-C <path>` | | 运行命令前按顺序切换到 `<path>`；可重复并位于其它全局标志之后。空路径不切换。 |
 | `-c <key>[=<value>]` | | 仅在本次调用中覆盖配置键值（仅限子命令前的根级全局选项，区别于 `diff`/`grep`/`shortlog`/`ls-files`/`commit`/`branch` 的本地 `-c`；可重复、后出现者生效；支持无等号无值键 `-c <key>`；受保护键以 `LBR-CLI-002` 及无值脱敏诊断 fail-closed 拒绝）。 |
-| `--bare` | | 本次调用把当前目录视为裸仓库（不写入 `core.bare`）；与 `init` 组合等价于 `init --bare`。 |
+| `--bare` | | 本次调用把当前目录视为裸仓库（不写入 `core.bare`）；与 `init` 组合等价于 `init --bare`；未提供 `--work-tree`/`GIT_WORK_TREE` 时在变更前拒绝需要工作树的命令（`diff` 修订对比、`grep` 修订搜索、`reset --soft`、`apply`、`diff-index` 除外）。 |
 | `--git-dir=<path>` / `--git-dir <path>` | | 使用 `<path>` 作为仓库存储目录。 |
-| `--work-tree=<path>` / `--work-tree <path>` | | 使用 `<path>` 作为工作树。 |
+| `--work-tree=<path>` / `--work-tree <path>` | | 使用 `<path>` 作为工作树（按 Git `setup.c` 优先级覆盖 `core.bare=true` 与全局 `--bare`）。 |
 | `--attr-source=<tree-ish>` | | 从 `<tree-ish>`（含有限深度 tag 剥离）读取 `.gitattributes` / `.libra_attributes` 而非工作树；覆盖 `GIT_ATTR_SOURCE`。 |
 | `--no-lazy-fetch` | | 本次调用禁用按需 promisor 惰性拉取缺失对象；与 `GIT_NO_LAZY_FETCH` 配套。 |
 | `--no-replace-objects` | | 本次调用绕过 `refs/replace/*` 对象替换；与 `GIT_NO_REPLACE_OBJECTS` 和 `GIT_REPLACE_REF_BASE` 配套。 |
 | `GIT_DIR` | env | 仓库存储目录；被 `--git-dir` 覆盖。 |
-| `GIT_WORK_TREE` | env | 工作树根；被 `--work-tree` 覆盖。 |
+| `GIT_WORK_TREE` | env | 非空工作树根；被 `--work-tree` 覆盖，并覆盖 `core.bare=true` 与全局 `--bare`。 |
 | `GIT_ATTR_SOURCE` | env | 默认属性来源 `<tree-ish>`；被 `--attr-source` 覆盖。 |
 | `GIT_NO_LAZY_FETCH` | env | 设为真值（`1`/`true`/`yes`/`on`）时禁用 promisor 惰性拉取。 |
 | `GIT_REFLOG_ACTION` | env | 覆盖 reflog 写者记录的动作前缀（如 `rebase`）。 |
-| `alias.<name>` | config | 未匹配内置子命令时按 local/global 配置展开，支持 POSIX 风格引号；拒绝 `!` shell 别名。 |
+| `LIBRA_TRACE` / `GIT_TRACE` | env | 启用 Git 兼容的 `trace: built-in:`（含 shell 引号参数与密钥/URL 脱敏）、`trace: run_command:`/`trace: exec:`、子进程环境继承及 `0o600` `O_NOFOLLOW` 文件落盘（`LIBRA_TRACE` 优先于 `GIT_TRACE`）。 |
+| `alias.<name>` | config | 未匹配内置子命令时按 `-c`/local/global/system 配置（含只读 Git 布局 `[alias]` 回退）展开，支持 POSIX 风格引号；`!` 前缀 shell 别名在仓库根目录通过平台 shell 执行并设置 `GIT_PREFIX` 与透传退出码。 |
 | `--no-pager` | | 禁用分页器（`less`） |
 | `--color` | | 何时使用颜色（`auto`、`never`、`always`） |
 | `--no-color` | | 禁用颜色；等价于 `--color=never` |
@@ -190,7 +191,6 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | Git 命令 | Libra 状态 | 安全工作流 | 文档 |
 |----------|------------|------------|------|
 | `git send-email` | 没有 `libra send-email`；Libra 不执行 SMTP 投递 | 用 `libra format-patch` 生成，再用 stock Git 或其他 mailer 校验/发送 | [send-email.md](send-email.md) |
-| `git sparse-checkout` | 在 `Commands` 枚举之外按 D10 显式拒绝（`LBR-UNSUPPORTED-001`，退出 128 / fine 8，零写入） | 参阅 D10 策略说明（`sparse-view` 只读视图 / `update-index --skip-worktree`） | [sparse-checkout.md](sparse-checkout.md) |
 
 ### 其它已注册命令
 
@@ -200,6 +200,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 |---|---|---|---|
 | `libra alternates` | 公开命令 | 管理借用对象的替代对象库 | [alternates.md](alternates.md) |
 | `libra archive` | 公开命令 | 从指定 tree 创建归档 | [archive.md](archive.md) |
+| `libra commit-graph` | 公开命令 | 写入与校验 Git `CGPH` v1 commit-graph 文件及 split 链 | [commit-graph.md](commit-graph.md) |
 | `libra deps` | 公开命令 | 管理文件依赖图 | [deps.md](deps.md) |
 | `libra file` | 公开命令 | 对象级操作与 payload 清除 | [file.md](file.md) |
 | `libra for-each-ref` | 公开命令 | 按格式和筛选条件遍历引用 | [for-each-ref.md](for-each-ref.md) |
@@ -222,6 +223,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra multi-pack-index` | 隐藏 plumbing | 写入多包索引（`objects/pack/multi-pack-index`） | [multi-pack-index.md](multi-pack-index.md) |
 | `libra repack` | 公开命令 | 把仓库对象组合成 pack | [repack.md](repack.md) |
 | `libra review` | 公开命令 | 运行只读外部 agent 代码评审 | [review.md](review.md) |
+| `libra sparse-checkout` | 公开命令 | 按 cone/non-cone 规则将工作树裁剪为已跟踪文件子集 | [sparse-checkout.md](sparse-checkout.md) |
 | `libra sparse-view` | 公开命令 | 管理只读稀疏视图筛选器 | [sparse-view.md](sparse-view.md) |
 | `libra submodule` | 公开命令 | 初始化、更新与管理嵌套子模块仓库 | [submodule.md](submodule.md) |
 | `libra ui` | 命令始终存在；桌面窗口始终编入 | 打开桌面窗口 | [ui.md](ui.md) |

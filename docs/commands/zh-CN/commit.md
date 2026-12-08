@@ -608,3 +608,8 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 
 - **`commit-msg` 钩子（`CSN-09` / `#778`）**：按 `core.hooksPath` -> `.libra/hooks` -> `.git/hooks` 执行 `commit-msg` 钩子并应用消息改写，遵循 `--no-verify`；不可读全局配置容错跳过，损坏本地配置在 SQLite 与 Redb 上 fail-closed。
 - **Scissors 清理对齐（`CSN-13` / `#982`）**：支持 0 列 scissors 标记、不带 `-e` 的显式 `-F <file> --cleanup=scissors`，以及遵循 `core.commentChar` 的 4 行 `MERGE_MSG`/`SQUASH_MSG` 截断块。
+
+## Wave AH 补充说明（`CSN-04`、`GIC-02`）
+
+- **`i18n.commitEncoding` 支持（`CSN-04` / `#762`）**：配置为非 UTF-8 编码（如 `ISO-8859-1`）时以原始字节写入提交并附带 `encoding <charset>` 头，不触发多余 UTF-8 告警；未设置或 UTF-8 时保留单次 UTF-8 告警（`TC-0757`/`0758`/`0792`）。
+- **级联 `trailer.*` 配置（`GIC-02` / `#557`）**：完整支持 `trailer.ifexists`/`where`/`ifmissing`/`separators` 及 `trailer.<token>.{key,ifexists,ifmissing,where,command}`（`-c` 与持久化配置一致生效，`TC-0971..TC-0984`）。

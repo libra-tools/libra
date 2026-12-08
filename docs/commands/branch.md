@@ -380,3 +380,8 @@ listed in refname order; the current branch is marked but not moved
 
 - **Bisect-in-use deletion guard (`GIC-07` / `#686`)**: `libra branch -d` / `-D` fails closed across both SQLite and Redb when the target branch is currently checked out by an active bisect session (`TC-0233` / `t3200#95`), closing `DEFER-BR-02`.
 - **Reflog action parity (`LSD-27` / `#1040`)**: branch reflog entries honor `GIT_REFLOG_ACTION`, and `TC-3456` is verified under Option B (`ADR-I1040-03`).
+
+## Wave AH Notes (`CSR2-02`, `GIC-02`)
+
+- **Unborn HEAD `branch -d` upstream & merged checks (`CSR2-02` / `#671`)**: aligns `branch -d` merged/upstream diagnostics on unborn/orphan `HEAD` (including after `libra commit-graph write --reachable`, `t3200#41..#43`).
+- **`core.logAllRefUpdates` & `--create-reflog` (`GIC-02` / `#557`)**: honors cascaded `-c core.logAllRefUpdates=false` alongside `--create-reflog` on branch creation and deletion (`TC-0216`).

@@ -379,3 +379,8 @@ reinit warns with git's ignored initial-branch line.
 - **`--ref-format` 与 `GIT_DEFAULT_REF_FORMAT`（`GIC-01` / `#550`）**：`--ref-format` 遵循 `GIT_DEFAULT_REF_FORMAT` 级联并支持空值 `--ref-format=` 重置，统一 SQLite/Redb 诊断文案，并同步闭环 `DEFER-IN-01` 工作区快照 `beneath` 路径加固。
 - **`--separate-git-dir` 指针布局（`CFP-07` / `#740`）**：非裸 `init --separate-git-dir <PATH>` 将仓库元数据建于 `<PATH>`、在工作区写入 `gitdir:` 指针文件并持久化 `core.worktree`（`--bare --separate-git-dir` 继续拒绝）；全量读写命令均已放行指针布局。
 - **`--ref-storage-format`（`CFP-13` / `#750`）**：支持 `files`/`reftable`/`sqlite`/`redb`（及 `GIT_DEFAULT_REF_STORAGE_FORMAT` / `GIT_REF_STORAGE_FORMAT`），对 `files`/`reftable` 写入 `extensions.refstorage` 与 `core.repositoryformatversion=1`，重初始化格式不匹配时 fail-closed。
+
+## Wave AH 补充说明（`GIC-02`、`GIC-14`）
+
+- **重初始化条件包含预检（`GIC-02` / `#557`）**：重初始化时求值有界 `-c include.path` 与 `-c includeIf.{onbranch,gitdir,gitdir/i}`，畸形被包含文件在写入前即返回 `fatal: bad config line <N> in file <path>`（`TC-1703`）。
+- **全局 `--bare` 继承与配置不变性（`GIC-14` / `#944`）**：`libra --bare init <dir>` 与 `libra init --bare <dir>` 完全等价，且对已有非裸仓库执行 `libra --bare <cmd>` 绝不改写 `config_kv` 中的 `core.bare`。

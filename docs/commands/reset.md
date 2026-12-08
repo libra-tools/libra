@@ -65,7 +65,7 @@ Worktree materialization is mode-aware (plan issues/470 FM-02): files are create
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would materialise the whole working tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true`, `libra reset` honors `.libra/info/sparse-checkout` rules, preserving `skip-worktree` bits on out-of-cone paths and materializing only in-cone entries (Wave AH `CSR2-01` / `CFP-17`).
 
 Revert currently stores textual conflicts as stage-0 blobs. A whole-tree reset also checks those staged blobs at the stopped revert's conflict paths: remaining `<<<<<<<` markers or an unreadable blob preserve the revert state and emit a recovery warning. This includes `--soft` even when `ls-files --unmerged` is empty. Resolving and staging the content (or removing the path from the index), or replacing the index with a clean `--mixed`/`--hard` reset, allows conclusion. Markers left only in the working tree do not prevent a mixed reset from concluding the stop. The existing revert conflict representation and `--continue` behavior are unchanged.
 
@@ -356,3 +356,9 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
 ## Wave AE Notes (`MP2-06`)
 
 - Aligns autostash preservation stderr output on reset/quit flows (`TC-1824`, `TC-1825`).
+
+## Wave AH Notes (`CSR2-01`, `CFP-17`, `CSN-04`, `GIC-14`, `GIC-17`)
+
+- **Sparse-checkout aware reset (`CSR2-01`, `CFP-17`)**: lifts the legacy CLI sparse guard so `reset` honors `.libra/info/sparse-checkout` and preserves `skip-worktree` on out-of-cone paths.
+- **Explicit `--work-tree` / `GIT_WORK_TREE` over `core.bare=true` & `--bare` (`GIC-14`, `GIC-17`)**: `GIT_WORK_TREE=<dir> GIT_DIR=<bare> libra reset --hard` populates `<dir>` per Git `setup.c` precedence (`TC-2569` / `t7103#7`), while `reset --soft` remains bare-capable and `--hard`/`--mixed`/`--merge`/`--keep` fail closed without a worktree.
+- **Commit encoding (`CSN-04` / `#762`)**: decodes `HEAD is now at ...` summaries via `i18n.logOutputEncoding`.

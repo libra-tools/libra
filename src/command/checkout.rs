@@ -299,6 +299,22 @@ pub struct CheckoutArgs {
     #[clap(last = true, value_name = "pathspec")]
     pathspec: Vec<String>,
 
+    /// Recursively update active submodules after checkout (toggle pair with
+    /// `--no-recurse-submodules`; last one wins; falls back to `submodule.recurse`).
+    #[clap(
+        long = "recurse-submodules",
+        overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
+    )]
+    recurse_submodules: bool,
+
+    /// Do not recursively update submodules after checkout (overrides
+    /// `--recurse-submodules` and `submodule.recurse`).
+    #[clap(
+        long = "no-recurse-submodules",
+        overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
+    )]
+    no_recurse_submodules: bool,
+
     /// Internal sentinel set when the user typed an explicit `--` separator
     /// (`checkout <branch> --`), preventing pathspec fallback when no paths
     /// follow `--`.
@@ -527,7 +543,22 @@ pub async fn execute(args: CheckoutArgs) {
 /// changes would be overwritten, branch creation fails, or checkout/restore
 /// writes fail.
 pub async fn execute_safe(args: CheckoutArgs, output: &OutputConfig) -> CliResult<()> {
+    let recurse_submodules = resolve_checkout_recurse_submodules(&args)
+        .await
+        .map_err(CliError::from)?;
+    let force = args.force;
     let result = run_checkout(args, output).await.map_err(CliError::from)?;
+    if recurse_submodules
+        && !matches!(result.action.as_str(), "show-current" | "restore-paths")
+        && let Some(ref commit_hex) = result.commit
+    {
+        let mut visited_storages = HashSet::new();
+        if let Ok(storage) = crate::utils::util::try_get_storage_path(None) {
+            visited_storages.insert(std::fs::canonicalize(&storage).unwrap_or(storage));
+        }
+        update_submodules_after_checkout(commit_hex, force, output, 0, &mut visited_storages)
+            .await?;
+    }
     if !matches!(result.action.as_str(), "show-current" | "already-on") {
         let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
         let old = result
@@ -549,6 +580,439 @@ pub async fn execute_safe(args: CheckoutArgs, output: &OutputConfig) -> CliResul
         .await;
     }
     render_checkout_output(&result, output)
+}
+
+const MAX_CHECKOUT_SUBMODULE_DEPTH: usize = 32;
+
+fn checkout_submodule_cwd_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+struct CheckoutSubmoduleCwdGuard {
+    original_dir: PathBuf,
+    original_hash: git_internal::hash::HashKind,
+}
+
+impl CheckoutSubmoduleCwdGuard {
+    fn capture() -> CliResult<Self> {
+        let original_dir = std::env::current_dir().map_err(|err| {
+            CliError::fatal(format!("failed to read current working directory: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        Ok(Self {
+            original_dir,
+            original_hash: git_internal::hash::get_hash_kind(),
+        })
+    }
+
+    fn enter(&self, dir: &std::path::Path) -> CliResult<()> {
+        std::env::set_current_dir(dir).map_err(|err| {
+            CliError::fatal(format!(
+                "failed to enter submodule directory '{}': {err}",
+                dir.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })
+    }
+}
+
+impl Drop for CheckoutSubmoduleCwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.original_dir);
+        git_internal::hash::set_hash_kind(self.original_hash);
+    }
+}
+
+async fn resolve_checkout_recurse_submodules(args: &CheckoutArgs) -> Result<bool, CheckoutError> {
+    if args.recurse_submodules {
+        return Ok(true);
+    }
+    if args.no_recurse_submodules {
+        return Ok(false);
+    }
+    // Outside a repository let `run_checkout` surface the standard repo-not-found error.
+    if crate::utils::util::try_get_storage_path(None).is_err() {
+        return Ok(false);
+    }
+    if let Some(entry) =
+        crate::internal::config::current_cli_config_override_last("submodule.recurse")
+    {
+        let value = entry.to_config_kv_entry().value;
+        return crate::internal::config::parse_git_config_bool(&value).ok_or_else(|| {
+            CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "bad boolean config value '{value}' for 'submodule.recurse'"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+            )
+        });
+    }
+    match crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "submodule.recurse",
+    )
+    .await
+    {
+        Ok(Some(value)) => {
+            crate::internal::config::parse_git_config_bool(&value).ok_or_else(|| {
+                CheckoutError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "bad boolean config value '{value}' for 'submodule.recurse'"
+                    ))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+                )
+            })
+        }
+        Ok(None) => Ok(false),
+        Err(error) => Err(CheckoutError::DelegatedCli(
+            CliError::fatal(format!("failed to read submodule.recurse: {error}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )),
+    }
+}
+
+fn collect_tree_gitlink_entries(
+    tree_id: &ObjectHash,
+    prefix: &std::path::Path,
+    out: &mut Vec<(PathBuf, ObjectHash)>,
+) -> CliResult<()> {
+    use git_internal::internal::object::tree::{Tree, TreeItemMode};
+
+    let tree: Tree = load_object(tree_id).map_err(|err| {
+        CliError::fatal(format!(
+            "failed to read tree '{tree_id}' while inspecting submodules: {err}"
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt)
+    })?;
+    for item in &tree.tree_items {
+        let rel = if prefix.as_os_str().is_empty() {
+            PathBuf::from(&item.name)
+        } else {
+            prefix.join(&item.name)
+        };
+        match item.mode {
+            TreeItemMode::Commit => out.push((rel, item.id)),
+            TreeItemMode::Tree => collect_tree_gitlink_entries(&item.id, &rel, out)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_submodule_rel_no_symlinks(
+    workdir: &std::path::Path,
+    rel: &std::path::Path,
+) -> CliResult<PathBuf> {
+    use std::path::Component;
+
+    let mut cur = workdir.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(CliError::fatal(format!(
+                            "refusing to traverse symlinked submodule path '{}'",
+                            rel.display()
+                        ))
+                        .with_stable_code(StableErrorCode::ConflictOperationBlocked));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(CliError::fatal(format!(
+                            "failed to inspect submodule path '{}': {e}",
+                            rel.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed));
+                    }
+                }
+            }
+            _ => {
+                return Err(CliError::fatal(format!(
+                    "invalid submodule path '{}' in tree",
+                    rel.display()
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+async fn detect_submodule_hash_kind() -> CliResult<git_internal::hash::HashKind> {
+    match crate::internal::config::ConfigKv::get("extensions.objectFormat").await {
+        Ok(Some(entry)) => {
+            let v = entry.value.trim().to_ascii_lowercase();
+            match v.as_str() {
+                "sha1" => Ok(git_internal::hash::HashKind::Sha1),
+                "sha256" => Ok(git_internal::hash::HashKind::Sha256),
+                "blake3" => Ok(git_internal::hash::HashKind::Blake3),
+                other => Err(CliError::fatal(format!(
+                    "unsupported submodule objectFormat '{other}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)),
+            }
+        }
+        Ok(None) => Ok(git_internal::hash::HashKind::Sha1),
+        Err(err) => Err(CliError::fatal(format!(
+            "failed to read submodule extensions.objectFormat: {err}"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)),
+    }
+}
+
+fn update_submodules_after_checkout<'a>(
+    commit_hex: &'a str,
+    force: bool,
+    output: &'a OutputConfig,
+    depth: usize,
+    visited_storages: &'a mut HashSet<PathBuf>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = CliResult<()>> + 'a>> {
+    Box::pin(async move {
+        if depth > MAX_CHECKOUT_SUBMODULE_DEPTH {
+            return Err(CliError::fatal(format!(
+                "submodule checkout recursion depth exceeded maximum ({MAX_CHECKOUT_SUBMODULE_DEPTH})"
+            ))
+            .with_stable_code(StableErrorCode::RepoStateInvalid));
+        }
+        let target_oid =
+            crate::internal::object_format::parse_repo_oid(commit_hex).map_err(|err| {
+                CliError::fatal(format!(
+                    "invalid target commit '{commit_hex}' for submodule checkout: {err}"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+        let commit: Commit = load_object(&target_oid).map_err(|err| {
+            CliError::fatal(format!(
+                "failed to load target commit '{target_oid}' for submodule checkout: {err}"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        let mut gitlinks = Vec::new();
+        collect_tree_gitlink_entries(&commit.tree_id, std::path::Path::new(""), &mut gitlinks)?;
+        if gitlinks.is_empty() {
+            return Ok(());
+        }
+        gitlinks.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let workdir = crate::utils::util::try_working_dir().map_err(|err| {
+            CliError::fatal(format!("failed to resolve working directory: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+
+        for (rel_path, gitlink_oid) in gitlinks {
+            let sub_dir = validate_submodule_rel_no_symlinks(&workdir, &rel_path)?;
+            let meta = match std::fs::symlink_metadata(&sub_dir) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(CliError::fatal(format!(
+                        "failed to inspect submodule '{}': {e}",
+                        rel_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed));
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+
+            let dot_libra = sub_dir.join(crate::utils::util::ROOT_DIR);
+            let dot_git = sub_dir.join(".git");
+            let has_libra = match std::fs::symlink_metadata(&dot_libra) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(CliError::fatal(format!(
+                        "refusing to follow symlinked '{}' in submodule '{}'",
+                        crate::utils::util::ROOT_DIR,
+                        rel_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::ConflictOperationBlocked));
+                }
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(CliError::fatal(format!(
+                        "failed to inspect submodule metadata at '{}': {e}",
+                        dot_libra.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed));
+                }
+            };
+            let has_git = !has_libra
+                && match std::fs::symlink_metadata(&dot_git) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        return Err(CliError::fatal(format!(
+                            "refusing to follow symlinked '.git' in submodule '{}'",
+                            rel_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::ConflictOperationBlocked));
+                    }
+                    Ok(_) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(CliError::fatal(format!(
+                            "failed to inspect submodule metadata at '{}': {e}",
+                            dot_git.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed));
+                    }
+                };
+
+            if has_libra {
+                let sub_scope =
+                    crate::internal::worktree_scope::RequestScope::try_resolve(sub_dir.clone())
+                        .map_err(|err| {
+                            CliError::fatal(format!(
+                                "failed to resolve submodule repository '{}': {err}",
+                                rel_path.display()
+                            ))
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                        })?
+                        .ok_or_else(|| {
+                            CliError::fatal(format!(
+                                "submodule '{}' does not resolve to a valid Libra repository",
+                                rel_path.display()
+                            ))
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                        })?;
+                let canon_storage = std::fs::canonicalize(&sub_scope.storage)
+                    .unwrap_or_else(|_| sub_scope.storage.clone());
+                if !visited_storages.insert(canon_storage.clone()) {
+                    return Err(CliError::fatal(format!(
+                        "submodule '{}' aliases an ancestor repository storage directory",
+                        rel_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::ConflictOperationBlocked));
+                }
+
+                let oid_hex = gitlink_oid.to_string();
+                let child_out = output.child_output_config();
+                let sub_result = {
+                    let _cwd_lock = if depth == 0 {
+                        Some(checkout_submodule_cwd_lock().lock().await)
+                    } else {
+                        None
+                    };
+                    let cwd_guard = CheckoutSubmoduleCwdGuard::capture()?;
+                    cwd_guard.enter(&sub_dir)?;
+
+                    let res = crate::internal::worktree_scope::with_request_scope(
+                        Some(sub_scope),
+                        async {
+                            let sub_kind = detect_submodule_hash_kind().await?;
+                            git_internal::hash::set_hash_kind(sub_kind);
+
+                            let mut argv = vec![
+                                "checkout".to_string(),
+                                "--detach".to_string(),
+                                "--no-recurse-submodules".to_string(),
+                            ];
+                            if force {
+                                argv.push("--force".to_string());
+                            }
+                            argv.push(oid_hex.clone());
+                            let sub_args = CheckoutArgs::try_parse_from(&argv).map_err(|err| {
+                                CliError::fatal(format!(
+                                    "failed to prepare submodule checkout for '{}': {err}",
+                                    rel_path.display()
+                                ))
+                                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                            })?;
+                            let sub_res = run_checkout(sub_args, &child_out)
+                                .await
+                                .map_err(CliError::from)?;
+                            if let Some(ref sub_commit) = sub_res.commit {
+                                update_submodules_after_checkout(
+                                    sub_commit,
+                                    force,
+                                    &child_out,
+                                    depth + 1,
+                                    visited_storages,
+                                )
+                                .await?;
+                            }
+                            Ok::<(), CliError>(())
+                        },
+                    )
+                    .await;
+                    drop(cwd_guard);
+                    res
+                };
+                visited_storages.remove(&canon_storage);
+                sub_result.map_err(|err| {
+                    CliError::fatal(format!(
+                        "failed to recurse into submodule '{}': {}",
+                        rel_path.display(),
+                        err.message()
+                    ))
+                    .with_stable_code(err.stable_code())
+                })?;
+            } else if has_git {
+                let mut cmd = std::process::Command::new("git");
+                cmd.arg("-C")
+                    .arg(&sub_dir)
+                    .arg("checkout")
+                    .arg("--detach")
+                    .arg("--recurse-submodules");
+                if force {
+                    cmd.arg("--force");
+                }
+                if output.quiet {
+                    cmd.arg("--quiet");
+                }
+                cmd.arg(gitlink_oid.to_string())
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_INDEX_FILE")
+                    .env_remove("GIT_OBJECT_DIRECTORY")
+                    .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+                let status = cmd.output().map_err(|err| {
+                    CliError::fatal(format!(
+                        "failed to invoke git for submodule '{}': {err}",
+                        rel_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+                if !status.status.success() {
+                    let stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
+                    return Err(CliError::fatal(format!(
+                        "failed to recurse into Git submodule '{}': {}",
+                        rel_path.display(),
+                        if stderr.is_empty() {
+                            format!("git checkout exited with {}", status.status)
+                        } else {
+                            stderr
+                        }
+                    ))
+                    .with_stable_code(StableErrorCode::ConflictOperationBlocked));
+                }
+            } else {
+                // Uninitialized submodule directory: empty placeholder is skipped;
+                // non-empty unowned directory fails closed (ADR-MG-01).
+                let is_non_empty = std::fs::read_dir(&sub_dir)
+                    .map_err(|err| {
+                        CliError::fatal(format!(
+                            "failed to inspect submodule directory '{}': {err}",
+                            rel_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?
+                    .next()
+                    .is_some();
+                if is_non_empty {
+                    return Err(CliError::fatal(format!(
+                        "refusing to recurse into uninitialized non-empty submodule directory '{}'",
+                        rel_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::ConflictOperationBlocked));
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 fn resolve_checkout_progress_mode(

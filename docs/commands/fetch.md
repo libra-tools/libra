@@ -546,9 +546,7 @@ for some time; C3 surfaces it on the CLI and binds the contract:
   Repeating it at the same depth against unchanged remote refs is idempotent:
   Libra persists server-advertised boundaries in `.libra/shallow` and sends
   them during later upload-pack negotiation.
-- Sparse checkout (`clone --sparse`) is **not** part of this contract — see
-  [`docs/development/commands/_compatibility.md`](../development/commands/_compatibility.md)
-  for why sparse-checkout is intentionally deferred.
+- Sparse checkout (`clone --sparse` and [`libra sparse-checkout`](sparse-checkout.md)) is managed separately from shallow `--depth` boundaries — see [`docs/development/commands/_compatibility.md`](../development/commands/_compatibility.md) entry **D10** for the sparse-checkout implementation record.
 
 Shallow fetch does introduce the usual Git "shallow boundary" caveats (blame,
 log, merge-base computation may not see commits beyond the boundary). That
@@ -906,3 +904,9 @@ By default, `ext::` remote specs are denied before SSH spec parsing and before a
 - **Custom upload-pack (`CFP-09`)**: consults `remote.<name>.uploadpack` for local and SSH transports.
 - **Alternate negotiation (`CFP-14`)**: advertises registered alternates as negotiation `have` tips via `apply_alternates_to_negotiation` so `--reference` clones avoid re-fetching shared objects.
 - **Arbitrary `refs/*` namespaces (`CFP-19`)**: advertises, fetches, and prunes custom `refs/*` namespaces (such as `refs/pull/42/head`) stored in `generic_reference` across SQLite and Redb (`TC-1382`, `TC-1384`).
+
+## Wave AH Notes (`RBT-01`, `CFP-17`, `GIC-06`)
+
+- **`--prune-tags` & wildcard `refs/tags/*` pruning (`RBT-01` / `#533`)**: supports `fetch --prune-tags` and refspec-scoped tag pruning (`fetch --prune --tags <remote> <refspec>`, `TC-1370`/`TC-1371`).
+- **Promisor `GIT_TRACE2_PERF` counters (`CFP-17` / `#756`)**: emits `promisor`/`fetch_count` telemetry inside `lazy_fetch_objects`.
+- **`LIBRA_TRACE` / `GIT_TRACE` parallel task tracing (`GIC-06` / `#663`)**: routes fetch tracing through `LIBRA_TRACE` > `GIT_TRACE` with `LIBRA_TRACE=0` suppression.

@@ -90,3 +90,7 @@ libra --json logfile info
 Git has no equivalent; this is a Libra diagnostic extension (like Lore's
 `logfile`), classified `intentionally-different` in
 [`COMPATIBILITY.md`](../../COMPATIBILITY.md).
+
+## Wave AH Notes (`GIC-06`)
+
+- **Full `LIBRA_TRACE` / `GIT_TRACE` compatibility (`#663`)**: `LIBRA_TRACE` (taking precedence over `GIT_TRACE`) now emits Git shell-quoted `trace: built-in:` arguments (with secret, credential-in-URL, and query-parameter redaction), `trace: run_command:` / `trace: exec:` child traces, cross-process env inheritance, `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` `0o600` file sinks, and parallel `fetch` task tracing (`t3701#73`, `TC-0038..TC-0042`).

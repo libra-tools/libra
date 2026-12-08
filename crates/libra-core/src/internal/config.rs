@@ -25,7 +25,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     future::Future,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -46,7 +46,7 @@ use crate::{
         },
         vault::{decrypt_token, encrypt_token, load_unseal_key_for_scope},
     },
-    utils::util::{DATABASE, try_get_storage_path},
+    utils::util::{DATABASE, ROOT_DIR, try_get_storage_path},
 };
 
 pub(crate) mod global_migration;
@@ -791,7 +791,9 @@ impl ConfigKv {
 
     /// Pool-acquiring counterpart of [`Self::get_with_conn`].
     pub async fn get(key: &str) -> Result<Option<ConfigKvEntry>> {
-        if let Some(entry) = current_cli_config_override_last(key) {
+        if let Some(entry) =
+            current_cli_config_override_last_expanded(LocalIdentityTarget::CurrentRepo, key).await?
+        {
             return Ok(Some(entry.to_config_kv_entry()));
         }
         record_persistent_config_open();
@@ -821,7 +823,9 @@ impl ConfigKv {
 
     /// Non-panicking counterpart of [`Self::get`].
     pub async fn get_best_effort(key: &str) -> Result<Option<ConfigKvEntry>> {
-        if let Some(entry) = current_cli_config_override_last(key) {
+        if let Some(entry) =
+            current_cli_config_override_last_expanded(LocalIdentityTarget::CurrentRepo, key).await?
+        {
             return Ok(Some(entry.to_config_kv_entry()));
         }
         record_persistent_config_open();
@@ -2412,7 +2416,7 @@ pub async fn read_cascaded_config_value(
     local_target: LocalIdentityTarget<'_>,
     key: &str,
 ) -> Result<Option<String>> {
-    if let Some(entry) = current_cli_config_override_last(key)
+    if let Some(entry) = current_cli_config_override_last_expanded(local_target, key).await?
         && let Some(value) = trim_non_empty_config_value(entry.value)
     {
         return Ok(Some(value));
@@ -2539,7 +2543,26 @@ pub async fn read_cascaded_config_value_strict(
     local_target: LocalIdentityTarget<'_>,
     key: &str,
 ) -> Result<Option<String>> {
-    if let Some(entry) = current_cli_config_override_last(key) {
+    read_cascaded_config_value_inner(local_target, key, false).await
+}
+
+/// Like [`read_cascaded_config_value_strict`], except unreadable outer
+/// global/system config stores are skipped instead of failing the command,
+/// while `-c` overrides/includes and the local repository config store remain
+/// strictly fail-closed.
+pub async fn read_cascaded_config_value_tolerant_outer(
+    local_target: LocalIdentityTarget<'_>,
+    key: &str,
+) -> Result<Option<String>> {
+    read_cascaded_config_value_inner(local_target, key, true).await
+}
+
+async fn read_cascaded_config_value_inner(
+    local_target: LocalIdentityTarget<'_>,
+    key: &str,
+    skip_unreadable_outer: bool,
+) -> Result<Option<String>> {
+    if let Some(entry) = current_cli_config_override_last_expanded(local_target, key).await? {
         return Ok(Some(entry.value));
     }
 
@@ -2563,6 +2586,14 @@ pub async fn read_cascaded_config_value_strict(
                 ));
             }
             Ok(None) => {}
+            Err(error) if skip_unreadable_outer => {
+                tracing::debug!(
+                    key,
+                    path = %path.display(),
+                    error = %format!("{error:#}"),
+                    "skipping unreadable outer global config scope"
+                );
+            }
             Err(error) => skip_global_scope_if_schema_future(&path, error).await?,
         }
     }
@@ -2614,7 +2645,7 @@ pub async fn read_cascaded_config_value_fail_closed(
     local_target: LocalIdentityTarget<'_>,
     key: &str,
 ) -> Result<Option<String>> {
-    if let Some(entry) = current_cli_config_override_last(key) {
+    if let Some(entry) = current_cli_config_override_last_expanded(local_target, key).await? {
         return Ok(Some(entry.value));
     }
 
@@ -2699,7 +2730,7 @@ pub async fn read_protocol_policy_config_value_strict(
     local_target: LocalIdentityTarget<'_>,
     key: &str,
 ) -> Result<Option<String>> {
-    if let Some(entry) = current_cli_config_override_last(key) {
+    if let Some(entry) = current_cli_config_override_last_expanded(local_target, key).await? {
         return Ok(Some(entry.value));
     }
 
@@ -2739,7 +2770,7 @@ pub async fn read_protocol_policy_config_value_strict_from_sources(
     sources: ProtocolPolicyConfigSources<'_>,
     key: &str,
 ) -> Result<Option<String>> {
-    if let Some(entry) = current_cli_config_override_last(key) {
+    if let Some(entry) = current_cli_config_override_last_expanded(sources.local, key).await? {
         return Ok(Some(entry.value));
     }
 
@@ -2856,7 +2887,7 @@ pub async fn read_cascaded_config_values_strict(
         );
     }
 
-    for entry in current_cli_config_override_all(key) {
+    for entry in current_cli_config_override_all_expanded(local_target, key).await? {
         values.push(entry.value);
     }
 
@@ -2971,14 +3002,12 @@ async fn read_cascaded_config_entries_strict_from_sources(
         result.push((matched_key, value));
     }
 
-    if let Some(overrides) = current_cli_config_overrides() {
-        for entry in overrides.entries() {
-            if let Some(&matched_key) = keys
-                .iter()
-                .find(|&&requested| entry.identity.matches_key(requested))
-            {
-                result.push((matched_key.to_string(), entry.value.clone()));
-            }
+    for entry in current_cli_config_entries_expanded(local_target).await? {
+        if let Some(&matched_key) = keys
+            .iter()
+            .find(|&&requested| entry.identity.matches_key(requested))
+        {
+            result.push((matched_key.to_string(), entry.value));
         }
     }
 
@@ -3126,6 +3155,21 @@ pub async fn read_cascaded_config_values_fail_closed_from_sources(
         }
     }
 
+    let cli_entries = current_cli_config_entries_expanded(sources.local)
+        .await
+        .map_err(|source| FailClosedConfigReadError {
+            scope: FailClosedConfigScope::Local,
+            source,
+        })?;
+    for entry in cli_entries {
+        if keys
+            .iter()
+            .any(|&requested| entry.identity.matches_key(requested))
+        {
+            values.push((entry.value, FailClosedConfigScope::Local));
+        }
+    }
+
     Ok(values)
 }
 
@@ -3184,11 +3228,9 @@ pub async fn read_cascaded_config_keys_by_prefix_strict(
         }
     }
 
-    if let Some(overrides) = current_cli_config_overrides() {
-        for entry in overrides.entries() {
-            if config_key_has_prefix(&entry.raw_key, prefix) {
-                keys.insert(entry.raw_key.clone());
-            }
+    for entry in current_cli_config_entries_expanded(local_target).await? {
+        if config_key_has_prefix(&entry.raw_key, prefix) {
+            keys.insert(entry.raw_key);
         }
     }
 
@@ -3308,14 +3350,12 @@ pub async fn read_cascaded_subsection_values_strict(
 ) -> Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
 
-    if let Some(overrides) = current_cli_config_overrides() {
-        for entry in overrides.entries() {
-            if let Some(subsection) = entry.identity.subsection()
-                && entry.identity.section().eq_ignore_ascii_case(section)
-                && entry.identity.variable().eq_ignore_ascii_case(variable)
-            {
-                values.insert(subsection.to_string(), entry.value.clone());
-            }
+    for entry in current_cli_config_entries_expanded(local_target).await? {
+        if let Some(subsection) = entry.identity.subsection()
+            && entry.identity.section().eq_ignore_ascii_case(section)
+            && entry.identity.variable().eq_ignore_ascii_case(variable)
+        {
+            values.insert(subsection.to_string(), entry.value);
         }
     }
 
@@ -5022,9 +5062,6 @@ pub fn classify_protected_cli_override_key(key: &str) -> Option<ProtectedCliOver
     if lower.starts_with("upgrade.") {
         return Some(ProtectedCliOverrideClass::UpgradeNamespace);
     }
-    if lower.starts_with("include.") || lower.starts_with("includeif.") {
-        return Some(ProtectedCliOverrideClass::ConfigInclude);
-    }
     if lower.starts_with("auth.token.") {
         return Some(ProtectedCliOverrideClass::AuthOwner);
     }
@@ -5667,6 +5704,1789 @@ fn append_cli_config_overrides(entries: &mut Vec<ConfigKvEntry>, prefix: Option<
             }
         }
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Bounded Git INI parsing, `include.path` / `includeIf.*` evaluation (`GIC-02`),
+// prefix cascade reading (`trailer.*`), and Git-layout `[alias]` fallback (`GIC-15`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Maximum nested config include depth, matching Git's `MAX_INCLUDE_DEPTH` (`config.c`).
+pub const MAX_CONFIG_INCLUDE_DEPTH: usize = 10;
+
+/// Maximum byte size accepted when reading an included or Git-layout INI config file.
+pub const MAX_CONFIG_INCLUDE_BYTES: u64 = 1024 * 1024;
+
+/// Context used when evaluating conditional `includeIf.<condition>.path` directives.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigIncludeContext {
+    /// Current local branch name (short name without `refs/heads/`), if HEAD is
+    /// on a branch rather than detached.
+    pub branch: Option<String>,
+    /// Storage/HEAD resolution error recorded when reading the repository's
+    /// current branch failed. Surfaced fail-closed whenever an
+    /// `includeIf.onbranch:*` directive is evaluated so storage corruption is
+    /// never silently treated as "no branch".
+    pub branch_error: Option<String>,
+    /// Current repository git/storage directory path, if inside a repository.
+    pub git_dir: Option<PathBuf>,
+}
+
+/// One expanded configuration entry originating either directly from CLI `-c`
+/// or from a file included via `include.path` / `includeIf.*.path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpandedCliConfigEntry {
+    /// Raw key spelling (`section[.subsection].variable`).
+    pub raw_key: String,
+    /// Canonical key identity.
+    pub identity: ConfigKeyIdentity,
+    /// Value string (empty when `is_valueless == true`; use
+    /// [`Self::to_config_kv_entry`] to preserve [`VALUELESS_CONFIG_SENTINEL`]).
+    pub value: String,
+    /// `true` when the entry had no `=` value assignment.
+    pub is_valueless: bool,
+    /// `None` when specified directly on the command line (`-c`), or
+    /// `Some(path)` when loaded from an included INI file.
+    pub origin_file: Option<PathBuf>,
+}
+
+impl ExpandedCliConfigEntry {
+    /// Convert this entry into a [`ConfigKvEntry`], encoding valueless entries
+    /// with [`VALUELESS_CONFIG_SENTINEL`].
+    pub fn to_config_kv_entry(&self) -> ConfigKvEntry {
+        ConfigKvEntry {
+            key: self.identity.canonical_key(),
+            value: if self.is_valueless {
+                VALUELESS_CONFIG_SENTINEL.to_string()
+            } else {
+                self.value.clone()
+            },
+            encrypted: false,
+        }
+    }
+}
+
+fn cli_overrides_contain_includes(overrides: &CliConfigOverrides) -> bool {
+    overrides.entries().iter().any(|entry| {
+        let sec = entry.identity.section();
+        (sec == "include" || sec == "includeif") && entry.identity.variable() == "path"
+    })
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn normalize_slashes(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Git-compatible pathname wildmatch supporting `*` (non-slash), `?`
+/// (non-slash), `**` (cross-slash), `[...]` character classes, and `\` escapes.
+fn git_wildmatch(pattern: &str, text: &str, case_insensitive: bool) -> bool {
+    let p_chars: Vec<char> = if case_insensitive {
+        pattern.to_ascii_lowercase().chars().collect()
+    } else {
+        pattern.chars().collect()
+    };
+    let t_chars: Vec<char> = if case_insensitive {
+        text.to_ascii_lowercase().chars().collect()
+    } else {
+        text.chars().collect()
+    };
+    wildmatch_inner(&p_chars, &t_chars)
+}
+
+fn wildmatch_inner(pat: &[char], text: &[char]) -> bool {
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+
+    while pi < pat.len() {
+        match pat[pi] {
+            '*' => {
+                // Check for `**` (matches across `/`).
+                if pi + 1 < pat.len() && pat[pi + 1] == '*' {
+                    while pi < pat.len() && pat[pi] == '*' {
+                        pi += 1;
+                    }
+                    // `**/` matches zero or more path segments.
+                    if pi < pat.len() && pat[pi] == '/' {
+                        if wildmatch_inner(&pat[pi + 1..], &text[ti..]) {
+                            return true;
+                        }
+                        for split in ti..text.len() {
+                            if text[split] == '/'
+                                && wildmatch_inner(&pat[pi + 1..], &text[split + 1..])
+                            {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    if pi == pat.len() {
+                        return true;
+                    }
+                    for split in ti..=text.len() {
+                        if wildmatch_inner(&pat[pi..], &text[split..]) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                // Single `*`: collapse consecutive single stars and never cross `/`.
+                while pi < pat.len() && pat[pi] == '*' {
+                    pi += 1;
+                }
+                let mut split = ti;
+                loop {
+                    if wildmatch_inner(&pat[pi..], &text[split..]) {
+                        return true;
+                    }
+                    if split == text.len() || text[split] == '/' {
+                        break;
+                    }
+                    split += 1;
+                }
+                return false;
+            }
+            '?' => {
+                if ti == text.len() || text[ti] == '/' {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+            '\\' => {
+                pi += 1;
+                if pi == pat.len() || ti == text.len() || pat[pi] != text[ti] {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+            '[' => {
+                if ti == text.len() || text[ti] == '/' {
+                    return false;
+                }
+                let Some((matched, next_pi)) = match_char_class(&pat[pi + 1..], text[ti]) else {
+                    // Malformed bracket: treat `[` literally.
+                    if pat[pi] != text[ti] {
+                        return false;
+                    }
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                };
+                if !matched {
+                    return false;
+                }
+                pi = pi + 1 + next_pi;
+                ti += 1;
+            }
+            ch => {
+                if ti == text.len() || ch != text[ti] {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+        }
+    }
+    ti == text.len()
+}
+
+fn match_char_class(rest: &[char], target: char) -> Option<(bool, usize)> {
+    let mut i = 0usize;
+    let negated = matches!(rest.first(), Some('!' | '^'));
+    if negated {
+        i += 1;
+    }
+    let mut matched = false;
+    let start = i;
+    while i < rest.len() {
+        if rest[i] == ']' && i > start {
+            return Some((if negated { !matched } else { matched }, i + 1));
+        }
+        let ch = if rest[i] == '\\' && i + 1 < rest.len() {
+            i += 1;
+            rest[i]
+        } else {
+            rest[i]
+        };
+        if i + 2 < rest.len() && rest[i + 1] == '-' && rest[i + 2] != ']' {
+            let end_ch = if rest[i + 2] == '\\' && i + 3 < rest.len() {
+                i += 3;
+                rest[i]
+            } else {
+                i += 2;
+                rest[i]
+            };
+            if ch <= target && target <= end_ch {
+                matched = true;
+            }
+        } else if ch == target {
+            matched = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn matches_include_if_condition(
+    condition: &str,
+    ctx: &ConfigIncludeContext,
+    base_dir: Option<&Path>,
+) -> Result<bool> {
+    if let Some(raw_pattern) = condition.strip_prefix("onbranch:") {
+        if let Some(err) = ctx.branch_error.as_deref() {
+            return Err(anyhow!("failed to evaluate includeIf.{condition}: {err}"));
+        }
+        let Some(branch) = ctx.branch.as_deref() else {
+            return Ok(false);
+        };
+        let pattern = if raw_pattern.ends_with('/') {
+            format!("{raw_pattern}**")
+        } else {
+            raw_pattern.to_string()
+        };
+        return Ok(git_wildmatch(&pattern, branch, false));
+    }
+
+    let (raw_pattern, case_insensitive) = if let Some(pat) = condition.strip_prefix("gitdir:") {
+        (pat, false)
+    } else if let Some(pat) = condition.strip_prefix("gitdir/i:") {
+        (pat, true)
+    } else {
+        // Forward-compatible: unknown includeIf conditions evaluate to false.
+        return Ok(false);
+    };
+
+    let Some(git_dir) = ctx.git_dir.as_deref() else {
+        if let Some(err) = ctx.branch_error.as_deref() {
+            return Err(anyhow!("failed to evaluate includeIf.{condition}: {err}"));
+        }
+        return Ok(false);
+    };
+    let mut pattern = if let Some(rest) = raw_pattern.strip_prefix("~/") {
+        let expanded = expand_tilde_path(&format!("~/{rest}"));
+        normalize_slashes(&expanded)
+    } else if let Some(rest) = raw_pattern.strip_prefix("./") {
+        let Some(dir) = base_dir else {
+            return Ok(false);
+        };
+        normalize_slashes(&dir.join(rest))
+    } else if raw_pattern.starts_with('/') {
+        raw_pattern.to_string()
+    } else {
+        format!("**/{raw_pattern}")
+    };
+    if pattern.ends_with('/') {
+        pattern.push_str("**");
+    }
+
+    let mut candidates = vec![normalize_slashes(git_dir)];
+    if let Ok(canon) = std::fs::canonicalize(git_dir) {
+        let canon_str = normalize_slashes(&canon);
+        if !candidates.contains(&canon_str) {
+            candidates.push(canon_str);
+        }
+    }
+    Ok(candidates
+        .iter()
+        .any(|cand| git_wildmatch(&pattern, cand, case_insensitive)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedIniEntry {
+    raw_key: String,
+    identity: ConfigKeyIdentity,
+    value: String,
+    is_valueless: bool,
+}
+
+fn bad_config_line_err(path: &Path, line_no: usize) -> anyhow::Error {
+    anyhow!(
+        "fatal: bad config line {line_no} in file {}",
+        path.display()
+    )
+}
+
+/// Strictly parse Git INI config file contents, returning
+/// `fatal: bad config line <N> in file <path>` on any syntax error.
+fn parse_git_ini_text_strict(text: &str, path: &Path) -> Result<Vec<ParsedIniEntry>> {
+    let raw_lines: Vec<&str> = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    let mut entries = Vec::new();
+    let mut current_section: Option<(String, Option<String>)> = None;
+    let mut line_idx = 0usize;
+
+    while line_idx < raw_lines.len() {
+        let line_no = line_idx + 1;
+        let mut rest = raw_lines[line_idx].trim_start_matches([' ', '\t']);
+        line_idx += 1;
+
+        // Strip UTF-8 BOM on line 1 if present.
+        if line_no == 1
+            && let Some(stripped) = rest.strip_prefix('\u{feff}')
+        {
+            rest = stripped.trim_start_matches([' ', '\t']);
+        }
+
+        while !rest.is_empty() {
+            if rest.starts_with('#') || rest.starts_with(';') {
+                break;
+            }
+            if rest.starts_with('[') {
+                let (sec, sub, after_bracket) = parse_ini_section_header(rest, path, line_no)?;
+                current_section = Some((sec, sub));
+                rest = after_bracket.trim_start_matches([' ', '\t']);
+                continue;
+            }
+
+            let Some((ref section, ref subsection)) = current_section else {
+                return Err(bad_config_line_err(path, line_no));
+            };
+
+            // Parse variable name: `[A-Za-z][A-Za-z0-9-]*`.
+            let bytes = rest.as_bytes();
+            if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+                return Err(bad_config_line_err(path, line_no));
+            }
+            let mut var_end = 1usize;
+            while var_end < bytes.len()
+                && (bytes[var_end].is_ascii_alphanumeric() || bytes[var_end] == b'-')
+            {
+                var_end += 1;
+            }
+            let variable = &rest[..var_end];
+            let after_var = rest[var_end..].trim_start_matches([' ', '\t']);
+
+            let (value, is_valueless) = if after_var.is_empty()
+                || after_var.starts_with('#')
+                || after_var.starts_with(';')
+            {
+                (String::new(), true)
+            } else if let Some(val_part) = after_var.strip_prefix('=') {
+                let parsed = parse_ini_value(val_part, &raw_lines, &mut line_idx, path, line_no)?;
+                (parsed, false)
+            } else {
+                return Err(bad_config_line_err(path, line_no));
+            };
+
+            let raw_key = match subsection.as_deref() {
+                Some(sub) => format!("{section}.{sub}.{variable}"),
+                None => format!("{section}.{variable}"),
+            };
+            let identity = ConfigKeyIdentity::parse(&raw_key)
+                .map_err(|_| bad_config_line_err(path, line_no))?;
+            entries.push(ParsedIniEntry {
+                raw_key,
+                identity,
+                value,
+                is_valueless,
+            });
+            break;
+        }
+    }
+
+    Ok(entries)
+}
+
+fn parse_ini_section_header<'a>(
+    line: &'a str,
+    path: &Path,
+    line_no: usize,
+) -> Result<(String, Option<String>, &'a str)> {
+    let bytes = line.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return Err(bad_config_line_err(path, line_no));
+    }
+    let mut i = 1usize;
+    let sec_start = i;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'.')
+    {
+        i += 1;
+    }
+    let sec_raw = &line[sec_start..i];
+    if sec_raw.is_empty() {
+        return Err(bad_config_line_err(path, line_no));
+    }
+
+    if i < bytes.len() && bytes[i] == b']' {
+        if let Some((sec, sub)) = sec_raw.split_once('.') {
+            if sec.is_empty() || sub.is_empty() {
+                return Err(bad_config_line_err(path, line_no));
+            }
+            return Ok((sec.to_string(), Some(sub.to_string()), &line[i + 1..]));
+        }
+        return Ok((sec_raw.to_string(), None, &line[i + 1..]));
+    }
+
+    // Must be whitespace followed by `"subsection"]`
+    if i >= bytes.len() || !matches!(bytes[i], b' ' | b'\t') {
+        return Err(bad_config_line_err(path, line_no));
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return Err(bad_config_line_err(path, line_no));
+    }
+    i += 1;
+    let mut sub = String::new();
+    let mut chars = line[i..].char_indices();
+    let mut closed = false;
+    let mut end_rel = 0usize;
+    while let Some((rel, ch)) = chars.next() {
+        match ch {
+            '"' => {
+                closed = true;
+                end_rel = rel + 1;
+                break;
+            }
+            '\\' => {
+                let Some((_, escaped)) = chars.next() else {
+                    return Err(bad_config_line_err(path, line_no));
+                };
+                sub.push(escaped);
+            }
+            c if c.is_control() => return Err(bad_config_line_err(path, line_no)),
+            c => sub.push(c),
+        }
+    }
+    if !closed {
+        return Err(bad_config_line_err(path, line_no));
+    }
+    let after_quote = &line[i + end_rel..];
+    let Some(after_bracket) = after_quote.strip_prefix(']') else {
+        return Err(bad_config_line_err(path, line_no));
+    };
+    if sec_raw.contains('.') {
+        return Err(bad_config_line_err(path, line_no));
+    }
+    Ok((sec_raw.to_string(), Some(sub), after_bracket))
+}
+
+fn parse_ini_value(
+    first_chunk: &str,
+    raw_lines: &[&str],
+    line_idx: &mut usize,
+    path: &Path,
+    start_line_no: usize,
+) -> Result<String> {
+    let mut out = String::new();
+    let mut in_quotes = false;
+    let mut pending_ws = String::new();
+    let mut seen_non_ws = false;
+    let mut chunk = first_chunk;
+    let mut current_line_no = start_line_no;
+
+    loop {
+        let mut chars = chunk.chars().peekable();
+        let mut continued = false;
+        while let Some(ch) = chars.next() {
+            if !in_quotes {
+                match ch {
+                    '#' | ';' => {
+                        // Comment terminates the value.
+                        return Ok(out);
+                    }
+                    ' ' | '\t' => {
+                        if seen_non_ws {
+                            pending_ws.push(ch);
+                        }
+                    }
+                    '"' => {
+                        if !pending_ws.is_empty() {
+                            out.push_str(&pending_ws);
+                            pending_ws.clear();
+                        }
+                        in_quotes = true;
+                        seen_non_ws = true;
+                    }
+                    '\\' => match chars.next() {
+                        None => {
+                            // Line continuation.
+                            continued = true;
+                            break;
+                        }
+                        Some(esc) => {
+                            if !pending_ws.is_empty() {
+                                out.push_str(&pending_ws);
+                                pending_ws.clear();
+                            }
+                            seen_non_ws = true;
+                            push_ini_escape(&mut out, esc, path, current_line_no)?;
+                        }
+                    },
+                    other => {
+                        if !pending_ws.is_empty() {
+                            out.push_str(&pending_ws);
+                            pending_ws.clear();
+                        }
+                        seen_non_ws = true;
+                        out.push(other);
+                    }
+                }
+            } else {
+                match ch {
+                    '"' => {
+                        in_quotes = false;
+                    }
+                    '\\' => match chars.next() {
+                        None => {
+                            continued = true;
+                            break;
+                        }
+                        Some(esc) => {
+                            push_ini_escape(&mut out, esc, path, current_line_no)?;
+                        }
+                    },
+                    other => {
+                        out.push(other);
+                    }
+                }
+            }
+        }
+
+        if continued {
+            if *line_idx >= raw_lines.len() {
+                if in_quotes {
+                    return Err(bad_config_line_err(path, current_line_no));
+                }
+                return Ok(out);
+            }
+            chunk = raw_lines[*line_idx];
+            *line_idx += 1;
+            current_line_no = *line_idx;
+            continue;
+        }
+
+        if in_quotes {
+            return Err(bad_config_line_err(path, current_line_no));
+        }
+        return Ok(out);
+    }
+}
+
+fn push_ini_escape(out: &mut String, esc: char, path: &Path, line_no: usize) -> Result<()> {
+    match esc {
+        '\\' => out.push('\\'),
+        '"' => out.push('"'),
+        'n' => out.push('\n'),
+        't' => out.push('\t'),
+        'b' => out.push('\u{0008}'),
+        _ => return Err(bad_config_line_err(path, line_no)),
+    }
+    Ok(())
+}
+
+/// Read an included or Git-layout INI config file with bounded size and
+/// fail-closed symlink/non-regular-file/read-error semantics.
+///
+/// Returns `Ok(None)` ONLY when the target path itself does not exist
+/// (`NotFound` on `symlink_metadata`, matching Git's missing-include behavior).
+/// Valid or dangling symlinks, symlink loops (`ELOOP`), FIFOs, sockets,
+/// devices, directories, oversized files, and permission/IO errors all fail
+/// closed with `Err`.
+fn read_bounded_ini_file(path: &Path) -> Result<Option<(PathBuf, String)>> {
+    use std::io::Read;
+
+    let lmeta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(anyhow!(
+                "unable to access config file '{}': {err}",
+                path.display()
+            ));
+        }
+    };
+
+    // Fail closed on ALL symlinks (valid or dangling) and non-regular files.
+    if lmeta.file_type().is_symlink() {
+        return Err(anyhow!(
+            "refusing symlink config include '{}'",
+            path.display()
+        ));
+    }
+    if !lmeta.is_file() {
+        return Err(anyhow!(
+            "config include '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    if lmeta.len() > MAX_CONFIG_INCLUDE_BYTES {
+        return Err(anyhow!(
+            "config file '{}' exceeds maximum supported size of {MAX_CONFIG_INCLUDE_BYTES} bytes",
+            path.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|err| {
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    anyhow!("refusing symlink config include '{}'", path.display())
+                } else {
+                    anyhow!("unable to read config file '{}': {err}", path.display())
+                }
+            })?;
+        let fmeta = file
+            .metadata()
+            .map_err(|err| anyhow!("unable to inspect config file '{}': {err}", path.display()))?;
+        if !fmeta.is_file() {
+            return Err(anyhow!(
+                "config include '{}' is not a regular file",
+                path.display()
+            ));
+        }
+        if fmeta.len() > MAX_CONFIG_INCLUDE_BYTES {
+            return Err(anyhow!(
+                "config file '{}' exceeds maximum supported size of {MAX_CONFIG_INCLUDE_BYTES} bytes",
+                path.display()
+            ));
+        }
+        let fd = file.as_raw_fd();
+        // SAFETY: `fcntl(F_GETFL/F_SETFL)` on a live owned descriptor has
+        // well-defined POSIX semantics and clears `O_NONBLOCK` after confirming
+        // the descriptor refers to a regular file (never a FIFO or symlink).
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(anyhow!(
+                "unable to read config file '{}': {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if (flags & libc::O_NONBLOCK) != 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0
+        {
+            return Err(anyhow!(
+                "unable to read config file '{}': {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        file
+    };
+    #[cfg(windows)]
+    let (file, canonical) = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|err| anyhow!("unable to read config file '{}': {err}", path.display()))?;
+        let fmeta = file
+            .metadata()
+            .map_err(|err| anyhow!("unable to inspect config file '{}': {err}", path.display()))?;
+        if (fmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(anyhow!(
+                "refusing symlink config include '{}'",
+                path.display()
+            ));
+        }
+        if !fmeta.is_file() {
+            return Err(anyhow!(
+                "config include '{}' is not a regular file",
+                path.display()
+            ));
+        }
+        if fmeta.len() > MAX_CONFIG_INCLUDE_BYTES {
+            return Err(anyhow!(
+                "config file '{}' exceeds maximum supported size of {MAX_CONFIG_INCLUDE_BYTES} bytes",
+                path.display()
+            ));
+        }
+        let canonical = crate::utils::windows_fs::handle_path(&file)
+            .map_err(|err| anyhow!("unable to resolve config file '{}': {err}", path.display()))?;
+        (file, canonical)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let (file, canonical): (std::fs::File, PathBuf) = {
+        return Err(anyhow!(
+            "no-follow config include open is unsupported on this platform for '{}'",
+            path.display()
+        ));
+    };
+    #[cfg(unix)]
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|err| anyhow!("unable to resolve config file '{}': {err}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_INCLUDE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| anyhow!("unable to read config file '{}': {err}", path.display()))?;
+    if bytes.len() as u64 > MAX_CONFIG_INCLUDE_BYTES {
+        return Err(anyhow!(
+            "config file '{}' exceeds maximum supported size of {MAX_CONFIG_INCLUDE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(Some((canonical, text)))
+}
+
+fn resolve_include_target_path(raw: &str, base_dir: Option<&Path>) -> Result<PathBuf> {
+    if raw.is_empty() {
+        return Err(anyhow!("fatal: empty include path"));
+    }
+    if raw == "~" || raw.starts_with("~/") {
+        return Ok(expand_tilde_path(raw));
+    }
+    let candidate = PathBuf::from(raw);
+    if candidate.is_absolute() {
+        return Ok(candidate);
+    }
+    match base_dir {
+        Some(dir) => Ok(dir.join(candidate)),
+        None => Err(anyhow!(
+            "error: relative config includes must come from files\nfatal: unable to parse command-line config"
+        )),
+    }
+}
+
+fn evaluate_include_file_recursive(
+    target_path: &Path,
+    from_path: Option<&Path>,
+    ctx: &ConfigIncludeContext,
+    depth: usize,
+    active_stack: &mut Vec<PathBuf>,
+    out: &mut Vec<ExpandedCliConfigEntry>,
+) -> Result<()> {
+    if depth >= MAX_CONFIG_INCLUDE_DEPTH {
+        let from_desc = from_path
+            .map(|p| format!("\nfrom\n\t{}", p.display()))
+            .unwrap_or_default();
+        return Err(anyhow!(
+            "fatal: exceeded maximum include depth ({MAX_CONFIG_INCLUDE_DEPTH}) while including\n\t{}{from_desc}\nThis might be due to circular includes.",
+            target_path.display()
+        ));
+    }
+
+    let Some((canonical, text)) = read_bounded_ini_file(target_path)? else {
+        return Ok(());
+    };
+
+    if active_stack.contains(&canonical) {
+        let from_desc = from_path
+            .map(|p| format!("\nfrom\n\t{}", p.display()))
+            .unwrap_or_default();
+        return Err(anyhow!(
+            "fatal: exceeded maximum include depth ({MAX_CONFIG_INCLUDE_DEPTH}) while including\n\t{}{from_desc}\nThis might be due to circular includes.",
+            target_path.display()
+        ));
+    }
+
+    let parsed = parse_git_ini_text_strict(&text, target_path)?;
+    let next_base = target_path.parent();
+    active_stack.push(canonical);
+    let result = (|| -> Result<()> {
+        for item in parsed {
+            let is_include = item.identity.section() == "include"
+                && item.identity.subsection().is_none()
+                && item.identity.variable() == "path";
+            let include_if_cond =
+                if item.identity.section() == "includeif" && item.identity.variable() == "path" {
+                    item.identity.subsection().map(str::to_string)
+                } else {
+                    None
+                };
+            let is_valueless = item.is_valueless;
+            let raw_val = item.value.clone();
+            let raw_key = item.raw_key.clone();
+
+            out.push(ExpandedCliConfigEntry {
+                raw_key: item.raw_key,
+                identity: item.identity,
+                value: item.value,
+                is_valueless,
+                origin_file: Some(target_path.to_path_buf()),
+            });
+
+            let should_follow = if is_include {
+                true
+            } else if let Some(ref cond) = include_if_cond {
+                matches_include_if_condition(cond, ctx, next_base)?
+            } else {
+                false
+            };
+            if should_follow {
+                if is_valueless {
+                    return Err(anyhow!("fatal: missing value for '{raw_key}'"));
+                }
+                let nested_target = resolve_include_target_path(&raw_val, next_base)?;
+                evaluate_include_file_recursive(
+                    &nested_target,
+                    Some(target_path),
+                    ctx,
+                    depth + 1,
+                    active_stack,
+                    out,
+                )?;
+            }
+        }
+        Ok(())
+    })();
+    active_stack.pop();
+    result
+}
+
+/// Expand CLI `-c` overrides in argv order, evaluating any `include.path` and
+/// `includeIf.<condition>.path` directives inline with depth, cycle, and size
+/// limits.
+pub fn expand_cli_config_overrides_with_includes(
+    overrides: &CliConfigOverrides,
+    ctx: &ConfigIncludeContext,
+) -> Result<Vec<ExpandedCliConfigEntry>> {
+    let mut out = Vec::with_capacity(overrides.len());
+    let mut active_stack = Vec::new();
+    for entry in overrides.entries() {
+        let is_include = entry.identity.section() == "include"
+            && entry.identity.subsection().is_none()
+            && entry.identity.variable() == "path";
+        let include_if_cond =
+            if entry.identity.section() == "includeif" && entry.identity.variable() == "path" {
+                entry.identity.subsection().map(str::to_string)
+            } else {
+                None
+            };
+
+        out.push(ExpandedCliConfigEntry {
+            raw_key: entry.raw_key.clone(),
+            identity: entry.identity.clone(),
+            value: entry.value.clone(),
+            is_valueless: entry.is_valueless,
+            origin_file: None,
+        });
+
+        let should_follow = if is_include {
+            true
+        } else if let Some(ref cond) = include_if_cond {
+            matches_include_if_condition(cond, ctx, None)?
+        } else {
+            false
+        };
+        if should_follow {
+            if entry.is_valueless {
+                return Err(anyhow!("fatal: missing value for '{}'", entry.raw_key));
+            }
+            let target = resolve_include_target_path(&entry.value, None)?;
+            evaluate_include_file_recursive(&target, None, ctx, 0, &mut active_stack, &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+fn read_branch_name_for_storage(
+    storage_root: &Path,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + '_>> {
+    Box::pin(async move {
+        let authority = crate::storage::manifest::detect_storage_authority(storage_root)
+            .with_context(|| {
+                format!(
+                    "failed to detect repository storage backend at '{}'",
+                    storage_root.display()
+                )
+            })?;
+        let head = match authority {
+            crate::storage::manifest::StorageAuthority::FreshEmpty => {
+                // Genuinely uninitialized storage directory (e.g. pre-init or a
+                // standalone Git-layout directory without a Libra database).
+                return Ok(None);
+            }
+            crate::storage::manifest::StorageAuthority::Manifest(layout) => match layout.backend {
+                crate::storage::StorageBackendKind::Redb => {
+                    let store = crate::storage::runtime::open_git_store_read_only(storage_root)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "failed to open redb repository store at '{}'",
+                                storage_root.display()
+                            )
+                        })?;
+                    Head::current_result_with_store(store.as_ref())
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "failed to read repository HEAD at '{}'",
+                                storage_root.display()
+                            )
+                        })?
+                }
+                crate::storage::StorageBackendKind::Sqlite => {
+                    let db_path = storage_root.join(DATABASE);
+                    let conn = open_scoped_config_reader(&db_path, DatabaseRole::Repository)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "failed to open sqlite repository database '{}'",
+                                db_path.display()
+                            )
+                        })?;
+                    let scope = crate::internal::worktree_scope::WorktreeScope::current();
+                    Head::current_for_scope_result_with_conn(&conn, &scope)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "failed to read repository HEAD from '{}'",
+                                db_path.display()
+                            )
+                        })?
+                }
+            },
+            crate::storage::manifest::StorageAuthority::LegacySqlite { git_db_path } => {
+                let conn = open_scoped_config_reader(&git_db_path, DatabaseRole::Repository)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to open sqlite repository database '{}'",
+                            git_db_path.display()
+                        )
+                    })?;
+                let scope = crate::internal::worktree_scope::WorktreeScope::current();
+                Head::current_for_scope_result_with_conn(&conn, &scope)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to read repository HEAD from '{}'",
+                            git_db_path.display()
+                        )
+                    })?
+            }
+        };
+        match head {
+            Head::Branch(name) => Ok(Some(name)),
+            Head::Detached(_) => Ok(None),
+        }
+    })
+}
+
+async fn resolve_include_context(local_target: LocalIdentityTarget<'_>) -> ConfigIncludeContext {
+    match local_target {
+        LocalIdentityTarget::CurrentRepo => match current_repo_storage_dir() {
+            Ok(storage) => match read_branch_name_for_storage(&storage).await {
+                Ok(branch) => ConfigIncludeContext {
+                    branch,
+                    branch_error: None,
+                    git_dir: Some(storage),
+                },
+                Err(err) => ConfigIncludeContext {
+                    branch: None,
+                    branch_error: Some(format!("{err:#}")),
+                    git_dir: Some(storage),
+                },
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                ConfigIncludeContext::default()
+            }
+            Err(err) => ConfigIncludeContext {
+                branch: None,
+                branch_error: Some(format!(
+                    "failed to resolve current repository storage: {err}"
+                )),
+                git_dir: None,
+            },
+        },
+        LocalIdentityTarget::ExplicitDb(db_path) => {
+            let git_dir = db_path.parent().map(Path::to_path_buf);
+            let (branch, branch_error) = match git_dir.as_deref() {
+                Some(storage) => match read_branch_name_for_storage(storage).await {
+                    Ok(branch) => (branch, None),
+                    Err(err) => (None, Some(format!("{err:#}"))),
+                },
+                None => (None, None),
+            };
+            ConfigIncludeContext {
+                branch,
+                branch_error,
+                git_dir,
+            }
+        }
+        LocalIdentityTarget::None => ConfigIncludeContext::default(),
+    }
+}
+
+/// Return all expanded active CLI `-c` overrides (including entries loaded from
+/// matching `include.path` / `includeIf.*.path` directives) for `local_target`.
+pub async fn current_cli_config_entries_expanded(
+    local_target: LocalIdentityTarget<'_>,
+) -> Result<Vec<ExpandedCliConfigEntry>> {
+    let Some(overrides) = current_cli_config_overrides() else {
+        return Ok(Vec::new());
+    };
+    if overrides.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !cli_overrides_contain_includes(&overrides) {
+        return Ok(overrides
+            .entries()
+            .iter()
+            .map(|entry| ExpandedCliConfigEntry {
+                raw_key: entry.raw_key.clone(),
+                identity: entry.identity.clone(),
+                value: entry.value.clone(),
+                is_valueless: entry.is_valueless,
+                origin_file: None,
+            })
+            .collect());
+    }
+    let ctx = resolve_include_context(local_target).await;
+    expand_cli_config_overrides_with_includes(&overrides, &ctx)
+}
+
+async fn current_cli_config_override_last_expanded(
+    local_target: LocalIdentityTarget<'_>,
+    key: &str,
+) -> Result<Option<ExpandedCliConfigEntry>> {
+    let Some(overrides) = current_cli_config_overrides() else {
+        return Ok(None);
+    };
+    if overrides.is_empty() {
+        return Ok(None);
+    }
+    if !cli_overrides_contain_includes(&overrides) {
+        return Ok(overrides.get_last(key).map(|entry| ExpandedCliConfigEntry {
+            raw_key: entry.raw_key.clone(),
+            identity: entry.identity.clone(),
+            value: entry.value.clone(),
+            is_valueless: entry.is_valueless,
+            origin_file: None,
+        }));
+    }
+    let expanded = current_cli_config_entries_expanded(local_target).await?;
+    Ok(expanded
+        .into_iter()
+        .rev()
+        .find(|entry| entry.identity.matches_key(key)))
+}
+
+async fn current_cli_config_override_all_expanded(
+    local_target: LocalIdentityTarget<'_>,
+    key: &str,
+) -> Result<Vec<ExpandedCliConfigEntry>> {
+    let expanded = current_cli_config_entries_expanded(local_target).await?;
+    Ok(expanded
+        .into_iter()
+        .filter(|entry| entry.identity.matches_key(key))
+        .collect())
+}
+
+/// Validate any CLI `-c include.path` / `includeIf.*.path` directives against
+/// `storage_root` (evaluating `onbranch:` against the repository's current
+/// branch on re-init across both SQLite and Redb) BEFORE any `init` write.
+pub async fn validate_cli_config_includes_for_storage(
+    storage_root: &Path,
+    is_existing_repo: bool,
+) -> Result<()> {
+    let Some(overrides) = current_cli_config_overrides() else {
+        return Ok(());
+    };
+    if !cli_overrides_contain_includes(&overrides) {
+        return Ok(());
+    }
+    let (branch, branch_error) = if is_existing_repo {
+        match read_branch_name_for_storage(storage_root).await {
+            Ok(branch) => (branch, None),
+            Err(err) => (None, Some(format!("{err:#}"))),
+        }
+    } else {
+        (None, None)
+    };
+    let ctx = ConfigIncludeContext {
+        branch,
+        branch_error,
+        git_dir: Some(storage_root.to_path_buf()),
+    };
+    let _ = expand_cli_config_overrides_with_includes(&overrides, &ctx)?;
+    Ok(())
+}
+
+/// Read all `(key, value)` pairs whose key starts with `prefix` across
+/// `system -> global -> local -> cli (+ includes)` in Git evaluation order.
+///
+/// Preserves subsection case, handles SQLite and Redb identically, skips
+/// future-schema global DBs and unreadable system DBs consistently with
+/// [`read_cascaded_config_entries_strict`], and returns decrypted values.
+pub async fn read_cascaded_config_entries_by_prefix_strict(
+    local_target: LocalIdentityTarget<'_>,
+    prefix: &str,
+) -> Result<Vec<(String, String)>> {
+    read_cascaded_config_entries_by_prefix_inner(local_target, prefix, false).await
+}
+
+/// Like [`read_cascaded_config_entries_by_prefix_strict`], except an
+/// unreadable outer global config store is skipped while local repository
+/// config and `-c` overrides/includes remain fail-closed.
+pub async fn read_cascaded_config_entries_by_prefix_tolerant_outer(
+    local_target: LocalIdentityTarget<'_>,
+    prefix: &str,
+) -> Result<Vec<(String, String)>> {
+    read_cascaded_config_entries_by_prefix_inner(local_target, prefix, true).await
+}
+
+async fn read_cascaded_config_entries_by_prefix_inner(
+    local_target: LocalIdentityTarget<'_>,
+    prefix: &str,
+    skip_unreadable_outer: bool,
+) -> Result<Vec<(String, String)>> {
+    let mut result = Vec::new();
+
+    if let Some(path) = system_config_path() {
+        match read_config_entries_by_prefix_from_db_path(&path, prefix, DatabaseRole::SystemConfig)
+            .await
+        {
+            Ok(entries) => {
+                for entry in entries {
+                    let key = entry.key.clone();
+                    match decrypt_strict_config_entry(entry, StrictConfigScope::System).await {
+                        Ok(value) => result.push((key, value)),
+                        Err(error) => {
+                            tracing::debug!(
+                                key = %key,
+                                path = %path.display(),
+                                error = %format!("{error:#}"),
+                                "skipping unsupported system config prefix entry"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(
+                    prefix,
+                    path = %path.display(),
+                    error = %format!("{error:#}"),
+                    "skipping unreadable system config prefix scope"
+                );
+            }
+        }
+    }
+
+    if let Some(path) = global_config_path_for_read().await {
+        match read_config_entries_by_prefix_from_db_path(&path, prefix, DatabaseRole::GlobalConfig)
+            .await
+        {
+            Ok(entries) => {
+                for entry in entries {
+                    let key = entry.key.clone();
+                    let value =
+                        decrypt_strict_config_entry(entry, StrictConfigScope::Global).await?;
+                    result.push((key, value));
+                }
+            }
+            Err(error) if skip_unreadable_outer => {
+                tracing::debug!(
+                    prefix,
+                    path = %path.display(),
+                    error = %format!("{error:#}"),
+                    "skipping unreadable outer global config prefix scope"
+                );
+            }
+            Err(error) => skip_global_scope_if_schema_future(&path, error).await?,
+        }
+    }
+
+    let local_path = match local_target {
+        LocalIdentityTarget::CurrentRepo => match current_repo_storage_dir() {
+            Ok(storage) => Some(storage.join(DATABASE)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).context("failed to resolve current repository storage");
+            }
+        },
+        LocalIdentityTarget::ExplicitDb(path) => Some(path.to_path_buf()),
+        LocalIdentityTarget::None => None,
+    };
+    if let Some(path) = local_path {
+        let entries =
+            read_config_entries_by_prefix_from_db_path(&path, prefix, DatabaseRole::Repository)
+                .await?;
+        for entry in entries {
+            let key = entry.key.clone();
+            let value =
+                decrypt_strict_config_entry(entry, StrictConfigScope::Local(local_target)).await?;
+            result.push((key, value));
+        }
+    }
+
+    for entry in current_cli_config_entries_expanded(local_target).await? {
+        if config_key_has_prefix(&entry.raw_key, prefix) {
+            let val = if entry.is_valueless {
+                VALUELESS_CONFIG_SENTINEL.to_string()
+            } else {
+                entry.value
+            };
+            result.push((entry.raw_key, val));
+        }
+    }
+
+    Ok(result)
+}
+
+async fn read_config_entries_by_prefix_from_db_path(
+    db_path: &Path,
+    prefix: &str,
+    role: DatabaseRole,
+) -> Result<Vec<ConfigKvEntry>> {
+    match detect_config_backend_for_db_path(db_path, role) {
+        crate::storage::StorageBackendKind::Redb => {
+            let Some(store) = open_redb_config_store_for_db_path(db_path, role).await? else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::new();
+            let mut seen_keys = std::collections::HashSet::new();
+            for row in ConfigKv::list_all_with_store(store.as_ref())
+                .await
+                .with_context(|| {
+                    format!("failed to query config entries in '{}'", db_path.display())
+                })?
+            {
+                if config_key_has_prefix(&row.key, prefix) {
+                    seen_keys.insert(row.key.to_ascii_lowercase());
+                    out.push(row);
+                }
+            }
+            for row in store.list_legacy_entries().await.with_context(|| {
+                format!(
+                    "failed to query legacy config entries in '{}'",
+                    db_path.display()
+                )
+            })? {
+                let full_key = match row.name.as_deref() {
+                    Some(name) => format!("{}.{}.{}", row.configuration, name, row.key),
+                    None => format!("{}.{}", row.configuration, row.key),
+                };
+                if config_key_has_prefix(&full_key, prefix)
+                    && !seen_keys.contains(&full_key.to_ascii_lowercase())
+                {
+                    out.push(ConfigKvEntry {
+                        key: full_key,
+                        value: row.value,
+                        encrypted: false,
+                    });
+                }
+            }
+            Ok(out)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            if !db_path.try_exists().with_context(|| {
+                format!("failed to inspect config database '{}'", db_path.display())
+            })? {
+                return Ok(Vec::new());
+            }
+            let conn = open_scoped_config_reader(db_path, role)
+                .await
+                .with_context(|| {
+                    format!("failed to open config database '{}'", db_path.display())
+                })?;
+            let mut out = Vec::new();
+            let mut seen_keys = std::collections::HashSet::new();
+            if scoped_config_has_kv(&conn, role).await? {
+                let rows = config_kv::Entity::find()
+                    .order_by_asc(config_kv::Column::Id)
+                    .all(&conn)
+                    .await
+                    .with_context(|| {
+                        format!("failed to query config entries in '{}'", db_path.display())
+                    })?;
+                for row in &rows {
+                    if config_key_has_prefix(&row.key, prefix) {
+                        seen_keys.insert(row.key.to_ascii_lowercase());
+                        out.push(ConfigKvEntry::from_model(row));
+                    }
+                }
+            }
+            if crate::internal::db::sqlite_schema_contains(&conn, "table", "config")
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to inspect legacy config schema in '{}'",
+                        db_path.display()
+                    )
+                })?
+            {
+                let legacy_rows = config::Entity::find()
+                    .order_by_asc(config::Column::Id)
+                    .all(&conn)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to query legacy config entries in '{}'",
+                            db_path.display()
+                        )
+                    })?;
+                for row in &legacy_rows {
+                    let full_key = match row.name.as_deref() {
+                        Some(name) => format!("{}.{}.{}", row.configuration, name, row.key),
+                        None => format!("{}.{}", row.configuration, row.key),
+                    };
+                    if config_key_has_prefix(&full_key, prefix)
+                        && !seen_keys.contains(&full_key.to_ascii_lowercase())
+                    {
+                        out.push(ConfigKvEntry {
+                            key: full_key,
+                            value: row.value.clone(),
+                            encrypted: false,
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Read an `alias.<name>` entry from a single Git-layout INI config file
+/// (read-only, bounded size, following nested `include`/`includeIf` safely).
+fn lookup_alias_in_git_ini_file(
+    config_path: &Path,
+    alias_name: &str,
+    ctx: &ConfigIncludeContext,
+) -> Result<Option<String>> {
+    let Some((_, _)) = read_bounded_ini_file(config_path)? else {
+        return Ok(None);
+    };
+    let mut expanded = Vec::new();
+    let mut stack = Vec::new();
+    evaluate_include_file_recursive(config_path, None, ctx, 0, &mut stack, &mut expanded)?;
+    let target_key = format!("alias.{alias_name}");
+    Ok(expanded
+        .into_iter()
+        .rev()
+        .find(|entry| entry.identity.matches_key(&target_key) && !entry.is_valueless)
+        .map(|entry| entry.value))
+}
+
+/// Locate candidate read-only Git-layout repository `config` files for `[alias]`
+/// fallback (`GIC-15` / `TC-1697` / `t0001#5`), without mutating any DB.
+fn candidate_git_layout_repo_config_files() -> Vec<(PathBuf, ConfigIncludeContext)> {
+    let mut candidates = Vec::new();
+    if let Ok(storage_root) = try_get_storage_path(None) {
+        let ctx = ConfigIncludeContext {
+            branch: None,
+            branch_error: None,
+            git_dir: Some(storage_root.clone()),
+        };
+        candidates.push((storage_root.join("config"), ctx.clone()));
+        if storage_root
+            .file_name()
+            .is_some_and(|name| name == ROOT_DIR)
+            && let Some(worktree) = storage_root.parent()
+        {
+            candidates.push((worktree.join(".git").join("config"), ctx));
+        }
+    } else if let Ok(cwd) = std::env::current_dir() {
+        // Walk upward boundedly for a standalone `.git/config` or bare Git repo
+        // (`HEAD` + `objects` + `config`) when outside a Libra repository.
+        let mut dir = cwd.as_path();
+        for _ in 0..64 {
+            let dot_git_cfg = dir.join(".git").join("config");
+            if dot_git_cfg.is_file() {
+                candidates.push((
+                    dot_git_cfg,
+                    ConfigIncludeContext {
+                        branch: None,
+                        branch_error: None,
+                        git_dir: Some(dir.join(".git")),
+                    },
+                ));
+                break;
+            }
+            let bare_cfg = dir.join("config");
+            if bare_cfg.is_file() && dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+                candidates.push((
+                    bare_cfg,
+                    ConfigIncludeContext {
+                        branch: None,
+                        branch_error: None,
+                        git_dir: Some(dir.to_path_buf()),
+                    },
+                ));
+                break;
+            }
+            let Some(parent) = dir.parent() else {
+                break;
+            };
+            dir = parent;
+        }
+    }
+    candidates
+}
+
+fn candidate_git_layout_global_config_files() -> Vec<PathBuf> {
+    if let Some(override_global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        if override_global.is_empty() {
+            return Vec::new();
+        }
+        return vec![PathBuf::from(override_global)];
+    }
+    let mut files = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        files.push(home.join(".gitconfig"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        files.push(PathBuf::from(xdg).join("git").join("config"));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        files.push(
+            PathBuf::from(home)
+                .join(".config")
+                .join("git")
+                .join("config"),
+        );
+    }
+    files
+}
+
+/// Resolve `alias.<name>` with full Git compatibility precedence (`GIC-15`):
+///
+/// 1. CLI `-c` overrides (and `-c` includes)
+/// 2. Libra local repository DB (SQLite or Redb)
+/// 3. Read-only Git-layout repository `config` file (`<storage_root>/config` /
+///    `.git/config`, never mutating the Libra DB — `TC-1697` / `t0001#5`)
+/// 4. Libra global config DB
+/// 5. Read-only Git global config files (`~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`)
+/// 6. Libra system config DB
+pub async fn resolve_alias_value_with_git_fallback(alias_name: &str) -> Result<Option<String>> {
+    let key = format!("alias.{alias_name}");
+
+    // 1. CLI `-c` overrides (+ includes).
+    if let Some(entry) =
+        current_cli_config_override_last_expanded(LocalIdentityTarget::CurrentRepo, &key).await?
+    {
+        return Ok(Some(entry.value));
+    }
+
+    // 2. Libra local repository DB.
+    if let Some(entry) =
+        local_config_entry_for_target_case_insensitive(LocalIdentityTarget::CurrentRepo, &key)
+            .await?
+    {
+        return Ok(Some(
+            decrypt_strict_config_entry(
+                entry,
+                StrictConfigScope::Local(LocalIdentityTarget::CurrentRepo),
+            )
+            .await?,
+        ));
+    }
+
+    // 3. Read-only Git-layout repository `config` file fallback.
+    for (cfg_path, mut ctx) in candidate_git_layout_repo_config_files() {
+        if let Some(ref storage) = ctx.git_dir {
+            match read_branch_name_for_storage(storage).await {
+                Ok(branch) => ctx.branch = branch,
+                Err(err) => ctx.branch_error = Some(format!("{err:#}")),
+            }
+        }
+        if let Some(value) = lookup_alias_in_git_ini_file(&cfg_path, alias_name, &ctx)? {
+            return Ok(Some(value));
+        }
+    }
+
+    // 4. Libra global config DB.
+    if let Some(path) = global_config_path_for_read().await {
+        match read_config_entry_from_db_path_case_insensitive(
+            &path,
+            &key,
+            DatabaseRole::GlobalConfig,
+        )
+        .await
+        {
+            Ok(Some(entry)) => {
+                return Ok(Some(
+                    decrypt_strict_config_entry(entry, StrictConfigScope::Global).await?,
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => skip_global_scope_if_schema_future(&path, error).await?,
+        }
+    }
+
+    // 5. Read-only Git global INI fallback (`~/.gitconfig`, XDG git config).
+    let global_ctx = resolve_include_context(LocalIdentityTarget::CurrentRepo).await;
+    for cfg_path in candidate_git_layout_global_config_files() {
+        if let Ok(Some(value)) = lookup_alias_in_git_ini_file(&cfg_path, alias_name, &global_ctx) {
+            return Ok(Some(value));
+        }
+    }
+
+    // 6. Libra system config DB.
+    if let Some(path) = system_config_path()
+        && let Ok(Some(entry)) =
+            read_config_entry_from_db_path_case_insensitive(&path, &key, DatabaseRole::SystemConfig)
+                .await
+        && let Ok(value) = decrypt_strict_config_entry(entry, StrictConfigScope::System).await
+    {
+        return Ok(Some(value));
+    }
+
+    Ok(None)
+}
+
+/// Prepared Git-compatible `!<shell>` alias execution context (`GIC-15` / `DEFER-GII-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellAliasInvocation {
+    /// Alias body with the leading `'!'` stripped.
+    pub shell_body: String,
+    /// Non-bare worktree root to `chdir` into before executing the shell alias
+    /// (matching Git's `run_command` toplevel execution contract), or `None`
+    /// when outside a worktree or in a bare repository.
+    pub worktree_root: Option<PathBuf>,
+    /// Value for `GIT_PREFIX`: relative path from `worktree_root` to the
+    /// caller's original cwd with `/` separators and trailing `/` when
+    /// non-empty, or `""` at the worktree root / outside a worktree.
+    pub git_prefix: String,
+    /// Positional arguments forwarded to the shell alias (`"$@"`).
+    pub extra_args: Vec<std::ffi::OsString>,
+}
+
+/// Compute the Git-compatible execution context (`worktree_root` and
+/// `GIT_PREFIX`) for a `!`-prefixed shell alias (`GIC-15`).
+pub fn prepare_shell_alias_invocation(
+    raw_alias_value: &str,
+    extra_args: Vec<std::ffi::OsString>,
+) -> ShellAliasInvocation {
+    let shell_body = raw_alias_value
+        .strip_prefix('!')
+        .unwrap_or(raw_alias_value)
+        .to_string();
+    let cwd = std::env::current_dir().ok();
+    let worktree_root = if crate::utils::util::global_bare_context_active() {
+        None
+    } else {
+        crate::utils::util::try_working_dir().ok()
+    };
+    let git_prefix = match (worktree_root.as_deref(), cwd.as_deref()) {
+        (Some(root), Some(cur)) => compute_git_prefix(root, cur),
+        _ => String::new(),
+    };
+    ShellAliasInvocation {
+        shell_body,
+        worktree_root,
+        git_prefix,
+        extra_args,
+    }
+}
+
+/// Pure helper computing Git's `GIT_PREFIX` env var from `worktree_root` and `cwd`.
+pub fn compute_git_prefix(worktree_root: &Path, cwd: &Path) -> String {
+    let rel_owned: Option<PathBuf> = match cwd.strip_prefix(worktree_root) {
+        Ok(r) => Some(r.to_path_buf()),
+        Err(_) => std::fs::canonicalize(worktree_root)
+            .ok()
+            .zip(std::fs::canonicalize(cwd).ok())
+            .and_then(|(root, cur)| cur.strip_prefix(&root).ok().map(Path::to_path_buf)),
+    };
+    let Some(rel_path) = rel_owned else {
+        return String::new();
+    };
+    let normalized = normalize_slashes(&rel_path);
+    let trimmed = normalized.trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
+fn needs_windows_cmd_escaping(arg: &str) -> bool {
+    arg.is_empty()
+        || arg.chars().any(|ch| {
+            matches!(
+                ch,
+                ' ' | '\t'
+                    | '^'
+                    | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '"'
+                    | '%'
+                    | '!'
+                    | ';'
+                    | ','
+                    | '='
+            )
+        })
+}
+
+/// Escape a single forwarded argument for safe appending to a Windows
+/// `cmd.exe /C` command line.
+///
+/// Compiled unconditionally on all platforms so Windows command-injection
+/// defenses are continuously unit-tested on Linux/macOS CI as well as Windows.
+///
+/// Rules:
+/// 1. Rejects `\0`, `\r`, and `\n` with `Err` because `cmd.exe` cannot safely
+///    quote NUL bytes or command-terminating line breaks.
+/// 2. Empty arguments become `""`.
+/// 3. Non-empty arguments containing no `cmd.exe` metacharacters or whitespace
+///    pass through unchanged.
+/// 4. All other arguments are encoded as double-quoted chunks (`"..."`) so
+///    `cmd.exe` treats `& | < > ( ) ^ ; , =`, spaces, and tabs as literal text
+///    while MSVCRT `CommandLineToArgvW` preserves single-argument boundaries,
+///    breaking outside double quotes around characters that remain active
+///    inside `cmd.exe` quotes:
+///    - `"` -> `\^"` (escaped for both `cmd.exe` and MSVCRT without toggling
+///      `cmd.exe` quote state),
+///    - `%` -> `^%` (prevents `%VAR%` environment expansion, which `cmd.exe`
+///      still evaluates inside double quotes), and
+///    - `!` -> `^!` (prevents `!VAR!` delayed expansion).
+/// 5. Trailing backslashes immediately preceding any closing `"` are doubled
+///    per MSVCRT `CommandLineToArgvW` quoting rules.
+pub fn escape_windows_cmd_arg(arg: &str) -> Result<String> {
+    if arg.contains(['\0', '\r', '\n']) {
+        return Err(anyhow!(
+            "shell alias argument contains unsupported control character (NUL, CR, or LF)"
+        ));
+    }
+    if arg.is_empty() {
+        return Ok("\"\"".to_string());
+    }
+    if !needs_windows_cmd_escaping(arg) {
+        return Ok(arg.to_string());
+    }
+
+    let mut out = String::with_capacity(arg.len() + 4);
+    let mut chunk = String::new();
+
+    let flush_chunk = |out: &mut String, chunk: &mut String| {
+        if chunk.is_empty() {
+            return;
+        }
+        out.push('"');
+        out.push_str(chunk);
+        let trailing_bs = chunk.chars().rev().take_while(|&c| c == '\\').count();
+        for _ in 0..trailing_bs {
+            out.push('\\');
+        }
+        out.push('"');
+        chunk.clear();
+    };
+
+    for ch in arg.chars() {
+        match ch {
+            '"' => {
+                flush_chunk(&mut out, &mut chunk);
+                out.push_str("\\^\"");
+            }
+            '%' => {
+                flush_chunk(&mut out, &mut chunk);
+                out.push_str("^%");
+            }
+            '!' => {
+                flush_chunk(&mut out, &mut chunk);
+                out.push_str("^!");
+            }
+            other => chunk.push(other),
+        }
+    }
+    flush_chunk(&mut out, &mut chunk);
+
+    Ok(out)
+}
+
+/// Build the Windows `cmd.exe /C` command string for a shell alias by escaping
+/// every forwarded argument with [`escape_windows_cmd_arg`].
+///
+/// Compiled unconditionally on all platforms so Windows command-injection
+/// defenses are tested on every target.
+pub fn format_windows_shell_alias_command(
+    shell_body: &str,
+    extra_args: &[std::ffi::OsString],
+) -> Result<String> {
+    if shell_body.contains('\0') {
+        return Err(anyhow!("shell alias body contains NUL byte"));
+    }
+    let mut full = shell_body.to_string();
+    for raw in extra_args {
+        let Some(arg) = raw.to_str() else {
+            return Err(anyhow!(
+                "shell alias argument contains invalid UTF-8 and cannot be safely quoted for cmd.exe"
+            ));
+        };
+        let escaped = escape_windows_cmd_arg(arg)?;
+        full.push(' ');
+        full.push_str(&escaped);
+    }
+    Ok(full)
+}
+
+/// Build the `std::process::Command` for executing a [`ShellAliasInvocation`]
+/// using `/bin/sh -c '<body_without_bang> "$@"' _ <extra_args...>` on Unix
+/// (or `cmd /V:OFF /S /C` with [`format_windows_shell_alias_command`] on
+/// Windows), setting `GIT_PREFIX` and worktree cwd cleanly.
+pub fn build_shell_alias_command(inv: &ShellAliasInvocation) -> Result<std::process::Command> {
+    if inv.shell_body.contains('\0') {
+        return Err(anyhow!("shell alias body contains NUL byte"));
+    }
+    #[cfg(unix)]
+    let mut cmd = {
+        use std::os::unix::ffi::OsStrExt;
+        for arg in &inv.extra_args {
+            if arg.as_bytes().contains(&0) {
+                return Err(anyhow!(
+                    "shell alias argument contains unsupported NUL control character"
+                ));
+            }
+        }
+        let mut c = std::process::Command::new("/bin/sh");
+        if inv.extra_args.is_empty() {
+            c.arg("-c").arg(&inv.shell_body);
+        } else {
+            c.arg("-c")
+                .arg(format!("{} \"$@\"", inv.shell_body))
+                .arg("_")
+                .args(&inv.extra_args);
+        }
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let full = format_windows_shell_alias_command(&inv.shell_body, &inv.extra_args)?;
+        let mut c = std::process::Command::new("cmd");
+        // `/V:OFF` disables delayed `!VAR!` expansion; `/S` deterministically
+        // strips only the single outer quote pair around `full` so `cmd.exe`
+        // parses `full` without MSVCRT `\"` mangling.
+        c.arg("/V:OFF")
+            .arg("/S")
+            .arg("/C")
+            .raw_arg(format!("\"{full}\""));
+        c
+    };
+    if let Some(root) = &inv.worktree_root {
+        cmd.current_dir(root);
+    }
+    cmd.env("GIT_PREFIX", &inv.git_prefix);
+    Ok(cmd)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -8596,8 +10416,6 @@ mod tests {
             "Core.ObjectFormat",
             "upgrade.mode",
             "UPGRADE.channel",
-            "include.path",
-            "includeIf.onbranch:main.path",
             "user.secret",
             "user.secretkey",
             "user.token",
@@ -10477,7 +12295,6 @@ mod valueless_config_tests {
             "vault.env.foo",
             "core.objectformat",
             "upgrade.mode",
-            "include.path",
             "user.password",
         ] {
             assert!(
@@ -10615,5 +12432,566 @@ mod gpg_internal_key_tests {
         ] {
             assert!(!is_vault_internal_key(key), "{key} must stay readable");
         }
+    }
+}
+
+#[cfg(test)]
+mod include_and_alias_gic_tests {
+    use std::fs;
+
+    use super::{
+        CliConfigOverrides, ConfigIncludeContext, LocalIdentityTarget, MAX_CONFIG_INCLUDE_DEPTH,
+        build_shell_alias_command, compute_git_prefix, current_cli_config_entries_expanded,
+        escape_windows_cmd_arg, expand_cli_config_overrides_with_includes,
+        format_windows_shell_alias_command, parse_git_ini_text_strict,
+        prepare_shell_alias_invocation, read_branch_name_for_storage,
+        resolve_alias_value_with_git_fallback, with_cli_config_overrides,
+    };
+
+    #[test]
+    fn parse_git_ini_supports_inline_section_and_reports_bad_line() {
+        let parsed = parse_git_ini_text_strict(
+            "[alias] aliasedinit = init\n[user]\n\tname = \"Ada \\\"Lovelace\\\"\"\n",
+            std::path::Path::new("/tmp/test.ini"),
+        )
+        .expect("inline section must parse");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].raw_key, "alias.aliasedinit");
+        assert_eq!(parsed[0].value, "init");
+        assert_eq!(parsed[1].raw_key, "user.name");
+        assert_eq!(parsed[1].value, "Ada \"Lovelace\"");
+
+        let err = parse_git_ini_text_strict(
+            "this is not valid config\n",
+            std::path::Path::new("/tmp/bad.ini"),
+        )
+        .expect_err("malformed line 1 must fail");
+        assert_eq!(
+            err.to_string(),
+            "fatal: bad config line 1 in file /tmp/bad.ini"
+        );
+    }
+
+    #[test]
+    fn include_path_and_include_if_onbranch_and_gitdir_evaluate_inline() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let inc1 = tmp.path().join("inc1.ini");
+        let inc2 = tmp.path().join("inc2.ini");
+        let inc3 = tmp.path().join("inc3.ini");
+        fs::write(&inc1, "[demo]\n\ta = from-inc1\n\tshared = first\n").expect("write inc1");
+        fs::write(&inc2, "[demo]\n\tb = on-feature\n\tshared = second\n").expect("write inc2");
+        fs::write(&inc3, "[demo]\n\tc = gitdir-match\n").expect("write inc3");
+
+        let repo_gitdir = tmp.path().join("work").join(".libra");
+        fs::create_dir_all(&repo_gitdir).expect("mkdir gitdir");
+
+        let overrides = CliConfigOverrides::parse_all(&[
+            format!("include.path={}", inc1.display()),
+            format!("includeIf.onbranch:feat/**.path={}", inc2.display()),
+            format!(
+                "includeIf.onbranch:other.path={}",
+                tmp.path().join("bad.ini").display()
+            ),
+            format!(
+                "includeIf.gitdir:{}/.path={}",
+                tmp.path().join("work").display(),
+                inc3.display()
+            ),
+        ])
+        .expect("parse overrides");
+        fs::write(tmp.path().join("bad.ini"), "BROKEN LINE\n").expect("write bad");
+
+        let ctx = ConfigIncludeContext {
+            branch: Some("feat/sub/topic".to_string()),
+            branch_error: None,
+            git_dir: Some(repo_gitdir.clone()),
+        };
+        let expanded =
+            expand_cli_config_overrides_with_includes(&overrides, &ctx).expect("expand includes");
+        let last = |k: &str| {
+            expanded
+                .iter()
+                .rev()
+                .find(|e| e.identity.matches_key(k))
+                .map(|e| e.value.as_str())
+        };
+        assert_eq!(last("demo.a"), Some("from-inc1"));
+        assert_eq!(last("demo.b"), Some("on-feature"));
+        assert_eq!(last("demo.shared"), Some("second"));
+        assert_eq!(last("demo.c"), Some("gitdir-match"));
+
+        // Switching branch to `other` activates `bad.ini` and fails closed with exact Git line error.
+        let other_ctx = ConfigIncludeContext {
+            branch: Some("other".to_string()),
+            branch_error: None,
+            git_dir: Some(repo_gitdir),
+        };
+        let err = expand_cli_config_overrides_with_includes(&overrides, &other_ctx)
+            .expect_err("matching branch must fail on bad config line");
+        assert!(
+            err.to_string().contains("fatal: bad config line 1 in file"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn include_enforces_depth_limit_cycle_detection_and_missing_vs_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Cycle detection
+        let a = tmp.path().join("a.ini");
+        let b = tmp.path().join("b.ini");
+        fs::write(&a, format!("[include]\n\tpath = {}\n", b.display())).expect("write a");
+        fs::write(&b, format!("[include]\n\tpath = {}\n", a.display())).expect("write b");
+        let ov_cycle = CliConfigOverrides::parse_all(&[format!("include.path={}", a.display())])
+            .expect("parse cycle");
+        let err =
+            expand_cli_config_overrides_with_includes(&ov_cycle, &ConfigIncludeContext::default())
+                .expect_err("cycle must fail");
+        assert!(
+            err.to_string().contains("exceeded maximum include depth"),
+            "unexpected cycle error: {err}"
+        );
+
+        // 2. Depth limit > MAX_CONFIG_INCLUDE_DEPTH (10)
+        for i in 0..=(MAX_CONFIG_INCLUDE_DEPTH + 1) {
+            let cur = tmp.path().join(format!("d{i}.ini"));
+            let next = tmp.path().join(format!("d{}.ini", i + 1));
+            fs::write(&cur, format!("[include]\n\tpath = {}\n", next.display())).expect("write d");
+        }
+        let ov_depth = CliConfigOverrides::parse_all(&[format!(
+            "include.path={}",
+            tmp.path().join("d0.ini").display()
+        )])
+        .expect("parse depth");
+        let err =
+            expand_cli_config_overrides_with_includes(&ov_depth, &ConfigIncludeContext::default())
+                .expect_err("excessive depth must fail");
+        assert!(
+            err.to_string().contains("exceeded maximum include depth"),
+            "unexpected depth error: {err}"
+        );
+
+        // 3. Missing regular file is silently ignored (Git parity)
+        let missing = tmp.path().join("does-not-exist.ini");
+        let ov_missing =
+            CliConfigOverrides::parse_all(&[format!("include.path={}", missing.display())])
+                .expect("parse missing");
+        expand_cli_config_overrides_with_includes(&ov_missing, &ConfigIncludeContext::default())
+            .expect("missing include target must be ignored");
+
+        // 4. Directory target fails closed
+        let dir_target = tmp.path().join("subdir");
+        fs::create_dir(&dir_target).expect("mkdir");
+        let ov_dir =
+            CliConfigOverrides::parse_all(&[format!("include.path={}", dir_target.display())])
+                .expect("parse dir");
+        assert!(
+            expand_cli_config_overrides_with_includes(&ov_dir, &ConfigIncludeContext::default())
+                .is_err(),
+            "directory include target must fail closed"
+        );
+
+        // 5. Both dangling AND valid symlinks + FIFOs fail closed (Unix)
+        #[cfg(unix)]
+        {
+            use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+            let dangling = tmp.path().join("dangling.ini");
+            std::os::unix::fs::symlink(tmp.path().join("nonexistent-target"), &dangling)
+                .expect("dangling symlink");
+            let ov_sym =
+                CliConfigOverrides::parse_all(&[format!("include.path={}", dangling.display())])
+                    .expect("parse dangling symlink");
+            let err = expand_cli_config_overrides_with_includes(
+                &ov_sym,
+                &ConfigIncludeContext::default(),
+            )
+            .expect_err("dangling symlink include target must fail closed");
+            assert!(
+                err.to_string().contains("refusing symlink config include"),
+                "unexpected dangling symlink error: {err}"
+            );
+
+            let valid_target = tmp.path().join("real-secret.ini");
+            fs::write(&valid_target, "[demo]\n\tleaked = should-not-load\n")
+                .expect("write real target");
+            let valid_link = tmp.path().join("valid-link.ini");
+            std::os::unix::fs::symlink(&valid_target, &valid_link).expect("valid symlink");
+            let ov_valid_sym =
+                CliConfigOverrides::parse_all(&[format!("include.path={}", valid_link.display())])
+                    .expect("parse valid symlink");
+            let err = expand_cli_config_overrides_with_includes(
+                &ov_valid_sym,
+                &ConfigIncludeContext::default(),
+            )
+            .expect_err("valid symlink include target must fail closed");
+            assert!(
+                err.to_string().contains("refusing symlink config include"),
+                "unexpected valid symlink error: {err}"
+            );
+
+            let fifo_path = tmp.path().join("include.fifo");
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("cstring fifo");
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let ov_fifo =
+                CliConfigOverrides::parse_all(&[format!("include.path={}", fifo_path.display())])
+                    .expect("parse fifo");
+            assert!(
+                expand_cli_config_overrides_with_includes(
+                    &ov_fifo,
+                    &ConfigIncludeContext::default()
+                )
+                .is_err(),
+                "FIFO include target must fail closed without blocking"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_alias_prefix_and_command_helpers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let nested = root.join("sub").join("dir");
+        fs::create_dir_all(&nested).expect("mkdir");
+
+        assert_eq!(compute_git_prefix(root, root), "");
+        assert_eq!(compute_git_prefix(root, &nested), "sub/dir/");
+
+        let inv = prepare_shell_alias_invocation(
+            "!f() { printf '%s|%s' \"$1\" \"$2\"; }; f",
+            vec!["alpha".into(), "beta".into()],
+        );
+        assert_eq!(inv.shell_body, "f() { printf '%s|%s' \"$1\" \"$2\"; }; f");
+        let mut cmd = build_shell_alias_command(&inv).expect("build shell alias command");
+        let out = cmd.output().expect("run shell alias command");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "alpha|beta");
+
+        let echo_inv = prepare_shell_alias_invocation("!echo hi", vec!["foo".into(), "bar".into()]);
+        let mut echo_cmd = build_shell_alias_command(&echo_inv).expect("build echo shell alias");
+        let echo_out = echo_cmd.output().expect("run echo shell alias");
+        assert!(echo_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&echo_out.stdout), "hi foo bar\n");
+
+        // NUL bytes in forwarded args must be rejected on every platform.
+        let nul_inv = prepare_shell_alias_invocation("!echo", vec!["bad\0arg".into()]);
+        assert!(
+            build_shell_alias_command(&nul_inv).is_err(),
+            "NUL byte in forwarded shell alias arg must fail"
+        );
+    }
+
+    #[test]
+    fn windows_shell_alias_escaping_blocks_metacharacters_env_expansion_and_controls() {
+        assert_eq!(escape_windows_cmd_arg("").expect("empty"), "\"\"");
+        assert_eq!(escape_windows_cmd_arg("plain").expect("plain"), "plain");
+
+        // Command-injection metacharacters must never remain unquoted outside `"..."`.
+        let cmd_amp =
+            format_windows_shell_alias_command("echo", &["& echo PWNED".into()]).expect("escape &");
+        assert_eq!(cmd_amp, "echo \"& echo PWNED\"");
+
+        let cmd_and =
+            format_windows_shell_alias_command("echo", &["&& calc".into()]).expect("escape &&");
+        assert_eq!(cmd_and, "echo \"&& calc\"");
+
+        let cmd_pipe =
+            format_windows_shell_alias_command("echo", &["| whoami".into()]).expect("escape |");
+        assert_eq!(cmd_pipe, "echo \"| whoami\"");
+
+        let cmd_redir =
+            format_windows_shell_alias_command("echo", &["> evil.txt".into()]).expect("escape >");
+        assert_eq!(cmd_redir, "echo \"> evil.txt\"");
+
+        let cmd_parens = format_windows_shell_alias_command("echo", &["(a;b,c=d^e\tf)".into()])
+            .expect("escape grouping/delims");
+        assert_eq!(cmd_parens, "echo \"(a;b,c=d^e\tf)\"");
+
+        // Environment variable expansion (`%SECRET%`) and delayed expansion (`!SECRET!`)
+        // must break out of double quotes and caret-escape `%` / `!` so cmd.exe cannot expand them.
+        let cmd_pct =
+            format_windows_shell_alias_command("echo", &["%SECRET%".into()]).expect("escape %");
+        assert_eq!(cmd_pct, "echo ^%\"SECRET\"^%");
+        assert!(
+            !cmd_pct.contains("%SECRET%"),
+            "raw %SECRET% expansion token must never remain: {cmd_pct}"
+        );
+
+        let cmd_bang =
+            format_windows_shell_alias_command("echo", &["!SECRET!".into()]).expect("escape !");
+        assert_eq!(cmd_bang, "echo ^!\"SECRET\"^!");
+        assert!(
+            !cmd_bang.contains("!SECRET!"),
+            "raw !SECRET! delayed expansion token must never remain: {cmd_bang}"
+        );
+
+        // Embedded double quotes must not allow breaking out of quotes to expose `&`.
+        let cmd_quoted = format_windows_shell_alias_command("echo", &["\"quoted & bad\"".into()])
+            .expect("escape embedded quotes");
+        assert_eq!(cmd_quoted, "echo \\^\"\"quoted & bad\"\\^\"");
+
+        // Trailing backslashes before a closing quote must be doubled for MSVCRT.
+        assert_eq!(
+            escape_windows_cmd_arg("a\\\"b").expect("escape backslash+quote"),
+            "\"a\\\\\"\\^\"\"b\""
+        );
+        assert_eq!(
+            escape_windows_cmd_arg("dir with space\\").expect("escape trailing backslash"),
+            "\"dir with space\\\\\""
+        );
+
+        // Control characters (`\n`, `\r`, `\0`) must be rejected fail-closed.
+        for bad in ["line1\nline2", "line1\rline2", "has\0nul"] {
+            assert!(
+                format_windows_shell_alias_command("echo", &[bad.into()]).is_err(),
+                "control character in {bad:?} must be rejected"
+            );
+        }
+        assert!(
+            format_windows_shell_alias_command("echo\0bad", &[]).is_err(),
+            "NUL byte in shell_body must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn include_if_onbranch_propagates_storage_errors_and_handles_detached_and_outside_repo() {
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let inc_file = tmp.path().join("branch.ini");
+        fs::write(&inc_file, "[demo]\n\tonbranch = loaded\n").expect("write branch.ini");
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(&[format!(
+                "includeIf.onbranch:*.path={}",
+                inc_file.display()
+            )])
+            .expect("parse overrides"),
+        );
+
+        // 1. Outside any repository (`LocalIdentityTarget::None`) cleanly evaluates to false.
+        with_cli_config_overrides(Arc::clone(&overrides), async {
+            let expanded = current_cli_config_entries_expanded(LocalIdentityTarget::None)
+                .await
+                .expect("outside repo must evaluate onbranch to false without error");
+            assert!(
+                !expanded
+                    .iter()
+                    .any(|e| e.identity.matches_key("demo.onbranch")),
+                "outside repo must not load onbranch include"
+            );
+        })
+        .await;
+
+        // 2. Corrupt SQLite repository database (`libra.db`) must fail closed on `onbranch:*`.
+        let corrupt_sqlite_storage = tmp.path().join("corrupt-sqlite").join(".libra");
+        fs::create_dir_all(&corrupt_sqlite_storage).expect("mkdir corrupt sqlite");
+        let corrupt_db = corrupt_sqlite_storage.join("libra.db");
+        fs::write(&corrupt_db, b"this is not a valid sqlite database").expect("write corrupt db");
+        assert!(
+            read_branch_name_for_storage(&corrupt_sqlite_storage)
+                .await
+                .is_err(),
+            "corrupt SQLite DB must return Err from read_branch_name_for_storage"
+        );
+        with_cli_config_overrides(Arc::clone(&overrides), async {
+            let err =
+                current_cli_config_entries_expanded(LocalIdentityTarget::ExplicitDb(&corrupt_db))
+                    .await
+                    .expect_err("corrupt SQLite DB must fail closed for includeIf.onbranch");
+            assert!(
+                err.to_string().contains("includeIf.onbranch:*"),
+                "unexpected corrupt SQLite onbranch error: {err}"
+            );
+        })
+        .await;
+
+        // 3. Corrupt `storage-format.json` manifest fails closed on both SQLite and Redb builds.
+        let corrupt_manifest_storage = tmp.path().join("corrupt-manifest").join(".libra");
+        fs::create_dir_all(&corrupt_manifest_storage).expect("mkdir corrupt manifest");
+        fs::write(
+            corrupt_manifest_storage.join("storage-format.json"),
+            b"{invalid json",
+        )
+        .expect("write corrupt manifest");
+        assert!(
+            read_branch_name_for_storage(&corrupt_manifest_storage)
+                .await
+                .is_err(),
+            "corrupt storage-format.json must return Err"
+        );
+        let manifest_db_probe = corrupt_manifest_storage.join("libra.db");
+        with_cli_config_overrides(Arc::clone(&overrides), async {
+            assert!(
+                current_cli_config_entries_expanded(LocalIdentityTarget::ExplicitDb(
+                    &manifest_db_probe
+                ))
+                .await
+                .is_err(),
+                "corrupt storage-format.json must fail closed for includeIf.onbranch"
+            );
+        })
+        .await;
+
+        // 4. Corrupt Redb git database fails closed on Redb builds.
+        #[cfg(feature = "storage-redb")]
+        {
+            let corrupt_redb_storage = tmp.path().join("corrupt-redb").join(".libra");
+            fs::create_dir_all(corrupt_redb_storage.join("redb")).expect("mkdir redb");
+            let manifest = crate::storage::manifest::StorageFormatManifest::new_redb_finalized(1)
+                .expect("build redb manifest");
+            fs::write(
+                corrupt_redb_storage.join("storage-format.json"),
+                serde_json::to_vec(&manifest).expect("serialize manifest"),
+            )
+            .expect("write manifest");
+            fs::write(
+                corrupt_redb_storage
+                    .join("redb")
+                    .join("git.gen-00000001.redb"),
+                b"corrupt redb bytes",
+            )
+            .expect("write corrupt redb");
+            assert!(
+                read_branch_name_for_storage(&corrupt_redb_storage)
+                    .await
+                    .is_err(),
+                "corrupt Redb git store must return Err"
+            );
+            let redb_db_probe = corrupt_redb_storage.join("libra.db");
+            with_cli_config_overrides(Arc::clone(&overrides), async {
+                assert!(
+                    current_cli_config_entries_expanded(LocalIdentityTarget::ExplicitDb(
+                        &redb_db_probe
+                    ))
+                    .await
+                    .is_err(),
+                    "corrupt Redb store must fail closed for includeIf.onbranch"
+                );
+            })
+            .await;
+        }
+
+        // 5. Detached HEAD in a valid repository cleanly resolves to `Ok(None)` (not an error).
+        #[cfg(feature = "storage-sqlite")]
+        {
+            use crate::internal::db::create_database;
+
+            let detached_storage = tmp.path().join("detached-sqlite").join(".libra");
+            fs::create_dir_all(&detached_storage).expect("mkdir detached");
+            let detached_db_path = detached_storage.join("libra.db");
+            let db = create_database(detached_db_path.to_str().expect("utf8"))
+                .await
+                .expect("create detached sqlite db");
+            let detached_oid =
+                git_internal::hash::ObjectHash::from_bytes(&[0x11; 20]).expect("sha1 oid");
+            crate::internal::head::Head::update_with_conn(
+                &db,
+                crate::internal::head::Head::Detached(detached_oid),
+                None,
+            )
+            .await;
+            db.close().await.expect("close db");
+
+            assert_eq!(
+                read_branch_name_for_storage(&detached_storage)
+                    .await
+                    .expect("detached HEAD must not error"),
+                None
+            );
+            with_cli_config_overrides(Arc::clone(&overrides), async {
+                let expanded = current_cli_config_entries_expanded(
+                    LocalIdentityTarget::ExplicitDb(&detached_db_path),
+                )
+                .await
+                .expect("detached HEAD must evaluate onbranch to false");
+                assert!(
+                    !expanded
+                        .iter()
+                        .any(|e| e.identity.matches_key("demo.onbranch")),
+                    "detached HEAD must not match onbranch:*"
+                );
+            })
+            .await;
+        }
+
+        // 6. Detached HEAD in a valid Redb repository cleanly resolves to `Ok(None)`.
+        #[cfg(feature = "storage-redb")]
+        {
+            let detached_redb_storage = tmp.path().join("detached-redb").join(".libra");
+            fs::create_dir_all(detached_redb_storage.join("redb")).expect("mkdir redb");
+            let manifest = crate::storage::manifest::StorageFormatManifest::new_redb_finalized(1)
+                .expect("build redb manifest");
+            fs::write(
+                detached_redb_storage.join("storage-format.json"),
+                serde_json::to_vec(&manifest).expect("serialize manifest"),
+            )
+            .expect("write manifest");
+            let redb_git_path = detached_redb_storage
+                .join("redb")
+                .join("git.gen-00000001.redb");
+            let store = crate::storage::RedbGitStore::create(&redb_git_path)
+                .expect("create redb git store");
+            let detached_oid =
+                git_internal::hash::ObjectHash::from_bytes(&[0x22; 20]).expect("sha1 oid");
+            crate::internal::head::Head::update_result_with_store(
+                &store,
+                crate::internal::head::Head::Detached(detached_oid),
+                None,
+            )
+            .await
+            .expect("write detached redb HEAD");
+            drop(store);
+
+            assert_eq!(
+                read_branch_name_for_storage(&detached_redb_storage)
+                    .await
+                    .expect("detached Redb HEAD must not error"),
+                None
+            );
+            let redb_probe = detached_redb_storage.join("libra.db");
+            with_cli_config_overrides(Arc::clone(&overrides), async {
+                let expanded = current_cli_config_entries_expanded(
+                    LocalIdentityTarget::ExplicitDb(&redb_probe),
+                )
+                .await
+                .expect("detached Redb HEAD must evaluate onbranch to false");
+                assert!(
+                    !expanded
+                        .iter()
+                        .any(|e| e.identity.matches_key("demo.onbranch")),
+                    "detached Redb HEAD must not match onbranch:*"
+                );
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn git_layout_alias_fallback_reads_bare_repo_inline_ini() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Bare Git-layout repo with inline `[alias] aliasedinit = init` (TC-1697 / t0001#5).
+        fs::write(tmp.path().join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        fs::create_dir(tmp.path().join("objects")).expect("objects");
+        fs::create_dir(tmp.path().join("refs")).expect("refs");
+        fs::write(tmp.path().join("config"), "[alias] aliasedinit = init\n").expect("config");
+
+        let sub = tmp.path().join("p");
+        fs::create_dir(&sub).expect("mkdir p");
+        let _cwd = crate::utils::test::ChangeDirGuard::new(&sub);
+        let fake_global = tmp.path().join("no_global.db");
+        let fake_system = tmp.path().join("no_system.db");
+        let _g = crate::utils::test::ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", &fake_global);
+        let _s = crate::utils::test::ScopedEnvVar::set("LIBRA_CONFIG_SYSTEM_DB", &fake_system);
+        let _gc = crate::utils::test::ScopedEnvVar::set(
+            "GIT_CONFIG_GLOBAL",
+            tmp.path().join("none.gitconfig"),
+        );
+
+        let resolved = resolve_alias_value_with_git_fallback("aliasedinit")
+            .await
+            .expect("resolve alias");
+        assert_eq!(resolved.as_deref(), Some("init"));
     }
 }

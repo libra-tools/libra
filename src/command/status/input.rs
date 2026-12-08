@@ -194,6 +194,11 @@ pub struct StatusArgs {
     #[clap(skip = true)]
     pub relative_paths: bool,
 
+    /// Resolved `status.displayCommentPrefix` (config-only, `GIC-02` / `TC-2812..2813`):
+    /// when `true`, human-status lines are prefixed with `#` (Git's commentChar).
+    #[clap(skip = true)]
+    pub display_comment_prefix: bool,
+
     /// Resolved rename-detection default from `status.renames` (falling back
     /// to `diff.renames`), config-only. `None` = unset (feature default 50%
     /// applies); `Some(false)` = disabled; `Some(true)` = enabled at 50%.
@@ -953,6 +958,9 @@ pub(super) async fn apply_status_config_defaults(
     // non-ASCII bytes in human-short/non-`-z` porcelain paths). Invalid
     // values fail closed before any output.
     let quote_path = read_bool("core.quotePath").await?.unwrap_or(true);
+    let display_comment_prefix = read_bool("status.displayCommentPrefix")
+        .await?
+        .unwrap_or(false);
 
     if args.untracked_files.is_none() {
         args.untracked_files = untracked;
@@ -976,6 +984,7 @@ pub(super) async fn apply_status_config_defaults(
         args.porcelain = Some(PorcelainVersion::V1);
     }
     args.relative_paths = relative_paths.unwrap_or(true);
+    args.display_comment_prefix = display_comment_prefix;
     args.renames_config = renames_config;
     let rename_threshold = resolve_status_threshold(args, None)?;
     Ok(StatusConfigExtras {

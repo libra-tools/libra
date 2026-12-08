@@ -602,3 +602,8 @@ Version 1 also validates `extensions.objectformat` against `core.objectformat` (
 - **`--ref-format` & `GIT_DEFAULT_REF_FORMAT` (`GIC-01` / `#550`)**: `--ref-format` honors `GIT_DEFAULT_REF_FORMAT`, accepts an empty `--ref-format=` value to reset back to the default strategy, aligns SQLite/Redb diagnostic wording, and pairs with `DEFER-IN-01` snapshot `beneath` path hardening.
 - **`--separate-git-dir` pointer layout (`CFP-07` / `#740`)**: non-bare `init --separate-git-dir <PATH>` creates repository metadata at `<PATH>`, writes a `gitdir:` pointer file at `<worktree>/.libra`, and persists `core.worktree` (`--bare --separate-git-dir` remains refused); full read and write commands now operate on pointer layouts (`pointer_layout_permits` removed).
 - **`--ref-storage-format` (`CFP-13` / `#750`)**: accepts `files`, `reftable`, `sqlite`, or `redb` (and `GIT_DEFAULT_REF_STORAGE_FORMAT` / `GIT_REF_STORAGE_FORMAT`), persisting `extensions.refstorage` and `core.repositoryformatversion=1` for Git compatibility formats (`files`/`reftable`) with fail-closed re-initialization mismatch checks.
+
+## Wave AH Notes (`GIC-02`, `GIC-14`)
+
+- **Conditional include preflight on re-init (`GIC-02` / `#557`)**: evaluates bounded `-c include.path` and `-c includeIf.{onbranch,gitdir,gitdir/i}` on re-initialization, failing closed with `fatal: bad config line <N> in file <path>` before any repo mutation on malformed included files (`TC-1703`).
+- **Global `--bare` inheritance & immutability (`GIC-14` / `#944`)**: `libra --bare init <dir>` creates an identical bare repository to `libra init --bare <dir>`, and running `libra --bare <cmd>` against an existing non-bare repository never mutates `core.bare` in `config_kv`.

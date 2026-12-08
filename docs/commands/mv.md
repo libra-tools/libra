@@ -24,7 +24,7 @@ After all filesystem moves succeed, the index is updated atomically: old entries
 | Dry run | `-n` | `--dry-run` | Show what would be moved without actually performing any moves. |
 | Force | `-f` | `--force` | Overwrite an existing destination file instead of reporting an error. Only works for regular files and symlinks; directories cannot be overwritten. |
 | Skip errors | `-k` | `--skip-errors` | Skip invalid source candidates and move the remaining valid candidates. |
-| Sparse | | `--sparse` | Accept Git's sparse-checkout flag as a no-op because Libra does not maintain sparse-checkout state. |
+| Sparse | | `--sparse` | Allow moving files or directories outside the active sparse-checkout cone (`skip-worktree` entries); without `--sparse`, out-of-cone moves fail closed matching Git (`CSR2-01` / `t7002`). |
 
 ### Option Details
 
@@ -69,7 +69,7 @@ If every source is skipped, the command exits successfully without changing the 
 
 **`--sparse`**
 
-Accepted for Git CLI compatibility. Libra has no sparse-checkout cone state, so the flag does not change move planning, filesystem writes, index updates, or structured output.
+Allow moving tracked files or directories that lie outside the active `.libra/info/sparse-checkout` cone (`skip-worktree` entries). Without `--sparse`, moving an out-of-cone path fails with Git-aligned sparse-checkout advice (`CSR2-01` / `#551`).
 
 ## Case-only renames (lore.md 1.14)
 
@@ -106,7 +106,7 @@ libra mv -f src/draft.rs src/final.rs
 # Skip invalid sources
 libra mv -k missing.rs tracked.rs src/
 
-# Accept Git sparse flag as a no-op
+# Allow moving an out-of-cone sparse-checkout entry
 libra mv --sparse old.rs new.rs
 
 # Verbose output
@@ -147,7 +147,7 @@ warnings and errors on stderr.
 - dry-run output reports the planned move pairs without changing the filesystem or index
 - `moves` / `index_updates` list only the source candidates that are actually planned or moved
 - `-k` / `--skip-errors` adds a `skipped` array — one `{ "source", "reason" }` entry per source it dropped (e.g. a missing or untracked source). The field is omitted when nothing was skipped. Human mode stays silent on skips (matching Git's `mv -k`); the detail is JSON-only.
-- `--sparse` is a no-op and does not add a `sparse` field
+- `--sparse` permits moving out-of-cone `skip-worktree` paths (without changing the top-level JSON schema)
 
 Example:
 
@@ -241,9 +241,9 @@ Libra follows the same convention as Git's `mv` and the Unix `mv` command: the l
 
 The trade-off is that the command requires at least two arguments and the semantics change depending on whether the destination is an existing directory. This is the same trade-off that Unix `mv` and Git `mv` make, and decades of usage have shown it to be intuitive in practice.
 
-### Why is `--sparse` a no-op?
+### How does `--sparse` work?
 
-Git's `mv` supports `--sparse` to allow moving files outside the sparse-checkout cone. Libra does not yet implement sparse checkout state, so there is no cone membership to relax. The flag is accepted to keep Git-compatible scripts working, but it intentionally leaves normal repository-boundary validation unchanged.
+Git's `mv` supports `--sparse` to allow moving files or directories outside the sparse-checkout cone. Since Wave AH (`CSR2-01` / `#551`), Libra enforces `.libra/info/sparse-checkout` out-of-cone `skip-worktree` protection by default and allows out-of-cone file and directory moves when `--sparse` is passed (covering `t7002-mv-sparse-checkout.sh`).
 
 ### Why validate tracked status?
 
@@ -255,7 +255,7 @@ Moving a file that is in a conflicted state (stages 1-3 in the index) would lose
 
 ### How does this compare to Git and jj?
 
-Git's `mv` command is similar in design: it moves files in the working tree and updates the index. Libra supports the common Git flags, including `-k` / `--skip-errors`; `--sparse` is accepted as a no-op until Libra gains sparse-checkout state.
+Git's `mv` command is similar in design: it moves files in the working tree and updates the index. Libra supports the common Git flags, including `-k` / `--skip-errors` and real `--sparse` out-of-cone move enforcement (`CSR2-01`).
 
 jj does not have a `mv` command. Because jj uses automatic snapshotting of the working tree, file moves are detected automatically by the working-copy scanner. Users simply move files with the system `mv` command and jj records the change on the next snapshot. This works well for simple renames but cannot reliably detect moves (as opposed to delete-then-create) for large refactors.
 
@@ -272,7 +272,7 @@ Libra provides an explicit `mv` command (like Git) because its index-based model
 | Force overwrite | `-f` / `--force` | `-f` / `--force` | N/A |
 | Structured JSON output | `--json` / `--machine` | N/A | N/A |
 | Skip errors | `-k` / `--skip-errors` | `-k` | N/A |
-| Sparse checkout | `--sparse` accepted as no-op | `--sparse` | N/A |
+| Sparse checkout | `--sparse` (enforces sparse-checkout rules) | `--sparse` | N/A |
 
 Note: jj does not have a dedicated mv command. File renames are detected automatically by the working-copy snapshot mechanism.
 
@@ -299,3 +299,7 @@ mv renames a directory to a new nonexistent path.
 Partial-clone directory-rename merge end-to-end verification (`t6421#1` / `TC-0733`, #755 AC3) is verified in Wave AG (`GAW-08` / `#755`, closing `DEFER-WC-02`): `trace2::start_promisor_fetch` emits `GIT_TRACE2_PERF` and `GIT_TRACE2_EVENT` records during minimal partial-clone merge prefetch, and Unicode directory-rename patches (`t4120#9` / `TC-3106`) round-trip through `libra apply --stat -p3`.
 
 Moving to a path whose parent traverses a symbolic link is refused with `LBR-CLI-003` and `destination is beyond a symbolic link`, leaving the index unchanged (also under `-f`).
+
+## Wave AH Notes (`CSR2-01`)
+
+- **Real sparse-checkout enforcement (`#551`)**: upgrades `--sparse` from a no-op to full Git sparse-checkout semantics—refusing moves involving out-of-cone `skip-worktree` entries by default and permitting out-of-cone file/directory moves when `--sparse` is given (`t7002` / `TC-2040..TC-2057`).

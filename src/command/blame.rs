@@ -862,14 +862,26 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
     let show_root = args.root || blame_config_bool("blame.showRoot").await;
 
     if args.incremental && !args.porcelain && !args.line_porcelain {
-        render_blame_incremental(&result, show_root)?;
+        let quote_path = crate::command::diff::options::configured_core_quote_path()
+            .await
+            .map_err(CliError::from)?;
+        render_blame_incremental(&result, show_root, quote_path)?;
         if args.show_stats {
             print!("{}", format_blame_stats(result.stats));
         }
         return Ok(());
     }
     if args.porcelain || args.line_porcelain {
-        render_blame_porcelain(&result, &result.file, args.line_porcelain, show_root)?;
+        let quote_path = crate::command::diff::options::configured_core_quote_path()
+            .await
+            .map_err(CliError::from)?;
+        render_blame_porcelain(
+            &result,
+            &result.file,
+            args.line_porcelain,
+            show_root,
+            quote_path,
+        )?;
         if args.show_stats {
             print!("{}", format_blame_stats(result.stats));
         }
@@ -1421,7 +1433,8 @@ impl BlameObjectStore for RepoObjectStore {
     }
 
     fn load_commit(&self, id: &ObjectHash) -> Result<Commit, BlameError> {
-        load_object::<Commit>(id).map_err(|e| BlameError::ObjectLoad {
+        crate::command::ensure_lazy_fetch_port_registered();
+        libra_core::utils::i18n::load_commit_decoded(id).map_err(|e| BlameError::ObjectLoad {
             kind: "commit",
             object_id: id.to_string(),
             detail: e.to_string(),
@@ -7012,8 +7025,11 @@ fn render_blame_porcelain_with_store(
     result: &BlameOutput,
     line_porcelain: bool,
     show_root: bool,
+    quote_path: bool,
 ) -> CliResult<String> {
     use std::collections::HashMap;
+
+    use crate::command::diff::render::quote_c_style_path;
 
     let lines = &result.lines;
     // Record group size on the first line of each contiguous run (same OID,
@@ -7057,9 +7073,15 @@ fn render_blame_porcelain_with_store(
                 };
                 buf.push_str(&format!("summary {summary_text}\n"));
                 if let Some((prev_oid, prev_file)) = &result.uncommitted_previous {
-                    buf.push_str(&format!("previous {prev_oid} {prev_file}\n"));
+                    buf.push_str(&format!(
+                        "previous {prev_oid} {}\n",
+                        quote_c_style_path(prev_file, quote_path)
+                    ));
                 }
-                buf.push_str(&format!("filename {}\n", line.source_file));
+                buf.push_str(&format!(
+                    "filename {}\n",
+                    quote_c_style_path(&line.source_file, quote_path)
+                ));
                 emitted_filename.insert(line.hash.clone(), line.source_file.clone());
             } else {
                 let hash =
@@ -7093,7 +7115,10 @@ fn render_blame_porcelain_with_store(
                     result.previous_map.get(&(hash, line.source_file.clone()))
                 {
                     if result.reverse_next.is_some() || (!effective_boundary && !line.boundary) {
-                        buf.push_str(&format!("previous {prev_id} {prev_file}\n"));
+                        buf.push_str(&format!(
+                            "previous {prev_id} {}\n",
+                            quote_c_style_path(prev_file, quote_path)
+                        ));
                     }
                 } else if let Some(reverse_next) = &result.reverse_next {
                     if let Some(prev_id) = reverse_next.get(&hash) {
@@ -7103,7 +7128,10 @@ fn render_blame_porcelain_with_store(
                             .map_err(CliError::from)?
                             .is_some()
                         {
-                            buf.push_str(&format!("previous {prev_id} {}\n", line.source_file));
+                            buf.push_str(&format!(
+                                "previous {prev_id} {}\n",
+                                quote_c_style_path(&line.source_file, quote_path)
+                            ));
                         }
                     }
                 } else if !effective_boundary
@@ -7118,16 +7146,25 @@ fn render_blame_porcelain_with_store(
                         .map_err(CliError::from)?
                         .is_some()
                     {
-                        buf.push_str(&format!("previous {parent_id} {}\n", line.source_file));
+                        buf.push_str(&format!(
+                            "previous {parent_id} {}\n",
+                            quote_c_style_path(&line.source_file, quote_path)
+                        ));
                     }
                 }
-                buf.push_str(&format!("filename {}\n", line.source_file));
+                buf.push_str(&format!(
+                    "filename {}\n",
+                    quote_c_style_path(&line.source_file, quote_path)
+                ));
                 emitted_filename.insert(line.hash.clone(), line.source_file.clone());
             }
         } else if emitted_filename.get(&line.hash).map(String::as_str)
             != Some(line.source_file.as_str())
         {
-            buf.push_str(&format!("filename {}\n", line.source_file));
+            buf.push_str(&format!(
+                "filename {}\n",
+                quote_c_style_path(&line.source_file, quote_path)
+            ));
             emitted_filename.insert(line.hash.clone(), line.source_file.clone());
         }
         buf.push_str(&format!("\t{}\n", line.content));
@@ -7145,6 +7182,7 @@ fn render_blame_porcelain(
     _file: &str,
     line_porcelain: bool,
     show_root: bool,
+    quote_path: bool,
 ) -> CliResult<()> {
     use std::io::Write;
 
@@ -7156,8 +7194,14 @@ fn render_blame_porcelain(
             )
     })?;
     let store = RepoObjectStore;
-    let buf =
-        render_blame_porcelain_with_store(&store, &shallow, result, line_porcelain, show_root)?;
+    let buf = render_blame_porcelain_with_store(
+        &store,
+        &shallow,
+        result,
+        line_porcelain,
+        show_root,
+        quote_path,
+    )?;
 
     let stdout = std::io::stdout();
     match stdout.lock().write_all(buf.as_bytes()) {
@@ -7179,8 +7223,11 @@ fn render_blame_incremental_with_store(
     shallow: &ShallowSet,
     result: &BlameOutput,
     show_root: bool,
+    quote_path: bool,
 ) -> CliResult<String> {
     use std::collections::HashSet;
+
+    use crate::command::diff::render::quote_c_style_path;
 
     let lines = &result.lines;
     let mut buf = String::new();
@@ -7217,7 +7264,10 @@ fn render_blame_incremental_with_store(
                 };
                 buf.push_str(&format!("summary {summary_text}\n"));
                 if let Some((prev_oid, prev_file)) = &result.uncommitted_previous {
-                    buf.push_str(&format!("previous {prev_oid} {prev_file}\n"));
+                    buf.push_str(&format!(
+                        "previous {prev_oid} {}\n",
+                        quote_c_style_path(prev_file, quote_path)
+                    ));
                 }
             } else {
                 let hash =
@@ -7245,7 +7295,10 @@ fn render_blame_incremental_with_store(
                     result.previous_map.get(&(hash, line.source_file.clone()))
                 {
                     if result.reverse_next.is_some() || (!effective_boundary && !line.boundary) {
-                        buf.push_str(&format!("previous {prev_id} {prev_file}\n"));
+                        buf.push_str(&format!(
+                            "previous {prev_id} {}\n",
+                            quote_c_style_path(prev_file, quote_path)
+                        ));
                     }
                 } else if let Some(reverse_next) = &result.reverse_next {
                     if let Some(prev_id) = reverse_next.get(&hash) {
@@ -7255,7 +7308,10 @@ fn render_blame_incremental_with_store(
                             .map_err(CliError::from)?
                             .is_some()
                         {
-                            buf.push_str(&format!("previous {prev_id} {}\n", line.source_file));
+                            buf.push_str(&format!(
+                                "previous {prev_id} {}\n",
+                                quote_c_style_path(&line.source_file, quote_path)
+                            ));
                         }
                     }
                 } else if !effective_boundary
@@ -7270,12 +7326,18 @@ fn render_blame_incremental_with_store(
                         .map_err(CliError::from)?
                         .is_some()
                     {
-                        buf.push_str(&format!("previous {parent_id} {}\n", line.source_file));
+                        buf.push_str(&format!(
+                            "previous {parent_id} {}\n",
+                            quote_c_style_path(&line.source_file, quote_path)
+                        ));
                     }
                 }
             }
         }
-        buf.push_str(&format!("filename {}\n", line.source_file));
+        buf.push_str(&format!(
+            "filename {}\n",
+            quote_c_style_path(&line.source_file, quote_path)
+        ));
         index = end;
     }
 
@@ -7285,7 +7347,11 @@ fn render_blame_incremental_with_store(
 /// Git's `--incremental` format: one header + metadata block per contiguous
 /// group, `boundary` for boundary commits, `previous` for committed parents
 /// (omitted for synthetic uncommitted groups), and a trailing `filename`.
-fn render_blame_incremental(result: &BlameOutput, show_root: bool) -> CliResult<()> {
+fn render_blame_incremental(
+    result: &BlameOutput,
+    show_root: bool,
+    quote_path: bool,
+) -> CliResult<()> {
     use std::io::Write;
 
     let shallow = ShallowSet::load().map_err(|error| {
@@ -7296,7 +7362,7 @@ fn render_blame_incremental(result: &BlameOutput, show_root: bool) -> CliResult<
             )
     })?;
     let store = RepoObjectStore;
-    let buf = render_blame_incremental_with_store(&store, &shallow, result, show_root)?;
+    let buf = render_blame_incremental_with_store(&store, &shallow, result, show_root, quote_path)?;
 
     let stdout = std::io::stdout();
     match stdout.lock().write_all(buf.as_bytes()) {
@@ -9455,9 +9521,15 @@ mod tests {
                 ],
             };
             let empty_store = MockObjectStore::default();
-            let porc =
-                render_blame_porcelain_with_store(&empty_store, &shallow, &output, false, false)
-                    .expect("porcelain renders uncommitted lines without commit loads");
+            let porc = render_blame_porcelain_with_store(
+                &empty_store,
+                &shallow,
+                &output,
+                false,
+                false,
+                true,
+            )
+            .expect("porcelain renders uncommitted lines without commit loads");
             assert!(
                 empty_store.load_commit_calls.borrow().is_empty(),
                 "porcelain must never call load_commit on uncommitted lines ({kind:?})"
@@ -9469,9 +9541,15 @@ mod tests {
             assert!(porc.contains("filename horse\n"));
             assert!(porc.contains(&format!("{zero_hex} 2 2\n\tu2\n")));
 
-            let line_porc =
-                render_blame_porcelain_with_store(&empty_store, &shallow, &output, true, false)
-                    .expect("line-porcelain renders uncommitted lines without commit loads");
+            let line_porc = render_blame_porcelain_with_store(
+                &empty_store,
+                &shallow,
+                &output,
+                true,
+                false,
+                true,
+            )
+            .expect("line-porcelain renders uncommitted lines without commit loads");
             assert!(
                 empty_store.load_commit_calls.borrow().is_empty(),
                 "line-porcelain must never call load_commit on uncommitted lines ({kind:?})"
@@ -9491,8 +9569,9 @@ mod tests {
 
             // B548-46 & B548-59: `--incremental` on uncommitted lines must NEVER
             // call `load_commit` and must omit `previous` and `boundary`.
-            let inc = render_blame_incremental_with_store(&empty_store, &shallow, &output, false)
-                .expect("incremental renders uncommitted lines without commit loads");
+            let inc =
+                render_blame_incremental_with_store(&empty_store, &shallow, &output, false, true)
+                    .expect("incremental renders uncommitted lines without commit loads");
             assert!(
                 empty_store.load_commit_calls.borrow().is_empty(),
                 "incremental must never call load_commit on uncommitted lines ({kind:?})"
@@ -10417,9 +10496,15 @@ mod tests {
                 })
                 .collect(),
         };
-        let porcelain =
-            render_blame_porcelain_with_store(&store, &ShallowSet::empty(), &output, false, false)
-                .expect("porcelain render");
+        let porcelain = render_blame_porcelain_with_store(
+            &store,
+            &ShallowSet::empty(),
+            &output,
+            false,
+            false,
+            true,
+        )
+        .expect("porcelain render");
         assert!(porcelain.contains(&format!("previous {} f\n", c1.id)));
         assert!(porcelain.contains(&format!("previous {} f\n", c2.id)));
         assert!(porcelain.contains("boundary\n"));

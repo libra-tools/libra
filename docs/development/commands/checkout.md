@@ -48,6 +48,7 @@ flowchart TD
 - 2026-07-09（plan-20260708 P0-11）：路径恢复委托的 restore 现在保留 tree item mode，`checkout HEAD -- <symlink>` 会在支持平台恢复真实 symlink；链接目标来自 blob 字节，不跟随或打开目标路径。回归守卫：`compat_symlink_basic`。
 - 2026-07-09（plan-20260708 P1-01）：显式路径恢复 `checkout [<tree-ish>] -- <pathspec>...` 继续委托 restore，但 restore 侧已统一接入共享 pathspec engine；因此 checkout path mode 支持 plain prefix、wildcard、`:(top)`/`:/`、`:(glob)`、`:(literal)`、`:(icase)`、`:(exclude)`、`:!`、`:^`，并按 `core.ignorecase` 作为默认大小写策略；wildcard-looking pattern 仍匹配同名字面路径或目录前缀（Git bracket-file / bracket-directory 行为）。回归守卫：`compat_pathspec_magic::checkout_path_mode_honors_shared_pathspec_magic`。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。当前源码已公开 `[<branch>]`、`-b <new_branch> [<start-point>]`、`-B <new_branch> [<start-point>]`、`--orphan <new_branch>`、`checkout <commit>` / `-d`/`--detach` detached HEAD 与 `-- <pathspec>`。
+- 2026-12-08 Wave AH（`CSR2-01`/`CSR2-09`/`CFP-17`）：新增 `--[no-]recurse-submodules` 与 `submodule.recurse` 配置、向 `post-checkout` 导出 `GIT_DIR`/`GIT_WORK_TREE`，并解除稀疏守卫接入 `.libra/info/sparse-checkout` 物化。
 
 ## 当前状态
 

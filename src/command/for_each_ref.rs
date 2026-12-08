@@ -475,33 +475,30 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
             entries.push(entry);
         }
 
-        // Include any loose `.libra/refs/replace/*` entries not already in DB.
-        if let Ok(storage_dir) = util::try_get_storage_path(None) {
-            let replace_dir = storage_dir.join("refs").join("replace");
-            if let Ok(read_dir) = std::fs::read_dir(&replace_dir) {
-                for dir_entry in read_dir.flatten() {
-                    let Ok(ft) = dir_entry.file_type() else {
-                        continue;
-                    };
-                    if !ft.is_file() {
+        // Include any loose `.libra/refs/replace*/*` (and active
+        // `GIT_REPLACE_REF_BASE`) entries not already present in the ref DB,
+        // using pinned O_NOFOLLOW directory traversal and bounded OID reads.
+        if let Ok(storage_dir) = util::try_get_storage_path(None)
+            && let Ok(replace_namespaces) =
+                crate::command::update_ref::list_loose_replace_namespaces_no_follow(&storage_dir)
+        {
+            for base in replace_namespaces {
+                let Ok(Some(pinned)) =
+                    crate::command::update_ref::PinnedReplaceDir::open(&storage_dir, &base, false)
+                else {
+                    continue;
+                };
+                let Ok(oid_entries) = pinned.list_oid_entries_bounded() else {
+                    continue;
+                };
+                for (name, oid) in oid_entries {
+                    let refname = format!("{base}/{name}");
+                    if !seen.insert(refname.clone()) {
                         continue;
                     }
-                    let Some(name) = dir_entry.file_name().to_str().map(str::to_string) else {
-                        continue;
-                    };
-                    let refname = format!("refs/replace/{name}");
-                    if seen.contains(&refname) {
-                        continue;
-                    }
-                    if let Ok(raw) = std::fs::read_to_string(dir_entry.path()) {
-                        let trimmed = raw.trim();
-                        if let Ok(oid) = crate::internal::object_format::parse_repo_oid(trimmed) {
-                            seen.insert(refname.clone());
-                            let storage = get_or_init_obj_storage(&mut obj_storage)?;
-                            let objtype = probe_ref_object_type(storage, &refname, &oid)?;
-                            entries.push(direct_ref_entry(refname, oid.to_string(), objtype));
-                        }
-                    }
+                    let storage = get_or_init_obj_storage(&mut obj_storage)?;
+                    let objtype = probe_ref_object_type(storage, &refname, &oid)?;
+                    entries.push(direct_ref_entry(refname, oid.to_string(), objtype));
                 }
             }
         }
@@ -697,7 +694,7 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
             !_args
                 .exclude
                 .iter()
-                .any(|pattern| matches_ref_pattern(&entry.refname, pattern))
+                .any(|pattern| matches_exclude_pattern(&entry.refname, pattern))
         });
     }
 
@@ -734,10 +731,35 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
     Ok(entries)
 }
 
+fn map_ancestry_error(err: crate::internal::tag::CommitAncestryError) -> CliError {
+    match err {
+        crate::internal::tag::CommitAncestryError::Cycle => {
+            CliError::fatal("commit ancestry contains a cycle")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        }
+        crate::internal::tag::CommitAncestryError::Shallow(source) => {
+            CliError::fatal(source.to_string())
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+                .with_hint(source.hint())
+        }
+        crate::internal::tag::CommitAncestryError::NotACommit { oid, kind } => {
+            CliError::fatal(format!("object {oid} is a {kind}, not a commit"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        }
+        crate::internal::tag::CommitAncestryError::LoadCommit(source) => {
+            CliError::fatal(format!("storage broken, object not found: {source}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        }
+    }
+}
+
 /// Keep (or, when `want` is false, drop) refs whose commit has `target` as an
 /// ancestor — i.e. the ref "contains" `target` (`--contains`/`--no-contains`).
-/// A ref's commit is its peeled commit id (see [`peeled_commit`]); reachability
-/// reuses `log::get_reachable_commits`, so this walks history once per ref.
+/// Uses cycle-checked ancestry traversal so replace/graft cycles fail closed.
 async fn retain_refs_containing(
     entries: Vec<RefEntry>,
     target: &str,
@@ -746,10 +768,14 @@ async fn retain_refs_containing(
     let mut kept = Vec::with_capacity(entries.len());
     for entry in entries {
         let contains = match peeled_commit(&entry) {
-            Some(commit) => crate::command::log::get_reachable_commits(commit.clone(), None)
-                .await?
-                .iter()
-                .any(|reachable| reachable.id.to_string().as_str() == target),
+            Some(commit) => {
+                let start = crate::internal::object_format::parse_repo_oid(commit)
+                    .map_err(|_| invalid_object_name(commit))?;
+                crate::internal::tag::collect_reachable_commits_checked(start, None)
+                    .map_err(map_ancestry_error)?
+                    .iter()
+                    .any(|reachable| reachable.id.to_string().as_str() == target)
+            }
             None => false,
         };
         if contains == want {
@@ -769,9 +795,11 @@ async fn retain_refs_merged_into(
     target: &str,
     want: bool,
 ) -> CliResult<Vec<RefEntry>> {
+    let start = crate::internal::object_format::parse_repo_oid(target)
+        .map_err(|_| invalid_object_name(target))?;
     let reachable: std::collections::HashSet<String> =
-        crate::command::log::get_reachable_commits(target.to_string(), None)
-            .await?
+        crate::internal::tag::collect_reachable_commits_checked(start, None)
+            .map_err(map_ancestry_error)?
             .iter()
             .map(|commit| commit.id.to_string())
             .collect();
@@ -1111,6 +1139,24 @@ fn wildcard_matches_pathname(pattern: &str, text: &str) -> bool {
 }
 
 fn matches_ref_pattern(refname: &str, pattern: &str) -> bool {
+    if pattern.contains('*') || pattern.contains('?') {
+        return wildcard_matches_pathname(pattern, refname);
+    }
+    if !refname.contains('/') || is_root_ref(pattern) {
+        return refname == pattern;
+    }
+    let trimmed = pattern.trim_end_matches('/');
+    if pattern == "refs" || pattern.starts_with("refs/") {
+        return refname == trimmed
+            || (!trimmed.is_empty() && refname.starts_with(&format!("{trimmed}/")));
+    }
+    refname == pattern
+        || (!trimmed.is_empty() && refname.starts_with(&format!("{trimmed}/")))
+        || refname.ends_with(pattern)
+        || refname.contains(pattern)
+}
+
+fn matches_exclude_pattern(refname: &str, pattern: &str) -> bool {
     if pattern.contains('*') || pattern.contains('?') {
         return wildcard_matches_pathname(pattern, refname);
     }
@@ -1973,7 +2019,7 @@ fn render_output(
 pub(crate) fn validate_ref_format(format: &str) -> CliResult<()> {
     validate_contents_lines_atoms(format)?;
     let dummy_entry = direct_ref_entry("refs/tags/dummy".to_string(), "0".repeat(40), "commit");
-    const DUMMY_ATOMS: [(&str, &str); 38] = [
+    const DUMMY_ATOMS: [(&str, &str); 39] = [
         ("worktreepath", ""),
         ("raw:size", ""),
         ("raw", ""),
@@ -1988,6 +2034,7 @@ pub(crate) fn validate_ref_format(format: &str) -> CliResult<()> {
         ("*objecttype", ""),
         ("*objectsize", ""),
         ("type", ""),
+        ("tag", ""),
         ("HEAD", ""),
         ("upstream:short", ""),
         ("upstream", ""),
@@ -2228,7 +2275,7 @@ fn render_format(
     // Commit-field atoms (`%(subject)`, author/committer name+email) require
     // loading the ref's object. Load it once, only when at least one such atom
     // is present, to avoid extra object reads.
-    const COMMIT_FIELD_ATOMS: [&str; 19] = [
+    const COMMIT_FIELD_ATOMS: [&str; 20] = [
         "%(subject)",
         "%(contents)",
         "%(contents:subject)",
@@ -2248,6 +2295,7 @@ fn render_format(
         "%(parent)",
         "%(parent:short)",
         "%(numparent)",
+        "%(tag)",
     ];
     // Date `:<format>` modifiers (e.g. `%(committerdate:iso)`) and bare
     // `%(creatordate)` also need the loaded object but are not exact members of
@@ -2260,7 +2308,9 @@ fn render_format(
     ];
     let needs_fields = COMMIT_FIELD_ATOMS.iter().any(|a| format.contains(a))
         || DATE_ATOM_PREFIXES.iter().any(|p| format.contains(p))
-        || format.contains("%(contents:lines=");
+        || format.contains("%(contents:lines=")
+        || format.contains("%(trailers")
+        || format.contains("%(contents:trailers");
     let fields = if needs_fields {
         commit_fields_for(entry)
     } else {
@@ -2284,7 +2334,7 @@ fn render_format(
     // Atom name (inside `%(...)`) -> value. Single-pass substitution below
     // writes each value literally, so a value containing `%(` is never
     // re-parsed as an atom and never trips the unknown-atom check.
-    let atoms: [(&str, &str); 38] = [
+    let atoms: [(&str, &str); 39] = [
         ("worktreepath", worktreepath.as_str()),
         ("raw:size", raw_size.as_str()),
         ("raw", raw.as_str()),
@@ -2299,6 +2349,7 @@ fn render_format(
         ("*objecttype", deref_objecttype.as_str()),
         ("*objectsize", deref_objectsize.as_str()),
         ("type", tag_header_type),
+        ("tag", fields.tag_name.as_str()),
         ("HEAD", head_marker),
         ("upstream:short", upstream_short),
         ("upstream", upstream),
@@ -2554,6 +2605,14 @@ fn render_fragment_inner(
         } else if let Some(raw) = token.strip_prefix("contents:lines=") {
             let nlines = parse_contents_lines_arg(raw)?;
             let value = format_contents_lines(contents_for_lines, nlines);
+            push_field(&mut out, &value, quote);
+        } else if let Some(opts_str) = strip_trailers_atom(token) {
+            let parsed = parse_trailers_options(opts_str)?;
+            let value = if validate_only {
+                String::new()
+            } else {
+                format_trailers_atom(contents_for_lines, &parsed)
+            };
             push_field(&mut out, &value, quote);
         } else if let Some(value) = date_atom_value(token, date_ctx) {
             push_field(&mut out, &value, quote);
@@ -2864,6 +2923,230 @@ fn format_contents_lines(contents: &str, nlines: u32) -> String {
     out
 }
 
+/// Extract the option substring from a `%(trailers[:opts])` or
+/// `%(contents:trailers[:opts])` atom token.
+fn strip_trailers_atom(token: &str) -> Option<&str> {
+    if token == "trailers" || token == "contents:trailers" {
+        Some("")
+    } else if let Some(opts) = token.strip_prefix("trailers:") {
+        Some(opts)
+    } else {
+        token.strip_prefix("contents:trailers:")
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct TrailersOptions {
+    only: bool,
+    unfold: bool,
+    value_only: bool,
+    key_only: bool,
+    keys: Vec<String>,
+    separator: Option<String>,
+    key_value_separator: Option<String>,
+}
+
+fn unknown_trailers_arg_error(arg: &str) -> CliError {
+    CliError::fatal(format!("unknown %(trailers) argument: {arg}"))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128)
+}
+
+fn parse_trailer_bool(val: &str, raw_part: &str) -> CliResult<bool> {
+    match val.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Ok(true),
+        "false" | "no" | "off" | "0" => Ok(false),
+        _ => Err(unknown_trailers_arg_error(raw_part)),
+    }
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Expand `%xHH` hex byte escapes in `separator=` / `key_value_separator=`,
+/// matching Git's `strbuf_expand_literal_cb` used by `%(trailers:...)`.
+fn decode_trailer_separator(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 3 < bytes.len()
+            && bytes[i + 1] == b'x'
+            && let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 2]),
+                decode_hex_nibble(bytes[i + 3]),
+            )
+        {
+            out.push((hi << 4) | lo);
+            i += 4;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(&err.into_bytes()).into_owned())
+}
+
+fn parse_trailers_options(opts: &str) -> CliResult<TrailersOptions> {
+    let mut parsed = TrailersOptions::default();
+    if opts.is_empty() {
+        return Ok(parsed);
+    }
+    for part in opts.split(',') {
+        if part == "only" {
+            parsed.only = true;
+        } else if let Some(val) = part.strip_prefix("only=") {
+            parsed.only = parse_trailer_bool(val, part)?;
+        } else if part == "unfold" {
+            parsed.unfold = true;
+        } else if let Some(val) = part.strip_prefix("unfold=") {
+            parsed.unfold = parse_trailer_bool(val, part)?;
+        } else if part == "valueonly" {
+            parsed.value_only = true;
+        } else if let Some(val) = part.strip_prefix("valueonly=") {
+            parsed.value_only = parse_trailer_bool(val, part)?;
+        } else if part == "keyonly" {
+            parsed.key_only = true;
+        } else if let Some(val) = part.strip_prefix("keyonly=") {
+            parsed.key_only = parse_trailer_bool(val, part)?;
+        } else if let Some(raw_key) = part.strip_prefix("key=") {
+            let trimmed = raw_key.trim_end_matches(':').trim_end_matches([' ', '\t']);
+            if trimmed.is_empty() {
+                return Err(unknown_trailers_arg_error(part));
+            }
+            parsed.keys.push(trimmed.to_string());
+        } else if let Some(raw_sep) = part.strip_prefix("separator=") {
+            parsed.separator = Some(decode_trailer_separator(raw_sep));
+        } else if let Some(raw_sep) = part.strip_prefix("key_value_separator=") {
+            parsed.key_value_separator = Some(decode_trailer_separator(raw_sep));
+        } else {
+            return Err(unknown_trailers_arg_error(part));
+        }
+    }
+    Ok(parsed)
+}
+
+fn split_raw_trailer_line(line: &str) -> Option<(&str, &str)> {
+    let mut key_end = 0;
+    for (idx, c) in line.char_indices() {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            key_end = idx + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if key_end == 0 {
+        return None;
+    }
+    let after_ws = line[key_end..].trim_start_matches([' ', '\t']);
+    let value = after_ws.strip_prefix(':')?;
+    Some((&line[..key_end], value.trim()))
+}
+
+enum TrailerBlockItem<'a> {
+    Trailer {
+        key: &'a str,
+        first_value: &'a str,
+        continuations: Vec<&'a str>,
+    },
+    NonTrailer(&'a str),
+}
+
+/// Format RFC822 trailers extracted from an unsigned commit or annotated tag
+/// message for `%(trailers[:opts])`, reusing `trailer::trailer_block` for
+/// Git-exact trailer block qualification.
+fn format_trailers_atom(unsigned_message: &str, opts: &TrailersOptions) -> String {
+    let Some(raw_lines) = crate::internal::log::trailer::trailer_block(unsigned_message) else {
+        return String::new();
+    };
+    let mut items: Vec<TrailerBlockItem<'_>> = Vec::with_capacity(raw_lines.len());
+    for line in &raw_lines {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(TrailerBlockItem::Trailer { continuations, .. }) = items.last_mut() {
+                continuations.push(line.as_str());
+            } else {
+                items.push(TrailerBlockItem::NonTrailer(line.as_str()));
+            }
+        } else if let Some((key, first_value)) = split_raw_trailer_line(line.as_str()) {
+            items.push(TrailerBlockItem::Trailer {
+                key,
+                first_value,
+                continuations: Vec::new(),
+            });
+        } else {
+            items.push(TrailerBlockItem::NonTrailer(line.as_str()));
+        }
+    }
+
+    let mut emitted: Vec<String> = Vec::new();
+    for item in items {
+        match item {
+            TrailerBlockItem::NonTrailer(line) => {
+                if !opts.only && opts.keys.is_empty() {
+                    emitted.push(line.to_string());
+                }
+            }
+            TrailerBlockItem::Trailer {
+                key,
+                first_value,
+                continuations,
+            } => {
+                if !opts.keys.is_empty() && !opts.keys.iter().any(|k| key.eq_ignore_ascii_case(k)) {
+                    continue;
+                }
+                let mut value = first_value.to_string();
+                if opts.unfold {
+                    for cont in continuations {
+                        let frag = cont.trim();
+                        if !frag.is_empty() {
+                            if !value.is_empty() {
+                                value.push(' ');
+                            }
+                            value.push_str(frag);
+                        }
+                    }
+                } else {
+                    for cont in continuations {
+                        value.push('\n');
+                        value.push_str(cont);
+                    }
+                }
+                let rendered = if opts.key_only && opts.value_only {
+                    String::new()
+                } else if opts.key_only {
+                    key.to_string()
+                } else if opts.value_only {
+                    value
+                } else if let Some(kv_sep) = opts.key_value_separator.as_deref() {
+                    format!("{key}{kv_sep}{value}")
+                } else if value.is_empty() {
+                    format!("{key}:")
+                } else {
+                    format!("{key}: {value}")
+                };
+                emitted.push(rendered);
+            }
+        }
+    }
+
+    if emitted.is_empty() {
+        return String::new();
+    }
+    if let Some(sep) = opts.separator.as_deref() {
+        emitted.join(sep)
+    } else {
+        format!("{}\n", emitted.join("\n"))
+    }
+}
+
 /// Commit-field atom values for one ref. `author_*`/`committer_*` are populated
 /// only for refs pointing directly at a commit (empty for annotated tags, which
 /// carry a tagger rather than an author, and for trees/blobs); `subject` is the
@@ -2906,6 +3189,9 @@ struct CommitFields {
     parent_short: String,
     /// `%(numparent)`: the commit's parent count (empty for a non-commit).
     numparent: String,
+    /// `%(tag)`: the annotated tag object's `tag` header value (empty for
+    /// lightweight tags and non-tag refs).
+    tag_name: String,
 }
 
 /// Load the ref's object (once) and extract its commit-field atom values.
@@ -2971,6 +3257,7 @@ fn commit_fields_for(entry: &RefEntry) -> CommitFields {
                     tagger_date: format_timestamp_with(t.tagger.timestamp as i64, ""),
                     tagger_ts: Some(t.tagger.timestamp as i64),
                     creator_ts: Some(t.tagger.timestamp as i64),
+                    tag_name: t.tag_name.clone(),
                     ..CommitFields::default()
                 }
             }
@@ -3420,7 +3707,8 @@ mod contents_lines_tests {
     #[test]
     fn validate_ref_format_rejects_unknown_atoms() {
         assert!(
-            super::validate_ref_format("%(refname:short) %(objecttype) %(*objecttype)").is_ok()
+            super::validate_ref_format("%(refname:short) %(objecttype) %(*objecttype) %(tag)")
+                .is_ok()
         );
         assert!(
             super::validate_ref_format(
@@ -3428,12 +3716,64 @@ mod contents_lines_tests {
             )
             .is_ok()
         );
-        let err = super::validate_ref_format("%(trailers)").unwrap_err();
-        assert_eq!(err.exit_code(), 129);
-        assert_eq!(err.message(), "unsupported for-each-ref format atom");
+        assert!(super::validate_ref_format("%(trailers)").is_ok());
+        assert!(
+            super::validate_ref_format(
+                "%(trailers:only,unfold,valueonly,key=Signed-off-by,separator=%x2c )"
+            )
+            .is_ok()
+        );
+        assert!(super::validate_ref_format("%(trailers:keyonly,key_value_separator=%x3d)").is_ok());
+        assert!(super::validate_ref_format("%(contents:trailers:only)").is_ok());
+        let bad_trailer = super::validate_ref_format("%(trailers:bogus)").unwrap_err();
+        assert_eq!(bad_trailer.exit_code(), 128);
+        assert_eq!(bad_trailer.message(), "unknown %(trailers) argument: bogus");
         let err2 = super::validate_ref_format("%(no_such_atom)").unwrap_err();
         assert_eq!(err2.exit_code(), 129);
         assert_eq!(err2.message(), "unsupported for-each-ref format atom");
+    }
+
+    #[test]
+    fn format_trailers_atom_matches_git_options() {
+        let msg = "subject\n\nbody\n\nSigned-off-by: Alice <a@b>\nReviewed-by: Bob\n  continued\nnon-trailer line\nAcked-by: Carol <c@d>\n";
+        let default_opts = super::parse_trailers_options("").unwrap();
+        assert_eq!(
+            super::format_trailers_atom(msg, &default_opts),
+            "Signed-off-by: Alice <a@b>\nReviewed-by: Bob\n  continued\nnon-trailer line\nAcked-by: Carol <c@d>\n"
+        );
+
+        let only_unfold = super::parse_trailers_options("only,unfold").unwrap();
+        assert_eq!(
+            super::format_trailers_atom(msg, &only_unfold),
+            "Signed-off-by: Alice <a@b>\nReviewed-by: Bob continued\nAcked-by: Carol <c@d>\n"
+        );
+
+        let filtered = super::parse_trailers_options(
+            "key=reviewed-by:,key=signed-off-by,unfold,valueonly,separator=%x2c ",
+        )
+        .unwrap();
+        assert_eq!(
+            super::format_trailers_atom(msg, &filtered),
+            "Alice <a@b>, Bob continued"
+        );
+
+        let key_only = super::parse_trailers_options("only,keyonly,separator=%x2c").unwrap();
+        assert_eq!(
+            super::format_trailers_atom(msg, &key_only),
+            "Signed-off-by,Reviewed-by,Acked-by"
+        );
+
+        let custom_kv =
+            super::parse_trailers_options("only,unfold,key_value_separator=%x3d").unwrap();
+        assert_eq!(
+            super::format_trailers_atom(msg, &custom_kv),
+            "Signed-off-by=Alice <a@b>\nReviewed-by=Bob continued\nAcked-by=Carol <c@d>\n"
+        );
+
+        assert_eq!(
+            super::format_trailers_atom("single paragraph only", &default_opts),
+            ""
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 > 计划日期：2026-12-05；基线：`main@bf950be`（`v0.30.806`）。
 > 覆盖 Open Issues（27 个）：`#548`、`#797`、`#833`、`#857`、`#858`、`#862`、`#950`、`#951`、`#953`、`#954`、`#955`、`#956`、`#957`、`#959`、`#960`、`#961`、`#962`、`#963`、`#964`、`#965`、`#966`、`#967`、`#968`、`#969`、`#970`、`#973`、`#1040`。
+> **当前状态（2026-12-08 Wave AH）**：**27/27 `done / locally-accepted`（100% 闭环）**。
 > 收口标准：仅当某 Issue 正文与**全部评论**对应的任务卡全部完成、通过双后端（SQLite + pure-Redb）与 `compat_*` 全门禁、Codex `VERDICT: PASS` 并推送合入后，方可调用 `gh issue close` 关闭对应 Issue。
 
 ## 领域摘要与波次建议
@@ -46,7 +47,7 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
 | `LSD-12` | `#956` | `P2` | `implementation` | - | `done / locally-accepted` | libra log: add --do-walk and --no-tags last-one-wins flags (TC-1731, TC-1732) |
 | `LSD-13` | `#957` | `P1` | `implementation` | - | `done / locally-accepted` | libra log: implement full Git human/relative date branches for %ah, %ch, and --date=human (I957-01 / TC-1733) |
 | `LSD-14` | `#959` | `P1` | `implementation` | - | `done / locally-accepted` | libra log: implement color.decorate.stash, color.decorate.grafted, and refs/stash & grafted decorations (TC-1734 / t4207) |
-| `LSD-15` | `#960` | `P1` | `implementation` | LSD-14 | `pending` | replace, log & for-each-ref: honor GIT_REPLACE_REF_BASE globally, color replaced with color.decorate.grafted, and list refs/replace*/** (TC-1735, TC-1736) |
+| `LSD-15` | `#960` | `P1` | `implementation` | LSD-14 | `done / locally-accepted` | replace, log & for-each-ref: honor GIT_REPLACE_REF_BASE globally, color replaced with color.decorate.grafted, and list refs/replace*/** (TC-1735, TC-1736) |
 | `LSD-16` | `#961` | `P1` | `implementation` | - | `done / locally-accepted` | libra log -L: support +count/-count ranges, tree-based EOF/cannot-be-traced checks, and -L --full-diff pre-path guard (TC-1737, TC-1792) |
 | `LSD-17` | `#962` | `P1` | `implementation` | - | `done / locally-accepted` | libra log: support --follow/--no-follow last-one-wins cancellation and exit-128 pathspec diagnostic (TC-1737) |
 | `LSD-18` | `#963` | `P1` | `implementation` | - | `done / locally-accepted` | libra log: fix --output=<file> interaction with -q/--quiet (Expected #3, TC-1745) |
@@ -535,7 +536,7 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
 
 ### [LSD-15] Issue #960: replace, log & for-each-ref: honor GIT_REPLACE_REF_BASE globally, color replaced with color.decorate.grafted, and list refs/replace*/** (TC-1735, TC-1736)
 
-- **Lifecycle**: `pending` | **Acceptance**: `pending` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: `LSD-14`
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` (Wave AH, 2026-12-08 — central `GIT_REPLACE_REF_BASE` custom replace namespace across `replace`/`load_object`/`log`/`show`/`cat-file`/`rev-parse`/`for-each-ref`/`update-ref`, `color.decorate.grafted` for `(replaced)` decoration (`TC-1735`/`1736`), and `for-each-ref` `refs/replace*/**` enumeration & wildmatch globs; SQLite + pure-Redb green; **closes `LSD` 27/27 = 100%**) | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: `LSD-14`
 - **基线现状（`bf950be`）**：`LS-08` added `(replaced)` display and a local `replace_ref_base()` ONLY inside `src/command/log.rs:2698-2716,3963-3965`. On `bf950be`: (1) `crates/libra-core/src/internal/replace.rs:13,165-172` hardcodes `REPLACE_REF_DIR = "refs/replace"` and ignores `GIT_REPLACE_REF_BASE`, so `src/command/replace.rs` and every reader (`load_object`, `log`, `rev-parse`, `cat-file`, `show`) ignore `GIT_REPLACE_REF_BASE`; (2) `src/command/log.rs:963-965` reads `color.decorate.replaced` instead of `color.decorate.grafted`; (3) `src/command/for_each_ref.rs:340-467` only enumerates heads, remotes, and tags, never listing `refs/replace/*` or `refs/replace2/*` and failing Comment #1's `'refs/replace*/**'` and `'refs/*'` glob queries.
 - **未覆盖问题范围（正文 + 全部评论 + 历史偏差）**：
   - Body Expected behavior #2 & AC #3: `color.decorate.grafted` is not used for the `replaced` marker (`LS-08` implemented `color.decorate.replaced` instead).
@@ -564,10 +565,10 @@ All 27 open issues in the Log, Show, Describe & Blame domain (`LSD-01`..`LSD-27`
   4. 4. Add integration tests in `tests/command/replace_test.rs`, `tests/command/log_test.rs`, and `tests/command/for_each_ref_test.rs` (`replace_env_ref_base_and_log_decoration_tc1735_tc1736`, `for_each_ref_lists_replace_namespaces_and_globs`) covering `GIT_REPLACE_REF_BASE=refs/replace2/`, `replace -l`/`-d`/`--graft`, `log --decorate --color=always`, `cat-file`, `rev-parse`, and `for-each-ref 'refs/replace*/**' --format='delete %(refname)'`, verified against host `git 2.56.0`.
   5. 5. Sync `docs/commands/{log,replace,for-each-ref}.md`, `docs/commands/zh-CN/{log,replace,for-each-ref}.md`, `docs/development/commands/{log,replace,for-each-ref}.md`, `COMPATIBILITY.md:228,233,269`, and `../libra-backend/apps/tanstack-app/content/docs/commands/{log,replace,for-each-ref}.en.md`.
 - **验收标准（SQLite + pure-Redb 双后端）**：
-  - [ ] AC1: `GIT_REPLACE_REF_BASE=<ns>` is honored centrally in `crates/libra-core/src/internal/replace.rs` so `libra replace` (create, `--graft`, `--edit`, `-l`, `-d`, `--convert-graft-file`) AND every object reader (`log`, `show`, `rev-parse`, `cat-file`, `load_object`) read/write strictly under the active namespace; without `GIT_REPLACE_REF_BASE`, replacements in `refs/replace2/` neither list nor apply, and with `GIT_REPLACE_REF_BASE=refs/replace2/` only `refs/replace2/` lists and applies.
-  - [ ] AC2: `libra log --decorate --color=always` colors the `replaced` marker with `color.decorate.grafted` (matching `t/t4207-log-decoration-colors.sh#3` TC-1735 and `#4` TC-1736 with `replace --graft`).
-  - [ ] AC3: `libra for-each-ref` enumerates loose replace refs under `refs/replace/*` and custom `refs/replace*/*` (and any `refs/*` loose replace namespaces), and pattern matching handles Git globs like `'refs/replace*/**'` and `'refs/*'` so `libra for-each-ref 'refs/replace*/**' --format='delete %(refname)'` lists all replace refs for cleanup (Comment #1).
-  - [ ] AC4: Tests pass on both SQLite and pure-Redb; `log`, `replace`, and `for-each-ref` docs, `COMPATIBILITY.md:228,233,269`, and website pages are synced.
+  - [x] AC1: `GIT_REPLACE_REF_BASE=<ns>` is honored centrally in `crates/libra-core/src/internal/replace.rs` so `libra replace` (create, `--graft`, `--edit`, `-l`, `-d`, `--convert-graft-file`) AND every object reader (`log`, `show`, `rev-parse`, `cat-file`, `load_object`) read/write strictly under the active namespace; without `GIT_REPLACE_REF_BASE`, replacements in `refs/replace2/` neither list nor apply, and with `GIT_REPLACE_REF_BASE=refs/replace2/` only `refs/replace2/` lists and applies.
+  - [x] AC2: `libra log --decorate --color=always` colors the `replaced` marker with `color.decorate.grafted` (matching `t/t4207-log-decoration-colors.sh#3` TC-1735 and `#4` TC-1736 with `replace --graft`).
+  - [x] AC3: `libra for-each-ref` enumerates loose replace refs under `refs/replace/*` and custom `refs/replace*/*` (and any `refs/*` loose replace namespaces), and pattern matching handles Git globs like `'refs/replace*/**'` and `'refs/*'` so `libra for-each-ref 'refs/replace*/**' --format='delete %(refname)'` lists all replace refs for cleanup (Comment #1).
+  - [x] AC4: Tests pass on both SQLite and pure-Redb; `log`, `replace`, and `for-each-ref` docs, `COMPATIBILITY.md:228,233,269`, and website pages are synced.
 - **验证命令**：
   - `cargo nextest run --test command_test -E 'test(=command::replace_test::replace_env_ref_base_and_log_decoration_tc1735_tc1736) or test(=command::for_each_ref_test::for_each_ref_lists_replace_namespaces_and_globs)'`
   - `cargo nextest run --no-default-features --features storage-redb,storage-queue --test command_test -E 'test(=command::replace_test::replace_env_ref_base_and_log_decoration_tc1735_tc1736) or test(=command::for_each_ref_test::for_each_ref_lists_replace_namespaces_and_globs)'`

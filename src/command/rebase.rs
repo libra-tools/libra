@@ -26,7 +26,7 @@ use self::state::*;
 use crate::{
     cli_error,
     command::{editor, load_object, merge, rebase_todo, save_object, status, switch},
-    common_utils::{format_commit_msg, parse_commit_msg},
+    common_utils::parse_commit_msg,
     internal::{
         branch::Branch,
         change::{
@@ -1484,8 +1484,8 @@ async fn run_rebase_edit_todo(output: &OutputConfig) -> CliResult<()> {
 }
 
 fn restore_current_head_tree(state: &RebaseState) -> Result<(), RebaseError> {
-    let current_commit: Commit =
-        load_object(&state.current_head).map_err(|error| RebaseError::CommitLoad {
+    let current_commit: Commit = libra_core::utils::i18n::load_commit_decoded(&state.current_head)
+        .map_err(|error| RebaseError::CommitLoad {
             commit: state.current_head.to_string(),
             detail: error.to_string(),
         })?;
@@ -2261,12 +2261,17 @@ async fn edit_rebase_message_text(initial: &str) -> Result<String, RebaseError> 
     let Some(editor_cmd) = editor::resolve_editor().await else {
         return Ok(initial.trim().to_string());
     };
+    let commit_encoding = libra_core::utils::i18n::read_commit_encoding()
+        .await
+        .map_err(|error| {
+            RebaseError::Finalize(format!("failed to read i18n.commitEncoding: {error:#}"))
+        })?;
     let path = util::request_worktree_gitdir_strict().join("COMMIT_EDITMSG");
-    let edited = match editor::edit_message_with_options(
+    let (edited, had_non_utf8) = match crate::command::commit::edit_message_file_encoded(
         &path,
         initial,
         &editor_cmd,
-        true,
+        commit_encoding.as_deref(),
         &editor::EditorLaunchOptions {
             suppress_output: crate::utils::output::structured_output_active(),
             ..Default::default()
@@ -2282,6 +2287,12 @@ async fn edit_rebase_message_text(initial: &str) -> Result<String, RebaseError> 
         }
         Err(error) => return Err(RebaseError::Finalize(error.to_string())),
     };
+    if had_non_utf8 && commit_encoding.is_none() {
+        eprintln!(
+            "{}",
+            libra_core::utils::i18n::NON_UTF8_COMMIT_MESSAGE_WARNING
+        );
+    }
     let trimmed = edited.trim();
     if trimmed.is_empty() {
         return Err(RebaseError::InteractiveTodoHalted(
@@ -2313,10 +2324,13 @@ async fn run_interactive_merge(
     let orig_commit: Option<Commit> = match commit {
         Some(abbrev) => {
             let oid = resolve_rebase_label_or_commit(abbrev, state, &aux).await?;
-            let loaded: Commit = load_object(&oid).map_err(|error| RebaseError::CommitLoad {
-                commit: oid.to_string(),
-                detail: error.to_string(),
-            })?;
+            let loaded: Commit =
+                libra_core::utils::i18n::load_commit_decoded(&oid).map_err(|error| {
+                    RebaseError::CommitLoad {
+                        commit: oid.to_string(),
+                        detail: error.to_string(),
+                    }
+                })?;
             Some(loaded)
         }
         None => None,
@@ -2365,15 +2379,15 @@ async fn run_interactive_merge(
     // any additional octopus parents onto the intermediate tree).
     let strategy_option = persisted_strategy_option()?;
     let rerere_autoupdate = persisted_rerere_autoupdate()?;
-    let mut current_ours_commit: Commit =
-        load_object(&parents[0]).map_err(|error| RebaseError::CommitLoad {
+    let mut current_ours_commit: Commit = libra_core::utils::i18n::load_commit_decoded(&parents[0])
+        .map_err(|error| RebaseError::CommitLoad {
             commit: parents[0].to_string(),
             detail: error.to_string(),
         })?;
     let mut merged_tree_id = current_ours_commit.tree_id;
     for their_parent in &parents[1..] {
-        let their_commit: Commit =
-            load_object(their_parent).map_err(|error| RebaseError::CommitLoad {
+        let their_commit: Commit = libra_core::utils::i18n::load_commit_decoded(their_parent)
+            .map_err(|error| RebaseError::CommitLoad {
                 commit: their_parent.to_string(),
                 detail: error.to_string(),
             })?;
@@ -2385,10 +2399,13 @@ async fn run_interactive_merge(
                 })?;
         let mut base_commits = Vec::with_capacity(base_ids.len());
         for base_id in base_ids {
-            let base: Commit = load_object(&base_id).map_err(|error| RebaseError::CommitLoad {
-                commit: base_id.to_string(),
-                detail: error.to_string(),
-            })?;
+            let base: Commit =
+                libra_core::utils::i18n::load_commit_decoded(&base_id).map_err(|error| {
+                    RebaseError::CommitLoad {
+                        commit: base_id.to_string(),
+                        detail: error.to_string(),
+                    }
+                })?;
             base_commits.push(base);
         }
         match merge_trees_for_rebase(
@@ -2459,7 +2476,7 @@ async fn run_interactive_merge(
         Some(orig) => orig.author.clone(),
         None => committer.clone(),
     };
-    let new_commit = match finalize_replayed_commit(UnsignedReplayContent {
+    let encoded = match finalize_replayed_commit(UnsignedReplayContent {
         author,
         committer,
         tree_id: merged_tree_id,
@@ -2469,7 +2486,7 @@ async fn run_interactive_merge(
     })
     .await
     {
-        Ok(commit) => commit,
+        Ok(encoded) => encoded,
         Err(ReplayCommitError::Identity(detail)) => {
             return Err(RebaseError::IdentityMissing(detail));
         }
@@ -2515,8 +2532,9 @@ async fn run_interactive_merge(
         }
     };
 
-    save_object(&new_commit, &new_commit.id)
+    libra_core::utils::i18n::save_raw_commit(&encoded)
         .map_err(|error| RebaseError::CommitSave(error.to_string()))?;
+    let new_commit = encoded.commit;
     let index_file = path::index();
     let current_index = git_internal::internal::index::Index::load(&index_file)
         .map_err(|error| RebaseError::IndexLoad(error.to_string()))?;
@@ -2867,8 +2885,8 @@ async fn amend_head_from_index_if_staged(state: &mut RebaseState) -> Result<(), 
     }
     let new_tree_id = create_tree_from_index(&index)
         .map_err(|error| RebaseError::TreeCreate(error.to_string()))?;
-    let head_commit: Commit =
-        load_object(&state.current_head).map_err(|error| RebaseError::CommitLoad {
+    let head_commit: Commit = libra_core::utils::i18n::load_commit_decoded(&state.current_head)
+        .map_err(|error| RebaseError::CommitLoad {
             commit: state.current_head.to_string(),
             detail: error.to_string(),
         })?;
@@ -2882,7 +2900,7 @@ async fn amend_head_from_index_if_staged(state: &mut RebaseState) -> Result<(), 
         .map_err(|error| RebaseError::IdentityMissing(error.to_string()))?;
     let (clean, _) = parse_commit_msg(&head_commit.message);
     let clean_msg = clean.trim().to_string();
-    let new_commit = match finalize_replayed_commit(UnsignedReplayContent {
+    let encoded = match finalize_replayed_commit(UnsignedReplayContent {
         author: head_commit.author.clone(),
         committer,
         tree_id: new_tree_id,
@@ -2892,7 +2910,7 @@ async fn amend_head_from_index_if_staged(state: &mut RebaseState) -> Result<(), 
     })
     .await
     {
-        Ok(commit) => commit,
+        Ok(encoded) => encoded,
         Err(ReplayCommitError::Identity(detail)) => {
             return Err(RebaseError::IdentityMissing(detail));
         }
@@ -2928,8 +2946,9 @@ async fn amend_head_from_index_if_staged(state: &mut RebaseState) -> Result<(), 
             });
         }
     };
-    save_object(&new_commit, &new_commit.id)
+    libra_core::utils::i18n::save_raw_commit(&encoded)
         .map_err(|error| RebaseError::CommitSave(error.to_string()))?;
+    let new_commit = encoded.commit;
     let previous_tip = state.current_head;
     let continue_state = if is_rebase_apply_mode() {
         "pick"
@@ -3034,10 +3053,11 @@ async fn claim_interactive_onto(
     let head_to_rebase_id = plan.head_id;
     let newbase_id = plan.onto_id;
 
-    let newbase_commit: Commit = load_object(&newbase_id).map_err(|e| RebaseError::CommitLoad {
-        commit: newbase_id.to_string(),
-        detail: e.to_string(),
-    })?;
+    let newbase_commit: Commit = libra_core::utils::i18n::load_commit_decoded(&newbase_id)
+        .map_err(|e| RebaseError::CommitLoad {
+            commit: newbase_id.to_string(),
+            detail: e.to_string(),
+        })?;
     let newbase_tree: Tree =
         load_object(&newbase_commit.tree_id).map_err(|e| RebaseError::OriginalTreeLoad {
             tree: newbase_commit.tree_id.to_string(),
@@ -3404,7 +3424,7 @@ impl RebaseMergeScriptBuilder {
 
 fn commit_starts_empty_sync(commit: &Commit) -> bool {
     match commit.parent_commit_ids.first() {
-        Some(parent_id) => match load_object::<Commit>(parent_id) {
+        Some(parent_id) => match libra_core::utils::i18n::load_commit_decoded(parent_id) {
             Ok(parent) => commit.tree_id == parent.tree_id,
             Err(_) => false,
         },
@@ -3439,10 +3459,13 @@ fn build_rebase_merges_todo_lines(
         if base_history.contains(&oid) || !in_range_set.insert(oid) {
             continue;
         }
-        let commit: Commit = load_object(&oid).map_err(|detail| RebaseError::CommitLoad {
-            commit: oid.to_string(),
-            detail: detail.to_string(),
-        })?;
+        let commit: Commit =
+            libra_core::utils::i18n::load_commit_decoded(&oid).map_err(|detail| {
+                RebaseError::CommitLoad {
+                    commit: oid.to_string(),
+                    detail: detail.to_string(),
+                }
+            })?;
         push_known(oid);
         for &parent_id in &commit.parent_commit_ids {
             push_known(parent_id);
@@ -3918,7 +3941,7 @@ fn commit_subject_from_message(message: &str) -> String {
 }
 
 fn commit_subject_lossy(commit_id: &ObjectHash, emit_human: bool) -> String {
-    match load_object::<Commit>(commit_id) {
+    match libra_core::utils::i18n::load_commit_decoded(commit_id) {
         Ok(commit) => commit_subject_from_message(&commit.message),
         Err(e) => {
             if emit_human {
@@ -4038,10 +4061,13 @@ fn autosquash_commits(commits: Vec<ObjectHash>) -> Result<Vec<RebaseTodoItem>, R
     let mut fixups = Vec::new();
 
     for (original_index, commit_id) in commits.into_iter().enumerate() {
-        let commit: Commit = load_object(&commit_id).map_err(|error| RebaseError::CommitLoad {
-            commit: commit_id.to_string(),
-            detail: error.to_string(),
-        })?;
+        let commit: Commit =
+            libra_core::utils::i18n::load_commit_decoded(&commit_id).map_err(|error| {
+                RebaseError::CommitLoad {
+                    commit: commit_id.to_string(),
+                    detail: error.to_string(),
+                }
+            })?;
         let action = RebaseTodoAction::from_message(&commit.message);
         if action.folds_into_previous() {
             fixups.push(AutosquashTodoItem {
@@ -4063,8 +4089,8 @@ fn autosquash_commits(commits: Vec<ObjectHash>) -> Result<Vec<RebaseTodoItem>, R
     }
 
     for fixup in fixups {
-        let fixup_commit: Commit =
-            load_object(&fixup.item.commit).map_err(|error| RebaseError::CommitLoad {
+        let fixup_commit: Commit = libra_core::utils::i18n::load_commit_decoded(&fixup.item.commit)
+            .map_err(|error| RebaseError::CommitLoad {
                 commit: fixup.item.commit.to_string(),
                 detail: error.to_string(),
             })?;
@@ -4177,7 +4203,7 @@ fn autosquash_target_match_kind(
     if full.starts_with(target) {
         return Some(AutosquashTargetMatch::Exact);
     }
-    load_object::<Commit>(commit_id)
+    libra_core::utils::i18n::load_commit_decoded(commit_id)
         .map(|commit| {
             let subject = commit_subject_from_message(&commit.message);
             if subject == target {
@@ -4568,10 +4594,13 @@ fn record_start_empty_rewrite_aliases(
         if retained.contains(commit_id) {
             continue;
         }
-        let commit: Commit = load_object(commit_id).map_err(|error| RebaseError::CommitLoad {
-            commit: commit_id.to_string(),
-            detail: format!("recording --update-refs empty-commit mapping: {error}"),
-        })?;
+        let commit: Commit =
+            libra_core::utils::i18n::load_commit_decoded(commit_id).map_err(|error| {
+                RebaseError::CommitLoad {
+                    commit: commit_id.to_string(),
+                    detail: format!("recording --update-refs empty-commit mapping: {error}"),
+                }
+            })?;
         let target = commit
             .parent_commit_ids
             .first()
@@ -5013,7 +5042,7 @@ async fn preflight_rebase_gitlinks(
         Err(_) => return Ok(()),
     }
     for commit_id in &commits {
-        let Ok(commit) = load_object::<Commit>(commit_id) else {
+        let Ok(commit) = libra_core::utils::i18n::load_commit_decoded(commit_id) else {
             return Ok(());
         };
         match commit_gitlinks(commit_id) {
@@ -5038,7 +5067,8 @@ async fn preflight_rebase_gitlinks(
 
 /// The gitlink entries of `commit_id`'s tree, for the replay preflight.
 fn commit_gitlinks(commit_id: &ObjectHash) -> Result<merge::GitlinkEntries, String> {
-    let commit: Commit = load_object(commit_id).map_err(|error| error.to_string())?;
+    let commit: Commit = libra_core::utils::i18n::load_commit_decoded(commit_id)
+        .map_err(|error| error.to_string())?;
     merge::commit_gitlink_entries(&commit).map_err(|error| error.to_string())
 }
 
@@ -5160,8 +5190,8 @@ async fn run_rebase_start(
     // populated from an unrelated-history root replay (ADR-HP-08). With --onto,
     // an explicit landing point must always replay <upstream>..HEAD onto <newbase>.
     if !root && onto.is_none() && base_id == head_to_rebase_id && commits_to_replay.is_empty() {
-        let upstream_commit: Commit =
-            load_object(&upstream_id).map_err(|e| RebaseError::CommitLoad {
+        let upstream_commit: Commit = libra_core::utils::i18n::load_commit_decoded(&upstream_id)
+            .map_err(|e| RebaseError::CommitLoad {
                 commit: upstream_id.to_string(),
                 detail: e.to_string(),
             })?;
@@ -5464,10 +5494,11 @@ async fn run_rebase_start(
     // Build the worktree guard against the LANDING (newbase) tree, since the
     // start detaches HEAD onto `newbase_id` before replaying. For a plain rebase
     // `newbase_id == upstream_id`, so this is unchanged there.
-    let newbase_commit: Commit = load_object(&newbase_id).map_err(|e| RebaseError::CommitLoad {
-        commit: newbase_id.to_string(),
-        detail: e.to_string(),
-    })?;
+    let newbase_commit: Commit = libra_core::utils::i18n::load_commit_decoded(&newbase_id)
+        .map_err(|e| RebaseError::CommitLoad {
+            commit: newbase_id.to_string(),
+            detail: e.to_string(),
+        })?;
     let newbase_tree: Tree =
         load_object(&newbase_commit.tree_id).map_err(|e| RebaseError::OriginalTreeLoad {
             tree: newbase_commit.tree_id.to_string(),
@@ -5813,9 +5844,11 @@ async fn continue_replay(
             }
             ReplayResult::ReadyForMessageEdit { new_tree_id } => {
                 let original_commit: Commit =
-                    load_object(&commit_id).map_err(|error| RebaseError::CommitLoad {
-                        commit: commit_id.to_string(),
-                        detail: error.to_string(),
+                    libra_core::utils::i18n::load_commit_decoded(&commit_id).map_err(|error| {
+                        RebaseError::CommitLoad {
+                            commit: commit_id.to_string(),
+                            detail: error.to_string(),
+                        }
                     })?;
                 let subject = commit_subject_from_message(&original_commit.message);
                 let previous_tip = state.current_head;
@@ -5849,8 +5882,8 @@ async fn continue_replay(
                 let edited_message = content.message.clone();
                 let parents = content.parents.clone();
 
-                let new_commit = match finalize_replayed_commit(content).await {
-                    Ok(commit) => commit,
+                let encoded = match finalize_replayed_commit(content).await {
+                    Ok(encoded) => encoded,
                     Err(ReplayCommitError::Identity(detail)) => {
                         return Err(RebaseError::IdentityMissing(detail));
                     }
@@ -5899,8 +5932,9 @@ async fn continue_replay(
                         });
                     }
                 };
-                save_object(&new_commit, &new_commit.id)
+                libra_core::utils::i18n::save_raw_commit(&encoded)
                     .map_err(|error| RebaseError::CommitSave(error.to_string()))?;
+                let new_commit = encoded.commit;
                 record_current_repo_commit_revision_with_predecessors_for_active_operation(
                     new_commit.id.to_string(),
                     replay_genealogy_predecessors(&original_commit, previous_tip, action),
@@ -6113,8 +6147,8 @@ async fn finalize_rebase(
 
     // Prepare the index/worktree before moving any refs. If materialization
     // fails, the branch tips remain untouched and `--continue` can retry.
-    let final_commit: Commit =
-        load_object(&state.current_head).context("failed to load final commit for rebase")?;
+    let final_commit: Commit = libra_core::utils::i18n::load_commit_decoded(&state.current_head)
+        .context("failed to load final commit for rebase")?;
     let final_tree: Tree =
         load_object(&final_commit.tree_id).context("failed to load final tree for rebase")?;
 
@@ -6539,8 +6573,8 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
             path: RebaseAuxState::path().display().to_string(),
             detail: format!("invalid pending_rewrite author_from_oid: {error}"),
         })?;
-        let author_commit: Commit =
-            load_object(&author_oid).map_err(|error| RebaseError::CommitLoad {
+        let author_commit: Commit = libra_core::utils::i18n::load_commit_decoded(&author_oid)
+            .map_err(|error| RebaseError::CommitLoad {
                 commit: author_oid.to_string(),
                 detail: error.to_string(),
             })?;
@@ -6559,7 +6593,7 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
         let (committer, _) = crate::command::commit::create_committer_signature()
             .await
             .map_err(|error| RebaseError::IdentityMissing(error.to_string()))?;
-        let new_commit = finalize_replayed_commit(UnsignedReplayContent {
+        let encoded = finalize_replayed_commit(UnsignedReplayContent {
             author: author_commit.author.clone(),
             committer,
             tree_id: new_tree_id,
@@ -6581,8 +6615,9 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
                 detail,
             },
         })?;
-        save_object(&new_commit, &new_commit.id)
+        libra_core::utils::i18n::save_raw_commit(&encoded)
             .map_err(|e| RebaseError::CommitSave(e.to_string()))?;
+        let new_commit = encoded.commit;
         let prev_tip = state.current_head;
         state.current_head = new_commit.id;
         state.stopped_sha = None;
@@ -6688,29 +6723,29 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
             ),
             None => None,
         };
-        let author = match &pending.author_from_oid {
-            Some(oid_str) => {
-                let oid =
-                    crate::internal::object_format::parse_repo_oid(oid_str).map_err(|error| {
-                        RebaseError::AuxStateLoad {
+        let author =
+            match &pending.author_from_oid {
+                Some(oid_str) => {
+                    let oid = crate::internal::object_format::parse_repo_oid(oid_str).map_err(
+                        |error| RebaseError::AuxStateLoad {
                             path: RebaseAuxState::path().display().to_string(),
                             detail: format!("invalid pending_merge author_from_oid: {error}"),
-                        }
-                    })?;
-                let commit: Commit =
-                    load_object(&oid).map_err(|error| RebaseError::CommitLoad {
-                        commit: oid.to_string(),
-                        detail: error.to_string(),
-                    })?;
-                commit.author
-            }
-            None => committer.clone(),
-        };
+                        },
+                    )?;
+                    let commit: Commit = libra_core::utils::i18n::load_commit_decoded(&oid)
+                        .map_err(|error| RebaseError::CommitLoad {
+                            commit: oid.to_string(),
+                            detail: error.to_string(),
+                        })?;
+                    commit.author
+                }
+                None => committer.clone(),
+            };
         let stopped_ref = orig_oid
             .or_else(|| parents.get(1).copied())
             .unwrap_or(state.current_head);
         let subject = commit_subject_from_message(&pending.message);
-        let new_commit = finalize_replayed_commit(UnsignedReplayContent {
+        let encoded = finalize_replayed_commit(UnsignedReplayContent {
             author,
             committer,
             tree_id: new_tree_id,
@@ -6732,8 +6767,9 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
                 detail,
             },
         })?;
-        save_object(&new_commit, &new_commit.id)
+        libra_core::utils::i18n::save_raw_commit(&encoded)
             .map_err(|e| RebaseError::CommitSave(e.to_string()))?;
+        let new_commit = encoded.commit;
         let prev_tip = state.current_head;
         state.current_head = new_commit.id;
         state.done.push(stopped_ref);
@@ -6809,8 +6845,8 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
         let new_tree_id =
             create_tree_from_index(&index).map_err(|e| RebaseError::TreeCreate(e.to_string()))?;
 
-        let original_commit: Commit =
-            load_object(&stopped_sha).map_err(|e| RebaseError::CommitLoad {
+        let original_commit: Commit = libra_core::utils::i18n::load_commit_decoded(&stopped_sha)
+            .map_err(|e| RebaseError::CommitLoad {
                 commit: stopped_sha.to_string(),
                 detail: e.to_string(),
             })?;
@@ -6833,7 +6869,7 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
             ) || (matches!(action, RebaseTodoAction::Squash) && !next_folds));
 
         let signoff = persisted_signoff()?;
-        let new_commit = if needs_editor {
+        let encoded = if needs_editor {
             let mut content = build_unsigned_replay_content(
                 &original_commit,
                 new_tree_id,
@@ -6864,7 +6900,7 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
             let edited_message = content.message.clone();
             let parents = content.parents.clone();
             match finalize_replayed_commit(content).await {
-                Ok(commit) => commit,
+                Ok(encoded) => encoded,
                 Err(ReplayCommitError::Identity(detail)) => {
                     return Err(RebaseError::IdentityMissing(detail));
                 }
@@ -6917,8 +6953,9 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
                 },
             })?
         };
-        save_object(&new_commit, &new_commit.id)
+        libra_core::utils::i18n::save_raw_commit(&encoded)
             .map_err(|e| RebaseError::CommitSave(e.to_string()))?;
+        let new_commit = encoded.commit;
         record_current_repo_commit_revision_with_predecessors_for_active_operation(
             new_commit.id.to_string(),
             replay_genealogy_predecessors(&original_commit, state.current_head, action),
@@ -7017,9 +7054,11 @@ async fn run_rebase_abort() -> Result<RebaseOutput, RebaseError> {
     // Restore files and index before changing HEAD. A materialization failure
     // leaves the branch/ref state untouched and the abort can be retried.
     let orig_commit: Commit =
-        load_object(&orig_head).map_err(|error| RebaseError::OriginalCommitLoad {
-            commit: orig_head.to_string(),
-            detail: error.to_string(),
+        libra_core::utils::i18n::load_commit_decoded(&orig_head).map_err(|error| {
+            RebaseError::OriginalCommitLoad {
+                commit: orig_head.to_string(),
+                detail: error.to_string(),
+            }
         })?;
     let orig_tree: Tree =
         load_object(&orig_commit.tree_id).map_err(|error| RebaseError::OriginalTreeLoad {
@@ -7447,7 +7486,7 @@ async fn run_rebase_skip(output: &OutputConfig) -> Result<RebaseOutput, RebaseEr
         .stopped_sha
         .or_else(|| state.todo.front().cloned())
         .ok_or(RebaseError::NoCommitToSkip)?;
-    let skipped_subject = match load_object::<Commit>(&skipped_sha) {
+    let skipped_subject = match libra_core::utils::i18n::load_commit_decoded(&skipped_sha) {
         Ok(commit) => Some(commit_subject_from_message(&commit.message)),
         Err(_) => None,
     };
@@ -7467,8 +7506,8 @@ async fn run_rebase_skip(output: &OutputConfig) -> Result<RebaseOutput, RebaseEr
         consume_applied_interactive_instruction()?;
     }
 
-    let current_commit: Commit =
-        load_object(&state.current_head).map_err(|e| RebaseError::CommitLoad {
+    let current_commit: Commit = libra_core::utils::i18n::load_commit_decoded(&state.current_head)
+        .map_err(|e| RebaseError::CommitLoad {
             commit: state.current_head.to_string(),
             detail: e.to_string(),
         })?;
@@ -8771,10 +8810,11 @@ async fn replay_commit_with_unified_merge(
         }
     };
 
-    let commit_to_replay: Commit = match load_object(commit_to_replay_id) {
-        Ok(c) => c,
-        Err(e) => return ReplayResult::internal(ReplayErrorKind::CommitLoad, e.to_string()),
-    };
+    let commit_to_replay: Commit =
+        match libra_core::utils::i18n::load_commit_decoded(commit_to_replay_id) {
+            Ok(c) => c,
+            Err(e) => return ReplayResult::internal(ReplayErrorKind::CommitLoad, e.to_string()),
+        };
 
     // Unchanged pick: already parented on the new base, or `--root` without
     // `--onto` replaying the original root onto itself. Reuse the original
@@ -8799,7 +8839,7 @@ async fn replay_commit_with_unified_merge(
     }
     let mut base_commits = Vec::with_capacity(commit_to_replay.parent_commit_ids.len());
     for parent_id in &commit_to_replay.parent_commit_ids {
-        let base_commit: Commit = match load_object(parent_id) {
+        let base_commit: Commit = match libra_core::utils::i18n::load_commit_decoded(parent_id) {
             Ok(commit) => commit,
             Err(error) => {
                 return ReplayResult::internal(ReplayErrorKind::BaseTreeLoad, error.to_string());
@@ -8811,7 +8851,7 @@ async fn replay_commit_with_unified_merge(
     // historical `--empty=drop` decision. The tree merge itself receives all
     // parents and therefore uses a recursive virtual base for merge commits.
     // `--root --onto` replays a parentless commit against an empty base.
-    let our_commit: Commit = match load_object(new_parent_id) {
+    let our_commit: Commit = match libra_core::utils::i18n::load_commit_decoded(new_parent_id) {
         Ok(commit) => commit,
         Err(error) => {
             return ReplayResult::internal(ReplayErrorKind::OurTreeLoad, error.to_string());
@@ -8867,7 +8907,7 @@ async fn replay_commit_with_unified_merge(
         return ReplayResult::ReadyForMessageEdit { new_tree_id };
     }
 
-    let new_commit = match create_replayed_commit(
+    let encoded = match create_replayed_commit(
         &commit_to_replay,
         new_tree_id,
         *new_parent_id,
@@ -8876,7 +8916,7 @@ async fn replay_commit_with_unified_merge(
     )
     .await
     {
-        Ok(commit) => commit,
+        Ok(encoded) => encoded,
         Err(ReplayCommitError::Identity(detail)) => {
             return ReplayResult::internal(ReplayErrorKind::IdentityMissing, detail);
         }
@@ -8897,9 +8937,10 @@ async fn replay_commit_with_unified_merge(
         }
     };
 
-    if let Err(e) = save_object(&new_commit, &new_commit.id) {
+    if let Err(e) = libra_core::utils::i18n::save_raw_commit(&encoded) {
         return ReplayResult::internal(ReplayErrorKind::CommitSave, e.to_string());
     }
+    let new_commit = encoded.commit;
     if let Err(error) = record_current_repo_commit_revision_with_predecessors_for_active_operation(
         new_commit.id.to_string(),
         replay_genealogy_predecessors(&commit_to_replay, *new_parent_id, action),
@@ -9012,9 +9053,14 @@ fn rebase_sign_failpoint_matches(source_oid: Option<&ObjectHash>) -> bool {
 /// written (callers persist only after this returns `Ok`).
 async fn finalize_replayed_commit(
     content: UnsignedReplayContent,
-) -> Result<Commit, ReplayCommitError> {
+) -> Result<libra_core::utils::i18n::EncodedCommitObject, ReplayCommitError> {
     use crate::command::history_config::{CommitSigningPolicy, commit_signing_policy};
 
+    let commit_encoding = libra_core::utils::i18n::read_commit_encoding()
+        .await
+        .map_err(|error| {
+            ReplayCommitError::Signing(format!("failed to read i18n.commitEncoding: {error:#}"))
+        })?;
     let policy = commit_signing_policy(false)
         .await
         .map_err(|error| ReplayCommitError::Signing(error.to_string()))?;
@@ -9026,26 +9072,31 @@ async fn finalize_replayed_commit(
                 "test-injected rebase signing failure".to_string(),
             ));
         }
-        crate::command::commit::vault_sign_commit(
+        crate::command::commit::vault_sign_commit_with_key_and_encoding(
             &content.tree_id,
             &content.parents,
             &content.author,
             &content.committer,
             &content.message,
+            commit_encoding.as_deref(),
             force,
+            None,
         )
         .await
         .map_err(|error| ReplayCommitError::Signing(error.to_string()))?
     } else {
         None
     };
-    Ok(Commit::new(
-        content.author,
-        content.committer,
+    libra_core::utils::i18n::build_encoded_commit_bytes(
         content.tree_id,
         content.parents,
-        &format_commit_msg(&content.message, gpgsig.as_deref()),
-    ))
+        content.author,
+        content.committer,
+        &content.message,
+        commit_encoding.as_deref(),
+        gpgsig.as_deref(),
+    )
+    .map_err(|error| ReplayCommitError::Signing(format!("failed to serialize commit: {error}")))
 }
 
 /// Build the commit that replaces `original_commit` on the new base.
@@ -9084,7 +9135,7 @@ async fn build_unsigned_replay_content(
             }
         }
         RebaseTodoAction::Fixup => {
-            let target: Commit = load_object(&new_parent_id)
+            let target: Commit = libra_core::utils::i18n::load_commit_decoded(&new_parent_id)
                 .map_err(|error| ReplayCommitError::ObjectLoad(error.to_string()))?;
             UnsignedReplayContent {
                 author: target.author.clone(),
@@ -9096,7 +9147,7 @@ async fn build_unsigned_replay_content(
             }
         }
         RebaseTodoAction::Squash => {
-            let target: Commit = load_object(&new_parent_id)
+            let target: Commit = libra_core::utils::i18n::load_commit_decoded(&new_parent_id)
                 .map_err(|error| ReplayCommitError::ObjectLoad(error.to_string()))?;
             let (target_clean, _) = parse_commit_msg(&target.message);
             let (this_clean, _) = parse_commit_msg(&original_commit.message);
@@ -9111,7 +9162,7 @@ async fn build_unsigned_replay_content(
             }
         }
         RebaseTodoAction::Amend => {
-            let target: Commit = load_object(&new_parent_id)
+            let target: Commit = libra_core::utils::i18n::load_commit_decoded(&new_parent_id)
                 .map_err(|error| ReplayCommitError::ObjectLoad(error.to_string()))?;
             // The replacement message is unsigned content; the signing exit
             // decides whether the folded commit gets a fresh signature.
@@ -9126,7 +9177,7 @@ async fn build_unsigned_replay_content(
             }
         }
         RebaseTodoAction::FixupKeep | RebaseTodoAction::FixupKeepEdit => {
-            let target: Commit = load_object(&new_parent_id)
+            let target: Commit = libra_core::utils::i18n::load_commit_decoded(&new_parent_id)
                 .map_err(|error| ReplayCommitError::ObjectLoad(error.to_string()))?;
             let (this_clean, _) = parse_commit_msg(&original_commit.message);
             UnsignedReplayContent {
@@ -9155,7 +9206,7 @@ async fn create_replayed_commit(
     new_parent_id: ObjectHash,
     action: RebaseTodoAction,
     signoff: Option<&str>,
-) -> Result<Commit, ReplayCommitError> {
+) -> Result<libra_core::utils::i18n::EncodedCommitObject, ReplayCommitError> {
     let content =
         build_unsigned_replay_content(original_commit, tree_id, new_parent_id, action, signoff)
             .await?;
@@ -9187,11 +9238,11 @@ fn amend_replacement_message(message: &str) -> String {
 /// conservatively reports `false` (keep the commit) so a transient error never
 /// silently discards work.
 async fn commit_starts_empty(commit_id: &ObjectHash) -> bool {
-    let Ok(commit) = load_object::<Commit>(commit_id) else {
+    let Ok(commit) = libra_core::utils::i18n::load_commit_decoded(commit_id) else {
         return false;
     };
     match commit.parent_commit_ids.first() {
-        Some(parent_id) => match load_object::<Commit>(parent_id) {
+        Some(parent_id) => match libra_core::utils::i18n::load_commit_decoded(parent_id) {
             Ok(parent) => commit.tree_id == parent.tree_id,
             Err(_) => false,
         },
@@ -9212,7 +9263,8 @@ async fn collect_commits_from_root(head_id: &ObjectHash) -> Result<Vec<ObjectHas
     let mut current_id = *head_id;
     loop {
         commits.push(current_id);
-        let commit: Commit = load_object(&current_id).map_err(|e| e.to_string())?;
+        let commit: Commit =
+            libra_core::utils::i18n::load_commit_decoded(&current_id).map_err(|e| e.to_string())?;
         if commit.parent_commit_ids.is_empty() {
             break;
         }
@@ -9245,7 +9297,8 @@ async fn collect_commits_to_replay(
     // Walk backwards from head, collecting commits until the shared history.
     while !base_history.contains(&current_id) {
         commits.push(current_id);
-        let commit: Commit = load_object(&current_id).map_err(|e| e.to_string())?;
+        let commit: Commit =
+            libra_core::utils::i18n::load_commit_decoded(&current_id).map_err(|e| e.to_string())?;
         if commit.parent_commit_ids.is_empty() {
             break; // Reached a root without meeting the base's history
         }

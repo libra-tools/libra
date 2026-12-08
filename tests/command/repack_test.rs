@@ -1782,3 +1782,96 @@ fn plm08_tc0129_repack_ad_verify_pack_and_big_file_archive_zip() {
         "zip archive must start with PK\\x03\\x04"
     );
 }
+
+#[test]
+fn gic02_tc3424_repack_write_bitmaps_config() {
+    let bitmap_files = |repo: &Path| -> Vec<std::path::PathBuf> {
+        let pack_dir = repo.join(".libra").join("objects").join("pack");
+        let Ok(entries) = fs::read_dir(&pack_dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "bitmap"))
+            .collect()
+    };
+
+    // 1. `-c repack.writebitmaps=true repack -a -d` generates a `.bitmap` file.
+    {
+        let repo = repo_with_history();
+        let p = repo.path();
+        let out = run_libra_command(&["-c", "repack.writebitmaps=true", "repack", "-a", "-d"], p);
+        assert_cli_success(&out, "-c repack.writebitmaps=true repack -a -d");
+        assert_eq!(
+            bitmap_files(p).len(),
+            1,
+            "repack.writebitmaps=true with -a -d must write a .bitmap file"
+        );
+    }
+
+    // 2. `-c repack.writebitmaps=false repack -a -d` omits `.bitmap`, while `-b` overrides it.
+    {
+        let repo = repo_with_history();
+        let p = repo.path();
+        let out = run_libra_command(
+            &["-c", "repack.writebitmaps=false", "repack", "-a", "-d"],
+            p,
+        );
+        assert_cli_success(&out, "-c repack.writebitmaps=false repack -a -d");
+        assert!(
+            bitmap_files(p).is_empty(),
+            "repack.writebitmaps=false must not write a .bitmap file"
+        );
+
+        let override_out = run_libra_command(
+            &[
+                "-c",
+                "repack.writebitmaps=false",
+                "repack",
+                "-a",
+                "-d",
+                "-b",
+            ],
+            p,
+        );
+        assert_cli_success(&override_out, "-b overrides repack.writebitmaps=false");
+        assert_eq!(
+            bitmap_files(p).len(),
+            1,
+            "explicit -b must override repack.writebitmaps=false"
+        );
+    }
+
+    // 3. Incremental repack with `repack.writebitmaps=true` fails closed (exit 128), matching Git.
+    {
+        let repo = repo_with_history();
+        let p = repo.path();
+        let out = run_libra_command(&["-c", "repack.writebitmaps=true", "repack"], p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "incremental repack with repack.writebitmaps=true must fail with exit 128; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Incremental repacks are incompatible with bitmap indexes"),
+            "unexpected stderr: {stderr}"
+        );
+    }
+
+    // 4. Malformed boolean fails closed.
+    {
+        let repo = repo_with_history();
+        let p = repo.path();
+        let out = run_libra_command(
+            &["-c", "repack.writebitmaps=maybe", "repack", "-a", "-d"],
+            p,
+        );
+        assert!(
+            !out.status.success(),
+            "malformed repack.writebitmaps must fail closed"
+        );
+    }
+}

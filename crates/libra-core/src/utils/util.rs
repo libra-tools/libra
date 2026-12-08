@@ -93,6 +93,116 @@ pub fn global_work_tree_override() -> Option<&'static std::path::Path> {
         .map(std::path::PathBuf::as_path)
 }
 
+/// Return `true` when an explicit worktree override (`--work-tree` or a
+/// non-empty `GIT_WORK_TREE` environment variable) is active for this
+/// invocation (`GIC-17` / `GIC-14`).
+pub fn has_explicit_work_tree_override() -> bool {
+    global_work_tree_override().is_some()
+        || env::var_os("GIT_WORK_TREE").is_some_and(|v| !v.is_empty())
+}
+
+fn explicit_work_tree_override_path() -> Option<PathBuf> {
+    if let Some(path) = global_work_tree_override() {
+        return Some(path.to_path_buf());
+    }
+    let raw = env::var_os("GIT_WORK_TREE")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(raw);
+    if candidate.is_absolute() {
+        Some(candidate)
+    } else {
+        Some(cur_dir().join(candidate))
+    }
+}
+
+/// Structured error returned when reading or parsing `core.bare` fails during
+/// effective bare-repository classification (`GIC-17` / `GIC-14`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BareClassificationError {
+    /// `core.bare` is present in config but is not a recognized Git boolean.
+    #[error("invalid core.bare value '{0}': expected true/false/yes/no/on/off/1/0")]
+    InvalidCoreBare(String),
+    /// Reading `core.bare` from the repository config store failed.
+    #[error("cannot read core.bare to classify this repository: {0}")]
+    ReadFailed(String),
+}
+
+async fn read_core_bare_config_value() -> Result<Option<String>, String> {
+    if let Some(entry) = crate::internal::config::current_cli_config_override_last("core.bare") {
+        return Ok(Some(entry.value));
+    }
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|err| err.to_string())? {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::worktree_scope::request_db()
+                .await
+                .map_err(|err| err.to_string())?;
+            ConfigKv::get_with_conn(&db, "core.bare")
+                .await
+                .map(|opt| opt.map(|entry| entry.value))
+                .map_err(|err| err.to_string())
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                .await
+                .map_err(|err| err.to_string())?;
+            ConfigKv::get_with_store(store.as_ref(), "core.bare")
+                .await
+                .map(|opt| opt.map(|entry| entry.value))
+                .map_err(|err| err.to_string())
+        }
+    }
+}
+
+fn classify_effective_bare(
+    configured_bare: bool,
+    global_bare: bool,
+    explicit_work_tree: bool,
+) -> bool {
+    if explicit_work_tree {
+        false
+    } else if global_bare {
+        true
+    } else {
+        configured_bare
+    }
+}
+
+/// Classify whether the current repository is effectively bare for this
+/// invocation, following Git's `setup.c` precedence across both SQLite and
+/// Redb:
+///
+/// 1. Explicit `--work-tree` / non-empty `GIT_WORK_TREE` supplies a working
+///    tree and overrides both global `--bare` and `core.bare=true`.
+/// 2. Global `--bare` marks the invocation as bare without mutating
+///    `core.bare`.
+/// 3. Persisted or `-c` `core.bare` boolean config determines bareness
+///    (default `false` when unset; unparseable values fail closed).
+///
+/// `core.bare` is validated whenever present so corrupt configuration fails
+/// closed even when an explicit worktree override is active, matching Git.
+pub async fn is_effective_bare_repository() -> Result<bool, BareClassificationError> {
+    let configured_bare = match read_core_bare_config_value().await {
+        Ok(Some(value)) => crate::internal::config::parse_git_bool(&value)
+            .ok_or(BareClassificationError::InvalidCoreBare(value))?,
+        Ok(None) => false,
+        Err(error) => return Err(BareClassificationError::ReadFailed(error)),
+    };
+
+    Ok(classify_effective_bare(
+        configured_bare,
+        global_bare_context_active(),
+        has_explicit_work_tree_override(),
+    ))
+}
+
+/// Return `true` when the current invocation has an effective working tree
+/// (the logical inverse of [`is_effective_bare_repository`]).
+pub async fn has_effective_work_tree() -> Result<bool, BareClassificationError> {
+    Ok(!is_effective_bare_repository().await?)
+}
+
 pub const NO_LAZY_FETCH_ENV: &str = "GIT_NO_LAZY_FETCH";
 
 tokio::task_local! {
@@ -1050,13 +1160,37 @@ fn try_get_paths_full_with_storage_lookup(
                 "not a libra repository",
             ));
         }
-        let work_tree = GLOBAL_WORK_TREE_OVERRIDE
-            .get()
-            .cloned()
-            .or_else(|| resolve_configured_worktree(git_dir))
-            .or_else(|| git_dir.parent().map(std::path::Path::to_path_buf))
-            .ok_or_else(|| io::Error::other("git-dir has no parent for a work tree"))?;
-        return Ok((git_dir.clone(), work_tree, git_dir.clone()));
+        let common = worktree_common_storage(git_dir)?;
+        let work_tree = explicit_work_tree_override_path()
+            .or_else(|| {
+                if global_bare_context_active() {
+                    None
+                } else {
+                    resolve_configured_worktree(git_dir)
+                        .or_else(|| git_dir.parent().map(std::path::Path::to_path_buf))
+                }
+            })
+            .unwrap_or_else(|| git_dir.clone());
+        return Ok((common, work_tree, git_dir.clone()));
+    }
+    if global_bare_context_active() {
+        // Git's global `--bare` treats the current directory as `GIT_DIR`
+        // when neither `--git-dir` nor `GIT_DIR` was specified, without
+        // mutating `core.bare` or discovering a parent worktree's `.libra`.
+        let mut bare_dir = path.unwrap_or_else(cur_dir);
+        if !bare_dir.is_absolute() {
+            bare_dir = env::current_dir()?.join(bare_dir);
+        }
+        if !is_valid_storage_dir(&bare_dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{bare_dir:?} is not a libra repository"),
+            ));
+        }
+        let gitdir = fs::canonicalize(&bare_dir).unwrap_or(bare_dir);
+        let common = worktree_common_storage(&gitdir)?;
+        let workdir = explicit_work_tree_override_path().unwrap_or_else(|| gitdir.clone());
+        return Ok((common, workdir, gitdir));
     }
     let mut path = path.unwrap_or_else(cur_dir);
     if !path.is_absolute() {
@@ -1098,7 +1232,9 @@ fn try_get_paths_full_with_storage_lookup(
                 // legitimate command cwd values. A normal `.libra` metadata
                 // child still cannot climb to the enclosing main worktree.
                 resolve_managed_workspace_common(&path, &path, &path)?;
-                let workdir = resolve_configured_worktree(&path).unwrap_or_else(|| path.clone());
+                let workdir = explicit_work_tree_override_path()
+                    .or_else(|| resolve_configured_worktree(&path))
+                    .unwrap_or_else(|| path.clone());
                 return Ok((path.clone(), workdir, path.clone()));
             }
             // The exact metadata root is a legitimate storage cwd (including
@@ -1114,7 +1250,9 @@ fn try_get_paths_full_with_storage_lookup(
                 let common = worktree_common_storage(&gitdir)?;
                 if let Some(workdir) = path.parent() {
                     let common = resolve_managed_workspace_common(workdir, &gitdir, &common)?;
-                    return Ok((common, workdir.to_path_buf(), gitdir));
+                    let resolved_workdir =
+                        explicit_work_tree_override_path().unwrap_or_else(|| workdir.to_path_buf());
+                    return Ok((common, resolved_workdir, gitdir));
                 }
             }
             if metadata_boundary
@@ -1158,7 +1296,8 @@ fn try_get_paths_full_with_storage_lookup(
             let gitdir = fs::canonicalize(&standard_repo).unwrap_or(standard_repo);
             let common = worktree_common_storage(&gitdir)?;
             let common = resolve_managed_workspace_common(&path, &gitdir, &common)?;
-            return Ok((common, path.clone(), gitdir));
+            let workdir = explicit_work_tree_override_path().unwrap_or_else(|| path.clone());
+            return Ok((common, workdir, gitdir));
         }
 
         // `clone --separate-git-dir`: `.libra` is a file holding a `gitdir:`
@@ -1169,7 +1308,8 @@ fn try_get_paths_full_with_storage_lookup(
             let gitdir = fs::canonicalize(&pointer_gitdir).unwrap_or(pointer_gitdir);
             let common = worktree_common_storage(&gitdir)?;
             let common = resolve_managed_workspace_common(&path, &gitdir, &common)?;
-            return Ok((common, path.clone(), gitdir));
+            let workdir = explicit_work_tree_override_path().unwrap_or_else(|| path.clone());
+            return Ok((common, workdir, gitdir));
         }
 
         if (path.join(DATABASE).exists()
@@ -1178,7 +1318,9 @@ fn try_get_paths_full_with_storage_lookup(
             && !is_global_libra_home(&path)
         {
             resolve_managed_workspace_common(&path, &path, &path)?;
-            let workdir = resolve_configured_worktree(&path).unwrap_or_else(|| path.clone());
+            let workdir = explicit_work_tree_override_path()
+                .or_else(|| resolve_configured_worktree(&path))
+                .unwrap_or_else(|| path.clone());
             return Ok((path.clone(), workdir, path.clone()));
         }
 
@@ -10134,5 +10276,39 @@ mod lazy_fetch_suppression_tests {
             with_lazy_fetch_suppressed_if(true, async { is_lazy_fetch_suppressed() }).await;
         assert!(conditional_true);
         assert!(!is_lazy_fetch_suppressed());
+    }
+}
+
+#[cfg(test)]
+mod effective_bare_classification_tests {
+    use super::*;
+
+    #[test]
+    fn effective_bare_precedence_matrix() {
+        // Explicit `--work-tree` / `GIT_WORK_TREE` beats both `--bare` and `core.bare=true`.
+        assert!(!classify_effective_bare(true, true, true));
+        assert!(!classify_effective_bare(true, false, true));
+        assert!(!classify_effective_bare(false, true, true));
+        assert!(!classify_effective_bare(false, false, true));
+
+        // Global `--bare` beats `core.bare=false` when no explicit worktree is given.
+        assert!(classify_effective_bare(false, true, false));
+        assert!(classify_effective_bare(true, true, false));
+
+        // Otherwise persisted / `-c` `core.bare` decides.
+        assert!(classify_effective_bare(true, false, false));
+        assert!(!classify_effective_bare(false, false, false));
+    }
+
+    #[test]
+    fn bare_classification_error_messages_match_contract() {
+        assert_eq!(
+            BareClassificationError::InvalidCoreBare("maybe".to_string()).to_string(),
+            "invalid core.bare value 'maybe': expected true/false/yes/no/on/off/1/0"
+        );
+        assert_eq!(
+            BareClassificationError::ReadFailed("boom".to_string()).to_string(),
+            "cannot read core.bare to classify this repository: boom"
+        );
     }
 }

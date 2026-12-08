@@ -376,6 +376,10 @@ impl Pager {
         self.write_all(text.as_bytes())
     }
 
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> CliResult<()> {
+        self.write_all(bytes)
+    }
+
     pub fn write_line(&mut self, line: &str) -> CliResult<()> {
         self.write_str(line)?;
         self.write_all(b"\n")

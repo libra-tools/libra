@@ -532,3 +532,8 @@ Git 的 porcelain v1 不包含 upstream tracking 信息；porcelain v2 会添加
 
 - **参数与解析对齐（`GIC-04` / `#638`）**：支持 `-M=<score>`（含非 UTF-8 `OsStr` argv）、对齐 Git 的仅紧贴 `-u[<mode>]` 语义（`TC-3614`），并新增 `--ignore-submodules[=<when>]`。
 - **Porcelain v2 头部与冲突状态（`TC-2734`、`TC-2773`、`TC-2804`）**：按 `# branch.oid` 在前、`# branch.head` 在后的顺序输出，准确格式化 `# branch.ab +0 -0` / `+? -?` 与 `[different]`，将未合并冲突路径排除出 `staged.deleted`，并在 revert 冲突期间输出 `You are currently reverting commit <short-oid>.` 提示。
+
+## Wave AH 补充说明（`GIC-02`、`GIC-14`、`GIC-17`）
+
+- **`status.displayCommentPrefix`（`GIC-02` / `#557`）**：支持级联 `status.displayCommentPrefix`（`TC-2812`/`TC-2813`）。
+- **全局 `--bare` 与 `--work-tree`/`GIT_WORK_TREE` 优先级（`GIC-14`、`GIC-17`）**：无显式工作树时拒绝全局 `--bare`，显式 `--work-tree` 或非空 `GIT_WORK_TREE` 按 Git `setup.c` 优先级覆盖 `core.bare=true` 与全局 `--bare`。

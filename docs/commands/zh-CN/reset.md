@@ -67,7 +67,7 @@ libra reset --recover <uuid> [--confirm <path>]
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会物化整个工作区而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时，`libra reset` 遵循 `.libra/info/sparse-checkout` 规则，仅物化范围内路径并保留范围外条目的 `skip-worktree` 位（Wave AH `CSR2-01` / `CFP-17`）。
 
 | 标志 | 长选项 | 值 | 说明 |
 |------|------|-------|-------------|
@@ -316,3 +316,9 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 ## Wave AE 补充说明（`MP2-06`）
 
 - 对齐 reset/quit 流程中 autostash 保留的 stderr 提示输出（`TC-1824`、`TC-1825`）。
+
+## Wave AH 补充说明（`CSR2-01`、`CFP-17`、`CSN-04`、`GIC-14`、`GIC-17`）
+
+- **稀疏检出感知重置（`CSR2-01`、`CFP-17`）**：解除旧 CLI 稀疏守卫，遵循 `.libra/info/sparse-checkout` 并保留 cone 外 `skip-worktree` 位。
+- **显式 `--work-tree` / `GIT_WORK_TREE` 覆盖 `core.bare=true` 与 `--bare`（`GIC-14`、`GIC-17`）**：`GIT_WORK_TREE=<dir> GIT_DIR=<bare> libra reset --hard` 按 Git `setup.c` 优先级填充 `<dir>`（`TC-2569` / `t7103#7`）；`reset --soft` 在裸仓保持可用，其余模式在无工作树时 fail-closed。
+- **提交编码（`CSN-04` / `#762`）**：`HEAD is now at ...` 摘要按 `i18n.logOutputEncoding` 解码输出。

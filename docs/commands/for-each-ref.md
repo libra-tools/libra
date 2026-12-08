@@ -127,3 +127,8 @@ Compatibility tier is `partial`. `--contains` / `--no-contains` are supported (f
 ## Structured Output
 
 `--json` and `--machine` return the standard Libra envelope. `data` is an array of entries with `refname`, `objectname`, and `objecttype` fields, plus an optional `symref` field (the target ref name) present only for symbolic refs such as `refs/remotes/<remote>/HEAD`.
+
+## Wave AH Notes (`RBT-01`, `LSD-15`)
+
+- **`%(tag)` & `%(trailers[:opts])` atoms (`RBT-01` / `#533`)**: renders annotated tag header names (`%(tag)`) and RFC 822 commit/tag message trailers (`%(trailers)` with `only`, `unfold`, `valueonly`, `separator=...`, `key=...`; `TC-2853`/`TC-2932`).
+- **Custom replace namespace enumeration & globs (`LSD-15` / `#960`)**: enumerates loose replace refs under `refs/replace/*` and custom `refs/replace*/*` (`GIT_REPLACE_REF_BASE`) namespaces with Git wildmatch globs such as `'refs/replace*/**'` (`TC-1736`).

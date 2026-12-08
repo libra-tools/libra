@@ -47,6 +47,7 @@ flowchart TD
 - 2026-12-05（Wave AB `RBT-10` / #699）：新增 `%(type)` 原子（附注标签头目标类型，非 tag ref 为空）与 `--sort=[-]type` 排序键（与 `branch --sort=[-]type` 共享语义，相等键均按 `refname` 升序兜底）。回归：`for_each_ref_test::*type*`、`branch_test::sort_*`。
 - 2026-12-06（Wave AC `RBT-03` & `CSN-14`，关闭 `DEFER-553-01`/`DEP-553-03`/`DEFER-PM-08`）：枚举任意 `refs/*` 自定义命名空间、未配置远端引用（含 direct detached remote `HEAD`）、可解析的 `refs/*` 符号引用与 `refs/notes/*`，并补齐 `t6302 #48..62` `--start-after` 全量回归。
 - 历史结论：`src/command/for_each_ref.rs` 已通过 `src/cli.rs::Commands::ForEachRef` 公开；早期“未公开 CLI”的记录已经过期，当前状态以源码和本页“当前状态”为准。
+- 2026-12-08 Wave AH（`RBT-01`/`LSD-15`）：新增 `%(tag)`、`%(trailers[:opts])` 及 `refs/replace*/*` 命名空间与 wildmatch 通配枚举。
 
 ## 当前状态
 

@@ -103,3 +103,7 @@ libra --json repack -a -d
   `loose-objects` and `incremental-repack` tasks share this writer).
 - [`libra index-pack`](index-pack.md) — build the index for an existing pack.
 - [`libra verify-pack`](verify-pack.md) — validate a pack and its index.
+
+## Wave AH Notes (`GIC-02`)
+
+- **`repack.writeBitmaps` config (`#557`)**: honors cascaded `repack.writeBitmaps` (`-c` and persistent config) when generating pack bitmaps (`TC-3424`).

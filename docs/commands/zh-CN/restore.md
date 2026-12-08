@@ -50,7 +50,7 @@ restore --merge checks every matched path before it writes the index or the work
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会物化整个工作区而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时，`libra restore` 遵循 `.libra/info/sparse-checkout` 规则，仅物化范围内路径并保留范围外条目的 `skip-worktree` 位（Wave AH `CSR2-01` / `CFP-17`）。
 
 | 选项 | 短选项 | 长选项 | 说明 |
 |--------|-------|------|-------------|
@@ -294,3 +294,7 @@ reset and restore accept the main branch.
 
 - **长驻 `filter-process` 协议（`CSR2-06` / `#705`）**：恢复工作区文件时遵循 `filter.<driver>.process` 长驻 smudge/clean 过滤器。
 - **并行 checkout worker（`CSR2-07` / `CSR2-08`）**：并行恢复工作区文件时支持 `checkout.workers` 并输出 `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 事件。
+
+## Wave AH 补充说明（`CSR2-01`、`CFP-17`）
+
+- **稀疏检出感知恢复**：解除旧 CLI 稀疏守卫，`libra restore` 遵循 `.libra/info/sparse-checkout` 规则并在不触发多余 promisor 拉取的前提下保留 cone 外 `skip-worktree` 位。

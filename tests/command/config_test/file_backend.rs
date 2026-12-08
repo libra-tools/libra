@@ -615,7 +615,23 @@ fn test_cf_87_predicates() {
     assert!(text.contains("remote.origin.url=git://h/r"), "{text}");
     assert!(text.contains("section.sub.key=value"), "{text}");
     assert!(text.contains("core.name=V"), "{text}");
-    assert!(text.contains("core.flag=true"), "{text}");
+    assert!(
+        text.lines().any(|line| line == "core.flag"),
+        "valueless key should print without `=true` (Git parity): {text}"
+    );
+    let flag_bool = run_libra_command(
+        &[
+            "config",
+            "--file",
+            "syntax.cfg",
+            "--bool",
+            "--get",
+            "core.flag",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&flag_bool, "bool get core.flag");
+    assert_eq!(String::from_utf8_lossy(&flag_bool.stdout).trim(), "true");
     assert!(text.contains("core.quoted=a\nb\t\"c\""), "{text}");
     assert!(text.contains("core.continued=onetwo"), "{text}");
     let quoted = run_libra_command(

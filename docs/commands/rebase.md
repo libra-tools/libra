@@ -50,7 +50,7 @@ Worktree materialization is mode-aware (plan issues/470 FM-02): files are create
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would rewrite the working tree (or the index/stash) around the whole tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: sparse-aware rewriting is not implemented for `rebase` yet (use `sparse-checkout disable` first or run in a full checkout).
 
 | Option | Long | Description |
 |--------|------|-------------|
@@ -524,3 +524,7 @@ remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`
 
 - Executes the `post-checkout` hook on rebase checkout transitions (`TC-0421`, `TC-0422`; `GIC-07` / `#686`).
 - Honors `GIT_REFLOG_ACTION` across SQLite and Redb reflog writers, emits Git-exact rebase `%gs` reflog messages, and supports `--apply` compatibility mode (`LSD-27` / `#1040`).
+
+## Wave AH Notes (`CSN-04`)
+
+- **Non-UTF-8 `i18n.commitEncoding` / `i18n.logOutputEncoding` preservation (`#762`)**: preserves commit `encoding <charset>` headers and raw non-UTF-8 messages across `rebase`, conflict stops, `COMMIT_EDITMSG`, and `rebase --continue` (`t3434` / `TC-2333`).

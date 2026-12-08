@@ -24,7 +24,7 @@ libra mv [<options>] <source>... <destination>
 | Dry run | `-n` | `--dry-run` | 显示会移动什么，但不实际执行任何移动。 |
 | Force | `-f` | `--force` | 覆盖已有目标文件，而不是报告错误。仅适用于普通文件和符号链接；目录不能被覆盖。 |
 | Skip errors | `-k` | `--skip-errors` | 跳过无效来源候选，并移动剩余有效候选。 |
-| Sparse | | `--sparse` | 接受 Git 的 sparse-checkout 标志；Libra 不维护 sparse-checkout 状态，因此这是 no-op。 |
+| Sparse | | `--sparse` | 允许移动位于活跃 `.libra/info/sparse-checkout` cone 之外的 `skip-worktree` 文件或目录；未传 `--sparse` 时按 Git 语义拒绝越界移动（`CSR2-01` / `t7002`）。 |
 
 ### 选项细节
 
@@ -69,7 +69,7 @@ $ libra mv -k missing.rs tracked.rs src/
 
 **`--sparse`**
 
-为 Git CLI 兼容而接受。Libra 没有 sparse-checkout cone 状态，因此该标志不会改变 move plan、文件系统写入、索引更新或结构化输出。
+允许移动位于活跃 `.libra/info/sparse-checkout` cone 之外的已跟踪文件或目录（`skip-worktree` 条目）。未传 `--sparse` 时拒绝越界移动并输出与 Git 对齐的稀疏检出提示（`CSR2-01` / `#551`）。
 
 ## 常用命令
 
@@ -95,7 +95,7 @@ libra mv -f src/draft.rs src/final.rs
 # 跳过无效来源
 libra mv -k missing.rs tracked.rs src/
 
-# 接受 Git sparse 标志并作为 no-op
+# 允许移动位于 sparse-checkout cone 之外的条目
 libra mv --sparse old.rs new.rs
 
 # Verbose 输出
@@ -135,7 +135,7 @@ Renaming old.rs to new.rs
 - dry-run 输出报告计划的移动对，不改变文件系统或索引
 - `moves` / `index_updates` 只列出实际计划或移动的来源候选
 - `-k` / `--skip-errors` 增加 `skipped` 数组——每个被丢弃的来源一条 `{ "source", "reason" }`（如缺失或未跟踪的来源）。无跳过时省略该字段。人类模式对跳过保持静默（与 Git `mv -k` 一致），细节仅在 JSON 中体现。
-- `--sparse` 是 no-op，不会增加 `sparse` 字段
+- `--sparse` 允许移动 cone 外的 `skip-worktree` 条目（不改变顶层 JSON schema）
 
 示例：
 
@@ -229,9 +229,9 @@ Libra 遵循与 Git 的 `mv` 和 Unix `mv` 命令相同的约定：最后一个�
 
 代价是命令要求至少两个参数，并且语义会根据目标是否为已有目录而变化。这与 Unix `mv` 和 Git `mv` 的取舍相同，几十年的使用证明它在实践中是直观的。
 
-### 为什么 `--sparse` 是 no-op？
+### `--sparse` 如何工作？
 
-Git 的 `mv` 支持 `--sparse`，以允许移动 sparse-checkout cone 外的文件。Libra 尚未实现 sparse checkout 状态，因此没有需要放宽的 cone 成员关系。该标志被接受是为了让 Git 兼容脚本继续工作，但它不会改变正常的仓库边界校验。
+Git 的 `mv` 支持 `--sparse` 以允许移动 sparse-checkout cone 外的文件或目录。自 Wave AH（`CSR2-01` / `#551`）起，Libra 默认强制执行 `.libra/info/sparse-checkout` 越界 `skip-worktree` 保护，并在传入 `--sparse` 时允许移动 cone 外文件或目录（覆盖 `t7002-mv-sparse-checkout.sh`）。
 
 ### 为什么验证 tracked 状态？
 
@@ -243,7 +243,7 @@ Git 的 `mv` 支持 `--sparse`，以允许移动 sparse-checkout cone 外的文�
 
 ### 这与 Git 和 jj 如何比较？
 
-Git 的 `mv` 命令设计类似：它在工作树中移动文件并更新索引。Libra 支持常用 Git 标志，包括 `-k` / `--skip-errors`；`--sparse` 在 Libra 具备 sparse-checkout 状态前作为 no-op 接受。
+Git 的 `mv` 命令设计类似：它在工作树中移动文件并更新索引。Libra 支持常用 Git 标志，包括 `-k` / `--skip-errors` 以及真实的 `--sparse` 越界移动保护（`CSR2-01`）。
 
 jj 没有 `mv` 命令。因为 jj 使用工作树自动快照，文件移动会由 working-copy 扫描器自动检测。用户只需使用系统 `mv` 命令移动文件，jj 会在下一次快照中记录更改。这对简单重命名效果很好，但对于大型重构，无法可靠地区分移动和删除后新建。
 
@@ -260,7 +260,7 @@ Libra 提供显式 `mv` 命令（类似 Git），因为其基于索引的模型�
 | 强制覆盖 | `-f` / `--force` | `-f` / `--force` | N/A |
 | 结构化 JSON 输出 | `--json` / `--machine` | N/A | N/A |
 | 跳过错误 | `-k` / `--skip-errors` | `-k` | N/A |
-| Sparse checkout | `--sparse` 作为 no-op 接受 | `--sparse` | N/A |
+| Sparse checkout | `--sparse`（强制校验稀疏规则） | `--sparse` | N/A |
 
 注意：jj 没有专用 mv 命令。文件重命名由 working-copy 快照机制自动检测。
 
@@ -287,3 +287,7 @@ mv renames a directory to a new nonexistent path.
 上游 `t6421#1`（`TC-0733`，#755 AC3）的 partial-clone 目录重命名合并端到端核验已在 Wave AG（`GAW-08` / `#755`，关闭 `DEFER-WC-02`）通过：`trace2::start_promisor_fetch` 在最小化 partial-clone 合并预取时输出 `GIT_TRACE2_PERF` 与 `GIT_TRACE2_EVENT` 记录，且 Unicode 路径重命名补丁（`t4120#9` / `TC-3106`）已通过 `libra apply --stat -p3` 端到端验证。
 
 目标路径的任一父分量是符号链接时，`libra mv`（含 `-f`）以 `LBR-CLI-003` 和 `destination is beyond a symbolic link` 拒绝，索引不变。
+
+## Wave AH 补充说明（`CSR2-01`）
+
+- **真实稀疏检出强制校验（`#551`）**：将 `--sparse` 从 no-op 升级为完整 Git 语义——默认拒绝涉及 cone 外 `skip-worktree` 条目的移动，传入 `--sparse` 时允许移动 cone 外文件或目录（`t7002` / `TC-2040..TC-2057`）。

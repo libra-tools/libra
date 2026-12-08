@@ -44,6 +44,7 @@ flowchart TD
 - 2026-07-14 P1-09：新增共享严格 revision/object resolver，覆盖 `@`、数字 reflog selector、typed/recursive peel、完整 tag ref、`REV:path` 与 SHA-256；`cat-file`/`read-tree`/`commit-tree` 和 commit-ish 消费者共用同一错误分类，回归目标为 `compat_rev_parse_peel_selectors`。
 - 2026-10-20 RV-01/RV-02（issue #479）：共享解析器新增 index path spec（`:<path>`/`:<n>:<path>`，stage 0–3，`./`/`../` 相对 cwd，越出工作树拒绝；缺失路径或 stage-0 缺失 → `LBR-CLI-003`/129）与提交消息搜索（`:/<regex>`/`<rev>^{/<regex>}`，全部本地 ref + HEAD 为起点、按提交时间最新优先、`!-`/`!!`/裸 `!` 前缀语义、`regex` crate 线性时间 + 10 MiB 编译上限，只读提交对象）；矩阵回归为 `rev_parse_test::test_rev_parse_index_path_matrix`（M-IDX I1–I8）、`test_rev_parse_message_search_matrix`（M-MSG M1–M9）、`test_cat_file_and_show_accept_index_path`，退出码契约行追加进 `plumbing_exit_contract_test`（I7、I8、M5–M7）。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`GIC-02`/`GIC-14`/`GIC-17`）：接入 `transfer.hideRefs` 及统一有效裸仓分类优先级。
 
 ## 当前状态
 

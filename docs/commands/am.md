@@ -232,3 +232,8 @@ am applies mail series to an unborn branch.
 - **Empty input & `--empty` validation (`DFP-01` / `#529`)**: rejects empty patch input with exit `128` and validates `--empty=<stop|drop|keep>` strictly.
 - **`am -3` `rerere` integration**: records/replays conflicts via native `.libra/rr-cache` and cleans `.libra/MERGE_RR` on `--continue`/`--skip`/`--abort`.
 - **Git-parity `--abort` / `--skip` & native `.libra/` state cleanup (`DFP-01`/`03`, `GAW-05`)**: `am --abort` after local commits clears the session and exits `0` while keeping local commits intact (`TC-0108`); two-way index cleanup preserves unrelated pre-existing dirty index/worktree entries (`TC-0109`), index stat info (`t4151#17/#18`), and blocking directory checks (`t4151#19/#20`), and removes any stray `.libra/rebase-apply` directory (`TC-0106`).
+
+## Wave AH Notes (`CSR2-02`, `GIC-02`)
+
+- **Unborn `am -3` conflict `--abort` (`CSR2-02` / `#671`)**: matches Git's worktree, index, HEAD, and reflog state when aborting a conflicted `am -3` started on an unborn orphan branch (`t4151#14..#16`).
+- **Advice config overrides (`GIC-02` / `#557`)**: honors cascaded `advice.amWorkDir` and `advice.mergeConflict` overrides (`TC-0118`).

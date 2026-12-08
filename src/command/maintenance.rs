@@ -2183,7 +2183,7 @@ where
     })
 }
 
-async fn list_repo_refs_dual_backend() -> CliResult<Vec<crate::storage::RefRecord>> {
+pub(crate) async fn list_repo_refs_dual_backend() -> CliResult<Vec<crate::storage::RefRecord>> {
     let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
         CliError::fatal(format!("failed to detect repository backend: {e}"))
             .with_stable_code(StableErrorCode::IoReadFailed)
@@ -3095,7 +3095,7 @@ async fn run_incremental_repack(
 // Commit-graph task
 // ---------------------------------------------------------------------------
 
-async fn run_commit_graph(
+pub(crate) async fn run_commit_graph(
     _repo_path: &Path,
     dry_run: bool,
     _quiet: bool,
@@ -3177,7 +3177,9 @@ async fn run_commit_graph(
 
 /// Topological generation numbers: `gen(c) = 1 + max(gen(parents))`, roots = 1.
 /// Iterates to a fixpoint (converges in O(history depth) passes).
-fn compute_generations(commits: &HashMap<ObjectHash, Commit>) -> HashMap<ObjectHash, u32> {
+pub(crate) fn compute_generations(
+    commits: &HashMap<ObjectHash, Commit>,
+) -> HashMap<ObjectHash, u32> {
     let mut generations: HashMap<ObjectHash, u32> = commits.keys().map(|k| (*k, 1u32)).collect();
     loop {
         let mut changed = false;
@@ -3206,7 +3208,7 @@ fn compute_generations(commits: &HashMap<ObjectHash, Commit>) -> HashMap<ObjectH
 /// trailing checksum, matching Git's format. The OID width, header hash version,
 /// and trailer digest follow the repository's hash kind (SHA-1 or SHA-256).
 /// Blake3 returns `None` — there is no Git-compatible blake3 CGPH hash_version.
-fn build_commit_graph(commits: &HashMap<ObjectHash, Commit>) -> Option<Vec<u8>> {
+pub(crate) fn build_commit_graph(commits: &HashMap<ObjectHash, Commit>) -> Option<Vec<u8>> {
     /// Sentinel parent slot meaning "no parent" (GRAPH_PARENT_NONE).
     const GRAPH_PARENT_NONE: u32 = 0x7000_0000;
     /// In a CDAT second-parent slot, this high bit means "more than two parents:
@@ -7661,6 +7663,22 @@ mod tests {
             (
                 "replace-ref.lock",
                 "advisory lockfile guarding `refs/replace` mutations (`replace` / `update-ref`); contains no Git object roots",
+            ),
+            (
+                "gitdir",
+                "worktree admin `gitdir` back-pointer file storing the linked worktree filesystem path, not Git object IDs",
+            ),
+            (
+                "rebase-apply-mode",
+                "sequencer mode marker file indicating active `am`/`rebase` apply mode, not Git object IDs",
+            ),
+            (
+                "rr-cache",
+                "`rerere` conflict resolution cache directory storing preimage/postimage text snapshots, not Git object IDs",
+            ),
+            (
+                "sparse-checkout",
+                "`.libra/info/sparse-checkout` pattern file defining sparse working-tree cone/non-cone pathspec rules, not Git object IDs",
             ),
         ];
 

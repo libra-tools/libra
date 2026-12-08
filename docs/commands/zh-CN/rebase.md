@@ -51,7 +51,7 @@ Rebase 状态（剩余和已完成提交列表、原始 HEAD 和目标 base）�
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会围绕整棵树改写工作区（或索引/stash），而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：`rebase` 的稀疏重写尚未实现（请先 `sparse-checkout disable` 或在完整检出下运行）。
 
 | 选项 | 长选项 | 说明 |
 |--------|------|-------------|
@@ -467,3 +467,7 @@ Change ID，并记录类型化的 `rebase` predecessor 边；不会向 Git commi
 
 - 在 rebase 检出切换时执行 `post-checkout` 钩子（`TC-0421`、`TC-0422`；`GIC-07` / `#686`）。
 - SQLite 与 Redb 双后端 reflog 写入遵守 `GIT_REFLOG_ACTION`，输出与 Git 完全一致的 rebase `%gs` 消息，并支持 `--apply` 兼容模式（`LSD-27` / `#1040`）。
+
+## Wave AH 补充说明（`CSN-04`）
+
+- **非 UTF-8 `i18n.commitEncoding` / `i18n.logOutputEncoding` 保留（`#762`）**：在 `rebase`、冲突中断、`COMMIT_EDITMSG` 与 `rebase --continue` 全流程中保留 `encoding <charset>` 头及非 UTF-8 提交消息并按输出编码转码（`t3434` / `TC-2333`）。

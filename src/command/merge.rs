@@ -923,6 +923,7 @@ pub(crate) enum PullMergeError {
     GitlinkUnsupported(GitlinkNotSupported),
     /// A sparse checkout (`core.sparseCheckout=true`) can only merge the
     /// directory-rename shape today; everything else stays fail-closed.
+    #[allow(dead_code)]
     #[error(
         "this merge is not supported in a sparse checkout yet: only a directory \
          rename combined with additions on the other side can be merged"
@@ -2309,7 +2310,7 @@ async fn attempt_external_merge_strategy(
         .map_err(|error| MergeError::CommitSave(error.to_string()))?;
     let upstream = branches.join(", ");
     update_head_with_reflog(&head_name, merge_commit.id, &upstream, name).await?;
-    reset_index_and_workdir_to_tree(&tree_id)?;
+    reset_index_and_workdir_to_tree(&tree_id).await?;
     run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
     let autostash = if manage_autostash && !options.dry_run {
         resolve_pending_autostash(output, false).await
@@ -3548,7 +3549,7 @@ async fn run_octopus_merge_with_autostash(
         if options.squash {
             let resolved_message =
                 finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
-            reset_index_and_workdir_to_tree(&tree_id)?;
+            reset_index_and_workdir_to_tree(&tree_id).await?;
             record_squash_message(&resolved_message)?;
             let summary = PullMergeSummary {
                 strategy: "squash".to_string(),
@@ -3579,7 +3580,7 @@ async fn run_octopus_merge_with_autostash(
         if options.no_commit {
             let resolved_message =
                 finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
-            reset_index_and_workdir_to_tree(&tree_id)?;
+            reset_index_and_workdir_to_tree(&tree_id).await?;
             MergeState {
                 head_name: head_name.clone(),
                 orig_head: current.id.to_string(),
@@ -3677,7 +3678,7 @@ async fn run_octopus_merge_with_autostash(
             strategy,
         )
         .await?;
-        reset_index_and_workdir_to_tree(&tree_id)?;
+        reset_index_and_workdir_to_tree(&tree_id).await?;
         run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
 
         Ok(PullMergeSummary {
@@ -4877,7 +4878,8 @@ pub(crate) async fn merge_rebase_trees(
             our_items,
             their_items,
             conflict_style,
-        })?;
+        })
+        .await?;
         return Ok(RebaseTreeMergeOutcome::Conflicted { paths });
     }
 
@@ -5173,7 +5175,7 @@ async fn perform_ours_merge(
     save_object(&merge_commit, &merge_commit.id)
         .map_err(|error| PullMergeError::CommitSave(error.to_string()))?;
     update_head_with_reflog(&head_name, merge_commit.id, upstream, "ours").await?;
-    reset_index_and_workdir_to_tree(&current_commit.tree_id)?;
+    reset_index_and_workdir_to_tree(&current_commit.tree_id).await?;
     run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
 
     Ok(PullMergeSummary {
@@ -5533,7 +5535,8 @@ async fn perform_three_way_merge(
             our_items,
             their_items,
             conflict_style,
-        })?;
+        })
+        .await?;
         // Announced only now: the writer's preflight (untracked collisions,
         // symlink traversal, directory takeover) may still refuse the merge,
         // and Git prints nothing when it does. The rename notices wait for the
@@ -5627,7 +5630,7 @@ async fn perform_three_way_merge(
         // `--squash`: update the index/worktree to the merged tree but do not
         // create a commit or move HEAD, leaving the result staged for a normal
         // `commit`. No MERGE_HEAD/merge info is recorded (matches Git).
-        reset_index_and_workdir_to_tree(&tree_id)?;
+        reset_index_and_workdir_to_tree(&tree_id).await?;
         record_squash_message_for_targets(
             current_commit.id,
             &[target_commit.id],
@@ -5661,7 +5664,7 @@ async fn perform_three_way_merge(
         // `libra merge --continue` finalizes the two-parent commit. (Unlike Git,
         // a plain `commit` would record only one parent, so the result must be
         // finalized via `merge --continue`.)
-        reset_index_and_workdir_to_tree(&tree_id)?;
+        reset_index_and_workdir_to_tree(&tree_id).await?;
         MergeState {
             head_name: head_name.clone(),
             orig_head: current_commit.id.to_string(),
@@ -5744,7 +5747,7 @@ async fn perform_three_way_merge(
                 .unwrap_or_else(|| initial_message.clone());
             let fallback =
                 finalize_merge_message(&prepared_fallback, message_settings.cleanup, false).await?;
-            reset_index_and_workdir_to_tree(&tree_id)?;
+            reset_index_and_workdir_to_tree(&tree_id).await?;
             MergeState {
                 head_name: head_name.clone(),
                 orig_head: current_commit.id.to_string(),
@@ -5799,7 +5802,7 @@ async fn perform_three_way_merge(
         options.strategy.map_or("three-way", MergeStrategy::name),
     )
     .await?;
-    reset_index_and_workdir_to_tree(&tree_id)?;
+    reset_index_and_workdir_to_tree(&tree_id).await?;
     run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
 
     Ok(PullMergeSummary {
@@ -6081,19 +6084,64 @@ fn rename_marker_labels(
     labels
 }
 
-fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMergeError> {
+fn add_sparse_blob_index_entry(
+    index: &mut Index,
+    path: &Path,
+    item: MergeTreeEntry,
+    stage: u8,
+    skip_worktree: bool,
+) -> Result<(), PullMergeError> {
+    if !skip_worktree {
+        return add_blob_index_entry(index, path, item, stage);
+    }
+    let size = if item.mode == TreeItemMode::Commit {
+        0
+    } else {
+        crate::utils::util::try_objects_storage()
+            .ok()
+            .and_then(|storage| storage.decoded_object_sizes(&[item.hash]).ok())
+            .and_then(|sizes| sizes.first().copied().flatten())
+            .map(|sz| u32::try_from(sz).unwrap_or(u32::MAX))
+            .unwrap_or(0)
+    };
+    let mut entry = git_internal::internal::index::IndexEntry::new_from_blob(
+        path_to_index_key(path)?.to_string(),
+        item.hash,
+        size,
+    );
+    entry.mode = tree_item_mode_to_index_mode(item.mode)?;
+    entry.flags.stage = stage;
+    entry.flags.skip_worktree = true;
+    entry.flags.extended = true;
+    index.add(entry);
+    Ok(())
+}
+
+async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMergeError> {
     let current_index =
         Index::load(path::index()).map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    let sparse_rules = crate::internal::sparse_checkout::load_active_rules()
+        .await
+        .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    let is_in_cone = |path: &Path| -> bool {
+        sparse_rules.as_ref().is_none_or(|rules| {
+            let key = path.to_string_lossy().replace('\\', "/");
+            rules.matches_path(&key)
+        })
+    };
 
     // MG-04: a D/F conflict's file is placed at its `unique_path`; every other
     // conflict stays at its own path. `placements` is the single source for
     // the unmerged path list, the untracked-collision check, the index stages
     // and the working-tree writes below.
+    // Conflicted entries ALWAYS materialize to the worktree even outside the
+    // sparse cone (`CSR2-01` AC5) so the user can resolve conflict markers.
     let placements = input.placements;
     let squash_pair = input.squash.then_some((input.ours, input.theirs));
     let conflict_paths: Vec<PathBuf> = placements.iter().map(|(path, _, _)| path.clone()).collect();
     let paths_to_write: Vec<PathBuf> = worktree_paths_to_write(&input.merged_items)
         .into_iter()
+        .filter(|path| is_in_cone(path))
         .chain(conflict_paths.iter().cloned())
         .collect();
     let gitlink_paths: Vec<PathBuf> = input
@@ -6104,13 +6152,22 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
         .collect();
     ensure_no_untracked_conflicts(&current_index, &paths_to_write, &gitlink_paths)?;
     let conflict_set: HashSet<PathBuf> = conflict_paths.iter().cloned().collect();
-    // What this merge REMOVES: tracked now, absent from the result. Nothing
-    // else is ever unlinked — a path only the history knew (untracked or
-    // recreated since) is not the merge's to delete.
+    // What this merge REMOVES: tracked now (and materialized, i.e., not
+    // `skip-worktree`), absent from the result or moved out of the sparse cone.
+    // Nothing else is ever unlinked — a path only the history knew (untracked
+    // or recreated since) is not the merge's to delete.
     let removals: Vec<PathBuf> = current_index
         .tracked_files()
         .into_iter()
-        .filter(|path| !conflict_set.contains(path) && !input.merged_items.contains_key(path))
+        .filter(|path| {
+            let currently_skip = path_to_index_key(path)
+                .ok()
+                .and_then(|key| current_index.get(key, 0))
+                .is_some_and(|entry| entry.flags.skip_worktree);
+            !currently_skip
+                && !conflict_set.contains(path)
+                && (!input.merged_items.contains_key(path) || !is_in_cone(path))
+        })
         .filter(|path| !is_gitlink_index_path(&current_index, path).unwrap_or(false))
         .collect();
     let conflict_check_paths: Vec<PathBuf> = placements
@@ -6145,10 +6202,12 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
 
     let mut index = Index::new();
     for (path, entry) in &input.merged_items {
+        let skip_wt = !is_in_cone(path);
         if let Some(existing) = current_index.get(path_to_index_key(path)?, 0)
             && existing.hash == entry.hash
             && existing.mode == tree_item_mode_to_index_mode(entry.mode)?
         {
+            let extended = existing.flags.extended || skip_wt || existing.flags.intent_to_add;
             index.add(git_internal::internal::index::IndexEntry {
                 ctime: existing.ctime.clone(),
                 mtime: existing.mtime.clone(),
@@ -6161,16 +6220,16 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
                 hash: existing.hash,
                 flags: git_internal::internal::index::Flags {
                     assume_valid: existing.flags.assume_valid,
-                    extended: existing.flags.extended,
+                    extended,
                     stage: existing.flags.stage,
                     name_length: existing.flags.name_length,
-                    skip_worktree: existing.flags.skip_worktree,
+                    skip_worktree: skip_wt,
                     intent_to_add: existing.flags.intent_to_add,
                 },
                 name: existing.name.clone(),
             });
         } else {
-            add_blob_index_entry(&mut index, path, *entry, 0)?;
+            add_sparse_blob_index_entry(&mut index, path, *entry, 0, skip_wt)?;
         }
     }
     for (path, kind, original) in &placements {
@@ -6305,9 +6364,16 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
         if entry.mode == TreeItemMode::Commit {
             continue;
         }
-        // Unchanged relative to HEAD/index stage 0: skip rewriting so unrelated
-        // local worktree edits and file mtimes survive conflicted merges.
+        // Out-of-cone clean entries keep `skip-worktree` and are not written to
+        // the working tree.
+        if !is_in_cone(path) {
+            continue;
+        }
+        // Unchanged relative to HEAD/index stage 0 (and already materialized):
+        // skip rewriting so unrelated local worktree edits and file mtimes
+        // survive conflicted merges.
         if let Some(current) = current_index.get(path_to_index_key(path)?, 0)
+            && !current.flags.skip_worktree
             && current.hash == entry.hash
             && current.mode == tree_item_mode_to_index_mode(entry.mode)?
         {
@@ -6600,7 +6666,7 @@ async fn run_merge_continue(
         reflog_strategy,
     )
     .await?;
-    reset_index_and_workdir_to_tree(&tree_id)?;
+    reset_index_and_workdir_to_tree(&tree_id).await?;
     MergeState::cleanup()?;
     remove_merge_message_file();
     // Merge concluded: re-apply the held autostash onto the finalized tree
@@ -6657,7 +6723,7 @@ async fn restore_pre_merge_state(
             commit_id: orig_head.to_string(),
             detail: error.to_string(),
         })?;
-    reset_index_and_workdir_to_tree(&original_commit.tree_id)?;
+    reset_index_and_workdir_to_tree(&original_commit.tree_id).await?;
     // MG-04: a D/F conflict placed a file at `<path>~<branch>` — a path the
     // pre-merge tree never tracked, so the reset above leaves it behind. Every
     // recorded conflict path the restored index does not track is such a
@@ -7378,16 +7444,36 @@ async fn apply_fast_forward_merge(
                 tree_id: target_commit.tree_id.to_string(),
                 detail: error.to_string(),
             })?;
+        let sparse_rules = crate::internal::sparse_checkout::load_active_rules()
+            .await
+            .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
         let mut rebuilt_index = Index::new();
-        reset::rebuild_index_from_tree(&target_tree, &mut rebuilt_index, "")
-            .map_err(PullMergeError::TreeCreate)?;
+        reset::rebuild_index_from_tree_with_sparse(
+            &target_tree,
+            &mut rebuilt_index,
+            "",
+            sparse_rules.as_ref(),
+        )
+        .map_err(PullMergeError::TreeCreate)?;
+        prefetch_missing_materialized_blobs_for_merge(&rebuilt_index).await?;
         let empty_index = Index::new();
-        reset_workdir_tracked_only(&empty_index, &rebuilt_index)?;
+        if sparse_rules.is_some() {
+            let mut materialized_new = Index::new();
+            for entry in rebuilt_index.tracked_entries(0) {
+                if !entry.flags.skip_worktree {
+                    materialized_new.add(clone_index_entry(entry));
+                }
+            }
+            reset_workdir_tracked_only(&empty_index, &materialized_new)?;
+        } else {
+            reset_workdir_tracked_only(&empty_index, &rebuilt_index)?;
+        }
         let mut merged_index = Index::new();
         for entry in rebuilt_index.tracked_entries(0) {
             if let Some(existing) = current_index.get(&entry.name, 0)
                 && existing.hash == entry.hash
                 && existing.mode == entry.mode
+                && existing.flags.skip_worktree == entry.flags.skip_worktree
             {
                 merged_index.add(clone_index_entry(existing));
             } else {
@@ -7409,7 +7495,7 @@ async fn apply_fast_forward_merge(
     // mtimes are preserved. Otherwise use `restore` (which also manages empty
     // submodule directory placeholders and unborn-branch checkouts).
     if old_oid_opt.is_some() && (!gitlinks_changed || has_unrelated_dirty) {
-        reset_index_and_workdir_to_tree(&target_commit.tree_id)?;
+        reset_index_and_workdir_to_tree(&target_commit.tree_id).await?;
         return Ok(());
     }
     // Suppress restore's own `Updated <n> path(s) from HEAD` stdout report so
@@ -7681,7 +7767,10 @@ fn flat_merge_blob_map(
             let path = format!("{prefix}{}", item.name);
             if matches!(item.mode, TreeItemMode::Tree) {
                 walk(item.id, &format!("{path}/"), out)?;
-            } else if matches!(item.mode, TreeItemMode::Blob) {
+            } else if matches!(
+                item.mode,
+                TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link
+            ) {
                 out.insert(path, item.id);
             }
         }
@@ -7866,13 +7955,104 @@ where
     Ok((partial_remote, sparse))
 }
 
-/// Guard a sparse-checkout merge and prefetch the objects it needs.
+/// Collect the minimal set of missing blobs a sparse partial-clone merge
+/// actually requires (`CFP-17` / `TC-0734` / `TC-0735`), avoiding fetches of
+/// untouched out-of-cone blobs (`base == ours == theirs`) while fetching every
+/// blob required for rename / directory-rename detection, 3-way content merges,
+/// and in-cone working-tree updates in one batch.
+fn collect_minimal_sparse_merge_missing(
+    base_commits: &[git_internal::internal::object::commit::Commit],
+    base_map: &std::collections::BTreeMap<String, ObjectHash>,
+    our_map: &std::collections::BTreeMap<String, ObjectHash>,
+    their_map: &std::collections::BTreeMap<String, ObjectHash>,
+    sparse_rules: Option<&crate::internal::sparse_checkout::SparseCheckoutRules>,
+    storage: &crate::utils::client_storage::ClientStorage,
+) -> Result<Vec<ObjectHash>, PullMergeError> {
+    if base_commits.len() != 1 {
+        return collect_minimal_partial_merge_missing(
+            base_commits,
+            base_map,
+            our_map,
+            their_map,
+            storage,
+        );
+    }
+
+    let our_changes = merge_map_changes(base_map, our_map);
+    let their_changes = merge_map_changes(base_map, their_map);
+
+    let ours_has_deletes = our_changes
+        .iter()
+        .any(|(_, before, after)| before.is_some() && after.is_none());
+    let ours_has_adds = our_changes
+        .iter()
+        .any(|(_, before, after)| before.is_none() && after.is_some());
+    let theirs_has_deletes = their_changes
+        .iter()
+        .any(|(_, before, after)| before.is_some() && after.is_none());
+    let theirs_has_adds = their_changes
+        .iter()
+        .any(|(_, before, after)| before.is_none() && after.is_some());
+
+    let theirs_modifies_our_deleted = their_changes.iter().any(|(path, before, after)| {
+        before.is_some() && after.is_some() && !our_map.contains_key(*path)
+    });
+    let ours_modifies_their_deleted = our_changes.iter().any(|(path, before, after)| {
+        before.is_some() && after.is_some() && !their_map.contains_key(*path)
+    });
+
+    let ours_renames_matter =
+        ours_has_deletes && ours_has_adds && (theirs_has_adds || theirs_modifies_our_deleted);
+    let theirs_renames_matter =
+        theirs_has_deletes && theirs_has_adds && (ours_has_adds || ours_modifies_their_deleted);
+
+    let mut needed = std::collections::BTreeSet::new();
+
+    for (path, base_oid, their_oid) in &their_changes {
+        let our_oid = our_map.get(*path);
+        let in_cone = sparse_rules.is_none_or(|rules| rules.matches_path(path));
+        if our_oid == *their_oid && !in_cone {
+            continue;
+        }
+        let both_sides_changed = our_oid != *base_oid;
+        if both_sides_changed || ours_renames_matter || theirs_renames_matter {
+            if let Some(oid) = base_oid {
+                needed.insert(**oid);
+            }
+            if let Some(oid) = our_oid {
+                needed.insert(*oid);
+            }
+            if let Some(oid) = their_oid {
+                needed.insert(**oid);
+            }
+        } else if in_cone && let Some(oid) = their_oid {
+            needed.insert(**oid);
+        }
+    }
+
+    for (_, base_oid, our_oid) in &our_changes {
+        if ours_renames_matter || (theirs_renames_matter && base_oid.is_some() && our_oid.is_some())
+        {
+            if let Some(oid) = base_oid {
+                needed.insert(**oid);
+            }
+            if let Some(oid) = our_oid {
+                needed.insert(**oid);
+            }
+        }
+    }
+
+    Ok(needed
+        .into_iter()
+        .filter(|oid| storage.get_object_type(oid).is_err())
+        .collect())
+}
+
+/// Prefetch the blobs a partial-clone merge (sparse or full) actually needs.
 ///
-/// Sparse checkouts support exactly one shape today (Git's t6421#2): our side
-/// renamed whole directories (blobs preserved) while their side only added
-/// files. Any modification, deletion on their side, or path collision stays
-/// fail-closed. In both sparse and non-sparse partial clones the blobs this
-/// merge needs are fetched in ONE batch and reported via `GIT_TRACE2_PERF`.
+/// In both sparse and non-sparse partial clones the blobs required for rename
+/// detection, 3-way merges, and in-cone working-tree materialization are
+/// fetched in ONE batch and reported via `GIT_TRACE2_PERF` (`fetch_count`).
 async fn ensure_sparse_merge_supported(
     ours: &git_internal::internal::object::commit::Commit,
     theirs: &git_internal::internal::object::commit::Commit,
@@ -7895,9 +8075,16 @@ async fn ensure_sparse_merge_supported(
     )
     .await?;
     let partial = partial_remote.is_some();
-    if !partial && !sparse {
+    if !partial {
         return Ok(());
     }
+    let sparse_rules = if sparse {
+        crate::internal::sparse_checkout::load_active_rules()
+            .await
+            .map_err(|error| PullMergeError::MergePrefetchFailed(error.to_string()))?
+    } else {
+        None
+    };
     let base_map = match base_commits.first() {
         Some(base) => flat_merge_blob_map(base)?,
         None => std::collections::BTreeMap::new(),
@@ -7905,62 +8092,18 @@ async fn ensure_sparse_merge_supported(
     let our_map = flat_merge_blob_map(ours)?;
     let their_map = flat_merge_blob_map(theirs)?;
 
-    if sparse && !base_commits.is_empty() {
-        let our_changes = merge_map_changes(&base_map, &our_map);
-        let their_changes = merge_map_changes(&base_map, &their_map);
-        // Our side: a directory rename — every change is a delete or an add
-        // inside exactly one source and one destination directory, and the two
-        // sides carry the same relative paths (content may change).
-        let mut removed_parents = std::collections::BTreeSet::new();
-        let mut added_parents = std::collections::BTreeSet::new();
-        let mut removed_suffixes = std::collections::BTreeSet::new();
-        let mut added_suffixes = std::collections::BTreeSet::new();
-        let mut ours_ok = true;
-        for (path, before, after) in &our_changes {
-            let Some((top, rest)) = path.split_once('/') else {
-                ours_ok = false;
-                continue;
-            };
-            match (before, after) {
-                (Some(_), None) => {
-                    removed_parents.insert(top.to_string());
-                    removed_suffixes.insert(rest.to_string());
-                }
-                (None, Some(_)) => {
-                    added_parents.insert(top.to_string());
-                    added_suffixes.insert(rest.to_string());
-                }
-                _ => ours_ok = false,
-            }
-        }
-        let ours_ok = ours_ok
-            && removed_parents.len() == 1
-            && added_parents.len() == 1
-            && removed_suffixes == added_suffixes;
-        // Their side: additions only.
-        let theirs_ok = their_changes
-            .iter()
-            .all(|(_, before, after)| before.is_none() && after.is_some());
-        let no_collision = their_changes
-            .iter()
-            .all(|(path, _, _)| !our_map.contains_key(*path));
-        if !ours_ok || !theirs_ok || !no_collision {
-            return Err(PullMergeError::SparseMergeUnsupported);
-        }
-    }
-
     // One batch for every blob this merge needs.
     let storage = crate::utils::util::try_objects_storage()
         .map_err(|error| PullMergeError::MergePrefetchFailed(error.to_string()))?;
     let missing = if sparse {
-        our_map
-            .values()
-            .chain(their_map.values())
-            .filter(|oid| storage.get_object_type(oid).is_err())
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
+        collect_minimal_sparse_merge_missing(
+            base_commits,
+            &base_map,
+            &our_map,
+            &their_map,
+            sparse_rules.as_ref(),
+            &storage,
+        )?
     } else {
         collect_minimal_partial_merge_missing(
             base_commits,
@@ -12777,7 +12920,8 @@ async fn perform_incremental_three_way_merge(
             our_items,
             their_items,
             conflict_style,
-        })?;
+        })
+        .await?;
         // Announced only now: the writer's preflight (untracked collisions,
         // symlink traversal, directory takeover) may still refuse the merge,
         // and Git prints nothing when it does. Same for the rename notices.
@@ -12861,7 +13005,7 @@ async fn perform_incremental_three_way_merge(
 
     if options.squash {
         report_incremental_walk_stats();
-        reset_index_and_workdir_to_tree(&tree_id)?;
+        reset_index_and_workdir_to_tree(&tree_id).await?;
         record_squash_message_for_targets(
             current_commit.id,
             &[target_commit.id],
@@ -12891,7 +13035,7 @@ async fn perform_incremental_three_way_merge(
         let resolved_message =
             finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         report_incremental_walk_stats();
-        reset_index_and_workdir_to_tree(&tree_id)?;
+        reset_index_and_workdir_to_tree(&tree_id).await?;
         MergeState {
             head_name: head_name.clone(),
             orig_head: current_commit.id.to_string(),
@@ -12969,7 +13113,7 @@ async fn perform_incremental_three_way_merge(
                 .unwrap_or_else(|| initial_message.clone());
             let fallback =
                 finalize_merge_message(&prepared_fallback, message_settings.cleanup, false).await?;
-            reset_index_and_workdir_to_tree(&tree_id)?;
+            reset_index_and_workdir_to_tree(&tree_id).await?;
             MergeState {
                 head_name: head_name.clone(),
                 orig_head: current_commit.id.to_string(),
@@ -13031,7 +13175,7 @@ async fn perform_incremental_three_way_merge(
     // leaves the merge result checked out and staged under the OLD HEAD, with
     // no merge state — visible as staged changes, recoverable by committing or
     // resetting. Git writes index/worktree first as well.
-    reset_index_and_workdir_to_tree(&tree_id)?;
+    reset_index_and_workdir_to_tree(&tree_id).await?;
     save_object(&merge_commit, &merge_commit.id)
         .map_err(|error| PullMergeError::CommitSave(error.to_string()))?;
     update_head_with_reflog(
@@ -13305,17 +13449,91 @@ fn clone_index_entry(
     }
 }
 
-fn reset_index_and_workdir_to_tree(tree_id: &ObjectHash) -> Result<(), PullMergeError> {
+async fn prefetch_missing_materialized_blobs_for_merge(
+    rebuilt_index: &Index,
+) -> Result<(), PullMergeError> {
+    let partial_remote = match crate::internal::config::ConfigKv::get("extensions.partialClone")
+        .await
+        .map_err(|error| {
+            PullMergeError::HistoryConfig(
+                crate::command::history_config::HistoryConfigError::Read {
+                    key: "extensions.partialClone".to_string(),
+                    detail: format!("{error:#}"),
+                },
+            )
+        })? {
+        Some(entry) if !entry.is_valueless() => Some(entry.value),
+        _ => None,
+    };
+    let Some(remote) = partial_remote else {
+        return Ok(());
+    };
+    let storage = crate::utils::util::try_objects_storage()
+        .map_err(|error| PullMergeError::MergePrefetchFailed(error.to_string()))?;
+    let mut missing = std::collections::BTreeSet::new();
+    for entry in rebuilt_index.tracked_entries(0) {
+        if entry.flags.skip_worktree || (entry.mode & 0o170000) == 0o160000 {
+            continue;
+        }
+        if storage.get_object_type(&entry.hash).is_err() {
+            missing.insert(entry.hash);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let missing_vec: Vec<ObjectHash> = missing.into_iter().collect();
+    let trace_guard = crate::utils::trace2::start_promisor_fetch(&remote, missing_vec.len() as u64);
+    match crate::command::fetch::lazy_fetch_objects(&missing_vec).await {
+        Ok(_) => {
+            trace_guard.finish(0);
+            Ok(())
+        }
+        Err(error) => {
+            trace_guard.finish(128);
+            Err(PullMergeError::MergePrefetchFailed(error.to_string()))
+        }
+    }
+}
+
+async fn reset_index_and_workdir_to_tree(tree_id: &ObjectHash) -> Result<(), PullMergeError> {
     let tree: Tree = load_object(tree_id).map_err(|error| PullMergeError::TreeLoad {
         tree_id: tree_id.to_string(),
         detail: error.to_string(),
     })?;
     let current_index =
         Index::load(path::index()).map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    let sparse_rules = crate::internal::sparse_checkout::load_active_rules()
+        .await
+        .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
     let mut rebuilt_index = Index::new();
-    reset::rebuild_index_from_tree(&tree, &mut rebuilt_index, "")
-        .map_err(PullMergeError::TreeCreate)?;
-    reset_workdir_tracked_only(&current_index, &rebuilt_index)?;
+    reset::rebuild_index_from_tree_with_sparse(
+        &tree,
+        &mut rebuilt_index,
+        "",
+        sparse_rules.as_ref(),
+    )
+    .map_err(PullMergeError::TreeCreate)?;
+    prefetch_missing_materialized_blobs_for_merge(&rebuilt_index).await?;
+    if sparse_rules.is_some() {
+        let mut materialized_current = Index::new();
+        for stage in 0u8..=3 {
+            for entry in current_index.tracked_entries(stage) {
+                if stage != 0 || !entry.flags.skip_worktree {
+                    materialized_current.add(clone_index_entry(entry));
+                }
+            }
+        }
+        let mut materialized_new = Index::new();
+        for entry in rebuilt_index.tracked_entries(0) {
+            if !entry.flags.skip_worktree {
+                materialized_new.add(clone_index_entry(entry));
+            }
+        }
+        reset_workdir_tracked_only(&materialized_current, &materialized_new)?;
+    } else {
+        reset_workdir_tracked_only(&current_index, &rebuilt_index)?;
+    }
     // MP2-19 (#1026): carry over stage-0 stat cache entries from `current_index`
     // for every unchanged `(hash, mode)` path so skipped-rewrite files keep
     // their clean stat cache (and unrelated dirty files retain their pre-merge
@@ -13325,6 +13543,7 @@ fn reset_index_and_workdir_to_tree(tree_id: &ObjectHash) -> Result<(), PullMerge
         if let Some(existing) = current_index.get(&entry.name, 0)
             && existing.hash == entry.hash
             && existing.mode == entry.mode
+            && existing.flags.skip_worktree == entry.flags.skip_worktree
         {
             new_index.add(clone_index_entry(existing));
         } else {

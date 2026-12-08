@@ -24,6 +24,7 @@
 ## 实现历史
 
 - 2026-06-30（GGT-13 / 4，`grit-gap.md` 阶段 6）：互操作池第四个命令；独立增量。
+- 2026-12-08 Wave AH（`LSD-15` / `#960`）：`GIT_REPLACE_REF_BASE` 在 `libra-core::internal::replace` 统一收口并打通 `replace`/`log`/`for-each-ref`/`update-ref` 全链路。
 
 ## 当前状态
 

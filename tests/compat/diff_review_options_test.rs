@@ -109,6 +109,10 @@ fn algorithm_selectors_execute_real_backends_and_obey_precedence() {
     fs::write(repo.join("code.c"), old).expect("write algorithm base");
     fixture.commit_all(&repo, "algorithm base");
     fs::write(repo.join("code.c"), new).expect("reorder functions");
+    // Disable Git 2.11+'s default `diff.indentHeuristic=true` (enabled by
+    // GIC-02) for this backend-anchor comparison so raw Myers and Patience
+    // anchor placement differences are isolated from indent compaction.
+    fixture.success(&repo, &["config", "set", "diff.indentHeuristic", "false"]);
 
     let default = stdout(&fixture.success(&repo, &["diff", "--", "code.c"]));
     let myers = stdout(&fixture.success(&repo, &["diff", "--algorithm=myers", "--", "code.c"]));

@@ -190,3 +190,8 @@ rev-parse resolves MERGE_AUTOSTASH while held.
 ## Wave AG 补充说明（`CFP-19`）
 
 - 解析任意 `refs/*` 自定义命名空间及未配置远端的 `refs/remotes/*` 通用引用时，在 SQLite 与 Redb 双后端回退查询 `generic_reference`（`CFP-19` / `#876`）。
+
+## Wave AH 补充说明（`GIC-02`、`GIC-14`、`GIC-17`）
+
+- **`transfer.hideRefs`（`GIC-02` / `#557`）**：支持级联 `transfer.hideRefs` 与 `--exclude-hidden=<section>`（`TC-3459`）。
+- **有效裸仓判定（`GIC-14`、`GIC-17`）**：`--is-bare-repository` 与 `--is-inside-work-tree` 遵循 Git `setup.c` 优先级（`--work-tree`/非空 `GIT_WORK_TREE` > 全局 `--bare` > `core.bare=true`，`TC-2569`）。

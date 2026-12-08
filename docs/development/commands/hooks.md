@@ -50,6 +50,7 @@ flowchart LR
 - 本节依据本地 main 分支提交历史重写，筛选与该命令实现、测试或文档路径直接相关的提交；以下是归纳后的实现脉络。
 - 2026-03-09 `2c509d93`（`Feat: unify hook ingestion under ai_session & Add GeminiCli SP (#275)`）：基础实现节点：unify hook ingestion under ai_session & Add GeminiCli SP (#275)；当前实现的主要轮廓可追溯到该提交。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`CSR2-09` / `#718`）：仓库级 hook 进程环境新增导出 `GIT_DIR` 与 `GIT_WORK_TREE`。
 
 ## 当前状态
 

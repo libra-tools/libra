@@ -82,3 +82,5 @@ am applies mail series to an unborn branch.
 
 - `DFP-01`（`#529`）：空输入退出 128、`--empty` 校验、`am -3` 接入原生 `.libra/rr-cache` `rerere`、脏索引中止对齐（`TC-0109`）、本地提交后 `am --abort` 退出 0 保留提交（`TC-0108`）、双向索引清理保留 stat info/阻塞目录/无关脏文件（`t4151#17..20`）与残余 `.libra/rebase-apply` 清理（`TC-0106`）。
 - `DFP-03` / `GAW-05`：成文 `.libra/` 原生状态目录政策并完成 `t4151#12/#17/#18/#19/#20` 全链路双后端验证。
+
+- 2026-12-08 Wave AH（`CSR2-02`/`GIC-02`）：闭环未出生 `am -3` 冲突 `--abort`（`t4151#14..#16`）及 `advice.amWorkDir`/`advice.mergeConflict`。

@@ -77,3 +77,7 @@ libra replace -d <old-commit>    # stop replacing it
 | List | `libra replace -l` | `git replace -l` |
 
 Differences and notes: replacements use `refs/replace/` (overridable via `GIT_REPLACE_REF_BASE`) and synchronize with `libra update-ref refs/replace/*` (and dynamic `GIT_REPLACE_REF_BASE`); bare `libra replace` defaults to `-l`; `--no-replace-objects` and `GIT_NO_REPLACE_OBJECTS` disable substitution across `cat-file` and object readers (`CSN-03`). `-l` supports `--format=short|medium|long` and whole-name `wildmatch`; `--graft`/`--edit`/`--convert-graft-file` are implemented, and graft targets/parents peel annotated tags to commits. Mode validation matches Git: `-d` with `-l`, `--format` without `-l`, `-f` outside a write mode, more than one `-l` pattern, and a create with anything other than exactly two positional arguments are all usage errors (`LBR-CLI-002`) rejected before any ref is read or written.
+
+## Wave AH Notes (`LSD-15`)
+
+- **Global `GIT_REPLACE_REF_BASE` namespace (`#960`)**: `GIT_REPLACE_REF_BASE` is honored centrally in `libra-core::internal::replace` across `replace`, `load_object`, `log`, `show`, `cat-file`, `rev-parse`, `for-each-ref`, and `update-ref` (`TC-1735`/`TC-1736`).

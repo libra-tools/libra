@@ -42,7 +42,7 @@ Switching materializes the target entry's permission bits under the process `uma
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would materialise the whole working tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true`, `libra switch` honors `.libra/info/sparse-checkout` rules, preserving `skip-worktree` bits on out-of-cone paths and materializing only in-cone entries (Wave AH `CSR2-01` / `CFP-17`).
 
 | Flag | Long | Value | Description |
 |------|------|-------|-------------|
@@ -376,3 +376,7 @@ switch --orphan refuses the currently checked-out unborn branch with `LBR-CONFLI
 
 - **Long-running `filter-process` (`CSR2-06` / `#705`)**: honors `filter.<driver>.process` long-running smudge/clean filters when materializing target worktree files.
 - **Parallel checkout workers (`CSR2-07` / `CSR2-08`)**: uses parallel checkout workers (`checkout.workers` / `checkout.thresholdForParallelism`) and emits `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` trace events.
+
+## Wave AH Notes (`CSR2-01`, `CFP-17`)
+
+- **Sparse-checkout aware switching**: lifts the legacy CLI sparse guard so `libra switch` evaluates `.libra/info/sparse-checkout`, preserves `skip-worktree` bits on out-of-cone paths, and materializes only in-cone entries.

@@ -14589,3 +14589,286 @@ fn commit_patch_and_interactive_dry_run_preview_tc0917() {
         assert_eq!(report.error_code, "LBR-CLI-002");
     }
 }
+
+/// CSN-04 (#762 / TC-0757, TC-0758, TC-0792):
+/// verifies non-UTF-8 commit message warning (exact count = 1), signed non-UTF-8
+/// `verify-commit HEAD`, `i18n.commitEncoding=ISO-8859-1` writing `encoding ISO-8859-1`
+/// without false warnings, and `show` honoring `i18n.logOutputEncoding`.
+#[test]
+fn csn04_i18n_commit_encoding_non_utf8_warnings_and_verify_commit() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    // 1. TC-0757 (UTF-8 surrogate bytes ED A0 80) + TC-0758 (overlong UTF-8 C0 AF)
+    //    both trigger Git's exact 1 non-UTF-8 warning when i18n.commitEncoding is unset.
+    for (idx, (label, raw_msg)) in [
+        (
+            "TC-0757-surrogate",
+            b"surrogate \xed\xa0\x80 msg\n".as_slice(),
+        ),
+        ("TC-0758-overlong", b"overlong \xc0\xaf msg\n".as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let msg_path = root.join(format!("msg-{idx}.txt"));
+        fs::write(&msg_path, raw_msg).expect("write non-utf8 msg");
+        let out = run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-verify",
+                "-F",
+                msg_path.to_str().expect("utf8 path"),
+            ],
+            root,
+        );
+        assert_cli_success(&out, label);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let warn_count = stderr
+            .matches("commit message did not conform to UTF-8")
+            .count();
+        assert_eq!(
+            warn_count, 1,
+            "{label}: expected exact warning count = 1; stderr={stderr}"
+        );
+    }
+
+    // 2. TC-0792: signed commit with raw non-UTF-8 bytes emits exact 1 warning and
+    //    `libra verify-commit HEAD` succeeds!
+    let latin1_msg = root.join("latin1-unsigned-enc.txt");
+    fs::write(&latin1_msg, b"signed caf\xe9 body\n").expect("write latin1 msg");
+    let signed_non_utf8 = run_libra_command(
+        &[
+            "commit",
+            "--allow-empty",
+            "--no-verify",
+            "-S",
+            "-F",
+            latin1_msg.to_str().expect("utf8 path"),
+        ],
+        root,
+    );
+    assert_cli_success(&signed_non_utf8, "TC-0792 commit -S -F non-utf8");
+    let signed_stderr = String::from_utf8_lossy(&signed_non_utf8.stderr);
+    assert_eq!(
+        signed_stderr
+            .matches("commit message did not conform to UTF-8")
+            .count(),
+        1,
+        "TC-0792: expected exact warning count = 1; stderr={signed_stderr}"
+    );
+    let verify_non_utf8 = run_libra_command(&["verify-commit", "HEAD"], root);
+    assert_cli_success(&verify_non_utf8, "TC-0792 verify-commit HEAD");
+
+    // 3. `i18n.commitEncoding=ISO-8859-1`: writes `encoding ISO-8859-1` header, emits
+    //    ZERO UTF-8 warnings, signs cleanly (`verify-commit HEAD` passes), and `show`
+    //    transcodes to UTF-8 by default or ISO-8859-1 when `i18n.logOutputEncoding` is set.
+    let iso_msg = root.join("iso8859-1.txt");
+    fs::write(&iso_msg, b"caf\xe9 ISO-8859-1 subject\n").expect("write iso msg");
+    let iso_commit = run_libra_command(
+        &[
+            "-c",
+            "i18n.commitEncoding=ISO-8859-1",
+            "commit",
+            "--allow-empty",
+            "--no-verify",
+            "-S",
+            "-F",
+            iso_msg.to_str().expect("utf8 path"),
+        ],
+        root,
+    );
+    assert_cli_success(
+        &iso_commit,
+        "signed commit with i18n.commitEncoding=ISO-8859-1",
+    );
+    let iso_stderr = String::from_utf8_lossy(&iso_commit.stderr);
+    assert!(
+        !iso_stderr.contains("did not conform to UTF-8"),
+        "non-UTF-8 i18n.commitEncoding must not emit false UTF-8 warning; stderr={iso_stderr}"
+    );
+
+    let raw_obj = run_libra_command(&["cat-file", "-p", "HEAD"], root);
+    assert_cli_success(&raw_obj, "cat-file -p HEAD");
+    assert!(
+        raw_obj
+            .stdout
+            .windows(b"\nencoding ISO-8859-1\n".len())
+            .any(|w| w == b"\nencoding ISO-8859-1\n"),
+        "commit object must carry `encoding ISO-8859-1` header:\n{}",
+        String::from_utf8_lossy(&raw_obj.stdout)
+    );
+    assert!(
+        raw_obj
+            .stdout
+            .windows(b"caf\xe9 ISO-8859-1 subject".len())
+            .any(|w| w == b"caf\xe9 ISO-8859-1 subject"),
+        "commit object must preserve raw ISO-8859-1 payload bytes"
+    );
+
+    let verify_iso = run_libra_command(&["verify-commit", "HEAD"], root);
+    assert_cli_success(
+        &verify_iso,
+        "verify-commit HEAD on ISO-8859-1 signed commit",
+    );
+
+    let show_utf8 = run_libra_command(&["show", "-s", "HEAD"], root);
+    assert_cli_success(&show_utf8, "show -s HEAD default UTF-8");
+    assert!(
+        String::from_utf8_lossy(&show_utf8.stdout).contains("caf\u{00e9} ISO-8859-1 subject"),
+        "show -s HEAD must transcode ISO-8859-1 to UTF-8:\n{}",
+        String::from_utf8_lossy(&show_utf8.stdout)
+    );
+
+    let show_iso = run_libra_command(
+        &[
+            "-c",
+            "i18n.logOutputEncoding=ISO-8859-1",
+            "show",
+            "-s",
+            "HEAD",
+        ],
+        root,
+    );
+    assert_cli_success(
+        &show_iso,
+        "show -s HEAD with i18n.logOutputEncoding=ISO-8859-1",
+    );
+    assert!(
+        show_iso
+            .stdout
+            .windows(b"caf\xe9 ISO-8859-1 subject".len())
+            .any(|w| w == b"caf\xe9 ISO-8859-1 subject"),
+        "show -s HEAD with i18n.logOutputEncoding=ISO-8859-1 must emit raw ISO-8859-1 bytes"
+    );
+}
+
+/// GIC-02 (#557 / TC-0971..TC-0984): `commit --trailer` honors cascaded `trailer.*`
+/// config (`trailer.ifexists`, `trailer.where`, `trailer.ifmissing`, `trailer.separators`,
+/// and `trailer.<token>.{key,ifexists,where,ifmissing,command}`).
+#[test]
+fn gic02_tc0971_to_tc0984_commit_trailer_config() {
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+
+    let commit_body = |args: &[&str], label: &str| -> String {
+        let out = run_libra_command(args, root);
+        assert_cli_success(&out, label);
+        let raw = run_libra_command(&["cat-file", "-p", "HEAD"], root);
+        assert_cli_success(&raw, "cat-file -p HEAD");
+        let text = String::from_utf8_lossy(&raw.stdout).into_owned();
+        text.split_once("\n\n")
+            .map(|(_, body)| body.trim_end_matches('\n').to_string())
+            .unwrap_or_else(|| text.trim_end_matches('\n').to_string())
+    };
+
+    // 1. `trailer.ifexists=replace` replaces existing trailer at `trailer.where=end`.
+    let body = commit_body(
+        &[
+            "-c",
+            "trailer.ifexists=replace",
+            "-c",
+            "trailer.where=end",
+            "commit",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "subj\n\nSigned-off-by: Alice <a@example.com>\nAcked-by: Bob <b@example.com>",
+            "--trailer",
+            "Signed-off-by: Carol <c@example.com>",
+        ],
+        "trailer.ifexists=replace",
+    );
+    assert_eq!(
+        body,
+        "subj\n\nAcked-by: Bob <b@example.com>\nSigned-off-by: Carol <c@example.com>"
+    );
+
+    // 2. `trailer.ifexists=doNothing` keeps original trailer untouched.
+    let body = commit_body(
+        &[
+            "-c",
+            "trailer.ifexists=doNothing",
+            "commit",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "subj\n\nSigned-off-by: Alice <a@example.com>",
+            "--trailer",
+            "Signed-off-by: Carol <c@example.com>",
+        ],
+        "trailer.ifexists=doNothing",
+    );
+    assert_eq!(body, "subj\n\nSigned-off-by: Alice <a@example.com>");
+
+    // 3. `trailer.ifmissing=doNothing` skips trailer when key is absent.
+    let body = commit_body(
+        &[
+            "-c",
+            "trailer.ifmissing=doNothing",
+            "commit",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "subj\n\nSigned-off-by: Alice <a@example.com>",
+            "--trailer",
+            "Fixes: #99",
+        ],
+        "trailer.ifmissing=doNothing",
+    );
+    assert_eq!(body, "subj\n\nSigned-off-by: Alice <a@example.com>");
+
+    // 4. `trailer.where=start` + `trailer.separators` + `trailer.<token>.{key,command}`
+    let body = commit_body(
+        &[
+            "-c",
+            "trailer.where=start",
+            "-c",
+            "trailer.separators=:#",
+            "-c",
+            "trailer.bug.key=Bug #",
+            "-c",
+            "trailer.auto.key=Auto-by",
+            "-c",
+            "trailer.auto.command=echo Bot",
+            "commit",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "subj\n\nSigned-off-by: Alice <a@example.com>",
+            "--trailer",
+            "bug=77",
+        ],
+        "trailer token key + command + separators",
+    );
+    assert!(
+        body.lines().any(|l| l == "Auto-by: Bot") && body.lines().any(|l| l == "Bug #77"),
+        "expected Auto-by + Bug #77 trailers:\n{body}"
+    );
+    let bug_pos = body.find("Bug #77").expect("Bug #77");
+    let sob_pos = body.find("Signed-off-by:").expect("Signed-off-by");
+    assert!(
+        bug_pos < sob_pos,
+        "trailer.where=start must place new trailer before existing trailers:\n{body}"
+    );
+
+    // 5. Invalid `trailer.ifexists` fails closed before creating a commit.
+    let bad = run_libra_command(
+        &[
+            "-c",
+            "trailer.ifexists=bogus",
+            "commit",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "bad trailer cfg",
+            "--trailer",
+            "Key: Val",
+        ],
+        root,
+    );
+    assert!(!bad.status.success(), "invalid trailer.ifexists must fail");
+}

@@ -55,3 +55,7 @@ libra replace -d <old-commit>    # 停止替换
 | 列出 | `libra replace -l` | `git replace -l` |
 
 差异与补充：替换使用 `refs/replace/`（可通过 `GIT_REPLACE_REF_BASE` 覆写）并与 `libra update-ref` 同步；裸 `libra replace` 默认 `-l`；全局 `--no-replace-objects` 与 `GIT_NO_REPLACE_OBJECTS` 在 `cat-file` 与对象读取层禁用替换解析（`CSN-03`）。`-l` 支持 `--format=short|medium|long` 且按整名 `wildmatch` 过滤；`--edit`、`--graft`、`--convert-graft-file` 已实现，graft 的目标/父提交会剥离 annotated tag 到 commit。
+
+## Wave AH 补充说明（`LSD-15`）
+
+- **全局 `GIT_REPLACE_REF_BASE` 命名空间（`#960`）**：`libra-core::internal::replace` 统一解析并校验 `GIT_REPLACE_REF_BASE`，在 `replace`、`load_object`、`log`、`show`、`cat-file`、`rev-parse`、`for-each-ref` 与 `update-ref` 全链路一致生效（`TC-1735`/`TC-1736`）。

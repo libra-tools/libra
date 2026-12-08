@@ -50,10 +50,10 @@ libra tag -d [<name>...]
 | | `--no-sort` | | 清空此前命令行给出的全部 `--sort` 键与已配置的 `tag.sort`（其后再给 `--sort` 会重新追加） |
 | | `--format` | `<format>` | 复用 [`for-each-ref`](for-each-ref.md) 格式引擎渲染列表或 `-v` 验证输出（支持 `%(refname)`、`%(refname:short)`、`%(objecttype)`、`%(*objecttype)`、`%(if)`…`%(end)`、`%(color:...)` 等 atom；尚未支持 `%(trailers)`、`%(ahead-behind:…)`、`%(tag)` 等 atom，会以 `error: unsupported for-each-ref format atom`、`LBR-CLI-002`、退出码 129 拒绝）。在枚举或验证标签前校验格式（无匹配或 `-v` 无名字时同样报错）；优先于 `-n`，可与 `--column` 组合，颜色由全局 `--color` 控制；验证模式中替代 `Good signature for tag '<name>'`；不改变模式（创建与删除时忽略），`--json` 忽略 `--format`。 |
 | | `--omit-empty` | | 跳过经 `--format` 渲染为空字符串的标签行（不输出空行）。 |
-| `-s` | `--sign` | | 用仓库 vault PGP 密钥签名附注标签。隐含附注标签：可配合 `-m`、`-F` 使用，未提供消息时打开编辑器（不与 Git GPG 互操作）。 |
-| `-u` | `--local-user` | `<key-id>` | 隐含 `-s`/`--sign`，使用仓库 vault PGP 密钥签名。`<key-id>` 仅为兼容 Git CLI 而接受并忽略，且即使同时出现 `--no-sign` 仍执行签名。 |
+| `-s` | `--sign` | | 优先使用已配置的外部 GPG（`gpg.program`、`GNUPGHOME`、`user.signingkey`）或 SSH（`gpg.format=ssh`）签名附注标签，未配置外部签名时回退至仓库 vault PGP 密钥。隐含附注标签（支持 `-m`、`-F` 或编辑器）。 |
+| `-u` | `--local-user` | `<key-id>` | 隐含 `-s`/`--sign`，使用指定 `<key-id>` 通过外部 GPG/SSH 签名（未配置外部签名时回退至 vault PGP），即使同时出现 `--no-sign` 仍执行签名。 |
 | | `--no-sign` | | 不签名标签，撤销先前的 `-s`/`--sign`（命令行最后出现者生效；不覆盖 `-u`/`--local-user`）。标签默认不签名，故单独使用时为 no-op。 |
-| `-v` | `--verify` | `[<name>...]` | 验证零个或多个具名附注标签的 vault PGP 签名（零个名字时成功且无输出；按命令行顺序逐个验证，良好签名输出 `Good signature for tag '<name>'`，失败按 `error:` 行报告并在任一失败时退出 1）。 |
+| `-v` | `--verify` | `[<name>...]` | 验证零个或多个具名附注标签的签名：配置外部 GPG/SSH 时走外部验签（缺失 `GNUPGHOME` keyring 或无效密钥时 fail-closed），否则走仓库 vault PGP 验签（零个名字时成功且无输出；良好签名输出 `Good signature for tag '<name>'`，失败按 `error:` 行报告并在任一失败时退出 1）。 |
 
 ### 标志示例
 
@@ -230,8 +230,8 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | 多列布局 | `git tag --column[=<options>]` | `libra tag --column[=<options>]`（always/auto/never + column/row/plain + dense/nodense；`--no-column` 撤销） | N/A |
 | 删除 | `git tag -d <name>` | `libra tag -d <name>` | `jj tag delete <name>` |
 | 强制覆盖 | `git tag -f <name>` | `libra tag -f <name>` | `jj tag create <name>`（总是覆盖） |
-| 签名标签 | `git tag -s <name>` / `-u <key-id>` | `libra tag -s <name>` / `-u <key-id>`（vault PGP；隐含附注，支持 `-m`/`-F`/编辑器；`<key-id>` 被忽略；不与 Git GPG 互操作） | N/A |
-| 验证标签 | `git tag -v [<name>...]` | `libra tag -v [<name>...]`（vault PGP） | N/A |
+| 签名标签 | `git tag -s <name>` / `-u <key-id>` | `libra tag -s <name>` / `-u <key-id>`（支持外部 GPG/SSH 签名，未配置时回退 vault PGP） | N/A |
+| 验证标签 | `git tag -v [<name>...]` | `libra tag -v [<name>...]`（支持外部 GPG/SSH 与 vault PGP 验签） | N/A |
 | 结构化输出 | 无 | `--json` / `--machine` | `--template` |
 
 ## 错误处理
@@ -271,3 +271,10 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | 无法列出标签（对象损坏） | `LBR-REPO-002` | -- |
 | 过滤列表（`--points-at`/`--contains`/`--no-contains`/`--merged`/`--no-merged`）遇到无法 peel 的标签链（对象缺失或标签环）："tag '<name>' cannot be peeled to a commit: its tag chain is broken" | `LBR-REPO-002` | "run 'libra fsck' to inspect missing objects." |
 | 过滤列表无法读取某标签的标签链："failed to read the tag chain of '<name>'" | `LBR-IO-001` | "check that the repository is readable and retry." |
+
+## Wave AH 补充说明（`RBT-01`、`CSN-04`）
+
+- **原子 D/F 冲突检查与 `TAG_EDITMSG` 保留（`RBT-01` / `#533`）**：在 SQLite 与 Redb 上原子检查 `refs/tags/*` 层级冲突（`foo` 与 `foo/bar`），并在编辑器创建标签失败时保留 `.libra/TAG_EDITMSG` 不删除（`TC-2919`）。
+- **祖先环检测（`RBT-01` / `#533`）**：`--contains`/`--no-contains`/`--merged`/`--no-merged` 通过迭代式活动路径 DFS 检测 replace/graft 环并以退出码 `128` 失败（`TC-2863`）。
+- **外部 GPG/SSH 签名与验签（`RBT-01` / `#533`）**：支持 `gpg.program`、`gpg.format=ssh`、`GNUPGHOME`、`user.signingkey` 与 `-u <key-id>`，仅在未配置外部签名时回退仓库 vault PGP（`TC-2945`/`2955`/`2964`）。
+- **格式原子与编码（`RBT-01`、`CSN-04`）**：`--format` 新增 `%(tag)` 与 `%(trailers[:opts])`（`TC-2853`/`2932`），并支持 `i18n.commitEncoding`/`i18n.logOutputEncoding`。

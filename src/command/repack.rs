@@ -33,7 +33,10 @@ use serde::Serialize;
 
 use crate::{
     command::maintenance::{collect_reachable_objects, list_loose_objects, parse_object_hash},
-    internal::{config::ConfigKv, pack_writer},
+    internal::{
+        config::{LocalIdentityTarget, parse_git_config_bool, read_cascaded_config_value_strict},
+        pack_writer,
+    },
     utils::{
         client_storage::ClientStorage,
         error::{CliError, CliResult, StableErrorCode},
@@ -135,7 +138,8 @@ pub async fn execute_safe(args: RepackArgs, output: &OutputConfig) -> CliResult<
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         );
     }
-    if args.write_bitmap_index && !args.all && !args.all_unreachable && !args.cruft {
+    let write_bitmap_index = resolve_write_bitmap_index(&args).await?;
+    if write_bitmap_index && !args.all && !args.all_unreachable && !args.cruft {
         return Err(
             CliError::fatal("Incremental repacks are incompatible with bitmap indexes.")
                 .with_exit_code(128)
@@ -263,9 +267,7 @@ pub async fn execute_safe(args: RepackArgs, output: &OutputConfig) -> CliResult<
 
     let mut bitmap_name: Option<String> = None;
     let mut bitmap_durable = true;
-    if args.write_bitmap_index
-        && let Some(publication) = primary_publication.as_ref()
-    {
+    if write_bitmap_index && let Some(publication) = primary_publication.as_ref() {
         let ref_tips = collect_bitmap_ref_tips().await?;
         let idx_path = publication.path.with_extension("idx");
         let bm_pub = libra_core::internal::pack_bitmap::write_pack_bitmap(
@@ -510,14 +512,45 @@ async fn resolve_depth(args: &RepackArgs) -> CliResult<usize> {
     resolve_config_usize("pack.depth", DEFAULT_DEPTH).await
 }
 
+/// Resolve whether to write a reachability bitmap index: explicit `-b` /
+/// `--write-bitmap-index` wins, else cascaded `repack.writeBitmaps` (then
+/// `pack.writeBitmaps`), defaulting to `false` (`GIC-02` / `TC-3424`).
+async fn resolve_write_bitmap_index(args: &RepackArgs) -> CliResult<bool> {
+    if args.write_bitmap_index {
+        return Ok(true);
+    }
+    for key in ["repack.writeBitmaps", "pack.writeBitmaps"] {
+        match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, key).await {
+            Ok(Some(raw)) => {
+                let enabled = parse_git_config_bool(&raw).ok_or_else(|| {
+                    CliError::fatal(format!(
+                        "bad boolean config value '{raw}' for '{}'",
+                        key.to_ascii_lowercase()
+                    ))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                })?;
+                return Ok(enabled);
+            }
+            Ok(None) => continue,
+            Err(error) => {
+                return Err(CliError::fatal(format!(
+                    "failed to read {key} config: {error:#}"
+                )));
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Read a non-negative integer config key, falling back to `default` on an
 /// absent or unparseable value (matching Git's lenient config parsing).
 async fn resolve_config_usize(key: &str, default: usize) -> CliResult<usize> {
-    match ConfigKv::get(key).await {
-        Ok(Some(entry)) => Ok(entry.value.trim().parse::<usize>().unwrap_or(default)),
+    match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, key).await {
+        Ok(Some(value)) => Ok(value.trim().parse::<usize>().unwrap_or(default)),
         Ok(None) => Ok(default),
         Err(error) => Err(CliError::fatal(format!(
-            "failed to read {key} config: {error}"
+            "failed to read {key} config: {error:#}"
         ))),
     }
 }

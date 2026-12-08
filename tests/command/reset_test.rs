@@ -11709,3 +11709,113 @@ fn gaw05_t4151_20_am_abort_cleans_new_file_keeping_modified_file_2() {
         "HEAD must return to pre-am commit"
     );
 }
+
+/// GIC-17 (#987 / TC-2569 / `t7103-reset-bare.sh#7`): `GIT_DIR` + `GIT_WORK_TREE`
+/// (and `--git-dir` + `--work-tree`) override `core.bare=true` so `reset --hard`
+/// populates the explicit worktree instead of failing with `WorkTreeRequired`.
+///
+/// Requires the coordinator `src/command/reset.rs` join-pass routing
+/// `reset::is_bare_repository()` through `util::is_effective_bare_repository()`.
+#[test]
+fn gic17_tc2569_reset_hard_with_explicit_work_tree_over_core_bare() {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    init_repo_via_cli(&src);
+    configure_identity_via_cli(&src);
+    fs::write(src.join("file"), "hello bare worktree\n").expect("write file");
+    assert_cli_success(&run_libra_command(&["add", "file"], &src), "add file");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "initial bare commit", "--no-verify"],
+            &src,
+        ),
+        "commit initial",
+    );
+
+    let bare = root.path().join("bare.libra");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                src.to_str().expect("utf-8 src"),
+                bare.to_str().expect("utf-8 bare"),
+            ],
+            root.path(),
+        ),
+        "clone --bare",
+    );
+
+    // Without GIT_WORK_TREE / --work-tree, bare `reset --hard` must still fail.
+    let bare_refusal = run_libra_command(&["reset", "--hard"], &bare);
+    assert!(!bare_refusal.status.success());
+    let bare_stderr = String::from_utf8_lossy(&bare_refusal.stderr);
+    assert!(
+        bare_stderr.contains("this operation must be run in a work tree"),
+        "expected WorkTreeRequired without GIT_WORK_TREE, got:\n{bare_stderr}"
+    );
+
+    // 1. Env vars: `GIT_WORK_TREE=$PWD/wt_env GIT_DIR=$PWD/bare.libra libra reset --hard`
+    let wt_env = root.path().join("wt_env");
+    fs::create_dir_all(&wt_env).expect("mkdir wt_env");
+    let env_reset = run_libra_command_with_env(
+        &["reset", "--hard"],
+        root.path(),
+        &[
+            ("GIT_DIR", bare.to_str().expect("utf-8 bare")),
+            ("GIT_WORK_TREE", wt_env.to_str().expect("utf-8 wt_env")),
+        ],
+    );
+    assert_cli_success(&env_reset, "TC-2569 env GIT_WORK_TREE reset --hard");
+    let env_stdout = String::from_utf8_lossy(&env_reset.stdout);
+    assert!(
+        env_stdout.contains("HEAD is now at") && env_stdout.contains("initial bare commit"),
+        "unexpected reset --hard stdout:\n{env_stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_env.join("file")).expect("read wt_env/file"),
+        "hello bare worktree\n"
+    );
+
+    let env_status = run_libra_command_with_env(
+        &["status", "--short", "--no-branch"],
+        root.path(),
+        &[
+            ("GIT_DIR", bare.to_str().expect("utf-8 bare")),
+            ("GIT_WORK_TREE", wt_env.to_str().expect("utf-8 wt_env")),
+        ],
+    );
+    assert_cli_success(&env_status, "status after TC-2569 env reset --hard");
+    assert!(
+        String::from_utf8_lossy(&env_status.stdout)
+            .trim()
+            .is_empty(),
+        "expected clean status after reset --hard, got:\n{}",
+        String::from_utf8_lossy(&env_status.stdout)
+    );
+
+    // 2. CLI flags: `libra --git-dir=<bare> --work-tree=<wt_cli> reset --hard`
+    let wt_cli = root.path().join("wt_cli");
+    fs::create_dir_all(&wt_cli).expect("mkdir wt_cli");
+    let cli_reset = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().expect("utf-8 bare"),
+            "--work-tree",
+            wt_cli.to_str().expect("utf-8 wt_cli"),
+            "reset",
+            "--hard",
+        ],
+        root.path(),
+    );
+    assert_cli_success(&cli_reset, "TC-2569 CLI --work-tree reset --hard");
+    let cli_stdout = String::from_utf8_lossy(&cli_reset.stdout);
+    assert!(
+        cli_stdout.contains("HEAD is now at") && cli_stdout.contains("initial bare commit"),
+        "unexpected CLI reset --hard stdout:\n{cli_stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_cli.join("file")).expect("read wt_cli/file"),
+        "hello bare worktree\n"
+    );
+}

@@ -510,3 +510,8 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 
 - **词级差异与移动着色对齐（`PLM-09` / `#839`）**：将 `--word-diff=plain --color=always` 的界定符（`[-...-]`、`{+...+}`）与 ANSI 颜色解耦，按文件 `.gitattributes` `diff.<driver>.wordRegex` > `diff.wordRegex` > 默认正则解析词边界（`TC-1309`/`TC-1310`），为 `--histogram` 实现 xdiff 偏移/合并分组压缩与重算（`t4074`），并支持 `ColorMovedMode::Plain`（`TC-1193`）。
 - **全局属性源与裸仓双修订差异（`GIC-09` / `#801`）**：遵守全局 `--attr-source=<tree-ish>` / `GIT_ATTR_SOURCE`（含有界 tag 解包）与裸仓 `<storage>/info/attributes`，并支持裸仓 `libra diff <rev1> <rev2>`。
+
+## Wave AH 补充说明（`GIC-02`、`GIC-14`）
+
+- **`diff.indentHeuristic` 与 `core.quotePath`（`GIC-02` / `#557`）**：`diff.indentHeuristic` 默认 `true`（支持配置/`-c` 与 `--[no-]indent-heuristic` 覆盖，`TC-1270..1282`），diff 与 stat 格式化全面遵循级联 `core.quotePath`（`TC-1164`）。
+- **裸仓库调用边界（`GIC-14` / `#944`）**：全局 `--bare` 下修订对修订 `diff` 保持可用，工作树 `diff` 在无工作树时 fail-closed 拒绝。

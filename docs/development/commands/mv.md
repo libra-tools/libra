@@ -2,11 +2,11 @@
 
 ## 命令实现目标
 
-`libra mv` 的目标是在工作区和索引中同步移动或重命名文件、目录和符号链接。实现需要做目标预检、错误分组、skip-errors 语义、sparse no-op 标记和结构化输出，避免文件系统操作与索引状态不一致。
+`libra mv` 的目标是在工作区和索引中同步移动或重命名文件、目录和符号链接。实现需要做目标预检、错误分组、skip-errors 语义、sparse-checkout 越界校验（`--sparse`）和结构化输出，避免文件系统操作与索引状态不一致。
 
 ## 对比 Git 与兼容性
 
-- 兼容级别：`partial`。`-k` / `--skip-errors` supported（并在 `--json` 的 `skipped` 数组中报告被丢弃的来源 + 原因；人类模式静默，与 Git 一致）; `--sparse` accepted as a no-op because Libra does not maintain sparse-checkout state
+- 兼容级别：`partial`。`-k` / `--skip-errors` supported（并在 `--json` 的 `skipped` 数组中报告被丢弃的来源 + 原因；人类模式静默，与 Git 一致）；`--sparse` supported（默认拒绝涉及 cone 外 `skip-worktree` 路径的移动，传入 `--sparse` 放行并按需物化/裁剪，见 Wave AH `CSR2-01` / `#551`）
 
 - 当前矩阵明确仍是部分兼容；未覆盖的 Git surface 必须显式列在“还未实现的功能”。
 
@@ -37,10 +37,11 @@ flowchart TD
 
 - 本节依据本地 main 分支提交历史重写，筛选与该命令实现、测试或文档路径直接相关的提交；以下是归纳后的实现脉络。
 - 2026-02-22 `17c0c53f`（`feat(mv): implement mv behavior and tests (#207) (#224)`）：基础实现节点：implement mv behavior and tests (#207) (#224)；当前实现的主要轮廓可追溯到该提交。
-- 2026-06-06 `5753861b`（`feat(mv): add --sparse no-op flag and harden move pre-validation (#1386)`）：功能演进：add --sparse no-op flag and harden move pre-validation (#1386)；该能力曾在后续版本回退，本批重新以 no-op 形式公开 `--sparse`。
+- 2026-06-06 `5753861b`（`feat(mv): add --sparse no-op flag and harden move pre-validation (#1386)`）：历史阶段曾先以占位形式引入 `--sparse` 并加固移动前预检（后于 2026-12-08 Wave AH 升级为真实稀疏规则校验）。
 - 2026-06-01 `ebd2023d`（`feat(mv): support skip errors`）：功能演进：support skip errors；该能力曾在后续版本回退，本批重新公开 `-k` / `--skip-errors` 并补回回归测试。
 - 2026-06-07 `d065ea36`（`fix(mv): close compatibility plan gaps`）：实现修正：close compatibility plan gaps；该节点把边界行为、错误处理或兼容差异纳入当前实现约束。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`CSR2-01` / `#551`）：将 `--sparse` 升级为真实 `.libra/info/sparse-checkout` 越界拒绝与放行语义（`t7002`）。
 
 ## 当前状态
 
@@ -54,7 +55,7 @@ flowchart TD
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 兼容限制 | Sparse checkout cone 语义 | `--sparse` 已作为 no-op 接受；由于 Libra 尚未维护 sparse-checkout 状态，无法复现 Git 在 cone 外路径上的放宽语义。 |
+| ✅ 已实现（Wave AH `CSR2-01`） | Sparse checkout cone 语义 | 默认拒绝涉及 cone 外 `skip-worktree` 条目的移动，传入 `--sparse` 允许跨/在 cone 外移动文件与目录（含未跟踪子文件与空子目录），并通过句柄相对操作拒绝符号链接/junction 祖先逃逸（`t7002`）。 |
 | ✅ 已实现 | `-k` skip 诊断输出 | `MvOutput.skipped`（`Vec<MvSkipped{source,reason}>`，`skip_serializing_if = Vec::is_empty`）在 `--json`/`--machine` 中报告被丢弃的来源与原因（两类：bad/invalid source、与更早来源目标重复）。人类模式保持静默（与 Git `mv -k` 一致，由 `test_mv_skip_errors_*` 既有测试固定）。带回归测试 `test_mv_skip_errors_reports_skipped_sources`（bad/invalid source）、`test_mv_skip_errors_json_reports_duplicate_target`（duplicate-target）、`test_mv_json_omits_skipped_when_none`（空时省略）。 |
 
 ## 维护要求

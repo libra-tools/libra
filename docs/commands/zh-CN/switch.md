@@ -41,7 +41,7 @@ Libra 不管理子模块内容。如果切换到分支或 detached 目标需要�
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会物化整个工作区而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时，`libra switch` 遵循 `.libra/info/sparse-checkout` 规则，仅物化范围内路径并保留范围外条目的 `skip-worktree` 位（Wave AH `CSR2-01` / `CFP-17`）。
 
 | 标志 | 长选项 | 值 | 说明 |
 |------|------|-------|-------------|
@@ -367,3 +367,7 @@ switch --orphan 拒绝当前已检出的 unborn 分支，返回 `LBR-CONFLICT-00
 
 - **长驻 `filter-process` 协议（`CSR2-06` / `#705`）**：切换工作树时遵循 `filter.<driver>.process` 长驻 smudge/clean 过滤器。
 - **并行 checkout worker（`CSR2-07` / `CSR2-08`）**：支持并行检出 worker 并输出 `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 事件。
+
+## Wave AH 补充说明（`CSR2-01`、`CFP-17`）
+
+- **稀疏检出感知切换**：解除旧 CLI 稀疏守卫，`libra switch` 按 `.libra/info/sparse-checkout` 保留 cone 外路径的 `skip-worktree` 位并仅物化范围内条目。

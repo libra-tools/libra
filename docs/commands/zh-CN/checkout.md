@@ -52,7 +52,7 @@ libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会物化整个工作区而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时，`libra checkout` 按 `.libra/info/sparse-checkout` 规则（cone 与 non-cone）仅物化范围内路径并保留范围外条目的 `skip-worktree` 位（Wave AH `CSR2-01` / `CFP-17`）。
 
 | 标志 | 长选项 | 值 | 说明 |
 |------|------|-------|-------------|
@@ -379,3 +379,9 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 - **未出生 `--detach` 与 `--orphan` 修复（`CSR2-03` / `#676`）**：修复未出生 `checkout --detach` 的目录/文件冲突（`TC-0322`）并对齐未出生 `checkout --orphan` 分支列表（`TC-1787`）。
 - **长驻 `filter-process` 协议（`CSR2-06` / `#705`）**：支持 Git `filter.<driver>.process` 长驻 smudge/clean 过滤器协议。
 - **并行 checkout worker（`CSR2-07` / `CSR2-08`）**：支持 `checkout.workers` / `checkout.thresholdForParallelism` 并输出 `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 追踪事件。
+
+## Wave AH 补充说明（`CSR2-01`、`CSR2-09`、`CFP-17`）
+
+- **递归子模块检出（`CSR2-09` / `#718`）**：新增 `--recurse-submodules` / `--no-recurse-submodules`（末次生效；回退读取 `submodule.recurse`），递归分离检出已初始化的 `160000` 子模块并在子模块脏工作树上默认 fail-closed（`--force` 可覆盖，`TC-0398`）。
+- **`post-checkout` hook 对齐（`CSR2-09` / `#718`）**：向仓库 hook 进程同时导出 `GIT_DIR` 与 `GIT_WORK_TREE`（连同 `LIBRA_DIR`/`LIBRA_WORK_TREE`），覆盖未出生与已提交 `checkout -b`（`TC-0399`）。
+- **稀疏检出感知物化（`CSR2-01`、`CFP-17`）**：解除旧 CLI 稀疏守卫，遵循 `.libra/info/sparse-checkout` 规则并保留 cone 外路径的 `skip-worktree` 位，避免触发不必要的 promisor 拉取。

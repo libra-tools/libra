@@ -412,3 +412,7 @@ but I expected it" bugs in agent tooling.
 
 - Adds `--full-diff` and `--no-color-moved-ws` (with `blocks`/`zebra`/`dimmed-zebra` moved-line rendering, `DEFER-DIFF-14`).
 - Applies `--diff-filter` per-file across all `show` modes (including root commits, hyphenated filter values, and exit-`129` `unknown change class` diagnostics).
+
+## Wave AH Notes (`CSN-04`, `GIC-02`)
+
+- **Commit encoding & path quoting**: decodes `encoding <charset>` commits into `i18n.logOutputEncoding` via `RawCommit` (`CSN-04` / `#762`) and honors cascaded `core.quotePath` (`GIC-02` / `#557`).

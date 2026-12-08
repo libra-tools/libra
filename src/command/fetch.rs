@@ -1952,23 +1952,13 @@ fn effective_job_count(jobs: Option<&str>) -> CliResult<usize> {
     Ok(parsed as usize)
 }
 
-/// Append Git's `preparing to run up to <n> tasks` line when `GIT_TRACE` names
-/// an absolute file path and more than one remote is fetched.
+/// Emit Git's `preparing to run up to <n> tasks` trace line through the shared
+/// `LIBRA_TRACE`/`GIT_TRACE` sink when more than one remote is fetched.
 fn trace_parallel_fetch(tasks: usize) {
-    let Some(path) = std::env::var_os("GIT_TRACE").map(std::path::PathBuf::from) else {
-        return;
-    };
-    if !path.is_absolute() || tasks <= 1 {
+    if tasks <= 1 {
         return;
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        use std::io::Write as _;
-        let _ = writeln!(file, "preparing to run up to {tasks} tasks");
-    }
+    crate::utils::trace::emit_trace_message(&format!("preparing to run up to {tasks} tasks"));
 }
 
 /// `fetch --multiple one two`: every positional argument is a remote name.
@@ -3816,11 +3806,15 @@ pub(crate) async fn lazy_fetch_objects(oids: &[ObjectHash]) -> Result<usize, Fet
     let want = oids.iter().map(|oid| oid.to_string()).collect::<Vec<_>>();
     // Local-style transports take the object ids directly; HTTP/SSH would need
     // a full capability negotiation and are not covered by the lazy path yet.
+    let trace_guard = crate::utils::trace2::start_promisor_fetch(&remote_name, oids.len() as u64);
     let mut stream = match &client {
         RemoteClient::Local(inner) => inner.fetch_objects(&[], &want, &[], None, None).await,
         RemoteClient::Git(inner) => inner.fetch_objects(&[], &want, &[], None).await,
         RemoteClient::Bundle(inner) => inner.fetch_objects(&[], &want, &[], None).await,
-        RemoteClient::Http(_) | RemoteClient::Ssh(_) => return Ok(0),
+        RemoteClient::Http(_) | RemoteClient::Ssh(_) => {
+            trace_guard.finish(0);
+            return Ok(0);
+        }
     }
     .map_err(|error| FetchError::LocalState {
         message: format!("lazy fetch of {} object(s) failed: {error}", oids.len()),
@@ -3834,6 +3828,7 @@ pub(crate) async fn lazy_fetch_objects(oids: &[ObjectHash]) -> Result<usize, Fet
     let mut data =
         read_fetch_stream_for_kind(&mut stream, &lazy_output, "lazy-fetch", hash_kind).await?;
     let Some(spool_path) = data.take_pack_spool_path() else {
+        trace_guard.finish(0);
         return Ok(0);
     };
     let (_keep, lock, pack_file, _pin) =
@@ -3857,6 +3852,7 @@ pub(crate) async fn lazy_fetch_objects(oids: &[ObjectHash]) -> Result<usize, Fet
     if std::env::var_os("LIBRA_TEST").is_some() {
         eprintln!("libra-test: lazy-fetch want={}", oids.len());
     }
+    trace_guard.finish(0);
     Ok(oids.len())
 }
 
@@ -8077,6 +8073,7 @@ enum PruneTargetStorage {
     RemoteBranch { remote: String },
     LocalCustom { stored_name: String },
     GenericRef { full_ref: String },
+    Tag { full_ref: String },
 }
 
 #[derive(Debug, Clone)]
@@ -8089,6 +8086,7 @@ fn format_pruned_branch_display(full_ref: &str) -> String {
     full_ref
         .strip_prefix("refs/remotes/")
         .or_else(|| full_ref.strip_prefix("refs/heads/"))
+        .or_else(|| full_ref.strip_prefix("refs/tags/"))
         .unwrap_or(full_ref)
         .to_string()
 }
@@ -8151,8 +8149,7 @@ async fn prune_stale_refs_for_specs(
         .iter()
         .filter_map(|spec| {
             let dest = spec.destination.as_deref()?;
-            (spec.source.contains('*') && dest.contains('*') && !dest.starts_with("refs/tags/"))
-                .then_some(dest)
+            (spec.source.contains('*') && dest.contains('*')).then_some(dest)
         })
         .collect();
     if wildcard_dests.is_empty() {
@@ -8183,9 +8180,13 @@ async fn prune_stale_refs_for_specs(
         .collect();
     remote_scopes.sort();
 
-    let needs_custom_scope = wildcard_dests
+    let prunes_tags = wildcard_dests
         .iter()
-        .any(|dest| !is_exclusively_configured_remote_pattern(dest, &configured_remotes));
+        .any(|dest| dest.starts_with("refs/tags/"));
+    let needs_custom_scope = wildcard_dests.iter().any(|dest| {
+        !is_exclusively_configured_remote_pattern(dest, &configured_remotes)
+            && !dest.starts_with("refs/tags/")
+    });
     let prunes_local_heads = wildcard_dests
         .iter()
         .any(|dest| dest.starts_with("refs/heads/"));
@@ -8329,6 +8330,32 @@ async fn prune_stale_refs_for_specs(
         }
     }
 
+    if prunes_tags {
+        let raw_tags = crate::command::show_ref::list_raw_tag_refs_for_show_ref()
+            .await
+            .map_err(|error| FetchError::UpdateRefs {
+                message: format!("failed to list tags for prune: {error}"),
+            })?;
+        for (full_ref, oid) in raw_tags {
+            if wildcard_dests
+                .iter()
+                .any(|dest| refspec_pattern_matches(dest, &full_ref))
+                && !live_destinations.contains(&full_ref)
+                && seen_refs.insert(full_ref.clone())
+            {
+                let display = format_pruned_branch_display(&full_ref);
+                candidates.push(StalePruneCandidate {
+                    entry: FetchPruneEntry {
+                        remote_ref: full_ref.clone(),
+                        branch: display,
+                        old_oid: Some(oid.to_string()),
+                    },
+                    storage: PruneTargetStorage::Tag { full_ref },
+                });
+            }
+        }
+    }
+
     candidates.sort_by(|a, b| a.entry.remote_ref.cmp(&b.entry.remote_ref));
     let pruned: Vec<FetchPruneEntry> = candidates
         .iter()
@@ -8434,6 +8461,23 @@ async fn prune_stale_refs_for_specs(
                             FetchError::UpdateRefs {
                                 message: format!(
                                     "failed to inspect stale ref '{}': {source}",
+                                    entry.remote_ref
+                                ),
+                            }
+                        })?;
+                        if existing.is_none() {
+                            continue;
+                        }
+                        (key, existing)
+                    }
+                    PruneTargetStorage::Tag { full_ref } => {
+                        let key = RefKey::Tag {
+                            name: full_ref.clone(),
+                        };
+                        let existing = git_store.get_ref(&key).await.map_err(|source| {
+                            FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect stale tag '{}': {source}",
                                     entry.remote_ref
                                 ),
                             }
@@ -8593,6 +8637,17 @@ async fn prune_stale_refs_for_specs(
                                         });
                                     }
                                 }
+                            }
+                            PruneTargetStorage::Tag { full_ref } => {
+                                let short = full_ref.strip_prefix("refs/tags/").unwrap_or(full_ref);
+                                tag::delete_tag_ref_with_conn(txn, short).await.map_err(
+                                    |source| FetchError::UpdateRefs {
+                                        message: format!(
+                                            "failed to prune stale tag '{}': {source}",
+                                            entry.remote_ref
+                                        ),
+                                    },
+                                )?;
                             }
                         }
                     }

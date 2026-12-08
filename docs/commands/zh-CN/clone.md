@@ -109,7 +109,7 @@ libra clone --shallow-since "2 weeks ago" git@github.com:user/repo.git
 
 ### `--sparse`
 
-克隆过程中初始化 cone 模式的稀疏检出：只物化顶层文件（索引在任何写入之前就收窄，因此 `--filter=blob:none` 克隆只取回这些 blob），更深的路径保留在索引中并置上 skip-worktree 位（`libra ls-files -t` 显示为 `S`）。克隆会记录 `core.sparseCheckout=true` 与 `core.sparseCheckoutCone=true`；cone 规则文件与规则管理尚未实现，且在此类仓库中检出类命令（`checkout`、`switch`、`reset`、`restore`、`merge`、`pull`、`rebase`、`cherry-pick`、`stash`）以 `LBR-UNSUPPORTED-001` fail-closed；例外是目录重命名形状的 `merge`（我方整目录移动、他方仅新增文件），它会应用重命名并以**一次** promisor 批量拉取所需对象。
+克隆过程中初始化 cone 模式的稀疏检出：只物化顶层文件（索引在任何写入之前就收窄，因此 `--filter=blob:none` 克隆只取回这些 blob），更深的路径保留在索引中并置上 skip-worktree 位（`libra ls-files -t` 显示为 `S`）。克隆会写入 `.libra/info/sparse-checkout` 并记录 `core.sparseCheckout=true` 与 `core.sparseCheckoutCone=true`。自 Wave AH（`CSR2-01` / `CFP-17`）起，可通过 [`libra sparse-checkout`](sparse-checkout.md) 管理规则，且 `checkout`、`switch`、`reset`、`restore` 与广义部分克隆 `merge`（支持修改与多目录重命名 `t6421#2/#3` 及 `GIT_TRACE2_PERF` `promisor`/`fetch_count` 遥测）均遵循稀疏规则。
 
 ```bash
 libra clone --sparse --filter=blob:none git@github.com:user/repo.git
@@ -393,9 +393,9 @@ Libra 使用 `.libraignore` 作为忽略策略。非裸克隆期间，每个检�
 
 浅克隆对于 CI/CD 流水线和不需要完整历史的大型 monorepo 很重要。Libra 对能协商 shallow boundary 的 Git 远程支持 `--depth N`：历史会截断到指定提交数。depth 值在解析时校验（必须是正整数），并传递到 fetch 协议层。本地 Libra 源维持 fail-closed 返回 `LBR-REPO-002`（已决终态，见开发兼容登记 D20）。对于 `--shallow-since`/`--shallow-exclude`（以及 partial-clone 的 `--filter`）：Libra 的 fetch 只支持用 `--depth` 主动限定浅历史、无 partial-clone/promisor 支持，故这些 flag 按 no-op 接受——忽略并告警；**不应用该优化**。不带 `--depth` 时会获取源中可用的历史，但已有浅源的通告边界仍会保留。每个给出的 flag 追加一条 warning（与 Git 在服务器不支持 `--filter` 时告警回退到未过滤克隆一致）。
 
-### `--sparse` 被有意不支持
+### `--sparse` 标志
 
-稀疏检出（`git clone --sparse`、`git sparse-checkout`）被有意不实现。Sparse cone/skip-worktree 依赖 Git 管理的工作树配置，而 Libra 已将 config / HEAD / refs 迁移到 SQLite。桥接并非零成本；基于审计的决策是推迟 `--sparse`，直到出现无法通过分层云存储满足的具体 monorepo 子树检出需求。重启条件见 [`docs/development/commands/_compatibility.md`](../../development/commands/_compatibility.md) 条目 **D10**。
+自 Wave AH（`CSR2-01` / `CFP-17`）起，稀疏检出（`libra clone --sparse` 与顶层 [`libra sparse-checkout`](sparse-checkout.md)）已正式重开并交付，支持 cone/non-cone `.libra/info/sparse-checkout` 规则、SQLite/Redb 双后端配置持久化以及跨命令 `skip-worktree` 语义（详见 [`docs/development/commands/_compatibility.md`](../../development/commands/_compatibility.md) 条目 **D10**）。
 
 ### `--single-branch` 标志
 
@@ -426,7 +426,7 @@ Libra 使用 `.libraignore` 作为忽略策略。非裸克隆期间，每个检�
 | Quiet 模式 | `-q` / `--quiet` | `--quiet` | `--quiet`（全局标志） |
 | Verbose / 进度 | `--progress` / `--verbose` | N/A | `--progress` 是 clone 的布尔开关；裸 `--progress` 在重定向 stderr 时输出完成行；`--progress=<mode>` 选择显式全局模式；`--verbose` N/A |
 | 不检出 | `-n` / `--no-checkout` | N/A | `--no-checkout` |
-| 稀疏检出 | `--sparse` | N/A | N/A |
+| 稀疏检出 | `--sparse` | N/A | `--sparse`（cone 模式 `.libra/info/sparse-checkout` 与 `skip-worktree`） |
 | Filter（部分克隆） | `--filter=<spec>` | `blob:none` 本地传输生效（只传提交/tree + promisor 配置 + 按需拉取）；`sparse:oid=` 仅校验；其余 `LBR-UNSUPPORTED-001` | 网络远端 filter 协商未实现；`--depth` 仍可叠加 |
 | Bundle URI | `--bundle-uri=<uri>` | N/A | `--bundle-uri=<uri>`（本地路径 / `file://`，单个 bundle 或 bundle list） / `--no-bundle-uri` |
 | Vault 签名引导 | N/A | N/A | 始终启用（匹配 init） |
@@ -696,3 +696,7 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 - **裸克隆分支映射与子模块过滤透传（`CFP-01` / `#530`）**：`clone --bare` 直接将远端 `refs/heads/*` 映射至本地 `refs/heads/*` 而不再生成 `refs/remotes/origin/*`（`DEFER-CLN-08`）；子模块克隆遵循 `--[no-]also-filter-submodules`、`clone.filterSubmodules` 与 `--reference-if-able` 子模块借用查找。
 - **自定义 upload-pack（`CFP-09` / `#744`）**：本地与 SSH 传输均支持 `-u`/`--upload-pack <cmd>`，并持久化 `remote.<name>.uploadpack` 供后续 `fetch` 消费。
 - **真实 `--reference` alternates 协商（`CFP-14` / `#751`）**：支持 `--reference`/`--reference-if-able` 与 `--no-local`、bare/non-bare、可重复去重（含 `-s`）、gitfile 指针解析、真实 fetch alternate 协商与 `--local --dissociate`。
+
+## Wave AH 补充说明（`CSR2-01`、`CFP-17`）
+
+- **完整稀疏检出与部分克隆联动（`#551`、`#756`）**：`clone --sparse` 写出 `.libra/info/sparse-checkout`，与顶层 [`libra sparse-checkout`](sparse-checkout.md)、稀疏 `checkout`/`switch`/`reset`/`restore`、广义稀疏部分克隆 `merge`（`t6421#2/#3`）及 `lazy_fetch_objects` 中的 `GIT_TRACE2_PERF` `promisor`/`fetch_count` 计数完整互通。

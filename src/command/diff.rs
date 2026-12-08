@@ -1349,13 +1349,15 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
                 .with_stable_code(StableErrorCode::CliInvalidTarget)
                 .with_exit_code(128)
         })?;
-    let diff_algorithm = resolve_diff_algorithm(&args).map_err(CliError::from)?;
     parse_diff_filter(args.diff_filter.as_deref()).map_err(CliError::from)?;
     let pickaxe = parse_diff_pickaxe(&args).map_err(CliError::from)?;
     let ignore_regexes =
         parse_ignore_matching_lines(&args.ignore_matching_lines).map_err(CliError::from)?;
     let word_diff = resolve_word_diff_options(&args)?;
     let config = resolve_diff_config(&args).await.map_err(CliError::from)?;
+    let diff_algorithm = resolve_diff_algorithm_with_config(&args, true)
+        .await
+        .map_err(CliError::from)?;
     let orderfile_patterns = args
         .orderfile
         .as_deref()
@@ -2722,7 +2724,10 @@ async fn compute_no_index_diff_with_budget(
         ))
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
-    let diff_algorithm = resolve_diff_algorithm(args).map_err(CliError::from)?;
+    let in_repo = util::require_repo().is_ok();
+    let diff_algorithm = resolve_diff_algorithm_with_config(args, in_repo)
+        .await
+        .map_err(CliError::from)?;
     let ignore_regexes =
         parse_ignore_matching_lines(&args.ignore_matching_lines).map_err(CliError::from)?;
     let word_diff = resolve_word_diff_options(args)?;
@@ -2733,7 +2738,6 @@ async fn compute_no_index_diff_with_budget(
     let prefixes = options::resolve_no_index_prefixes(args)
         .await
         .map_err(CliError::from)?;
-    let in_repo = util::require_repo().is_ok();
     if in_repo {
         crate::utils::attributes::resolve_and_cache_effective_attr_source()
             .await
@@ -2758,7 +2762,27 @@ async fn compute_no_index_diff_with_budget(
             .await
             .map_err(CliError::from)?
     } else {
-        true
+        match crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::None,
+            "core.quotePath",
+        )
+        .await
+        .map_err(|err| {
+            CliError::from(DiffError::DiffConfigRead {
+                key: "core.quotePath",
+                detail: format!("{err:#}"),
+            })
+        })? {
+            Some(value) => {
+                crate::internal::config::parse_git_config_bool(&value).ok_or_else(|| {
+                    CliError::from(DiffError::InvalidDiffConfig {
+                        key: "core.quotePath",
+                        value,
+                    })
+                })?
+            }
+            None => true,
+        }
     };
     let stdout_is_terminal = io::stdout().is_terminal();
     let word_diff_color_enabled = word_diff_should_colorize(&word_diff, output, stdout_is_terminal);
@@ -3886,10 +3910,10 @@ pub(crate) async fn run_diff_for_service(mut args: DiffArgs) -> Result<DiffOutpu
         return Err(DiffError::NotInRepo);
     }
     resolve_positional_revisions(&mut args).await?;
-    let diff_algorithm = resolve_diff_algorithm(&args)?;
     let pickaxe = parse_diff_pickaxe(&args)?;
     let ignore_regexes = parse_ignore_matching_lines(&args.ignore_matching_lines)?;
     let config = resolve_diff_config(&args).await?;
+    let diff_algorithm = resolve_diff_algorithm_with_config(&args, true).await?;
     // A quiet, non-paged, machine-mode config: `run_diff` uses it only for
     // progress/hook I/O decisions, and every one of those must stay silent for
     // a service caller.
@@ -3975,8 +3999,8 @@ async fn run_diff_for_service_bounded_inner(
     if snapshot.is_none() && index_snapshot.is_none() {
         resolve_positional_revisions(&mut args).await?;
     }
-    let diff_algorithm = resolve_diff_algorithm(&args)?;
     let mut config = resolve_diff_config(&args).await?;
+    let diff_algorithm = resolve_diff_algorithm_with_config(&args, true).await?;
     // MC-31: bounded MCP diff always disables rename detection regardless of
     // `diff.renames` so there is no unbounded rename post-pass.
     config.rename_threshold = None;
@@ -4019,11 +4043,13 @@ pub(crate) async fn run_diff_for_service_word_diff(
     resolve_positional_revisions(&mut args)
         .await
         .map_err(CliError::from)?;
-    let diff_algorithm = resolve_diff_algorithm(&args)?;
     let pickaxe = parse_diff_pickaxe(&args)?;
     let ignore_regexes = parse_ignore_matching_lines(&args.ignore_matching_lines)?;
     let word_diff = resolve_word_diff_options(&args)?;
     let config = resolve_diff_config(&args).await.map_err(CliError::from)?;
+    let diff_algorithm = resolve_diff_algorithm_with_config(&args, true)
+        .await
+        .map_err(CliError::from)?;
     // `quiet` stays false: `apply_word_diff` skips the rewrite for a quiet
     // service caller, which would silently drop `--word-diff` from the patch.
     let output = OutputConfig {
@@ -4250,7 +4276,7 @@ fn apply_diff_prefixes_with_quote(
             replacements.push((
                 format!(
                     "--- {}",
-                    quote_unmerged_prefixed_path("a/", Path::new(old_path))
+                    quote_unmerged_prefixed_path("a/", Path::new(old_path), quote_path)
                 ),
                 format!(
                     "--- {}",
@@ -4260,7 +4286,7 @@ fn apply_diff_prefixes_with_quote(
             replacements.push((
                 format!(
                     "+++ {}",
-                    quote_unmerged_prefixed_path("b/", Path::new(&file.path))
+                    quote_unmerged_prefixed_path("b/", Path::new(&file.path), quote_path)
                 ),
                 format!(
                     "+++ {}",
@@ -5769,7 +5795,7 @@ fn named_diff_algorithm(value: &str) -> Result<DiffAlgorithm, DiffError> {
     }
 }
 
-fn resolve_diff_algorithm(args: &DiffArgs) -> Result<DiffAlgorithm, DiffError> {
+fn resolve_diff_algorithm_base(args: &DiffArgs) -> Result<DiffAlgorithm, DiffError> {
     let selected = if args.algorithm_events.is_empty() {
         if !args.anchored.is_empty() {
             DiffAlgorithm::Anchored(args.anchored.clone())
@@ -5806,12 +5832,62 @@ fn resolve_diff_algorithm(args: &DiffArgs) -> Result<DiffAlgorithm, DiffError> {
             selected
         }
     };
-    let selected = if args.minimal && selected == DiffAlgorithm::Myers {
+    Ok(if args.minimal && selected == DiffAlgorithm::Myers {
         DiffAlgorithm::MyersMinimal
     } else {
         selected
-    };
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn resolve_diff_algorithm(args: &DiffArgs) -> Result<DiffAlgorithm, DiffError> {
+    let selected = resolve_diff_algorithm_base(args)?;
     Ok(if args.indent_heuristic {
+        DiffAlgorithm::WithIndentHeuristic(Box::new(selected))
+    } else {
+        selected
+    })
+}
+
+/// Resolve the effective diff algorithm plus Git's `diff.indentHeuristic`
+/// setting (default `true`, overridden by `--indent-heuristic` /
+/// `--no-indent-heuristic`, reading cascaded `-c` → local → global → system
+/// config and failing closed on invalid boolean values).
+async fn resolve_diff_algorithm_with_config(
+    args: &DiffArgs,
+    read_repo_config: bool,
+) -> Result<DiffAlgorithm, DiffError> {
+    let selected = resolve_diff_algorithm_base(args)?;
+    let indent_heuristic = if args.indent_heuristic {
+        true
+    } else if args.no_indent_heuristic {
+        false
+    } else {
+        let target = if read_repo_config {
+            crate::internal::config::LocalIdentityTarget::CurrentRepo
+        } else {
+            crate::internal::config::LocalIdentityTarget::None
+        };
+        let raw = crate::internal::config::read_cascaded_config_value_strict(
+            target,
+            "diff.indentHeuristic",
+        )
+        .await
+        .map_err(|err| DiffError::DiffConfigRead {
+            key: "diff.indentHeuristic",
+            detail: format!("{err:#}"),
+        })?;
+        match raw {
+            Some(value) => crate::internal::config::parse_git_config_bool(&value).ok_or(
+                DiffError::InvalidDiffConfig {
+                    key: "diff.indentHeuristic",
+                    value,
+                },
+            )?,
+            None => true,
+        }
+    };
+    Ok(if indent_heuristic {
         DiffAlgorithm::WithIndentHeuristic(Box::new(selected))
     } else {
         selected
@@ -6840,6 +6916,7 @@ fn apply_unmerged_index_entries(
     pathspecs: &[PathBuf],
     staged: bool,
     need_combined_patch: bool,
+    quote_path: bool,
 ) -> Result<(), DiffError> {
     let entries = unmerged::collect(index)
         .into_iter()
@@ -6859,6 +6936,7 @@ fn apply_unmerged_index_entries(
             &entry,
             staged,
             need_combined_patch,
+            quote_path,
         )?);
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -6867,33 +6945,37 @@ fn apply_unmerged_index_entries(
 
 const COMBINED_DIFF_CONTEXT: usize = 3;
 
-fn quote_unmerged_path(path: &Path) -> String {
-    libra_core::internal::status_types::quote_pathname(path, true)
+fn quote_unmerged_path(path: &Path, quote_path: bool) -> String {
+    libra_core::internal::status_types::quote_pathname(path, quote_path)
 }
 
-fn quote_unmerged_prefixed_path(prefix: &str, path: &Path) -> String {
+fn quote_unmerged_prefixed_path(prefix: &str, path: &Path, quote_path: bool) -> String {
     if prefix.is_empty() {
-        return quote_unmerged_path(path);
+        return quote_unmerged_path(path, quote_path);
     }
     let mut prefixed = std::ffi::OsString::from(prefix);
     prefixed.push(path.as_os_str());
-    libra_core::internal::status_types::quote_pathname(Path::new(&prefixed), true)
+    libra_core::internal::status_types::quote_pathname(Path::new(&prefixed), quote_path)
 }
 
-fn format_unmerged_path_notice(path: &Path) -> String {
-    format!("* Unmerged path {}\n", quote_unmerged_path(path))
+fn format_unmerged_path_notice(path: &Path, quote_path: bool) -> String {
+    format!(
+        "* Unmerged path {}\n",
+        quote_unmerged_path(path, quote_path)
+    )
 }
 
 fn build_unmerged_diff_file(
     entry: &UnmergedEntry,
     staged: bool,
     need_combined_patch: bool,
+    quote_path: bool,
 ) -> Result<DiffFileStat, DiffError> {
     let path = entry.path.to_string_lossy().into_owned();
     let raw_diff = if need_combined_patch {
-        render_unmerged_combined_diff(entry)?
+        render_unmerged_combined_diff(entry, quote_path)?
     } else {
-        format_unmerged_path_notice(&entry.path)
+        format_unmerged_path_notice(&entry.path, quote_path)
     };
     let worktree_mode = if staged {
         None
@@ -6933,11 +7015,14 @@ fn build_unmerged_diff_file(
     })
 }
 
-fn render_unmerged_combined_diff(entry: &UnmergedEntry) -> Result<String, DiffError> {
+fn render_unmerged_combined_diff(
+    entry: &UnmergedEntry,
+    quote_path: bool,
+) -> Result<String, DiffError> {
     let ours = entry.stage(2);
     let theirs = entry.stage(3);
     if ours.is_none() || theirs.is_none() {
-        return Ok(format_unmerged_path_notice(&entry.path));
+        return Ok(format_unmerged_path_notice(&entry.path, quote_path));
     }
     let ours_text = stage_text(ours.as_ref())?;
     let theirs_text = stage_text(theirs.as_ref())?;
@@ -6945,7 +7030,7 @@ fn render_unmerged_combined_diff(entry: &UnmergedEntry) -> Result<String, DiffEr
     let ours_hash = abbreviated_stage_hash(ours.as_ref());
     let theirs_hash = abbreviated_stage_hash(theirs.as_ref());
 
-    Ok(render_combined_unmerged_patch(
+    Ok(render_combined_unmerged_patch_with_quote(
         &entry.path,
         &ours_hash,
         &theirs_hash,
@@ -6953,9 +7038,11 @@ fn render_unmerged_combined_diff(entry: &UnmergedEntry) -> Result<String, DiffEr
         &theirs_text,
         &worktree_text,
         COMBINED_DIFF_CONTEXT,
+        quote_path,
     ))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn render_combined_unmerged_patch(
     path: &Path,
     ours_hash: &str,
@@ -6965,9 +7052,32 @@ fn render_combined_unmerged_patch(
     worktree_text: &str,
     context: usize,
 ) -> String {
-    let quoted_path = quote_unmerged_path(path);
-    let quoted_a_path = quote_unmerged_prefixed_path("a/", path);
-    let quoted_b_path = quote_unmerged_prefixed_path("b/", path);
+    render_combined_unmerged_patch_with_quote(
+        path,
+        ours_hash,
+        theirs_hash,
+        ours_text,
+        theirs_text,
+        worktree_text,
+        context,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_combined_unmerged_patch_with_quote(
+    path: &Path,
+    ours_hash: &str,
+    theirs_hash: &str,
+    ours_text: &str,
+    theirs_text: &str,
+    worktree_text: &str,
+    context: usize,
+    quote_path: bool,
+) -> String {
+    let quoted_path = quote_unmerged_path(path, quote_path);
+    let quoted_a_path = quote_unmerged_prefixed_path("a/", path, quote_path);
+    let quoted_b_path = quote_unmerged_prefixed_path("b/", path, quote_path);
 
     let mut rendered = format!(
         "diff --cc {quoted_path}\nindex {ours_hash},{theirs_hash}..0000000\n--- {quoted_a_path}\n+++ {quoted_b_path}\n"
@@ -13727,7 +13837,7 @@ mod tests {
             "rendered combined patch must never contain raw CR in headers: {patch:?}"
         );
 
-        let notice = format_unmerged_path_notice(dangerous);
+        let notice = format_unmerged_path_notice(dangerous, true);
         assert_eq!(notice, format!("* Unmerged path {expected_quoted}\n"));
         assert!(!notice.as_bytes().contains(&0x1b));
         assert_eq!(notice.matches('\n').count(), 1);
@@ -13746,7 +13856,7 @@ mod tests {
             "diff --cc conflict.txt\nindex 1111111,2222222..0000000\n--- a/conflict.txt\n+++ b/conflict.txt\n"
         ));
         assert_eq!(
-            format_unmerged_path_notice(Path::new("conflict.txt")),
+            format_unmerged_path_notice(Path::new("conflict.txt"), true),
             "* Unmerged path conflict.txt\n"
         );
 

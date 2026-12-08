@@ -76,3 +76,7 @@ libra --json repack -a -d
 - [`libra maintenance`](maintenance.md) — 计划优化任务（其 `loose-objects` 和 `incremental-repack` tasks 共享此 writer）。
 - [`libra index-pack`](index-pack.md) — 为现有 pack 构建 index。
 - [`libra verify-pack`](verify-pack.md) — 验证 pack 及其 index。
+
+## Wave AH 补充说明（`GIC-02`）
+
+- **`repack.writeBitmaps` 配置（`#557`）**：生成 pack bitmap 时遵循级联 `repack.writeBitmaps` 配置（`TC-3424`）。

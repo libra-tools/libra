@@ -6977,3 +6977,172 @@ fn gic04_status_ignore_submodules_and_upstream_ab_tc2704_tc2705_tc2729() {
         "--ignore-submodules=bogus must fail"
     );
 }
+
+/// GIC-17 (#987 / TC-2569 & TC-1812): `GIT_DIR` + `GIT_WORK_TREE` (and CLI
+/// `--git-dir` + `--work-tree`) override `core.bare=true` and `--bare` for
+/// `status`, and `GIT_DIR` + `GIT_WORK_TREE` cross-repo `merge` never mutates
+/// the cwd repository.
+#[test]
+fn gic17_status_explicit_work_tree_overrides_core_bare_and_tc1812_git_dir_merge() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    init_repo_via_cli(&src);
+    configure_identity_via_cli(&src);
+    fs::write(src.join("tracked.txt"), "v1\n").expect("write tracked");
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], &src), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &src),
+        "commit",
+    );
+
+    let bare = root.path().join("bare.libra");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                src.to_str().expect("utf-8 src"),
+                bare.to_str().expect("utf-8 bare"),
+            ],
+            root.path(),
+        ),
+        "clone --bare",
+    );
+
+    // Without explicit worktree, bare repo refuses status with LBR-REPO-003.
+    let bare_err = run_libra_command(&["status"], &bare);
+    assert!(!bare_err.status.success());
+    let bare_stderr = String::from_utf8_lossy(&bare_err.stderr);
+    assert!(
+        bare_stderr.contains("this operation must be run in a work tree"),
+        "stderr={bare_stderr}"
+    );
+    assert!(bare_stderr.contains("LBR-REPO-003"), "stderr={bare_stderr}");
+
+    // With GIT_DIR + GIT_WORK_TREE over core.bare=true, status succeeds on wt.
+    let wt = root.path().join("wt");
+    fs::create_dir_all(&wt).expect("mkdir wt");
+    fs::write(wt.join("only_in_wt.txt"), "hello\n").expect("write untracked");
+    let env_status = run_libra_command_with_env(
+        &["status", "--short", "--no-branch"],
+        root.path(),
+        &[
+            ("GIT_DIR", bare.to_str().expect("utf-8 bare")),
+            ("GIT_WORK_TREE", wt.to_str().expect("utf-8 wt")),
+        ],
+    );
+    assert_cli_success(&env_status, "GIT_DIR+GIT_WORK_TREE status over bare");
+    let env_out = String::from_utf8_lossy(&env_status.stdout);
+    assert!(
+        env_out.contains("?? only_in_wt.txt"),
+        "expected wt untracked file in status output, got:\n{env_out}"
+    );
+
+    // CLI --git-dir + --work-tree over core.bare=true also succeeds.
+    let cli_status = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().expect("utf-8 bare"),
+            "--work-tree",
+            wt.to_str().expect("utf-8 wt"),
+            "status",
+            "--short",
+            "--no-branch",
+        ],
+        root.path(),
+    );
+    assert_cli_success(&cli_status, "--git-dir+--work-tree status over bare");
+    assert_eq!(cli_status.stdout, env_status.stdout);
+
+    // Explicit --work-tree also overrides global --bare inside `.libra`.
+    let storage = src.join(".libra");
+    let wt_beats_bare = run_libra_command(
+        &[
+            "--bare",
+            "--work-tree",
+            src.to_str().expect("utf-8 src"),
+            "status",
+            "--short",
+            "--no-branch",
+        ],
+        &storage,
+    );
+    assert_cli_success(&wt_beats_bare, "--bare --work-tree status");
+
+    // TC-1812: cross-repo merge via GIT_DIR/GIT_WORK_TREE never mutates cwd repo.
+    let cwd_repo = root.path().join("cwd_repo");
+    init_repo_via_cli(&cwd_repo);
+    configure_identity_via_cli(&cwd_repo);
+    fs::write(cwd_repo.join("cwd.txt"), "cwd\n").expect("write cwd.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "cwd.txt"], &cwd_repo),
+        "add cwd",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "cwd-base", "--no-verify"], &cwd_repo),
+        "commit cwd",
+    );
+    let cwd_head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &cwd_repo).stdout)
+            .trim()
+            .to_string();
+
+    let target = root.path().join("target_repo");
+    init_repo_via_cli(&target);
+    configure_identity_via_cli(&target);
+    fs::write(target.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(
+        &run_libra_command(&["add", "base.txt"], &target),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &target),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "side"], &target),
+        "checkout -b side",
+    );
+    fs::write(target.join("side.txt"), "from side\n").expect("write side");
+    assert_cli_success(
+        &run_libra_command(&["add", "side.txt"], &target),
+        "add side",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side-commit", "--no-verify"], &target),
+        "commit side",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], &target),
+        "checkout main",
+    );
+
+    let merge_out = run_libra_command_with_env(
+        &["merge", "side", "--no-verify"],
+        &cwd_repo,
+        &[
+            (
+                "GIT_DIR",
+                target.join(".libra").to_str().expect("utf-8 target gitdir"),
+            ),
+            ("GIT_WORK_TREE", target.to_str().expect("utf-8 target")),
+        ],
+    );
+    assert_cli_success(&merge_out, "TC-1812 cross-repo merge via GIT_DIR");
+    assert_eq!(
+        fs::read_to_string(target.join("side.txt")).expect("read side.txt"),
+        "from side\n"
+    );
+    assert!(
+        !cwd_repo.join("side.txt").exists(),
+        "cross-repo merge must never touch cwd repo worktree"
+    );
+    let cwd_head_after =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &cwd_repo).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        cwd_head_before, cwd_head_after,
+        "cross-repo merge must never mutate cwd repo HEAD"
+    );
+}

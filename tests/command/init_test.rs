@@ -4300,3 +4300,117 @@ fn cfp13_cli_reftable_end_to_end() {
         "cli status on reftable repo",
     );
 }
+
+/// GIC-14 (#944 / GII-04 AC6 / TC-1695): `libra --bare init` matches
+/// `libra init --bare`, and running `libra --bare <cmd>` against an existing
+/// non-bare repository NEVER mutates `core.bare` or any `config_kv` row on
+/// either SQLite or pure-Redb.
+#[test]
+fn gic14_global_bare_init_and_config_immutability() {
+    let root = tempdir().expect("tempdir");
+
+    // 1. TC-1695 (`t0001-init.sh#32`): `--bare init newdir` == `init --bare newdir2`.
+    let b1 = root.path().join("newdir");
+    let b2 = root.path().join("newdir2");
+    assert_cli_success(
+        &run_libra_command(
+            &["--bare", "init", b1.to_str().expect("utf-8 b1")],
+            root.path(),
+        ),
+        "libra --bare init newdir",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--bare", b2.to_str().expect("utf-8 b2")],
+            root.path(),
+        ),
+        "libra init --bare newdir2",
+    );
+    let top_entries = |dir: &Path| {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(top_entries(&b1), top_entries(&b2));
+    let bare_val = run_libra_command(&["config", "--local", "--get", "core.bare"], &b1);
+    assert_cli_success(&bare_val, "get core.bare on --bare init");
+    assert_eq!(String::from_utf8_lossy(&bare_val.stdout).trim(), "true");
+
+    // 2. GII-04 AC6: `--bare` invocations against a non-bare repository NEVER
+    // mutate `core.bare` or any local config entry (SQLite + pure-Redb).
+    let nonbare = root.path().join("nonbare");
+    super::init_repo_via_cli(&nonbare);
+    let storage = nonbare.join(".libra");
+
+    let cfg_before = run_libra_command(&["config", "--local", "--list"], &nonbare);
+    assert_cli_success(&cfg_before, "config --local --list before");
+    let bare_before = run_libra_command(&["config", "--local", "--get", "core.bare"], &nonbare);
+    assert_cli_success(&bare_before, "core.bare before");
+    assert_eq!(String::from_utf8_lossy(&bare_before.stdout).trim(), "false");
+
+    // Run `--bare` inside `<r>/.libra` and via `--git-dir=<r>/.libra`.
+    let rev_in_storage =
+        run_libra_command(&["--bare", "rev-parse", "--is-bare-repository"], &storage);
+    assert_cli_success(&rev_in_storage, "--bare rev-parse in .libra");
+    assert_eq!(
+        String::from_utf8_lossy(&rev_in_storage.stdout).trim(),
+        "true"
+    );
+
+    let rev_with_git_dir = run_libra_command(
+        &[
+            "--bare",
+            "--git-dir",
+            storage.to_str().expect("utf-8 storage"),
+            "rev-parse",
+            "--is-bare-repository",
+        ],
+        root.path(),
+    );
+    assert_cli_success(&rev_with_git_dir, "--bare --git-dir rev-parse");
+    assert_eq!(
+        String::from_utf8_lossy(&rev_with_git_dir.stdout).trim(),
+        "true"
+    );
+
+    let status_in_storage = run_libra_command(&["--bare", "status"], &storage);
+    assert!(!status_in_storage.status.success());
+    let status_stderr = String::from_utf8_lossy(&status_in_storage.stderr);
+    assert!(
+        status_stderr.contains("this operation must be run in a work tree"),
+        "stderr={status_stderr}"
+    );
+    assert!(
+        status_stderr.contains("LBR-REPO-003"),
+        "stderr={status_stderr}"
+    );
+
+    let status_with_git_dir = run_libra_command(
+        &[
+            "--bare",
+            "--git-dir",
+            storage.to_str().expect("utf-8 storage"),
+            "status",
+        ],
+        root.path(),
+    );
+    assert!(!status_with_git_dir.status.success());
+    assert!(
+        String::from_utf8_lossy(&status_with_git_dir.stderr)
+            .contains("this operation must be run in a work tree")
+    );
+
+    // Config store must be byte-for-byte unchanged (`core.bare` still `false`).
+    let cfg_after = run_libra_command(&["config", "--local", "--list"], &nonbare);
+    assert_cli_success(&cfg_after, "config --local --list after");
+    assert_eq!(
+        cfg_before.stdout, cfg_after.stdout,
+        "global --bare must never mutate local config"
+    );
+    let bare_after = run_libra_command(&["config", "--local", "--get", "core.bare"], &nonbare);
+    assert_cli_success(&bare_after, "core.bare after");
+    assert_eq!(String::from_utf8_lossy(&bare_after.stdout).trim(), "false");
+}

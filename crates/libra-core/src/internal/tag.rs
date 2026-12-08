@@ -102,6 +102,10 @@ pub enum CreateTagError {
     ResolveHead(#[source] BranchStoreError),
     #[error("Tag '{0}' already exists")]
     AlreadyExists(String),
+    #[error(
+        "cannot lock ref 'refs/tags/{name}': '{conflicting}' exists; cannot create 'refs/tags/{name}'"
+    )]
+    NamespaceConflict { name: String, conflicting: String },
     #[error("failed to query existing tag refs: {0}")]
     CheckExisting(#[source] DbErr),
     #[error("failed to serialize annotated tag object: {0}")]
@@ -198,6 +202,75 @@ fn format_tag_reflog_message(target: TagTarget) -> Result<String, CreateTagError
     }
 }
 
+/// Pre-built (e.g. externally GPG/SSH signed) annotated tag object passed into
+/// [`create_with_target_and_reflog_prebuilt`] so `src/command/tag.rs` can handle
+/// external signing while reusing atomic dual-backend persistence and reflog
+/// recording.
+#[derive(Debug, Clone)]
+pub struct PrebuiltAnnotatedTag {
+    pub tag: git_internalTag,
+    pub display_message: String,
+}
+
+/// Normalize an annotated tag message before signing/appending an armored
+/// signature block, matching Git's `builtin/tag.c` layout:
+/// - Empty messages stay empty (signature immediately follows the blank header separator).
+/// - Non-empty messages end with a single `\n` before the signature header line.
+pub fn normalize_signed_tag_message(message: &str) -> String {
+    if message.is_empty() || message.ends_with('\n') {
+        message.to_string()
+    } else {
+        format!("{message}\n")
+    }
+}
+
+/// Serialize the exact unsigned tag object bytes that Git signs for `tag -s`/`-u`.
+pub fn build_unsigned_tag_payload(
+    target: TagTarget,
+    name: &str,
+    tagger: &Signature,
+    normalized_message: &str,
+) -> Result<Vec<u8>, CreateTagError> {
+    let unsigned_tag = git_internalTag::new(
+        target.id,
+        target.kind,
+        name.to_string(),
+        tagger.clone(),
+        normalized_message.to_string(),
+    );
+    unsigned_tag.to_data().map_err(CreateTagError::SerializeTag)
+}
+
+fn normalize_tag_ref_name(stored: &str) -> String {
+    if stored.starts_with(TAG_REF_PREFIX) {
+        stored.to_string()
+    } else {
+        format!("{TAG_REF_PREFIX}{stored}")
+    }
+}
+
+/// Detect whether `refs/tags/<name>` collides hierarchically (D/F conflict)
+/// with any existing `refs/tags/*` row on an existing SQLite connection/txn.
+pub async fn find_df_conflict_tag_with_conn<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    full_ref_name: &str,
+) -> Result<Option<String>, DbErr> {
+    let rows = reference::Entity::find()
+        .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+        .all(db)
+        .await?;
+    let existing: Vec<String> = rows
+        .into_iter()
+        .filter_map(|row| row.name)
+        .map(|n| normalize_tag_ref_name(&n))
+        .collect();
+    Ok(crate::internal::branch::find_df_conflict_branch(
+        full_ref_name,
+        existing.iter().map(String::as_str),
+        Some(full_ref_name),
+    ))
+}
+
 /// Like [`create_with_target`], additionally controlling whether a new reflog
 /// should be created for `refs/tags/<name>` (`--create-reflog` or
 /// `core.logAllRefUpdates=always`, ADR-TG-10 / TG-15). When the tag already has
@@ -211,6 +284,21 @@ pub async fn create_with_target_and_reflog(
     sign: bool,
     target: Option<TagTarget>,
     create_reflog: bool,
+) -> Result<CreateTagResult, CreateTagError> {
+    create_with_target_and_reflog_prebuilt(name, message, force, sign, target, create_reflog, None)
+        .await
+}
+
+/// Like [`create_with_target_and_reflog`], optionally accepting a pre-built
+/// annotated tag object (used for external GPG / SSH signing).
+pub async fn create_with_target_and_reflog_prebuilt(
+    name: &str,
+    message: Option<String>,
+    force: bool,
+    sign: bool,
+    target: Option<TagTarget>,
+    create_reflog: bool,
+    prebuilt_tag: Option<PrebuiltAnnotatedTag>,
 ) -> Result<CreateTagResult, CreateTagError> {
     let target = match target {
         Some(target) => target,
@@ -229,8 +317,9 @@ pub async fn create_with_target_and_reflog(
     let full_ref_name = format!("{TAG_REF_PREFIX}{name}");
 
     // Fast-fail before creating/signing an annotated tag object when `!force`
-    // and the tag already exists. The authoritative existence / same-target /
-    // old_oid checks still run atomically at persistence time below.
+    // and the tag already exists. The authoritative existence / D/F /
+    // same-target / old_oid checks still run atomically at persistence time
+    // below.
     if !force {
         match backend {
             crate::storage::StorageBackendKind::Redb => {
@@ -266,8 +355,20 @@ pub async fn create_with_target_and_reflog(
     }
 
     let ref_target_id: ObjectHash;
-    let create_message = message.clone();
-    if let Some(msg) = message {
+    let create_message: Option<String>;
+    if let Some(prebuilt) = prebuilt_tag {
+        create_message = Some(prebuilt.display_message);
+        let tag_data = prebuilt
+            .tag
+            .to_data()
+            .map_err(CreateTagError::SerializeTag)?;
+        let storage = ClientStorage::try_init(path::objects())?;
+        storage
+            .put(&prebuilt.tag.id, &tag_data, prebuilt.tag.get_type())
+            .map_err(CreateTagError::StoreObject)?;
+        ref_target_id = prebuilt.tag.id;
+    } else if let Some(msg) = message {
+        create_message = Some(msg.clone());
         // Create an annotated tag object
         let user_name = ConfigKv::get("user.name")
             .await
@@ -295,22 +396,25 @@ pub async fn create_with_target_and_reflog(
                         "tag signing requested but no vault unseal key was found".to_string(),
                     )
                 })?;
-            let unsigned_content = format!(
-                "object {}\ntype {}\ntag {}\ntagger {}\n\n{}",
-                target.id, target.kind, name, tagger_signature, msg
-            );
+            let normalized_msg = normalize_signed_tag_message(&msg);
+            let unsigned_payload =
+                build_unsigned_tag_payload(target, name, &tagger_signature, &normalized_msg)?;
             let root_dir = util::storage_path();
-            let sig_hex = crate::internal::vault::pgp_sign(
-                &root_dir,
-                &unseal_key,
-                unsigned_content.as_bytes(),
-            )
-            .await
-            .map_err(|e| CreateTagError::VaultSign(format!("vault PGP signing failed: {e}")))?;
+            let sig_hex =
+                crate::internal::vault::pgp_sign(&root_dir, &unseal_key, &unsigned_payload)
+                    .await
+                    .map_err(|e| {
+                        CreateTagError::VaultSign(format!("vault PGP signing failed: {e}"))
+                    })?;
             let armored = crate::internal::vault::signature_to_armored(&sig_hex).map_err(|e| {
                 CreateTagError::VaultSign(format!("failed to format PGP signature: {e}"))
             })?;
-            format!("{msg}\n{armored}")
+            let armored = if armored.ends_with('\n') {
+                armored
+            } else {
+                format!("{armored}\n")
+            };
+            format!("{normalized_msg}{armored}")
         } else {
             msg
         };
@@ -334,6 +438,7 @@ pub async fn create_with_target_and_reflog(
 
         ref_target_id = git_internal_tag.id;
     } else {
+        create_message = None;
         // A lightweight tag's ref stores the target object itself.
         ref_target_id = target.id;
     };
@@ -421,8 +526,15 @@ pub async fn create_with_target_and_reflog(
                         &reflog_writes,
                     )
                     .await
-                    .map_err(|err| {
-                        CreateTagError::PersistReference(DbErr::Custom(err.to_string()))
+                    .map_err(|err| match err {
+                        crate::storage::StorageBackendError::RefNamespaceConflict {
+                            conflicting,
+                            ..
+                        } => CreateTagError::NamespaceConflict {
+                            name: name.to_string(),
+                            conflicting,
+                        },
+                        other => CreateTagError::PersistReference(DbErr::Custom(other.to_string())),
                     })? {
                     crate::storage::git_store::RefCasOutcome::Applied { .. } => {
                         break live_previous;
@@ -453,6 +565,15 @@ pub async fn create_with_target_and_reflog(
                     .map_err(CreateTagError::CheckExisting)?;
                 if !force && live_existing.is_some() {
                     return Err(CreateTagError::AlreadyExists(name.to_string()));
+                }
+                if let Some(conflicting) = find_df_conflict_tag_with_conn(&txn, &full_ref_name)
+                    .await
+                    .map_err(CreateTagError::CheckExisting)?
+                {
+                    return Err(CreateTagError::NamespaceConflict {
+                        name: name.to_string(),
+                        conflicting,
+                    });
                 }
                 let live_previous = live_existing.as_ref().and_then(|m| m.commit.clone());
                 if live_previous.as_deref() == Some(ref_target.as_str()) {
@@ -595,10 +716,46 @@ pub enum VerifyTagError {
     Vault(String),
 }
 
-/// Verify the PGP signature embedded in an annotated tag (`tag -v`). Reconstructs
-/// the canonical unsigned tag content (everything before the appended signature)
-/// and checks it against the armored signature via the vault PGP key. Returns
-/// `Ok(true)` for a good signature and `Ok(false)` for a bad one.
+/// Split raw decompressed annotated tag object bytes into
+/// `(unsigned_payload_bytes, armored_signature_str)` at the **last**
+/// line-anchored recognized signature marker (`-----BEGIN PGP SIGNATURE-----`,
+/// `-----BEGIN PGP MESSAGE-----`, `-----BEGIN SSH SIGNATURE-----`, or
+/// `-----BEGIN SIGNED MESSAGE-----`), matching Git's `tag.c::verify_tag`.
+pub fn split_raw_tag_signature(raw: &[u8]) -> Option<(&[u8], &str)> {
+    // Signature blocks live in the message section (after the `\n\n` header
+    // separator). Locate the header/body boundary first so header lines can
+    // never be mistaken for a signature marker.
+    let body_start = raw
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|pos| pos + 2)?;
+    let mut cut_at: Option<usize> = None;
+    let mut offset = body_start;
+    while offset < raw.len() {
+        let rest = &raw[offset..];
+        let line_len = rest
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| p + 1)
+            .unwrap_or(rest.len());
+        let line = &rest[..line_len];
+        if TAG_SIGNATURE_LINE_MARKERS
+            .iter()
+            .any(|marker| line.starts_with(marker.as_bytes()))
+        {
+            cut_at = Some(offset);
+        }
+        offset += line_len;
+    }
+    let pos = cut_at?;
+    let armored = std::str::from_utf8(&raw[pos..]).ok()?;
+    Some((&raw[..pos], armored))
+}
+
+/// Verify the PGP signature embedded in an annotated tag (`tag -v`). Extracts
+/// the exact unsigned tag bytes before the appended signature block and checks
+/// them against the armored signature via the vault PGP key. Returns `Ok(true)`
+/// for a good signature and `Ok(false)` for a bad one.
 pub async fn verify(name: &str) -> Result<bool, VerifyTagError> {
     let tag_ref = find_tag_ref(name)
         .await
@@ -612,34 +769,53 @@ pub async fn verify(name: &str) -> Result<bool, VerifyTagError> {
     let tag = load_object::<git_internalTag>(&object_id)
         .map_err(|_| VerifyTagError::NotAnnotated(name.to_string()))?;
 
-    let Some(pos) = tag.message.find(TAG_SIGNATURE_MARKER) else {
+    let storage = ClientStorage::try_init(path::objects())
+        .map_err(|e| VerifyTagError::LoadObject(e.to_string()))?;
+    let resolved_id = crate::internal::replace::resolve(object_id);
+    let raw = storage
+        .get(&resolved_id)
+        .map_err(|e| VerifyTagError::LoadObject(e.to_string()))?;
+    let Some((unsigned_payload, armored)) = split_raw_tag_signature(&raw) else {
         return Err(VerifyTagError::NotSigned(name.to_string()));
     };
-    let armored = &tag.message[pos..];
-    let original_message = tag.message[..pos]
-        .strip_suffix('\n')
-        .unwrap_or(&tag.message[..pos]);
-
-    // Reconstruct the exact bytes that were signed (the tag object content minus
-    // the appended signature block), matching `create`'s serialization.
-    let unsigned_content = format!(
-        "object {}\ntype {}\ntag {}\ntagger {}\n\n{}",
-        tag.object_hash, tag.object_type, tag.tag_name, tag.tagger, original_message
-    );
-    let sig_hex = crate::internal::vault::armored_to_signature_hex(armored)
+    if !armored.starts_with(TAG_SIGNATURE_MARKER) {
+        return Err(VerifyTagError::NotSigned(name.to_string()));
+    }
+    let sig_hex = crate::internal::vault::armored_to_signature_hex(armored.trim_end())
         .map_err(|e| VerifyTagError::Vault(e.to_string()))?;
     let unseal_key = crate::internal::vault::load_unseal_key()
         .await
         .ok_or(VerifyTagError::NoVaultKey)?;
     let root_dir = util::storage_path();
-    crate::internal::vault::pgp_verify(
-        &root_dir,
-        &unseal_key,
-        unsigned_content.as_bytes(),
-        &sig_hex,
-    )
-    .await
-    .map_err(|e| VerifyTagError::Vault(e.to_string()))
+    let valid =
+        crate::internal::vault::pgp_verify(&root_dir, &unseal_key, unsigned_payload, &sig_hex)
+            .await
+            .map_err(|e| VerifyTagError::Vault(e.to_string()))?;
+    if valid {
+        return Ok(true);
+    }
+    // Compatibility fallback for legacy vault-signed tags whose signed payload
+    // omitted the separator newline before the PGP armor block.
+    if let Some(pos) = tag.message.find(TAG_SIGNATURE_MARKER) {
+        let original_message = tag.message[..pos]
+            .strip_suffix('\n')
+            .unwrap_or(&tag.message[..pos]);
+        let legacy_unsigned = format!(
+            "object {}\ntype {}\ntag {}\ntagger {}\n\n{}",
+            tag.object_hash, tag.object_type, tag.tag_name, tag.tagger, original_message
+        );
+        if legacy_unsigned.as_bytes() != unsigned_payload {
+            return crate::internal::vault::pgp_verify(
+                &root_dir,
+                &unseal_key,
+                legacy_unsigned.as_bytes(),
+                &sig_hex,
+            )
+            .await
+            .map_err(|e| VerifyTagError::Vault(e.to_string()));
+        }
+    }
+    Ok(false)
 }
 
 /// Typed failures from [`list`]. Lets callers distinguish a transient SQLite
@@ -687,8 +863,15 @@ pub async fn create_lightweight_with_store(
     match store
         .update_ref_cas(&key, existing.as_ref(), Some(&target), &[])
         .await
-        .map_err(|err| CreateTagError::PersistReference(DbErr::Custom(err.to_string())))?
-    {
+        .map_err(|err| match err {
+            crate::storage::StorageBackendError::RefNamespaceConflict { conflicting, .. } => {
+                CreateTagError::NamespaceConflict {
+                    name: name.to_string(),
+                    conflicting,
+                }
+            }
+            other => CreateTagError::PersistReference(DbErr::Custom(other.to_string())),
+        })? {
         crate::storage::RefCasOutcome::Applied { .. } => Ok(CreateTagResult {
             name: name.to_string(),
             target: target_oid,
@@ -1418,6 +1601,147 @@ pub async fn load_object_trait(hash: &ObjectHash) -> Result<TagObject, GitError>
     }
 }
 
+/// Failures from cycle-detecting commit ancestry traversal
+/// ([`collect_reachable_commits_checked`]).
+#[derive(Debug, thiserror::Error)]
+pub enum CommitAncestryError {
+    #[error("commit ancestry contains a cycle")]
+    Cycle,
+    #[error("{0}")]
+    Shallow(#[from] crate::internal::shallow::ShallowError),
+    #[error("object {oid} is a {kind}, not a commit")]
+    NotACommit { oid: ObjectHash, kind: ObjectType },
+    #[error("storage broken, object not found: {0}")]
+    LoadCommit(#[source] GitError),
+}
+
+fn load_commit_for_ancestry(commit_id: &ObjectHash) -> Result<Commit, CommitAncestryError> {
+    match crate::utils::i18n::load_commit_decoded(commit_id) {
+        Ok(mut commit) => {
+            // Preserve the logical commit OID when `refs/replace/*` substituted
+            // the underlying commit object content (e.g. `replace --graft`).
+            if commit.id != *commit_id {
+                commit.id = *commit_id;
+            }
+            Ok(commit)
+        }
+        Err(err) => {
+            const MAX_TYPE_PROBE_BYTES: u64 = 64 * 1024 * 1024;
+            if let Ok(storage) = util::try_objects_storage() {
+                let resolved = crate::internal::replace::resolve(*commit_id);
+                if let Ok(actual) =
+                    storage.get_object_type_streaming(&resolved, MAX_TYPE_PROBE_BYTES)
+                    && actual != ObjectType::Commit
+                {
+                    return Err(CommitAncestryError::NotACommit {
+                        oid: *commit_id,
+                        kind: actual,
+                    });
+                }
+            }
+            Err(CommitAncestryError::LoadCommit(err))
+        }
+    }
+}
+
+/// Collect commits reachable from `start` (optionally capped at `depth` edges,
+/// where `depth = Some(0)` returns empty after validating `start`), using an
+/// iterative active-path (three-color) DFS over commits that:
+/// - honors `refs/replace/*` (including `replace --graft`) and `.libra/shallow`
+///   boundaries,
+/// - avoids stack overflow on arbitrarily deep histories, and
+/// - fails closed with [`CommitAncestryError::Cycle`] on any back-edge cycle
+///   without false positives on merge-diamond DAGs.
+pub fn collect_reachable_commits_checked(
+    start: ObjectHash,
+    depth: Option<usize>,
+) -> Result<Vec<Commit>, CommitAncestryError> {
+    use std::collections::{HashMap, HashSet};
+
+    struct Frame {
+        id: ObjectHash,
+        depth: usize,
+        parents: Vec<ObjectHash>,
+        next_idx: usize,
+    }
+
+    let shallow = crate::internal::shallow::ShallowSet::load()?;
+    let root = load_commit_for_ancestry(&start)?;
+    if depth == Some(0) {
+        return Ok(Vec::new());
+    }
+
+    let root_parents = shallow
+        .parents_for_walk(&start, &root.parent_commit_ids)
+        .to_vec();
+    let mut active: HashSet<ObjectHash> = HashSet::new();
+    let mut best_depth: HashMap<ObjectHash, usize> = HashMap::new();
+    let mut emitted: HashSet<ObjectHash> = HashSet::new();
+    let mut reachable: Vec<Commit> = Vec::new();
+    let mut stack: Vec<Frame> = Vec::new();
+
+    active.insert(start);
+    best_depth.insert(start, 0);
+    emitted.insert(start);
+    reachable.push(root);
+    stack.push(Frame {
+        id: start,
+        depth: 0,
+        parents: root_parents,
+        next_idx: 0,
+    });
+
+    while let Some(frame) = stack.last_mut() {
+        if frame.next_idx < frame.parents.len() {
+            let parent_id = frame.parents[frame.next_idx];
+            let next_depth = frame.depth + 1;
+            frame.next_idx += 1;
+
+            if active.contains(&parent_id) {
+                return Err(CommitAncestryError::Cycle);
+            }
+            if depth.is_some_and(|max_depth| next_depth >= max_depth) {
+                continue;
+            }
+            match depth {
+                None => {
+                    if best_depth.contains_key(&parent_id) {
+                        continue;
+                    }
+                }
+                Some(_) => {
+                    if best_depth
+                        .get(&parent_id)
+                        .is_some_and(|&prev| prev <= next_depth)
+                    {
+                        continue;
+                    }
+                }
+            }
+
+            let parent_commit = load_commit_for_ancestry(&parent_id)?;
+            let parents = shallow
+                .parents_for_walk(&parent_id, &parent_commit.parent_commit_ids)
+                .to_vec();
+            active.insert(parent_id);
+            best_depth.insert(parent_id, next_depth);
+            if emitted.insert(parent_id) {
+                reachable.push(parent_commit);
+            }
+            stack.push(Frame {
+                id: parent_id,
+                depth: next_depth,
+                parents,
+                next_idx: 0,
+            });
+        } else if let Some(done) = stack.pop() {
+            active.remove(&done.id);
+        }
+    }
+
+    Ok(reachable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1438,6 +1762,14 @@ mod tests {
         assert_eq!(
             CreateTagError::AlreadyExists("v1.0.0".to_string()).to_string(),
             "Tag 'v1.0.0' already exists",
+        );
+        assert_eq!(
+            CreateTagError::NamespaceConflict {
+                name: "foo/bar".to_string(),
+                conflicting: "refs/tags/foo".to_string(),
+            }
+            .to_string(),
+            "cannot lock ref 'refs/tags/foo/bar': 'refs/tags/foo' exists; cannot create 'refs/tags/foo/bar'",
         );
 
         // Source-chained variants: only assert the surface prefix; the

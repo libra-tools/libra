@@ -629,6 +629,10 @@ pub async fn run_repo_hook_with_io_and_env(
         worktree_gitdir.to_string_lossy().into_owned(),
     );
     env.insert(
+        "GIT_DIR".to_string(),
+        worktree_gitdir.to_string_lossy().into_owned(),
+    );
+    env.insert(
         "LIBRA_COMMON_DIR".to_string(),
         util::storage_path().to_string_lossy().into_owned(),
     );
@@ -638,6 +642,10 @@ pub async fn run_repo_hook_with_io_and_env(
     );
     env.insert(
         "LIBRA_WORK_TREE".to_string(),
+        repo_root.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "GIT_WORK_TREE".to_string(),
         repo_root.to_string_lossy().into_owned(),
     );
     for (key, value) in extra_env {

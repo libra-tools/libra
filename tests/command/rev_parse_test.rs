@@ -5997,3 +5997,151 @@ async fn cfp13_rev_parse_show_ref_storage_format_fails_closed_on_invalid_value_a
         String::from_utf8_lossy(&corrupt_cli.stdout)
     );
 }
+
+/// GIC-17 (#987 / TC-2569): explicit `--work-tree` / `GIT_WORK_TREE` overrides
+/// `core.bare=true` and global `--bare` in `rev-parse` queries across both
+/// SQLite and pure-Redb.
+#[test]
+fn gic17_rev_parse_explicit_work_tree_overrides_core_bare() {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    init_repo_via_cli(&src);
+    configure_identity_via_cli(&src);
+    std::fs::write(src.join("file.txt"), "hello\n").expect("write file");
+    assert_cli_success(&run_libra_command(&["add", "file.txt"], &src), "add file");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &src),
+        "commit initial",
+    );
+
+    let bare = root.path().join("bare.libra");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                src.to_str().expect("utf-8 src"),
+                bare.to_str().expect("utf-8 bare"),
+            ],
+            root.path(),
+        ),
+        "clone --bare",
+    );
+
+    let wt = root.path().join("worktree");
+    std::fs::create_dir_all(&wt).expect("mkdir worktree");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+    // 1. Without an explicit worktree, the bare repo reports bare=true,
+    // inside-work-tree=false, and rejects `--show-toplevel`.
+    let bare_is_bare = run_libra_command(&["rev-parse", "--is-bare-repository"], &bare);
+    assert_cli_success(&bare_is_bare, "bare --is-bare-repository");
+    assert_eq!(String::from_utf8_lossy(&bare_is_bare.stdout).trim(), "true");
+
+    let bare_inside = run_libra_command(&["rev-parse", "--is-inside-work-tree"], &bare);
+    assert_cli_success(&bare_inside, "bare --is-inside-work-tree");
+    assert_eq!(String::from_utf8_lossy(&bare_inside.stdout).trim(), "false");
+
+    let bare_toplevel = run_libra_command_with_env(
+        &["rev-parse", "--show-toplevel"],
+        &outside,
+        &[("GIT_DIR", bare.to_str().expect("utf-8 bare"))],
+    );
+    assert!(!bare_toplevel.status.success());
+    let (stderr, report) = parse_cli_error_stderr(&bare_toplevel.stderr);
+    assert!(
+        stderr.contains("this operation must be run in a work tree"),
+        "stderr={stderr}"
+    );
+    assert_eq!(report.error_code, "LBR-REPO-003");
+
+    // 2. With `GIT_DIR` + `GIT_WORK_TREE` over `core.bare=true`:
+    let env_pair = [
+        ("GIT_DIR", bare.to_str().expect("utf-8 bare")),
+        ("GIT_WORK_TREE", wt.to_str().expect("utf-8 wt")),
+    ];
+    let env_bare =
+        run_libra_command_with_env(&["rev-parse", "--is-bare-repository"], &wt, &env_pair);
+    assert_cli_success(&env_bare, "GIT_WORK_TREE --is-bare-repository");
+    assert_eq!(String::from_utf8_lossy(&env_bare.stdout).trim(), "false");
+
+    let env_inside =
+        run_libra_command_with_env(&["rev-parse", "--is-inside-work-tree"], &wt, &env_pair);
+    assert_cli_success(&env_inside, "GIT_WORK_TREE --is-inside-work-tree inside wt");
+    assert_eq!(String::from_utf8_lossy(&env_inside.stdout).trim(), "true");
+
+    let env_outside =
+        run_libra_command_with_env(&["rev-parse", "--is-inside-work-tree"], &outside, &env_pair);
+    assert_cli_success(
+        &env_outside,
+        "GIT_WORK_TREE --is-inside-work-tree outside wt",
+    );
+    assert_eq!(String::from_utf8_lossy(&env_outside.stdout).trim(), "false");
+
+    let env_toplevel =
+        run_libra_command_with_env(&["rev-parse", "--show-toplevel"], &outside, &env_pair);
+    assert_cli_success(&env_toplevel, "GIT_WORK_TREE --show-toplevel");
+    assert_show_toplevel_stdout_eq(&env_toplevel, &wt);
+
+    // 3. With `--git-dir` + `--work-tree` CLI flags over `core.bare=true`:
+    let cli_bare = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().expect("utf-8 bare"),
+            "--work-tree",
+            wt.to_str().expect("utf-8 wt"),
+            "rev-parse",
+            "--is-bare-repository",
+        ],
+        &wt,
+    );
+    assert_cli_success(&cli_bare, "--work-tree --is-bare-repository");
+    assert_eq!(String::from_utf8_lossy(&cli_bare.stdout).trim(), "false");
+
+    let cli_inside = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().expect("utf-8 bare"),
+            "--work-tree",
+            wt.to_str().expect("utf-8 wt"),
+            "rev-parse",
+            "--is-inside-work-tree",
+        ],
+        &wt,
+    );
+    assert_cli_success(&cli_inside, "--work-tree --is-inside-work-tree");
+    assert_eq!(String::from_utf8_lossy(&cli_inside.stdout).trim(), "true");
+
+    // 4. Precedence: explicit `--work-tree` beats global `--bare`.
+    let storage = src.join(".libra");
+    let bare_only = run_libra_command(&["--bare", "rev-parse", "--is-bare-repository"], &storage);
+    assert_cli_success(&bare_only, "--bare --is-bare-repository");
+    assert_eq!(String::from_utf8_lossy(&bare_only.stdout).trim(), "true");
+
+    let bare_toplevel_err =
+        run_libra_command(&["--bare", "rev-parse", "--show-toplevel"], &storage);
+    assert!(!bare_toplevel_err.status.success());
+    let (stderr, report) = parse_cli_error_stderr(&bare_toplevel_err.stderr);
+    assert!(
+        stderr.contains("this operation must be run in a work tree"),
+        "stderr={stderr}"
+    );
+    assert_eq!(report.error_code, "LBR-REPO-003");
+
+    let wt_beats_bare = run_libra_command(
+        &[
+            "--bare",
+            "--work-tree",
+            src.to_str().expect("utf-8 src"),
+            "rev-parse",
+            "--is-bare-repository",
+        ],
+        &storage,
+    );
+    assert_cli_success(&wt_beats_bare, "--bare --work-tree --is-bare-repository");
+    assert_eq!(
+        String::from_utf8_lossy(&wt_beats_bare.stdout).trim(),
+        "false"
+    );
+}

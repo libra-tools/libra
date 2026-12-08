@@ -2142,3 +2142,198 @@ fn dfp01_am_abort_fails_closed_when_rebase_apply_cannot_be_removed() {
         "symlink target directory must never be touched"
     );
 }
+
+/// CSR2-02 AC2 (#671): Upstream `t4151-am-abort.sh` #14 (`TC-0082`), #15 (`TC-0083`),
+/// and #16 (`TC-0110`) orphan-branch `checkout -f --orphan <same-name>` + `am --abort` sequences.
+#[test]
+fn csr2_02_t4151_orphan_am_abort_sequences() {
+    use crate::command::{configure_identity_via_cli, init_repo_via_cli};
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    // Base commit on main.
+    fs::write(p.join("file-1"), "1\n").expect("write file-1");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add file-1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit initial",
+    );
+
+    // Build a separate `seed-orphan` branch so we can format root patches while
+    // leaving the target `orphan` branch name unborn for same-name `checkout -f --orphan orphan`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "seed-orphan"], p),
+        "checkout --orphan seed-orphan",
+    );
+    assert_cli_success(&run_libra_command(&["rm", "-rf", "."], p), "rm -rf .");
+    fs::write(p.join("otherfile-4"), "line1\norig\nline3\n").expect("write otherfile-4");
+    assert_cli_success(
+        &run_libra_command(&["add", "otherfile-4"], p),
+        "add otherfile-4",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "orphan root", "--no-verify"], p),
+        "commit orphan root",
+    );
+    let root_patch_out =
+        run_libra_command(&["format-patch", "--root", "-1", "--stdout", "HEAD"], p);
+    assert_cli_success(&root_patch_out, "format-patch --root");
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "back to main");
+
+    let patch_dir = tempdir().expect("patch dir");
+    let root_patch = patch_dir.path().join("0001-root.patch");
+    fs::write(&root_patch, &root_patch_out.stdout).expect("write root patch");
+
+    // Craft a second patch that conflicts with `otherfile-4` (triggers 3-way conflict under `am -3`).
+    let conflict_patch = patch_dir.path().join("0002-conflict.patch");
+    fs::write(
+        &conflict_patch,
+        concat!(
+            "From 3333333333333333333333333333333333333333 Mon Sep 17 00:00:00 2001\n",
+            "From: A <a@example.com>\n",
+            "Date: Mon, 1 Jan 2024 00:00:00 +0000\n",
+            "Subject: [PATCH] conflicting orphan update\n\n",
+            "---\n",
+            "diff --git a/otherfile-4 b/otherfile-4\n",
+            "--- a/otherfile-4\n",
+            "+++ b/otherfile-4\n",
+            "@@ -1,3 +1,3 @@\n",
+            " line1\n",
+            "-nonexistent-line\n",
+            "+patched-line\n",
+            " line3\n",
+        ),
+    )
+    .expect("write conflict patch");
+
+    // 1. TC-0082 (`t4151#14`): create unborn `orphan`, then same-name `checkout -f --orphan orphan`,
+    // `reset`, `am -3`, `am --abort`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "orphan"], p),
+        "initial checkout --orphan orphan",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "--orphan", "orphan"], p),
+        "t4151#14 same-name checkout -f --orphan orphan",
+    );
+    assert_cli_success(&run_libra_command(&["reset"], p), "t4151#14 reset");
+    let _ = fs::remove_file(p.join("file-1"));
+    let _ = fs::remove_file(p.join("otherfile-4"));
+    let am_t14 = run_libra_command(
+        &[
+            "am",
+            "-3",
+            root_patch.to_str().unwrap(),
+            conflict_patch.to_str().unwrap(),
+        ],
+        p,
+    );
+    assert!(
+        !am_t14.status.success(),
+        "t4151#14 am -3 must pause on conflicting second patch"
+    );
+    assert!(
+        p.join("otherfile-4").exists(),
+        "t4151#14 root patch materialized otherfile-4 before conflict"
+    );
+    let abort_t14 = run_libra_command(&["am", "--abort"], p);
+    assert_cli_success(&abort_t14, "t4151#14 am --abort on unborn branch");
+    assert!(
+        !p.join("otherfile-4").exists(),
+        "t4151#14 am --abort must remove files added during aborted unborn am"
+    );
+    let ls_t14 = run_libra_command(&["ls-files"], p);
+    assert_cli_success(&ls_t14, "t4151#14 ls-files");
+    assert!(
+        String::from_utf8_lossy(&ls_t14.stdout).trim().is_empty(),
+        "t4151#14 index must be empty after abort, got: {}",
+        String::from_utf8_lossy(&ls_t14.stdout)
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "HEAD"], p)
+            .status
+            .success(),
+        "t4151#14 HEAD must remain unborn after abort"
+    );
+    let sym_t14 = run_libra_command(&["symbolic-ref", "HEAD"], p);
+    assert_cli_success(&sym_t14, "t4151#14 symbolic-ref HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&sym_t14.stdout).trim(),
+        "refs/heads/orphan"
+    );
+
+    // 2. TC-0083 (`t4151#15`): still on unborn `orphan` -> same-name `checkout -f --orphan orphan`,
+    // `am` pauses on conflict, local commit `unrelated2` created, `am --abort` keeps `unrelated2`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "--orphan", "orphan"], p),
+        "t4151#15 same-name checkout -f --orphan orphan",
+    );
+    assert_cli_success(&run_libra_command(&["reset"], p), "t4151#15 reset");
+    let am_t15 = run_libra_command(&["am", conflict_patch.to_str().unwrap()], p);
+    assert!(
+        !am_t15.status.success(),
+        "t4151#15 am must pause on conflict"
+    );
+    fs::write(p.join("unrelated2"), "keep me\n").expect("write unrelated2");
+    assert_cli_success(
+        &run_libra_command(&["add", "unrelated2"], p),
+        "add unrelated2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "unrelated2", "--no-verify"], p),
+        "commit unrelated2",
+    );
+    let unrelated_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+            .trim()
+            .to_string();
+    let abort_t15 = run_libra_command(&["am", "--abort"], p);
+    assert_cli_success(&abort_t15, "t4151#15 am --abort keeping unrelated2");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        unrelated_oid,
+        "t4151#15 local commit on previously unborn branch must be preserved"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("unrelated2")).expect("read unrelated2"),
+        "keep me\n"
+    );
+
+    // 3. TC-0110 (`t4151#16`): switch to unborn `orphan2` with dirty index entry -> `am` fails
+    // with dirty index, `am --abort` preserves staged entry.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "orphan2"], p),
+        "t4151#16 checkout --orphan orphan2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "--orphan", "orphan2"], p),
+        "t4151#16 same-name checkout -f --orphan orphan2",
+    );
+    assert_cli_success(&run_libra_command(&["reset"], p), "t4151#16 reset");
+    let _ = fs::remove_file(p.join("unrelated2"));
+    fs::write(p.join("staged-orphan.txt"), "staged\n").expect("write staged-orphan");
+    assert_cli_success(
+        &run_libra_command(&["add", "staged-orphan.txt"], p),
+        "stage staged-orphan",
+    );
+    let am_t16 = run_libra_command(&["am", root_patch.to_str().unwrap()], p);
+    assert!(
+        !am_t16.status.success(),
+        "t4151#16 dirty index must refuse am"
+    );
+    let abort_t16 = run_libra_command(&["am", "--abort"], p);
+    assert_cli_success(&abort_t16, "t4151#16 am --abort preserves dirty index");
+    let ls_t16 = run_libra_command(&["ls-files"], p);
+    assert_cli_success(&ls_t16, "t4151#16 ls-files");
+    assert!(
+        String::from_utf8_lossy(&ls_t16.stdout).contains("staged-orphan.txt"),
+        "t4151#16 staged entry must survive abort: {}",
+        String::from_utf8_lossy(&ls_t16.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("staged-orphan.txt")).expect("read staged-orphan"),
+        "staged\n"
+    );
+}

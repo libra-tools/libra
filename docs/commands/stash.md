@@ -52,7 +52,7 @@ In a shared repository, stash objects and the `logs/refs` and `refs` directories
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would rewrite the working tree (or the index/stash) around the whole tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: sparse-aware rewriting is not implemented for `stash` yet (use `sparse-checkout disable` first or run in a full checkout).
 
 ### Subcommands
 

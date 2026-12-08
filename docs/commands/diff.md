@@ -570,3 +570,8 @@ Allowing `--new` without `--old` would create an ambiguous comparison (new compa
 
 - **Word-diff & color-moved parity (`PLM-09` / `#839`)**: decouples `--word-diff=plain --color=always` delimiters (`[-...-]`, `{+...+}`) from ANSI color codes, resolves per-file `.gitattributes` `diff.<driver>.wordRegex` > `diff.wordRegex` > default (`TC-1309`, `TC-1310`), performs xdiff shifted/merged group compaction & re-diff for `--histogram` (`t4074`), and supports `ColorMovedMode::Plain` (`TC-1193`).
 - **Global attributes & bare rev-vs-rev diff (`GIC-09` / `#801`)**: honors global `--attr-source=<tree-ish>` / `GIT_ATTR_SOURCE` (with bounded tag peeling) and bare-repository `<storage>/info/attributes`, and supports bare-repository revision-vs-revision `libra diff <rev1> <rev2>`.
+
+## Wave AH Notes (`GIC-02`, `GIC-14`)
+
+- **`diff.indentHeuristic` & `core.quotePath` (`GIC-02` / `#557`)**: defaults `diff.indentHeuristic` to `true` (overridable via config/`-c` and `--[no-]indent-heuristic`, `TC-1270..1282`) and honors cascaded `core.quotePath` across diff and stat formatters (`TC-1164`).
+- **Bare invocation (`GIC-14` / `#944`)**: tree/commit-vs-commit `diff` remains bare-capable under global `--bare`, while working-tree `diff` fails closed when no worktree is active.

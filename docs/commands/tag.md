@@ -38,10 +38,10 @@ List forms (`-l`, `-n`, `--contains`, `--no-contains`, `--points-at`, `--merged`
 | `-n` | `--n-lines` | `[<num>]` | Print up to `<num>` annotation lines per tag when listing (`-n[<num>]` / `--n-lines[=<num>]`; value must be attached, bare `-n` defaults to `1`, `-n0` prints names only). Migration note: `-n 2` now treats `2` as a list pattern — write `-n2` instead. |
 | `-i` | `--ignore-case` | | Match list patterns and sort tag names case-insensitively (ASCII case folding only; takes effect in list mode and is ignored in create mode) |
 | | `--points-at` | `[<object>]` | List only tags pointing at the given object (defaults to `HEAD` when omitted); implies list mode. This option may be given more than once to list tags matching any of the given objects (union). The argument itself is not peeled — naming an annotated tag matches that tag object and any nested tags pointing to it (use `<tag>^{}` to match the peeled commit), and tree or blob objects are accepted as well. Each tag matches if its ref value or any object along its tag peel chain equals one of the target objects. |
-| `-s` | `--sign` | | Sign the annotated tag with the repository's vault PGP key. Implies an annotated tag: accepts `-m`, `-F`, or opens an editor when neither is given (not Git GPG-interoperable). |
-| `-u` | `--local-user` | `<key-id>` | Implies `-s`/`--sign` and signs with the repository's vault PGP key. The `<key-id>` argument is accepted for Git compatibility and ignored, and `-u`/`--local-user` always signs even if `--no-sign` also appears on the command line. |
+| `-s` | `--sign` | | Sign the annotated tag via configured external GPG (`gpg.program`, `GNUPGHOME`, `user.signingkey`) or SSH (`gpg.format=ssh`), falling back to the repository's vault PGP key when no external signing config is active. Implies an annotated tag (`-m`, `-F`, or editor). |
+| `-u` | `--local-user` | `<key-id>` | Implies `-s`/`--sign` and signs with `<key-id>` via external GPG/SSH (or vault PGP fallback when external signing is unconfigured); always signs even if `--no-sign` also appears. |
 | | `--no-sign` | | Do not sign the tag, countermanding an earlier `-s`/`--sign` (last one on the command line wins; does not override `-u`/`--local-user`). Tags are unsigned by default, so on its own this is a no-op. |
-| `-v` | `--verify` | `[<name>...]` | Verify zero or more tags: verifies each named tag against the repository's configured vault PGP public keys (active, generated, or historical; zero names succeeds with no output; prints `Good signature for tag '<name>'` for each valid tag; reports failures as `error:` lines and exits 1 if any tag fails) |
+| `-v` | `--verify` | `[<name>...]` | Verify zero or more tags using external GPG (`GNUPGHOME` / `gpg.program`) or SSH (`gpg.format=ssh`) when configured, or the repository's vault PGP public keys otherwise (zero names succeeds with no output; prints `Good signature for tag '<name>'` for each valid tag; reports failures as `error:` lines and exits 1 if any tag fails; fails closed on missing `GNUPGHOME` keyring or invalid signing key). |
 | | `--contains` | `<commit>` | List only tags whose tip has `<commit>` as an ancestor. Each tag is peeled through its whole tag chain (a tag of a tag peels to the final commit); a tag whose chain ends at a tree or blob never matches. |
 | | `--no-contains` | `<commit>` | List only tags whose tip does not have `<commit>` as an ancestor. Each tag is peeled through its whole tag chain (a tag of a tag peels to the final commit); a tag whose chain ends at a tree or blob never matches. |
 | | `--merged` | `<commit>` | List only tags reachable from `<commit>`. Each tag is peeled through its whole tag chain (a tag of a tag peels to the final commit); a tag whose chain ends at a tree or blob never matches. |
@@ -248,7 +248,7 @@ Libra preserves Git's two-tier tag model for on-disk format compatibility. Light
 | Column layout | `git tag --column[=<options>]` | `libra tag --column[=<options>]` (always/auto/never + column/row/plain + dense/nodense; `--no-column` countermands) | N/A |
 | Delete | `git tag -d <name>` | `libra tag -d <name>` | `jj tag delete <name>` |
 | Force overwrite | `git tag -f <name>` | `libra tag -f <name>` | `jj tag create <name>` (always overwrites) |
-| Sign tag | `git tag -s <name>` / `-u <key-id>` | `libra tag -s <name>` / `-u <key-id>` (vault PGP; implies annotated, accepts `-m`/`-F`/editor; `<key-id>` ignored; not Git GPG-interoperable) | N/A |
+| Sign tag | `git tag -s <name>` / `-u <key-id>` | `libra tag -s <name>` / `-u <key-id>` (external GPG/SSH when configured via `gpg.program`/`gpg.format=ssh`/`GNUPGHOME`/`user.signingkey`/`-u`, with vault PGP fallback) | N/A |
 | Verify tag | `git tag -v [<name>...]` | `libra tag -v [<name>...]` (vault PGP) | N/A |
 | Structured output | No | `--json` / `--machine` | `--template` |
 
@@ -289,3 +289,10 @@ Libra preserves Git's two-tier tag model for on-disk format compatibility. Light
 | Failed to list tags (corrupt object) | `LBR-REPO-002` | -- |
 | A filtered listing (`--points-at`/`--contains`/`--no-contains`/`--merged`/`--no-merged`) meets a tag whose chain cannot be peeled (missing object or tag cycle): "tag '<name>' cannot be peeled to a commit: its tag chain is broken" | `LBR-REPO-002` | "run 'libra fsck' to inspect missing objects." |
 | A filtered listing cannot read a tag's chain: "failed to read the tag chain of '<name>'" | `LBR-IO-001` | "check that the repository is readable and retry." |
+
+## Wave AH Notes (`RBT-01`, `CSN-04`)
+
+- **Atomic D/F conflict checks & `TAG_EDITMSG` preservation (`RBT-01` / `#533`)**: enforces atomic `refs/tags/*` directory/file conflict guards across SQLite and Redb (`foo` vs `foo/bar`) and preserves `.libra/TAG_EDITMSG` un-unlinked when editor-based tag creation fails (`TC-2919`).
+- **Ancestry cycle detection (`RBT-01` / `#533`)**: `--contains`, `--no-contains`, `--merged`, and `--no-merged` use iterative active-path DFS to detect replace/graft cycles and fail with exit `128` (`TC-2863`).
+- **External GPG/SSH signing & verification (`RBT-01` / `#533`)**: honors `gpg.program`, `gpg.format=ssh`, `GNUPGHOME`, `user.signingkey`, and `-u <key-id>` with vault PGP fallback only when external signing is unconfigured (`TC-2945`/`2955`/`2964`).
+- **Format atoms & commit encoding (`RBT-01`, `CSN-04`)**: supports `%(tag)` and `%(trailers[:opts])` in `--format` (`TC-2853`/`2932`) and honors `i18n.commitEncoding`/`i18n.logOutputEncoding`.

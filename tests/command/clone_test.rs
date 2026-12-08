@@ -5115,27 +5115,52 @@ fn test_sparse_preflight_checkout_switch_reset_restore() {
         "create topic",
     );
 
-    // The sparse checkout toggle is on from here on.
+    // The sparse checkout toggle is on from here on (CFP-17 AC1: checkout/switch/reset/restore
+    // now honor active sparse-checkout rules instead of refusing with LBR-UNSUPPORTED-001).
     assert_cli_success(
         &run_libra_command(&["config", "set", "core.sparseCheckout", "true"], rp),
         "enable sparse checkout",
     );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.sparseCheckoutCone", "true"], rp),
+        "enable cone mode",
+    );
+    std::fs::create_dir_all(rp.join(".libra/info")).expect("mkdir info");
+    std::fs::write(rp.join(".libra/info/sparse-checkout"), "/*\n!/*/\n")
+        .expect("write root-only sparse-checkout");
     std::fs::write(rp.join("a.txt"), "dirty\n").expect("dirty a");
 
-    for (label, argv) in [
-        ("AC1", vec!["checkout", "other"]),
-        ("AC2", vec!["switch", "other"]),
-        ("AC3", vec!["reset", "--hard", "HEAD~1"]),
-        ("AC4", vec!["restore", "a.txt"]),
-    ] {
-        let out = run_libra_command(&argv, rp);
-        assert!(!out.status.success(), "{label}: {argv:?} must be refused");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("LBR-UNSUPPORTED-001"),
-            "{label}: {argv:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    // Restore cleans dirty in-cone file.
+    assert_cli_success(
+        &run_libra_command(&["restore", "a.txt"], rp),
+        "AC4: sparse restore a.txt succeeds",
+    );
+    assert_eq!(
+        std::fs::read_to_string(rp.join("a.txt")).expect("read a.txt"),
+        "two\n"
+    );
+
+    // Checkout and switch succeed in sparse checkout.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "other"], rp),
+        "AC1: sparse checkout other succeeds",
+    );
+    assert!(rp.join("o.txt").is_file(), "in-cone o.txt materialized");
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], rp),
+        "AC2: sparse switch main succeeds",
+    );
+    assert!(!rp.join("o.txt").exists(), "o.txt removed on switch back");
+
+    // Reset --hard succeeds in sparse checkout.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD~1"], rp),
+        "AC3: sparse reset --hard HEAD~1 succeeds",
+    );
+    assert_eq!(
+        std::fs::read_to_string(rp.join("a.txt")).expect("read a.txt after reset"),
+        "one\n"
+    );
 }
 
 #[test]
@@ -5185,15 +5210,27 @@ fn test_sparse_preflight_merge_pull_rebase_cherry_pick_stash() {
         "enable sparse checkout",
     );
 
+    // CFP-17: `merge` now supports general sparse merges (so conflicting `merge topic`
+    // exits 1 with conflict markers rather than LBR-UNSUPPORTED-001); abort afterward.
+    let merge_out = run_libra_command(&["merge", "topic"], rp);
+    assert_eq!(
+        merge_out.status.code(),
+        Some(1),
+        "AC1: conflicting sparse merge exits 1, stderr={}",
+        String::from_utf8_lossy(&merge_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&merge_out.stderr).contains("LBR-UNSUPPORTED-001"),
+        "AC1: merge must no longer emit LBR-UNSUPPORTED-001"
+    );
+    assert_cli_success(&run_libra_command(&["merge", "--abort"], rp), "abort merge");
+
     for (label, argv) in [
-        ("AC1", vec!["merge", "topic"]),
         ("AC2", vec!["pull"]),
         ("AC3", vec!["rebase", "topic"]),
         ("AC4", vec!["cherry-pick", "topic"]),
         ("AC5", vec!["stash", "push"]),
     ] {
-        // Only `stash push` needs a dirty worktree: `merge` now owns its own
-        // sparse decision (CL-20) and runs its cleanliness check first.
         if label == "AC5" {
             std::fs::write(rp.join("a.txt"), "dirty\n").expect("dirty a");
         }
@@ -5520,8 +5557,9 @@ fn test_clone_sparse_partial_merge_lazy_fetch() {
     }
     assert_eq!(got2, want, "AC5: the renamed additions");
 
-    // AC6 (fixture N): content-modifying, deleting and conflicting merges stay
-    // refused in a sparse partial clone.
+    // AC6 (fixture N, updated for CFP-17): content-modifying, deleting and
+    // conflicting merges are now supported in a sparse partial clone, keeping
+    // out-of-cone files `skip-worktree` and materializing conflicts properly.
     let n_source = tempdir().expect("source N");
     let np = n_source.path();
     assert_cli_success(&run_libra_command(&["init"], np), "init N");
@@ -5577,34 +5615,59 @@ fn test_clone_sparse_partial_merge_lazy_fetch() {
         "commit s2",
     );
 
-    let n = root.path().join("n");
+    let clone_n = |name: &str| {
+        let dir = root.path().join(name);
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "clone",
+                    "--sparse",
+                    "--filter=blob:none",
+                    &format!("file://{}", np.display()),
+                    dir.to_str().expect("dest"),
+                ],
+                root.path(),
+            ),
+            "AC6: sparse partial clone of N",
+        );
+        run_libra_command(&["config", "set", "user.name", "t"], &dir);
+        run_libra_command(&["config", "set", "user.email", "t@t"], &dir);
+        let _ = run_libra_command(&["config", "set", "commit.gpgSign", "false"], &dir);
+        let _ = run_libra_command(&["config", "set", "vault.signing", "false"], &dir);
+        dir
+    };
+
+    // Out-of-cone modification merges cleanly without materializing `sub/b.txt`.
+    let n_mod = clone_n("n-mod");
     assert_cli_success(
-        &run_libra_command(
-            &[
-                "clone",
-                "--sparse",
-                "--filter=blob:none",
-                &format!("file://{}", np.display()),
-                n.to_str().expect("dest"),
-            ],
-            root.path(),
-        ),
-        "AC6: sparse partial clone of N",
+        &run_libra_command(&["merge", "origin/t-mod"], &n_mod),
+        "AC6: sparse merge origin/t-mod succeeds",
     );
-    run_libra_command(&["config", "set", "user.name", "t"], &n);
-    run_libra_command(&["config", "set", "user.email", "t@t"], &n);
-    for branch in ["origin/t-mod", "origin/t-del", "origin/t-conf"] {
-        let out = run_libra_command(&["merge", branch], &n);
-        assert!(
-            !out.status.success(),
-            "AC6: merging {branch} must be refused"
-        );
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("LBR-UNSUPPORTED-001"),
-            "AC6: {branch}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    assert!(!n_mod.join("sub").exists());
+    assert!(super::skip_worktree_set(&n_mod, "sub/b.txt"));
+
+    // Out-of-cone deletion merges cleanly and drops `sub/b.txt` from index.
+    let n_del = clone_n("n-del");
+    assert_cli_success(
+        &run_libra_command(&["merge", "origin/t-del"], &n_del),
+        "AC6: sparse merge origin/t-del succeeds",
+    );
+    let ls_del =
+        String::from_utf8_lossy(&run_libra_command(&["ls-files"], &n_del).stdout).to_string();
+    assert!(!ls_del.contains("sub/b.txt"));
+
+    // Conflicting merge emits exit 1 with markers (not LBR-UNSUPPORTED-001) and aborts cleanly.
+    let n_conf = clone_n("n-conf");
+    let conf_out = run_libra_command(&["merge", "origin/t-conf"], &n_conf);
+    assert_eq!(conf_out.status.code(), Some(1), "AC6: conflict exits 1");
+    assert!(
+        !String::from_utf8_lossy(&conf_out.stderr).contains("LBR-UNSUPPORTED-001"),
+        "AC6: conflict must not emit LBR-UNSUPPORTED-001"
+    );
+    assert_cli_success(
+        &run_libra_command(&["merge", "--abort"], &n_conf),
+        "AC6: merge --abort in sparse partial clone succeeds",
+    );
 }
 
 #[test]
@@ -13824,5 +13887,204 @@ fn cfp14_partial_clone_dissociate_fails_closed_on_corrupt_alternate_and_allows_m
     assert!(
         stderr.contains("--dissociate") || stderr.contains("corrupt"),
         "failure must explain dissociation error: {stderr}"
+    );
+}
+
+/// CFP-17 AC2 & AC3 (#756 / `t6421#3` TC-0735 `objects-many`): general sparse
+/// partial-clone merge with multiple renamed directories, file modifications,
+/// 3-way content merges, untouched out-of-cone blobs left unfetched, and
+/// `GIT_TRACE2_PERF` `fetch_count` telemetry.
+#[test]
+fn test_clone_sparse_partial_merge_objects_many_t6421_3() {
+    use crate::command::{
+        assert_cli_success, configure_identity_via_cli, run_libra_command,
+        run_libra_command_with_env,
+    };
+
+    let source = tempdir().expect("source");
+    let sp = source.path();
+    assert_cli_success(&run_libra_command(&["init"], sp), "init source");
+    configure_identity_via_cli(sp);
+
+    fs::create_dir_all(sp.join("dir1")).expect("mkdir dir1");
+    fs::create_dir_all(sp.join("dir2")).expect("mkdir dir2");
+    fs::create_dir_all(sp.join("shared")).expect("mkdir shared");
+    fs::create_dir_all(sp.join("untouched")).expect("mkdir untouched");
+
+    fs::write(sp.join("top.txt"), "top-base\n").expect("write top");
+    fs::write(sp.join("dir1/f1.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n").expect("write f1");
+    fs::write(sp.join("dir1/f2.txt"), "f2-content\n").expect("write f2");
+    fs::write(sp.join("dir2/g1.txt"), "g1-content\n").expect("write g1");
+    fs::write(sp.join("dir2/g2.txt"), "g2-content\n").expect("write g2");
+    fs::write(
+        sp.join("shared/mod.txt"),
+        "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n",
+    )
+    .expect("write shared/mod.txt");
+    fs::write(sp.join("untouched/u1.txt"), "untouched-one\n").expect("write u1");
+    fs::write(sp.join("untouched/u2.txt"), "untouched-two\n").expect("write u2");
+    fs::write(sp.join("untouched/u3.txt"), "untouched-three\n").expect("write u3");
+
+    assert_cli_success(&run_libra_command(&["add", "-A"], sp), "add O");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "O", "--no-verify"], sp),
+        "commit O",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "A"], sp), "branch A");
+    assert_cli_success(
+        &run_libra_command(&["branch", "B-many"], sp),
+        "branch B-many",
+    );
+
+    // Branch A: rename TWO directories (`dir1/`->`folder1/`, `dir2/`->`folder2/`),
+    // modify `folder1/f1.txt` (inexact rename), and edit top of `shared/mod.txt`.
+    assert_cli_success(&run_libra_command(&["switch", "A"], sp), "switch A");
+    fs::rename(sp.join("dir1"), sp.join("folder1")).expect("rename dir1->folder1");
+    fs::rename(sp.join("dir2"), sp.join("folder2")).expect("rename dir2->folder2");
+    fs::write(
+        sp.join("folder1/f1.txt"),
+        "1\n2\n3\n4\n5\n6\n7\n8\nA-line\n",
+    )
+    .expect("edit f1");
+    fs::write(
+        sp.join("shared/mod.txt"),
+        "A-top\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n",
+    )
+    .expect("edit shared on A");
+    assert_cli_success(&run_libra_command(&["add", "-A"], sp), "stage A");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "A", "--no-verify"], sp),
+        "commit A",
+    );
+
+    // Branch B-many: add files into both original dirs, edit bottom of `shared/mod.txt`,
+    // and edit in-cone `top.txt`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "B-many"], sp),
+        "switch B-many",
+    );
+    fs::write(sp.join("dir1/new1.txt"), "new-in-dir1\n").expect("write new1");
+    fs::write(sp.join("dir2/new2.txt"), "new-in-dir2\n").expect("write new2");
+    fs::write(
+        sp.join("shared/mod.txt"),
+        "l1\nl2\nl3\nl4\nl5\nl6\nl7\nB-bottom\n",
+    )
+    .expect("edit shared on B-many");
+    fs::write(sp.join("top.txt"), "top-from-B-many\n").expect("edit top on B-many");
+    assert_cli_success(&run_libra_command(&["add", "-A"], sp), "stage B-many");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "B-many", "--no-verify"], sp),
+        "commit B-many",
+    );
+
+    let rev_parse = |repo: &std::path::Path, spec: &str| {
+        let out = run_libra_command(&["rev-parse", spec], repo);
+        assert_cli_success(&out, "rev-parse");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let untouched_oids: Vec<String> = ["untouched/u1.txt", "untouched/u2.txt", "untouched/u3.txt"]
+        .into_iter()
+        .map(|path| rev_parse(sp, &format!("A:{path}")))
+        .collect();
+
+    let dest_root = tempdir().expect("dest root");
+    let dest = dest_root.path().join("sparse_partial");
+    let source_url = format!("file://{}", sp.display());
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--sparse",
+                "--filter=blob:none",
+                "--branch",
+                "A",
+                &source_url,
+                dest.to_str().unwrap(),
+            ],
+            dest_root.path(),
+        ),
+        "clone --sparse --filter=blob:none --branch A",
+    );
+    assert!(
+        dest.join(".libra/info/sparse-checkout").is_file(),
+        "clone --sparse must persist .libra/info/sparse-checkout"
+    );
+    configure_identity_via_cli(&dest);
+    let _ = run_libra_command(&["config", "set", "commit.gpgSign", "false"], &dest);
+    let _ = run_libra_command(&["config", "set", "vault.signing", "false"], &dest);
+
+    let trace_path = dest_root.path().join("trace2-perf.log");
+    let merge = run_libra_command_with_env(
+        &[
+            "-c",
+            "merge.directoryRenames=true",
+            "merge",
+            "--no-stat",
+            "--no-progress",
+            "origin/B-many",
+        ],
+        &dest,
+        &[("GIT_TRACE2_PERF", trace_path.to_str().unwrap())],
+    );
+    assert_cli_success(&merge, "CFP-17 general sparse partial-clone merge B-many");
+
+    // Verify `GIT_TRACE2_PERF` emitted `promisor` / `fetch_count`.
+    let trace_text = fs::read_to_string(&trace_path).expect("read GIT_TRACE2_PERF log");
+    assert!(
+        trace_text.contains("promisor") && trace_text.contains("..fetch_count:"),
+        "expected GIT_TRACE2_PERF promisor fetch_count telemetry, got:\n{trace_text}"
+    );
+
+    // Verify untouched out-of-cone blobs were NEVER fetched!
+    for oid in &untouched_oids {
+        assert!(
+            !run_libra_command(&["--offline", "cat-file", "-e", oid], &dest)
+                .status
+                .success(),
+            "untouched out-of-cone blob {oid} must NOT have been fetched"
+        );
+    }
+
+    // Verify both directory renames relocated new files into `folder1/` and `folder2/`
+    // with `skip-worktree` set and absent from disk.
+    let ls_t = run_libra_command(&["ls-files", "-t"], &dest);
+    assert_cli_success(&ls_t, "ls-files -t");
+    let ls_text = String::from_utf8_lossy(&ls_t.stdout);
+    assert!(
+        ls_text.contains("H top.txt"),
+        "top.txt stays in cone:\n{ls_text}"
+    );
+    assert!(
+        ls_text.contains("S folder1/new1.txt"),
+        "folder1/new1.txt relocated out of cone:\n{ls_text}"
+    );
+    assert!(
+        ls_text.contains("S folder2/new2.txt"),
+        "folder2/new2.txt relocated out of cone:\n{ls_text}"
+    );
+    assert!(
+        ls_text.contains("S shared/mod.txt"),
+        "shared/mod.txt merged out of cone:\n{ls_text}"
+    );
+    assert!(!dest.join("folder1").exists());
+    assert!(!dest.join("folder2").exists());
+    assert!(!dest.join("shared").exists());
+    assert!(!dest.join("untouched").exists());
+
+    // In-cone `top.txt` was materialized with `B-many`'s updated content.
+    assert_eq!(
+        fs::read_to_string(dest.join("top.txt")).expect("read top.txt"),
+        "top-from-B-many\n"
+    );
+
+    // 3-way merged out-of-cone `shared/mod.txt` has BOTH sides' edits in HEAD!
+    let merged_shared = run_libra_command(
+        &["--offline", "cat-file", "-p", "HEAD:shared/mod.txt"],
+        &dest,
+    );
+    assert_cli_success(&merged_shared, "cat-file HEAD:shared/mod.txt");
+    assert_eq!(
+        String::from_utf8_lossy(&merged_shared.stdout),
+        "A-top\nl2\nl3\nl4\nl5\nl6\nl7\nB-bottom\n"
     );
 }

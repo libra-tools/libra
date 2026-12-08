@@ -59,6 +59,7 @@ flowchart TD
 - 2026-05-29 `0d7ae4d9`（`fix(config): reject global key generation`）：实现修正：reject global key generation；该节点把边界行为、错误处理或兼容差异纳入当前实现约束。
 - 2026-06-02 `ac845f79`（`docs(config): document git config compatibility matrix and decision ledger (v0.17.1276)`）：文档与兼容口径：document git config compatibility matrix and decision ledger (v0.17.1276)；当前文档按该节点之后的实现状态校准。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`GIC-02`/`GIC-15`）：支持有界 `-c include.path`/`includeIf.{onbranch,gitdir,gitdir/i}`、闭环 `DEFER-CFG-02` 与剩余 `-c` 读取器，以及 `!` shell 别名与 Git 布局 `[alias]` 只读回退。
 
 ## 当前状态
 

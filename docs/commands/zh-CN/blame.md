@@ -270,3 +270,7 @@ Libra 的 `-L` 支持数字范围（`N`、`N,M`、`N,+C`、`N,-M` 相对 `N` 向
 
 - **完整 ignore-rev 与 reverse 对齐（`DEFER-548-02/04`）**：`--ignore-rev` / `--ignore-revs-file` 支持附注标签剥离、重复/混合级联与合并提交忽略；`--reverse` 支持非 `--first-parent` 合并 DAG 并解除先前修饰符限制。
 - **完整选项与归因增强（`DEFER-548-01/03/05`）**：支持 `-L :<funcname>`、`-n`/`--show-number`、`--contents <FILE>`、`--color-lines`、`--color-by-age`、`--score-debug`、`--progress`/`--no-progress`、`--show-stats`、完整 porcelain `previous` 头以及 Windows 仅工作树 staged blame。
+
+## Wave AH 补充说明（`CSN-04`、`GIC-02`）
+
+- **配置与编码对齐**：遵循级联 `diff.indentHeuristic`、`core.quotePath`（`GIC-02` / `#557`）以及 `i18n.logOutputEncoding`（`CSN-04` / `#762`）。

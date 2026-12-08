@@ -849,3 +849,8 @@ Tracked paths whose leading components are symbolic links are treated as deleted
 
 - **Option & parsing parity (`GIC-04` / `#638`)**: supports `-M=<score>` (including non-UTF-8 `OsStr` argv), enforces glued-only `-u[<mode>]` matching Git (`TC-3614`), and adds `--ignore-submodules[=<when>]`.
 - **Porcelain v2 headers & conflict state (`TC-2734`, `TC-2773`, `TC-2804`)**: emits `# branch.oid` first and `# branch.head` second, formats `# branch.ab +0 -0` / `+? -?` and `[different]` accurately, excludes unmerged conflict paths from `staged.deleted`, and displays `You are currently reverting commit <short-oid>.` during an active conflicted revert.
+
+## Wave AH Notes (`GIC-02`, `GIC-14`, `GIC-17`)
+
+- **`status.displayCommentPrefix` (`GIC-02` / `#557`)**: honors cascaded `status.displayCommentPrefix` (`TC-2812`/`TC-2813`).
+- **Global `--bare` & `--work-tree` / `GIT_WORK_TREE` precedence (`GIC-14`, `GIC-17`)**: refuses global `--bare` without an explicit worktree, while explicit `--work-tree` or non-empty `GIT_WORK_TREE` overrides both `core.bare=true` and global `--bare` per Git `setup.c` precedence.

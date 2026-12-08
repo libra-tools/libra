@@ -241,3 +241,8 @@ Symmetric-difference `A...B` (an omitted side resolves as `HEAD`) prints `<B_oid
 ## Wave AG Notes (`CFP-19`)
 
 - Falls back to `generic_reference` lookup when resolving arbitrary `refs/*` custom namespaces and unconfigured `refs/remotes/*` generic references across both SQLite and Redb (`CFP-19` / `#876`).
+
+## Wave AH Notes (`GIC-02`, `GIC-14`, `GIC-17`)
+
+- **`transfer.hideRefs` (`GIC-02` / `#557`)**: honors cascaded `transfer.hideRefs` with `--exclude-hidden=<section>` (`TC-3459`).
+- **Effective bare classification (`GIC-14`, `GIC-17`)**: `--is-bare-repository` and `--is-inside-work-tree` follow Git `setup.c` precedence (`--work-tree` / non-empty `GIT_WORK_TREE` > global `--bare` > `core.bare=true`, `TC-2569`).

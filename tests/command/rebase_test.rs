@@ -11576,3 +11576,127 @@ fn rebase_apply_continue_skip_abort_reflog() {
         );
     }
 }
+
+/// CSN-04 (#762 / TC-2333, `t/t3434-rebase-i18n.sh` #4/#5/#6):
+/// rebasing ISO-8859-1 commits cleanly and across conflicts + `rebase --continue`
+/// preserves `encoding ISO-8859-1` under `i18n.commitEncoding=ISO-8859-1` and
+/// transcodes cleanly to UTF-8 when `i18n.commitEncoding` is unset.
+#[test]
+fn csn04_tc2333_rebase_i18n_encoding_preservation_and_conflict_continue() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("f.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    // Create feature branch with an ISO-8859-1 encoded commit.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic"], p),
+        "switch topic",
+    );
+    fs::write(p.join("f.txt"), "topic-change\n").expect("write topic");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add topic");
+    let iso_msg = p.join("iso-msg.txt");
+    fs::write(&iso_msg, b"caf\xe9 topic change\n").expect("write iso-msg");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "-c",
+                "i18n.commitEncoding=ISO-8859-1",
+                "commit",
+                "--no-verify",
+                "-F",
+                iso_msg.to_str().expect("utf8"),
+            ],
+            p,
+        ),
+        "commit ISO-8859-1 on topic",
+    );
+    fs::remove_file(&iso_msg).expect("remove temp msg file");
+
+    // Advance `main` with a non-conflicting file first for clean rebase.
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    fs::write(p.join("other.txt"), "main-only\n").expect("write other");
+    assert_cli_success(&run_libra_command(&["add", "other.txt"], p), "add other");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main clean", "--no-verify"], p),
+        "commit main clean",
+    );
+
+    // 1. Clean rebase with `i18n.commitEncoding=ISO-8859-1`: keeps `encoding ISO-8859-1` + raw byte 0xE9.
+    assert_cli_success(
+        &run_libra_command(&["switch", "topic"], p),
+        "switch back topic",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["-c", "i18n.commitEncoding=ISO-8859-1", "rebase", "main"],
+            p,
+        ),
+        "clean rebase preserving ISO-8859-1",
+    );
+    let cat_iso = run_libra_command(&["cat-file", "-p", "HEAD"], p);
+    assert_cli_success(&cat_iso, "cat-file -p HEAD after ISO rebase");
+    assert!(
+        cat_iso
+            .stdout
+            .windows(b"\nencoding ISO-8859-1\n".len())
+            .any(|w| w == b"\nencoding ISO-8859-1\n"),
+        "rebased commit must preserve encoding ISO-8859-1:\n{}",
+        String::from_utf8_lossy(&cat_iso.stdout)
+    );
+    assert!(
+        cat_iso
+            .stdout
+            .windows(b"caf\xe9 topic change".len())
+            .any(|w| w == b"caf\xe9 topic change"),
+        "rebased commit must preserve raw ISO-8859-1 bytes"
+    );
+
+    // 2. Conflict on `f.txt` + `rebase --continue` under default UTF-8 transcodes cleanly to UTF-8.
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], p),
+        "switch main for conflict",
+    );
+    fs::write(p.join("f.txt"), "main-conflict\n").expect("write main conflict");
+    assert_cli_success(
+        &run_libra_command(&["add", "f.txt"], p),
+        "add main conflict",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main conflict", "--no-verify"], p),
+        "commit main conflict",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "topic"], p),
+        "switch topic for conflict",
+    );
+    let conflict = run_libra_command(&["rebase", "main"], p);
+    assert!(
+        !conflict.status.success(),
+        "expected rebase conflict on f.txt"
+    );
+    fs::write(p.join("f.txt"), "resolved\n").expect("resolve f.txt");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "stage resolved");
+    let cont = run_libra_command_with_env(&["rebase", "--continue"], p, &[("GIT_EDITOR", "true")]);
+    assert_cli_success(&cont, "rebase --continue under default UTF-8");
+
+    let cat_utf8 = run_libra_command(&["cat-file", "-p", "HEAD"], p);
+    assert_cli_success(&cat_utf8, "cat-file -p HEAD after UTF-8 rebase --continue");
+    let utf8_text = String::from_utf8(cat_utf8.stdout).expect("UTF-8 commit after rebase");
+    assert!(
+        !utf8_text.contains("\nencoding "),
+        "UTF-8 rebased commit must omit redundant encoding header:\n{utf8_text}"
+    );
+    assert!(
+        utf8_text.contains("caf\u{00e9} topic change"),
+        "UTF-8 rebased commit must decode ISO-8859-1 subject cleanly:\n{utf8_text}"
+    );
+}

@@ -1339,14 +1339,20 @@ async fn run_restore_with_progress(
     // never removes tracked paths absent from it; the default (`--no-overlay`)
     // removes them so the target matches the source exactly.
     let overlay = args.overlay;
+    let sparse_rules = load_sparse_rules_for_restore().await?;
+    let empty_preserve = HashSet::new();
+    let (worktree_targets, extra_allowed_unmatched) =
+        partition_restore_targets_for_sparse(&target_blobs, sparse_rules.as_ref(), &empty_preserve);
+    let mut worktree_allowed_unmatched = skipped_unmerged_paths.clone();
+    worktree_allowed_unmatched.extend(extra_allowed_unmatched);
 
     let stat_snapshots = if worktree {
-        let empty_preserve = HashSet::new();
+        prefetch_missing_restore_blobs(&worktree_targets).await?;
         let (restored, deleted, snapshots) = restore_worktree_tracked(
             &pathspecs,
-            &target_blobs,
+            &worktree_targets,
             overlay,
-            &skipped_unmerged_paths,
+            &worktree_allowed_unmatched,
             None,
             false,
             &empty_preserve,
@@ -1360,7 +1366,6 @@ async fn run_restore_with_progress(
         HashMap::new()
     };
     if staged {
-        let empty_preserve = HashSet::new();
         let (restored, deleted) = restore_index_tracked(
             &pathspecs,
             &target_blobs,
@@ -1371,6 +1376,7 @@ async fn run_restore_with_progress(
             Some(&stat_snapshots),
             false,
             &empty_preserve,
+            sparse_rules.as_ref(),
         )?;
         let mut restored_seen: HashSet<String> = restored_files.iter().cloned().collect();
         let mut deleted_seen: HashSet<String> = deleted_files.iter().cloned().collect();
@@ -1502,6 +1508,61 @@ async fn resolve_target_blobs(
 /// Paths in `preserve_paths` (unchanged between `HEAD` and `commit_id` with
 /// mergeable local modifications) are left untouched in both the working tree
 /// and the index (`CSR-18`, `CSR-20`).
+async fn load_sparse_rules_for_restore()
+-> Result<Option<crate::internal::sparse_checkout::SparseCheckoutRules>, RestoreError> {
+    crate::internal::sparse_checkout::load_active_rules()
+        .await
+        .map_err(|_| RestoreError::ReadWorktree)
+}
+
+fn partition_restore_targets_for_sparse(
+    target_blobs: &[(PathBuf, RestoreTarget)],
+    sparse_rules: Option<&crate::internal::sparse_checkout::SparseCheckoutRules>,
+    preserve_paths: &HashSet<PathBuf>,
+) -> (Vec<(PathBuf, RestoreTarget)>, Vec<PathBuf>) {
+    let Some(rules) = sparse_rules else {
+        return (target_blobs.to_vec(), Vec::new());
+    };
+    let mut in_cone = Vec::with_capacity(target_blobs.len());
+    let mut out_of_cone = Vec::new();
+    for (path, target) in target_blobs {
+        if preserve_paths.contains(path) || rules.matches_path(&util::path_to_string(path)) {
+            in_cone.push((path.clone(), *target));
+        } else {
+            out_of_cone.push(path.clone());
+        }
+    }
+    (in_cone, out_of_cone)
+}
+
+async fn prefetch_missing_restore_blobs(
+    targets: &[(PathBuf, RestoreTarget)],
+) -> Result<(), RestoreError> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let Ok(storage) = util::try_objects_storage() else {
+        return Ok(());
+    };
+    let mut missing = BTreeSet::new();
+    for (_, target) in targets {
+        if matches!(target.mode, Some(TreeItemMode::Commit)) {
+            continue;
+        }
+        if storage.get_object_type(&target.hash).is_err() {
+            missing.insert(target.hash);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let missing_vec: Vec<ObjectHash> = missing.into_iter().collect();
+    crate::command::fetch::lazy_fetch_objects(&missing_vec)
+        .await
+        .map_err(|_| RestoreError::ReadObject)?;
+    Ok(())
+}
+
 pub(crate) async fn restore_to_commit_with_options_and_progress(
     commit_id: ObjectHash,
     force: bool,
@@ -1523,6 +1584,21 @@ pub(crate) async fn restore_to_commit_with_options_and_progress(
         .map(|(path, hash, mode)| (path, RestoreTarget::new(hash, Some(mode))))
         .collect();
 
+    let current_index = Index::load(path::index()).map_err(|_| RestoreError::ReadIndex)?;
+    let unmerged_all = collect_unmerged_paths(&current_index);
+    if target_blobs.is_empty()
+        && current_index.tracked_entries(0).is_empty()
+        && unmerged_all.is_empty()
+    {
+        return Ok(RestoreOutput {
+            source: Some(source_str),
+            worktree: true,
+            staged: true,
+            restored_files: Vec::new(),
+            deleted_files: Vec::new(),
+        });
+    }
+
     if !force {
         let unmerged_matches = collect_matched_unmerged_paths(&pathspecs)?;
         if !unmerged_matches.is_empty() {
@@ -1531,27 +1607,39 @@ pub(crate) async fn restore_to_commit_with_options_and_progress(
         }
     }
 
+    let sparse_rules = load_sparse_rules_for_restore().await?;
+    let (worktree_targets, out_of_cone_paths) =
+        partition_restore_targets_for_sparse(&target_blobs, sparse_rules.as_ref(), preserve_paths);
+    let mut allowed_unmatched = out_of_cone_paths;
+    if force {
+        allowed_unmatched.extend(unmerged_all.iter().cloned());
+    }
+
+    prefetch_missing_restore_blobs(&worktree_targets).await?;
+
     let (mut restored_files, mut deleted_files, stat_snapshots) = restore_worktree_tracked(
         &pathspecs,
-        &target_blobs,
+        &worktree_targets,
         false,
-        &[],
+        &allowed_unmatched,
         None,
         force,
         preserve_paths,
         progress_mode,
     )
     .await?;
+    let index_allowed_unmatched: Vec<PathBuf> = if force { unmerged_all } else { Vec::new() };
     let (idx_restored, idx_deleted) = restore_index_tracked(
         &pathspecs,
         &target_blobs,
         false,
-        &[],
+        &index_allowed_unmatched,
         true,
         None,
         Some(&stat_snapshots),
         force,
         preserve_paths,
+        sparse_rules.as_ref(),
     )?;
 
     let mut restored_seen: HashSet<String> = restored_files.iter().cloned().collect();
@@ -2159,6 +2247,7 @@ fn restore_index_tracked(
     stat_snapshots: Option<&HashMap<PathBuf, fs::Metadata>>,
     force: bool,
     preserve_paths: &HashSet<PathBuf>,
+    sparse_rules: Option<&crate::internal::sparse_checkout::SparseCheckoutRules>,
 ) -> Result<(Vec<String>, Vec<String>), RestoreError> {
     let target_map = preprocess_blobs(target_blobs);
 
@@ -2233,6 +2322,7 @@ fn restore_index_tracked(
             };
             if verified_entries.contains_key(path)
                 || matches!(target.mode, Some(TreeItemMode::Commit))
+                || sparse_rules.is_some_and(|rules| !rules.matches_path(path_str))
             {
                 continue;
             }
@@ -2275,20 +2365,32 @@ fn restore_index_tracked(
 
     for path in &file_paths {
         let path_str = path_to_utf8_typed(path)?;
+        let out_of_sparse_cone = sparse_rules.is_some_and(|rules| !rules.matches_path(path_str));
         if !index.tracked(path_str, 0) {
             if let Some(target) = target_map.get(path) {
-                crate::utils::index_ext::update_preserving_flags(
-                    &mut index,
-                    if let Some(entry) = verified_entries.remove(path) {
-                        entry
-                    } else {
-                        index_entry_from_target(
-                            path_str.to_string(),
-                            *target,
-                            restore_target_index_size(*target, size_cache.as_mut())?,
-                        )
-                    },
-                );
+                let entry = if out_of_sparse_cone {
+                    let size = size_cache
+                        .as_ref()
+                        .and_then(|cache| cache.get(&target.hash).copied())
+                        .unwrap_or(0);
+                    index_entry_from_target(path_str.to_string(), *target, size)
+                } else if let Some(entry) = verified_entries.remove(path) {
+                    entry
+                } else {
+                    index_entry_from_target(
+                        path_str.to_string(),
+                        *target,
+                        restore_target_index_size(*target, size_cache.as_mut())?,
+                    )
+                };
+                crate::utils::index_ext::update_preserving_flags(&mut index, entry);
+                if sparse_rules.is_some() {
+                    crate::utils::index_ext::set_skip_worktree(
+                        &mut index,
+                        path_str,
+                        out_of_sparse_cone,
+                    );
+                }
                 restored.push(path.display().to_string());
             } else {
                 return Err(pathspec_not_matched(path));
@@ -2301,24 +2403,46 @@ fn restore_index_tracked(
             let was_intent_to_add = existing
                 .map(|entry| entry.flags.intent_to_add)
                 .unwrap_or(false);
-            let index_changed =
-                !index.verify_hash(path_str, 0, &target.hash) || !mode_matches || was_intent_to_add;
+            let skip_mismatch = sparse_rules.is_some()
+                && existing
+                    .map(|entry| entry.flags.skip_worktree != out_of_sparse_cone)
+                    .unwrap_or(false);
+            let index_changed = !index.verify_hash(path_str, 0, &target.hash)
+                || !mode_matches
+                || was_intent_to_add
+                || skip_mismatch;
             if index_changed
-                || (materialized_worktree && !matches!(target.mode, Some(TreeItemMode::Commit)))
+                || (materialized_worktree
+                    && !out_of_sparse_cone
+                    && !matches!(target.mode, Some(TreeItemMode::Commit)))
             {
+                let entry = if out_of_sparse_cone {
+                    let size = size_cache
+                        .as_ref()
+                        .and_then(|cache| cache.get(&target.hash).copied())
+                        .unwrap_or(0);
+                    index_entry_from_target(path_str.to_string(), *target, size)
+                } else if let Some(entry) = verified_entries.remove(path) {
+                    entry
+                } else {
+                    index_entry_from_target(
+                        path_str.to_string(),
+                        *target,
+                        restore_target_index_size(*target, size_cache.as_mut())?,
+                    )
+                };
                 crate::utils::index_ext::update_preserving(
                     &mut index,
-                    if let Some(entry) = verified_entries.remove(path) {
-                        entry
-                    } else {
-                        index_entry_from_target(
-                            path_str.to_string(),
-                            *target,
-                            restore_target_index_size(*target, size_cache.as_mut())?,
-                        )
-                    },
+                    entry,
                     crate::utils::index_ext::FlagPreservation::ExceptIntentToAdd,
                 );
+                if sparse_rules.is_some() {
+                    crate::utils::index_ext::set_skip_worktree(
+                        &mut index,
+                        path_str,
+                        out_of_sparse_cone,
+                    );
+                }
                 // Refreshing internal stat data is not a user-visible restore.
                 if index_changed {
                     restored.push(path.display().to_string());
@@ -2523,6 +2647,7 @@ pub async fn execute_checked(args: RestoreArgs) -> io::Result<()> {
             Some(&stat_snapshots),
             false,
             &empty_preserve,
+            None,
         )
         .map_err(|error| io::Error::other(error.to_string()))?;
     }
@@ -2648,6 +2773,7 @@ async fn execute_checked_typed_at(
             Some(&stat_snapshots),
             false,
             &empty_preserve,
+            None,
         )?;
     }
     Ok(())
@@ -4341,10 +4467,24 @@ pub(crate) async fn preflight_worktree_restore_to_commit_with_options(
         .into_iter()
         .map(|(path, hash, mode)| (path, RestoreTarget::new(hash, Some(mode))))
         .collect();
-    let target_map = preprocess_blobs(&target_blobs);
+    let sparse_rules = load_sparse_rules_for_restore().await?;
+    let (worktree_targets, out_of_cone_paths) =
+        partition_restore_targets_for_sparse(&target_blobs, sparse_rules.as_ref(), preserve_paths);
+    let target_map = preprocess_blobs(&worktree_targets);
     let index = Index::load(path::index()).map_err(|_| RestoreError::ReadIndex)?;
     let pathspecs = compile_restore_pathspecs(&[util::working_dir_string()]).await?;
-    let mut file_paths = collect_restore_worktree_paths(&pathspecs, &target_map, &index, &[])?;
+    let mut allowed_unmatched = out_of_cone_paths;
+    if force {
+        allowed_unmatched.extend(collect_unmerged_paths(&index));
+    }
+    if target_blobs.is_empty()
+        && index.tracked_entries(0).is_empty()
+        && allowed_unmatched.is_empty()
+    {
+        return Ok(());
+    }
+    let mut file_paths =
+        collect_restore_worktree_paths(&pathspecs, &target_map, &index, &allowed_unmatched)?;
     if force {
         let mut seen: HashSet<PathBuf> = file_paths.iter().cloned().collect();
         for unmerged in filter_paths(&collect_unmerged_paths(&index), &pathspecs) {

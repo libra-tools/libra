@@ -105,7 +105,7 @@ these modes warn and are not authorization for remote synchronization.
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would rewrite the working tree (or the index/stash) around the whole tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: sparse-aware rewriting is not implemented for `pull` yet (use `fetch` + sparse-aware `merge` / `checkout` / `switch` / `reset` / `restore`).
 
 | Flag / Argument | Description | Example |
 |-----------------|-------------|---------|

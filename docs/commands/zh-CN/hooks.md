@@ -212,3 +212,7 @@ libra hooks codex subagent-start
 | `0` | Codex 事件已记录、被跳过，或在 malformed/unbound ingress、在任何 Libra 仓库之外触发的回调（包括 `SessionEnd`）、辅助的 nonterminal capture failure 后已确认；其他提供商在正常跳过时也可能返回成功 |
 | `1` | 保留给普通非 hook CLI 失败；malformed hook input 不使用此退出码 |
 | `128` | 非 Codex hook 以 `LBR-AGENT-008` 拒绝 malformed ingress、在 Libra 仓库之外被调用（`LBR-REPO-001`）、遇到已损坏的活动仓库（`LBR-REPO-003` / `LBR-REPO-002` / `LBR-IO-001`）、遇到其他致命 capture 错误，或可信 Codex `SessionEnd` 无法持久化 durable recovery evidence、是仍保留中 terminal artifact 的重投，或来自与 session 已记录 working directory 不同的目录 |
+
+## Wave AH 补充说明（`CSR2-09`）
+
+- **仓库 hook 的 Git 环境对齐（`#718`）**：仓库生命周期 hook（见 [仓库 hooks](repository-hooks.md)，含未出生与已提交 `checkout -b` 的 `post-checkout`）在 `LIBRA_DIR`/`LIBRA_WORK_TREE` 之外同时导出 `GIT_DIR` 与 `GIT_WORK_TREE`。

@@ -6,8 +6,8 @@ pub use libra_core::utils::media;
 pub use libra_core::utils::telemetry;
 pub use libra_core::utils::{
     approxidate, attributes, backoff, client_storage, config_color, d1_client, diff_format, error,
-    funcname, fuse, grep_pattern, ignore, index_ext, index_path, json, lfs, log_config, object,
-    object_ext, output, pager, path, path_case, path_ext, pathspec, read_policy, redact,
+    funcname, fuse, grep_pattern, i18n, ignore, index_ext, index_path, json, lfs, log_config,
+    object, object_ext, output, pager, path, path_case, path_ext, pathspec, read_policy, redact,
     resource_limits, shared_perm, stat_diff, storage, storage_ext, text, thin_pack, tree,
     tree_attributes, util, worktree, worktree_blob, worktree_layout,
 };

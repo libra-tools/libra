@@ -6625,3 +6625,99 @@ fn dfp03_diff_tree_stdin_newline_heavy_and_multi_commit_streaming_output() {
         "failed streaming --output must not corrupt existing destination"
     );
 }
+
+#[test]
+fn gic02_diff_plumbing_indent_heuristic_config() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    // Classic Git t4061 indent-heuristic fixture where enabled vs disabled
+    // shifts the hunk boundary across the repeated indented lines.
+    let before = "1\n2\na\n  b\n  c\n  d\n3\n4\n";
+    let after = "1\n2\na\n  b\n  c\na\n  b\n  c\n  d\n3\n4\n";
+    fs::write(p.join("spaces.txt"), before).expect("write before");
+    assert_cli_success(&run_libra_command(&["add", "spaces.txt"], p), "add before");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "before", "--no-verify"], p),
+        "commit before",
+    );
+    let c1 = rev_parse(&repo, "HEAD");
+
+    fs::write(p.join("spaces.txt"), after).expect("write after");
+    assert_cli_success(&run_libra_command(&["add", "spaces.txt"], p), "add after");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "after", "--no-verify"], p),
+        "commit after",
+    );
+    let c2 = rev_parse(&repo, "HEAD");
+
+    let dt_default = run_libra_command(&["diff-tree", "-p", &c1, &c2], p);
+    assert_cli_success(&dt_default, "diff-tree -p default");
+    let dt_indent = run_libra_command(&["diff-tree", "-p", "--indent-heuristic", &c1, &c2], p);
+    assert_cli_success(&dt_indent, "diff-tree -p --indent-heuristic");
+    let dt_no_indent =
+        run_libra_command(&["diff-tree", "-p", "--no-indent-heuristic", &c1, &c2], p);
+    assert_cli_success(&dt_no_indent, "diff-tree -p --no-indent-heuristic");
+    let dt_cfg_false = run_libra_command(
+        &[
+            "-c",
+            "diff.indentHeuristic=false",
+            "diff-tree",
+            "-p",
+            &c1,
+            &c2,
+        ],
+        p,
+    );
+    assert_cli_success(&dt_cfg_false, "diff-tree -p -c diff.indentHeuristic=false");
+    let dt_cfg_false_cli_true = run_libra_command(
+        &[
+            "-c",
+            "diff.indentHeuristic=false",
+            "diff-tree",
+            "-p",
+            "--indent-heuristic",
+            &c1,
+            &c2,
+        ],
+        p,
+    );
+    assert_cli_success(
+        &dt_cfg_false_cli_true,
+        "diff-tree -p --indent-heuristic overrides config false",
+    );
+
+    assert_ne!(
+        out_str(&dt_indent),
+        out_str(&dt_no_indent),
+        "fixture must distinguish indent-heuristic on vs off"
+    );
+    assert_eq!(
+        out_str(&dt_default),
+        out_str(&dt_indent),
+        "diff-tree default must enable indent-heuristic (Git parity)"
+    );
+    assert_eq!(
+        out_str(&dt_cfg_false),
+        out_str(&dt_no_indent),
+        "-c diff.indentHeuristic=false must disable indent-heuristic in diff-tree"
+    );
+    assert_eq!(
+        out_str(&dt_cfg_false_cli_true),
+        out_str(&dt_indent),
+        "CLI --indent-heuristic must override -c diff.indentHeuristic=false in diff-tree"
+    );
+
+    // Also verify `diff-index -p` honors `-c diff.indentHeuristic=false`.
+    let di_default = run_libra_command(&["diff-index", "-p", &c1], p);
+    assert_cli_success(&di_default, "diff-index -p default");
+    let di_cfg_false = run_libra_command(
+        &["-c", "diff.indentHeuristic=false", "diff-index", "-p", &c1],
+        p,
+    );
+    assert_cli_success(&di_cfg_false, "diff-index -p -c diff.indentHeuristic=false");
+    assert_eq!(out_str(&di_default), out_str(&dt_indent));
+    assert_eq!(out_str(&di_cfg_false), out_str(&dt_no_indent));
+}

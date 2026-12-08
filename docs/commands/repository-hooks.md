@@ -45,7 +45,10 @@ reviewing the policy impact.
 
 Each hook receives `LIBRA_HOOK_NAME`, `LIBRA_DIR` (the worktree-private
 metadata directory), `LIBRA_COMMON_DIR` (shared repository metadata),
-`LIBRA_HOOK_SOURCE` (the original selected file), and `LIBRA_WORK_TREE`.
+`LIBRA_HOOK_SOURCE` (the original selected file), `LIBRA_WORK_TREE`,
+`GIT_DIR`, and `GIT_WORK_TREE` (Wave AH `CSR2-09` / `#718`, exported alongside
+their `LIBRA_*` counterparts for Git-compatible hook scripts such as
+`post-checkout`).
 
 ## Lifecycle
 

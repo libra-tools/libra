@@ -778,9 +778,20 @@ fn machine_switch_dirty_repo_returns_only_json_error() {
     let repo = temp.path().join("repo");
     init_repo_with_commit_via_cli(&repo);
 
+    // Create a second branch that modifies `f.txt` so switching to it with a
+    // dirty `f.txt` is genuinely refused (matching Git's two-tree carry-over).
+    assert_cli_success(&run(&["switch", "-c", "other"], &repo), "switch -c other");
+    fs::write(repo.join("f.txt"), "other-content").unwrap();
+    assert_cli_success(&run(&["add", "f.txt"], &repo), "add other");
+    assert_cli_success(
+        &run(&["commit", "-m", "other", "--no-verify"], &repo),
+        "commit other",
+    );
+    assert_cli_success(&run(&["switch", "main"], &repo), "switch main");
+
     fs::write(repo.join("f.txt"), "dirty").unwrap();
 
-    let output = run(&["--machine", "switch", "--detach", "main"], &repo);
+    let output = run(&["--machine", "switch", "--detach", "other"], &repo);
     assert_ne!(output.status.code(), Some(0));
     assert!(
         output.stdout.is_empty(),
@@ -804,9 +815,18 @@ fn quiet_switch_dirty_repo_suppresses_status_summary() {
     let repo = temp.path().join("repo");
     init_repo_with_commit_via_cli(&repo);
 
+    assert_cli_success(&run(&["switch", "-c", "other"], &repo), "switch -c other");
+    fs::write(repo.join("f.txt"), "other-content").unwrap();
+    assert_cli_success(&run(&["add", "f.txt"], &repo), "add other");
+    assert_cli_success(
+        &run(&["commit", "-m", "other", "--no-verify"], &repo),
+        "commit other",
+    );
+    assert_cli_success(&run(&["switch", "main"], &repo), "switch main");
+
     fs::write(repo.join("f.txt"), "dirty").unwrap();
 
-    let output = run(&["--quiet", "switch", "--detach", "main"], &repo);
+    let output = run(&["--quiet", "switch", "--detach", "other"], &repo);
     assert_ne!(output.status.code(), Some(0));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2091,4 +2111,299 @@ fn cfg15_tracing_protected() {
         !stdout2.contains(SENTINEL) && !stderr2.contains(SENTINEL),
         "stderr tracing must never contain protected value; stderr={stderr2}"
     );
+}
+
+/// GIC-06 (#663 AC1 & AC2): `LIBRA_TRACE` / `GIT_TRACE` emit shell-quoted
+/// built-in command arguments, redact sensitive tokens/credentials/vault keys,
+/// refuse symlink trace targets safely, emit `trace: run_command:` on child
+/// process launches, and inherit cleanly into spawned Libra subprocesses.
+#[test]
+fn gic06_trace_builtin_args_redaction_safe_sink_and_child_inheritance() {
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    init_repo_with_commit_via_cli(&repo);
+
+    // 1. Built-in command args + Git-compatible shell quoting (spaces & single quotes).
+    let spaced_file = "a b.txt";
+    fs::write(repo.join(spaced_file), "spaced\n").expect("write spaced file");
+    let l1 = run_with_env(
+        &["status", "--short", "--", spaced_file],
+        &repo,
+        "LIBRA_TRACE",
+        "1",
+    );
+    assert_cli_success(&l1, "LIBRA_TRACE=1 status with spaced arg");
+    let l1_stderr = String::from_utf8_lossy(&l1.stderr);
+    assert!(
+        l1_stderr.contains("trace: built-in: libra status --short -- 'a b.txt'"),
+        "expected shell-quoted built-in args, got:\n{l1_stderr}"
+    );
+
+    let l2 = run_with_env(&["status", "--short"], &repo, "LIBRA_TRACE", "2");
+    assert_cli_success(&l2, "LIBRA_TRACE=2 status");
+    let l2_stderr = String::from_utf8_lossy(&l2.stderr);
+    let ts_re = regex::Regex::new(
+        r"(?m)^trace: built-in: [0-9]{4}-[0-9]{2}-[0-9]{2}T\S+ libra status --short$",
+    )
+    .expect("valid regex");
+    assert!(
+        ts_re.is_match(&l2_stderr),
+        "expected timestamped built-in args, got:\n{l2_stderr}"
+    );
+
+    // 2. Credential / token / vault secret redaction across CLI invocations.
+    let trace_dir = tempdir().expect("trace dir");
+    let redact_file = trace_dir.path().join("redact.trace");
+    let redact_str = redact_file.to_str().expect("utf-8 redact path");
+
+    let cfg_vault = run_with_env(
+        &["config", "vault.token", "SUPERSECRET_VAULT_99"],
+        &repo,
+        "LIBRA_TRACE",
+        redact_str,
+    );
+    assert_cli_success(&cfg_vault, "config vault.token");
+
+    let cfg_header = run_with_env(
+        &[
+            "config",
+            "http.extraHeader",
+            "Authorization: Bearer SUPERSECRET_BEARER_88",
+        ],
+        &repo,
+        "LIBRA_TRACE",
+        redact_str,
+    );
+    assert_cli_success(&cfg_header, "config http.extraHeader");
+
+    let remote_add = run_with_env(
+        &[
+            "remote",
+            "add",
+            "sec",
+            "https://alice:SUPERSECRET_URL_77@example.com/org/repo.git",
+        ],
+        &repo,
+        "LIBRA_TRACE",
+        redact_str,
+    );
+    assert_cli_success(&remote_add, "remote add with credentialed url");
+
+    let redact_body = fs::read_to_string(&redact_file).expect("read redact trace");
+    assert!(
+        redact_body.contains("trace: built-in: libra config vault.token"),
+        "missing config vault.token trace:\n{redact_body}"
+    );
+    assert!(
+        redact_body
+            .contains("trace: built-in: libra remote add sec https://example.com/org/repo.git"),
+        "missing redacted remote url trace:\n{redact_body}"
+    );
+    for secret in [
+        "SUPERSECRET_VAULT_99",
+        "SUPERSECRET_BEARER_88",
+        "SUPERSECRET_URL_77",
+    ] {
+        assert!(
+            !redact_body.contains(secret),
+            "trace log leaked secret {secret}:\n{redact_body}"
+        );
+    }
+
+    // 3. Safe sink path handling: symlink target must be refused without clobbering.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let victim = trace_dir.path().join("victim.txt");
+        fs::write(&victim, "keep-intact\n").expect("write victim");
+        let symlink_sink = trace_dir.path().join("evil-trace.out");
+        symlink(&victim, &symlink_sink).expect("create symlink");
+        let sym_out = run_with_env(
+            &["status", "--short"],
+            &repo,
+            "LIBRA_TRACE",
+            symlink_sink.to_str().expect("utf-8 symlink"),
+        );
+        assert_cli_success(
+            &sym_out,
+            "status with symlink trace target must still exit 0",
+        );
+        let sym_stderr = String::from_utf8_lossy(&sym_out.stderr);
+        assert!(
+            sym_stderr.contains("warning: LIBRA_TRACE disabled: cannot open trace target"),
+            "expected warning on symlink trace target, got:\n{sym_stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read victim"),
+            "keep-intact\n",
+            "symlink trace sink must never modify target file"
+        );
+    }
+
+    // 4. `trace: run_command:` + child process inheritance (`DEFER-I663-02` / `DEFER-I663-05`):
+    // Post-commit auto-maintenance spawns `libra maintenance run --auto --no-detach`
+    // through `trace2::run_traced_git_child`.
+    for (env_var, file_name) in [
+        ("LIBRA_TRACE", "child-libra.trace"),
+        ("GIT_TRACE", "child-git.trace"),
+    ] {
+        let child_trace = trace_dir.path().join(file_name);
+        let child_trace_str = child_trace.to_str().expect("utf-8 child trace");
+        let commit_out = run_with_env(
+            &[
+                "-c",
+                "maintenance.auto=true",
+                "-c",
+                "gc.auto=1",
+                "-c",
+                "maintenance.autoDetach=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "trigger auto maintenance",
+                "--no-verify",
+            ],
+            &repo,
+            env_var,
+            child_trace_str,
+        );
+        assert_cli_success(&commit_out, &format!("commit with {env_var} child trace"));
+        let content = fs::read_to_string(&child_trace).expect("read child trace");
+        assert!(
+            content
+                .lines()
+                .any(|l| l.starts_with("trace: built-in: libra commit ")),
+            "expected parent built-in commit trace under {env_var}, got:\n{content}"
+        );
+        assert!(
+            content
+                .lines()
+                .any(|l| l.starts_with("trace: run_command: git maintenance run --auto")),
+            "expected run_command trace for child maintenance spawn under {env_var}, got:\n{content}"
+        );
+        assert!(
+            content
+                .lines()
+                .any(|l| l.starts_with("trace: built-in: libra maintenance run --auto")),
+            "expected child libra process to inherit {env_var} and emit built-in trace, got:\n{content}"
+        );
+    }
+}
+
+/// Wave AH R1 regression: `!<shell>` alias tracing must redact secrets embedded
+/// inside the alias body (headers, flags, env assignments, URL credentials &
+/// query tokens) and forwarded extra args across both `LIBRA_TRACE` and
+/// `GIT_TRACE`, while tightening any pre-existing permissive trace sink file
+/// to mode `0o600`.
+#[test]
+fn gic06_shell_alias_trace_redacts_body_secrets_and_enforces_0600_on_existing_sink() {
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    init_repo_with_commit_via_cli(&repo);
+
+    let alias_body = "!true -H 'Authorization: Bearer SECRET_BEARER' --token SECRET_TOK \
+         API_KEY=SECRET_ENV https://u:URL_PASS@example.com/r.git?token=Q_TOK";
+    let seed = run(
+        &["config", "--local", "alias.secretprobe", alias_body],
+        &repo,
+    );
+    assert_cli_success(&seed, "configure shell alias with embedded secrets");
+
+    let trace_dir = tempdir().expect("trace dir");
+    for (env_var, file_name) in [
+        ("LIBRA_TRACE", "shell-alias-libra.trace"),
+        ("GIT_TRACE", "shell-alias-git.trace"),
+    ] {
+        let trace_file = trace_dir.path().join(file_name);
+        // Pre-create with permissive 0o644 permissions to verify fchmod hardening.
+        fs::write(&trace_file, "").expect("pre-create trace file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&trace_file, fs::Permissions::from_mode(0o644))
+                .expect("set initial 0o644 mode");
+        }
+
+        let trace_str = trace_file.to_str().expect("utf-8 trace path");
+        let out = run_with_env(
+            &["secretprobe", "--password", "EXTRA_PASS_42", "ok-arg"],
+            &repo,
+            env_var,
+            trace_str,
+        );
+        assert_cli_success(&out, &format!("run shell alias under {env_var}"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&trace_file)
+                .expect("stat trace file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "{env_var} must tighten pre-existing 0o644 trace file to 0o600, got {mode:o}"
+            );
+        }
+
+        let trace_content = fs::read_to_string(&trace_file).expect("read shell alias trace");
+        let stderr_text = String::from_utf8_lossy(&out.stderr);
+        let stdout_text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            trace_content
+                .lines()
+                .any(|line| line.starts_with("trace: run_command:")),
+            "expected run_command trace line under {env_var}, got:\n{trace_content}"
+        );
+        assert!(
+            trace_content.contains("ok-arg"),
+            "expected benign forwarded arg in trace under {env_var}, got:\n{trace_content}"
+        );
+        for secret in [
+            "SECRET_BEARER",
+            "SECRET_TOK",
+            "SECRET_ENV",
+            "URL_PASS",
+            "Q_TOK",
+            "EXTRA_PASS_42",
+        ] {
+            assert!(
+                !trace_content.contains(secret)
+                    && !stderr_text.contains(secret)
+                    && !stdout_text.contains(secret),
+                "{env_var} leaked secret {secret:?}:\ntrace={trace_content}\nstderr={stderr_text}"
+            );
+        }
+    }
+
+    // Also verify inline `-c alias.inlineprobe=!...` never leaks secrets to LIBRA_TRACE=1 stderr.
+    let inline_spec = format!("alias.inlineprobe={alias_body}");
+    let inline_out = run_with_env(
+        &["-c", &inline_spec, "inlineprobe", "--token", "INLINE_EXTRA"],
+        &repo,
+        "LIBRA_TRACE",
+        "1",
+    );
+    assert_cli_success(&inline_out, "run inline -c shell alias under LIBRA_TRACE=1");
+    let inline_stderr = String::from_utf8_lossy(&inline_out.stderr);
+    assert!(
+        inline_stderr
+            .lines()
+            .any(|line| line.starts_with("trace: run_command:")),
+        "expected run_command trace on stderr, got:\n{inline_stderr}"
+    );
+    for secret in [
+        "SECRET_BEARER",
+        "SECRET_TOK",
+        "SECRET_ENV",
+        "URL_PASS",
+        "Q_TOK",
+        "INLINE_EXTRA",
+    ] {
+        assert!(
+            !inline_stderr.contains(secret),
+            "LIBRA_TRACE=1 leaked inline shell alias secret {secret:?}:\n{inline_stderr}"
+        );
+    }
 }

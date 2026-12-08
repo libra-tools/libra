@@ -64,6 +64,7 @@ flowchart TD
 - 2026-06-19（PR-14）：新增 `--onto <newbase> [<upstream>] [<branch>]`。抽出 `newbase_id`（onto 缺省退化为 upstream），`run_rebase_start(upstream, onto)` 把 replay 落点（detach 目标、`state.onto`/`current_head`、start reflog、worktree guard 用 newbase 树）与 replay 区间（仍由 `find_merge_base(HEAD, upstream)` 决定）解耦；`--onto` 给定时跳过 fast-forward / already-up-to-date 短路（显式落点恒重放，空区间不移动分支）。第三 positional `<branch>` 经 `switch::execute_safe` 先切换。新增 `RebaseError::OntoResolve`（映射既有 `CliInvalidTarget`/128）。JSON `onto` 填 newbase id、`upstream` 填 upstream 串；人类 "Rebasing from X onto upstream" 文案沿用既有（区间来源），不破坏既有断言。
 - 2026-07-13（P1-07a，v0.18.62）：新增 `--autostash`、可重复 sandbox `--exec`、`--update-refs` 和 `--fork-point` 及各自负向 toggle。引入 fsynced `RebaseAuxState` sidecar，保证 autostash、exec stop/retry、update-refs rewrite map 可跨冲突与进程重启；最终 refs captured-tip CAS 原子提交，checked-out refs 排除。Codex 高召回审查补强 exec-created commit 后续失败的 HEAD 对齐、skip/start-empty update-ref 映射、finalize 可重试顺序、fork-point 最具体候选、负向 toggle last-wins，以及 staged-only autostash 的 index-parent tree 持久化与双层恢复，避免成功后丢失暂存内容。指定回归为 `compat_noninteractive_history_controls`。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`CSN-04` / `#762`）：在 `rebase`/`--continue` 流程中完整支持 `i18n.commitEncoding` 与 `i18n.logOutputEncoding`（`t3434`）。
 
 ## 当前状态
 

@@ -3,16 +3,11 @@
 use std::io::Write;
 
 use clap::Parser;
-use git_internal::internal::object::commit::Commit;
 use serde::Serialize;
 
 use crate::{
-    command::{
-        commit::{
-            CommitSignatureStatus, extract_unsigned_commit_payload,
-            verify_commit_signature_detailed,
-        },
-        load_object,
+    command::commit::{
+        CommitSignatureStatus, extract_unsigned_commit_payload, verify_commit_signature_detailed,
     },
     utils::{
         error::{CliError, CliResult, StableErrorCode},
@@ -108,7 +103,8 @@ pub async fn execute_safe(args: VerifyCommitArgs, output: &OutputConfig) -> CliR
             }
         };
 
-        let commit = load_object::<Commit>(&commit_id).map_err(|err| {
+        crate::command::ensure_lazy_fetch_port_registered();
+        let commit = libra_core::utils::i18n::load_commit_decoded(&commit_id).map_err(|err| {
             CliError::fatal(format!("failed to load commit {commit_id}: {err}"))
                 .with_stable_code(StableErrorCode::RepoCorrupt)
         })?;

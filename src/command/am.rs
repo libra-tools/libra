@@ -54,7 +54,6 @@ use crate::{
             AmMailParseError, QuotedCrMode, invalid_mail, parse_mail_bytes_for_am_with_options,
             resolve_quoted_cr, validate_author,
         },
-        restore::RestoreArgs,
         save_object, status,
     },
     common_utils::format_commit_msg,
@@ -1220,7 +1219,14 @@ impl UnbornWorkspaceSnapshot {
     }
 }
 
-async fn restore_empty_worktree(output: &OutputConfig) -> CliResult<()> {
+async fn restore_empty_worktree(_output: &OutputConfig) -> CliResult<()> {
+    let index = Index::load(path::index())
+        .map_err(|error| am_state_error(format!("failed to load index for am --abort: {error}")))?;
+    let has_any_entries = !index.tracked_entries(0).is_empty()
+        || (1u8..=3).any(|stage| !index.tracked_entries(stage).is_empty());
+    if !has_any_entries {
+        return Ok(());
+    }
     let empty_tree_id = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
     let empty_tree = Tree::from_bytes(&[], empty_tree_id)
         .map_err(|error| am_state_error(format!("failed to build the empty tree: {error}")))?;
@@ -1237,32 +1243,18 @@ async fn restore_empty_worktree(output: &OutputConfig) -> CliResult<()> {
     save_object(&empty_commit, &empty_commit.id).map_err(|error| {
         am_state_error(format!("failed to save the unborn abort commit: {error}"))
     })?;
-    let mut child = output.child_output_config();
-    child.quiet = true;
-    crate::command::restore::execute_safe(
-        RestoreArgs {
-            pathspec: vec![".".to_string()],
-            source: Some(empty_commit.id.to_string()),
-            worktree: true,
-            staged: true,
-            ours: false,
-            theirs: false,
-            ignore_unmerged: false,
-            merge: false,
-            conflict: None,
-            pathspec_from_file: None,
-            pathspec_file_nul: false,
-            no_progress: false,
-            overlay: false,
-            no_overlay: false,
-        },
-        &child,
+    let empty_preserve = HashSet::new();
+    crate::command::restore::restore_to_commit_with_options_and_progress(
+        empty_commit.id,
+        true,
+        &empty_preserve,
+        crate::command::restore::RestoreProgressMode::Suppress,
     )
     .await
+    .map(|_| ())
     .map_err(|error| {
         am_state_error(format!(
-            "failed to restore the unborn am index/worktree: {}",
-            error.message()
+            "failed to restore the unborn am index/worktree: {error}"
         ))
     })
 }
@@ -1643,7 +1635,7 @@ async fn apply_remaining(
         if mail.patch.is_empty() {
             match state.payload.empty_mode {
                 AmEmptyMode::Stop => {
-                    return Err(am_empty_stop());
+                    return Err(am_empty_stop().await);
                 }
                 AmEmptyMode::Drop => {
                     skipped.push(mail_subject(&mail.message));
@@ -1739,7 +1731,8 @@ async fn apply_remaining(
                         "The following untracked working tree files would be overwritten by merge: {}",
                         colliding.join(", ")
                     ),
-                ));
+                )
+                .await);
             }
         }
         let map_resolver = |oid: &str| -> Result<Option<Vec<u8>>, String> {
@@ -1760,7 +1753,7 @@ async fn apply_remaining(
         ) {
             Ok(prepared) => prepared,
             Err(PatchPreparationError::DoesNotApply(detail)) => {
-                return Err(am_conflict(&mail, detail));
+                return Err(am_conflict(&mail, detail).await);
             }
             Err(PatchPreparationError::Invalid(detail)) => {
                 return Err(
@@ -1815,7 +1808,8 @@ async fn apply_remaining(
                     "three-way merge left conflicts in: {} (resolve the <<<<<<< markers)",
                     conflicted.join(", ")
                 ),
-            ));
+            )
+            .await);
         }
         if test_failpoint_enabled("LIBRA_TEST_AM_FAIL_AFTER_WRITE") {
             return Err(am_state_error(
@@ -2252,7 +2246,7 @@ async fn ensure_manual_empty_resolution_staged() -> CliResult<()> {
         .await
         .map_err(|error| am_state_error(format!("failed to inspect staged changes: {error}")))?;
     if staged.is_empty() {
-        return Err(am_empty_stop());
+        return Err(am_empty_stop().await);
     }
     Ok(())
 }
@@ -3828,25 +3822,49 @@ fn render_output(result: &AmOutput, output: &OutputConfig) -> CliResult<()> {
     Ok(())
 }
 
-fn am_empty_stop() -> CliError {
-    CliError::fatal("Patch is empty.")
+async fn am_advice_enabled(key: &str) -> bool {
+    match crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        key,
+    )
+    .await
+    {
+        Ok(Some(raw)) => crate::internal::config::parse_git_bool(raw.trim()).unwrap_or(true),
+        _ => true,
+    }
+}
+
+async fn am_empty_stop() -> CliError {
+    let err = CliError::fatal("Patch is empty.")
         .with_stable_code(StableErrorCode::ConflictUnresolved)
-        .with_exit_code(128)
-        .with_hint("When you have resolved this problem, run 'libra am --continue'.")
-        .with_hint("If you prefer to skip this patch, run 'libra am --skip' instead.")
-        .with_hint("To record the empty patch as an empty commit, run 'libra am --allow-empty'.")
-        .with_hint("To restore the original branch and stop patching, run 'libra am --abort'.")
+        .with_exit_code(128);
+    if am_advice_enabled("advice.amWorkDir").await {
+        err.with_hint("When you have resolved this problem, run 'libra am --continue'.")
+            .with_hint("If you prefer to skip this patch, run 'libra am --skip' instead.")
+            .with_hint(
+                "To record the empty patch as an empty commit, run 'libra am --allow-empty'.",
+            )
+            .with_hint("To restore the original branch and stop patching, run 'libra am --abort'.")
+    } else {
+        err
+    }
 }
 
 fn am_state_error(message: String) -> CliError {
     CliError::fatal(message).with_stable_code(StableErrorCode::RepoStateInvalid)
 }
 
-fn am_conflict(mail: &MailPatch, detail: String) -> CliError {
-    CliError::fatal(format!("patch failed: {}: {detail}", mail.source))
-        .with_stable_code(StableErrorCode::ConflictUnresolved)
-        .with_hint("resolve the affected files and stage them with 'libra add'")
-        .with_hint("then run 'libra am --continue', '--skip', or '--abort'")
+async fn am_conflict(mail: &MailPatch, detail: String) -> CliError {
+    let err = CliError::fatal(format!("patch failed: {}: {detail}", mail.source))
+        .with_stable_code(StableErrorCode::ConflictUnresolved);
+    if am_advice_enabled("advice.mergeConflict").await
+        && am_advice_enabled("advice.amWorkDir").await
+    {
+        err.with_hint("resolve the affected files and stage them with 'libra add'")
+            .with_hint("then run 'libra am --continue', '--skip', or '--abort'")
+    } else {
+        err
+    }
 }
 
 fn am_resolution_error(message: &str) -> CliError {

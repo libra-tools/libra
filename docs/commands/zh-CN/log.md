@@ -926,3 +926,8 @@ libra log --format=format:
 - **无值装饰配置（`LSD-07`、`LSD-08`）**：无值 `log.decorate` 解析为 `short`（`#950`）；无值 `log.excludeDecoration` 向 stderr 输出 Git 同文 `error: missing value for 'log.excludeDecoration'`，退出 `0` 且保留装饰（`#951`）。
 - **Reflog 遍历与 `GIT_REFLOG_ACTION`（`LSD-27` / `#1040`）**：SQLite 与 Redb 双后端 reflog 写入全面遵守 `GIT_REFLOG_ACTION` 并对齐 Git 的 rebase `%gs` 文本（`TC-3456` 按 Option B / `ADR-I1040-03` 验收通过）。
 - **非提交父对象诊断（`GAW-05` / `#670`）**：遇到非提交父对象时输出与 Git 对齐的 `"not a commit"` 诊断（`TC-3498` / `t6102#8`）。
+
+## Wave AH 补充说明（`LSD-15`、`CSN-04`）
+
+- **替换装饰与 `GIT_REPLACE_REF_BASE`（`LSD-15` / `#960`）**：全局遵循 `GIT_REPLACE_REF_BASE`，并使用 `color.decorate.grafted` 为 `(replaced)` 标记着色（`TC-1735`/`TC-1736`）。
+- **提交编码转码输出（`CSN-04` / `#762`）**：经由 `RawCommit` 安全解析带 `encoding <charset>` 头的提交并按 `i18n.logOutputEncoding`（默认 UTF-8）转码显示。

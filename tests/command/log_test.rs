@@ -15735,3 +15735,121 @@ fn log_issue1040_tc3456_git_compat_main_rename_and_graph_all() {
     ];
     assert_eq!(actual, expected);
 }
+
+/// RBT-01 (#533 / TC-1713): `log --decorate` displays all levels of nested
+/// annotated tags including when inner tags are deleted or kept under
+/// `--decorate=short` / `--decorate=full`.
+#[test]
+fn rbt01_decorate_nested_annotated_tags_tc1713() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "inner", "inner-tag", "HEAD"], p),
+        "create inner-tag",
+    );
+    let inner_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/tags/inner-tag"], p).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "middle", "mid-tag", &inner_oid], p),
+        "create mid-tag -> inner-tag",
+    );
+    let mid_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/tags/mid-tag"], p).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "outer", "outer-tag", &mid_oid], p),
+        "create outer-tag -> mid-tag",
+    );
+
+    // All three levels decorate the peeled commit under both short and full modes.
+    let full = run_log_with_snapshot(p, &["log", "--decorate=full", "-1"]);
+    assert_cli_success(&full, "log --decorate=full -1");
+    let full_first = String::from_utf8_lossy(&full.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    for expected in [
+        "tag: refs/tags/outer-tag",
+        "tag: refs/tags/mid-tag",
+        "tag: refs/tags/inner-tag",
+    ] {
+        assert!(
+            full_first.contains(expected),
+            "expected {expected} in full decorate line: {full_first}"
+        );
+    }
+
+    // Deleting the inner and middle refs leaves outer-tag pointing through the
+    // tag-of-tag-of-tag object chain; outer-tag must still peel & decorate HEAD.
+    assert_cli_success(
+        &run_libra_command(&["tag", "-d", "inner-tag", "mid-tag"], p),
+        "delete inner-tag and mid-tag refs",
+    );
+    let after_del = run_log_with_snapshot(p, &["log", "-1", "--format=%D"]);
+    assert_cli_success(&after_del, "log --format=%D after deleting inner refs");
+    let dec = String::from_utf8_lossy(&after_del.stdout);
+    assert!(
+        dec.contains("tag: outer-tag") && !dec.contains("mid-tag") && !dec.contains("inner-tag"),
+        "expected only outer-tag to decorate after inner refs deleted: {dec:?}"
+    );
+}
+
+/// LSD-15 (#960 / TC-1735, TC-1736): `log --decorate --color=always` uses
+/// `color.decorate.grafted` for the `replaced` marker under both default
+/// `refs/replace` and custom `GIT_REPLACE_REF_BASE`.
+#[test]
+fn lsd15_log_replace_ref_base_and_grafted_color_tc1735_tc1736() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    std::fs::write(p.join("f.txt"), "v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "commit second",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD~1"], p).stdout)
+        .trim()
+        .to_string();
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["config", "color.decorate.grafted", "blue"], p),
+        "set color.decorate.grafted=blue",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["replace", "--graft", &c2, &c1],
+            p,
+            &[("GIT_REPLACE_REF_BASE", "refs/replace2/")],
+        ),
+        "replace --graft under refs/replace2/",
+    );
+
+    let with_env = run_libra_command_with_env(
+        &["log", "--decorate=short", "--color=always", "-1"],
+        p,
+        &[("GIT_REPLACE_REF_BASE", "refs/replace2/")],
+    );
+    assert_cli_success(&with_env, "log --decorate --color=always under replace2");
+    let with_env_out = String::from_utf8_lossy(&with_env.stdout);
+    assert!(
+        with_env_out.contains("\x1b[34mreplaced\x1b[m"),
+        "expected blue-colored `replaced` marker under GIT_REPLACE_REF_BASE=refs/replace2/: {with_env_out:?}"
+    );
+
+    let without_env = run_libra_command(&["log", "--decorate=short", "-1"], p);
+    assert_cli_success(&without_env, "log --decorate without GIT_REPLACE_REF_BASE");
+    assert!(
+        !String::from_utf8_lossy(&without_env.stdout).contains("replaced"),
+        "default log must not show replaced for refs/replace2/ entry"
+    );
+}

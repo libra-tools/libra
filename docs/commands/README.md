@@ -25,18 +25,19 @@ Every Libra command accepts the following global flags:
 | `--machine` | | Strict machine mode (implies `--json=ndjson --no-pager --color=never --quiet`) |
 | `-C <path>` | | Change to `<path>` before running the command; repeatable in order and usable after other global flags. Empty path is a no-op. |
 | `-c <key>[=<value>]` | | Override a configuration key for this invocation only (pre-subcommand root flag only — distinct from local `-c` on `diff`/`grep`/`shortlog`/`ls-files`/`commit`/`branch`; repeatable, last wins; valueless `-c <key>` creates an implicit-null entry like Git; protected keys fail closed with `LBR-CLI-002` and value-free diagnostics). |
-| `--bare` | | Treat the current directory as a bare repository for this invocation (does not write `core.bare`); with `init`, same as `init --bare`. |
+| `--bare` | | Treat the current directory as a bare repository for this invocation without persisting `core.bare`; with `init`, same as `init --bare`; refuses worktree-requiring commands pre-mutation unless overridden by `--work-tree`/`GIT_WORK_TREE` (bare-capable exceptions: rev-vs-rev `diff`, rev `grep`, `reset --soft`, `apply`, `diff-index`). |
 | `--git-dir=<path>` / `--git-dir <path>` | | Use `<path>` as the repository storage directory. |
-| `--work-tree=<path>` / `--work-tree <path>` | | Use `<path>` as the work tree. |
+| `--work-tree=<path>` / `--work-tree <path>` | | Use `<path>` as the work tree (overrides both `core.bare=true` and global `--bare` per Git `setup.c` precedence). |
 | `--attr-source=<tree-ish>` | | Read `.gitattributes` / `.libra_attributes` from `<tree-ish>` (with bounded tag peeling) instead of the working tree; overrides `GIT_ATTR_SOURCE`. |
 | `--no-lazy-fetch` | | Disable on-demand promisor lazy fetching of missing objects for this invocation; paired with `GIT_NO_LAZY_FETCH`. |
 | `--no-replace-objects` | | Bypass `refs/replace/*` object substitution for this invocation; paired with `GIT_NO_REPLACE_OBJECTS` and `GIT_REPLACE_REF_BASE`. |
 | `GIT_DIR` | env | Repository storage directory; overridden by `--git-dir`. |
-| `GIT_WORK_TREE` | env | Work tree root; overridden by `--work-tree`. |
+| `GIT_WORK_TREE` | env | Non-empty work tree root; overridden by `--work-tree`, and overrides both `core.bare=true` and global `--bare`. |
 | `GIT_ATTR_SOURCE` | env | Default tree-ish attribute source; overridden by `--attr-source`. |
 | `GIT_NO_LAZY_FETCH` | env | Disable promisor lazy fetching when set to a truthy value (`1`/`true`/`yes`/`on`). |
 | `GIT_REFLOG_ACTION` | env | Override the reflog action prefix recorded by reflog-writing commands (e.g. `rebase`). |
-| `alias.<name>` | config | Expand an unknown subcommand from local/global config using POSIX-style quoting; `!` shell aliases are rejected. |
+| `LIBRA_TRACE` / `GIT_TRACE` | env | Enable Git-compatible `trace: built-in:` (with shell-quoted args & secret/URL redaction), `trace: run_command:`/`trace: exec:`, child env inheritance, and `0o600` `O_NOFOLLOW` file sinks (`LIBRA_TRACE` takes precedence over `GIT_TRACE`). |
+| `alias.<name>` | config | Expand an unknown subcommand from `-c`/local/global/system config (with read-only Git-layout `[alias]` fallback) using POSIX-style quoting; `!`-prefixed shell aliases execute via the platform shell at repo toplevel with `GIT_PREFIX` and exit-code propagation. |
 | `--no-pager` | | Disable pager (`less`) |
 | `--color` | | When to use colors (`auto`, `never`, `always`) |
 | `--no-color` | | Disable colors; equivalent to `--color=never` |
@@ -199,7 +200,6 @@ Every Libra command accepts the following global flags:
 | Git command | Libra status | Safe workflow | Doc |
 |-------------|--------------|---------------|-----|
 | `git send-email` | No `libra send-email`; Libra performs no SMTP delivery | Generate with `libra format-patch`, then validate/send with stock Git or another mailer | [send-email.md](send-email.md) |
-| `git sparse-checkout` | Refused outside `Commands` under D10 (`LBR-UNSUPPORTED-001`, exit 128 / fine 8, zero writes) | See D10 policy guide (`sparse-view` read-only filter / `update-index --skip-worktree`) | [sparse-checkout.md](sparse-checkout.md) |
 
 ### Additional registered commands
 
@@ -209,6 +209,7 @@ These entries complete the current CLI index. `media` requires a build with the 
 |---|---|---|---|
 | `libra alternates` | public | Manage alternate object stores | [alternates.md](alternates.md) |
 | `libra archive` | public | Create an archive from a tree | [archive.md](archive.md) |
+| `libra commit-graph` | public | Write and verify Git `CGPH` v1 commit-graph files and split chains | [commit-graph.md](commit-graph.md) |
 | `libra deps` | public | Manage the file dependency graph | [deps.md](deps.md) |
 | `libra file` | public | Inspect object-level operations and payload erasure | [file.md](file.md) |
 | `libra for-each-ref` | public | Format and filter references | [for-each-ref.md](for-each-ref.md) |
@@ -228,6 +229,7 @@ These entries complete the current CLI index. `media` requires a build with the 
 | `libra multi-pack-index` | hidden plumbing | Write a multi-pack index (`objects/pack/multi-pack-index`) | [multi-pack-index.md](multi-pack-index.md) |
 | `libra repack` | public | Combine repository objects into a pack | [repack.md](repack.md) |
 | `libra review` | public | Run read-only external-agent code reviews | [review.md](review.md) |
+| `libra sparse-checkout` | public | Reduce the working tree to a subset of tracked files (cone/non-cone) | [sparse-checkout.md](sparse-checkout.md) |
 | `libra sparse-view` | public | Manage read-only sparse view filters | [sparse-view.md](sparse-view.md) |
 | `libra submodule` | public | Initialize, update, and inspect nested submodule repositories | [submodule.md](submodule.md) |
 | `libra ui` | public command; the desktop window is always built | Open the desktop window | [ui.md](ui.md) |

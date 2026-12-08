@@ -48,6 +48,7 @@
 - 2026-06-30（GGT-06 part 2）：初版 `refs/heads/*` 单事务 CAS 与 `ReflogAction::UpdateRef`。
 - 2026-11-01（issues/479 UR-01）：`--stdin [-z]` 字段分隔协议、事务状态机与 `--no-deref`。
 - 2026-12-03（issues/541 URC-01 / URM-01..10 / URT-01..02 / URH-01..02 / URD-01）：扩展至 `HEAD`、`refs/remotes/*`（普通分支 + direct Detached remote HEAD）、`refs/tags/*`（含 tag-aware 流式有界校验）与 `--create-reflog` 兼容 no-op，双后端（SQLite + Redb）及 pinned `WorktreeScope` 全路径对齐。
+- 2026-12-08 Wave AH（`LSD-15` / `#960`）：支持操作 `refs/replace*/*` 自定义替换引用命名空间。
 
 ## 维护要求
 

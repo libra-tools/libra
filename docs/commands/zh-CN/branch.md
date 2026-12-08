@@ -318,3 +318,8 @@ Git 将分支引用存储为 `.git/refs/heads/` 下的单独文件。这在规�
 
 - **Bisect 使用中删除守卫（`GIC-07` / `#686`）**：当目标分支正处于活动 bisect 会话时，`libra branch -d`/`-D` 在 SQLite 与 Redb 双后端均 fail-closed 拒绝删除（`TC-0233` / `t3200#95`），正式收口 `DEFER-BR-02`。
 - **Reflog 动作对齐（`LSD-27` / `#1040`）**：分支 reflog 写入尊重 `GIT_REFLOG_ACTION`，且 `TC-3456` 按 Option B（`ADR-I1040-03`）验收通过。
+
+## Wave AH 补充说明（`CSR2-02`、`GIC-02`）
+
+- **未出生 HEAD 的 `branch -d` 上游与合并检查（`CSR2-02` / `#671`）**：对齐未出生/orphan `HEAD`（含执行 `libra commit-graph write --reachable` 之后）下的 `branch -d` 合并校验与诊断（`t3200#41..#43`）。
+- **`core.logAllRefUpdates` 与 `--create-reflog`（`GIC-02` / `#557`）**：支持经由 `-c` 级联传入的 `core.logAllRefUpdates` 与 `--create-reflog` reflog 控制（`TC-0216`）。

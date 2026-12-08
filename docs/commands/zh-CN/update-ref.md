@@ -137,3 +137,7 @@ Wave AC（`RBT-02`）已全量关闭 #479 `DEFER-04` 与 `DEFER-UR-01..07`：全
 ## Wave AG 补充说明（`CFP-19`）
 
 - 跨 SQLite 与 pure-Redb 在 `generic_reference` 中持久化任意 `refs/*` 自定义命名空间（如 `refs/pull/42/head`、`refs/bundles/*`），支持本地 fetch 广告与 `--prune` 清理（`TC-1382`、`TC-1384`）。
+
+## Wave AH 补充说明（`LSD-15`）
+
+- **自定义 replace 引用命名空间（`#960`）**：支持创建、更新和删除 `refs/replace/*` 及自定义 `GIT_REPLACE_REF_BASE` / `refs/replace*/*` 下的松散替换引用（含与 `for-each-ref 'refs/replace*/**'` 配合的 `--stdin` 批量删除）。

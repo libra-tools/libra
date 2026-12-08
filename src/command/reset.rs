@@ -1510,12 +1510,14 @@ async fn is_bare_repository() -> Result<bool, ResetError> {
         ));
     }
 
-    match get_request_scoped_config("core.bare").await {
-        Ok(Some(value)) => crate::internal::config::parse_git_bool(&value)
-            .ok_or(ResetError::InvalidCoreBare(value)),
-        Ok(None) => Ok(false),
-        Err(error) => Err(ResetError::CoreBareRead(error)),
-    }
+    util::is_effective_bare_repository()
+        .await
+        .map_err(|err| match err {
+            util::BareClassificationError::InvalidCoreBare(value) => {
+                ResetError::InvalidCoreBare(value)
+            }
+            util::BareClassificationError::ReadFailed(error) => ResetError::CoreBareRead(error),
+        })
 }
 
 async fn reject_bare_repository_for_mode(mode: ResetMode) -> Result<(), ResetError> {
@@ -6660,15 +6662,26 @@ async fn apply_reset_side_effects(
             } else {
                 None
             };
-            reset_index_to_commit_and_refresh_typed(
+            let sparse_rules = crate::internal::sparse_checkout::load_active_rules()
+                .await
+                .map_err(|e| ResetError::WorktreeRead(e.to_string()))?;
+            reset_index_to_commit_and_refresh_typed_with_sparse(
                 target_commit_id,
                 file_mode,
                 intent_to_add,
                 index_written,
+                sparse_rules.as_ref(),
             )?;
         }
         ResetMode::Hard => {
-            reset_index_to_commit_typed(target_commit_id, index_written)?;
+            let sparse_rules = crate::internal::sparse_checkout::load_active_rules()
+                .await
+                .map_err(|e| ResetError::WorktreeRead(e.to_string()))?;
+            reset_index_to_commit_typed_with_sparse(
+                target_commit_id,
+                index_written,
+                sparse_rules.as_ref(),
+            )?;
             let worktree_stats = reset_working_directory_to_commit(
                 target_commit_id,
                 previously_tracked_paths,
@@ -8796,14 +8809,50 @@ async fn reset_working_directory_to_commit(
     // would look "removed" and the loop below would try to `remove_file` the
     // submodule DIRECTORY (ADR-MG-01: submodule working trees are not Libra's
     // to delete).
+    let sparse_rules = crate::internal::sparse_checkout::load_active_rules()
+        .await
+        .map_err(|e| ResetError::WorktreeRead(e.to_string()))?;
+
     let target_files = tree.get_plain_items_with_mode()?;
     let target_files_set: HashSet<_> = target_files
         .iter()
+        .filter(|(path, _, _)| {
+            sparse_rules
+                .as_ref()
+                .is_none_or(|rules| rules.matches_path(&util::path_to_string(path)))
+        })
         .map(|(path, _, _)| path.clone())
         .collect();
     let mut files_restored = 0;
 
-    // Remove tracked files that should not exist in the target tree.
+    // Batch-prefetch any missing blobs for in-cone target files in partial clones.
+    if let Ok(storage) = util::try_objects_storage() {
+        let mut missing = std::collections::BTreeSet::new();
+        for (path, hash, mode) in &target_files {
+            if matches!(mode, TreeItemMode::Commit) {
+                continue;
+            }
+            if !target_files_set.contains(path) {
+                continue;
+            }
+            if storage.get_object_type(hash).is_err() {
+                missing.insert(*hash);
+            }
+        }
+        if !missing.is_empty() {
+            let missing_vec: Vec<ObjectHash> = missing.into_iter().collect();
+            crate::command::fetch::lazy_fetch_objects(&missing_vec)
+                .await
+                .map_err(|e| {
+                    ResetError::WorktreeRestore(format!(
+                        "failed to lazy-fetch {} missing blob(s) during reset: {e}",
+                        missing_vec.len()
+                    ))
+                })?;
+        }
+    }
+
+    // Remove tracked files that should not exist in the target tree (or moved out of sparse cone).
     for file_path in previously_tracked_paths {
         if !target_files_set.contains(file_path) {
             if blocking_worktree_ancestor_rel(&workdir, file_path)?.is_some() {
@@ -8844,8 +8893,13 @@ async fn reset_working_directory_to_commit(
         hard_snapshot.map(|snapshot| &mut snapshot.removed_empty_dirs),
     )?;
 
-    // Restore files from target tree
-    files_restored += restore_working_directory_from_tree_counted_typed(&tree, &workdir, "")?;
+    // Restore files from target tree (only in-cone files when sparse-checkout is active).
+    files_restored += restore_working_directory_from_tree_counted_typed_with_sparse(
+        &tree,
+        &workdir,
+        "",
+        sparse_rules.as_ref(),
+    )?;
 
     Ok(ResetStats {
         files_restored,
@@ -8861,6 +8915,16 @@ pub(crate) fn rebuild_index_from_tree(
     prefix: &str,
 ) -> Result<(), String> {
     rebuild_index_from_tree_typed(tree, index, prefix).map_err(|e| e.to_string())
+}
+
+pub(crate) fn rebuild_index_from_tree_with_sparse(
+    tree: &Tree,
+    index: &mut Index,
+    prefix: &str,
+    sparse_rules: Option<&crate::internal::sparse_checkout::SparseCheckoutRules>,
+) -> Result<(), String> {
+    rebuild_index_from_tree_typed_with_sparse(tree, index, prefix, sparse_rules)
+        .map_err(|e| e.to_string())
 }
 
 fn maybe_inject_stat_refresh_failure() -> Result<(), ResetError> {
@@ -9092,11 +9156,12 @@ fn load_existing_index_or_empty(index_file: &Path) -> Result<Index, ResetError> 
         .map_err(map_safe_index_load_error)
 }
 
-fn reset_index_to_commit_and_refresh_typed(
+fn reset_index_to_commit_and_refresh_typed_with_sparse(
     commit_id: &ObjectHash,
     refresh_file_mode: Option<bool>,
     intent_to_add: bool,
     index_written: &mut bool,
+    sparse_rules: Option<&crate::internal::sparse_checkout::SparseCheckoutRules>,
 ) -> Result<(), ResetError> {
     let commit: Commit = load_object(commit_id)
         .map_err(|e| object_load_error("commit", commit_id.to_string(), e.to_string()))?;
@@ -9109,9 +9174,14 @@ fn reset_index_to_commit_and_refresh_typed(
     let index_file_mtime = index_file_mtime_nofollow(&index_file);
     let mut index = Index::new();
 
-    rebuild_index_from_tree_typed(&tree, &mut index, "")?;
-    crate::utils::index_ext::preserve_skip_worktree_from(&previous, &mut index);
+    rebuild_index_from_tree_typed_with_sparse(&tree, &mut index, "", sparse_rules)?;
+    if sparse_rules.is_none() {
+        crate::utils::index_ext::preserve_skip_worktree_from(&previous, &mut index);
+    }
     preserve_unreplaced_entries_from(&previous, &mut index);
+    if let Some(rules) = sparse_rules {
+        apply_sparse_bits_to_index(&mut index, rules);
+    }
     if intent_to_add {
         preserve_removed_entries_as_intent_to_add(&previous, &mut index);
     }
@@ -9133,6 +9203,14 @@ fn reset_index_to_commit_typed(
     commit_id: &ObjectHash,
     index_written: &mut bool,
 ) -> Result<(), ResetError> {
+    reset_index_to_commit_typed_with_sparse(commit_id, index_written, None)
+}
+
+fn reset_index_to_commit_typed_with_sparse(
+    commit_id: &ObjectHash,
+    index_written: &mut bool,
+    sparse_rules: Option<&crate::internal::sparse_checkout::SparseCheckoutRules>,
+) -> Result<(), ResetError> {
     let commit: Commit = load_object(commit_id)
         .map_err(|e| object_load_error("commit", commit_id.to_string(), e.to_string()))?;
 
@@ -9143,20 +9221,48 @@ fn reset_index_to_commit_typed(
     let previous = load_existing_index_or_empty(&index_file)?;
     let mut index = Index::new();
 
-    rebuild_index_from_tree_typed(&tree, &mut index, "")?;
-    // Git's `unpack_trees(reset)` preserves skip-worktree across the rebuild
-    // (intent-to-add is not preserved: the path now has tree content).
-    crate::utils::index_ext::preserve_skip_worktree_from(&previous, &mut index);
+    rebuild_index_from_tree_typed_with_sparse(&tree, &mut index, "", sparse_rules)?;
+    if let Some(rules) = sparse_rules {
+        apply_sparse_bits_to_index(&mut index, rules);
+    } else {
+        // Git's `unpack_trees(reset)` preserves skip-worktree across the rebuild
+        // (intent-to-add is not preserved: the path now has tree content).
+        crate::utils::index_ext::preserve_skip_worktree_from(&previous, &mut index);
+    }
 
     publish_index_tracking_replace(&index, &index_file, index_written)?;
 
     Ok(())
 }
 
+fn apply_sparse_bits_to_index(
+    index: &mut Index,
+    rules: &crate::internal::sparse_checkout::SparseCheckoutRules,
+) {
+    let names: Vec<String> = index
+        .tracked_entries(0)
+        .into_iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    for name in names {
+        let out_of_cone = !rules.matches_path(&name);
+        crate::utils::index_ext::set_skip_worktree(index, &name, out_of_cone);
+    }
+}
+
 fn rebuild_index_from_tree_typed(
     tree: &Tree,
     index: &mut Index,
     prefix: &str,
+) -> Result<(), ResetError> {
+    rebuild_index_from_tree_typed_with_sparse(tree, index, prefix, None)
+}
+
+fn rebuild_index_from_tree_typed_with_sparse(
+    tree: &Tree,
+    index: &mut Index,
+    prefix: &str,
+    sparse_rules: Option<&crate::internal::sparse_checkout::SparseCheckoutRules>,
 ) -> Result<(), ResetError> {
     for item in &tree.tree_items {
         let full_path = if prefix.is_empty() {
@@ -9169,28 +9275,45 @@ fn rebuild_index_from_tree_typed(
             TreeItemMode::Tree => {
                 let subtree: Tree = load_object(&item.id)
                     .map_err(|e| object_load_error("tree", item.id.to_string(), e.to_string()))?;
-                rebuild_index_from_tree_typed(&subtree, index, &full_path)?;
+                rebuild_index_from_tree_typed_with_sparse(
+                    &subtree,
+                    index,
+                    &full_path,
+                    sparse_rules,
+                )?;
             }
-            // A `160000` gitlink records a SUBMODULE's commit id, which is not
-            // an object of THIS repository — `Blob::load` would have panicked
-            // trying to size it. Record the pointer verbatim (size 0) so the
-            // rebuilt index keeps the submodule the tree declares, matching what
-            // `ls-files`/`status` already expect of a gitlink index entry.
             TreeItemMode::Commit => {
                 let mut entry = IndexEntry::new_from_blob(full_path, item.id, 0);
                 entry.mode = tree_item_mode_to_index_mode(item.mode)?;
                 index.add(entry);
             }
             _ => {
-                // Add file to index - but don't modify working directory files
-                // Use the blob hash from the tree, not from working directory
-                // Get blob size for IndexEntry
-                let blob = git_internal::internal::object::blob::Blob::load(&item.id)?;
+                let out_of_cone = sparse_rules.is_some_and(|rules| !rules.matches_path(&full_path));
+                let size = if out_of_cone {
+                    util::objects_storage()
+                        .ok()
+                        .and_then(|s| s.decoded_object_sizes(&[item.id]).ok())
+                        .and_then(|v| v.into_iter().next().flatten())
+                        .and_then(|sz| u32::try_from(sz).ok())
+                        .unwrap_or(0)
+                } else if let Some(sz) = util::objects_storage()
+                    .ok()
+                    .and_then(|s| s.decoded_object_sizes(&[item.id]).ok())
+                    .and_then(|v| v.into_iter().next().flatten())
+                    .and_then(|sz| u32::try_from(sz).ok())
+                {
+                    sz
+                } else {
+                    let blob = git_internal::internal::object::blob::Blob::load(&item.id)?;
+                    blob.data.len() as u32
+                };
 
-                // Create IndexEntry with the tree's blob hash
-                let mut entry =
-                    IndexEntry::new_from_blob(full_path, item.id, blob.data.len() as u32);
+                let mut entry = IndexEntry::new_from_blob(full_path, item.id, size);
                 entry.mode = tree_item_mode_to_index_mode(item.mode)?;
+                if out_of_cone {
+                    entry.flags.skip_worktree = true;
+                    entry.flags.extended = true;
+                }
                 index.add(entry);
             }
         }
@@ -9227,6 +9350,15 @@ fn restore_working_directory_from_tree_counted_typed(
     workdir: &Path,
     prefix: &str,
 ) -> Result<usize, ResetError> {
+    restore_working_directory_from_tree_counted_typed_with_sparse(tree, workdir, prefix, None)
+}
+
+fn restore_working_directory_from_tree_counted_typed_with_sparse(
+    tree: &Tree,
+    workdir: &Path,
+    prefix: &str,
+    sparse_rules: Option<&crate::internal::sparse_checkout::SparseCheckoutRules>,
+) -> Result<usize, ResetError> {
     let mut files_restored = 0;
     for item in &tree.tree_items {
         let full_path = if prefix.is_empty() {
@@ -9239,39 +9371,40 @@ fn restore_working_directory_from_tree_counted_typed(
 
         match item.mode {
             TreeItemMode::Tree => {
-                if let Ok(meta) = fs::symlink_metadata(&file_path)
-                    && (meta.file_type().is_symlink() || !meta.is_dir())
-                {
-                    fs::remove_file(&file_path).map_err(|e| {
+                let subtree: Tree = load_object(&item.id)
+                    .map_err(|e| object_load_error("tree", item.id.to_string(), e.to_string()))?;
+                if sparse_rules.is_none() {
+                    if let Ok(meta) = fs::symlink_metadata(&file_path)
+                        && (meta.file_type().is_symlink() || !meta.is_dir())
+                    {
+                        fs::remove_file(&file_path).map_err(|e| {
+                            ResetError::WorktreeRestore(format!(
+                                "failed to replace non-directory {} with directory: {}",
+                                file_path.display(),
+                                e
+                            ))
+                        })?;
+                    }
+                    fs::create_dir_all(&file_path).map_err(|e| {
                         ResetError::WorktreeRestore(format!(
-                            "failed to replace non-directory {} with directory: {}",
+                            "failed to create directory {}: {}",
                             file_path.display(),
                             e
                         ))
                     })?;
                 }
-                // Create directory
-                fs::create_dir_all(&file_path).map_err(|e| {
-                    ResetError::WorktreeRestore(format!(
-                        "failed to create directory {}: {}",
-                        file_path.display(),
-                        e
-                    ))
-                })?;
-
-                let subtree: Tree = load_object(&item.id)
-                    .map_err(|e| object_load_error("tree", item.id.to_string(), e.to_string()))?;
-                files_restored += restore_working_directory_from_tree_counted_typed(
-                    &subtree, workdir, &full_path,
+                files_restored += restore_working_directory_from_tree_counted_typed_with_sparse(
+                    &subtree,
+                    workdir,
+                    &full_path,
+                    sparse_rules,
                 )?;
             }
-            // A `160000` gitlink points at a SUBMODULE's commit, which is not
-            // an object of this repository and has no working-tree file of its
-            // own: Libra never materializes submodule working trees (see
-            // `TreeExt::get_plain_items`). Restoring one is a no-op rather than
-            // a failed blob load.
             TreeItemMode::Commit => {}
             _ => {
+                if sparse_rules.is_some_and(|rules| !rules.matches_path(&full_path)) {
+                    continue;
+                }
                 let blob = load_object::<git_internal::internal::object::blob::Blob>(&item.id)
                     .map_err(|e| object_load_error("blob", item.id.to_string(), e.to_string()))?;
 
@@ -9909,7 +10042,8 @@ fn map_commit_base_error(error: util::CommitBaseError) -> ResetError {
 
 /// Get the first line of a commit's message for display purposes.
 fn get_commit_summary(commit_id: &ObjectHash) -> Result<String, ResetError> {
-    let commit: Commit = load_object(commit_id)
+    crate::command::ensure_lazy_fetch_port_registered();
+    let commit: Commit = libra_core::utils::i18n::load_commit_decoded(commit_id)
         .map_err(|e| object_load_error("commit", commit_id.to_string(), e.to_string()))?;
 
     let first_line = parse_commit_msg(&commit.message)

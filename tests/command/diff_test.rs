@@ -5537,15 +5537,77 @@ void keep_me(void)
         );
     }
 
-    // AC4: default (neither flag) matches Git `--no-indent-heuristic`
+    // AC4: default (neither flag) matches Git default (`diff.indentHeuristic = true`)
     {
         let l_out = run_libra_command(&["diff", &l_old, &l_new, "--", "spaces.txt"], lp);
         assert_cli_success(&l_out, "AC4 default");
         assert!(l_out.stderr.is_empty(), "AC4 stderr must be empty");
         assert_eq!(
             String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_indent.stdout),
+            "AC4 default diff must match Git default (diff.indentHeuristic = true)"
+        );
+    }
+
+    // GIC-02 (TC-1270/TC-1271): `-c diff.indentHeuristic=false|true` and CLI override
+    {
+        let l_false = run_libra_command(
+            &[
+                "-c",
+                "diff.indentHeuristic=false",
+                "diff",
+                &l_old,
+                &l_new,
+                "--",
+                "spaces.txt",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_false, "GIC-02 -c diff.indentHeuristic=false");
+        assert_eq!(
+            String::from_utf8_lossy(&l_false.stdout),
             String::from_utf8_lossy(&g_no_indent.stdout),
-            "AC4 default diff must match Git --no-indent-heuristic"
+            "-c diff.indentHeuristic=false must match --no-indent-heuristic"
+        );
+
+        let l_cli_override = run_libra_command(
+            &[
+                "-c",
+                "diff.indentHeuristic=false",
+                "diff",
+                "--indent-heuristic",
+                &l_old,
+                &l_new,
+                "--",
+                "spaces.txt",
+            ],
+            lp,
+        );
+        assert_cli_success(
+            &l_cli_override,
+            "GIC-02 --indent-heuristic overrides config false",
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&l_cli_override.stdout),
+            String::from_utf8_lossy(&g_indent.stdout),
+            "CLI --indent-heuristic must override -c diff.indentHeuristic=false"
+        );
+
+        let l_bad = run_libra_command(
+            &[
+                "-c",
+                "diff.indentHeuristic=notabool",
+                "diff",
+                &l_old,
+                &l_new,
+                "--",
+                "spaces.txt",
+            ],
+            lp,
+        );
+        assert!(
+            !l_bad.status.success(),
+            "invalid diff.indentHeuristic must fail closed"
         );
     }
 
@@ -16328,5 +16390,50 @@ fn gic09_git_attr_source_diff_funcname_word_regex_and_bare_repo() {
     assert!(
         bare_str.contains("CUSTOM_HDR foo()") && bare_str.contains("foo.[-bar-]{+baz+}"),
         "bare repo diff with GIT_ATTR_SOURCE must resolve attributes from tree: {bare_str}"
+    );
+}
+
+#[test]
+fn gic02_tc1164_core_quotepath_diff_cached_stat_and_patch() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let non_ascii = "caf\u{00e9}.txt";
+    fs::write(p.join(non_ascii), "hello\n").expect("write non-ascii file");
+    assert_cli_success(
+        &run_libra_command(&["add", non_ascii], p),
+        "stage non-ascii",
+    );
+
+    // Default `core.quotePath=true` escapes UTF-8 bytes in `--cached --stat` and patch headers.
+    let quoted_stat = run_libra_command(&["diff", "--cached", "--stat"], p);
+    assert_cli_success(&quoted_stat, "diff --cached --stat default quotePath");
+    let quoted_stat_str = String::from_utf8_lossy(&quoted_stat.stdout);
+    assert!(
+        quoted_stat_str.contains("\"caf\\303\\251.txt\""),
+        "default core.quotePath=true must quote non-ASCII path in --stat:\n{quoted_stat_str}"
+    );
+
+    // `-c core.quotepath=false` renders the raw UTF-8 filename unquoted (TC-1164).
+    let unquoted_stat = run_libra_command(
+        &["-c", "core.quotepath=false", "diff", "--cached", "--stat"],
+        p,
+    );
+    assert_cli_success(
+        &unquoted_stat,
+        "diff --cached --stat with core.quotepath=false",
+    );
+    let unquoted_stat_str = String::from_utf8_lossy(&unquoted_stat.stdout);
+    assert!(
+        unquoted_stat_str.contains(non_ascii) && !unquoted_stat_str.contains("\\303\\251"),
+        "-c core.quotepath=false must keep non-ASCII path unquoted:\n{unquoted_stat_str}"
+    );
+
+    let unquoted_patch = run_libra_command(&["-c", "core.quotepath=false", "diff", "--cached"], p);
+    assert_cli_success(&unquoted_patch, "diff --cached with core.quotepath=false");
+    let unquoted_patch_str = String::from_utf8_lossy(&unquoted_patch.stdout);
+    assert!(
+        unquoted_patch_str.contains(&format!("+++ b/{non_ascii}"))
+            && !unquoted_patch_str.contains("\\303\\251"),
+        "-c core.quotepath=false must keep patch headers unquoted:\n{unquoted_patch_str}"
     );
 }

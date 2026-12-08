@@ -802,3 +802,204 @@ fn csn03_signed_commit_replace_and_verify_commit() {
         "unsigned original commit must fail verify-commit under GIT_NO_REPLACE_OBJECTS=1"
     );
 }
+
+/// LSD-15 (#960 / TC-1735, TC-1736): `GIT_REPLACE_REF_BASE` isolates replace
+/// refs across `replace`, `log`, `cat-file`, and `rev-parse`, and `log
+/// --decorate --color=always` colors `replaced` using `color.decorate.grafted`.
+#[test]
+fn replace_env_ref_base_and_log_decoration_tc1735_tc1736() {
+    let repo = two_commit_repo();
+    let root = repo.path();
+
+    // Add a third commit so grafting c3 -> c1 skips c2.
+    fs::write(root.join("tracked.txt"), "third\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], root),
+        "stage third",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "third", "--no-verify"], root),
+        "third commit",
+    );
+
+    let c1 = stdout(&run_libra_command(&["rev-parse", "HEAD~2"], root))
+        .trim()
+        .to_string();
+    let c3 = stdout(&run_libra_command(&["rev-parse", "HEAD"], root))
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["config", "color.decorate.grafted", "black"], root),
+        "set color.decorate.grafted=black",
+    );
+
+    // TC-1735: default refs/replace namespace + color.decorate.grafted colors `replaced`.
+    assert_cli_success(
+        &run_libra_command(&["replace", "--graft", &c3, &c1], root),
+        "replace --graft in default namespace",
+    );
+    let log_default_color =
+        run_libra_command(&["log", "--decorate=short", "--color=always", "-1"], root);
+    assert_cli_success(&log_default_color, "log --decorate --color=always default");
+    let default_color_out = stdout(&log_default_color);
+    assert!(
+        default_color_out.contains("\x1b[30mreplaced\x1b[m"),
+        "expected black-colored `replaced` marker from color.decorate.grafted:\n{default_color_out:?}"
+    );
+    let subjects_default = stdout(&run_libra_command(&["log", "--format=%s"], root));
+    assert_eq!(
+        subjects_default.lines().collect::<Vec<_>>(),
+        vec!["third", "base"],
+        "default graft must skip second commit"
+    );
+    assert_eq!(
+        stdout(&run_libra_command(&["rev-parse", &format!("{c3}^")], root)).trim(),
+        c1,
+        "rev-parse must honor default replace graft"
+    );
+    let cat_default = stdout(&run_libra_command(&["cat-file", "-p", &c3], root));
+    assert!(
+        cat_default.contains(&format!("parent {c1}\n")),
+        "cat-file -p must reflect default graft:\n{cat_default}"
+    );
+
+    // TC-1736: GIT_REPLACE_REF_BASE=refs/replace2/ isolates from default refs/replace.
+    let env_r2 = &[("GIT_REPLACE_REF_BASE", "refs/replace2/")];
+    let list_r2_empty = run_libra_command_with_env(&["replace", "-l"], root, env_r2);
+    assert_cli_success(
+        &list_r2_empty,
+        "replace -l under refs/replace2/ before write",
+    );
+    assert!(
+        stdout(&list_r2_empty).trim().is_empty(),
+        "refs/replace2/ must not list default refs/replace entries: {}",
+        stdout(&list_r2_empty)
+    );
+    let subjects_r2_before = stdout(&run_libra_command_with_env(
+        &["log", "--format=%s"],
+        root,
+        env_r2,
+    ));
+    assert_eq!(
+        subjects_r2_before.lines().collect::<Vec<_>>(),
+        vec!["third", "second", "base"],
+        "under empty refs/replace2/, default graft must not apply"
+    );
+    let log_r2_before_dec = stdout(&run_libra_command_with_env(
+        &["log", "--decorate=short", "-1"],
+        root,
+        env_r2,
+    ));
+    assert!(
+        !log_r2_before_dec.contains("replaced"),
+        "under empty refs/replace2/, HEAD must not be decorated as replaced:\n{log_r2_before_dec}"
+    );
+
+    // Delete the default replacement so only refs/replace2/ holds a graft.
+    assert_cli_success(
+        &run_libra_command(&["replace", "-d", &c3], root),
+        "delete default replace ref",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["replace", "--graft", &c3, &c1], root, env_r2),
+        "replace --graft under refs/replace2/",
+    );
+    assert!(
+        root.join(".libra/refs/replace2").join(&c3).exists(),
+        "graft under GIT_REPLACE_REF_BASE must write .libra/refs/replace2/<oid>"
+    );
+
+    // Without GIT_REPLACE_REF_BASE, refs/replace2/ neither lists nor applies.
+    assert!(
+        stdout(&run_libra_command(&["replace", "-l"], root))
+            .trim()
+            .is_empty(),
+        "default replace -l must not show refs/replace2/ entries"
+    );
+    assert_eq!(
+        stdout(&run_libra_command(&["log", "--format=%s"], root))
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["third", "second", "base"],
+        "default log must not apply refs/replace2/ graft"
+    );
+
+    // With GIT_REPLACE_REF_BASE=refs/replace2/, replace -l, log, cat-file, rev-parse all apply.
+    let list_r2 = run_libra_command_with_env(&["replace", "-l"], root, env_r2);
+    assert_cli_success(&list_r2, "replace -l under refs/replace2/");
+    assert_eq!(stdout(&list_r2).trim(), c3);
+
+    let log_r2_color = run_libra_command_with_env(
+        &["log", "--decorate=short", "--color=always", "-1"],
+        root,
+        env_r2,
+    );
+    assert_cli_success(
+        &log_r2_color,
+        "log --decorate --color=always under replace2",
+    );
+    assert!(
+        stdout(&log_r2_color).contains("\x1b[30mreplaced\x1b[m"),
+        "expected black-colored `replaced` marker under refs/replace2/: {:?}",
+        stdout(&log_r2_color)
+    );
+    assert_eq!(
+        stdout(&run_libra_command_with_env(
+            &["log", "--format=%s"],
+            root,
+            env_r2,
+        ))
+        .lines()
+        .collect::<Vec<_>>(),
+        vec!["third", "base"],
+        "log under refs/replace2/ must apply the graft"
+    );
+    assert_eq!(
+        stdout(&run_libra_command_with_env(
+            &["rev-parse", &format!("{c3}^")],
+            root,
+            env_r2,
+        ))
+        .trim(),
+        c1,
+        "rev-parse under refs/replace2/ must apply the graft"
+    );
+    let cat_r2 = stdout(&run_libra_command_with_env(
+        &["cat-file", "-p", &c3],
+        root,
+        env_r2,
+    ));
+    assert!(
+        cat_r2.contains(&format!("parent {c1}\n")),
+        "cat-file -p under refs/replace2/ must reflect graft:\n{cat_r2}"
+    );
+
+    // `replace -d` under refs/replace2/ removes the entry cleanly.
+    assert_cli_success(
+        &run_libra_command_with_env(&["replace", "-d", &c3], root, env_r2),
+        "replace -d under refs/replace2/",
+    );
+    assert!(
+        !root.join(".libra/refs/replace2").join(&c3).exists(),
+        "replace -d under refs/replace2/ must remove loose file"
+    );
+
+    // Invalid GIT_REPLACE_REF_BASE values fail closed.
+    for bad in [
+        "refs/",
+        "refs",
+        "../escape",
+        "refs/replace/../escape",
+        "custom/no-refs",
+    ] {
+        let out =
+            run_libra_command_with_env(&["replace", "-l"], root, &[("GIT_REPLACE_REF_BASE", bad)]);
+        assert!(
+            !out.status.success(),
+            "invalid GIT_REPLACE_REF_BASE='{bad}' must fail closed; stdout={} stderr={}",
+            stdout(&out),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

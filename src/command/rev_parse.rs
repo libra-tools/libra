@@ -806,8 +806,17 @@ async fn resolve_rev_parse(
     }
 
     if args.is_inside_work_tree {
-        // A non-bare Libra repository always has a working tree we operate inside.
-        let inside = !is_bare_repository().await?;
+        let inside = if is_bare_repository().await? {
+            false
+        } else {
+            let workdir = util::try_working_dir().map_err(map_repo_path_error)?;
+            let gitdir = util::try_get_worktree_gitdir(None).map_err(map_repo_path_error)?;
+            let cwd = util::cur_dir();
+            let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+            let workdir = fs::canonicalize(&workdir).unwrap_or(workdir);
+            let gitdir = fs::canonicalize(&gitdir).unwrap_or(gitdir);
+            util::is_sub_path(&cwd, &workdir) && !util::is_sub_path(&cwd, &gitdir)
+        };
         return Ok(RevParseOutput {
             mode: "is_inside_work_tree",
             input: None,
@@ -1302,26 +1311,18 @@ async fn resolve_ref_storage_format() -> CliResult<&'static str> {
 }
 
 async fn is_bare_repository() -> CliResult<bool> {
-    use crate::internal::config::parse_git_bool;
-
-    if crate::utils::util::global_bare_context_active() {
-        return Ok(true);
-    }
-
-    match ConfigKv::get("core.bare").await {
-        Ok(Some(entry)) => parse_git_bool(&entry.value).ok_or_else(|| {
-            CliError::fatal(format!(
-                "Invalid core.bare value: '{}'. Expected true/false/yes/no/on/off/1/0",
-                entry.value
+    util::is_effective_bare_repository()
+        .await
+        .map_err(|error| match error {
+            util::BareClassificationError::InvalidCoreBare(val) => CliError::fatal(format!(
+                "Invalid core.bare value: '{val}'. Expected true/false/yes/no/on/off/1/0"
             ))
-            .with_stable_code(StableErrorCode::RepoCorrupt)
-        }),
-        Ok(None) => Ok(false),
-        Err(error) => Err(
-            CliError::fatal(format!("Failed to read core.bare config: {error}"))
-                .with_stable_code(StableErrorCode::IoReadFailed),
-        ),
-    }
+            .with_stable_code(StableErrorCode::RepoCorrupt),
+            util::BareClassificationError::ReadFailed(detail) => {
+                CliError::fatal(format!("Failed to read core.bare config: {detail}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            }
+        })
 }
 
 fn is_shallow_repository() -> CliResult<bool> {
@@ -1340,14 +1341,13 @@ fn is_shallow_repository() -> CliResult<bool> {
 }
 
 async fn resolve_show_toplevel_path() -> CliResult<PathBuf> {
+    if is_bare_repository().await? {
+        return Err(CliError::fatal("this operation must be run in a work tree")
+            .with_stable_code(StableErrorCode::RepoStateInvalid));
+    }
     let workdir = util::try_working_dir().map_err(map_repo_path_error)?;
     let storage = util::try_get_storage_path(None).map_err(map_repo_path_error)?;
     if workdir == storage {
-        if is_bare_repository().await? {
-            return Err(CliError::fatal("this operation must be run in a work tree")
-                .with_stable_code(StableErrorCode::RepoStateInvalid));
-        }
-
         let storage = fs::canonicalize(&storage).map_err(|error| {
             CliError::io(format!(
                 "failed to resolve repository storage path '{}': {error}",

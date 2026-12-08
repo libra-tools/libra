@@ -532,7 +532,6 @@ pub async fn execute(args: AddArgs) {
 ///
 /// See: tests::test_add_single_file in tests/command/add_test.rs:12.
 pub async fn execute_safe(mut args: AddArgs, output: &OutputConfig) -> CliResult<()> {
-    crate::command::status::warn_sparse_checkout_unsupported_once().await;
     let verbose = args.verbose;
     let dry_run = args.dry_run;
 
@@ -2974,7 +2973,13 @@ async fn run_add_with_invocation(
         false
     };
 
-    let validated = validate_pathspecs(
+    let sparse_rules = crate::internal::sparse_checkout::load_active_rules()
+        .await
+        .map_err(|err| {
+            CliError::fatal(err.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+
+    let validated = validate_pathspecs_with_sparse_rules(
         &args.pathspec,
         pathspec_ctx,
         &visible_changes,
@@ -2986,6 +2991,7 @@ async fn run_add_with_invocation(
         args.update && args.ignore_errors,
         args.sparse,
         is_empty_unborn_repo,
+        sparse_rules.as_ref(),
     )?;
 
     // ADR-EMPTY-02 (issues/662): in an empty unborn repository with no files or
@@ -3115,17 +3121,33 @@ async fn run_add_with_invocation(
             files.push(candidate);
         }
     }
-    // ADR-SW-04/05: without `--sparse` a skip-worktree path is never staged
-    // or deleted; with `--sparse` a matched skip-worktree entry whose worktree
-    // file still exists and differs from the index is stageable (the index
-    // helper preserves the bit).
+    // ADR-SW-04/05: without `--sparse` a skip-worktree path (or untracked file
+    // outside active sparse-checkout rules) is never staged or deleted; with
+    // `--sparse` a matched skip-worktree entry whose worktree file still exists
+    // and differs from the index (or is targeted by `--renormalize`) is stageable.
     if !args.sparse {
         files.retain(|path| {
-            path.to_str()
-                .and_then(|name| index.get(name, 0))
-                .is_none_or(|entry| !entry.flags.skip_worktree)
+            let path_key = path.to_string_lossy();
+            if let Some(entry) = index.get(&path_key, 0) {
+                !entry.flags.skip_worktree
+            } else {
+                sparse_rules
+                    .as_ref()
+                    .is_none_or(|rules| rules.matches_path(&path_key))
+            }
         });
     } else {
+        if args.renormalize {
+            // Never stage deletion of an absent skip-worktree entry under
+            // `add --sparse --renormalize`.
+            files.retain(|path| {
+                let path_key = path.to_string_lossy();
+                let is_skip = index
+                    .get(&path_key, 0)
+                    .is_some_and(|entry| entry.flags.skip_worktree);
+                !is_skip || workdir.join(path).symlink_metadata().is_ok()
+            });
+        }
         for entry in index.tracked_entries(0) {
             if !entry.flags.skip_worktree {
                 continue;
@@ -3138,10 +3160,11 @@ async fn run_add_with_invocation(
             if absolute.symlink_metadata().is_err() {
                 continue;
             }
-            let changed = matches!(
-                check_file_status(&candidate, &index, &workdir, file_mode)?,
-                FileStatus::Modified
-            );
+            let changed = args.renormalize
+                || matches!(
+                    check_file_status(&candidate, &index, &workdir, file_mode)?,
+                    FileStatus::Modified
+                );
             if changed {
                 files.push(candidate);
             }
@@ -4036,6 +4059,37 @@ fn validate_pathspecs(
     sparse: bool,
     allow_empty_repo_root_pathspecs: bool,
 ) -> Result<ValidatedPathspecs, AddError> {
+    validate_pathspecs_with_sparse_rules(
+        raw_pathspecs,
+        pathspec_ctx,
+        visible_changes,
+        ignored_changes,
+        index,
+        ignore_missing,
+        force,
+        update_known_only,
+        ignore_unknown_pathspecs,
+        sparse,
+        allow_empty_repo_root_pathspecs,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_pathspecs_with_sparse_rules(
+    raw_pathspecs: &[String],
+    pathspec_ctx: PathspecMatchContext<'_>,
+    visible_changes: &Changes,
+    ignored_changes: &Changes,
+    index: &Index,
+    ignore_missing: bool,
+    force: bool,
+    update_known_only: bool,
+    ignore_unknown_pathspecs: bool,
+    sparse: bool,
+    allow_empty_repo_root_pathspecs: bool,
+    sparse_rules: Option<&crate::internal::sparse_checkout::SparseCheckoutRules>,
+) -> Result<ValidatedPathspecs, AddError> {
     let pathspecs = PathspecSet::from_workdir_with_default_icase(
         raw_pathspecs,
         pathspec_ctx.current_dir,
@@ -4044,18 +4098,26 @@ fn validate_pathspecs(
     )
     .map_err(|source| AddError::Pathspec { source })?;
 
-    // ADR-SW-04/05 (SW-06): skip-worktree entries are sparse-checkout paths.
-    // Without `--sparse` they are not ordinary add candidates, and a pathspec
-    // matching only such entries becomes a sparse pathspec. With `--sparse` a
-    // skip-worktree entry is stageable while its worktree file exists; a
-    // deleted one falls through to the ordinary "did not match any files"
-    // error.
-    let skip_worktree_paths: std::collections::HashSet<PathBuf> = index
+    // ADR-SW-04/05 (SW-06) + CSR2-01 (t3705#16): skip-worktree entries AND
+    // untracked worktree files outside the active sparse-checkout definition
+    // are sparse-checkout paths. Without `--sparse` they are excluded from
+    // ordinary add candidates and trigger the sparse-path diagnostic.
+    let mut skip_worktree_paths: std::collections::HashSet<PathBuf> = index
         .tracked_entries(0)
         .into_iter()
         .filter(|entry| entry.flags.skip_worktree)
         .map(|entry| PathBuf::from(&entry.name))
         .collect();
+    if let Some(rules) = sparse_rules
+        && !update_known_only
+    {
+        for untracked in &visible_changes.new {
+            let key = untracked.to_string_lossy();
+            if !rules.matches_path(&key) {
+                skip_worktree_paths.insert(untracked.clone());
+            }
+        }
+    }
     let mut index_known = index_paths_any_stage(index);
     if !sparse {
         index_known.retain(|path| !skip_worktree_paths.contains(path));
@@ -4065,7 +4127,10 @@ fn validate_pathspecs(
                 || pathspec_ctx.workdir.join(path).symlink_metadata().is_ok()
         });
     }
-    let change_candidates = collect_change_candidates(visible_changes);
+    let mut change_candidates = collect_change_candidates(visible_changes);
+    if !sparse {
+        change_candidates.retain(|path| !skip_worktree_paths.contains(path));
+    }
     let ignored_candidates = collect_change_candidates(ignored_changes);
     let selectable_candidates = if update_known_only {
         index_known

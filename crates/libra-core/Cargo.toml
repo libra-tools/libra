@@ -41,6 +41,7 @@ colored = "3.1.1"
 crc32c = { version = "0.6.9", optional = true }
 crc32fast = "1.5.0"
 dirs = "6.0.0"
+encoding_rs = "0.8.35"
 fancy-regex = "0.16.2"
 fastcdc = { version = "=3.2.1", optional = true }
 fastrand = "2.3.0"

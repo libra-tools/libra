@@ -22059,12 +22059,13 @@ fn merge_sparse_checkout_preflight_valueless_and_invalid_config_fail_closed() {
         "commit base",
     );
 
-    // Create diverged branch `side` that modifies `base.txt` (not a directory-rename shape).
+    // Create diverged branch `side` that modifies `base.txt` and adds out-of-cone `sub/side.txt`.
     assert_cli_success(
         &run_libra_command(&["switch", "-c", "side"], p),
         "switch side",
     );
-    fs::write(p.join("side.txt"), "side\n").expect("write side");
+    fs::create_dir_all(p.join("sub")).expect("mkdir sub");
+    fs::write(p.join("sub/side.txt"), "side\n").expect("write sub/side");
     fs::write(p.join("base.txt"), "side-base\n").expect("edit base on side");
     assert_cli_success(&run_libra_command(&["add", "."], p), "add side");
     assert_cli_success(
@@ -22083,27 +22084,7 @@ fn merge_sparse_checkout_preflight_valueless_and_invalid_config_fail_closed() {
         .trim()
         .to_string();
 
-    // 1. Valueless `-c core.sparseCheckout` must be treated as `true` and fail closed
-    // on non-directory-rename merges instead of silently acting as `false`.
-    let valueless = run_libra_command(&["-c", "core.sparseCheckout", "merge", "side"], p);
-    assert!(
-        !valueless.status.success(),
-        "valueless -c core.sparseCheckout must enable sparse merge guard; stdout={:?} stderr={:?}",
-        String::from_utf8_lossy(&valueless.stdout),
-        String::from_utf8_lossy(&valueless.stderr),
-    );
-    let valueless_err = String::from_utf8_lossy(&valueless.stderr);
-    assert!(
-        valueless_err.contains("sparse checkout"),
-        "expected sparse checkout unsupported error, got: {valueless_err}"
-    );
-    let head_after_valueless =
-        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
-            .trim()
-            .to_string();
-    assert_eq!(head_after_valueless, head_before, "HEAD must not move");
-
-    // 2. Malformed `core.sparseCheckout` must fail closed instead of defaulting to `false`.
+    // 1. Malformed `core.sparseCheckout` must fail closed instead of defaulting to `false`.
     let invalid = run_libra_command(&["-c", "core.sparseCheckout=notabool", "merge", "side"], p);
     assert!(
         !invalid.status.success(),
@@ -22122,9 +22103,118 @@ fn merge_sparse_checkout_preflight_valueless_and_invalid_config_fail_closed() {
             .to_string();
     assert_eq!(head_after_invalid, head_before, "HEAD must not move");
 
-    // 3. Explicit `core.sparseCheckout=false` allows the merge to succeed.
+    // 2. Valueless `-c core.sparseCheckout` is treated as `true` (CFP-17: general
+    // sparse merge succeeds while honoring root-only cone defaults, setting
+    // `skip-worktree` on out-of-cone `sub/side.txt` instead of materializing it).
     assert_cli_success(
-        &run_libra_command(&["-c", "core.sparseCheckout=false", "merge", "side"], p),
-        "merge with core.sparseCheckout=false",
+        &run_libra_command(&["-c", "core.sparseCheckout", "merge", "side"], p),
+        "merge with valueless -c core.sparseCheckout",
+    );
+    assert!(
+        !p.join("sub/side.txt").exists(),
+        "valueless -c core.sparseCheckout must keep out-of-cone sub/side.txt unmaterialized"
+    );
+    assert!(
+        super::skip_worktree_set(p, "sub/side.txt"),
+        "valueless -c core.sparseCheckout must mark sub/side.txt skip-worktree"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("base.txt")).expect("read base.txt"),
+        "side-base\n"
+    );
+}
+
+/// CSR2-01 AC5 (#551): Conflicted merge in a sparse checkout materializes
+/// conflicting entries to disk even when outside the active sparse cone, while
+/// clean out-of-cone entries retain `skip-worktree` and stay absent from disk.
+#[test]
+fn csr2_01_sparse_merge_conflict_materializes_outside_cone() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "main"], p),
+        "init",
+    );
+    configure_identity_via_cli(p);
+
+    fs::create_dir_all(p.join("out")).expect("mkdir out");
+    fs::write(p.join("top.txt"), "top\n").expect("write top");
+    fs::write(p.join("out/conflict.txt"), "base\n").expect("write conflict base");
+    fs::write(p.join("out/clean.txt"), "clean-base\n").expect("write clean base");
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], p),
+        "switch side",
+    );
+    fs::write(p.join("out/conflict.txt"), "side-version\n").expect("edit side conflict");
+    fs::write(p.join("out/clean.txt"), "clean-side\n").expect("edit side clean");
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], p),
+        "commit side",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    fs::write(p.join("out/conflict.txt"), "main-version\n").expect("edit main conflict");
+    assert_cli_success(
+        &run_libra_command(&["add", "out/conflict.txt"], p),
+        "add main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main", "--no-verify"], p),
+        "commit main",
+    );
+
+    // Enable root-only cone sparse checkout (`out/` is outside the cone).
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.sparseCheckout", "true"], p),
+        "core.sparseCheckout=true",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.sparseCheckoutCone", "true"], p),
+        "core.sparseCheckoutCone=true",
+    );
+    fs::create_dir_all(p.join(".libra/info")).expect("mkdir info");
+    fs::write(p.join(".libra/info/sparse-checkout"), "/*\n!/*/\n").expect("write sparse-checkout");
+    for sp in ["out/conflict.txt", "out/clean.txt"] {
+        assert_cli_success(
+            &run_libra_command(&["update-index", "--skip-worktree", sp], p),
+            "mark skip-worktree",
+        );
+    }
+    fs::remove_dir_all(p.join("out")).expect("prune out/");
+
+    let merge = run_libra_command(&["merge", "side"], p);
+    assert_eq!(
+        merge.status.code(),
+        Some(1),
+        "conflicting sparse merge must exit 1; stderr={}",
+        String::from_utf8_lossy(&merge.stderr)
+    );
+
+    // Conflicting out-of-cone file MUST be materialized with conflict markers!
+    let conflict_body =
+        fs::read_to_string(p.join("out/conflict.txt")).expect("out/conflict.txt must materialize");
+    assert!(
+        conflict_body.contains("<<<<<<<")
+            && conflict_body.contains("main-version")
+            && conflict_body.contains("side-version")
+            && conflict_body.contains(">>>>>>>"),
+        "expected conflict markers in out/conflict.txt:\n{conflict_body}"
+    );
+
+    // Clean out-of-cone file MUST stay unmaterialized with `skip-worktree`!
+    assert!(
+        !p.join("out/clean.txt").exists(),
+        "clean out-of-cone out/clean.txt must stay absent from disk"
+    );
+    assert!(
+        super::skip_worktree_set(p, "out/clean.txt"),
+        "clean out-of-cone out/clean.txt must stay skip-worktree"
     );
 }

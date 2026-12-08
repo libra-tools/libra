@@ -17,7 +17,8 @@ use git_internal::hash::ObjectHash;
 pub use libra_core::internal::replace::resolve;
 #[allow(unused_imports)]
 pub(crate) use libra_core::internal::replace::{
-    REPLACE_REF_DIR, effective_replace_signature, load_replace_map, replace_dir, signature_of,
+    REPLACE_REF_DIR, effective_replace_ref_base, effective_replace_ref_dir,
+    effective_replace_signature, has_replace_ref, load_replace_map, replace_dir, signature_of,
     snapshot, with_peel_suppressed, with_pinned_snapshot_sync,
 };
 
@@ -166,7 +167,7 @@ fn validate_modes(args: &ReplaceArgs) -> CliResult<bool> {
 }
 
 fn resolve_replace_dir_checked() -> CliResult<(String, std::path::PathBuf, std::path::PathBuf)> {
-    let base = libra_core::internal::replace::resolve_replace_ref_base().map_err(fatal)?;
+    let base = libra_core::internal::replace::effective_replace_ref_dir().map_err(fatal)?;
     let storage = crate::internal::worktree_scope::request_storage_dir()
         .map_err(|_| CliError::repo_not_found())?;
     let lock_path = storage.join("replace-ref.lock");

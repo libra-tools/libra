@@ -2303,6 +2303,43 @@ impl RedbGitStore {
             }
         }
 
+        // Enforce D/F namespace exclusivity for `refs/tags/*` inside the same
+        // WriteTransaction so `refs/tags/foo` and `refs/tags/foo/bar` cannot
+        // both succeed.
+        if let (RefKey::Tag { name: tag_name }, Some(_)) = (key, new_target) {
+            let full_tag = if tag_name.starts_with("refs/tags/") {
+                tag_name.clone()
+            } else {
+                format!("refs/tags/{tag_name}")
+            };
+            let mut existing_tags = Vec::new();
+            let range = ref_table
+                .range((REF_TAG_TAG, "", "")..(REF_TAG_TAG + 1, "", ""))
+                .map_err(|err| map_redb_storage_err(err, "scan tags for D/F conflict check"))?;
+            for entry in range {
+                let (k, _) = entry.map_err(|err| {
+                    map_redb_storage_err(err, "read tag key during D/F conflict check")
+                })?;
+                let stored = k.value().2;
+                let normalized = if stored.starts_with("refs/tags/") {
+                    stored.to_string()
+                } else {
+                    format!("refs/tags/{stored}")
+                };
+                existing_tags.push(normalized);
+            }
+            if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                &full_tag,
+                existing_tags.iter().map(String::as_str),
+                Some(full_tag.as_str()),
+            ) {
+                return Err(StorageBackendError::RefNamespaceConflict {
+                    target: full_tag,
+                    conflicting,
+                });
+            }
+        }
+
         // Enforce SY-14 duplicate short/full remote Branch exclusivity inside
         // the same WriteTransaction (non-canonical/Git-invalid Branch names are
         // already rejected up front by `validate_ref_key` before lookup/delete).
@@ -4709,6 +4746,8 @@ impl GitStore for RedbGitStore {
 
             let mut created_or_updated_local: Vec<(usize, String)> = Vec::new();
             let mut deleted_local: HashSet<String> = HashSet::new();
+            let mut created_or_updated_tags: Vec<(usize, String)> = Vec::new();
+            let mut deleted_tags: HashSet<String> = HashSet::new();
             let mut created_or_updated_generic: Vec<(usize, String)> = Vec::new();
             let mut deleted_generic: HashSet<String> = HashSet::new();
 
@@ -4943,6 +4982,25 @@ impl GitStore for RedbGitStore {
                         deleted_local.insert(name.clone());
                     }
                     (
+                        UpdateRefBatchTarget::Tag { name },
+                        UpdateRefBatchOp::Update { .. } | UpdateRefBatchOp::Create { .. },
+                    ) => {
+                        let full = if name.starts_with("refs/tags/") {
+                            name.clone()
+                        } else {
+                            format!("refs/tags/{name}")
+                        };
+                        created_or_updated_tags.push((idx, full));
+                    }
+                    (UpdateRefBatchTarget::Tag { name }, UpdateRefBatchOp::Delete { .. }) => {
+                        let full = if name.starts_with("refs/tags/") {
+                            name.clone()
+                        } else {
+                            format!("refs/tags/{name}")
+                        };
+                        deleted_tags.insert(full);
+                    }
+                    (
                         UpdateRefBatchTarget::Generic { name },
                         UpdateRefBatchOp::Update { .. } | UpdateRefBatchOp::Create { .. },
                     ) => {
@@ -4990,6 +5048,50 @@ impl GitStore for RedbGitStore {
                             Some(*idx),
                             UpdateRefBatchRejection::NamespaceConflict {
                                 ref_name: format!("refs/heads/{branch_name}"),
+                                conflicting,
+                            },
+                        )));
+                    }
+                }
+            }
+
+            // Enforce post-batch D/F namespace exclusivity for `refs/tags/*`.
+            if !created_or_updated_tags.is_empty() {
+                let mut projected_tags: Vec<String> = Vec::new();
+                let range = ref_table
+                    .range((REF_TAG_TAG, "", "")..(REF_TAG_TAG + 1, "", ""))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "scan tags for validate D/F check")
+                    })?;
+                for entry in range {
+                    let (k, _) = entry.map_err(|err| {
+                        map_redb_storage_err(err, "read tag key during validate D/F check")
+                    })?;
+                    let stored = k.value().2;
+                    let normalized = if stored.starts_with("refs/tags/") {
+                        stored.to_string()
+                    } else {
+                        format!("refs/tags/{stored}")
+                    };
+                    if !deleted_tags.contains(&normalized) {
+                        projected_tags.push(normalized);
+                    }
+                }
+                for (_, name) in &created_or_updated_tags {
+                    if !projected_tags.iter().any(|n| n == name) {
+                        projected_tags.push(name.clone());
+                    }
+                }
+                for (idx, tag_name) in &created_or_updated_tags {
+                    if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                        tag_name,
+                        projected_tags.iter().map(String::as_str),
+                        Some(tag_name.as_str()),
+                    ) {
+                        return Ok(Some((
+                            Some(*idx),
+                            UpdateRefBatchRejection::NamespaceConflict {
+                                ref_name: tag_name.clone(),
                                 conflicting,
                             },
                         )));
@@ -5143,6 +5245,7 @@ impl GitStore for RedbGitStore {
                 Vec::new();
             let mut generic_ref_mutations: Vec<(String, Option<String>)> = Vec::new();
             let mut created_or_updated_local: Vec<(usize, String)> = Vec::new();
+            let mut created_or_updated_tags: Vec<(usize, String)> = Vec::new();
             let mut created_or_updated_generic: Vec<(usize, String)> = Vec::new();
             let mut branch_metadata_deletes: Vec<String> = Vec::new();
             let mut reflog_writes: Vec<ReflogWrite> = Vec::new();
@@ -6002,6 +6105,7 @@ impl GitStore for RedbGitStore {
                             ));
                         }
                         if let Some(new_oid) = new_value {
+                            created_or_updated_tags.push((idx, eff_full_ref.clone()));
                             let changed = direct_current.as_deref() != Some(new_oid);
                             ref_mutations.push((
                                 key,
@@ -6329,6 +6433,47 @@ impl GitStore for RedbGitStore {
                                 failed_index: Some(*idx),
                                 rejection: UpdateRefBatchRejection::NamespaceConflict {
                                     ref_name: format!("refs/heads/{branch_name}"),
+                                    conflicting,
+                                },
+                            },
+                        ));
+                    }
+                }
+            }
+
+            // Verify post-batch D/F namespace exclusivity against live post-mutation
+            // `refs/tags/*` entries before committing.
+            if !created_or_updated_tags.is_empty() {
+                let mut live_tags = Vec::new();
+                let range = ref_table
+                    .range((REF_TAG_TAG, "", "")..(REF_TAG_TAG + 1, "", ""))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "scan tags for atomic batch D/F check")
+                    })?;
+                for entry in range {
+                    let (k, _) = entry.map_err(|err| {
+                        map_redb_storage_err(err, "read tag key during atomic batch D/F check")
+                    })?;
+                    let stored = k.value().2;
+                    let normalized = if stored.starts_with("refs/tags/") {
+                        stored.to_string()
+                    } else {
+                        format!("refs/tags/{stored}")
+                    };
+                    live_tags.push(normalized);
+                }
+                for (idx, tag_name) in &created_or_updated_tags {
+                    if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                        tag_name,
+                        live_tags.iter().map(String::as_str),
+                        Some(tag_name.as_str()),
+                    ) {
+                        return Ok((
+                            false,
+                            UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(*idx),
+                                rejection: UpdateRefBatchRejection::NamespaceConflict {
+                                    ref_name: tag_name.clone(),
                                     conflicting,
                                 },
                             },

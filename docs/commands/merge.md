@@ -368,7 +368,7 @@ Worktree materialization is mode-aware (plan issues/470 FM-02): files are create
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would rewrite the working tree (or the index/stash) around the whole tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true`, `libra merge` honors `.libra/info/sparse-checkout` rules and supports generalized sparse partial-clone 3-way merges (including file modifications and multiple renamed directories, `t6421#2/#3`), lazily prefetching only required blobs while preserving `skip-worktree` on clean out-of-cone entries and materializing unmerged/conflicting entries into the working tree even when outside the sparse cone (Wave AH `CSR2-01` / `CFP-17`).
 
 | Option | Description |
 |--------|-------------|
@@ -698,3 +698,8 @@ The squash conflict comment block uses `core.commentChar` (single-character valu
 ## Wave AF Notes (`CSN-13`)
 
 - **Scissors cut-line blocks & `core.commentChar` (`CSN-13` / `#982`)**: generated `MERGE_MSG` and `SQUASH_MSG` files emit Git-aligned 4-line scissors cut-line blocks and honor `core.commentChar`.
+
+## Wave AH Notes (`CSR2-01`, `CFP-17`)
+
+- **Generalized sparse partial-clone merge (`#756`)**: supports general 3-way merges with file modifications, deletions, and multiple renamed directories in sparse partial clones (`t6421#2/#3`), lazily fetching only required blobs and emitting `GIT_TRACE2_PERF` `promisor`/`fetch_count` telemetry.
+- **Conflict materialization outside sparse cone (`#551`)**: always writes unmerged/conflicting entries into the working tree even when outside the active `.libra/info/sparse-checkout` cone while preserving `skip-worktree` on clean out-of-cone entries.

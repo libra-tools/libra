@@ -2595,11 +2595,34 @@ async fn load_remote_branches() -> Result<Vec<Branch>, BranchError> {
 ///   [`BranchError::InvalidCommit`] tagged with the current HEAD label so
 ///   the user sees something actionable.
 /// - Branch/reflog write failures map to [`BranchError::RefUpdateFailed`].
+async fn should_write_branch_reflog(create_reflog: bool) -> bool {
+    if create_reflog {
+        return true;
+    }
+    match crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "core.logAllRefUpdates",
+    )
+    .await
+    {
+        Ok(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("always") {
+                true
+            } else {
+                crate::internal::config::parse_git_bool(trimmed).unwrap_or(true)
+            }
+        }
+        _ => true,
+    }
+}
+
 async fn create_branch_impl(
     new_branch: String,
     branch_or_commit: Option<String>,
     record_operation: bool,
     force: bool,
+    create_reflog: bool,
 ) -> Result<BranchOutput, BranchError> {
     tracing::debug!("create branch: {} from {:?}", new_branch, branch_or_commit);
 
@@ -2785,16 +2808,23 @@ async fn create_branch_impl(
                         },
                     },
                 };
-                let reflog_write = crate::internal::reflog::Reflog::build_reflog_write_with_store(
-                    &*config_store,
-                    &context,
-                    &format!("refs/heads/{new_branch}"),
-                )
-                .await
-                .map_err(|error| BranchError::RefUpdateFailed {
-                    branch: new_branch.clone(),
-                    detail: error.to_string(),
-                })?;
+                let write_reflog = should_write_branch_reflog(create_reflog).await;
+                let reflogs = if write_reflog {
+                    vec![
+                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                            &*config_store,
+                            &context,
+                            &format!("refs/heads/{new_branch}"),
+                        )
+                        .await
+                        .map_err(|error| BranchError::RefUpdateFailed {
+                            branch: new_branch.clone(),
+                            detail: error.to_string(),
+                        })?,
+                    ]
+                } else {
+                    Vec::new()
+                };
                 let new_target = RefTarget::Direct(commit_id_display.clone());
                 let expected_target = if force {
                     existing_target.as_ref()
@@ -2802,7 +2832,7 @@ async fn create_branch_impl(
                     None
                 };
                 match git_store
-                    .update_ref_cas(&key, expected_target, Some(&new_target), &[reflog_write])
+                    .update_ref_cas(&key, expected_target, Some(&new_target), &reflogs)
                     .await
                     .map_err(|error| match error {
                         crate::storage::error::StorageBackendError::RefNamespaceConflict {
@@ -2953,16 +2983,18 @@ async fn create_branch_impl(
                             },
                         },
                     };
-                    crate::internal::reflog::Reflog::insert_single_entry(
-                        &transaction,
-                        &context,
-                        &format!("refs/heads/{branch_for_operation}"),
-                    )
-                    .await
-                    .map_err(|error| BranchError::RefUpdateFailed {
-                        branch: branch_for_operation.clone(),
-                        detail: format!("could not write branch reflog: {error}"),
-                    })?;
+                    if should_write_branch_reflog(create_reflog).await {
+                        crate::internal::reflog::Reflog::insert_single_entry(
+                            &transaction,
+                            &context,
+                            &format!("refs/heads/{branch_for_operation}"),
+                        )
+                        .await
+                        .map_err(|error| BranchError::RefUpdateFailed {
+                            branch: branch_for_operation.clone(),
+                            detail: format!("could not write branch reflog: {error}"),
+                        })?;
+                    }
                     Ok::<Option<String>, BranchError>(old_commit)
                 }
                 .await;
@@ -3774,6 +3806,7 @@ async fn create_branch_with_optional_track(
         args.commit_hash.clone(),
         true,
         args.force,
+        args.create_reflog,
     )
     .await?;
     match planned {
@@ -3904,23 +3937,55 @@ async fn delete_branch_impl(branch_name: String, force: bool) -> Result<BranchOu
         let head_commit = match head {
             Head::Branch(_) => Head::current_commit_result()
                 .await
-                .map_err(map_head_commit_store_error)?
-                .ok_or_else(|| {
-                    BranchError::DelegatedCli(
-                        CliError::fatal("cannot get HEAD commit")
-                            .with_stable_code(StableErrorCode::RepoStateInvalid),
-                    )
-                })?,
-            Head::Detached(commit_hash) => commit_hash,
+                .map_err(map_head_commit_store_error)?,
+            Head::Detached(commit_hash) => Some(commit_hash),
+        };
+        let upstream = resolve_upstream_for_delete_merged(&branch_name).await?;
+        let is_merged_into = |tip: &ObjectHash| -> Result<bool, BranchError> {
+            crate::internal::merge_base::is_ancestor(&branch.commit, tip).map_err(|err| {
+                BranchError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "failed to check merge ancestry for branch '{branch_name}': {err}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            })
         };
 
-        let head_reachable = get_reachable_commits(head_commit.to_string(), None)
-            .await
-            .map_err(BranchError::DelegatedCli)?;
-        let head_commit_ids: std::collections::HashSet<_> =
-            head_reachable.iter().map(|c| c.id).collect();
-        if !head_commit_ids.contains(&branch.commit) {
-            return Err(BranchError::NotFullyMerged(branch_name));
+        if let Some(up) = upstream {
+            let merged_into_upstream = is_merged_into(&up.upstream_commit)?;
+            let merged_into_head = match head_commit {
+                Some(ref hc) => is_merged_into(hc)?,
+                None => false,
+            };
+            if merged_into_upstream {
+                if head_commit.is_some() && !merged_into_head {
+                    crate::utils::error::emit_warning(format!(
+                        "deleting branch '{branch_name}' that has been merged to '{}', but not yet merged to HEAD",
+                        up.upstream_full
+                    ));
+                }
+            } else {
+                if merged_into_head {
+                    crate::utils::error::emit_warning(format!(
+                        "not deleting branch '{branch_name}' that is not yet merged to '{}', even though it is merged to HEAD",
+                        up.upstream_full
+                    ));
+                }
+                return Err(BranchError::NotFullyMerged(branch_name));
+            }
+        } else {
+            let merged_into_head = match head_commit {
+                Some(ref hc) => is_merged_into(hc)?,
+                // On an unborn HEAD (e.g. `checkout --orphan orphan` in t3200#41-#43),
+                // no commit is reachable from HEAD, so any branch without a merged
+                // upstream is reported as "not fully merged" rather than failing with
+                // "cannot get HEAD commit".
+                None => false,
+            };
+            if !merged_into_head {
+                return Err(BranchError::NotFullyMerged(branch_name));
+            }
         }
     }
 
@@ -7490,7 +7555,7 @@ pub async fn create_branch_safe(
     new_branch: String,
     branch_or_commit: Option<String>,
 ) -> CliResult<()> {
-    create_branch_impl(new_branch, branch_or_commit, false, false)
+    create_branch_impl(new_branch, branch_or_commit, false, false, false)
         .await
         .map(|_| ())
         .map_err(CliError::from)?;

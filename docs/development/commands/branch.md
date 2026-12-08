@@ -68,6 +68,7 @@ flowchart TD
 - 2026-06-04 `07fbf023`（`fix(branch): launch editor via shlex (no shell), reject self-copy/self-rename, harden reflog timestamp (codex review r2) (v0.17.1298)`）：实现修正：launch editor via shlex (no shell), reject self-copy/self-rename, harden reflog timestamp (codex review r2) (v0.17.1298)；该节点把边界行为、错误处理或兼容差异纳入当前实现约束。
 - 2026-07-11（plan-20260708 P1-05d，sort 片）：`branch.sort` 配置默认接入严格 local→global→system 级联（`configured_branch_sort`，`--sort` 优先）。刻意与 flag 的副作用区分：配置默认在 `has_commit_filters`/`show_unborn_head` 判定之后解析，因而不隐含 `--list`、不抑制 unborn-HEAD 行（Git 行为）。无效配置值 → `BranchError::InvalidSortConfig`（`LBR-CLI-002`，报错点名 `branch.sort`），读取失败 → `SortConfigRead`（`LBR-IO-001`），均在任何列表输出前。已记录收窄：重复配置值只应用胜出 scope 的最后一个（Git 叠成多键排序）。回归：`compat_config_defaults_semantics` 的 `branch_sort_config_orders_list_and_cli_wins`（含配置下创建分支、多值 last-wins）、`branch_sort_config_keeps_unborn_head_line`（unborn 仓库仍显示当前分支行）、`sort_config_read_failure_is_io_error_before_listing`（不可读 global 库 → LBR-IO-001 点名键）。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`CSR2-02`/`GIC-02`）：对齐未出生 HEAD `branch -d` 上游/合并检查（`t3200`），并接入级联 `core.logAllRefUpdates` + `--create-reflog`。
 
 ## 当前状态
 

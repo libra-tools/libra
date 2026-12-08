@@ -96,6 +96,9 @@ pub enum InitError {
     #[error("failed to read config '{key}': {detail}")]
     ConfigRead { key: String, detail: String },
 
+    #[error("{message}")]
+    ConfigInclude { message: String },
+
     #[error("source git repository '{path}' does not exist")]
     SourcePathNotFound { path: PathBuf },
 
@@ -170,9 +173,9 @@ impl InitError {
             Self::ConversionFailed { .. }
             | Self::ReinitObjectFormatMismatch { .. }
             | Self::ReinitRefStorageFormatMismatch { .. } => StableErrorCode::RepoStateInvalid,
-            Self::StoragePathNotDirectory { .. } | Self::UnknownObjectFormat { .. } => {
-                StableErrorCode::RepoCorrupt
-            }
+            Self::StoragePathNotDirectory { .. }
+            | Self::UnknownObjectFormat { .. }
+            | Self::ConfigInclude { .. } => StableErrorCode::RepoCorrupt,
             Self::VaultInitializationFailed { .. } | Self::Database(_) => {
                 StableErrorCode::InternalInvariant
             }
@@ -229,6 +232,13 @@ impl From<InitError> for CliError {
                  repair a repository's local database"
                     .to_string(),
             ),
+            InitError::ConfigInclude { message } => {
+                let body = message
+                    .strip_prefix("fatal: ")
+                    .unwrap_or(&message)
+                    .to_string();
+                CliError::fatal(body).with_stable_code(StableErrorCode::RepoCorrupt)
+            }
             InitError::SourcePathNotFound { path } => {
                 // Intent: conversion cannot read the requested source path; the
                 // repository state is unchanged, so classify as a read failure.
@@ -1116,6 +1126,34 @@ async fn run_init_internal(
     } else {
         is_reinit(&target_dir, args.bare)
     };
+
+    // GIC-02 / TC-1703 (`t/t0001-init.sh#101,#102`): evaluate `-c include.path`
+    // and `-c includeIf.onbranch:<pat>.path` against the target repository's
+    // branch BEFORE any filesystem or DB mutation.
+    let include_check_root = if is_existing_repo {
+        if is_initialized_storage_dir(&root_dir) {
+            root_dir.clone()
+        } else if let Some(ptr) = existing_pointer.as_ref() {
+            ptr.clone()
+        } else {
+            let standard = target_dir.join(ROOT_DIR);
+            if standard.is_dir() {
+                standard
+            } else {
+                root_dir.clone()
+            }
+        }
+    } else {
+        root_dir.clone()
+    };
+    crate::internal::config::validate_cli_config_includes_for_storage(
+        &include_check_root,
+        is_existing_repo,
+    )
+    .await
+    .map_err(|err| InitError::ConfigInclude {
+        message: format!("{err:#}"),
+    })?;
 
     if is_existing_repo {
         // Relocate an existing `.libra` directory or pointer when reinitializing

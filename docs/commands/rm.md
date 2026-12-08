@@ -56,7 +56,7 @@ Aliases: `remove`, `delete`. All three names invoke the same command.
 | Ignore unmatch | | `--ignore-unmatch` | Exit with zero status even if no pathspec matched any file. |
 | Pathspec from file | | `--pathspec-from-file <FILE>` | Read shared-matcher pathspecs from a file, one per line. |
 | NUL separator | | `--pathspec-file-nul` | Pathspec file entries are separated by NUL bytes instead of newlines. |
-| Sparse | | `--sparse` | Accepted for Git compatibility as a no-op. Git uses it to allow removing index entries outside the sparse-checkout cone; Libra has no sparse-checkout state, so it changes nothing. |
+| Sparse | | `--sparse` | Allow removing index/worktree entries outside the active `.libra/info/sparse-checkout` cone (`skip-worktree` entries); without `--sparse`, out-of-cone removals fail closed matching Git (`CSR2-01` / `t3602`). |
 
 ### Option Details
 
@@ -206,7 +206,7 @@ warnings and errors.
 | Ignore unmatch | `--ignore-unmatch` | `--ignore-unmatch` | Not available |
 | Pathspec from file | `--pathspec-from-file` | `--pathspec-from-file` | Not available |
 | NUL separator | `--pathspec-file-nul` | `--pathspec-file-nul` | Not available |
-| Sparse | `--sparse` (accepted no-op) | `--sparse` | Not available |
+| Sparse | `--sparse` (enforces sparse-checkout rules) | `--sparse` | Not available |
 | Quiet | Global `--quiet` | `-q` / `--quiet` | Not available |
 | Aliases | `rm`, `remove`, `delete` | `rm` only | `file untrack` |
 
@@ -237,3 +237,7 @@ rm -n uses the short flag and exits via SIGPIPE on a closed pipe.
 ## Wave AE Notes (`DFP-20`)
 
 - `libra rm -f` cleanly removes a tracked file entry from the index even when the working-tree path has been replaced by a directory (`t4013#216`).
+
+## Wave AH Notes (`CSR2-01`)
+
+- **Real sparse-checkout enforcement (`#551`)**: upgrades `--sparse` from a no-op to full Git sparse-checkout semantics—refusing removal of out-of-cone `skip-worktree` entries by default and permitting removal when `--sparse` is given (`t3602` / `TC-2671..TC-2674`).

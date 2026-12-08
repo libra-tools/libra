@@ -458,9 +458,7 @@ pub async fn execute_safe(mut args: ShowArgs, output: &OutputConfig) -> CliResul
             )
             .await?;
             if !rendered.is_empty() {
-                let mut pager = Pager::with_config(output)?;
-                pager.write_str(&rendered)?;
-                pager.finish()?;
+                write_show_bytes(&rendered, output).await?;
             }
         }
         return Ok(());
@@ -771,9 +769,7 @@ async fn render_show_human(args: &ShowArgs, color_enabled: bool) -> CliResult<Ve
                 }
                 _ => {
                     // Not a tag, lightweight tag, or tag doesn't exist: show as commit.
-                    return show_commit(&commit_hash, args, color_enabled)
-                        .await
-                        .map(String::into_bytes);
+                    return show_commit(&commit_hash, args, color_enabled).await;
                 }
             }
         }
@@ -846,9 +842,9 @@ async fn render_show_quiet_commit_header(
     commit_hash: &ObjectHash,
     args: &ShowArgs,
     color_enabled: bool,
-) -> CliResult<String> {
-    let commit =
-        load_object::<Commit>(commit_hash).map_err(|e| show_object_load_error(commit_hash, e))?;
+) -> CliResult<Vec<u8>> {
+    let commit = libra_core::utils::i18n::load_commit_decoded(commit_hash)
+        .map_err(|e| show_object_load_error(commit_hash, e))?;
     let note_blocks = show_note_blocks(&commit, args).await;
     let notes = note_blocks
         .iter()
@@ -872,7 +868,16 @@ async fn render_show_quiet_commit_header(
         &sig_block,
         true,
     );
-    Ok(output)
+    let log_output_encoding = libra_core::utils::i18n::read_log_output_encoding()
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to read i18n.logOutputEncoding: {e:#}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    Ok(libra_core::utils::i18n::encode_log_output_bytes(
+        &output,
+        log_output_encoding.as_deref(),
+    ))
 }
 
 /// Shows an object by hash after resolving its object type.
@@ -891,9 +896,7 @@ fn show_object_by_hash<'a>(
             .map_err(|e| show_object_load_error(hash, e))?;
 
         match obj_type {
-            ObjectType::Commit => show_commit(hash, args, color_enabled)
-                .await
-                .map(String::into_bytes),
+            ObjectType::Commit => show_commit(hash, args, color_enabled).await,
             ObjectType::Tag => show_tag_by_hash(hash, args, color_enabled).await,
             ObjectType::Tree => show_tree(hash, display_name).await.map(String::into_bytes),
             ObjectType::Blob => show_blob(hash, blob_path, args).await,
@@ -940,10 +943,11 @@ async fn show_commit(
     commit_hash: &ObjectHash,
     args: &ShowArgs,
     color_enabled: bool,
-) -> CliResult<String> {
-    // Load the commit before rendering any metadata or diff output.
-    let commit =
-        load_object::<Commit>(commit_hash).map_err(|e| show_object_load_error(commit_hash, e))?;
+) -> CliResult<Vec<u8>> {
+    // Load the commit safely via raw commit decoding before rendering any
+    // metadata or diff output (supporting non-UTF-8 `encoding` headers).
+    let commit = libra_core::utils::i18n::load_commit_decoded(commit_hash)
+        .map_err(|e| show_object_load_error(commit_hash, e))?;
 
     let diff_filter = crate::command::diff::parse_diff_filter(args.diff_filter.as_deref())
         .map_err(|error| {
@@ -952,20 +956,20 @@ async fn show_commit(
         })?;
     let matched_paths = show_effective_paths(&commit, &args.pathspec).await?;
     if args.full_diff && !args.pathspec.is_empty() && matched_paths.is_empty() {
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
     let filtered_engine = if let Some(filter) = &diff_filter {
         let mut engine = commit_diff_output_for_show(&commit, args).await?;
         crate::command::diff::apply_diff_filter(&mut engine.files, filter);
         if engine.files.is_empty() {
             // Nothing matches: `show` prints nothing for this commit.
-            return Ok(String::new());
+            return Ok(Vec::new());
         }
         Some(engine)
     } else {
         None
     };
-    let mut output = String::new();
+    let mut header_output = String::new();
     let note_blocks = show_note_blocks(&commit, args).await;
     let notes = note_blocks
         .iter()
@@ -980,7 +984,7 @@ async fn show_commit(
     };
     let sig_block = show_commit_signature_block(&commit, args).await?;
     display_commit_info(
-        &mut output,
+        &mut header_output,
         &commit,
         args,
         color_enabled,
@@ -995,12 +999,28 @@ async fn show_commit(
             .is_some_and(|pretty| pretty.starts_with("format:") || pretty.starts_with("tformat:"));
     if !custom_format {
         for (notes_ref, text) in &note_blocks {
-            output.push_str(&crate::command::log::notes_block_for_ref(notes_ref, text));
+            header_output.push_str(&crate::command::log::notes_block_for_ref(notes_ref, text));
         }
     }
 
-    // Render patch-style details when requested.
+    let log_output_encoding = libra_core::utils::i18n::read_log_output_encoding()
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to read i18n.logOutputEncoding: {e:#}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let mut out_bytes = libra_core::utils::i18n::encode_log_output_bytes(
+        &header_output,
+        log_output_encoding.as_deref(),
+    );
+
+    // Render patch-style details when requested (diff hunks are NOT transcoded
+    // by `i18n.logOutputEncoding`, matching Git).
+    let mut output = String::new();
     if !args.no_patch {
+        let quote_path = crate::command::diff::options::configured_core_quote_path()
+            .await
+            .map_err(CliError::from)?;
         let paths = if let Some(engine) = &filtered_engine {
             engine
                 .files
@@ -1071,7 +1091,11 @@ async fn show_commit(
                 {
                     continue;
                 }
-                rendered_lines.push_str(&format!("{}\t{}\n", status, file.path.display()));
+                let display_path = crate::command::diff::render::quote_c_style_path(
+                    &file.path.to_string_lossy(),
+                    quote_path,
+                );
+                rendered_lines.push_str(&format!("{status}\t{display_path}\n"));
             }
             if !rendered_lines.is_empty() {
                 output.push('\n');
@@ -1081,14 +1105,16 @@ async fn show_commit(
             // Show the raw diff format, matching `git show --raw`:
             // `:<old-mode> <new-mode> <old-sha> <new-sha> <status>\t<path>`.
             let raw_lines = if let Some(engine) = &filtered_engine {
-                let text = crate::command::diff::render::format_diff_raw(engine, false, false);
+                let text = crate::command::diff::render::format_diff_raw_with_quote(
+                    engine, false, false, quote_path,
+                );
                 if text.is_empty() {
                     text
                 } else {
                     format!("{}\n", text.trim_end_matches('\n'))
                 }
             } else {
-                raw_diff_lines_for_commit(&commit, &paths).await?
+                raw_diff_lines_for_commit(&commit, &paths, quote_path).await?
             };
             if !raw_lines.is_empty() {
                 output.push('\n');
@@ -1100,7 +1126,11 @@ async fn show_commit(
             if !changed_files.is_empty() {
                 output.push('\n');
                 for file in changed_files {
-                    output.push_str(&format!("{}\n", file.path.display()));
+                    let display_path = crate::command::diff::render::quote_c_style_path(
+                        &file.path.to_string_lossy(),
+                        quote_path,
+                    );
+                    output.push_str(&format!("{display_path}\n"));
                 }
             }
         } else {
@@ -1112,7 +1142,8 @@ async fn show_commit(
             }
         }
     }
-    Ok(output)
+    out_bytes.extend_from_slice(output.as_bytes());
+    Ok(out_bytes)
 }
 
 /// Build the `--summary` view from a commit's full unified diff text: one
@@ -1178,16 +1209,22 @@ fn reconstruct_identical_diff_path(body: &str) -> Option<String> {
 /// directly from the commit and its first-parent trees so it is mode-aware (a
 /// same-content file whose mode changed still shows as `M`, matching Git —
 /// reachable e.g. for history imported from Git) and path-ordered.
-async fn raw_diff_lines_for_commit(commit: &Commit, paths: &[PathBuf]) -> CliResult<String> {
+async fn raw_diff_lines_for_commit(
+    commit: &Commit,
+    paths: &[PathBuf],
+    quote_path: bool,
+) -> CliResult<String> {
     let new_map = tree_entry_map(&commit.tree_id)?;
     let old_map = if let Some(parent) = commit.parent_commit_ids.first() {
-        let parent_commit =
-            load_object::<Commit>(parent).map_err(|e| show_object_load_error(parent, e))?;
+        let parent_commit = libra_core::utils::i18n::load_commit_decoded(parent)
+            .map_err(|e| show_object_load_error(parent, e))?;
         tree_entry_map(&parent_commit.tree_id)?
     } else {
         BTreeMap::new()
     };
-    Ok(build_raw_lines(&old_map, &new_map, paths))
+    Ok(build_raw_lines_with_quote(
+        &old_map, &new_map, paths, quote_path,
+    ))
 }
 
 /// Map each blob path in a tree to its `(octal-mode, abbreviated-id)`.
@@ -1208,10 +1245,20 @@ fn tree_entry_map(tree_id: &ObjectHash) -> CliResult<BTreeMap<PathBuf, (String, 
 /// by `paths`): added paths show a zeroed old side, deleted paths a zeroed new
 /// side, and a path present on both sides is `M` when its `(mode, id)` differs
 /// (so a mode-only change is reported, like Git). Output is path-ordered.
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_raw_lines(
     old_map: &BTreeMap<PathBuf, (String, String)>,
     new_map: &BTreeMap<PathBuf, (String, String)>,
     paths: &[PathBuf],
+) -> String {
+    build_raw_lines_with_quote(old_map, new_map, paths, true)
+}
+
+fn build_raw_lines_with_quote(
+    old_map: &BTreeMap<PathBuf, (String, String)>,
+    new_map: &BTreeMap<PathBuf, (String, String)>,
+    paths: &[PathBuf],
+    quote_path: bool,
 ) -> String {
     const ZERO_MODE: &str = "000000";
     let zero_sha = "0".repeat(7);
@@ -1248,9 +1295,10 @@ fn build_raw_lines(
                 }
                 (None, None) => continue,
             };
+        let display_path =
+            crate::command::diff::render::quote_c_style_path(&path.to_string_lossy(), quote_path);
         out.push_str(&format!(
-            ":{old_mode} {new_mode} {old_sha} {new_sha} {status}\t{}\n",
-            path.display()
+            ":{old_mode} {new_mode} {old_sha} {new_sha} {status}\t{display_path}\n"
         ));
     }
     out
@@ -1285,8 +1333,8 @@ fn show_pathspec_set(raw: &[String]) -> CliResult<Option<PathspecSet>> {
 }
 
 async fn validate_commit_output(commit_hash: &ObjectHash, args: &ShowArgs) -> CliResult<()> {
-    let commit =
-        load_object::<Commit>(commit_hash).map_err(|e| show_object_load_error(commit_hash, e))?;
+    let commit = libra_core::utils::i18n::load_commit_decoded(commit_hash)
+        .map_err(|e| show_object_load_error(commit_hash, e))?;
 
     if args.no_patch {
         return Ok(());
@@ -1349,9 +1397,7 @@ async fn show_tag_by_hash(
         }
         Ok(tag::TagObject::Commit(commit)) => {
             // Lightweight tags point directly to commits.
-            show_commit(&commit.id, args, color_enabled)
-                .await
-                .map(String::into_bytes)
+            show_commit(&commit.id, args, color_enabled).await
         }
         Ok(_) => Err(show_unsupported_object_type_error("tag target")),
         Err(e) => Err(show_object_load_error(hash, e)),
@@ -1489,8 +1535,8 @@ async fn show_commit_file(rev: &str, file_path: &str, args: &ShowArgs) -> CliRes
         .await
         .map_err(|_| show_bad_revision_error(rev))?;
 
-    let commit =
-        load_object::<Commit>(&commit_hash).map_err(|e| show_object_load_error(commit_hash, e))?;
+    let commit = libra_core::utils::i18n::load_commit_decoded(&commit_hash)
+        .map_err(|e| show_object_load_error(commit_hash, e))?;
 
     // ADR-LG-05 item 3: `<rev>:<dir>` renders the subtree exactly like
     // `<rev>^{tree}` does, so walk each path component and keep the object
@@ -1548,8 +1594,8 @@ async fn validate_commit_file(rev: &str, file_path: &str) -> CliResult<()> {
         .await
         .map_err(|_| show_bad_revision_error(rev))?;
 
-    let commit =
-        load_object::<Commit>(&commit_hash).map_err(|e| show_object_load_error(commit_hash, e))?;
+    let commit = libra_core::utils::i18n::load_commit_decoded(&commit_hash)
+        .map_err(|e| show_object_load_error(commit_hash, e))?;
 
     let tree = load_object::<Tree>(&commit.tree_id)
         .map_err(|e| show_object_load_error(commit.tree_id, e))?;
@@ -2074,8 +2120,8 @@ async fn collect_commit_output(
     path_specs: Option<&PathspecSet>,
     args: &ShowArgs,
 ) -> CliResult<ShowOutput> {
-    let commit =
-        load_object::<Commit>(commit_hash).map_err(|e| show_object_load_error(commit_hash, e))?;
+    let commit = libra_core::utils::i18n::load_commit_decoded(commit_hash)
+        .map_err(|e| show_object_load_error(commit_hash, e))?;
     let (subject, body) = split_subject_and_body(&commit.message);
     let files = match path_specs {
         Some(set) if !set.is_empty() => {

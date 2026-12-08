@@ -1715,40 +1715,28 @@ pub async fn get_reachable_commits(
     commit_hash: String,
     depth: Option<usize>,
 ) -> Result<Vec<Commit>, CliError> {
-    let mut queue = VecDeque::new();
-    let mut commit_set: HashSet<ObjectHash> = HashSet::new();
-    let mut reachable_commits: Vec<Commit> = Vec::new();
-    let shallow = load_walk_shallow()?;
-
-    // Push the initial commit with depth 0
     let initial_hash = crate::internal::object_format::parse_repo_oid(&commit_hash)
         .map_err(|_| log_invalid_object_error(&commit_hash))?;
-    queue.push_back((initial_hash, 0)); // (commit_id, current_depth)
-
-    while let Some((commit_id, current_depth)) = queue.pop_front() {
-        // If we've already seen this commit, skip it
-        if !commit_set.insert(commit_id) {
-            continue;
-        }
-
-        let commit = load_commit_checked(&commit_id)?;
-
-        // If depth is limited and the current depth exceeds the limit, skip further processing
-        if let Some(max_depth) = depth
-            && current_depth >= max_depth
-        {
-            continue;
-        }
-
-        // Add parent commits to the queue with incremented depth
-        for parent_commit_id in history_parents(&shallow, &commit) {
-            queue.push_back((*parent_commit_id, current_depth + 1));
-        }
-
-        // Add the current commit to the result list
-        reachable_commits.push(commit);
-    }
-    Ok(reachable_commits)
+    libra_core::internal::tag::collect_reachable_commits_checked(initial_hash, depth).map_err(
+        |err| match err {
+            libra_core::internal::tag::CommitAncestryError::Cycle => {
+                CliError::fatal("commit ancestry contains a cycle")
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+            }
+            libra_core::internal::tag::CommitAncestryError::Shallow(error) => {
+                log_repo_corrupt_error(error.to_string()).with_hint(error.hint())
+            }
+            libra_core::internal::tag::CommitAncestryError::NotACommit { oid, kind } => {
+                CliError::fatal(format!("object {oid} is a {kind}, not a commit"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                    .with_exit_code(128)
+            }
+            libra_core::internal::tag::CommitAncestryError::LoadCommit(error) => {
+                log_missing_history_error(error)
+            }
+        },
+    )
 }
 
 // Ordered as they should appear in log
@@ -2229,7 +2217,8 @@ async fn collect_all_reference_tips() -> CliResult<Vec<ObjectHash>> {
     // deterministic and match Git regardless of database row order.
     let mut refs: Vec<(String, ObjectHash)> = Vec::new();
     let mut seen_ref_names: HashSet<String> = HashSet::new();
-    let replace_base = replace_ref_base();
+    let replace_base = libra_core::internal::replace::effective_replace_ref_base()
+        .unwrap_or_else(|_| "refs/replace/".to_string());
 
     let branches = Branch::list_branches_result(None)
         .await
@@ -2508,8 +2497,15 @@ pub(crate) fn reset_debug_log_commits_loaded() {
     LOG_COMMITS_LOADED.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
+fn load_commit_decoded_safe(
+    commit_id: &ObjectHash,
+) -> Result<Commit, git_internal::errors::GitError> {
+    crate::command::ensure_lazy_fetch_port_registered();
+    libra_core::utils::i18n::load_commit_decoded(commit_id)
+}
+
 fn load_commit_checked(commit_id: &ObjectHash) -> Result<Commit, CliError> {
-    match load_object::<Commit>(commit_id) {
+    match load_commit_decoded_safe(commit_id) {
         Ok(commit) => Ok(commit),
         Err(err) => {
             const MAX_TAG_PROBE_BYTES: u64 = 64 * 1024 * 1024;
@@ -3064,7 +3060,7 @@ async fn commit_touches_path_follow(
         return Ok(current_blob.map(|_| target.clone()));
     };
 
-    let parent_commit = load_object::<Commit>(&parent_id)
+    let parent_commit = load_commit_decoded_safe(&parent_id)
         .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
     let parent_tree = load_object::<Tree>(&parent_commit.tree_id)
         .map_err(|e| log_repo_corrupt_error(format!("failed to load parent tree: {e}")))?;
@@ -3228,27 +3224,6 @@ fn validate_line_range_args(
     Ok(())
 }
 
-/// The replace-ref namespace, honouring `GIT_REPLACE_REF_BASE`.
-fn replace_ref_base() -> String {
-    let base = std::env::var("GIT_REPLACE_REF_BASE")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "refs/replace/".to_string());
-    if base.ends_with('/') {
-        base
-    } else {
-        format!("{base}/")
-    }
-}
-
-/// Whether a replace ref maps `id` to another object.
-fn has_replace_ref(id: &ObjectHash) -> bool {
-    util::storage_path()
-        .join(replace_ref_base())
-        .join(id.to_string())
-        .exists()
-}
-
 /// Resolve every `--find-object` operand (full OID, unique abbreviated OID, or
 /// object spec such as `HEAD:file` / `HEAD^{tree}`), verifying that the object
 /// exists in the repository and is either a `blob` or a `tree`.
@@ -3337,7 +3312,7 @@ async fn commit_touches_objects(commit: &Commit, targets: &HashSet<ObjectHash>) 
     }
 
     if parents.len() == 1 {
-        let parent = load_object::<Commit>(&parents[0])
+        let parent = load_commit_decoded_safe(&parents[0])
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
         let parent_tree = load_object::<Tree>(&parent.tree_id)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
@@ -3374,7 +3349,7 @@ async fn commit_touches_objects(commit: &Commit, targets: &HashSet<ObjectHash>) 
     let mut parent_items_list = Vec::with_capacity(parents.len());
     let mut parent_trees_list = Vec::with_capacity(parents.len());
     for parent_id in parents {
-        let parent = load_object::<Commit>(parent_id)
+        let parent = load_commit_decoded_safe(parent_id)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
         let parent_tree = load_object::<Tree>(&parent.tree_id)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
@@ -3758,7 +3733,7 @@ fn exact_rename_predecessor(commit: &Commit, path: &PathBuf) -> CliResult<Option
     let Some(cur_blob) = cur_items.get(path).copied() else {
         return Ok(None);
     };
-    let parent_commit = load_object::<Commit>(&parent_id)
+    let parent_commit = load_commit_decoded_safe(&parent_id)
         .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
     let parent_tree = load_object::<Tree>(&parent_commit.tree_id)
         .map_err(|e| log_repo_corrupt_error(format!("failed to load parent tree: {e}")))?;
@@ -3785,7 +3760,7 @@ fn merge_matches_any_parent_for_path(commit: &Commit, path: &Path) -> CliResult<
     }
     let cur_entry = lookup_tree_entry(&commit.tree_id, path)?.map(|(_, id)| id);
     for parent_id in parents {
-        let parent_commit = load_object::<Commit>(parent_id)
+        let parent_commit = load_commit_decoded_safe(parent_id)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
         let parent_entry = lookup_tree_entry(&parent_commit.tree_id, path)?.map(|(_, id)| id);
         if parent_entry == cur_entry {
@@ -4362,6 +4337,12 @@ async fn execute_walk_reflogs(
     }
 
     let mut sink = LogSink::open(args, output).await?;
+    let log_output_encoding = libra_core::utils::i18n::read_log_output_encoding()
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to read i18n.logOutputEncoding: {e:#}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
     let total = selected.len();
 
     for (pos, (reflog_idx, entry, commit)) in selected.into_iter().enumerate() {
@@ -4424,16 +4405,20 @@ async fn execute_walk_reflogs(
         }
 
         let is_last = pos + 1 == total;
+        let rendered_bytes = libra_core::utils::i18n::encode_log_output_bytes(
+            &rendered,
+            log_output_encoding.as_deref(),
+        );
         if args.null {
-            sink.write_str(&rendered)?;
+            sink.write_bytes(&rendered_bytes)?;
             sink.write_str("\0")?;
         } else if custom_no_terminator {
-            sink.write_str(&rendered)?;
+            sink.write_bytes(&rendered_bytes)?;
             if !is_last {
                 sink.write_str("\n")?;
             }
         } else {
-            sink.write_str(&rendered)?;
+            sink.write_bytes(&rendered_bytes)?;
             if !rendered.ends_with('\n') {
                 sink.write_str("\n")?;
             }
@@ -4628,7 +4613,7 @@ async fn execute_safe_with_diff_formats(
     let initial_line_ranges = if args.line_range.is_empty() {
         Vec::new()
     } else {
-        let start_commit = load_object::<Commit>(&start_commits[0])
+        let start_commit = load_commit_decoded_safe(&start_commits[0])
             .map_err(|e| log_missing_history_error(format!("failed to load start commit: {e}")))?;
         resolve_line_ranges_from_commit(&args.line_range, &start_commit)?
     };
@@ -4861,6 +4846,12 @@ async fn execute_safe_with_diff_formats(
         std::collections::HashMap::new()
     };
 
+    let log_output_encoding = libra_core::utils::i18n::read_log_output_encoding()
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to read i18n.logOutputEncoding: {e:#}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
     let decorate_colors = resolve_decorate_colors(color_enabled).await?;
     let mut first_commit = true;
     for selected in selected_commits {
@@ -4977,7 +4968,7 @@ async fn execute_safe_with_diff_formats(
             if shallow.is_boundary(&commit.id) {
                 ref_msgs.push(paint(&decorate_colors.grafted, "grafted", color_enabled));
             }
-            if has_replace_ref(&commit.id) {
+            if libra_core::internal::replace::has_replace_ref(&commit.id) {
                 ref_msgs.push(paint(&decorate_colors.grafted, "replaced", color_enabled));
             }
             let ref_msgs_plain: Vec<String> =
@@ -5096,6 +5087,7 @@ async fn execute_safe_with_diff_formats(
         {
             message = apply_graph_to_message(&message, graph, padding);
         }
+        let header_msg_end = message.len();
 
         let line_range_paths: Vec<PathBuf> = commit_line_ranges
             .as_ref()
@@ -5443,18 +5435,35 @@ async fn execute_safe_with_diff_formats(
             }
         }
 
-        if let Some(prefix) = args.line_prefix.as_deref()
+        let (header_part, diff_part) = if let Some(prefix) = args.line_prefix.as_deref()
             && !prefix.is_empty()
             && !args.null
         {
-            message = crate::command::diff::render::apply_line_prefix(&message, prefix);
-        }
+            let h =
+                crate::command::diff::render::apply_line_prefix(&message[..header_msg_end], prefix);
+            let d = if header_msg_end < message.len() {
+                crate::command::diff::render::apply_line_prefix(&message[header_msg_end..], prefix)
+            } else {
+                String::new()
+            };
+            (h, d)
+        } else {
+            (
+                message[..header_msg_end].to_string(),
+                message[header_msg_end..].to_string(),
+            )
+        };
+        let mut out_bytes = libra_core::utils::i18n::encode_log_output_bytes(
+            &header_part,
+            log_output_encoding.as_deref(),
+        );
+        out_bytes.extend_from_slice(diff_part.as_bytes());
 
         if args.null {
             if !(name_only || name_status) {
-                message.push('\0');
+                out_bytes.push(0);
             }
-            pager.write_str(&message)?;
+            pager.write_bytes(&out_bytes)?;
         } else {
             let custom_no_terminator = matches!(
                 format_type,
@@ -5479,9 +5488,9 @@ async fn execute_safe_with_diff_formats(
                     pager.write_str("\n")?;
                 }
             }
-            pager.write_str(&message)?;
-            if !message.is_empty()
-                && !message.ends_with('\n')
+            pager.write_bytes(&out_bytes)?;
+            if !out_bytes.is_empty()
+                && !out_bytes.ends_with(b"\n")
                 && !matches!(format_type, FormatType::Separator)
                 && !custom_no_terminator
             {
@@ -5879,11 +5888,15 @@ impl LogSink {
     }
 
     fn write_str(&mut self, text: &str) -> CliResult<()> {
+        self.write_bytes(text.as_bytes())
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> CliResult<()> {
         match self {
-            LogSink::Pager(pager) => pager.write_str(text),
+            LogSink::Pager(pager) => pager.write_bytes(bytes),
             LogSink::File(file) => {
                 use std::io::Write;
-                file.write_all(text.as_bytes()).map_err(|error| {
+                file.write_all(bytes).map_err(|error| {
                     CliError::fatal(format!("failed to write --output file: {error}"))
                         .with_stable_code(StableErrorCode::IoWriteFailed)
                 })
@@ -5980,7 +5993,7 @@ async fn run_log(
     let initial_line_ranges = if args.line_range.is_empty() {
         Vec::new()
     } else {
-        let start_commit = load_object::<Commit>(&start_commits[0])
+        let start_commit = load_commit_decoded_safe(&start_commits[0])
             .map_err(|e| log_missing_history_error(format!("failed to load start commit: {e}")))?;
         resolve_line_ranges_from_commit(&args.line_range, &start_commit)?
     };
@@ -6269,7 +6282,7 @@ fn commit_changes_string_count(commit: &Commit, needle: &str) -> Result<bool, Cl
 
     let new_blobs = load_tree_blobs(&commit.tree_id)?;
     let old_blobs = if let Some(parent_id) = first_history_parent(commit)? {
-        let parent = load_object::<Commit>(&parent_id).map_err(|e| {
+        let parent = load_commit_decoded_safe(&parent_id).map_err(|e| {
             log_repo_corrupt_error(format!("failed to load parent commit {parent_id}: {e}"))
         })?;
         load_tree_blobs(&parent.tree_id)?
@@ -6346,7 +6359,7 @@ fn commit_diff_matches_regex(commit: &Commit, regex: &regex::Regex) -> Result<bo
 
     let new_blobs = load_tree_blobs(&commit.tree_id)?;
     let old_blobs = if let Some(parent_id) = first_history_parent(commit)? {
-        let parent = load_object::<Commit>(&parent_id).map_err(|e| {
+        let parent = load_commit_decoded_safe(&parent_id).map_err(|e| {
             log_repo_corrupt_error(format!("failed to load parent commit {parent_id}: {e}"))
         })?;
         load_tree_blobs(&parent.tree_id)?
@@ -6529,7 +6542,7 @@ async fn changed_files_for_commit_with(
 
     let old_blobs: Vec<(PathBuf, ObjectHash)> = if let Some(parent) = first_history_parent(commit)?
     {
-        let parent_commit = load_object::<Commit>(&parent)
+        let parent_commit = load_commit_decoded_safe(&parent)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
         let parent_tree = load_object::<Tree>(&parent_commit.tree_id)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent tree: {e}")))?;
@@ -6724,7 +6737,7 @@ async fn compute_commit_stat_filtered(
 
     let old_blobs: Vec<(PathBuf, ObjectHash)> = if let Some(parent) = first_history_parent(commit)?
     {
-        let parent_commit = load_object::<Commit>(&parent)
+        let parent_commit = load_commit_decoded_safe(&parent)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
         let parent_tree = load_object::<Tree>(&parent_commit.tree_id)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent tree: {e}")))?;
@@ -6784,7 +6797,7 @@ async fn compute_commit_dirstat_filtered(
     let new_blobs: Vec<(PathBuf, ObjectHash)> = tree.get_plain_items()?;
     let old_blobs: Vec<(PathBuf, ObjectHash)> = if let Some(parent) = first_history_parent(commit)?
     {
-        let parent_commit = load_object::<Commit>(&parent)
+        let parent_commit = load_commit_decoded_safe(&parent)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
         let parent_tree = load_object::<Tree>(&parent_commit.tree_id)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent tree: {e}")))?;
@@ -7813,7 +7826,7 @@ fn simplify_history_by_decoration(
                         }
                     } else if *ext_visits < MAX_SIMPLIFY_EXTERNAL_ANCESTOR_VISITS {
                         *ext_visits += 1;
-                        if let Ok(ext_commit) = load_object::<Commit>(&node) {
+                        if let Ok(ext_commit) = load_commit_decoded_safe(&node) {
                             for &p in history_parents(shallow, &ext_commit) {
                                 if proper_ancestors.insert(p) {
                                     queue.push_back(p);
@@ -7880,7 +7893,8 @@ async fn create_reference_commit_map() -> CliResult<HashMap<ObjectHash, Vec<Refe
             commit_to_refs.entry(commit_id).or_default().push(reference);
         }
     };
-    let replace_base = replace_ref_base();
+    let replace_base = libra_core::internal::replace::effective_replace_ref_base()
+        .unwrap_or_else(|_| "refs/replace/".to_string());
 
     let all_branches = Branch::list_branches_result(None)
         .await
@@ -8098,7 +8112,7 @@ async fn generate_cc_diff(
     let merge_blobs = tree_blob_map(&commit.tree_id)?;
     let mut parent_maps = Vec::new();
     for parent_id in parents {
-        let parent = load_object::<Commit>(parent_id)
+        let parent = load_commit_decoded_safe(parent_id)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
         parent_maps.push(tree_blob_map(&parent.tree_id)?);
     }
@@ -8581,7 +8595,7 @@ pub(crate) async fn generate_diff_with_options(
     // old_blobs from first parent if exists
     let old_blobs: Vec<(PathBuf, ObjectHash)> = if let Some(parent) = first_history_parent(commit)?
     {
-        let parent_commit = load_object::<Commit>(&parent)
+        let parent_commit = load_commit_decoded_safe(&parent)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
         let parent_tree = load_object::<Tree>(&parent_commit.tree_id)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent tree: {e}")))?;

@@ -29,7 +29,7 @@ use serde::Serialize;
 
 use crate::{
     command::{diff, editor, load_object, read_symlink_blob_bytes, save_object_to_storage, status},
-    common_utils::{check_conventional_commits_message, format_commit_msg, parse_commit_msg},
+    common_utils::{check_conventional_commits_message, parse_commit_msg},
     internal::{
         ai::automation::{VCS_EVENT_POST_COMMIT, dispatch_current_repo_vcs_event_to_history},
         branch::Branch,
@@ -3158,6 +3158,11 @@ async fn run_commit_with_index(
     } else {
         None
     };
+    let commit_encoding = libra_core::utils::i18n::read_commit_encoding()
+        .await
+        .map_err(|error| {
+            CommitError::InvalidConfig(format!("failed to read i18n.commitEncoding: {error:#}"))
+        })?;
     let (message, prepare_modified) = Box::pin(resolve_final_message(
         &args,
         output,
@@ -3176,6 +3181,7 @@ async fn run_commit_with_index(
             && args.squash.is_none()
             && args.reuse_message.is_none()
             && args.reedit_message.is_none(),
+        commit_encoding.as_deref(),
     ))
     .await?;
     // Preserve existing message/diff preflight errors (including `commit -v`)
@@ -3221,12 +3227,11 @@ async fn run_commit_with_index(
         if parents_commit_ids.len() > 1 {
             return Err(CommitError::AmendUnsupported);
         }
-        let parent_commit = load_object::<Commit>(&parents_commit_ids[0]).map_err(|e| {
-            CommitError::ParentCommitLoad {
+        let parent_commit = libra_core::utils::i18n::load_commit_decoded(&parents_commit_ids[0])
+            .map_err(|e| CommitError::ParentCommitLoad {
                 commit_id: parents_commit_ids[0].to_string(),
                 detail: e.to_string(),
-            }
-        })?;
+            })?;
         let grandpa_commit_id = parent_commit.parent_commit_ids.clone();
 
         // Git-compatible amend authorship: preserve the original commit's author
@@ -3291,6 +3296,7 @@ async fn run_commit_with_index(
                 output,
                 !skip_commit_msg,
                 args.allow_empty_message,
+                commit_encoding.as_deref(),
             )
             .await?;
         }
@@ -3353,13 +3359,17 @@ async fn run_commit_with_index(
         );
 
         if dry_run {
-            let commit = Commit::new(
-                author,
-                committer,
+            let encoded = libra_core::utils::i18n::build_encoded_commit_bytes(
                 tree.id,
                 grandpa_commit_id,
-                &format_commit_msg(&commit_message, None),
-            );
+                author,
+                committer,
+                &commit_message,
+                commit_encoding.as_deref(),
+                None,
+            )
+            .map_err(|e| CommitError::ObjectStorage(format!("failed to serialize commit: {e}")))?;
+            let commit = encoded.commit;
             return Ok(CommitOutcome {
                 output: with_sequence_warnings(
                     build_commit_output(
@@ -3392,24 +3402,26 @@ async fn run_commit_with_index(
         let gpg_sig = match signing_policy {
             crate::command::history_config::CommitSigningPolicy::Disable => None,
             crate::command::history_config::CommitSigningPolicy::Force => {
-                vault_sign_commit_with_key(
+                vault_sign_commit_with_key_and_encoding(
                     &tree.id,
                     &grandpa_commit_id,
                     &author,
                     &committer,
                     &commit_message,
+                    commit_encoding.as_deref(),
                     true,
                     gpg_sign_keyid,
                 )
                 .await?
             }
             crate::command::history_config::CommitSigningPolicy::InheritVault => {
-                vault_sign_commit_with_key(
+                vault_sign_commit_with_key_and_encoding(
                     &tree.id,
                     &grandpa_commit_id,
                     &author,
                     &committer,
                     &commit_message,
+                    commit_encoding.as_deref(),
                     false,
                     None,
                 )
@@ -3417,13 +3429,17 @@ async fn run_commit_with_index(
             }
         };
 
-        let commit = Commit::new(
-            author,
-            committer,
+        let encoded = libra_core::utils::i18n::build_encoded_commit_bytes(
             tree.id,
             grandpa_commit_id,
-            &format_commit_msg(&commit_message, gpg_sig.as_deref()),
-        );
+            author,
+            committer,
+            &commit_message,
+            commit_encoding.as_deref(),
+            gpg_sig.as_deref(),
+        )
+        .map_err(|e| CommitError::ObjectStorage(format!("failed to serialize commit: {e}")))?;
+        let commit = encoded.commit;
 
         // CS-19a/19b/19c Phase 1: snapshot notes rewrite config and per-ref
         // baseline BEFORE writing the amended commit object and moving HEAD.
@@ -3440,6 +3456,7 @@ async fn run_commit_with_index(
         let mut sequence_warnings = persist_commit_and_conclude_stopped(
             &storage,
             &commit,
+            Some(&encoded.raw_bytes),
             &commit_message,
             output,
             journal_snapshot,
@@ -3549,6 +3566,7 @@ async fn run_commit_with_index(
             output,
             !skip_commit_msg,
             args.allow_empty_message,
+            commit_encoding.as_deref(),
         )
         .await?;
     }
@@ -3601,13 +3619,17 @@ async fn run_commit_with_index(
     let files_changed = files_changed_for_index(parents_commit_ids.first(), &index)?;
 
     if dry_run {
-        let commit = Commit::new(
-            author,
-            committer,
+        let encoded = libra_core::utils::i18n::build_encoded_commit_bytes(
             tree.id,
             parents_commit_ids,
-            &format_commit_msg(&commit_message, None),
-        );
+            author,
+            committer,
+            &commit_message,
+            commit_encoding.as_deref(),
+            None,
+        )
+        .map_err(|e| CommitError::ObjectStorage(format!("failed to serialize commit: {e}")))?;
+        let commit = encoded.commit;
         let mut preview = build_commit_output(
             &commit,
             &commit_message,
@@ -3643,24 +3665,26 @@ async fn run_commit_with_index(
     let gpg_sig = match signing_policy {
         crate::command::history_config::CommitSigningPolicy::Disable => None,
         crate::command::history_config::CommitSigningPolicy::Force => {
-            vault_sign_commit_with_key(
+            vault_sign_commit_with_key_and_encoding(
                 &tree.id,
                 &parents_commit_ids,
                 &author,
                 &committer,
                 &commit_message,
+                commit_encoding.as_deref(),
                 true,
                 gpg_sign_keyid,
             )
             .await?
         }
         crate::command::history_config::CommitSigningPolicy::InheritVault => {
-            vault_sign_commit_with_key(
+            vault_sign_commit_with_key_and_encoding(
                 &tree.id,
                 &parents_commit_ids,
                 &author,
                 &committer,
                 &commit_message,
+                commit_encoding.as_deref(),
                 false,
                 None,
             )
@@ -3668,13 +3692,17 @@ async fn run_commit_with_index(
         }
     };
 
-    let commit = Commit::new(
-        author,
-        committer,
+    let encoded = libra_core::utils::i18n::build_encoded_commit_bytes(
         tree.id,
         parents_commit_ids,
-        &format_commit_msg(&commit_message, gpg_sig.as_deref()),
-    );
+        author,
+        committer,
+        &commit_message,
+        commit_encoding.as_deref(),
+        gpg_sig.as_deref(),
+    )
+    .map_err(|e| CommitError::ObjectStorage(format!("failed to serialize commit: {e}")))?;
+    let commit = encoded.commit;
 
     // INVARIANT: persist the commit object before moving HEAD so a crash after
     // ref update never points the branch at a missing object.
@@ -3685,6 +3713,7 @@ async fn run_commit_with_index(
     let mut sequence_warnings = persist_commit_and_conclude_stopped(
         &storage,
         &commit,
+        Some(&encoded.raw_bytes),
         &commit_message,
         output,
         journal_snapshot,
@@ -3824,6 +3853,7 @@ async fn resolve_final_message(
     merge_message_seed: Option<&str>,
     squash_message_seed: Option<&str>,
     keep_merge_comments: bool,
+    commit_encoding: Option<&str>,
 ) -> Result<(String, bool), CommitError> {
     let CommitMessageSettings {
         needs_editor,
@@ -3845,7 +3875,7 @@ async fn resolve_final_message(
     } else if args.has_message() {
         Some(join_message_paragraphs(&args.effective_messages()))
     } else if let Some(file_path) = &args.file {
-        let (text, had_non_utf8) = read_message_file_arg(file_path).await?;
+        let (text, had_non_utf8) = read_message_file_arg(file_path, commit_encoding).await?;
         if had_non_utf8 {
             eprintln!("{NON_UTF8_COMMIT_MESSAGE_WARNING}");
         }
@@ -3930,11 +3960,13 @@ async fn resolve_final_message(
         Some(text) => text.clone(),
         None => match &template_content {
             Some(template) => template.clone(),
-            None if args.amend && !parent_ids.is_empty() => load_object::<Commit>(&parent_ids[0])
-                // Strip any embedded `gpgsig` header so a signed parent's
-                // signature block does not seed the editor buffer.
-                .map(|commit| parse_commit_msg(&commit.message).0.to_string())
-                .unwrap_or_default(),
+            None if args.amend && !parent_ids.is_empty() => {
+                libra_core::utils::i18n::load_commit_decoded(&parent_ids[0])
+                    // Strip any embedded `encoding`/`gpgsig` header so a signed
+                    // parent's headers do not seed the editor buffer.
+                    .map(|commit| parse_commit_msg(&commit.message).0.to_string())
+                    .unwrap_or_default()
+            }
             None => String::new(),
         },
     };
@@ -3977,7 +4009,7 @@ async fn resolve_final_message(
     };
     let message_path = commit_message_path()?;
     let (prepared_buffer, prepare_modified) = if run_prepare_hook {
-        write_commit_message_file(&message_path, &buffer)?;
+        write_commit_message_file_encoded(&message_path, &buffer, commit_encoding)?;
         let hook_args = prepare_commit_msg_hook_args(
             args,
             parent_ids,
@@ -3996,7 +4028,7 @@ async fn resolve_final_message(
             output,
         )
         .await?;
-        let prepared = read_commit_message_file(&message_path)?;
+        let (prepared, _) = read_commit_message_file_encoded(&message_path, commit_encoding)?;
         let modified = prepared != buffer;
         (prepared, modified)
     } else {
@@ -4034,11 +4066,11 @@ async fn resolve_final_message(
                 .map(|session| vec![session.env_pair()])
                 .unwrap_or_default(),
         };
-        let edit_result = editor::edit_message_with_options(
+        let edit_result = edit_message_file_encoded(
             &message_path,
             &prepared_buffer,
             &editor_cmd,
-            true,
+            commit_encoding,
             &launch_opts,
         )
         .await;
@@ -4048,7 +4080,11 @@ async fn resolve_final_message(
                 .await
                 .map_err(CommitError::NestedEditorReentry)?;
         }
-        let raw = edit_result.map_err(|e| CommitError::EditorFailed(e.to_string()))?;
+        let (raw, editor_had_non_utf8) =
+            edit_result.map_err(|e| CommitError::EditorFailed(e.to_string()))?;
+        if editor_had_non_utf8 && commit_encoding.is_none() {
+            eprintln!("{NON_UTF8_COMMIT_MESSAGE_WARNING}");
+        }
         if let Some(pre_state) = pre_editor_state {
             let post_state = capture_editor_repo_state(Some(&pre_state)).await?;
             detect_nested_editor_state_change(&pre_state, &post_state)?;
@@ -4145,7 +4181,17 @@ async fn resolve_final_message(
     if args.trailers.is_empty() {
         Ok((resolved, prepare_modified))
     } else {
-        Ok((append_trailers(&resolved, &args.trailers), prepare_modified))
+        let trailer_config =
+            crate::internal::log::trailer::TrailerConfig::load(LocalIdentityTarget::CurrentRepo)
+                .await
+                .map_err(|err| CommitError::InvalidConfig(err.to_string()))?;
+        let updated = crate::internal::log::trailer::interpret_trailers(
+            &resolved,
+            &args.trailers,
+            &trailer_config,
+        )
+        .map_err(|err| CommitError::InvalidConfig(err.to_string()))?;
+        Ok((updated, prepare_modified))
     }
 }
 
@@ -4466,9 +4512,11 @@ async fn load_commit_for_message_source(spec: &str) -> Result<Commit, CommitErro
                 commit_id: spec.to_string(),
                 detail: e.to_string(),
             })?;
-    let commit = load_object::<Commit>(&hash).map_err(|e| CommitError::ParentCommitLoad {
-        commit_id: spec.to_string(),
-        detail: e.to_string(),
+    let commit = libra_core::utils::i18n::load_commit_decoded(&hash).map_err(|e| {
+        CommitError::ParentCommitLoad {
+            commit_id: spec.to_string(),
+            detail: e.to_string(),
+        }
     })?;
     Ok(commit)
 }
@@ -4941,8 +4989,13 @@ fn commit_message_path() -> Result<PathBuf, CommitError> {
         })
 }
 
-fn write_commit_message_file(path: &std::path::Path, message: &str) -> Result<(), CommitError> {
-    atomic_write::write_atomic(path, message.as_bytes(), false).map_err(|error| {
+fn write_commit_message_file_encoded(
+    path: &std::path::Path,
+    message: &str,
+    commit_encoding: Option<&str>,
+) -> Result<(), CommitError> {
+    let encoded_bytes = libra_core::utils::i18n::encode_from_utf8(message, commit_encoding);
+    atomic_write::write_atomic(path, &encoded_bytes, false).map_err(|error| {
         CommitError::MessageFileWrite {
             path: path.display().to_string(),
             detail: error.to_string(),
@@ -4965,50 +5018,15 @@ const MAX_COMMIT_MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Git's exact stderr diagnostic (`commit.c:1681-1684`) when a commit message
 /// contains invalid UTF-8 bytes or Unicode non-characters.
-const NON_UTF8_COMMIT_MESSAGE_WARNING: &str = "Warning: commit message did not conform to UTF-8.";
-
-fn is_unicode_noncharacter(ch: char) -> bool {
-    let cp = ch as u32;
-    (cp & 0xFFFE) == 0xFFFE || (0xFDD0..=0xFDEF).contains(&cp)
-}
+const NON_UTF8_COMMIT_MESSAGE_WARNING: &str =
+    libra_core::utils::i18n::NON_UTF8_COMMIT_MESSAGE_WARNING;
 
 /// Mirror Git's `ensure_utf8` (`commit.c:1630-1679`): validate UTF-8 while
 /// treating Unicode non-characters (`U+xxFFFE`, `U+xxFFFF`, `U+FDD0..=U+FDEF`)
 /// as non-conforming. Every byte that does not begin a valid non-noncharacter
 /// UTF-8 scalar is mapped from ISO-8859-1 (Latin-1) into two-byte UTF-8.
 fn ensure_commit_message_utf8(bytes: &[u8]) -> (String, bool) {
-    let mut out = String::with_capacity(bytes.len());
-    let mut had_non_utf8 = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] < 0x80 {
-            out.push(bytes[i] as char);
-            i += 1;
-            continue;
-        }
-        let max_end = (i + 4).min(bytes.len());
-        let mut decoded: Option<(char, usize)> = None;
-        for len in 2..=(max_end - i) {
-            if let Ok(s) = std::str::from_utf8(&bytes[i..i + len])
-                && let Some(ch) = s.chars().next()
-                && ch.len_utf8() == len
-            {
-                if !is_unicode_noncharacter(ch) {
-                    decoded = Some((ch, len));
-                }
-                break;
-            }
-        }
-        if let Some((ch, len)) = decoded {
-            out.push(ch);
-            i += len;
-        } else {
-            had_non_utf8 = true;
-            out.push(char::from(bytes[i]));
-            i += 1;
-        }
-    }
-    (out, had_non_utf8)
+    libra_core::utils::i18n::ensure_utf8_bytes(bytes)
 }
 
 async fn read_bounded_bytes<R: tokio::io::AsyncRead + Unpin>(
@@ -5037,9 +5055,14 @@ async fn read_bounded_bytes<R: tokio::io::AsyncRead + Unpin>(
     Ok(buf)
 }
 
-/// Read `-F <file>` or `-F -` (stdin) as bounded raw bytes and normalize
-/// invalid UTF-8 / Unicode non-characters per Git's `ensure_utf8`.
-async fn read_message_file_arg(file_path: &str) -> Result<(String, bool), CommitError> {
+/// Read `-F <file>` or `-F -` (stdin) as bounded raw bytes. When
+/// `commit_encoding` is configured (non-UTF-8), decode using that encoding
+/// without triggering the UTF-8 warning; otherwise validate/normalize per Git's
+/// `ensure_utf8`.
+async fn read_message_file_arg(
+    file_path: &str,
+    commit_encoding: Option<&str>,
+) -> Result<(String, bool), CommitError> {
     let raw_bytes = if file_path == "-" {
         read_bounded_bytes(tokio::io::stdin(), "-").await?
     } else {
@@ -5051,14 +5074,96 @@ async fn read_message_file_arg(file_path: &str) -> Result<(String, bool), Commit
         })?;
         read_bounded_bytes(file, file_path).await?
     };
-    Ok(ensure_commit_message_utf8(&raw_bytes))
+    if let Some(enc) = commit_encoding {
+        Ok((
+            libra_core::utils::i18n::decode_to_utf8(&raw_bytes, Some(enc)),
+            false,
+        ))
+    } else {
+        Ok(ensure_commit_message_utf8(&raw_bytes))
+    }
 }
 
-fn read_commit_message_file(path: &std::path::Path) -> Result<String, CommitError> {
-    std::fs::read_to_string(path).map_err(|error| CommitError::MessageFileRead {
+fn read_commit_message_file_encoded(
+    path: &std::path::Path,
+    commit_encoding: Option<&str>,
+) -> Result<(String, bool), CommitError> {
+    let raw_bytes = std::fs::read(path).map_err(|error| CommitError::MessageFileRead {
         path: path.display().to_string(),
         detail: error.to_string(),
-    })
+    })?;
+    if let Some(enc) = commit_encoding {
+        Ok((
+            libra_core::utils::i18n::decode_to_utf8(&raw_bytes, Some(enc)),
+            false,
+        ))
+    } else {
+        Ok(ensure_commit_message_utf8(&raw_bytes))
+    }
+}
+
+/// Open `editor` on `path` while preserving non-UTF-8 `commit_encoding` bytes
+/// when writing the initial buffer and decoding the saved bytes back to UTF-8.
+pub(crate) async fn edit_message_file_encoded(
+    path: &std::path::Path,
+    initial_utf8: &str,
+    editor_cmd: &str,
+    commit_encoding: Option<&str>,
+    options: &editor::EditorLaunchOptions,
+) -> Result<(String, bool), editor::EditorError> {
+    let initial_bytes = libra_core::utils::i18n::encode_from_utf8(initial_utf8, commit_encoding);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| editor::EditorError::WriteBuffer {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        })?;
+    }
+    std::fs::write(path, &initial_bytes).map_err(|error| editor::EditorError::WriteBuffer {
+        path: path.display().to_string(),
+        detail: error.to_string(),
+    })?;
+
+    let quoted_path = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg(format!("{editor_cmd} {quoted_path}"));
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(format!("{editor_cmd} {quoted_path}"));
+        c
+    };
+    if options.suppress_output {
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+    for (key, value) in &options.extra_env {
+        cmd.env(key, value);
+    }
+    match cmd.status() {
+        Ok(code) if code.success() => {
+            let raw_bytes =
+                std::fs::read(path).map_err(|error| editor::EditorError::ReadBuffer {
+                    detail: error.to_string(),
+                })?;
+            if let Some(enc) = commit_encoding {
+                Ok((
+                    libra_core::utils::i18n::decode_to_utf8(&raw_bytes, Some(enc)),
+                    false,
+                ))
+            } else {
+                Ok(ensure_commit_message_utf8(&raw_bytes))
+            }
+        }
+        _ => Err(editor::EditorError::Aborted {
+            editor: editor_cmd.to_string(),
+        }),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -5335,9 +5440,10 @@ async fn persist_and_run_commit_msg_hook(
     output: &OutputConfig,
     run_hook: bool,
     allow_empty_message: bool,
+    commit_encoding: Option<&str>,
 ) -> Result<String, CommitError> {
     let message_path = commit_message_path()?;
-    write_commit_message_file(&message_path, message)?;
+    write_commit_message_file_encoded(&message_path, message, commit_encoding)?;
     if !run_hook {
         return Ok(message.to_string());
     }
@@ -5361,7 +5467,7 @@ async fn persist_and_run_commit_msg_hook(
         output,
     )
     .await?;
-    let message = read_commit_message_file(&message_path)?;
+    let (message, _) = read_commit_message_file_encoded(&message_path, commit_encoding)?;
     if message.trim().is_empty() && !allow_empty_message {
         return Err(CommitError::EmptyMessage);
     }
@@ -5434,8 +5540,18 @@ async fn run_pre_commit_hook(output: &OutputConfig) -> Result<(), CommitError> {
     run_checked_repo_hook(RepoHook::PreCommit, &[], None, None, output).await
 }
 
-/// Save a commit object to storage.
-fn save_commit_object(storage: &ClientStorage, commit: &Commit) -> Result<(), CommitError> {
+/// Save a commit object (preserving exact raw encoded bytes when provided).
+fn save_commit_object(
+    storage: &ClientStorage,
+    commit: &Commit,
+    raw_bytes: Option<&[u8]>,
+) -> Result<(), CommitError> {
+    if let Some(bytes) = raw_bytes {
+        storage
+            .put(&commit.id, bytes, commit.get_type())
+            .map_err(|e| CommitError::ObjectStorage(format!("failed to save commit: {e}")))?;
+        return Ok(());
+    }
     let data = commit
         .to_data()
         .map_err(|e| CommitError::ObjectStorage(format!("failed to serialize commit: {e}")))?;
@@ -5592,9 +5708,11 @@ async fn maybe_pause_before_ref_update(precondition: &CommitHeadPrecondition) {
 /// updates before advancing HEAD (rolling them back under `IndexTxLock` if the
 /// ref update fails), move HEAD, then conclude a stopped cherry-pick or revert.
 /// The sequence snapshot is taken before those writes.
+#[allow(clippy::too_many_arguments)]
 async fn persist_commit_and_conclude_stopped(
     storage: &ClientStorage,
     commit: &Commit,
+    raw_commit_bytes: Option<&[u8]>,
     commit_message: &str,
     output: &OutputConfig,
     journal_snapshot: Option<&AgentCommitSnapshot>,
@@ -5603,7 +5721,7 @@ async fn persist_commit_and_conclude_stopped(
 ) -> Result<Vec<String>, CommitError> {
     let stopped = snapshot_stopped_sequences().await;
     let stopped_merge = crate::command::merge::snapshot_stopped_merge();
-    save_commit_object(storage, commit)?;
+    save_commit_object(storage, commit, raw_commit_bytes)?;
     let journal = journal_snapshot
         .map(|snapshot| {
             crate::internal::ai::commit_journal::CommitJournalRecord::prepared(
@@ -6805,6 +6923,24 @@ pub(crate) async fn vault_sign_commit_with_key(
     force: bool,
     keyid: Option<&str>,
 ) -> Result<Option<String>, CommitError> {
+    vault_sign_commit_with_key_and_encoding(
+        tree_id, parent_ids, author, committer, message, None, force, keyid,
+    )
+    .await
+}
+
+/// Sign a commit payload honoring an optional non-UTF-8 `i18n.commitEncoding`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn vault_sign_commit_with_key_and_encoding(
+    tree_id: &ObjectHash,
+    parent_ids: &[ObjectHash],
+    author: &Signature,
+    committer: &Signature,
+    message: &str,
+    commit_encoding: Option<&str>,
+    force: bool,
+    keyid: Option<&str>,
+) -> Result<Option<String>, CommitError> {
     use crate::internal::vault;
 
     // Check if vault signing is enabled (unless an explicit `--gpg-sign`
@@ -6817,31 +6953,21 @@ pub(crate) async fn vault_sign_commit_with_key(
         }
     }
 
-    // Build the commit content to sign (same format Git uses)
-    let mut content: Vec<u8> = Vec::new();
-    content.extend(b"tree ");
-    content.extend(tree_id.to_string().as_bytes());
-    content.extend(b"\n");
-    for parent in parent_ids {
-        content.extend(b"parent ");
-        content.extend(parent.to_string().as_bytes());
-        content.extend(b"\n");
-    }
-    let author_data = author.to_data().map_err(|e| {
+    // Build the exact commit payload to sign (including optional `encoding`
+    // header and encoded message bytes, matching Git's `commit.c`).
+    let content = libra_core::utils::i18n::build_unsigned_commit_payload_bytes(
+        tree_id,
+        parent_ids,
+        author,
+        committer,
+        message,
+        commit_encoding,
+    )
+    .map_err(|e| {
         CommitError::VaultSign(format!(
-            "failed to serialize author signature for vault signing: {e}"
+            "failed to serialize commit payload for vault signing: {e}"
         ))
     })?;
-    content.extend(author_data);
-    content.extend(b"\n");
-    let committer_data = committer.to_data().map_err(|e| {
-        CommitError::VaultSign(format!(
-            "failed to serialize committer signature for vault signing: {e}"
-        ))
-    })?;
-    content.extend(committer_data);
-    content.extend(b"\n\n");
-    content.extend(message.as_bytes());
 
     // CS-03 (#781): read `gpg.format` strictly via `-c` → local → global →
     // system cascade and validate exact lowercase matches per Git
@@ -7059,6 +7185,30 @@ enum ExtractedCommitSignature {
 fn extract_commit_signature_and_payload(
     commit: &Commit,
 ) -> Result<ExtractedCommitSignature, CommitError> {
+    // When the unmodified commit exists in object storage, extract the
+    // signature and payload directly from the raw stored bytes so commits
+    // carrying a non-UTF-8 `encoding <charset>` body verify bit-for-bit.
+    if let Ok(raw_commit) = libra_core::utils::i18n::load_raw_commit(&commit.id)
+        && raw_commit.tree_id == commit.tree_id
+        && raw_commit.parent_commit_ids == commit.parent_commit_ids
+        && raw_commit.author == commit.author
+        && raw_commit.committer == commit.committer
+        && (raw_commit.to_decoded_commit().message == commit.message
+            || raw_commit.raw_bytes.ends_with(commit.message.as_bytes()))
+    {
+        return Ok(match raw_commit.extract_signature_and_payload() {
+            libra_core::utils::i18n::RawCommitSignature::Unsigned => {
+                ExtractedCommitSignature::Unsigned
+            }
+            libra_core::utils::i18n::RawCommitSignature::Malformed => {
+                ExtractedCommitSignature::Malformed
+            }
+            libra_core::utils::i18n::RawCommitSignature::Present { armored, payload } => {
+                ExtractedCommitSignature::Present { armored, payload }
+            }
+        });
+    }
+
     let raw = commit.message.as_str();
     let bytes = raw.as_bytes();
     let mut pos = 0usize;

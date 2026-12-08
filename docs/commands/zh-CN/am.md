@@ -140,3 +140,8 @@ am applies mail series to an unborn branch.
 - **空输入与 `--empty` 校验（`DFP-01` / `#529`）**：空补丁输入退出 `128`，严格校验 `--empty=<stop|drop|keep>`。
 - **`am -3` `rerere` 集成**：通过原生 `.libra/rr-cache` 自动记录/回放冲突并在 `--continue`/`--skip`/`--abort` 时清理 `.libra/MERGE_RR`。
 - **Git 对齐 `--abort`/`--skip` 与 `.libra/` 原生状态清理（`DFP-01`/`03`、`GAW-05`）**：本地已有提交后的 `am --abort` 退出 `0` 并保留提交（`TC-0108`）；双向索引清理保留无关脏索引/工作树（`TC-0109`）、索引 stat info（`t4151#17/#18`）与阻塞目录校验（`t4151#19/#20`），并清理残余 `.libra/rebase-apply`（`TC-0106`）。
+
+## Wave AH 补充说明（`CSR2-02`、`GIC-02`）
+
+- **未出生分支 `am -3` 冲突 `--abort`（`CSR2-02` / `#671`）**：在未出生 orphan 分支上发生 `am -3` 冲突后执行 `--abort` 时，工作树、索引、HEAD 与 reflog 状态与 Git 对齐（`t4151#14..#16`）。
+- **Advice 配置覆盖（`GIC-02` / `#557`）**：支持级联 `advice.amWorkDir` 与 `advice.mergeConflict` 提示开关（`TC-0118`）。

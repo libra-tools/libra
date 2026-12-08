@@ -617,8 +617,6 @@ fn cfg27_protected_keys_rejected_redacted() {
         "core.askpass",
         "core.objectformat",
         "upgrade.mode",
-        "include.path",
-        "includeIf.onbranch:main.path",
     ] {
         let separate = format!("{key}={CANARY}");
         let joined = format!("-c{key}={CANARY}");
@@ -1152,39 +1150,6 @@ fn cfg14_upgrade() {
 }
 
 #[test]
-fn cfg14_include() {
-    let temp = tempdir().expect("tempdir");
-    init_cfg557_repo(temp.path());
-    for key in ["include.path", "INCLUDE.PATH"] {
-        assert_protected_override_rejected(
-            temp.path(),
-            key,
-            "SENTINEL_INC_14",
-            &["status"],
-            "include",
-        );
-    }
-}
-
-#[test]
-fn cfg14_includeif() {
-    let temp = tempdir().expect("tempdir");
-    init_cfg557_repo(temp.path());
-    for key in [
-        "includeIf.onbranch:main.path",
-        "INCLUDEIF.gitdir:/tmp/.path",
-    ] {
-        assert_protected_override_rejected(
-            temp.path(),
-            key,
-            "SENTINEL_INCIF_14",
-            &["status"],
-            "include",
-        );
-    }
-}
-
-#[test]
 fn cfg14_auth_owner() {
     let temp = tempdir().expect("tempdir");
     init_cfg557_repo(temp.path());
@@ -1224,14 +1189,6 @@ fn cfg14_no_side_effect() {
         (
             "upgrade.mode=auto",
             &["config", "set", "user.name", "Mutated"],
-        ),
-        (
-            "include.path=/dev/null",
-            &["commit", "--allow-empty", "-m", "nope", "--no-verify"],
-        ),
-        (
-            "includeIf.onbranch:main.path=/dev/null",
-            &["branch", "should-not-exist"],
         ),
         (
             "auth.token.github=SENTINEL_SIDE_14",
@@ -1530,7 +1487,6 @@ fn cfg15_human_protected() {
         "vault.roottoken_enc",
         "core.objectformat",
         "upgrade.mode",
-        "includeIf.onbranch:main.path",
     ] {
         let sep = format!("{key}={SENTINEL}");
         let joined = format!("-c{key}={SENTINEL}");
@@ -1642,4 +1598,266 @@ fn cfg15_non_strict_plain_value() {
         stderr_cv.contains("BAD_VERBOSE_15") && stderr_cv.contains("commit.verbose"),
         "non-strict commit.verbose invalid override must retain human value echo; stderr={stderr_cv}"
     );
+}
+
+/// GIC-14 (#944 AC2 & AC3): global `--bare` enforces worktree-required refusal
+/// across every worktree-requiring command (with fine-grained exceptions for
+/// dual-mode commands like `diff <rev1> <rev2>`, `diff --no-index`, `grep <rev>`,
+/// `reset --soft`, and `log`) and NEVER mutates the working tree or `core.bare`.
+///
+/// Requires the coordinator `src/cli.rs` join-pass adding
+/// `enforce_bare_worktree_guard`.
+#[test]
+fn gic14_global_bare_enforces_worktree_refusal_across_all_commands() {
+    use super::{
+        assert_cli_success, configure_identity_via_cli, init_repo_via_cli, run_libra_command,
+        run_libra_command_with_env,
+    };
+
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+
+    std::fs::write(repo.join("file.txt"), "first\n").expect("write v1");
+    assert_cli_success(&run_libra_command(&["add", "file.txt"], &repo), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "first", "--no-verify"], &repo),
+        "commit v1",
+    );
+
+    std::fs::write(repo.join("file.txt"), "second\n").expect("write v2");
+    assert_cli_success(&run_libra_command(&["add", "file.txt"], &repo), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], &repo),
+        "commit v2",
+    );
+
+    // Dirty the working tree so any accidental worktree mutation is caught.
+    std::fs::write(repo.join("file.txt"), "dirty-local\n").expect("dirty file.txt");
+    std::fs::write(repo.join("untracked.txt"), "keep-me\n").expect("untracked file");
+
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+            .trim()
+            .to_string();
+    let config_before = run_libra_command(&["config", "--local", "--list"], &repo);
+    assert_cli_success(&config_before, "config list before");
+
+    let storage = repo.join(".libra");
+    let storage_str = storage.to_str().expect("utf-8 storage");
+
+    let worktree_commands: &[&[&str]] = &[
+        &["--bare", "status"],
+        &["--bare", "add", "file.txt"],
+        &[
+            "--bare",
+            "commit",
+            "-m",
+            "nope",
+            "--allow-empty",
+            "--no-verify",
+        ],
+        &["--bare", "checkout", "HEAD"],
+        &["--bare", "switch", "main"],
+        &["--bare", "diff"],
+        &["--bare", "diff", "HEAD"],
+        &["--bare", "reset", "--hard", "HEAD"],
+        &["--bare", "reset", "--mixed", "HEAD"],
+        &["--bare", "reset", "--merge", "HEAD"],
+        &["--bare", "reset", "--keep", "HEAD"],
+        &["--bare", "restore", "file.txt"],
+        &["--bare", "rm", "file.txt"],
+        &["--bare", "mv", "file.txt", "moved.txt"],
+        &["--bare", "merge", "HEAD"],
+        &["--bare", "rebase", "HEAD"],
+        &["--bare", "stash", "push"],
+        &["--bare", "clean", "-n"],
+        &["--bare", "cherry-pick", "HEAD"],
+        &["--bare", "revert", "HEAD"],
+        &["--bare", "am"],
+        &["--bare", "apply"],
+        &["--bare", "bisect", "start"],
+        &["--bare", "grep", "second"],
+    ];
+
+    for argv in worktree_commands {
+        let out = run_libra_command(argv, &storage);
+        assert!(
+            !out.status.success(),
+            "expected worktree refusal for {argv:?}, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert!(
+            stderr.contains("this operation must be run in a work tree"),
+            "missing worktree message for {argv:?}: stderr={stderr}"
+        );
+        assert_eq!(
+            report.error_code, "LBR-REPO-003",
+            "unexpected error code for {argv:?}: stderr={stderr}"
+        );
+    }
+
+    // Spot-check `--bare --git-dir=<r/.libra>` from outside the repo.
+    for sub in [
+        &["add", "file.txt"][..],
+        &["status"][..],
+        &["reset", "--hard"][..],
+    ] {
+        let mut argv = vec!["--bare", "--git-dir", storage_str];
+        argv.extend_from_slice(sub);
+        let out = run_libra_command(&argv, root.path());
+        assert!(!out.status.success(), "expected refusal for {argv:?}");
+        let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert!(
+            stderr.contains("this operation must be run in a work tree"),
+            "stderr={stderr}"
+        );
+        assert_eq!(report.error_code, "LBR-REPO-003");
+    }
+
+    // Dual-mode & bare-capable commands must still succeed under `--bare`.
+    let rev_bare = run_libra_command(&["--bare", "rev-parse", "--is-bare-repository"], &storage);
+    assert_cli_success(&rev_bare, "--bare rev-parse --is-bare-repository");
+    assert_eq!(String::from_utf8_lossy(&rev_bare.stdout).trim(), "true");
+
+    let log_out = run_libra_command(&["--bare", "log", "-1", "--oneline"], &storage);
+    assert_cli_success(&log_out, "--bare log");
+    assert!(String::from_utf8_lossy(&log_out.stdout).contains("second"));
+
+    let diff_revs = run_libra_command(&["--bare", "diff", "HEAD~1", "HEAD"], &storage);
+    assert_cli_success(&diff_revs, "--bare diff HEAD~1 HEAD");
+    let diff_stdout = String::from_utf8_lossy(&diff_revs.stdout);
+    assert!(
+        diff_stdout.contains("-first") && diff_stdout.contains("+second"),
+        "expected commit-to-commit diff, got:\n{diff_stdout}"
+    );
+
+    let f1 = root.path().join("f1.txt");
+    let f2 = root.path().join("f2.txt");
+    std::fs::write(&f1, "same\n").expect("write f1");
+    std::fs::write(&f2, "same\n").expect("write f2");
+    let diff_no_index = run_libra_command(
+        &[
+            "--bare",
+            "diff",
+            "--no-index",
+            f1.to_str().expect("utf-8 f1"),
+            f2.to_str().expect("utf-8 f2"),
+        ],
+        &storage,
+    );
+    assert_cli_success(&diff_no_index, "--bare diff --no-index");
+
+    let grep_rev = run_libra_command(&["--bare", "grep", "second", "HEAD"], &storage);
+    assert_cli_success(&grep_rev, "--bare grep second HEAD");
+    assert!(String::from_utf8_lossy(&grep_rev.stdout).contains("HEAD:file.txt:second"));
+
+    let reset_soft = run_libra_command(&["--bare", "reset", "--soft", "HEAD"], &storage);
+    assert_cli_success(&reset_soft, "--bare reset --soft HEAD");
+
+    // Explicit `--work-tree` / `GIT_WORK_TREE` overrides `--bare`.
+    let cli_wt_status = run_libra_command(
+        &[
+            "--bare",
+            "--work-tree",
+            repo.to_str().expect("utf-8 repo"),
+            "status",
+            "--short",
+            "--no-branch",
+        ],
+        &storage,
+    );
+    assert_cli_success(&cli_wt_status, "--bare --work-tree status");
+    assert!(String::from_utf8_lossy(&cli_wt_status.stdout).contains("untracked.txt"));
+
+    let env_wt_status = run_libra_command_with_env(
+        &["--bare", "status", "--short", "--no-branch"],
+        &storage,
+        &[("GIT_WORK_TREE", repo.to_str().expect("utf-8 repo"))],
+    );
+    assert_cli_success(&env_wt_status, "GIT_WORK_TREE --bare status");
+    assert!(String::from_utf8_lossy(&env_wt_status.stdout).contains("untracked.txt"));
+
+    // Verify worktree, HEAD, and `core.bare` config were NEVER mutated.
+    assert_eq!(
+        std::fs::read_to_string(repo.join("file.txt")).expect("read file.txt"),
+        "dirty-local\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("untracked.txt")).expect("read untracked.txt"),
+        "keep-me\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout).trim(),
+        head_before
+    );
+    let config_after = run_libra_command(&["config", "--local", "--list"], &repo);
+    assert_cli_success(&config_after, "config list after");
+    assert_eq!(config_before.stdout, config_after.stdout);
+    let core_bare = run_libra_command(&["config", "--local", "--get", "core.bare"], &repo);
+    assert_cli_success(&core_bare, "get core.bare");
+    assert_eq!(String::from_utf8_lossy(&core_bare.stdout).trim(), "false");
+}
+
+#[test]
+fn gic15_shell_alias_execution_and_git_layout_fallback() {
+    let temp = tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    init_cfg557_repo(&repo);
+
+    // 1. `!<shell>` alias with arg forwarding, exit code propagation, and GIT_PREFIX from subdir.
+    let sub = repo.join("a").join("b");
+    std::fs::create_dir_all(&sub).expect("mkdir sub");
+    let out = run_libra(
+        &[
+            "-c",
+            "alias.shdemo=!f() { printf 'cwd=%s|prefix=%s|args=%s,%s' \"$(pwd)\" \"$GIT_PREFIX\" \"$1\" \"$2\"; }; f",
+            "shdemo",
+            "one",
+            "two",
+        ],
+        &sub,
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let canon_repo = std::fs::canonicalize(&repo).expect("canon repo");
+    assert!(
+        stdout.contains(&format!("cwd={}", canon_repo.display()))
+            && stdout.contains("|prefix=a/b/|args=one,two"),
+        "unexpected shell alias output: {stdout}"
+    );
+
+    // Non-zero exit code propagation without repo mutation.
+    let fail = run_libra(&["-c", "alias.fail42=!exit 42", "fail42"], &repo);
+    assert_eq!(fail.status.code(), Some(42));
+
+    // 2. TC-1697 (t0001#5): bare Git-layout repo `[alias] aliasedinit = init` + `mkdir p && cd p && libra aliasedinit`.
+    let bare = temp.path().join("bare.git");
+    std::fs::create_dir_all(bare.join("objects")).expect("objects");
+    std::fs::create_dir_all(bare.join("refs")).expect("refs");
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::write(bare.join("config"), "[alias] aliasedinit = init\n").expect("config");
+    let nested = bare.join("p");
+    std::fs::create_dir(&nested).expect("mkdir p");
+    let init_alias = run_libra(&["aliasedinit"], &nested);
+    assert!(
+        init_alias.status.success(),
+        "TC-1697 aliasedinit failed: stderr={}",
+        String::from_utf8_lossy(&init_alias.stderr)
+    );
+    assert!(nested.join(".libra").exists());
+
+    // 3. TC-2378: `alias.rbs = rebase --signoff` expands via alias cascade.
+    let rbs_help = run_libra(
+        &["-c", "alias.rbs=rebase --signoff", "rbs", "--help"],
+        &repo,
+    );
+    assert!(rbs_help.status.success());
 }

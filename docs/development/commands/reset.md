@@ -42,6 +42,7 @@ flowchart TD
 - 2026-07-09（plan-20260708 P0-11）：源码核对确认 `reset --hard` 旧工作树恢复只写普通文件，tree 中 mode `120000` 的 symlink 会变成普通文件；pathspec reset 也曾用默认 blob mode 写回 index，可能丢失 `120000`。当前 hard reset 按 `TreeItemMode` 写工作树：symlink 用 blob 字节创建真实 symlink，普通文件写入前移除同名 symlink；pathspec reset 写 index 时保留 tree item mode；不支持平台明确报错。回归守卫：`compat_symlink_basic`。
 - 2026-07-13（plan-20260708 P1-07c）：公开 `--merge`/`--keep`。两者先加载 HEAD/target/current index，逐路径比较 tree/index/worktree 并在覆盖风险时以 `LBR-CONFLICT-002` 拒绝；写入前保存原 index 原始字节、目录/缺失状态与 clean tracked entry 的对象/mode 引用（避免把大文件无界缓冲到内存），任何 worktree/ref 失败均精确 rollback。路径验证拒绝 `..`/absolute/`.libra` 元数据目标；ancestor 检查全程 `symlink_metadata` no-follow，ignored symlink 也不能把 write/rollback 导向仓库外。`--merge` carry stage 1/2/3 unmerged entries。E2E 固定 preservation、tracked/untracked refusal、file/directory 双向 transition 与外部 sentinel no-follow；unit rollback 回归固定两类 transition 的精确恢复。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`CSR2-01`/`CFP-17`/`CSN-04`/`GIC-14`/`GIC-17`）：接入稀疏物化、`i18n.logOutputEncoding`、裸仓 `--soft` 豁免及显式 `--work-tree`/`GIT_WORK_TREE` 覆盖 `core.bare=true`。
 
 ## 当前状态
 

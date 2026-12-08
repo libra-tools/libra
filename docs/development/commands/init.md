@@ -46,6 +46,7 @@ flowchart TD
 - 2026-07-10（plan-20260708 P1-05a）：省略 `-b/--initial-branch` 时，`run_init_internal` 通过严格级联读取 local → global → system 的 `init.defaultBranch`（变量名大小写不敏感并保留空值），本地/全局加密值先解密，未设置时才使用 `main`；system scope 读取失败/不支持时跳过。`--from-git-repository` 在转换前不读取默认分支，转换后从实际 `HEAD` 读取并填充 `initial_branch`。空值/非法分支在仓库布局写入前返回 `LBR-CLI-002`，本地/全局配置数据库读取失败返回 `LBR-IO-001`（例外：schema 比二进制新的全局配置库在一次性警告后被跳过，见 `LBR-CONFIG-001`，2026-07-15 P0-12 回归修复）。回归测试 `compat_config_defaults_semantics`、`compat_config_defaults_edge_cases`。
 - 2026-06-07 `99c39206`（`fix(init): close compatibility plan gaps`）：实现修正：close compatibility plan gaps；该节点把边界行为、错误处理或兼容差异纳入当前实现约束。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`GIC-02`/`GIC-14`）：重初始化支持有界 `-c includeIf.onbranch` 预检，并确保全局 `--bare` 继承与现有仓库 `core.bare` 不可变性。
 
 ## 当前状态
 

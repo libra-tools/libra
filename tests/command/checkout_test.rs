@@ -13078,3 +13078,403 @@ fn gic09_tc1065_checkout_b_and_git_dir_flows() {
         ext_wt.to_str().unwrap()
     );
 }
+
+/// CSR2-09 AC1 (#718 / TC-0398 / `t2080#1`): `checkout --recurse-submodules`,
+/// `--no-recurse-submodules`, `submodule.recurse`, `--force` override on dirty
+/// submodule, and `.git`-backed submodule interop.
+#[test]
+fn checkout_recurse_submodules_tc0398() {
+    let root = tempdir().expect("tempdir");
+    let sup = root.path().join("super");
+    let sub = sup.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir super/sub");
+
+    // Initialize superproject and Libra submodule.
+    init_repo_via_cli(&sup);
+    configure_identity_via_cli(&sup);
+    init_repo_via_cli(&sub);
+    configure_identity_via_cli(&sub);
+
+    // Commit S1 inside `sub`.
+    fs::write(sub.join("sub.txt"), "sub-v1\n").expect("write sub v1");
+    assert_cli_success(&run_libra_command(&["add", "sub.txt"], &sub), "sub add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "S1", "--no-verify"], &sub),
+        "sub commit S1",
+    );
+    let s1 = csr_libra_rev_parse(&sub, "HEAD");
+
+    // Record S1 gitlink on superproject branch B1.
+    fs::write(sup.join("root.txt"), "B1\n").expect("write root B1");
+    assert_cli_success(
+        &run_libra_command(&["add", "root.txt"], &sup),
+        "add root B1",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{s1},sub"),
+            ],
+            &sup,
+        ),
+        "stage gitlink S1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "B1", "--no-verify"], &sup),
+        "commit B1",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "B1"], &sup), "branch B1");
+
+    // Advance `sub` to S2 and record gitlink S2 on superproject branch B2.
+    fs::write(sub.join("sub.txt"), "sub-v2\n").expect("write sub v2");
+    assert_cli_success(&run_libra_command(&["add", "sub.txt"], &sub), "sub add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "S2", "--no-verify"], &sub),
+        "sub commit S2",
+    );
+    let s2 = csr_libra_rev_parse(&sub, "HEAD");
+    assert_ne!(s1, s2);
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "B2"], &sup),
+        "checkout -b B2",
+    );
+    fs::write(sup.join("root.txt"), "B2\n").expect("write root B2");
+    assert_cli_success(
+        &run_libra_command(&["add", "root.txt"], &sup),
+        "add root B2",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["update-index", "--cacheinfo", &format!("160000,{s2},sub")],
+            &sup,
+        ),
+        "stage gitlink S2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "B2", "--no-verify"], &sup),
+        "commit B2",
+    );
+
+    // 1. Explicit `--recurse-submodules` moves `sub` back to S1.
+    let co_b1 = run_libra_command(&["checkout", "--recurse-submodules", "B1"], &sup);
+    assert_cli_success(&co_b1, "checkout --recurse-submodules B1");
+    assert_eq!(fs::read_to_string(sup.join("root.txt")).unwrap(), "B1\n");
+    assert_eq!(csr_libra_rev_parse(&sub, "HEAD"), s1);
+    assert_eq!(fs::read_to_string(sub.join("sub.txt")).unwrap(), "sub-v1\n");
+
+    // 2. `submodule.recurse=true` automatically updates `sub` to S2.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "submodule.recurse", "true"], &sup),
+        "set submodule.recurse=true",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "B2"], &sup),
+        "checkout B2 with submodule.recurse=true",
+    );
+    assert_eq!(csr_libra_rev_parse(&sub, "HEAD"), s2);
+    assert_eq!(fs::read_to_string(sub.join("sub.txt")).unwrap(), "sub-v2\n");
+
+    // 3. `--no-recurse-submodules` overrides `submodule.recurse=true`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--no-recurse-submodules", "B1"], &sup),
+        "checkout --no-recurse-submodules B1",
+    );
+    assert_eq!(fs::read_to_string(sup.join("root.txt")).unwrap(), "B1\n");
+    assert_eq!(
+        csr_libra_rev_parse(&sub, "HEAD"),
+        s2,
+        "--no-recurse-submodules must leave submodule at S2"
+    );
+
+    // 4. Dirty submodule refuses without `--force` when target gitlink differs (S2 -> S1),
+    //    and succeeds with `--force`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--no-recurse-submodules", "B2"], &sup),
+        "switch superproject back to B2 while sub stays at S2",
+    );
+    fs::write(sub.join("sub.txt"), "dirty-sub\n").expect("dirty sub");
+    let dirty_co = run_libra_command(&["checkout", "--recurse-submodules", "B1"], &sup);
+    assert!(
+        !dirty_co.status.success(),
+        "dirty submodule must block non-force checkout --recurse-submodules"
+    );
+    let force_co = run_libra_command(&["checkout", "--force", "--recurse-submodules", "B1"], &sup);
+    assert_cli_success(&force_co, "checkout --force --recurse-submodules B1");
+    assert_eq!(csr_libra_rev_parse(&sub, "HEAD"), s1);
+    assert_eq!(fs::read_to_string(sub.join("sub.txt")).unwrap(), "sub-v1\n");
+
+    // 5. `.git`-backed submodule interop when `/usr/bin/git` is available.
+    if std::path::Path::new("/usr/bin/git").is_file() {
+        let sup_git = root.path().join("super_with_git_sub");
+        let sub_git = sup_git.join("gsub");
+        fs::create_dir_all(&sub_git).expect("mkdir gsub");
+        init_repo_via_cli(&sup_git);
+        configure_identity_via_cli(&sup_git);
+        csr_init_git_repo(&sub_git);
+
+        fs::write(sub_git.join("g.txt"), "g1\n").expect("write g1");
+        assert!(
+            csr_run_git_bytes(&sub_git, &["add", "g.txt"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(&sub_git, &["commit", "-q", "-m", "G1"], None)
+                .status
+                .success()
+        );
+        let g1 = csr_git_rev_parse(&sub_git, "HEAD");
+
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{g1},gsub"),
+                ],
+                &sup_git,
+            ),
+            "stage gsub G1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "G1-sup", "--no-verify"], &sup_git),
+            "commit G1-sup",
+        );
+        assert_cli_success(
+            &run_libra_command(&["branch", "GB1"], &sup_git),
+            "branch GB1",
+        );
+
+        fs::write(sub_git.join("g.txt"), "g2\n").expect("write g2");
+        assert!(
+            csr_run_git_bytes(&sub_git, &["add", "g.txt"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(&sub_git, &["commit", "-q", "-m", "G2"], None)
+                .status
+                .success()
+        );
+        let g2 = csr_git_rev_parse(&sub_git, "HEAD");
+
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "GB2"], &sup_git),
+            "checkout -b GB2",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["update-index", "--cacheinfo", &format!("160000,{g2},gsub")],
+                &sup_git,
+            ),
+            "stage gsub G2",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "G2-sup", "--no-verify"], &sup_git),
+            "commit G2-sup",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["checkout", "--recurse-submodules", "GB1"], &sup_git),
+            "checkout --recurse-submodules GB1 (.git sub)",
+        );
+        assert_eq!(csr_git_rev_parse(&sub_git, "HEAD"), g1);
+        assert_eq!(fs::read_to_string(sub_git.join("g.txt")).unwrap(), "g1\n");
+    }
+}
+
+/// CSR2-09 AC2 (#718 / TC-0399 / `t5403#3`): `post-checkout` hook invocation on
+/// unborn `checkout -b`, normal branch checkout, file checkout (`flag=0`),
+/// `GIT_DIR` env propagation, and `core.hooksPath`.
+#[cfg(unix)]
+#[test]
+fn checkout_b_post_checkout_hook_tc0399() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    let log_file = p.join("post-checkout.log");
+    let hook_path = p.join(".libra/hooks/post-checkout");
+    fs::create_dir_all(hook_path.parent().unwrap()).expect("mkdir hooks");
+    fs::write(
+        &hook_path,
+        format!(
+            "#!/bin/sh\necho \"$1 $2 $3|$GIT_DIR\" >> \"{}\"\n",
+            log_file.display()
+        ),
+    )
+    .expect("write post-checkout hook");
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+
+    // 1. Unborn `checkout -b new1` -> old=0000..., new=0000..., flag=1, GIT_DIR set.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "new1"], p),
+        "unborn checkout -b new1",
+    );
+    let zero_oid = "0".repeat(40);
+    let log1 = fs::read_to_string(&log_file).expect("read hook log after unborn checkout -b");
+    let lines1: Vec<&str> = log1.lines().collect();
+    assert_eq!(lines1.len(), 1, "expected 1 hook line: {log1}");
+    let (args1, git_dir1) = lines1[0].split_once('|').expect("pipe separator");
+    assert_eq!(args1, format!("{zero_oid} {zero_oid} 1"));
+    assert!(
+        git_dir1.ends_with(".libra"),
+        "expected GIT_DIR to point to .libra, got: {git_dir1}"
+    );
+
+    // 2. Commit C1, then `checkout -b new2` -> old=C1, new=C1, flag=1.
+    fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], p),
+        "commit C1",
+    );
+    let c1 = csr_libra_rev_parse(p, "HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "new2"], p),
+        "committed checkout -b new2",
+    );
+    let log2 = fs::read_to_string(&log_file).expect("read hook log after committed checkout -b");
+    let lines2: Vec<&str> = log2.lines().collect();
+    assert_eq!(lines2.len(), 2, "expected 2 hook lines: {log2}");
+    let (args2, _) = lines2[1].split_once('|').expect("pipe separator");
+    assert_eq!(args2, format!("{c1} {c1} 1"));
+
+    // 3. File checkout `checkout -- a.txt` -> old=C1, new=C1, flag=0.
+    fs::write(p.join("a.txt"), "modified\n").expect("edit a.txt");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "a.txt"], p),
+        "file checkout -- a.txt",
+    );
+    let log3 = fs::read_to_string(&log_file).expect("read hook log after file checkout");
+    let lines3: Vec<&str> = log3.lines().collect();
+    assert_eq!(lines3.len(), 3, "expected 3 hook lines: {log3}");
+    let (args3, _) = lines3[2].split_once('|').expect("pipe separator");
+    assert_eq!(args3, format!("{c1} {c1} 0"));
+
+    // 4. Custom `core.hooksPath` overrides `.libra/hooks`.
+    let custom_hooks = tempdir().expect("custom hooks dir");
+    let custom_log = p.join("custom-hook.log");
+    let custom_hook = custom_hooks.path().join("post-checkout");
+    fs::write(
+        &custom_hook,
+        format!(
+            "#!/bin/sh\necho \"custom:$1:$2:$3\" >> \"{}\"\n",
+            custom_log.display()
+        ),
+    )
+    .expect("write custom hook");
+    fs::set_permissions(&custom_hook, fs::Permissions::from_mode(0o755)).expect("chmod custom");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "core.hooksPath",
+                custom_hooks.path().to_str().unwrap(),
+            ],
+            p,
+        ),
+        "set core.hooksPath",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "new1"], p),
+        "checkout new1 with core.hooksPath",
+    );
+    let custom_text = fs::read_to_string(&custom_log).expect("read custom hook log");
+    assert_eq!(custom_text.trim(), format!("custom:{c1}:{c1}:1"));
+}
+
+/// CSR2-09 Comment #3 cascades: unborn `checkout -b` (`t3436#10/#3` TC-2384/2453)
+/// and `checkout --orphan` + `update-ref` (`t1400#12/#13` TC-3171/3172).
+#[test]
+fn checkout_unborn_cascades_t3436_and_t1400() {
+    // 1. t3436#10/#3 shape: unborn `checkout -b topic` -> commit -> branch -> rebase.
+    let repo1 = tempdir().expect("tempdir 1");
+    let p1 = repo1.path();
+    init_repo_via_cli(p1);
+    configure_identity_via_cli(p1);
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "topic"], p1),
+        "unborn checkout -b topic",
+    );
+    assert_eq!(
+        csr_libra_head_sym(p1).as_deref(),
+        Some("refs/heads/topic"),
+        "HEAD must be attached to refs/heads/topic"
+    );
+    fs::write(p1.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], p1), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p1),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "upstream"], p1),
+        "branch upstream",
+    );
+    fs::write(p1.join("topic.txt"), "topic\n").expect("write topic");
+    assert_cli_success(&run_libra_command(&["add", "topic.txt"], p1), "add topic");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "topic", "--no-verify"], p1),
+        "commit topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "upstream"], p1),
+        "checkout upstream",
+    );
+    fs::write(p1.join("up.txt"), "up\n").expect("write up");
+    assert_cli_success(&run_libra_command(&["add", "up.txt"], p1), "add up");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "up", "--no-verify"], p1),
+        "commit up",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "topic"], p1),
+        "checkout topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rebase", "upstream"], p1),
+        "rebase topic onto upstream",
+    );
+    assert!(p1.join("up.txt").exists() && p1.join("topic.txt").exists());
+
+    // 2. t1400#12/#13 shape: `checkout --orphan orphan-main` -> `update-ref`.
+    let repo2 = tempdir().expect("tempdir 2");
+    let p2 = repo2.path();
+    init_repo_via_cli(p2);
+    configure_identity_via_cli(p2);
+    fs::write(p2.join("init.txt"), "init\n").expect("write init");
+    assert_cli_success(&run_libra_command(&["add", "init.txt"], p2), "add init");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p2),
+        "commit init",
+    );
+    let init_oid = csr_libra_rev_parse(p2, "HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "orphan-main"], p2),
+        "checkout --orphan orphan-main",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "HEAD"], p2)
+            .status
+            .success(),
+        "orphan-main starts unborn"
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/heads/orphan-main", &init_oid], p2),
+        "update-ref refs/heads/orphan-main",
+    );
+    assert_eq!(csr_libra_rev_parse(p2, "HEAD"), init_oid);
+}

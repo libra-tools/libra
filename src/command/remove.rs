@@ -1,16 +1,19 @@
 //! Removes paths from the index and working tree according to pathspecs, supporting recursive deletion and cache-only modes.
 
-use std::path::PathBuf;
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use clap::Parser;
 use colored::Colorize;
 use git_internal::internal::index::Index;
 use serde::Serialize;
-use tokio::fs;
 
 use crate::{
     command::status::{changes_to_be_committed_safe, changes_to_be_staged},
     utils::{
+        beneath,
         error::{CliError, CliResult, StableErrorCode},
         output::{OutputConfig, emit_json_data},
         path,
@@ -36,7 +39,7 @@ EXAMPLES:
     libra rm -f conflicted.txt              Force removal even if the file has unstaged changes
     libra rm --dry-run --cached '*.tmp'     Preview what would be untracked without applying
     libra rm --pathspec-from-file=todo.txt  Read NUL- or newline-separated pathspecs from a file
-    libra rm --sparse stale.txt             Accept Git's sparse-checkout flag as a no-op
+    libra rm --sparse out/stale.txt         Allow removing entries outside the sparse-checkout cone
     libra rm --json stale.txt               Structured JSON output for agents";
 
 #[derive(Parser, Debug, Clone)]
@@ -66,9 +69,8 @@ pub struct RemoveArgs {
     #[clap(long = "pathspec-file-nul")]
     pub pathspec_file_nul: bool,
 
-    /// Accept Git's `--sparse` flag. Git uses it to allow removing index
-    /// entries outside the sparse-checkout cone; Libra has no sparse-checkout
-    /// state (every path is always "in cone"), so this is a no-op.
+    /// Allow removing index entries outside the sparse-checkout definition
+    /// (entries marked `skip-worktree`).
     #[clap(long)]
     pub sparse: bool,
 }
@@ -115,6 +117,8 @@ struct RemoveOutput {
     recursive: bool,
     forced: bool,
     dry_run: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sparse_paths: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -142,7 +146,22 @@ pub async fn execute(args: RemoveArgs) {
 pub async fn execute_safe(args: RemoveArgs, output: &OutputConfig) -> CliResult<()> {
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
     let result = run_remove(args).await?;
-    render_remove_output(&result, output)
+    if !result.sparse_paths.is_empty() && !output.is_json() {
+        let emit_advice =
+            crate::internal::sparse_checkout::should_emit_update_sparse_path_advice().await;
+        eprint!(
+            "{}",
+            crate::internal::sparse_checkout::format_update_sparse_path_message(
+                &result.sparse_paths,
+                emit_advice,
+            )
+        );
+    }
+    render_remove_output(&result, output)?;
+    if !result.sparse_paths.is_empty() {
+        return Err(CliError::silent_exit(1));
+    }
+    Ok(())
 }
 
 /// Maximum bytes accepted from `--pathspec-from-file` (file or stdin), matching
@@ -267,27 +286,73 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
         .flat_map(|stage| index.tracked_entries(stage))
         .map(|entry| entry.name.clone())
         .collect();
+    let skip_worktree_paths: std::collections::HashSet<PathBuf> = index
+        .tracked_entries(0)
+        .into_iter()
+        .filter(|entry| entry.flags.skip_worktree && !unmerged_paths.contains(&entry.name))
+        .map(|entry| PathBuf::from(&entry.name))
+        .collect();
     let mut tracked_files = index.tracked_files();
     tracked_files.extend(unmerged_paths.iter().map(std::path::PathBuf::from));
     tracked_files.sort();
     tracked_files.dedup();
-    if let Some(unmatched) = compiled.unmatched_positive(&tracked_files)
-        && !args.ignore_unmatch
-    {
-        return Err(
-            CliError::fatal(format!("pathspec '{unmatched}' did not match any files"))
-                .with_hint("run 'libra status' to inspect tracked paths.")
-                .with_hint("use '--ignore-unmatch' to ignore missing paths."),
-        );
-    }
 
-    let mut remove_list = tracked_files
+    let mut sparse_pathspecs: Vec<String> = Vec::new();
+    let selectable_tracked: Vec<PathBuf> = if !args.sparse && !skip_worktree_paths.is_empty() {
+        let non_sparse: Vec<PathBuf> = tracked_files
+            .iter()
+            .filter(|p| !skip_worktree_paths.contains(*p))
+            .cloned()
+            .collect();
+        let skip_candidates: Vec<PathBuf> = skip_worktree_paths.iter().cloned().collect();
+        let unmatched_without_skip = compiled.unmatched_positive_specs(&non_sparse);
+        let unmatched_with_skip = compiled.unmatched_positive_specs(&skip_candidates);
+        for raw in &unmatched_without_skip {
+            if !unmatched_with_skip.contains(raw) {
+                sparse_pathspecs.push((*raw).to_string());
+            } else if !args.ignore_unmatch {
+                return Err(
+                    CliError::fatal(format!("pathspec '{raw}' did not match any files"))
+                        .with_hint("run 'libra status' to inspect tracked paths.")
+                        .with_hint("use '--ignore-unmatch' to ignore missing paths."),
+                );
+            }
+        }
+        sparse_pathspecs.sort();
+        sparse_pathspecs.dedup();
+        non_sparse
+    } else {
+        if let Some(unmatched) = compiled.unmatched_positive(&tracked_files)
+            && !args.ignore_unmatch
+        {
+            return Err(
+                CliError::fatal(format!("pathspec '{unmatched}' did not match any files"))
+                    .with_hint("run 'libra status' to inspect tracked paths.")
+                    .with_hint("use '--ignore-unmatch' to ignore missing paths."),
+            );
+        }
+        tracked_files
+    };
+
+    let mut remove_list = selectable_tracked
         .iter()
         .filter(|path| compiled.matches_path(path))
         .map(|path| path_to_string(path))
         .collect::<Vec<_>>();
     remove_list.sort();
     remove_list.dedup();
+    if remove_list.is_empty() {
+        return Ok(RemoveOutput {
+            pathspecs,
+            paths: Vec::new(),
+            directories: Vec::new(),
+            cached: args.cached,
+            recursive: args.recursive,
+            forced: args.force,
+            dry_run: args.dry_run,
+            sparse_paths: sparse_pathspecs,
+        });
+    }
     let matched_dirs = matched_directory_prefixes(&compiled, &remove_list);
 
     if let Some(dir) = matched_dirs.first()
@@ -431,6 +496,41 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
         }
     }
 
+    let workdir_root = if !args.cached && !args.dry_run {
+        let root = beneath::open_root(&workdir).map_err(|e| {
+            CliError::fatal(format!(
+                "failed to open worktree root '{}': {e}",
+                workdir.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        // Pre-validate every removal target through the pinned worktree handle
+        // before mutating the index or unlinking any entry so a symlink or
+        // Windows junction ancestor can never redirect `rm` / `rm --sparse`
+        // outside the working tree (even under `-f`).
+        for path_str in &remove_list {
+            let rel = Path::new(path_str);
+            match beneath::lstat_beneath(&root, rel) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if is_beneath_symlink_error(&e) => {
+                    return Err(CliError::conflict(format!(
+                        "'{path_str}' is beyond a symbolic link"
+                    )));
+                }
+                Err(e) => {
+                    return Err(CliError::failure(format!(
+                        "failed to inspect path '{}': {}",
+                        path_str, e
+                    )));
+                }
+            }
+        }
+        Some(root)
+    } else {
+        None
+    };
+
     for path_str in remove_list.iter() {
         if !args.dry_run {
             for stage in 0..=3 {
@@ -440,34 +540,52 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
         }
     }
     let mut kept_on_disk = std::collections::HashSet::new();
-    if !args.cached && !args.dry_run {
+    if let Some(root) = workdir_root.as_ref() {
         for path_str in &remove_list {
-            let path = workdir.join(path_str);
-            let is_dir_on_disk = fs::symlink_metadata(&path)
-                .await
-                .map(|meta| meta.is_dir())
-                .unwrap_or(false);
+            let rel = Path::new(path_str);
+            let is_dir_on_disk = match beneath::lstat_beneath(root, rel) {
+                Ok(meta) => meta.is_dir && !meta.is_symlink,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if is_beneath_symlink_error(&e) => {
+                    return Err(CliError::conflict(format!(
+                        "'{path_str}' is beyond a symbolic link"
+                    )));
+                }
+                Err(e) => {
+                    return Err(CliError::failure(format!(
+                        "failed to inspect path '{}': {}",
+                        path_str, e
+                    )));
+                }
+            };
             if is_dir_on_disk {
                 // Tracked file replaced on disk by a directory (e.g. t4013#216
                 // `rm file2 && mkdir file2 && rm -f file2`): remove if empty,
                 // or leave non-empty directories intact while still dropping
                 // the index entry.
-                if fs::remove_dir(&path).await.is_ok() {
-                    util::clear_empty_dir(&path);
+                if beneath::remove_empty_dir_beneath(root, rel).is_ok() {
+                    prune_empty_ancestors_beneath(root, rel);
                 } else {
                     kept_on_disk.insert(path_str.clone());
                 }
                 continue;
             }
-            if let Err(e) = fs::remove_file(&path).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(CliError::failure(format!(
-                    "failed to remove file '{}': {}",
-                    path_str, e
-                )));
+            match beneath::remove_file_or_symlink_beneath(root, rel) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if is_beneath_symlink_error(&e) => {
+                    return Err(CliError::conflict(format!(
+                        "'{path_str}' is beyond a symbolic link"
+                    )));
+                }
+                Err(e) => {
+                    return Err(CliError::failure(format!(
+                        "failed to remove file '{}': {}",
+                        path_str, e
+                    )));
+                }
             }
-            util::clear_empty_dir(&path);
+            prune_empty_ancestors_beneath(root, rel);
         }
     }
     let paths = remove_list
@@ -482,7 +600,12 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
         .iter()
         .map(|path| RemoveDirectoryOutput {
             path: path_to_string(path),
-            removed_from_disk: !args.cached && !args.dry_run && !workdir.join(path).exists(),
+            removed_from_disk: workdir_root.as_ref().is_some_and(|root| {
+                matches!(
+                    beneath::lstat_beneath(root, path),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound
+                )
+            }),
         })
         .collect();
 
@@ -498,7 +621,34 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
         recursive: args.recursive,
         forced: args.force,
         dry_run: args.dry_run,
+        sparse_paths: sparse_pathspecs,
     })
+}
+
+fn is_beneath_symlink_error(err: &io::Error) -> bool {
+    if beneath::is_beneath_reparse_or_escape_error(err) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::EXDEV)) {
+        return true;
+    }
+    false
+}
+
+/// Prune empty parent directories strictly beneath `workdir_root` without
+/// following symlinks or crossing outside the worktree root.
+fn prune_empty_ancestors_beneath(workdir_root: &std::fs::File, rel: &Path) {
+    let mut cur = rel.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() || dir == Path::new(".") {
+            break;
+        }
+        if beneath::remove_empty_dir_beneath(workdir_root, dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
 }
 
 fn render_remove_output(result: &RemoveOutput, output: &OutputConfig) -> CliResult<()> {

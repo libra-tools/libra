@@ -61,7 +61,7 @@ Checking out branches or paths materializes entries with their mode's permission
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would materialise the whole working tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true`, `libra checkout` honors `.libra/info/sparse-checkout` rules (cone and non-cone), preserving `skip-worktree` bits on out-of-cone paths and materializing only in-cone entries (Wave AH `CSR2-01` / `CFP-17`).
 
 | Flag | Long | Value | Description |
 |------|------|-------|-------------|
@@ -89,6 +89,8 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | | `--no-auto-advance` | | Stay on the current hunk after `y`/`n` in patch mode and enable `>`/`<` file navigation. Overrides `--auto-advance` (last wins). Requires `-p`/`--patch` (`LBR-CLI-002` otherwise). |
 | `-U` | `--unified` | `<n>` | Generate patch-mode hunks with `<n>` lines of context (default 3; supports `-U0`). Requires `-p`/`--patch` (`LBR-CLI-002` otherwise). |
 | | `--inter-hunk-context` | `<n>` | Show context between patch-mode hunks up to `<n>` unchanged lines, fusing close hunks into one (reusing `libra diff`'s hunk assembly). Requires `-p`/`--patch` (`LBR-CLI-002` otherwise). |
+| | `--recurse-submodules` | | Recursively update initialized submodules (`160000` gitlinks) to the target commit after checkout (toggle pair with `--no-recurse-submodules`, last wins; falls back to `submodule.recurse` config; Wave AH `CSR2-09` / `#718`). |
+| | `--no-recurse-submodules` | | Do not recursively update submodules after checkout (overrides `--recurse-submodules` and `submodule.recurse`). |
 | | `[<tree-ish>] [--] <pathspec>...` | positional | Restore paths with shared pathspec magic. Without `<tree-ish>`, restores the worktree from the index. With `<tree-ish>`, restores both index and worktree from that source. The `--` separator is optional; `--` forces path meaning when the token also names a branch. |
 
 ### Flag examples
@@ -395,3 +397,9 @@ same-name unborn orphan without -f clears the index. `checkout --orphan <same>` 
 - **Unborn `--detach` & `--orphan` fixes (`CSR2-03` / `#676`)**: fixes D/F conflicts on unborn `checkout --detach` (`TC-0322`) and aligns unborn `checkout --orphan` branch listing (`TC-1787`).
 - **Long-running `filter-process` (`CSR2-06` / `#705`)**: supports Git long-running `filter.<driver>.process` smudge/clean protocol during worktree materialization.
 - **Parallel checkout workers (`CSR2-07` / `CSR2-08`)**: honors `checkout.workers` / `checkout.thresholdForParallelism` and emits Git-compatible `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` events.
+
+## Wave AH Notes (`CSR2-01`, `CSR2-09`, `CFP-17`)
+
+- **Recursive submodule checkout (`CSR2-09` / `#718`)**: adds `--recurse-submodules` / `--no-recurse-submodules` (last wins; falls back to `submodule.recurse`) to recursively detach-checkout initialized `160000` submodules while failing closed on dirty submodule worktrees unless `--force` is given (`TC-0398`).
+- **`post-checkout` hook parity (`CSR2-09` / `#718`)**: exports `GIT_DIR` and `GIT_WORK_TREE` alongside `LIBRA_DIR` and `LIBRA_WORK_TREE` for unborn and committed `checkout -b` (`TC-0399`).
+- **Sparse-checkout aware materialization (`CSR2-01`, `CFP-17`)**: lifts the legacy CLI sparse guard so `checkout` honors `.libra/info/sparse-checkout` rules and preserves `skip-worktree` on out-of-cone paths without unnecessary promisor fetches.

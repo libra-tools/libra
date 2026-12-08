@@ -72,6 +72,7 @@ flowchart TD
 - 2026-10-02（issues/498 TT-05，v0.30.22）：`--points-at` / `--contains` / `--no-contains` / `--merged` / `--no-merged` 沿整条标签链 peel（新增 `util::peel_to_non_tag_typed`，删除只 peel 一层的 `tag_peeled_commit`），终点为 tree / blob 的标签被排除，断链 / 环 / 读失败 fail closed（`LBR-REPO-002` / `LBR-IO-001`）；新增 debug-only 测试 failpoint `LIBRA_TEST_TAG_FAIL_CHAIN_READ`。
 - 2026-10-02（issues/498 TT-02，v0.30.23）：`libra tag <name> <commit>` 在显式目标上创建轻量 / 附注 / 签名 / 嵌套标签（`TagArgs.target`、`resolve_tag_target`、`tag::create_with_target`），目标不 peel、tree / blob 目标被拒，失败契约 E1–E5 与零写入顺序见「显式目标」；新增 debug-only 测试 failpoint `LIBRA_TEST_TAG_FAIL_TARGET_READ`。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`RBT-01`/`CSN-04`）：新增 SQLite/Redb 原子 `refs/tags/*` D/F 冲突守卫、失败保留 `TAG_EDITMSG`、迭代 DFS 祖先环检测、外部 GPG/SSH 签验、`%(tag)`/`%(trailers[:opts])` 与 `i18n` 编码支持。
 
 ## 当前状态
 

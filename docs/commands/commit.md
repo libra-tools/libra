@@ -1236,3 +1236,8 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
 
 - **`commit-msg` hook (`CSN-09` / `#778`)**: executes repository `commit-msg` hooks (`core.hooksPath` -> `.libra/hooks` -> `.git/hooks`), preserves message rewrites, respects `--no-verify`, gracefully skips unreadable global config, and fails closed on corrupt local config across SQLite and Redb.
 - **Scissors cleanup parity (`CSN-13` / `#982`)**: supports column-0 scissors markers, explicit `-F <file> --cleanup=scissors` without `-e`, and 4-line `MERGE_MSG` / `SQUASH_MSG` scissors cut-line blocks honoring `core.commentChar`.
+
+## Wave AH Notes (`CSN-04`, `GIC-02`)
+
+- **`i18n.commitEncoding` support (`CSN-04` / `#762`)**: when configured to a non-UTF-8 encoding (e.g. `ISO-8859-1`), stores raw encoded commit bytes with an `encoding <charset>` header without emitting a spurious UTF-8 warning; preserves the single UTF-8 warning when unset or UTF-8 (`TC-0757`/`0758`/`0792`).
+- **Cascaded `trailer.*` configuration (`GIC-02` / `#557`)**: honors `trailer.ifexists`, `trailer.where`, `trailer.ifmissing`, `trailer.separators`, and per-token `trailer.<token>.{key,ifexists,ifmissing,where,command}` across `-c` and persistent scopes (`TC-0971..TC-0984`).

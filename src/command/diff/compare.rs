@@ -445,6 +445,28 @@ where
     let new_modes = new_side.modes;
     let old_is_worktree = old_side.is_worktree;
     let new_is_worktree = new_side.is_worktree;
+    // Resolve the external diff driver (`GIT_EXTERNAL_DIFF` env var taking
+    // precedence over `diff.external` config) BEFORE constructing the `!Send`
+    // `Rc<RefCell<...>>` caches below so callers inside `Send` futures (such as
+    // recursive submodule checkout) stay `Send`.
+    let external_command: Option<String> =
+        if !args.no_ext_diff && !output.is_json() && !output.quiet && patch_body_is_shown(args) {
+            let configured_external = crate::internal::config::read_cascaded_config_value(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                "diff.external",
+            )
+            .await
+            .ok()
+            .flatten();
+            resolve_external_diff_command_with_env(
+                args,
+                output,
+                configured_external.as_deref(),
+                env_lookup,
+            )
+        } else {
+            None
+        };
     // `Rc` so the `-U<n>` post-pass can read the blob content the diff closure
     // cached (keyed by path and hash) without re-loading it from the object store/disk.
     let worktree_cache: WorktreeContentCache = Rc::new(RefCell::new(HashMap::new()));
@@ -643,33 +665,10 @@ where
             &diff_pathspecs,
             args.staged,
             need_combined_patch,
+            config.quote_path,
         )?;
     }
     filter_diff_files_by_pathspec(&mut files, &pathspecs);
-
-    // Resolve the external diff driver (`GIT_EXTERNAL_DIFF` env var taking
-    // precedence over `diff.external` config) when it should drive this run:
-    // a patch-body output mode (not `--stat`/name/numstat/summary/`-s`/
-    // `--check`), human/file output (not `--json`/`--quiet`), and not disabled
-    // by `--no-ext-diff` (which `DiffArgs::for_service` forces on).
-    let external_command: Option<String> =
-        if !args.no_ext_diff && !output.is_json() && !output.quiet && patch_body_is_shown(args) {
-            let configured_external = crate::internal::config::read_cascaded_config_value(
-                crate::internal::config::LocalIdentityTarget::CurrentRepo,
-                "diff.external",
-            )
-            .await
-            .ok()
-            .flatten();
-            resolve_external_diff_command_with_env(
-                args,
-                output,
-                configured_external.as_deref(),
-                env_lookup,
-            )
-        } else {
-            None
-        };
 
     // Post-pass regeneration (both reuse the blob text the diff closure cached —
     // keyed by path/hash for worktree content — with no re-load; the default path leaves git_internal's

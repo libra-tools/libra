@@ -222,6 +222,7 @@ MG-05 把「无法直接吸收的改名」一律退化成「未检测到改名�
 - 2026-06-03 `f4994c4f`（`feat: improve merge handling and embedded libra skill`）：功能演进：improve merge handling and embedded libra skill；该节点扩展了当前命令可用的参数或行为。
 - 2026-06-07 `564cff05`（`fix(merge): close compatibility plan gaps`）：实现修正：close compatibility plan gaps；该节点把边界行为、错误处理或兼容差异纳入当前实现约束。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`CSR2-01`/`CFP-17`）：泛化稀疏部分克隆三路合并（`t6421#2/#3`）并支持 cone 外冲突条目物化。
 
 ## 当前状态
 

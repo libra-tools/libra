@@ -11,7 +11,8 @@ pub use libra_core::internal::{
     dirty, filter_process, head, layer, log, maintenance_lock, merge_base, metadata, model,
     mutable_state_ownership, notes, object_format, obliteration, operation, pack_writer,
     patch_mode, process_terminate, pseudo_ref, reflog, revision_ordinal, sequencer, shallow,
-    sparse, tag, tree_plumbing, upgrade, vault, workspace, worktree_io, worktree_scope,
+    sparse, sparse_checkout, tag, tree_plumbing, upgrade, vault, workspace, worktree_io,
+    worktree_scope,
 };
 
 pub mod completion;
