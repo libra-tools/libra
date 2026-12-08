@@ -62,9 +62,22 @@ use crate::{
 /// (matching Git's `builtin/diff.c` `diff_tree_combined`). A path is emitted if and only if
 /// it differs from EVERY parent tree (presence, mode, or object id).
 async fn run_combined_diff(args: &DiffArgs) -> Result<DiffOutput, DiffError> {
-    let pathspecs =
-        PathspecSet::from_workdir(&args.pathspec, &util::cur_dir(), &util::working_dir())
-            .map_err(pathspec_error_to_diff)?;
+    let cur_dir = util::cur_dir();
+    let workdir_opt = util::try_working_dir().ok();
+    let pathspec_base = match workdir_opt.as_deref() {
+        Some(workdir)
+            if !util::global_bare_context_active() && util::is_sub_path(&cur_dir, workdir) =>
+        {
+            workdir
+        }
+        _ if !args.combined_revisions.is_empty() || (args.old.is_some() && args.new.is_some()) => {
+            &cur_dir
+        }
+        Some(workdir) => workdir,
+        None => &cur_dir,
+    };
+    let pathspecs = PathspecSet::from_workdir(&args.pathspec, &cur_dir, pathspec_base)
+        .map_err(pathspec_error_to_diff)?;
 
     let mut sides: Vec<HashMap<String, (u32, ObjectHash)>> =
         Vec::with_capacity(args.combined_revisions.len());
@@ -264,12 +277,14 @@ where
     if args.combined_revisions.len() >= 3 {
         return run_combined_diff(args).await;
     }
+    let needs_index = (args.old.is_none() && !args.staged) || args.new.is_none();
     let (snapshot_head, index) = match snapshot {
         Some(DiffSnapshot { head, index }) => (Some(head), index),
-        None => (
+        None if needs_index => (
             None,
             Index::load(path::index()).map_err(|e| DiffError::IndexLoad(e.to_string()))?,
         ),
+        None => (None, Index::new()),
     };
     // ADR-FM-05: whether working-tree mode differences count is controlled by
     // core.fileMode (invalid values fail diff closed before any output).
@@ -403,9 +418,22 @@ where
     // for raw/name output and exit status, including an empty patch with exit 1.
     new_side.worktree_entries.clean |= args.plumbing_stat_only && patch_body_is_shown(args);
 
-    let pathspecs =
-        PathspecSet::from_workdir(&args.pathspec, &util::cur_dir(), &util::working_dir())
-            .map_err(pathspec_error_to_diff)?;
+    let cur_dir = util::cur_dir();
+    let workdir_opt = util::try_working_dir().ok();
+    let pathspec_base = match workdir_opt.as_deref() {
+        Some(workdir)
+            if !util::global_bare_context_active() && util::is_sub_path(&cur_dir, workdir) =>
+        {
+            workdir
+        }
+        _ if !args.combined_revisions.is_empty() || (args.old.is_some() && args.new.is_some()) => {
+            &cur_dir
+        }
+        Some(workdir) => workdir,
+        None => &cur_dir,
+    };
+    let pathspecs = PathspecSet::from_workdir(&args.pathspec, &cur_dir, pathspec_base)
+        .map_err(pathspec_error_to_diff)?;
     let paths: Vec<PathBuf> = pathspecs.plain_positive_prefixes().unwrap_or_default();
     let diff_pathspecs = paths.clone();
     let worktree_entries = new_side.worktree_entries.clone();
@@ -3355,10 +3383,23 @@ pub(crate) async fn run_diff_bounded(
         .await
         .map_err(|error| DiffError::InvalidConfig(error.to_string()))?;
 
-    let pathspecs =
-        PathspecSet::from_workdir(&args.pathspec, &util::cur_dir(), &util::working_dir())
-            .map_err(pathspec_error_to_diff)?;
-    let workdir = util::working_dir();
+    let cur_dir = util::cur_dir();
+    let workdir_opt = util::try_working_dir().ok();
+    let pathspec_base = match workdir_opt.as_deref() {
+        Some(workdir)
+            if !util::global_bare_context_active() && util::is_sub_path(&cur_dir, workdir) =>
+        {
+            workdir
+        }
+        _ if !args.combined_revisions.is_empty() || (args.old.is_some() && args.new.is_some()) => {
+            &cur_dir
+        }
+        Some(workdir) => workdir,
+        None => &cur_dir,
+    };
+    let pathspecs = PathspecSet::from_workdir(&args.pathspec, &cur_dir, pathspec_base)
+        .map_err(pathspec_error_to_diff)?;
+    let workdir = workdir_opt.unwrap_or_else(|| cur_dir.clone());
 
     // Fast low-memory streaming path for staged diff (live staged diff OR
     // MC-27 pre-captured `DiffSnapshot`): iterates `Index::tracked_entries(0)`

@@ -219,3 +219,7 @@ def5678901234567890abcdef12345678abc1234
 - **对象过滤、位图与磁盘占用（`DEFER-RL-01/02/04/05/06`）**：支持 `--missing=print-info`、`--unpacked`、`--filter=sparse:oid=<blob>`、`--filter-print-omitted`、`t6102` 对象类型诊断、`--disk-usage[=human]` 与 `--use-bitmap-index`。
 - **遍历、输入与格式化（`DEFER-RL-03/06`）**：新增 `--stdin`、`--topo-order`、`--graph`、`--pretty`/`--format`/`--oneline`、`--commit-header`/`--no-commit-header`、`--end-of-options` 与默认 TREESAME pathspec 历史简化。
 - **隐藏与命名空间引用（`DEFER-RL-08`）**：SQLite 与 Redb 双后端均支持 `--exclude-hidden`、`refs/hidden/*` 与 `refs/namespaces/*`。
+
+## Wave AG 补充说明（`GAW-05`）
+
+- 当遍历遇到包含非提交父对象的提交时，输出与 Git 对齐的 `"not a commit"` 诊断信息（`TC-3498` / `t6102#8`；`GAW-05` / `#670`）。

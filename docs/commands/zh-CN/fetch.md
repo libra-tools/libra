@@ -557,3 +557,10 @@ ext:: runs the command as an argument vector and does not use a shell
 
 - 支持无显式目标的标签与非分支 refspec 源（如 `libra fetch origin v1.0`、`refs/tags/v1.0`）DWIM 解析（`CFP-24`、`MP2-08`）。
 - 多 refspec `fetch` 在运行时失败时保持原子性不提交部分引用更新，并完整校验 `--dry-run` 零写入语义（`CFP-25`）。
+
+## Wave AG 补充说明（`CFP-01`、`CFP-09`、`CFP-14`、`CFP-19`）
+
+- **Bundle URI 与线协议追踪（`CFP-01`）**：支持 `fetch.bundleURI`/`fetch.bundleCreationToken`、protocol v2 服务端 `bundle-uri`（`transfer.bundleURI=true`）、SQLite/Redb `refs/bundles/*` 持久化及 `GIT_TRACE_PACKET`/`GIT_TRACE_PACKFILE`。
+- **自定义 upload-pack（`CFP-09`）**：本地与 SSH 传输消费 `remote.<name>.uploadpack`。
+- **Alternates 协商（`CFP-14`）**：通过 `apply_alternates_to_negotiation` 将已登记 alternates 纳入协商 `have`，避免 `--reference` 克隆重复传输共享对象。
+- **任意 `refs/*` 命名空间（`CFP-19`）**：支持 SQLite/Redb `generic_reference` 任意 `refs/*` 自定义命名空间（如 `refs/pull/42/head`）的本地广告、拉取与 `--prune` 清理（`TC-1382`、`TC-1384`）。

@@ -22035,3 +22035,96 @@ fn dir_to_symlink_and_symlink_to_dir_checkout_switch_merge_t6415() {
         );
     }
 }
+
+#[test]
+fn merge_sparse_checkout_preflight_valueless_and_invalid_config_fail_closed() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "main"], p),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "email",
+    );
+    fs::write(p.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    // Create diverged branch `side` that modifies `base.txt` (not a directory-rename shape).
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], p),
+        "switch side",
+    );
+    fs::write(p.join("side.txt"), "side\n").expect("write side");
+    fs::write(p.join("base.txt"), "side-base\n").expect("edit base on side");
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side edit", "--no-verify"], p),
+        "commit side",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    fs::write(p.join("main.txt"), "main\n").expect("write main");
+    assert_cli_success(&run_libra_command(&["add", "main.txt"], p), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main edit", "--no-verify"], p),
+        "commit main",
+    );
+    let head_before = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // 1. Valueless `-c core.sparseCheckout` must be treated as `true` and fail closed
+    // on non-directory-rename merges instead of silently acting as `false`.
+    let valueless = run_libra_command(&["-c", "core.sparseCheckout", "merge", "side"], p);
+    assert!(
+        !valueless.status.success(),
+        "valueless -c core.sparseCheckout must enable sparse merge guard; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&valueless.stdout),
+        String::from_utf8_lossy(&valueless.stderr),
+    );
+    let valueless_err = String::from_utf8_lossy(&valueless.stderr);
+    assert!(
+        valueless_err.contains("sparse checkout"),
+        "expected sparse checkout unsupported error, got: {valueless_err}"
+    );
+    let head_after_valueless =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_after_valueless, head_before, "HEAD must not move");
+
+    // 2. Malformed `core.sparseCheckout` must fail closed instead of defaulting to `false`.
+    let invalid = run_libra_command(&["-c", "core.sparseCheckout=notabool", "merge", "side"], p);
+    assert!(
+        !invalid.status.success(),
+        "malformed core.sparseCheckout must fail closed; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&invalid.stdout),
+        String::from_utf8_lossy(&invalid.stderr),
+    );
+    let invalid_err = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        invalid_err.contains("core.sparseCheckout"),
+        "expected core.sparseCheckout config error, got: {invalid_err}"
+    );
+    let head_after_invalid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_after_invalid, head_before, "HEAD must not move");
+
+    // 3. Explicit `core.sparseCheckout=false` allows the merge to succeed.
+    assert_cli_success(
+        &run_libra_command(&["-c", "core.sparseCheckout=false", "merge", "side"], p),
+        "merge with core.sparseCheckout=false",
+    );
+}

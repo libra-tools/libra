@@ -18,15 +18,23 @@
 //! `--whitespace` actions, and the wider Git `am` option set (e.g. `--keep`,
 //! `--scissors`, `--interactive`).
 
-use std::{collections::HashSet, fs};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs,
+};
 
 use clap::Parser;
 use git_internal::{
     errors::GitError,
     hash::ObjectHash,
     internal::{
-        index::Index,
-        object::{ObjectTrait, commit::Commit, tree::Tree, types::ObjectType},
+        index::{Index, IndexEntry},
+        object::{
+            ObjectTrait,
+            commit::Commit,
+            tree::{Tree, TreeItemMode},
+            types::ObjectType,
+        },
     },
 };
 use serde::{Deserialize, Serialize};
@@ -41,6 +49,7 @@ use crate::{
             stage_conflict_sides, validate_patch_target,
         },
         commit::{append_trailers, create_commit_signatures},
+        load_object,
         mailinfo::{
             AmMailParseError, QuotedCrMode, invalid_mail, parse_mail_bytes_for_am_with_options,
             resolve_quoted_cr, validate_author,
@@ -317,6 +326,16 @@ struct AmPayload {
     /// Policy for empty / patchless mails (`SAA-01`).
     #[serde(default)]
     empty_mode: AmEmptyMode,
+    /// Started on a dirty index (staged changes relative to HEAD, matching Git's
+    /// `rebase-apply/dirtyindex`). `--abort` clears the session without touching
+    /// the index, worktree, or HEAD.
+    #[serde(default)]
+    dirty_index: bool,
+    /// Pre-existing untracked worktree targets observed when starting `am -3`
+    /// on an unborn branch (e.g. after `checkout -f --orphan && reset`); never
+    /// deleted by `--abort` or `--skip`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    preexisting_untracked: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -591,7 +610,7 @@ fn resolve_empty_mode(args: &AmArgs) -> CliResult<AmEmptyMode> {
         Some("drop") => Ok(AmEmptyMode::Drop),
         Some("keep") => Ok(AmEmptyMode::Keep),
         Some(other) => Err(CliError::command_usage(format!(
-            "invalid value '{other}' for '--empty' (expected 'stop', 'drop', or 'keep')"
+            "invalid value for '--empty': '{other}' (expected 'stop', 'drop', or 'keep')"
         ))),
     }
 }
@@ -644,11 +663,11 @@ async fn start_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
         &args.patches
     };
     let patches = read_mail_patches(sources, strip, directory.as_deref(), quoted_cr, output)?;
-    ensure_clean_start(&patches).await?;
     let head_identity = current_head_identity().await?;
     let head_orig = Head::current_commit_result()
         .await
         .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?;
+    let start_clean = check_clean_start(&patches, head_orig.is_none(), three_way).await?;
     let (head_name, head_kind) = match head_identity {
         AmHeadIdentity::Branch(name) => (name, AmHeadKind::Branch),
         AmHeadIdentity::Detached => {
@@ -660,6 +679,7 @@ async fn start_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
             (String::new(), AmHeadKind::Detached)
         }
     };
+    let dirty_index = !start_clean.dirty_index_paths.is_empty();
     let mut state = AmState {
         head_name,
         head_orig,
@@ -676,10 +696,15 @@ async fn start_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
             signoff,
             whitespace,
             empty_mode,
+            dirty_index,
+            preexisting_untracked: start_clean.preexisting_untracked,
         },
     };
     // The first write of a STARTING series is a claim, not a replace (§C.4.4).
     state.claim_start().await?;
+    if dirty_index {
+        return Err(am_dirty_index_error(&start_clean.dirty_index_paths));
+    }
     if test_failpoint_enabled("LIBRA_TEST_AM_FAIL_AFTER_STATE") {
         return Err(am_state_error(
             "test-injected am interruption after saving initial state".to_string(),
@@ -696,10 +721,31 @@ async fn start_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
     })
 }
 
+async fn clear_dirty_index_if_clean(state: &mut AmState) -> CliResult<()> {
+    if !state.payload.dirty_index {
+        return Ok(());
+    }
+    let staged = status::changes_to_be_committed_safe()
+        .await
+        .map_err(|error| am_state_error(format!("failed to inspect staged changes: {error}")))?;
+    if !staged.is_empty() {
+        let dirty_paths: Vec<String> = staged
+            .polymerization()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        return Err(am_dirty_index_error(&dirty_paths));
+    }
+    state.payload.dirty_index = false;
+    state.save().await?;
+    Ok(())
+}
+
 async fn allow_empty_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
     let mut state = load_state_or_error().await?;
     ensure_state_head(&state).await?;
     ensure_expected_head(&state).await?;
+    clear_dirty_index_if_clean(&mut state).await?;
     let one_shot_signoff = resume_signoff_override(args);
     let mut mail = state.payload.patches[state.payload.current].clone();
     if let Some(detail) = &mail.mailinfo_error {
@@ -758,6 +804,7 @@ async fn retry_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
     let mut state = load_state_or_error().await?;
     ensure_state_head(&state).await?;
     ensure_expected_head(&state).await?;
+    clear_dirty_index_if_clean(&mut state).await?;
     if state.payload.paused_in_conflict {
         return Err(CliError::conflict(
             "cannot retry while the current am patch is paused in conflict",
@@ -805,6 +852,7 @@ async fn continue_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput
     let mut state = load_state_or_error().await?;
     ensure_state_head(&state).await?;
     ensure_expected_head(&state).await?;
+    clear_dirty_index_if_clean(&mut state).await?;
     let one_shot_signoff = resume_signoff_override(args);
     let mail = state.payload.patches[state.payload.current].clone();
     if let Some(detail) = &mail.mailinfo_error {
@@ -836,6 +884,9 @@ async fn continue_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput
     state.payload.paused_in_conflict = false;
     let effective_signoff = one_shot_signoff.unwrap_or(state.payload.signoff);
     let first = commit_current(&mut state, mail, effective_signoff).await?;
+    let _ = crate::command::rerere::auto_update_with_output(None, output.is_json() || output.quiet)
+        .await;
+    let _ = crate::command::rerere::auto_clear().await;
     run_advisory_repo_hook(RepoHook::PostApplypatch, &[], None, output).await;
     let mut applied = vec![first];
     let (rest_applied, skipped) = apply_remaining(&mut state, None, None, output).await?;
@@ -853,15 +904,17 @@ async fn skip_am(output: &OutputConfig) -> CliResult<AmOutput> {
     ensure_state_head(&state).await?;
     ensure_expected_head(&state).await?;
     let current_targets = state.payload.patches[state.payload.current].targets.clone();
-    if state.expected_head.is_some() {
-        reset_hard("HEAD", output).await?;
+    if let Some(expected_head) = state.expected_head {
+        clean_index_two_way(expected_head, expected_head, &current_targets)?;
     } else {
         restore_empty_worktree(output).await?;
     }
-    cleanup_untracked_patch_targets(&current_targets)?;
+    cleanup_untracked_patch_targets(&current_targets, &state.payload.preexisting_untracked)?;
+    let _ = crate::command::rerere::auto_clear().await;
 
     state.payload.current += 1;
     state.payload.paused_in_conflict = false;
+    state.payload.dirty_index = false;
     if state.payload.current == state.payload.patches.len() {
         sequencer::clear_am()
             .await
@@ -1405,23 +1458,64 @@ fn unborn_abort_refusal() -> CliError {
 }
 
 async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
-    let state = load_state_or_error().await?;
+    let Some(state) = AmState::load().await? else {
+        if cleanup_stray_rebase_apply_dir()? {
+            let _ = crate::command::rerere::auto_clear().await;
+            return Ok(AmOutput {
+                action: "abort".to_string(),
+                applied: Vec::new(),
+                skipped: Vec::new(),
+                restored_head: None,
+            });
+        }
+        return Err(CliError::conflict("no am operation is in progress")
+            .with_hint("start one with 'libra am <patch>...' "));
+    };
     ensure_state_head(&state).await?;
-    // #11: never hard-reset AWAY commits made on top of the paused
-    // sequencer state (e.g. a manual `libra commit` of the resolution) —
-    // like `git am --abort`, a descendant tip is protected. Any other
-    // movement (e.g. a rescue reset backwards) keeps the historical
-    // restore-to-pre-am behavior.
+
+    // If `am` paused on a dirty index before applying any patch (`t4151#11`),
+    // clear the session while leaving HEAD, index, and worktree untouched.
+    if state.payload.dirty_index {
+        sequencer::clear_am()
+            .await
+            .map_err(|error| am_state_error(format!("failed to clear am state: {error}")))?;
+        let _ = crate::command::rerere::auto_clear().await;
+        cleanup_stray_rebase_apply_dir()?;
+        return Ok(AmOutput {
+            action: "abort".to_string(),
+            applied: Vec::new(),
+            skipped: Vec::new(),
+            restored_head: None,
+        });
+    }
+
+    // Match Git (`t4151#10`): if HEAD moved forward since `am` paused (e.g. a
+    // manual `libra commit` on top of the paused state, or an initial commit on
+    // a previously unborn branch), warn and clear the `am` session with exit 0
+    // while leaving HEAD, local commits, index, and worktree intact. A
+    // backward-rescue reset (`!gained_commits`) keeps restoring `head_orig`.
     let current_head = Head::current_commit_result()
         .await
         .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?;
     if state.head_orig.is_none() {
-        // #907 SA-09g: an unborn-start session has no earlier tip to reset to.
-        // Any HEAD that is present but is not the paused tip (the first
-        // applied root, or a later expected commit) is user work this abort
-        // would otherwise discard, so refuse before any write.
         if current_head.is_some() && current_head != state.expected_head {
-            return Err(unborn_abort_refusal());
+            if !output.is_json() && !output.quiet {
+                eprintln!(
+                    "warning: You seem to have moved HEAD since the last 'am' failure.\n\
+                     Not rewinding to ORIG_HEAD"
+                );
+            }
+            sequencer::clear_am()
+                .await
+                .map_err(|error| am_state_error(format!("failed to clear am state: {error}")))?;
+            let _ = crate::command::rerere::auto_clear().await;
+            cleanup_stray_rebase_apply_dir()?;
+            return Ok(AmOutput {
+                action: "abort".to_string(),
+                applied: Vec::new(),
+                skipped: Vec::new(),
+                restored_head: None,
+            });
         }
     } else {
         let current_head =
@@ -1437,16 +1531,23 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
                     },
                 )?;
             if gained_commits {
-                return Err(CliError::fatal(
-                    "the branch gained commits since am paused; refusing to discard them with a \
-                     hard reset",
-                )
-                .with_stable_code(StableErrorCode::RepoStateInvalid)
-                .with_hint(format!(
-                    "keep them: move the branch back to the paused tip first ('libra reset --hard {}'), then re-run 'libra am --abort' or '--skip'",
-                    short_display_hash(&expected_head.to_string())
-                ))
-                .with_hint("the new commits stay reachable via the reflog either way"));
+                if !output.is_json() && !output.quiet {
+                    eprintln!(
+                        "warning: You seem to have moved HEAD since the last 'am' failure.\n\
+                         Not rewinding to ORIG_HEAD"
+                    );
+                }
+                sequencer::clear_am().await.map_err(|error| {
+                    am_state_error(format!("failed to clear am state: {error}"))
+                })?;
+                let _ = crate::command::rerere::auto_clear().await;
+                cleanup_stray_rebase_apply_dir()?;
+                return Ok(AmOutput {
+                    action: "abort".to_string(),
+                    applied: Vec::new(),
+                    skipped: Vec::new(),
+                    restored_head: None,
+                });
             }
         }
     }
@@ -1458,11 +1559,18 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
         .unwrap_or_default();
     let restored_head = state.head_orig.map(|oid| oid.to_string());
     if let Some(restored) = state.head_orig {
-        reset_hard(&restored.to_string(), output).await?;
-        cleanup_untracked_patch_targets(&current_targets)?;
+        let from_head =
+            current_head.ok_or_else(|| am_state_error("HEAD disappeared during am".to_string()))?;
+        clean_index_two_way(from_head, restored, &current_targets)?;
+        cleanup_untracked_patch_targets(&current_targets, &state.payload.preexisting_untracked)?;
+        if from_head != restored {
+            restore_head_for_abort(&state, from_head, restored).await?;
+        }
         sequencer::clear_am()
             .await
             .map_err(|error| am_state_error(format!("failed to clear am state: {error}")))?;
+        let _ = crate::command::rerere::auto_clear().await;
+        cleanup_stray_rebase_apply_dir()?;
     } else {
         // #907: an unborn-start series has no pre-am commit to restore. Git's
         // `am_abort` cleans the index/worktree to the empty tree and deletes
@@ -1478,7 +1586,9 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
         if let Err(err) = restore_empty_worktree(output).await {
             return Err(workspace_snapshot.restore_combining_error(err));
         }
-        if let Err(err) = cleanup_untracked_patch_targets(&current_targets) {
+        if let Err(err) =
+            cleanup_untracked_patch_targets(&current_targets, &state.payload.preexisting_untracked)
+        {
             return Err(workspace_snapshot.restore_combining_error(err));
         }
         if let Some(moved_to) = std::env::var_os("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO")
@@ -1501,6 +1611,8 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
                 }
             }
         }
+        let _ = crate::command::rerere::auto_clear().await;
+        cleanup_stray_rebase_apply_dir()?;
     }
     Ok(AmOutput {
         action: "abort".to_string(),
@@ -1618,6 +1730,18 @@ async fn apply_remaining(
                 state.save().await?;
             }
         }
+        if !state.payload.preexisting_untracked.is_empty() {
+            let colliding = untracked_target_collisions(&mail.targets)?;
+            if !colliding.is_empty() {
+                return Err(am_conflict(
+                    &mail,
+                    format!(
+                        "The following untracked working tree files would be overwritten by merge: {}",
+                        colliding.join(", ")
+                    ),
+                ));
+            }
+        }
         let map_resolver = |oid: &str| -> Result<Option<Vec<u8>>, String> {
             if let Some(bytes) = resolved_bases.get(oid) {
                 return Ok(Some(bytes.clone()));
@@ -1680,6 +1804,11 @@ async fn apply_remaining(
             stage_conflict_sides(&conflict_side_map)?;
             state.payload.paused_in_conflict = true;
             state.save().await?;
+            let _ = crate::command::rerere::auto_update_with_output(
+                None,
+                output.is_json() || output.quiet,
+            )
+            .await;
             return Err(am_conflict(
                 &mail,
                 format!(
@@ -1696,7 +1825,7 @@ async fn apply_remaining(
         }
         stage_targets(&mail.targets).await?;
         stage_mode_overrides(&mode_overrides)?;
-        ensure_resolution_staged(&mail.targets).await?;
+        ensure_applied_targets_staged(&mail.targets).await?;
         // PD-09 ⑤: `pre-applypatch` inspects the applied+staged result and
         // gates the commit; `post-applypatch` is advisory like Git's.
         run_pre_applypatch_hook(&mail, output).await?;
@@ -1949,14 +2078,32 @@ async fn commit_current(
     })
 }
 
-async fn ensure_clean_start(patches: &[MailPatch]) -> CliResult<()> {
+struct StartCleanStatus {
+    dirty_index_paths: Vec<String>,
+    preexisting_untracked: Vec<String>,
+}
+
+async fn check_clean_start(
+    patches: &[MailPatch],
+    is_unborn: bool,
+    three_way: bool,
+) -> CliResult<StartCleanStatus> {
     let staged = status::changes_to_be_committed_safe()
         .await
         .map_err(|error| am_state_error(format!("failed to inspect staged changes: {error}")))?;
     let unstaged = status::changes_to_be_staged().map_err(|error| {
         am_state_error(format!("failed to inspect working tree changes: {error}"))
     })?;
-    if !staged.is_empty() || !unstaged.modified.is_empty() || !unstaged.deleted.is_empty() {
+    let all_targets: HashSet<&str> = patches
+        .iter()
+        .flat_map(|mail| mail.targets.iter().map(String::as_str))
+        .collect();
+    let has_target_unstaged = unstaged
+        .modified
+        .iter()
+        .chain(&unstaged.deleted)
+        .any(|p| all_targets.contains(p.to_string_lossy().as_ref()));
+    if has_target_unstaged {
         return Err(CliError::conflict(
             "cannot start am with staged or tracked working-tree changes",
         )
@@ -1966,6 +2113,7 @@ async fn ensure_clean_start(patches: &[MailPatch]) -> CliResult<()> {
         .map_err(|error| am_state_error(format!("failed to load the index for am: {error}")))?;
     let workdir = util::working_dir();
     let mut checked = HashSet::new();
+    let mut preexisting_untracked = Vec::new();
     for target in patches.iter().flat_map(|mail| &mail.targets) {
         if !checked.insert(target.as_str()) || index.tracked(target, 0) {
             continue;
@@ -1975,10 +2123,14 @@ async fn ensure_clean_start(patches: &[MailPatch]) -> CliResult<()> {
         })?;
         match fs::symlink_metadata(&absolute) {
             Ok(_) => {
-                return Err(CliError::conflict(format!(
-                    "untracked working-tree path '{target}' would be overwritten by am"
-                ))
-                .with_hint("move or remove the untracked path before running 'libra am'"));
+                if is_unborn && three_way {
+                    preexisting_untracked.push(target.clone());
+                } else {
+                    return Err(CliError::conflict(format!(
+                        "untracked working-tree path '{target}' would be overwritten by am"
+                    ))
+                    .with_hint("move or remove the untracked path before running 'libra am'"));
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -1987,6 +2139,90 @@ async fn ensure_clean_start(patches: &[MailPatch]) -> CliResult<()> {
                 )));
             }
         }
+    }
+    let mut dirty_index_paths: Vec<String> = staged
+        .polymerization()
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    dirty_index_paths.sort();
+    dirty_index_paths.dedup();
+    Ok(StartCleanStatus {
+        dirty_index_paths,
+        preexisting_untracked,
+    })
+}
+
+fn untracked_target_collisions(targets: &[String]) -> CliResult<Vec<String>> {
+    let index = Index::load(path::index())
+        .map_err(|error| am_state_error(format!("failed to load the index for am: {error}")))?;
+    let workdir = util::working_dir();
+    let root_fd = crate::utils::beneath::open_root(&workdir).map_err(|error| {
+        am_state_error(format!(
+            "failed to pin working tree root while checking patch targets: {error}"
+        ))
+    })?;
+    let mut colliding = Vec::new();
+    let mut seen = HashSet::new();
+    for target in targets {
+        if !seen.insert(target.as_str()) || index.tracked(target, 0) {
+            continue;
+        }
+        validate_patch_target(target, &workdir).map_err(|error| {
+            am_state_error(format!("unsafe mail patch target '{target}': {error}"))
+        })?;
+        match crate::utils::beneath::lstat_beneath(&root_fd, std::path::Path::new(target)) {
+            Ok(_) => colliding.push(target.clone()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(am_state_error(format!(
+                    "failed to inspect untracked patch target '{target}': {error}"
+                )));
+            }
+        }
+    }
+    Ok(colliding)
+}
+
+async fn ensure_applied_targets_staged(targets: &[String]) -> CliResult<()> {
+    let expected: HashSet<&str> = targets.iter().map(String::as_str).collect();
+    let index = Index::load(path::index())
+        .map_err(|error| am_state_error(format!("failed to load the index for am: {error}")))?;
+    let unresolved = crate::command::merge::unresolved_conflicted_paths(&index, &[]);
+    if !unresolved.is_empty() {
+        return Err(am_resolution_error(
+            "the current am patch still has unresolved index entries",
+        ));
+    }
+    let unstaged = status::changes_to_be_staged().map_err(|error| {
+        am_state_error(format!("failed to inspect working tree changes: {error}"))
+    })?;
+    let has_target_unstaged = unstaged
+        .polymerization()
+        .iter()
+        .any(|path| expected.contains(path.to_string_lossy().as_ref()));
+    if has_target_unstaged {
+        return Err(am_resolution_error(
+            "the current am patch has changes that are not staged",
+        ));
+    }
+    let staged = status::changes_to_be_committed_safe()
+        .await
+        .map_err(|error| am_state_error(format!("failed to inspect staged changes: {error}")))?;
+    if staged.is_empty() {
+        return Err(am_resolution_error(
+            "the current am patch has no staged resolution",
+        ));
+    }
+    let unexpected = staged
+        .polymerization()
+        .into_iter()
+        .find(|path| !expected.contains(path.to_string_lossy().as_ref()));
+    if let Some(path) = unexpected {
+        return Err(am_resolution_error(&format!(
+            "staged path '{}' is outside the current am patch",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -2467,6 +2703,11 @@ fn read_mail_patches(
             ))
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Err(CliError::fatal("Patch format detection failed.")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128));
+        }
         // PD-09 ①: an input whose first line is an mbox envelope carries a
         // whole message series; anything else stays one single mail
         // (byte-identical to the pre-mbox behavior). Split raw bytes before
@@ -2718,8 +2959,12 @@ fn am_head_moved(state: &AmState, current: Option<ObjectHash>) -> CliError {
 
 /// A crash or write/stage error can leave a new-file patch target untracked.
 /// After reset, remove only current-mail targets that the restored index does
-/// not own; pre-existing untracked collisions were rejected before am began.
-fn cleanup_untracked_patch_targets(targets: &[String]) -> CliResult<()> {
+/// not own and that were not already present before `am` began.
+fn cleanup_untracked_patch_targets(
+    targets: &[String],
+    preexisting_untracked: &[String],
+) -> CliResult<()> {
+    let preserved: HashSet<&str> = preexisting_untracked.iter().map(String::as_str).collect();
     let index = Index::load(path::index())
         .map_err(|error| am_state_error(format!("failed to load the restored index: {error}")))?;
     let workdir = util::working_dir();
@@ -2729,7 +2974,7 @@ fn cleanup_untracked_patch_targets(targets: &[String]) -> CliResult<()> {
         ))
     })?;
     for target in targets {
-        if index.tracked(target, 0) {
+        if preserved.contains(target.as_str()) || index.tracked(target, 0) {
             continue;
         }
         validate_patch_target(target, &workdir).map_err(|error| {
@@ -2766,67 +3011,785 @@ fn cleanup_untracked_patch_targets(targets: &[String]) -> CliResult<()> {
             }
         }
 
-        let mut parent = rel.parent();
-        while let Some(dir_rel) = parent {
-            if dir_rel.as_os_str().is_empty() || dir_rel == std::path::Path::new(".") {
-                break;
+        prune_empty_parent_dirs(&root_fd, rel)?;
+    }
+    Ok(())
+}
+
+fn prune_empty_parent_dirs(root_fd: &fs::File, rel: &std::path::Path) -> CliResult<()> {
+    let mut parent = rel.parent();
+    while let Some(dir_rel) = parent {
+        if dir_rel.as_os_str().is_empty() || dir_rel == std::path::Path::new(".") {
+            break;
+        }
+        match crate::utils::beneath::remove_empty_dir_beneath(root_fd, dir_rel) {
+            Ok(()) => parent = dir_rel.parent(),
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                parent = dir_rel.parent();
             }
-            match crate::utils::beneath::remove_empty_dir_beneath(&root_fd, dir_rel) {
-                Ok(()) => parent = dir_rel.parent(),
-                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    parent = dir_rel.parent();
-                }
-                Err(error) => {
-                    return Err(am_state_error(format!(
-                        "failed to remove empty patch directory '{}': {error}",
-                        dir_rel.display()
-                    )));
-                }
+            Err(error) => {
+                return Err(am_state_error(format!(
+                    "failed to remove empty directory '{}': {error}",
+                    dir_rel.display()
+                )));
             }
         }
     }
     Ok(())
 }
 
-async fn reset_hard(target: &str, output: &OutputConfig) -> CliResult<()> {
-    let mut child = output.child_output_config();
-    child.quiet = true;
-    crate::command::reset::execute_safe_internal(
-        crate::command::reset::ResetArgs {
-            target: Some(target.to_string()),
-            soft: false,
-            mixed: false,
-            hard: true,
-            merge: false,
-            keep: false,
-            pathspecs: Vec::new(),
-            pathspec_separator: false,
-            pathspec_from_file: None,
-            pathspec_file_nul: false,
-            refresh: false,
-            no_refresh: false,
-            patch: false,
-            auto_advance: false,
-            no_auto_advance: false,
-            recover: false,
-            list: false,
-            confirm: None,
-            intent_to_add: false,
-            unified: None,
-            inter_hunk_context: None,
-            recurse_submodules: false,
-            no_recurse_submodules: false,
-        },
-        &child,
-    )
-    .await
-    .map_err(|error| {
+/// Remove a stray `<local_gitdir>/rebase-apply` directory without following
+/// symlinks (`t4150#49` / `TC-0106`). Returns `Ok(true)` if a directory was
+/// removed, `Ok(false)` if none existed.
+fn cleanup_stray_rebase_apply_dir() -> CliResult<bool> {
+    let gitdir = util::request_worktree_gitdir().map_err(|error| {
         am_state_error(format!(
-            "failed to reset am worktree to '{target}': {}",
-            error.message()
+            "failed to locate worktree metadata directory: {error}"
         ))
-    })
+    })?;
+    let gitdir_fd = crate::utils::beneath::open_root(&gitdir).map_err(|error| {
+        am_state_error(format!(
+            "failed to pin worktree metadata directory: {error}"
+        ))
+    })?;
+    let rel = std::path::Path::new("rebase-apply");
+    let meta = match crate::utils::beneath::lstat_beneath(&gitdir_fd, rel) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(am_state_error(format!(
+                "failed to inspect stray rebase-apply directory: {error}"
+            )));
+        }
+    };
+    if meta.is_symlink || !meta.is_dir {
+        return Err(am_state_error(
+            "refusing to remove non-directory or symlinked 'rebase-apply' path".to_string(),
+        ));
+    }
+    remove_dir_tree_beneath(&gitdir_fd, rel)?;
+    Ok(true)
+}
+
+fn remove_dir_tree_beneath(root_fd: &fs::File, root_rel: &std::path::Path) -> CliResult<()> {
+    const MAX_ENTRIES: usize = 65_536;
+    let mut visited = 0usize;
+    let mut stack: Vec<(std::path::PathBuf, bool)> = vec![(root_rel.to_path_buf(), false)];
+    while let Some((dir_rel, children_done)) = stack.pop() {
+        if children_done {
+            match crate::utils::beneath::remove_empty_dir_beneath(root_fd, &dir_rel) {
+                Ok(()) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(am_state_error(format!(
+                        "failed to remove directory '{}': {error}",
+                        dir_rel.display()
+                    )));
+                }
+            }
+        }
+        let dir_fd = crate::utils::beneath::open_beneath(root_fd, &dir_rel).map_err(|error| {
+            am_state_error(format!(
+                "failed to open directory '{}': {error}",
+                dir_rel.display()
+            ))
+        })?;
+        let entries = crate::utils::beneath::read_dir_fd(dir_fd).map_err(|error| {
+            am_state_error(format!(
+                "failed to read directory '{}': {error}",
+                dir_rel.display()
+            ))
+        })?;
+        stack.push((dir_rel.clone(), true));
+        for entry in entries {
+            visited = visited.saturating_add(1);
+            if visited > MAX_ENTRIES {
+                return Err(am_state_error(
+                    "stray rebase-apply directory exceeds safety entry limit".to_string(),
+                ));
+            }
+            let entry = entry.map_err(|error| {
+                am_state_error(format!(
+                    "failed to iterate directory '{}': {error}",
+                    dir_rel.display()
+                ))
+            })?;
+            let child_rel = dir_rel.join(&entry.name);
+            let child_meta =
+                crate::utils::beneath::lstat_beneath(root_fd, &child_rel).map_err(|error| {
+                    am_state_error(format!(
+                        "failed to inspect '{}': {error}",
+                        child_rel.display()
+                    ))
+                })?;
+            if child_meta.is_dir && !child_meta.is_symlink {
+                stack.push((child_rel, false));
+            } else {
+                crate::utils::beneath::remove_file_or_symlink_beneath(root_fd, &child_rel)
+                    .map_err(|error| {
+                        am_state_error(format!(
+                            "failed to remove '{}': {error}",
+                            child_rel.display()
+                        ))
+                    })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_commit_tree_map(
+    commit_id: &ObjectHash,
+    storage: &crate::utils::client_storage::ClientStorage,
+) -> CliResult<BTreeMap<String, (ObjectHash, TreeItemMode)>> {
+    let commit: Commit = load_object(commit_id)
+        .map_err(|error| am_state_error(format!("failed to load commit '{commit_id}': {error}")))?;
+    let mut leaves = Vec::new();
+    tree_plumbing::collect_tree_leaves(&commit.tree_id, "", storage, &mut leaves).map_err(
+        |error| {
+            am_state_error(format!(
+                "failed to read tree '{}' for commit '{commit_id}': {error}",
+                commit.tree_id
+            ))
+        },
+    )?;
+    let mut map = BTreeMap::new();
+    for (rel_path, item) in leaves {
+        validate_snapshot_rel_path(std::path::Path::new(&rel_path))?;
+        map.insert(rel_path, (item.id, item.mode));
+    }
+    Ok(map)
+}
+
+fn index_mode_matches_tree_mode(index_mode: u32, tree_mode: TreeItemMode) -> bool {
+    match tree_mode {
+        TreeItemMode::Blob => index_mode & 0o170000 == 0o100000 && index_mode & 0o111 == 0,
+        TreeItemMode::BlobExecutable => {
+            index_mode & 0o170000 == 0o100000 && index_mode & 0o111 != 0
+        }
+        TreeItemMode::Link => index_mode & 0o170000 == 0o120000,
+        TreeItemMode::Commit => index_mode & 0o170000 == 0o160000,
+        TreeItemMode::Tree => false,
+    }
+}
+
+fn index_entry_matches_tree_item(entry: &IndexEntry, item: (ObjectHash, TreeItemMode)) -> bool {
+    entry.hash == item.0 && index_mode_matches_tree_mode(entry.mode, item.1)
+}
+
+fn worktree_matches_tree_item(
+    root_fd: &fs::File,
+    rel_path: &str,
+    item: (ObjectHash, TreeItemMode),
+    storage: &crate::utils::client_storage::ClientStorage,
+) -> CliResult<bool> {
+    let rel = std::path::Path::new(rel_path);
+    let meta = match crate::utils::beneath::lstat_beneath(root_fd, rel) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(am_state_error(format!(
+                "failed to inspect worktree path '{rel_path}': {error}"
+            )));
+        }
+    };
+    match item.1 {
+        TreeItemMode::Commit => Ok(meta.is_dir && !meta.is_symlink),
+        TreeItemMode::Link => {
+            if !meta.is_symlink {
+                return Ok(false);
+            }
+            let blob = storage.get(&item.0).map_err(|error| {
+                am_state_error(format!("failed to read symlink blob '{}': {error}", item.0))
+            })?;
+            let target =
+                crate::utils::beneath::read_symlink_beneath(root_fd, rel).map_err(|error| {
+                    am_state_error(format!("failed to read symlink '{rel_path}': {error}"))
+                })?;
+            Ok(target == blob)
+        }
+        TreeItemMode::Blob | TreeItemMode::BlobExecutable => {
+            if !meta.is_file || meta.is_symlink {
+                return Ok(false);
+            }
+            #[cfg(unix)]
+            {
+                let expected_exec = item.1 == TreeItemMode::BlobExecutable;
+                let actual_exec = meta.mode & 0o111 != 0;
+                if expected_exec != actual_exec {
+                    return Ok(false);
+                }
+            }
+            let blob = storage.get(&item.0).map_err(|error| {
+                am_state_error(format!("failed to read blob '{}': {error}", item.0))
+            })?;
+            if meta.len != blob.len() as u64 {
+                return Ok(false);
+            }
+            let bytes = crate::utils::beneath::read_file_beneath_bounded(root_fd, rel, blob.len())
+                .map_err(|error| {
+                    am_state_error(format!(
+                        "failed to read worktree file '{rel_path}': {error}"
+                    ))
+                })?;
+            Ok(bytes == blob)
+        }
+        TreeItemMode::Tree => Ok(false),
+    }
+}
+
+fn dir_contains_unscheduled_entries(
+    root_fd: &fs::File,
+    dir_rel: &std::path::Path,
+    removed_set: &HashSet<&str>,
+) -> CliResult<bool> {
+    let mut stack = vec![dir_rel.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let dir_fd = crate::utils::beneath::open_beneath(root_fd, &cur).map_err(|error| {
+            am_state_error(format!(
+                "failed to open directory '{}': {error}",
+                cur.display()
+            ))
+        })?;
+        let entries = crate::utils::beneath::read_dir_fd(dir_fd).map_err(|error| {
+            am_state_error(format!(
+                "failed to read directory '{}': {error}",
+                cur.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                am_state_error(format!(
+                    "failed to iterate directory '{}': {error}",
+                    cur.display()
+                ))
+            })?;
+            let child = cur.join(&entry.name);
+            let meta = crate::utils::beneath::lstat_beneath(root_fd, &child).map_err(|error| {
+                am_state_error(format!("failed to inspect '{}': {error}", child.display()))
+            })?;
+            if meta.is_dir && !meta.is_symlink {
+                stack.push(child);
+            } else {
+                let child_str = child.to_string_lossy().replace('\\', "/");
+                if !removed_set.contains(child_str.as_str()) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn am_clean_index_not_uptodate(rel_path: &str) -> CliError {
+    CliError::fatal(format!(
+        "Entry '{rel_path}' not uptodate. Cannot merge.\nfatal: failed to clean index"
+    ))
+    .with_stable_code(StableErrorCode::ConflictUnresolved)
+    .with_exit_code(128)
+}
+
+fn am_clean_index_untracked_collision(rel_path: &str) -> CliError {
+    CliError::fatal(format!(
+        "Updating '{rel_path}' would lose untracked files in it\nfatal: failed to clean index"
+    ))
+    .with_stable_code(StableErrorCode::ConflictUnresolved)
+    .with_exit_code(128)
+}
+
+enum TwoWayCleanAction {
+    KeepUntouched,
+    Restore { id: ObjectHash, mode: TreeItemMode },
+    Remove,
+}
+
+/// Two-way index and worktree cleanup mirroring Git's `clean_index` in
+/// `builtin/am.c`.
+///
+/// - Paths unchanged between `from_commit` and `to_commit` (and not unmerged
+///   or part of the currently paused patch's targets) are left completely
+///   untouched in both the index and the worktree, preserving cached stat
+///   entries (`t4151#17`/`#18`) and unrelated local modifications (`t4151#20`).
+/// - Paths changed by earlier patches in the series are checked against the
+///   worktree and index BEFORE any write; if blocked (e.g. replaced by a
+///   directory in `t4151#19` or modified locally), the operation fails closed
+///   with exit 128 without mutating the worktree, index, HEAD, or `am` state.
+/// - Conflicted or paused-patch targets are restored to `to_commit` (unless
+///   already clean and matching `to_commit`, in which case their stat entry is
+///   also preserved).
+fn clean_index_two_way(
+    from_commit: ObjectHash,
+    to_commit: ObjectHash,
+    current_targets: &[String],
+) -> CliResult<()> {
+    let storage = util::objects_storage()?;
+    let from_map = load_commit_tree_map(&from_commit, &storage)?;
+    let to_map = if from_commit == to_commit {
+        from_map.clone()
+    } else {
+        load_commit_tree_map(&to_commit, &storage)?
+    };
+    let index_path = path::index();
+    let mut index = Index::load(&index_path)
+        .map_err(|error| am_state_error(format!("failed to load the index for am: {error}")))?;
+    let mut unmerged_paths = HashSet::new();
+    for stage in 1..=3 {
+        for entry in index.tracked_entries(stage) {
+            unmerged_paths.insert(entry.name.clone());
+        }
+    }
+    let target_set: HashSet<&str> = current_targets.iter().map(String::as_str).collect();
+    let workdir = util::working_dir();
+    let root_fd = crate::utils::beneath::open_root(&workdir).map_err(|error| {
+        am_state_error(format!(
+            "failed to pin working tree root before cleaning index: {error}"
+        ))
+    })?;
+
+    let mut all_paths: BTreeSet<String> = BTreeSet::new();
+    all_paths.extend(from_map.keys().cloned());
+    all_paths.extend(to_map.keys().cloned());
+    all_paths.extend(unmerged_paths.iter().cloned());
+    all_paths.extend(current_targets.iter().cloned());
+
+    let mut plan: Vec<(String, TwoWayCleanAction)> = Vec::with_capacity(all_paths.len());
+    for rel_path in &all_paths {
+        validate_snapshot_rel_path(std::path::Path::new(rel_path))?;
+        let from_item = from_map.get(rel_path).copied();
+        let to_item = to_map.get(rel_path).copied();
+        let is_unmerged = unmerged_paths.contains(rel_path);
+        let is_target = target_set.contains(rel_path.as_str());
+        let stage0 = index.get(rel_path, 0);
+
+        let action = if !is_unmerged && !is_target && from_item == to_item {
+            TwoWayCleanAction::KeepUntouched
+        } else if is_unmerged || is_target {
+            match to_item {
+                Some(to_val) => {
+                    let already_clean = !is_unmerged
+                        && stage0.is_some_and(|entry| index_entry_matches_tree_item(entry, to_val))
+                        && worktree_matches_tree_item(&root_fd, rel_path, to_val, &storage)?;
+                    if already_clean {
+                        TwoWayCleanAction::KeepUntouched
+                    } else {
+                        TwoWayCleanAction::Restore {
+                            id: to_val.0,
+                            mode: to_val.1,
+                        }
+                    }
+                }
+                None => {
+                    let wt_exists = match crate::utils::beneath::lstat_beneath(
+                        &root_fd,
+                        std::path::Path::new(rel_path),
+                    ) {
+                        Ok(meta) => {
+                            if meta.is_dir && !meta.is_symlink {
+                                return Err(am_clean_index_not_uptodate(rel_path));
+                            }
+                            true
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(error) => {
+                            return Err(am_state_error(format!(
+                                "failed to inspect worktree path '{rel_path}': {error}"
+                            )));
+                        }
+                    };
+                    if !is_unmerged && stage0.is_none() && !wt_exists {
+                        TwoWayCleanAction::KeepUntouched
+                    } else {
+                        TwoWayCleanAction::Remove
+                    }
+                }
+            }
+        } else {
+            match (from_item, to_item) {
+                (Some(from_val), Some(to_val)) => {
+                    let already_at_to = stage0
+                        .is_some_and(|entry| index_entry_matches_tree_item(entry, to_val))
+                        && worktree_matches_tree_item(&root_fd, rel_path, to_val, &storage)?;
+                    if already_at_to {
+                        TwoWayCleanAction::KeepUntouched
+                    } else {
+                        let clean_at_from = stage0
+                            .is_some_and(|entry| index_entry_matches_tree_item(entry, from_val))
+                            && worktree_matches_tree_item(&root_fd, rel_path, from_val, &storage)?;
+                        if !clean_at_from {
+                            return Err(am_clean_index_not_uptodate(rel_path));
+                        }
+                        TwoWayCleanAction::Restore {
+                            id: to_val.0,
+                            mode: to_val.1,
+                        }
+                    }
+                }
+                (Some(from_val), None) => {
+                    let rel = std::path::Path::new(rel_path);
+                    let wt_stat = match crate::utils::beneath::lstat_beneath(&root_fd, rel) {
+                        Ok(meta) => Some(meta),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => {
+                            return Err(am_state_error(format!(
+                                "failed to inspect worktree path '{rel_path}': {error}"
+                            )));
+                        }
+                    };
+                    if stage0.is_none() && wt_stat.is_none() {
+                        TwoWayCleanAction::KeepUntouched
+                    } else {
+                        let index_clean = stage0
+                            .is_some_and(|entry| index_entry_matches_tree_item(entry, from_val));
+                        let wt_clean = wt_stat.is_none()
+                            || worktree_matches_tree_item(&root_fd, rel_path, from_val, &storage)?;
+                        if !index_clean || !wt_clean {
+                            return Err(am_clean_index_not_uptodate(rel_path));
+                        }
+                        TwoWayCleanAction::Remove
+                    }
+                }
+                (None, Some(to_val)) => {
+                    let already_at_to = stage0
+                        .is_some_and(|entry| index_entry_matches_tree_item(entry, to_val))
+                        && worktree_matches_tree_item(&root_fd, rel_path, to_val, &storage)?;
+                    if already_at_to {
+                        TwoWayCleanAction::KeepUntouched
+                    } else {
+                        if stage0.is_some() {
+                            return Err(am_clean_index_not_uptodate(rel_path));
+                        }
+                        match crate::utils::beneath::lstat_beneath(
+                            &root_fd,
+                            std::path::Path::new(rel_path),
+                        ) {
+                            Ok(_) => return Err(am_clean_index_untracked_collision(rel_path)),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                return Err(am_state_error(format!(
+                                    "failed to inspect worktree path '{rel_path}': {error}"
+                                )));
+                            }
+                        }
+                        TwoWayCleanAction::Restore {
+                            id: to_val.0,
+                            mode: to_val.1,
+                        }
+                    }
+                }
+                (None, None) => TwoWayCleanAction::KeepUntouched,
+            }
+        };
+        plan.push((rel_path.clone(), action));
+    }
+
+    // Preflight directory/file collision check BEFORE mutating any path on disk.
+    let removed_set: HashSet<&str> = plan
+        .iter()
+        .filter_map(|(path, action)| {
+            matches!(action, TwoWayCleanAction::Remove).then_some(path.as_str())
+        })
+        .collect();
+    for (rel_path, action) in &plan {
+        let TwoWayCleanAction::Restore { mode, .. } = action else {
+            continue;
+        };
+        let rel = std::path::Path::new(rel_path);
+        let mut ancestor = rel.parent();
+        while let Some(anc) = ancestor {
+            if anc.as_os_str().is_empty() || anc == std::path::Path::new(".") {
+                break;
+            }
+            let anc_str = anc.to_string_lossy().replace('\\', "/");
+            if !removed_set.contains(anc_str.as_str()) {
+                match crate::utils::beneath::lstat_beneath(&root_fd, anc) {
+                    Ok(meta) if !meta.is_dir || meta.is_symlink => {
+                        return Err(am_clean_index_not_uptodate(&anc_str));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(am_state_error(format!(
+                            "failed to inspect ancestor path '{anc_str}': {error}"
+                        )));
+                    }
+                }
+            }
+            ancestor = anc.parent();
+        }
+        if *mode != TreeItemMode::Commit {
+            match crate::utils::beneath::lstat_beneath(&root_fd, rel) {
+                Ok(meta) if meta.is_dir && !meta.is_symlink => {
+                    if dir_contains_unscheduled_entries(&root_fd, rel, &removed_set)? {
+                        return Err(am_clean_index_untracked_collision(rel_path));
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(am_state_error(format!(
+                        "failed to inspect worktree path '{rel_path}': {error}"
+                    )));
+                }
+            }
+        }
+    }
+
+    // Execute removals first so D/F transitions succeed cleanly.
+    let mut index_changed = false;
+    for (rel_path, action) in &plan {
+        if !matches!(action, TwoWayCleanAction::Remove) {
+            continue;
+        }
+        let rel = std::path::Path::new(rel_path);
+        match crate::utils::beneath::remove_file_or_symlink_beneath(&root_fd, rel) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(am_state_error(format!(
+                    "failed to remove '{rel_path}' while cleaning index: {error}"
+                )));
+            }
+        }
+        prune_empty_parent_dirs(&root_fd, rel)?;
+        for stage in 0..=3 {
+            if index.remove(rel_path, stage).is_some() {
+                index_changed = true;
+            }
+        }
+    }
+
+    // Execute restores.
+    for (rel_path, action) in &plan {
+        let TwoWayCleanAction::Restore { id, mode } = action else {
+            continue;
+        };
+        let rel = std::path::Path::new(rel_path);
+        for stage in 0..=3 {
+            index.remove(rel_path, stage);
+        }
+        match *mode {
+            TreeItemMode::Commit => {
+                crate::utils::beneath::ensure_dir_beneath(&root_fd, rel, None).map_err(
+                    |error| {
+                        am_state_error(format!(
+                            "failed to restore gitlink directory '{rel_path}': {error}"
+                        ))
+                    },
+                )?;
+                let mut entry = IndexEntry::new_from_blob(rel_path.clone(), *id, 0);
+                entry.mode = 0o160000;
+                crate::utils::index_path::canonicalize_entry(&mut entry);
+                index.add(entry);
+            }
+            TreeItemMode::Link => {
+                let blob = storage.get(id).map_err(|error| {
+                    am_state_error(format!("failed to read symlink blob '{id}': {error}"))
+                })?;
+                if let Ok(meta) = crate::utils::beneath::lstat_beneath(&root_fd, rel)
+                    && !meta.is_dir
+                {
+                    let _ = crate::utils::beneath::remove_file_or_symlink_beneath(&root_fd, rel);
+                }
+                crate::utils::beneath::create_symlink_beneath(&root_fd, rel, &blob).map_err(
+                    |error| {
+                        am_state_error(format!("failed to restore symlink '{rel_path}': {error}"))
+                    },
+                )?;
+                let mut entry = IndexEntry::new_from_blob(rel_path.clone(), *id, blob.len() as u32);
+                entry.mode = 0o120000;
+                crate::utils::index_path::canonicalize_entry(&mut entry);
+                index.add(entry);
+            }
+            TreeItemMode::Blob | TreeItemMode::BlobExecutable => {
+                let blob = storage.get(id).map_err(|error| {
+                    am_state_error(format!("failed to read blob '{id}': {error}"))
+                })?;
+                if let Ok(meta) = crate::utils::beneath::lstat_beneath(&root_fd, rel)
+                    && meta.is_symlink
+                {
+                    crate::utils::beneath::remove_file_or_symlink_beneath(&root_fd, rel).map_err(
+                        |error| {
+                            am_state_error(format!(
+                                "failed to replace symlink '{rel_path}': {error}"
+                            ))
+                        },
+                    )?;
+                }
+                let unix_mode = if *mode == TreeItemMode::BlobExecutable {
+                    Some(0o755)
+                } else {
+                    Some(0o644)
+                };
+                crate::utils::beneath::write_regular_file_atomic_beneath(
+                    &root_fd, rel, &blob, unix_mode,
+                )
+                .map_err(|error| {
+                    am_state_error(format!("failed to restore file '{rel_path}': {error}"))
+                })?;
+                let mut entry = IndexEntry::new_from_file(rel, *id, &workdir).map_err(|error| {
+                    am_state_error(format!(
+                        "failed to build index entry for '{rel_path}': {error}"
+                    ))
+                })?;
+                entry.mode = if *mode == TreeItemMode::BlobExecutable {
+                    0o100755
+                } else {
+                    0o100644
+                };
+                crate::utils::index_path::canonicalize_entry(&mut entry);
+                index.add(entry);
+            }
+            TreeItemMode::Tree => {}
+        }
+        index_changed = true;
+    }
+
+    if index_changed {
+        crate::utils::index_tx::publish(&index, &index_path).map_err(|error| {
+            am_state_error(format!("failed to publish cleaned index for am: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
+async fn restore_head_for_abort(
+    state: &AmState,
+    from_head: ObjectHash,
+    restored: ObjectHash,
+) -> CliResult<()> {
+    let head_identity = state.head_identity();
+    let new_id = restored.to_string();
+    let context = ReflogContext {
+        old_oid: from_head.to_string(),
+        new_oid: new_id.clone(),
+        action: ReflogAction::Reset {
+            target: new_id.clone(),
+        },
+    };
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| am_state_error(format!("failed to detect storage backend: {error}")))?
+    {
+        crate::storage::StorageBackendKind::Redb => {
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| {
+                    am_state_error(format!("failed to open git store for am --abort: {error}"))
+                })?;
+            let config_store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                .await
+                .map_err(|error| {
+                    am_state_error(format!(
+                        "failed to open config store for am --abort: {error}"
+                    ))
+                })?;
+            let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
+            let head_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                config_store.as_ref(),
+                &context,
+                crate::internal::reflog::HEAD,
+            )
+            .await
+            .map_err(|error| {
+                am_state_error(format!(
+                    "failed to build HEAD reflog for am --abort: {error}"
+                ))
+            })?;
+            let expected = crate::storage::git_store::RefTarget::Direct(from_head.to_string());
+            let new_target = crate::storage::git_store::RefTarget::Direct(new_id.clone());
+            let outcome = match &head_identity {
+                AmHeadIdentity::Branch(branch) => {
+                    let branch_reflog =
+                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                            config_store.as_ref(),
+                            &context,
+                            &format!("refs/heads/{branch}"),
+                        )
+                        .await
+                        .map_err(|error| {
+                            am_state_error(format!(
+                                "failed to build branch reflog for am --abort: {error}"
+                            ))
+                        })?;
+                    let key = crate::storage::git_store::RefKey::LocalBranch {
+                        name: branch.clone(),
+                    };
+                    git_store
+                        .update_ref_cas(
+                            &key,
+                            Some(&expected),
+                            Some(&new_target),
+                            &[head_reflog, branch_reflog],
+                        )
+                        .await
+                        .map_err(|error| {
+                            am_state_error(format!(
+                                "failed to restore branch '{branch}' during am --abort: {error}"
+                            ))
+                        })?
+                }
+                AmHeadIdentity::Detached => {
+                    let key = crate::storage::git_store::RefKey::LocalHead {
+                        worktree_id: scope.worktree_id().map(str::to_string),
+                    };
+                    git_store
+                        .update_ref_cas(&key, Some(&expected), Some(&new_target), &[head_reflog])
+                        .await
+                        .map_err(|error| {
+                            am_state_error(format!(
+                                "failed to restore detached HEAD during am --abort: {error}"
+                            ))
+                        })?
+                }
+            };
+            if !matches!(
+                outcome,
+                crate::storage::git_store::RefCasOutcome::Applied { .. }
+            ) {
+                return Err(am_state_error(
+                    "concurrent ref update while restoring HEAD during am --abort".to_string(),
+                ));
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            with_reflog(
+                context,
+                move |txn| {
+                    Box::pin(async move {
+                        match &head_identity {
+                            AmHeadIdentity::Branch(branch) => {
+                                Branch::update_branch_with_conn(txn, branch, &new_id, None).await?;
+                            }
+                            AmHeadIdentity::Detached => {
+                                Head::update_result_with_conn(txn, Head::Detached(restored), None)
+                                    .await
+                                    .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+                true,
+            )
+            .await
+            .map_err(|error| {
+                am_state_error(format!(
+                    "failed to restore HEAD and reflog during am --abort: {error}"
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn am_dirty_index_error(dirty_paths: &[String]) -> CliError {
+    CliError::fatal(format!(
+        "Dirty index: cannot apply patches (dirty: {})",
+        dirty_paths.join(" ")
+    ))
+    .with_stable_code(StableErrorCode::ConflictUnresolved)
+    .with_exit_code(128)
+    .with_hint("run 'libra am --abort' to discard the am session while keeping your dirty index")
 }
 
 fn render_output(result: &AmOutput, output: &OutputConfig) -> CliResult<()> {
@@ -2996,6 +3959,8 @@ index abcdef01..0123456789abcdef0123456789abcdef01234567 100644
             signoff: false,
             whitespace: WhitespaceMode::Default,
             empty_mode: AmEmptyMode::Stop,
+            dirty_index: false,
+            preexisting_untracked: Vec::new(),
         };
         let unborn = AmState {
             head_name: "main".to_string(),

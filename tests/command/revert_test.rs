@@ -2789,3 +2789,124 @@ fn plm07_revert_conflict_advice_no_commit_and_opts_persistence() {
         "expected persisted --reference format: {body:?}"
     );
 }
+
+/// GIC-04 AC4 (#638, TC-2804 / t7512#39): textual revert conflicts record
+/// unmerged index stages 1/2/3 (base/ours/theirs), `status --untracked-files=no`
+/// prints `You are currently reverting commit <short-oid>.`, `Unmerged paths:`,
+/// and `both modified:`, `revert --continue` refuses while unmerged, and both
+/// `--continue` (after `add`) and `--abort` conclude cleanly.
+#[test]
+fn gic04_revert_conflict_records_unmerged_stages_and_status_tc2804() {
+    let (repo, c2) = setup_revert_conflict();
+    let p = repo.path();
+    let c1_blob =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD~2:f.txt"], p).stdout)
+            .trim()
+            .to_string();
+    let c2_blob = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", &format!("{c2}:f.txt")], p).stdout,
+    )
+    .trim()
+    .to_string();
+    let c3_blob =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:f.txt"], p).stdout)
+            .trim()
+            .to_string();
+
+    let stop = run_libra_command(&["revert", "--no-edit", &c2], p);
+    assert!(!stop.status.success(), "revert of c2 must conflict");
+
+    // 1. Index records unmerged stages 1=base(c2), 2=ours(c3), 3=theirs(c1).
+    let ls_u = run_libra_command(&["ls-files", "-u"], p);
+    assert_cli_success(&ls_u, "ls-files -u after revert conflict");
+    let ls_u_text = String::from_utf8_lossy(&ls_u.stdout);
+    assert!(
+        ls_u_text.contains(&format!("100644 {c2_blob} 1\tf.txt")),
+        "missing stage 1 (base=c2): {ls_u_text}"
+    );
+    assert!(
+        ls_u_text.contains(&format!("100644 {c3_blob} 2\tf.txt")),
+        "missing stage 2 (ours=c3): {ls_u_text}"
+    );
+    assert!(
+        ls_u_text.contains(&format!("100644 {c1_blob} 3\tf.txt")),
+        "missing stage 3 (theirs=c1): {ls_u_text}"
+    );
+
+    // 2. `status --untracked-files=no` emits Git's revert advisory and `both modified:`.
+    let status = run_libra_command(&["status", "--untracked-files=no"], p);
+    assert_cli_success(&status, "status --untracked-files=no");
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_text.contains(&format!("You are currently reverting commit {}.", &c2[..7])),
+        "missing revert commit advisory:\n{status_text}"
+    );
+    assert!(
+        status_text.contains("Unmerged paths:"),
+        "missing Unmerged paths header:\n{status_text}"
+    );
+    assert!(
+        status_text.contains("both modified:") && status_text.contains("f.txt"),
+        "missing both modified row:\n{status_text}"
+    );
+
+    // 3. Porcelain v1/v2 report UU / unmerged row.
+    let v1 = run_libra_command(&["status", "--porcelain"], p);
+    assert_cli_success(&v1, "status --porcelain");
+    assert!(
+        String::from_utf8_lossy(&v1.stdout)
+            .lines()
+            .any(|line| line == "UU f.txt"),
+        "expected UU f.txt:\n{}",
+        String::from_utf8_lossy(&v1.stdout)
+    );
+    let v2 = run_libra_command(&["status", "--porcelain=v2"], p);
+    assert_cli_success(&v2, "status --porcelain=v2");
+    assert!(
+        String::from_utf8_lossy(&v2.stdout)
+            .lines()
+            .any(|line| line.starts_with("u UU N...") && line.ends_with(" f.txt")),
+        "expected porcelain v2 u UU row:\n{}",
+        String::from_utf8_lossy(&v2.stdout)
+    );
+
+    // 4. `revert --continue` refuses while unmerged, leaving state intact.
+    let premature = run_libra_command(&["revert", "--continue"], p);
+    assert!(
+        !premature.status.success(),
+        "revert --continue must fail while f.txt is unmerged"
+    );
+    assert!(p.join(".libra/revert-state.json").exists());
+
+    // 5. `--abort` clears unmerged stages and restores pre-revert state cleanly.
+    assert_cli_success(
+        &run_libra_command(&["revert", "--abort"], p),
+        "revert --abort",
+    );
+    let after_abort_u = run_libra_command(&["ls-files", "-u"], p);
+    assert_cli_success(&after_abort_u, "ls-files -u after abort");
+    assert!(
+        String::from_utf8_lossy(&after_abort_u.stdout)
+            .trim()
+            .is_empty(),
+        "abort must clear unmerged stages"
+    );
+
+    // 6. Conflict again -> resolve + `add` updates status hint -> `--continue` commits cleanly.
+    let stop2 = run_libra_command(&["revert", "--no-edit", &c2], p);
+    assert!(!stop2.status.success(), "second revert must conflict");
+    fs::write(p.join("f.txt"), "line1\nRESOLVED\nline3\n").expect("resolve f.txt");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f.txt");
+    let fixed_status = run_libra_command(&["status", "--untracked-files=no"], p);
+    assert_cli_success(&fixed_status, "status after add");
+    let fixed_text = String::from_utf8_lossy(&fixed_status.stdout);
+    assert!(
+        fixed_text.contains("all conflicts fixed: run \"libra revert --continue\""),
+        "expected fixed-conflicts revert hint:\n{fixed_text}"
+    );
+    assert_cli_success(
+        &run_libra_command(&["revert", "--continue"], p),
+        "revert --continue",
+    );
+    assert!(!p.join(".libra/revert-state.json").exists());
+}

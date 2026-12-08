@@ -98,3 +98,7 @@ Rerere stores the complete normalized preimage as the three-way base and the
 recorded resolution as the other side. It merges those with the current
 normalized conflict before replacing a file; if the replay itself conflicts,
 the working-tree file is left unchanged.
+
+## Wave AG Notes (`DFP-01`)
+
+- Uses Libra's native `.libra/rr-cache` directory with auto-update/auto-clear and integrates directly with `libra am -3` conflict recording and resolution (`TC-0076`, `TC-0096`, `TC-0107`).

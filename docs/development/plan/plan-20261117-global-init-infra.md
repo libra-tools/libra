@@ -1907,6 +1907,10 @@ sys.exit(1 if (new_fns or kept or lits or mods) else 0)
 |---|---|---|---|---|
 | DEFER-GII-01 | `alias.!<shell>` 外部命令别名任意执行 | 需独立安全沙箱与确认策略 | 明确安全模型后另立计划 | `COMPATIBILITY.md` |
 
+> **2026-12-08 Wave AG 收口登记（`GIC-07` `#686`、`GIC-09` `#801`）**：
+> - **`#686`（`GIC-07`）边界与收口**：SQLite + Redb fail-closed bisect-in-use `branch -d`/`-D` 守卫（`TC-0233` / `t3200#95`）、`t3200` `DEFER-BR-02` 全组回归、rebase `post-checkout` 钩子（`TC-0421/0422`）及全局 `--no-lazy-fetch` / `GIT_NO_LAZY_FETCH` 已交付；`#686` 评论中提及的跨领域边界已分别归口——`sparse-checkout`（D10 / `SC-01` 显式拒绝）、`submodule`（已于 Wave AF `GAW-04` / `#552` 与 Wave AG `GAW-01` / `#535` 交付）、partial-clone 服务端 `uploadpackfilter.*`/`promisor.quiet`/`fetch --unshallow --filter`（独立追踪）、以及顶层 `commit-graph`/`name-rev`（维持 `COMPATIBILITY.md` `unsupported` 分类）。
+> - **`#801`（`GIC-09`）边界与收口**：全局 `--attr-source` / `GIT_ATTR_SOURCE`（含有限深度 tag 剥离）、bare 仓 `<storage>/info/attributes` 钉住不跟随加载贯通 `attributes`/`archive`/`diff`（关闭 `DEFER-AR-15` / `TC-0146` 与 `TC-1065`）、bare rev-vs-rev `diff` 与 `checkout -B` 核验均已双后端通过。
+
 执行期若正式延后某张任务卡，须以一次 ER-03 计划修订（经计划文本双审）完成下列全部动作后才生效：① 在本表新增 `DEFER-GII-*` 行（延后内容、原因、重启条件、承接位置），并在追溯表注明对应 issue 仅部分闭环、不得关闭；② 逐一评估以该卡为前驱的下游关系——串行链后继、Phase 进入条件与承载关系：后继与该卡之间没有真实功能前置（只为写集串行）时，改为依赖该卡的前驱并同步「实施顺序」、各卡 `Dependencies`、`Granularity` 与审计表；存在真实功能前置时，后继随之延后（同样登记）或保持 `blocked`，不得自动越过；被延后卡若是承载卡，其承载的 `no-release` 卡须在同一修订中改指具名的新承载点或随之延后。修订生效前，该卡的下游保持 `pending`。Phase 退出条件、里程碑与「完成判据」中的「非延后」口径只排除按本条完成登记的卡。
 
 ## 完成判据

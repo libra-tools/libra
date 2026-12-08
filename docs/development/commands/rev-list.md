@@ -129,3 +129,7 @@ flowchart TD
 ## Wave AF（2026-12-07，`PLM-03` / `#538` 收口）
 
 - 关闭 `DEFER-RL-01..06/08` 与 `RL-18`：交付 `--missing=print-info`、`--unpacked`、`--filter=sparse:oid=<blob>`、`--filter-print-omitted`、`t6102` 类型诊断、`--disk-usage[=human]`、`--use-bitmap-index`、`--stdin`、`--topo-order`、`--graph`、`--pretty`/`--format`/`--oneline`、`--no-commit-header`、`--end-of-options`、默认 TREESAME pathspec 简化及双后端 `--exclude-hidden`/`refs/hidden/*`/`refs/namespaces/*`。
+
+## Wave AG（2026-12-08，`GAW-05` / `#670`）
+
+- 对非提交父对象输出 Git 对齐的 `"not a commit"` 诊断（`TC-3498` / `t6102#8`）。

@@ -326,3 +326,7 @@ conflict markers label the reverted side as parent of the abbreviated commit
 
 - Emits Git-aligned `error: could not revert <short>... <subject>` diagnostics with exit code `1` on conflict.
 - Keeps `--no-commit` (`-n`) conflicts stateless without leaving persisted revert sequencer state (`REVERT_HEAD`).
+
+## Wave AG Notes (`GIC-04`)
+
+- Populates unmerged index stages 1/2/3 on textual revert conflicts so `libra status` displays the unmerged paths (excluded from `staged.deleted`) and the `You are currently reverting commit <short-oid>.` advisory (`TC-2804`; `GIC-04` / `#638`).

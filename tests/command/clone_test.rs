@@ -248,6 +248,7 @@ async fn test_clone_branch() {
         also_filter_submodules: false,
         no_also_filter_submodules: false,
         jobs: None,
+        upload_pack: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -317,6 +318,7 @@ async fn test_clone_bare_repository() {
         also_filter_submodules: false,
         no_also_filter_submodules: false,
         jobs: None,
+        upload_pack: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -401,6 +403,7 @@ async fn test_clone_branch_single_branch() {
         also_filter_submodules: false,
         no_also_filter_submodules: false,
         jobs: None,
+        upload_pack: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -469,6 +472,7 @@ async fn test_clone_default_branch() {
         also_filter_submodules: false,
         no_also_filter_submodules: false,
         jobs: None,
+        upload_pack: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -537,6 +541,7 @@ async fn test_clone_default_branch_single_branch() {
         also_filter_submodules: false,
         no_also_filter_submodules: false,
         jobs: None,
+        upload_pack: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -607,6 +612,7 @@ async fn test_clone_to_existing_empty_dir() {
         also_filter_submodules: false,
         no_also_filter_submodules: false,
         jobs: None,
+        upload_pack: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -680,6 +686,7 @@ async fn test_clone_to_existing_dir() {
         also_filter_submodules: false,
         no_also_filter_submodules: false,
         jobs: None,
+        upload_pack: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -749,6 +756,7 @@ async fn test_clone_to_dir_with_existing_file_name() {
         also_filter_submodules: false,
         no_also_filter_submodules: false,
         jobs: None,
+        upload_pack: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -817,6 +825,7 @@ async fn test_clone_with_depth() {
         also_filter_submodules: false,
         no_also_filter_submodules: false,
         jobs: None,
+        upload_pack: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -887,6 +896,7 @@ async fn test_clone_with_depth_and_branch() {
         also_filter_submodules: false,
         no_also_filter_submodules: false,
         jobs: None,
+        upload_pack: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -1580,10 +1590,10 @@ fn test_clone_reject_shallow_rejects_local_libra_depth() {
     }
 }
 
-/// `--reference`/`--shared`/`--reference-if-able`/`--dissociate` are accepted as
-/// no-ops (Libra has no object alternates — it always copies). The clone still
-/// succeeds; `--reference`/`--shared` add an explanatory warning, while
-/// `--reference-if-able` (graceful) and `--dissociate` are silent.
+/// `--reference` / `--reference-if-able` / `--shared` / `--dissociate` (`CFP-14`):
+/// - Required `--reference` fails cleanly when the path is missing (no repo created).
+/// - Valid `--reference` + `--dissociate` succeeds without the stale `--reference has no effect` warning.
+/// - `--reference-if-able` silently ignores a missing path with no warning.
 #[test]
 fn test_clone_object_alternates_flags_are_noops() {
     use super::run_libra_command;
@@ -1610,13 +1620,34 @@ fn test_clone_object_alternates_flags_are_noops() {
     let source_str = sp.to_str().unwrap();
     let dest_root = tempdir().expect("dest root");
 
-    // --reference + --dissociate: clone succeeds, warning present for --reference.
+    // Required --reference with nonexistent repo fails cleanly without creating destination.
+    let d_missing = dest_root.path().join("d-missing");
+    let out_missing = run_libra_command(
+        &[
+            "clone",
+            "--reference",
+            "/nonexistent/repo",
+            source_str,
+            d_missing.to_str().unwrap(),
+        ],
+        dest_root.path(),
+    );
+    assert!(
+        !out_missing.status.success(),
+        "clone with missing required --reference must fail"
+    );
+    assert!(
+        !d_missing.exists(),
+        "failed --reference clone must not leave destination directory"
+    );
+
+    // Valid --reference + --dissociate: clone succeeds without stale no-op warning.
     let d1 = dest_root.path().join("d1");
     let out = run_libra_command(
         &[
             "clone",
             "--reference",
-            "/nonexistent/repo",
+            source_str,
             "--dissociate",
             source_str,
             d1.to_str().unwrap(),
@@ -1631,8 +1662,12 @@ fn test_clone_object_alternates_flags_are_noops() {
     assert!(d1.join(".libra").exists(), "clone created");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("--reference has no effect"),
-        "--reference warns it is a no-op, got: {stderr}"
+        !stderr.contains("--reference has no effect"),
+        "CFP-14 must not emit stale '--reference has no effect' warning, got: {stderr}"
+    );
+    assert!(
+        !d1.join(".libra/objects/info/alternates").exists(),
+        "--dissociate must not leave an alternates file"
     );
 
     // --reference-if-able alone is silently ignored (graceful) — no warning.
@@ -3255,8 +3290,8 @@ fn test_clone_revision_single_rev() {
     assert_eq!(
         first_two,
         vec![
+            format!("# branch.oid {s1}"),
             "# branch.head (detached)".to_string(),
-            format!("# branch.oid {s1}")
         ]
     );
 
@@ -4567,12 +4602,14 @@ fn test_clone_sparse_oid_filter_and_missing_boundary() {
         "AC6"
     );
 
-    // AC4: the bare clone still records the remote-tracking ref.
+    // AC4: the bare clone maps remote `refs/heads/*` directly to `refs/heads/*`
+    // (DEFER-CLN-08 / CFP-01) with no `refs/remotes/origin/*` tracking refs.
     let show_ref = run_libra_command(&["show-ref"], &dest);
+    let show_ref_stdout = String::from_utf8_lossy(&show_ref.stdout);
     assert!(
-        String::from_utf8_lossy(&show_ref.stdout).contains("refs/remotes/origin/main"),
-        "AC4: {}",
-        String::from_utf8_lossy(&show_ref.stdout)
+        show_ref_stdout.contains("refs/heads/main")
+            && !show_ref_stdout.contains("refs/remotes/origin/"),
+        "AC4: {show_ref_stdout}"
     );
 
     // AC5: the filtered-out blob is fetched on demand.
@@ -4963,13 +5000,13 @@ fn test_clone_single_branch_from_detached_head() {
     let mut first_two = lines.lines().take(2);
     assert_eq!(
         first_two.next(),
-        Some("# branch.head (detached)"),
-        "AC1 head"
+        Some(format!("# branch.oid {detached_oid}").as_str()),
+        "AC1 oid"
     );
     assert_eq!(
         first_two.next(),
-        Some(format!("# branch.oid {detached_oid}").as_str()),
-        "AC1 oid"
+        Some("# branch.head (detached)"),
+        "AC1 head"
     );
     assert!(!has_tracking(&d), "AC2: no refs/remotes/origin/main");
     let fetch_cfg = run_libra_command(&["config", "get", "--all", "remote.origin.fetch"], &d);
@@ -6898,7 +6935,10 @@ fn clone_reference_dissociate_is_self_contained() {
         "clone the reference repository",
     );
 
-    // AC1/AC2: `--dissociate` copies instead of borrowing.
+    // AC1/AC2: `--reference --dissociate` borrows from `reference` during fetch
+    // (transferring 0 objects over the transport when `reference` already has
+    // every commit), then materializes all borrowed objects locally and removes
+    // `objects/info/alternates`.
     let d = root.path().join("d");
     let out = run_libra_command(
         &[
@@ -6915,13 +6955,14 @@ fn clone_reference_dissociate_is_self_contained() {
     assert_cli_success(&out, "clone --reference --dissociate");
     assert!(
         !d.join(".libra/objects/info/alternates").exists(),
-        "AC1: --dissociate must not register an alternate"
+        "AC1: --dissociate must not leave an alternate"
     );
     let payload = String::from_utf8_lossy(&out.stdout);
     let value: serde_json::Value = serde_json::from_str(payload.trim()).expect("clone json");
-    assert!(
-        value["data"]["objects_fetched"].as_u64().unwrap_or(0) > 0,
-        "AC2: --dissociate transfers the objects: {payload}"
+    assert_eq!(
+        value["data"]["objects_fetched"].as_u64(),
+        Some(0),
+        "AC2: --reference --dissociate borrows every object from the reference during fetch: {payload}"
     );
 
     // AC3: the clone survives deleting the reference.
@@ -7136,23 +7177,35 @@ fn cln02_bare_tracking_set() {
     let fx = cln02_fx_t();
     let out = super::run_libra_command(&["clone", "--bare", "-b", "two", "src", "d.git"], &fx.work);
     super::assert_cli_success(&out, "clone --bare -b two src d.git");
-    let refs = super::run_libra_command(
+    // CFP-01 / DEFER-CLN-08: bare clone maps remote `refs/heads/*` directly into
+    // local `refs/heads/*` with NO `refs/remotes/origin/*` tracking refs.
+    let remote_refs = super::run_libra_command(
         &["for-each-ref", "--format=%(refname)", "refs/remotes/origin"],
         &fx.work.join("d.git"),
     );
-    super::assert_cli_success(&refs, "for-each-ref refs/remotes/origin");
-    let actual: std::collections::BTreeSet<String> = String::from_utf8_lossy(&refs.stdout)
+    super::assert_cli_success(&remote_refs, "for-each-ref refs/remotes/origin");
+    assert!(
+        String::from_utf8_lossy(&remote_refs.stdout)
+            .trim()
+            .is_empty(),
+        "bare clone must not create refs/remotes/origin/*: {}",
+        String::from_utf8_lossy(&remote_refs.stdout)
+    );
+    let local_refs = super::run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        &fx.work.join("d.git"),
+    );
+    super::assert_cli_success(&local_refs, "for-each-ref refs/heads");
+    let actual: std::collections::BTreeSet<String> = String::from_utf8_lossy(&local_refs.stdout)
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && *line != "refs/remotes/origin/HEAD")
+        .filter(|line| !line.is_empty())
         .map(str::to_string)
         .collect();
-    let expected: std::collections::BTreeSet<String> = [
-        "refs/remotes/origin/main".to_string(),
-        "refs/remotes/origin/side".to_string(),
-    ]
-    .into_iter()
-    .collect();
+    let expected: std::collections::BTreeSet<String> =
+        ["refs/heads/main".to_string(), "refs/heads/side".to_string()]
+            .into_iter()
+            .collect();
     assert_eq!(actual, expected);
 }
 
@@ -8517,6 +8570,9 @@ fn cln05_prereq_missing_silent_warnings() {
 #[test]
 fn cln05_https_scheme_warning() {
     let fx = cln05_fx_b();
+    // CFP-01 / DEFER-CLN-03: https:// is now supported; an unreachable HTTPS
+    // endpoint degrades gracefully to a download failure warning while an
+    // unsupported scheme like ftp:// still reports an unsupported-scheme warning.
     let out = super::run_libra_command(
         &[
             "--json",
@@ -8530,12 +8586,29 @@ fn cln05_https_scheme_warning() {
     let json = cln05_parse_json(&out);
     let warnings = cln05_warnings(&json);
     assert!(
-        warnings.iter().any(|w| {
-            w.contains(
-                "bundle URI scheme 'https' is not supported; only local paths and file:// URIs are read",
-            )
-        }),
+        warnings.iter().any(
+            |w| w.contains("failed to download bundle from URI 'https://127.0.0.1:9/x.bundle'")
+        ),
         "warnings={warnings:?}"
+    );
+
+    let out_ftp = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=ftp://127.0.0.1/x.bundle",
+            "clone-from",
+            "d-ftp",
+        ],
+        &fx.work,
+    );
+    let json_ftp = cln05_parse_json(&out_ftp);
+    let warnings_ftp = cln05_warnings(&json_ftp);
+    assert!(
+        warnings_ftp
+            .iter()
+            .any(|w| w.contains("bundle URI scheme 'ftp' is not supported")),
+        "warnings_ftp={warnings_ftp:?}"
     );
 }
 
@@ -9395,29 +9468,32 @@ fn cln06_thin_list(fx: &Cln05FxB) -> String {
 }
 
 #[test]
-fn cln06_thin_bundle_skipped_applied() {
+fn cln06_thin_bundle_completed_applied() {
     let fx = cln06_fx_b();
     let list = cln06_thin_list(&fx);
     let json = cln05_parse_json(&cln06_clone_with_list(&fx, &list, "dst"));
+    // CFP-01 / DEFER-CLN-07: thin bundle-4 (`refs/heads/merge`) is now completed
+    // against already-installed prerequisites from bundle-1..3 and applied cleanly.
     assert_eq!(
         cln06_applied_names(&json),
-        cln06_name_set(&["refs/heads/base", "refs/heads/left", "refs/heads/right"])
+        cln06_name_set(&[
+            "refs/heads/base",
+            "refs/heads/left",
+            "refs/heads/merge",
+            "refs/heads/right",
+        ])
     );
 }
 
 #[test]
-fn cln06_thin_bundle_skipped_warning() {
+fn cln06_thin_bundle_completed_no_warning() {
     let fx = cln06_fx_b();
     let list = cln06_thin_list(&fx);
     let json = cln05_parse_json(&cln06_clone_with_list(&fx, &list, "dst"));
     let warnings = cln05_warnings(&json);
-    let expected = format!(
-        "failed to unbundle bundle from URI 'file://{}/bundle-4.bundle'",
-        fx.clone_from.display()
-    );
     assert!(
-        warnings.iter().any(|w| w.contains(&expected)),
-        "expected {expected:?} in warnings={warnings:?}"
+        warnings.is_empty(),
+        "CFP-01 / DEFER-CLN-07: completing thin bundle-4 must produce no warnings, got: {warnings:?}"
     );
 }
 
@@ -9608,17 +9684,29 @@ fn cln06_creation_token() {
 }
 
 #[test]
-fn cln06_creation_token_no_config() {
+fn cln06_creation_token_persists_config() {
     let fx = cln06_fx_b();
     let list = cln06_creation_token_list(&fx);
     let out = cln06_clone_with_list(&fx, &list, "dst");
     super::assert_cli_success(&out, "creationToken clone");
-    let cfg = super::run_libra_command(&["config", "get", "fetch.bundleURI"], &fx.work.join("dst"));
+    // CFP-01 / DEFER-CLN-04: creationToken lists persist `fetch.bundleURI` and
+    // `fetch.bundleCreationToken` to the cloned repo config.
+    let cfg_uri =
+        super::run_libra_command(&["config", "get", "fetch.bundleURI"], &fx.work.join("dst"));
+    super::assert_cli_success(&cfg_uri, "config get fetch.bundleURI");
     assert!(
-        !cfg.status.success(),
-        "fetch.bundleURI must not be persisted (DEFER-CLN-04), stdout={}",
-        String::from_utf8_lossy(&cfg.stdout)
+        String::from_utf8_lossy(&cfg_uri.stdout)
+            .trim()
+            .ends_with("list-token.cfg"),
+        "unexpected fetch.bundleURI: {}",
+        String::from_utf8_lossy(&cfg_uri.stdout)
     );
+    let cfg_tok = super::run_libra_command(
+        &["config", "get", "fetch.bundleCreationToken"],
+        &fx.work.join("dst"),
+    );
+    super::assert_cli_success(&cfg_tok, "config get fetch.bundleCreationToken");
+    assert_eq!(String::from_utf8_lossy(&cfg_tok.stdout).trim(), "2");
 }
 
 #[test]
@@ -12270,4 +12358,1471 @@ fn test_clone_separate_git_dir_rejects_nested_target() {
         );
         assert!(!work2.join(".libra/nested").exists());
     }
+}
+
+// ===========================================================================
+// CFP-09 (#744 / TC-0640): clone -u/--upload-pack & remote.<name>.uploadpack
+// ===========================================================================
+
+#[cfg(unix)]
+#[test]
+fn cfp09_clone_upload_pack_env_prefix_suffix_fallback_and_fetch_tc0640() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    if !std::process::Command::new("/usr/bin/git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+
+    let root = tempdir().expect("tempdir");
+    let work = root.path();
+
+    // Build bare git repo `a.git` with a commit on `main`.
+    let seed = work.join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    let git_in = |dir: &std::path::Path, args: &[&str]| {
+        let o = std::process::Command::new("/usr/bin/git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            o.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        o
+    };
+    git_in(&seed, &["init", "-b", "main"]);
+    git_in(&seed, &["config", "user.name", "TC0640"]);
+    git_in(&seed, &["config", "user.email", "tc0640@example.com"]);
+    fs::write(seed.join("hello.txt"), "initial\n").unwrap();
+    git_in(&seed, &["add", "hello.txt"]);
+    git_in(&seed, &["commit", "-m", "c1"]);
+    let bare_a = work.join("a.git");
+    git_in(
+        work,
+        &[
+            "clone",
+            "--bare",
+            seed.to_str().unwrap(),
+            bare_a.to_str().unwrap(),
+        ],
+    );
+
+    // 1. TC-0640 (`t/t5605-clone-local.sh#21`):
+    //    `libra clone --upload-pack="GIT_TEST_ASSUME_DIFFERENT_OWNER=true git-upload-pack" --no-local a nonlocal-otheruser`
+    let out = run_libra_command(
+        &[
+            "clone",
+            "--upload-pack=GIT_TEST_ASSUME_DIFFERENT_OWNER=true git-upload-pack",
+            "--no-local",
+            "a",
+            "nonlocal-otheruser",
+        ],
+        work,
+    );
+    assert_cli_success(&out, "TC-0640 clone --upload-pack with env prefix");
+    let dst = work.join("nonlocal-otheruser");
+    let toplevel = run_libra_command(&["rev-parse", "--show-toplevel"], &dst);
+    assert_cli_success(&toplevel, "rev-parse --show-toplevel");
+    assert_eq!(
+        fs::canonicalize(String::from_utf8_lossy(&toplevel.stdout).trim()).unwrap(),
+        fs::canonicalize(&dst).unwrap()
+    );
+    let up_cfg = run_libra_command(&["config", "get", "remote.origin.uploadpack"], &dst);
+    assert_cli_success(&up_cfg, "config get remote.origin.uploadpack");
+    assert_eq!(
+        String::from_utf8_lossy(&up_cfg.stdout).trim(),
+        "GIT_TEST_ASSUME_DIFFERENT_OWNER=true git-upload-pack"
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("hello.txt")).unwrap(),
+        "initial\n"
+    );
+
+    // 2. Custom upload-pack wrapper script: verify both `clone -u <wrapper>` AND
+    //    subsequent `fetch origin` invoke `<wrapper>` via persisted `remote.origin.uploadpack`.
+    let marker = work.join("upload_pack_invocations.log");
+    let wrapper = work.join("my-upload-pack.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho invoked >> '{}'\nexec /usr/bin/git upload-pack \"$@\"\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dst2 = work.join("via-wrapper");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "-u",
+                wrapper.to_str().unwrap(),
+                "--no-local",
+                "a",
+                dst2.to_str().unwrap(),
+            ],
+            work,
+        ),
+        "clone -u wrapper",
+    );
+    let count_after_clone = fs::read_to_string(&marker).unwrap().lines().count();
+    assert!(
+        count_after_clone >= 1,
+        "clone must invoke custom upload-pack wrapper"
+    );
+
+    // Push a second commit to `a.git` and fetch in `dst2` without passing `-u`.
+    fs::write(seed.join("hello.txt"), "updated\n").unwrap();
+    git_in(&seed, &["add", "hello.txt"]);
+    git_in(&seed, &["commit", "-m", "c2"]);
+    let c2 = String::from_utf8_lossy(&git_in(&seed, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+    git_in(&seed, &["push", bare_a.to_str().unwrap(), "main"]);
+
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &dst2),
+        "fetch origin consulting remote.origin.uploadpack",
+    );
+    let count_after_fetch = fs::read_to_string(&marker).unwrap().lines().count();
+    assert!(
+        count_after_fetch > count_after_clone,
+        "fetch must invoke persisted remote.origin.uploadpack wrapper (before={count_after_clone}, after={count_after_fetch})"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &dst2).stdout
+        )
+        .trim(),
+        c2
+    );
+
+    // 3. Missing/failing custom upload-pack fails cleanly and leaves no destination.
+    let dst_bad = work.join("bad-up");
+    let bad = run_libra_command(
+        &[
+            "clone",
+            "--upload-pack=/nonexistent/no-such-upload-pack",
+            "--no-local",
+            "a",
+            dst_bad.to_str().unwrap(),
+        ],
+        work,
+    );
+    assert!(!bad.status.success(), "missing upload-pack must fail");
+    assert!(
+        !dst_bad.exists(),
+        "failed clone must not leave destination behind"
+    );
+
+    // 4. Shell metacharacters in --upload-pack must be rejected without shell execution.
+    let sentinel = work.join("pwned-upload-pack");
+    let dst_inject = work.join("inject-up");
+    let inject = run_libra_command(
+        &[
+            "clone",
+            &format!(
+                "--upload-pack=git-upload-pack; touch {}",
+                sentinel.display()
+            ),
+            "--no-local",
+            "a",
+            dst_inject.to_str().unwrap(),
+        ],
+        work,
+    );
+    assert!(
+        !inject.status.success(),
+        "shell metacharacters in --upload-pack must be rejected"
+    );
+    assert!(
+        !sentinel.exists(),
+        "shell metacharacters in --upload-pack must never execute side effects"
+    );
+    assert!(
+        !dst_inject.exists(),
+        "rejected upload-pack clone must not leave destination behind"
+    );
+}
+
+// ===========================================================================
+// CFP-14 (#751 / TC-0650 / TC-0651 / TC-0663 / TC-0669): clone --reference
+// ===========================================================================
+
+#[test]
+fn cfp14_clone_reference_no_local_borrow_and_dissociate_tc0650() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    let root = tempdir().expect("tempdir");
+    let work = root.path();
+
+    // Base repo `base` with commit c1.
+    let base = work.join("base");
+    fs::create_dir_all(&base).unwrap();
+    assert_cli_success(&run_libra_command(&["init"], &base), "init base");
+    run_libra_command(&["config", "set", "user.name", "CFP14"], &base);
+    run_libra_command(&["config", "set", "user.email", "cfp14@example.com"], &base);
+    fs::write(base.join("shared.txt"), "shared-from-base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "shared.txt"], &base), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base c1", "--no-verify"], &base),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &base).stdout)
+        .trim()
+        .to_string();
+
+    // `P`: clone of `base` with its own diverged commit `c_p` (so P's tip != c1, testing ancestor have-walking!).
+    let repo_p = work.join("P");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--no-local",
+                base.to_str().unwrap(),
+                repo_p.to_str().unwrap(),
+            ],
+            work,
+        ),
+        "clone base P",
+    );
+    run_libra_command(&["config", "set", "user.name", "CFP14"], &repo_p);
+    run_libra_command(
+        &["config", "set", "user.email", "cfp14@example.com"],
+        &repo_p,
+    );
+    fs::write(repo_p.join("p-only.txt"), "p-only\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "p-only.txt"], &repo_p), "add p");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "p diverged", "--no-verify"], &repo_p),
+        "commit p",
+    );
+
+    // `Q`: clone of `base` with unique commit `c_q`.
+    let repo_q = work.join("Q");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--no-local",
+                base.to_str().unwrap(),
+                repo_q.to_str().unwrap(),
+            ],
+            work,
+        ),
+        "clone base Q",
+    );
+    run_libra_command(&["config", "set", "user.name", "CFP14"], &repo_q);
+    run_libra_command(
+        &["config", "set", "user.email", "cfp14@example.com"],
+        &repo_q,
+    );
+    fs::write(repo_q.join("q-only.txt"), "q-only\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "q-only.txt"], &repo_q), "add q");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "q unique", "--no-verify"], &repo_q),
+        "commit q",
+    );
+    let c_q = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo_q).stdout)
+        .trim()
+        .to_string();
+
+    // 1. `clone --no-local --reference=P Q R` borrows from P and fetches Q's unique commit.
+    let repo_r = work.join("R");
+    let out_r = run_libra_command(&["clone", "--no-local", "--reference=P", "Q", "R"], work);
+    assert_cli_success(&out_r, "clone --no-local --reference=P Q R");
+    let stderr_r = String::from_utf8_lossy(&out_r.stderr);
+    assert!(
+        !stderr_r.contains("--reference has no effect"),
+        "stale no-op warning must not appear: {stderr_r}"
+    );
+    let alts_r = fs::read_to_string(repo_r.join(".libra/objects/info/alternates"))
+        .expect("R must have alternates");
+    assert_eq!(
+        alts_r.trim(),
+        fs::canonicalize(repo_p.join(".libra/objects"))
+            .unwrap()
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo_r).stdout).trim(),
+        c_q
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD~1"], &repo_r).stdout)
+            .trim(),
+        c1
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], &repo_r),
+        "fsck R with P present",
+    );
+
+    // 2. Bare clone with `--no-local --reference=P Q R.git` writes `R.git/objects/info/alternates`.
+    let repo_rbare = work.join("R.git");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                "--no-local",
+                "--reference=P",
+                "Q",
+                "R.git",
+            ],
+            work,
+        ),
+        "clone --bare --no-local --reference=P Q R.git",
+    );
+    let alts_rbare = fs::read_to_string(repo_rbare.join("objects/info/alternates"))
+        .expect("bare clone must write objects/info/alternates");
+    assert_eq!(
+        alts_rbare.trim(),
+        fs::canonicalize(repo_p.join(".libra/objects"))
+            .unwrap()
+            .display()
+            .to_string()
+    );
+
+    // 3. Baseline full clone without `--reference`, then `clone --no-local --reference=P --dissociate Q S`
+    //    must borrow `c1` from `P` during fetch (strictly fewer `objects_fetched` and `clone> have <c1>`
+    //    in packet trace), materialize borrowed objects locally, and remove `objects/info/alternates`.
+    let out_full = run_libra_command(&["--json", "clone", "--no-local", "Q", "Full"], work);
+    assert_cli_success(&out_full, "baseline full clone without --reference");
+    let full_json: serde_json::Value =
+        serde_json::from_slice(&out_full.stdout).expect("parse baseline clone json");
+    let full_objects = full_json["data"]["objects_fetched"]
+        .as_u64()
+        .expect("baseline objects_fetched");
+
+    let trace_dissoc = work.join("trace-dissociate.log");
+    let repo_s = work.join("S");
+    let out_s = crate::command::run_libra_command_with_env(
+        &[
+            "--json",
+            "clone",
+            "--no-local",
+            "--reference=P",
+            "--dissociate",
+            "Q",
+            "S",
+        ],
+        work,
+        &[("GIT_TRACE_PACKET", trace_dissoc.to_str().unwrap())],
+    );
+    assert_cli_success(&out_s, "clone --no-local --reference=P --dissociate Q S");
+    let s_json: serde_json::Value =
+        serde_json::from_slice(&out_s.stdout).expect("parse dissociate clone json");
+    let s_objects = s_json["data"]["objects_fetched"]
+        .as_u64()
+        .expect("dissociate objects_fetched");
+    assert!(
+        s_objects < full_objects,
+        "--reference --dissociate must borrow from P during fetch (s_objects={s_objects} must be < full_objects={full_objects})"
+    );
+    let trace_s = fs::read_to_string(&trace_dissoc).expect("read dissociate packet trace");
+    assert!(
+        trace_s.contains(&format!("clone> have {c1}")),
+        "--reference --dissociate must advertise borrowed ancestor c1 as have:\n{trace_s}"
+    );
+    assert!(
+        !repo_s.join(".libra/objects/info/alternates").exists(),
+        "--dissociate must not leave alternates"
+    );
+
+    // 3b. Bare `--reference=P --dissociate` also borrows and dissociates cleanly.
+    let repo_sbare = work.join("S.git");
+    let out_sbare = run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bare",
+            "--no-local",
+            "--reference=P",
+            "--dissociate",
+            "Q",
+            "S.git",
+        ],
+        work,
+    );
+    assert_cli_success(
+        &out_sbare,
+        "clone --bare --no-local --reference=P --dissociate Q S.git",
+    );
+    let sbare_json: serde_json::Value =
+        serde_json::from_slice(&out_sbare.stdout).expect("parse bare dissociate clone json");
+    let sbare_objects = sbare_json["data"]["objects_fetched"]
+        .as_u64()
+        .expect("bare dissociate objects_fetched");
+    assert!(
+        sbare_objects < full_objects,
+        "bare --reference --dissociate must borrow during fetch (sbare_objects={sbare_objects} < full_objects={full_objects})"
+    );
+    assert!(
+        !repo_sbare.join("objects/info/alternates").exists(),
+        "bare --dissociate must not leave alternates"
+    );
+
+    // 4. Delete `P`: `fsck` on `R` MUST fail (borrowed c1 missing), while `fsck`, `log`, and `show`
+    //    on dissociated `S` (and `fsck` on bare `S.git`) MUST pass!
+    fs::remove_dir_all(&repo_p).expect("remove P");
+    let fsck_r = run_libra_command(&["fsck"], &repo_r);
+    assert!(
+        !fsck_r.status.success(),
+        "TC-0650: fsck on borrowing clone R must fail once P is removed"
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], &repo_s),
+        "TC-0650: fsck on dissociated clone S must pass after removing P",
+    );
+    assert_cli_success(
+        &run_libra_command(&["log", "--oneline"], &repo_s),
+        "TC-0650: log on dissociated clone S must pass after removing P",
+    );
+    assert_cli_success(
+        &run_libra_command(&["show", &c1], &repo_s),
+        "TC-0650: show borrowed base commit c1 in dissociated clone S must pass after removing P",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], &repo_sbare),
+        "TC-0650: fsck on bare dissociated clone S.git must pass after removing P",
+    );
+}
+
+#[test]
+fn cfp14_clone_shared_multiple_dedup_references_and_gitfile_tc0663_tc0669() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    let root = tempdir().expect("tempdir");
+    let work = root.path();
+
+    // Create A and B (clone of A).
+    let repo_a = work.join("A");
+    fs::create_dir_all(&repo_a).unwrap();
+    assert_cli_success(&run_libra_command(&["init"], &repo_a), "init A");
+    run_libra_command(&["config", "set", "user.name", "CFP14"], &repo_a);
+    run_libra_command(
+        &["config", "set", "user.email", "cfp14@example.com"],
+        &repo_a,
+    );
+    fs::write(repo_a.join("a.txt"), "hello\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo_a), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "a1", "--no-verify"], &repo_a),
+        "commit a1",
+    );
+
+    let repo_b = work.join("B");
+    assert_cli_success(&run_libra_command(&["clone", "A", "B"], work), "clone A B");
+
+    // TC-0663 (`t/t5604-clone-reference.sh#21`):
+    // `libra clone -s --reference B --reference A --reference B A dups`
+    // writes exactly 2 deduplicated lines: B/objects then A/objects.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "-s",
+                "--reference",
+                "B",
+                "--reference",
+                "A",
+                "--reference",
+                "B",
+                "A",
+                "dups",
+            ],
+            work,
+        ),
+        "TC-0663 clone -s --reference B --reference A --reference B A dups",
+    );
+    let alts_dups =
+        fs::read_to_string(work.join("dups/.libra/objects/info/alternates")).expect("dups alts");
+    let lines: Vec<&str> = alts_dups.lines().collect();
+    let expected_b = fs::canonicalize(repo_b.join(".libra/objects"))
+        .unwrap()
+        .display()
+        .to_string();
+    let expected_a = fs::canonicalize(repo_a.join(".libra/objects"))
+        .unwrap()
+        .display()
+        .to_string();
+    assert_eq!(
+        lines,
+        vec![expected_b.as_str(), expected_a.as_str()],
+        "TC-0663 must write exactly 2 deduplicated lines [B, A], got: {lines:?}"
+    );
+
+    // TC-0669 (`t/t5604-clone-reference.sh#26`): `--reference=M/.git A O` with gitfile pointer!
+    let repo_l = work.join("L");
+    assert_cli_success(
+        &run_libra_command(&["clone", "--bare", "A", "L"], work),
+        "clone bare L",
+    );
+    let dir_m = work.join("M");
+    fs::create_dir_all(&dir_m).unwrap();
+    fs::write(
+        dir_m.join(".git"),
+        format!("gitdir: {}\n", repo_l.display()),
+    )
+    .unwrap();
+    assert_cli_success(
+        &run_libra_command(&["clone", "--reference=M/.git", "A", "O"], work),
+        "TC-0669 clone --reference=M/.git A O",
+    );
+    let alts_o = fs::read_to_string(work.join("O/.libra/objects/info/alternates")).expect("O alts");
+    let expected_l = fs::canonicalize(repo_l.join("objects"))
+        .unwrap()
+        .display()
+        .to_string();
+    assert_eq!(
+        alts_o.trim(),
+        expected_l,
+        "TC-0669 must resolve M/.git -> L/objects"
+    );
+
+    // TC-0651: `--local --dissociate` drops inherited alternates and survives deleting A.
+    let repo_borrowing = work.join("borrowing");
+    assert_cli_success(
+        &run_libra_command(
+            &["clone", "--no-local", "--reference=A", "A", "borrowing"],
+            work,
+        ),
+        "clone borrowing from A",
+    );
+    assert!(
+        repo_borrowing
+            .join(".libra/objects/info/alternates")
+            .exists()
+    );
+    let repo_dissoc = work.join("dissoc-local");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--local",
+                "--dissociate",
+                "borrowing",
+                "dissoc-local",
+            ],
+            work,
+        ),
+        "TC-0651 clone --local --dissociate",
+    );
+    assert!(
+        !repo_dissoc.join(".libra/objects/info/alternates").exists(),
+        "TC-0651 must not inherit alternates"
+    );
+    fs::remove_dir_all(&repo_a).expect("delete base A");
+    assert_cli_success(
+        &run_libra_command(&["fsck"], &repo_dissoc),
+        "TC-0651 dissociated clone survives base A deletion",
+    );
+}
+
+// ===========================================================================
+// CFP-01 (#530): refs/bundles/*, GIT_TRACE_PACKET, GIT_TRACE_PACKFILE,
+// HTTP/nested/v2 bundle-uri, bare direct refs/heads/*, recursive submodules
+// ===========================================================================
+
+#[test]
+fn cfp01_bundle_uri_refs_bundles_config_and_git_trace_packet() {
+    use crate::command::{assert_cli_success, run_libra_command_with_env};
+
+    let fx = cln06_fx_b();
+    let list = cln06_creation_token_list(&fx);
+    let trace_full = fx.work.join("trace-full.log");
+
+    // 1. Clone with `--no-local --bundle-uri=<creationToken-list>` + `GIT_TRACE_PACKET`:
+    //    verifies `refs/bundles/heads/{base,left}` persistence, `fetch.bundleURI` &
+    //    `fetch.bundleCreationToken`, and `clone> have <tip>` packet trace lines.
+    let list_uri = format!("file://{}/{}", fx.work.display(), list);
+    let out = run_libra_command_with_env(
+        &[
+            "clone",
+            "--no-local",
+            &format!("--bundle-uri={list_uri}"),
+            "clone-from",
+            "dst-list",
+        ],
+        &fx.work,
+        &[("GIT_TRACE_PACKET", trace_full.to_str().unwrap())],
+    );
+    assert_cli_success(&out, "clone --no-local --bundle-uri=<list>");
+    let dst = fx.work.join("dst-list");
+
+    let bundle_refs = super::run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/bundles"],
+        &dst,
+    );
+    assert_cli_success(&bundle_refs, "for-each-ref refs/bundles");
+    let ref_set: std::collections::BTreeSet<String> = String::from_utf8_lossy(&bundle_refs.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    assert!(
+        ref_set.contains("refs/bundles/heads/base") && ref_set.contains("refs/bundles/heads/left"),
+        "expected refs/bundles/heads/{{base,left}}, got: {ref_set:?}"
+    );
+    // Generic `refs/bundles/*` must NOT leak into `libra branch`.
+    let branches = super::run_libra_command(&["branch"], &dst);
+    assert!(
+        !String::from_utf8_lossy(&branches.stdout).contains("bundles/"),
+        "refs/bundles/* must not leak into branch output"
+    );
+
+    // Config persistence (`DEFER-CLN-04`).
+    let cfg_uri = super::run_libra_command(&["config", "get", "fetch.bundleURI"], &dst);
+    assert_cli_success(&cfg_uri, "fetch.bundleURI");
+    assert_eq!(String::from_utf8_lossy(&cfg_uri.stdout).trim(), list_uri);
+    let cfg_tok = super::run_libra_command(&["config", "get", "fetch.bundleCreationToken"], &dst);
+    assert_cli_success(&cfg_tok, "fetch.bundleCreationToken");
+    assert_eq!(String::from_utf8_lossy(&cfg_tok.stdout).trim(), "2");
+
+    // Packet trace contains `clone> have ` for bundle tips (`DEFER-CLN-02`).
+    let trace_body = fs::read_to_string(&trace_full).expect("read GIT_TRACE_PACKET");
+    assert!(
+        trace_body.contains("clone> have "),
+        "GIT_TRACE_PACKET must emit `clone> have <oid>` lines, got:\n{trace_body}"
+    );
+
+    // 2. When the bundle covers ALL refs of the remote, `GIT_TRACE_PACKET` emits
+    //    `clone> have <tip>` and ZERO `clone> want ` lines!
+    let all_src = fx.work.join("all-src");
+    fs::create_dir_all(&all_src).unwrap();
+    assert_cli_success(
+        &super::run_libra_command(&["init"], &all_src),
+        "init all-src",
+    );
+    super::run_libra_command(&["config", "set", "user.name", "CFP01"], &all_src);
+    super::run_libra_command(
+        &["config", "set", "user.email", "cfp01@example.com"],
+        &all_src,
+    );
+    fs::write(all_src.join("x.txt"), "x\n").unwrap();
+    assert_cli_success(
+        &super::run_libra_command(&["add", "x.txt"], &all_src),
+        "add x",
+    );
+    assert_cli_success(
+        &super::run_libra_command(&["commit", "-m", "only", "--no-verify"], &all_src),
+        "commit only",
+    );
+    let tip =
+        String::from_utf8_lossy(&super::run_libra_command(&["rev-parse", "HEAD"], &all_src).stdout)
+            .trim()
+            .to_string();
+    let full_bundle = fx.work.join("full.bundle");
+    assert_cli_success(
+        &super::run_libra_command(
+            &[
+                "bundle",
+                "create",
+                full_bundle.to_str().unwrap(),
+                "refs/heads/main",
+            ],
+            &all_src,
+        ),
+        "bundle create full",
+    );
+    let trace_no_want = fx.work.join("trace-no-want.log");
+    let out2 = run_libra_command_with_env(
+        &[
+            "clone",
+            "--no-local",
+            &format!("--bundle-uri=file://{}", full_bundle.display()),
+            all_src.to_str().unwrap(),
+            "dst-nowant",
+        ],
+        &fx.work,
+        &[("GIT_TRACE_PACKET", trace_no_want.to_str().unwrap())],
+    );
+    assert_cli_success(&out2, "clone fully satisfied by bundle");
+    let trace2 = fs::read_to_string(&trace_no_want).expect("read trace-no-want");
+    assert!(
+        trace2.contains(&format!("clone> have {tip}")),
+        "expected `clone> have {tip}` in trace:\n{trace2}"
+    );
+    assert!(
+        !trace2.contains("clone> want "),
+        "fully satisfied bundle must emit zero `clone> want ` lines:\n{trace2}"
+    );
+    let refs2 = super::run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/bundles"],
+        &fx.work.join("dst-nowant"),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&refs2.stdout).trim(),
+        "refs/bundles/heads/main"
+    );
+}
+
+#[test]
+fn cfp01_bundle_uri_http_nested_list_ssrf_and_server_v2() {
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+    };
+
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    let fx = cln06_fx_b();
+    let b1_bytes = fs::read(fx.work.join("clone-from/bundle-1.bundle")).expect("read b1");
+    let b2_bytes = fs::read(fx.work.join("clone-from/bundle-2.bundle")).expect("read b2");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind localhost http");
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let outer_cfg = format!(
+        "[bundle]\n\tversion = 1\n\tmode = all\n\
+         [bundle \"nested\"]\n\turi = {base_url}/inner.cfg\n"
+    );
+    let inner_cfg = format!(
+        "[bundle]\n\tversion = 1\n\tmode = all\n\
+         [bundle \"b1\"]\n\turi = {base_url}/b1.bundle\n\
+         [bundle \"b2\"]\n\turi = b2.bundle\n"
+    );
+    let ssrf_cfg = "[bundle]\n\tversion = 1\n\tmode = all\n\
+         [bundle \"evil\"]\n\turi = file:///etc/passwd\n"
+        .to_string();
+
+    // Build mock protocol v2 info/refs + upload-pack (command=bundle-uri & ls-refs) for a tiny repo.
+    let v2_tip = cln02_git(&fx.clone_from, &fx.home, &["rev-parse", "refs/heads/base"]);
+    assert!(
+        !v2_tip.is_empty(),
+        "fixture must resolve refs/heads/base OID"
+    );
+
+    let pkt = |s: &str| -> Vec<u8> {
+        let len = s.len() + 4;
+        let mut out = format!("{len:04x}").into_bytes();
+        out.extend_from_slice(s.as_bytes());
+        out
+    };
+    let mut info_refs_body = Vec::new();
+    info_refs_body.extend_from_slice(&pkt("# service=git-upload-pack\n"));
+    info_refs_body.extend_from_slice(b"0000");
+    info_refs_body.extend_from_slice(&pkt("version 2\n"));
+    info_refs_body.extend_from_slice(&pkt("agent=libra-test/1.0\n"));
+    info_refs_body.extend_from_slice(&pkt("ls-refs=unborn\n"));
+    info_refs_body.extend_from_slice(&pkt("fetch=shallow\n"));
+    info_refs_body.extend_from_slice(&pkt("bundle-uri\n"));
+    info_refs_body.extend_from_slice(b"0000");
+
+    let mut ls_refs_body = Vec::new();
+    ls_refs_body.extend_from_slice(&pkt(&format!(
+        "{v2_tip} HEAD symref-target:refs/heads/base\n"
+    )));
+    ls_refs_body.extend_from_slice(&pkt(&format!("{v2_tip} refs/heads/base\n")));
+    ls_refs_body.extend_from_slice(b"0000");
+
+    let mut bundle_uri_body = Vec::new();
+    bundle_uri_body.extend_from_slice(&pkt("bundle.version=1\n"));
+    bundle_uri_body.extend_from_slice(&pkt("bundle.mode=all\n"));
+    bundle_uri_body.extend_from_slice(&pkt(&format!("bundle.b1.uri={base_url}/b1.bundle\n")));
+    bundle_uri_body.extend_from_slice(b"0000");
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = stop.clone();
+    listener.set_nonblocking(true).unwrap();
+
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            while header_end.is_none() {
+                let Ok(n) = stream.read(&mut chunk) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                header_end = req_buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| p + 4);
+            }
+            let Some(hdr_end) = header_end else {
+                continue;
+            };
+            let header_str = String::from_utf8_lossy(&req_buf[..hdr_end]).to_string();
+            let content_len: usize = header_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while req_buf.len() < hdr_end + content_len {
+                let Ok(n) = stream.read(&mut chunk) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+            }
+            let body_slice = &req_buf[hdr_end..];
+            let req_line = header_str.lines().next().unwrap_or("");
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+
+            let (status, extra_headers, content_type, resp_body): (&str, &str, &str, Vec<u8>) =
+                match path {
+                    "/outer.cfg" => ("200 OK", "", "text/plain", outer_cfg.as_bytes().to_vec()),
+                    "/inner.cfg" => ("200 OK", "", "text/plain", inner_cfg.as_bytes().to_vec()),
+                    "/ssrf.cfg" => ("200 OK", "", "text/plain", ssrf_cfg.as_bytes().to_vec()),
+                    "/redir-meta" => (
+                        "302 Found",
+                        "Location: http://169.254.169.254/latest/meta-data/\r\n",
+                        "text/plain",
+                        Vec::new(),
+                    ),
+                    "/b1.bundle" => ("200 OK", "", "application/octet-stream", b1_bytes.clone()),
+                    "/b2.bundle" => ("200 OK", "", "application/octet-stream", b2_bytes.clone()),
+                    p if p.starts_with("/repo.git/info/refs") => (
+                        "200 OK",
+                        "",
+                        "application/x-git-upload-pack-advertisement",
+                        info_refs_body.clone(),
+                    ),
+                    "/repo.git/git-upload-pack" => {
+                        let body_str = String::from_utf8_lossy(body_slice);
+                        if body_str.contains("command=bundle-uri") {
+                            (
+                                "200 OK",
+                                "",
+                                "application/x-git-upload-pack-result",
+                                bundle_uri_body.clone(),
+                            )
+                        } else if body_str.contains("command=ls-refs") {
+                            (
+                                "200 OK",
+                                "",
+                                "application/x-git-upload-pack-result",
+                                ls_refs_body.clone(),
+                            )
+                        } else {
+                            ("400 Bad Request", "", "text/plain", b"unexpected".to_vec())
+                        }
+                    }
+                    _ => ("404 Not Found", "", "text/plain", b"not found".to_vec()),
+                };
+            let resp_hdr = format!(
+                "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp_hdr.as_bytes());
+            let _ = stream.write_all(&resp_body);
+            let _ = stream.flush();
+        }
+    });
+
+    // 1. Nested HTTP bundle list (`DEFER-CLN-03` + `DEFER-CLN-05`): outer.cfg -> inner.cfg -> b1 + b2.
+    let out_http = run_libra_command(
+        &[
+            "--json",
+            "clone",
+            &format!("--bundle-uri={base_url}/outer.cfg"),
+            "clone-from",
+            "dst-http-nested",
+        ],
+        &fx.work,
+    );
+    let json_http = cln05_parse_json(&out_http);
+    assert_eq!(
+        cln06_applied_names(&json_http),
+        cln06_name_set(&["refs/heads/base", "refs/heads/left"]),
+        "nested HTTP bundle list must apply both b1 and b2"
+    );
+    let http_bundle_refs = run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/bundles"],
+        &fx.work.join("dst-http-nested"),
+    );
+    let http_ref_text = String::from_utf8_lossy(&http_bundle_refs.stdout);
+    assert!(
+        http_ref_text.contains("refs/bundles/heads/base")
+            && http_ref_text.contains("refs/bundles/heads/left"),
+        "nested HTTP bundle list must persist refs/bundles/*: {http_ref_text}"
+    );
+
+    // 2. SSRF guard: HTTP bundle list referencing `file:///etc/passwd` MUST be refused with warning.
+    let out_ssrf = run_libra_command(
+        &[
+            "--json",
+            "clone",
+            &format!("--bundle-uri={base_url}/ssrf.cfg"),
+            "clone-from",
+            "dst-ssrf",
+        ],
+        &fx.work,
+    );
+    let json_ssrf = cln05_parse_json(&out_ssrf);
+    let ssrf_warnings = cln05_warnings(&json_ssrf);
+    assert!(
+        ssrf_warnings
+            .iter()
+            .any(|w| w.contains("not allowed") || w.contains("refused") || w.contains("HTTP")),
+        "SSRF file:// URI in HTTP list must be rejected with warning: {ssrf_warnings:?}"
+    );
+
+    // 3. Server-advertised protocol v2 `bundle-uri` (`DEFER-CLN-06`):
+    //    `libra clone -c transfer.bundleURI=true http://127.0.0.1:<port>/repo.git dst-v2`
+    //    automatically fetches b1.bundle via `command=bundle-uri` and satisfies the sole ref
+    //    without even needing a pack fetch!
+    let out_v2 = run_libra_command(
+        &[
+            "clone",
+            "-c",
+            "transfer.bundleURI=true",
+            &format!("{base_url}/repo.git"),
+            "dst-v2",
+        ],
+        &fx.work,
+    );
+    assert_cli_success(
+        &out_v2,
+        "clone via server-advertised protocol v2 bundle-uri",
+    );
+    let dst_v2 = fx.work.join("dst-v2");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dst_v2).stdout).trim(),
+        v2_tip
+    );
+    let v2_brefs = run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/bundles"],
+        &dst_v2,
+    );
+    assert!(
+        String::from_utf8_lossy(&v2_brefs.stdout).contains("refs/bundles/heads/base"),
+        "server v2 bundle-uri must persist refs/bundles/heads/base: {}",
+        String::from_utf8_lossy(&v2_brefs.stdout)
+    );
+
+    // 4. Direct single HTTP bundle streams to disk temp file and applies cleanly.
+    let out_single = run_libra_command(
+        &[
+            "--json",
+            "clone",
+            &format!("--bundle-uri={base_url}/b1.bundle"),
+            "clone-from",
+            "dst-http-single",
+        ],
+        &fx.work,
+    );
+    let json_single = cln05_parse_json(&out_single);
+    assert_eq!(
+        cln06_applied_names(&json_single),
+        cln06_name_set(&["refs/heads/base"]),
+        "direct HTTP single bundle must apply refs/heads/base"
+    );
+
+    // 5. SSRF guard: direct metadata IP and 302 redirect to metadata IP MUST be refused with warning.
+    for (name, uri) in [
+        (
+            "dst-ssrf-meta-direct",
+            "http://169.254.169.254/latest/meta-data/".to_string(),
+        ),
+        ("dst-ssrf-meta-redir", format!("{base_url}/redir-meta")),
+    ] {
+        let out_blocked = run_libra_command(
+            &[
+                "--json",
+                "clone",
+                &format!("--bundle-uri={uri}"),
+                "clone-from",
+                name,
+            ],
+            &fx.work,
+        );
+        let json_blocked = cln05_parse_json(&out_blocked);
+        let blocked_warnings = cln05_warnings(&json_blocked);
+        assert!(
+            blocked_warnings
+                .iter()
+                .any(|w| w.contains("not allowed") || w.contains("refused")),
+            "SSRF URI {uri} must be refused with warning: {blocked_warnings:?}"
+        );
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server.join();
+}
+
+#[test]
+fn cfp01_bare_clone_direct_refs_heads_and_git_trace_packfile() {
+    use crate::command::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let root = tempdir().expect("tempdir");
+    let work = root.path();
+
+    let src = work.join("src");
+    fs::create_dir_all(&src).unwrap();
+    assert_cli_success(&run_libra_command(&["init"], &src), "init src");
+    run_libra_command(&["config", "set", "user.name", "CFP01"], &src);
+    run_libra_command(&["config", "set", "user.email", "cfp01@example.com"], &src);
+    fs::write(src.join("f.txt"), "main-body\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &src),
+        "commit c1",
+    );
+    let main_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "topic"], &src),
+        "checkout -b topic",
+    );
+    fs::write(src.join("t.txt"), "topic-body\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "t.txt"], &src), "add t");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &src),
+        "commit c2",
+    );
+    let topic_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], &src),
+        "back to main",
+    );
+
+    let trace_pack = work.join("received.pack");
+    let out = run_libra_command_with_env(
+        &["clone", "--bare", "--no-local", "src", "bare.git"],
+        work,
+        &[("GIT_TRACE_PACKFILE", trace_pack.to_str().unwrap())],
+    );
+    assert_cli_success(&out, "clone --bare --no-local with GIT_TRACE_PACKFILE");
+
+    let bare = work.join("bare.git");
+    // Direct `refs/heads/*` mapping, ZERO `refs/remotes/origin/*`.
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/heads/main"], &bare).stdout
+        )
+        .trim(),
+        main_oid
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/heads/topic"], &bare).stdout
+        )
+        .trim(),
+        topic_oid
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &bare).stdout).trim(),
+        main_oid
+    );
+    let remote_refs = run_libra_command(&["for-each-ref", "refs/remotes"], &bare);
+    assert!(
+        String::from_utf8_lossy(&remote_refs.stdout)
+            .trim()
+            .is_empty(),
+        "bare clone must not have refs/remotes/*: {}",
+        String::from_utf8_lossy(&remote_refs.stdout)
+    );
+    // Config: `remote.origin.url` present, `remote.origin.fetch` and `branch.main.remote` absent.
+    assert_cli_success(
+        &run_libra_command(&["config", "get", "remote.origin.url"], &bare),
+        "remote.origin.url present",
+    );
+    assert!(
+        !run_libra_command(&["config", "get", "remote.origin.fetch"], &bare)
+            .status
+            .success(),
+        "bare clone must not write remote.origin.fetch"
+    );
+    assert!(
+        !run_libra_command(&["config", "get", "branch.main.remote"], &bare)
+            .status
+            .success(),
+        "bare clone must not write branch.main.remote"
+    );
+
+    // `GIT_TRACE_PACKFILE` wrote a valid raw PACK file.
+    let pack_bytes = fs::read(&trace_pack).expect("read GIT_TRACE_PACKFILE");
+    assert!(
+        pack_bytes.len() > 32 && &pack_bytes[..4] == b"PACK",
+        "GIT_TRACE_PACKFILE must start with PACK header, len={}",
+        pack_bytes.len()
+    );
+    if std::process::Command::new("/usr/bin/git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let idx_check = std::process::Command::new("/usr/bin/git")
+            .current_dir(work)
+            .args(["index-pack", "--strict", trace_pack.to_str().unwrap()])
+            .output()
+            .expect("git index-pack");
+        assert!(
+            idx_check.status.success(),
+            "GIT_TRACE_PACKFILE must be a valid packfile: {}",
+            String::from_utf8_lossy(&idx_check.stderr)
+        );
+    }
+}
+
+#[test]
+fn cfp01_clone_recurse_submodules_filter_propagation_and_reference_if_able() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    let root = tempdir().expect("tempdir");
+    let work = root.path();
+
+    // 1. Submodule source repo.
+    let sub_src = work.join("sub-src");
+    fs::create_dir_all(&sub_src).unwrap();
+    assert_cli_success(&run_libra_command(&["init"], &sub_src), "init sub-src");
+    run_libra_command(&["config", "set", "user.name", "CFP01"], &sub_src);
+    run_libra_command(
+        &["config", "set", "user.email", "cfp01@example.com"],
+        &sub_src,
+    );
+    fs::write(sub_src.join("lib.txt"), "submodule-payload\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "lib.txt"], &sub_src), "add lib");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sub c1", "--no-verify"], &sub_src),
+        "commit sub",
+    );
+
+    // 2. Superproject with submodule `sub`.
+    let super_src = work.join("super-src");
+    fs::create_dir_all(&super_src).unwrap();
+    assert_cli_success(&run_libra_command(&["init"], &super_src), "init super-src");
+    run_libra_command(&["config", "set", "user.name", "CFP01"], &super_src);
+    run_libra_command(
+        &["config", "set", "user.email", "cfp01@example.com"],
+        &super_src,
+    );
+    fs::write(super_src.join("root.txt"), "super-payload\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "root.txt"], &super_src),
+        "add root",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "super c1", "--no-verify"], &super_src),
+        "commit super c1",
+    );
+    let sub_url = format!("file://{}", sub_src.display());
+    assert_cli_success(
+        &run_libra_command(&["submodule", "add", &sub_url, "sub"], &super_src),
+        "submodule add sub",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add sub", "--no-verify"], &super_src),
+        "commit super add sub",
+    );
+    let super_url = format!("file://{}", super_src.display());
+
+    // 3. Upfront validation guards for `--also-filter-submodules`.
+    let err_no_filter = run_libra_command(
+        &[
+            "clone",
+            "--recurse-submodules",
+            "--also-filter-submodules",
+            &super_url,
+            "err-no-filter",
+        ],
+        work,
+    );
+    assert!(!err_no_filter.status.success());
+    assert!(
+        String::from_utf8_lossy(&err_no_filter.stderr).contains("requires '--filter'"),
+        "stderr={}",
+        String::from_utf8_lossy(&err_no_filter.stderr)
+    );
+
+    let err_no_rec = run_libra_command(
+        &[
+            "clone",
+            "--filter=blob:none",
+            "--also-filter-submodules",
+            &super_url,
+            "err-no-rec",
+        ],
+        work,
+    );
+    assert!(!err_no_rec.status.success());
+    assert!(
+        String::from_utf8_lossy(&err_no_rec.stderr).contains("requires '--recurse-submodules'"),
+        "stderr={}",
+        String::from_utf8_lossy(&err_no_rec.stderr)
+    );
+
+    // 4. `--filter=blob:none --recurse-submodules --also-filter-submodules` propagates filter.
+    let dst_also = work.join("dst-also");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--filter=blob:none",
+                "--recurse-submodules",
+                "--also-filter-submodules",
+                &super_url,
+                dst_also.to_str().unwrap(),
+            ],
+            work,
+        ),
+        "clone --filter=blob:none --recurse-submodules --also-filter-submodules",
+    );
+    assert!(dst_also.join("sub/lib.txt").is_file());
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(
+                &["config", "get", "remote.origin.partialclonefilter"],
+                &dst_also
+            )
+            .stdout
+        )
+        .trim(),
+        "blob:none"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(
+                &["config", "get", "remote.origin.partialclonefilter"],
+                &dst_also.join("sub"),
+            )
+            .stdout
+        )
+        .trim(),
+        "blob:none",
+        "submodule must inherit partialclonefilter under --also-filter-submodules"
+    );
+
+    // 5. `-c clone.filterSubmodules=true` propagates filter; `--no-also-filter-submodules` overrides it.
+    let dst_cfg_true = work.join("dst-cfg-true");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "-c",
+                "clone.filterSubmodules=true",
+                "--filter=blob:none",
+                "--recurse-submodules",
+                &super_url,
+                dst_cfg_true.to_str().unwrap(),
+            ],
+            work,
+        ),
+        "clone -c clone.filterSubmodules=true",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(
+                &["config", "get", "remote.origin.partialclonefilter"],
+                &dst_cfg_true.join("sub"),
+            )
+            .stdout
+        )
+        .trim(),
+        "blob:none"
+    );
+
+    let dst_no_also = work.join("dst-no-also");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "-c",
+                "clone.filterSubmodules=true",
+                "--no-also-filter-submodules",
+                "--filter=blob:none",
+                "--recurse-submodules",
+                &super_url,
+                dst_no_also.to_str().unwrap(),
+            ],
+            work,
+        ),
+        "clone --no-also-filter-submodules overrides clone.filterSubmodules=true",
+    );
+    assert!(
+        !run_libra_command(
+            &["config", "get", "remote.origin.partialclonefilter"],
+            &dst_no_also.join("sub"),
+        )
+        .status
+        .success(),
+        "--no-also-filter-submodules must disable submodule filter propagation"
+    );
+
+    // 6. `--recursive --reference-if-able`: gracefully skips missing submodule alternate,
+    //    and borrows submodule objects when the reference superproject has `sub` populated.
+    let ref_unpop = work.join("ref-unpop");
+    assert_cli_success(
+        &run_libra_command(&["clone", &super_url, ref_unpop.to_str().unwrap()], work),
+        "clone unpopulated ref superproject",
+    );
+    let dst_ref_missing_sub = work.join("dst-ref-missing-sub");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--recursive",
+                &format!("--reference-if-able={}", ref_unpop.display()),
+                &super_url,
+                dst_ref_missing_sub.to_str().unwrap(),
+            ],
+            work,
+        ),
+        "clone --recursive --reference-if-able with missing submodule in reference",
+    );
+    assert!(dst_ref_missing_sub.join("sub/lib.txt").is_file());
+    assert!(
+        dst_ref_missing_sub
+            .join(".libra/objects/info/alternates")
+            .exists(),
+        "superproject should borrow from ref-unpop"
+    );
+    assert!(
+        !dst_ref_missing_sub
+            .join("sub/.libra/objects/info/alternates")
+            .exists(),
+        "missing submodule alternate should be skipped gracefully"
+    );
+
+    // Reference WITH `sub` populated (`super_src` itself!) propagates alternate to `sub`.
+    let dst_ref_pop_sub = work.join("dst-ref-pop-sub");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--recursive",
+                &format!("--reference-if-able={}", super_src.display()),
+                &super_url,
+                dst_ref_pop_sub.to_str().unwrap(),
+            ],
+            work,
+        ),
+        "clone --recursive --reference-if-able with populated submodule in reference",
+    );
+    assert!(
+        dst_ref_pop_sub
+            .join("sub/.libra/objects/info/alternates")
+            .exists(),
+        "populated submodule in reference should register submodule alternate"
+    );
+}
+
+#[test]
+fn cfp14_partial_clone_dissociate_fails_closed_on_corrupt_alternate_and_allows_missing() {
+    use crate::command::{assert_cli_success, init_repo_via_cli, run_libra_command};
+    let dir = tempdir().expect("tempdir");
+    let work = dir.path();
+
+    let src = work.join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    init_repo_via_cli(&src);
+    run_libra_command(&["config", "set", "user.name", "CFP14"], &src);
+    run_libra_command(&["config", "set", "user.email", "cfp14@example.com"], &src);
+    fs::write(src.join("data.txt"), "hello partial dissociate\n").expect("write data.txt");
+    assert_cli_success(&run_libra_command(&["add", "data.txt"], &src), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-gpg-sign", "-m", "init"], &src),
+        "commit",
+    );
+    let blob_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:data.txt"], &src).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(blob_oid.len(), 40);
+
+    // 1. Partial clone (`--filter=blob:none`) with an empty reference repo + `--dissociate`
+    //    succeeds when the omitted blob is genuinely absent (`ObjectNotFound`), and removes
+    //    `objects/info/alternates`.
+    let empty_ref = work.join("empty-ref");
+    fs::create_dir_all(&empty_ref).expect("mkdir empty-ref");
+    init_repo_via_cli(&empty_ref);
+    let dst_ok = work.join("dst-ok");
+    let ok_out = run_libra_command(
+        &[
+            "clone",
+            "--no-local",
+            "--no-checkout",
+            "--filter=blob:none",
+            "--reference",
+            empty_ref.to_str().unwrap(),
+            "--dissociate",
+            src.to_str().unwrap(),
+            dst_ok.to_str().unwrap(),
+        ],
+        work,
+    );
+    assert_cli_success(
+        &ok_out,
+        "partial clone --reference --dissociate should succeed when omitted blob is absent",
+    );
+    assert!(
+        !dst_ok.join(".libra/objects/info/alternates").exists(),
+        "successful partial --dissociate must remove objects/info/alternates"
+    );
+
+    // 2. Partial clone (`--filter=blob:none`) whose reference alternate contains a CORRUPT
+    //    loose file for the omitted blob must FAIL CLOSED during `--dissociate`.
+    let corrupt_ref = work.join("corrupt-ref");
+    fs::create_dir_all(&corrupt_ref).expect("mkdir corrupt-ref");
+    init_repo_via_cli(&corrupt_ref);
+    let corrupt_blob_path = corrupt_ref
+        .join(".libra/objects")
+        .join(&blob_oid[..2])
+        .join(&blob_oid[2..]);
+    fs::create_dir_all(corrupt_blob_path.parent().expect("fanout")).expect("mkdir fanout");
+    fs::write(&corrupt_blob_path, b"corrupt-alternate-object").expect("write corrupt blob");
+
+    let dst_fail = work.join("dst-fail");
+    let fail_out = run_libra_command(
+        &[
+            "clone",
+            "--no-local",
+            "--no-checkout",
+            "--filter=blob:none",
+            "--reference",
+            corrupt_ref.to_str().unwrap(),
+            "--dissociate",
+            src.to_str().unwrap(),
+            dst_fail.to_str().unwrap(),
+        ],
+        work,
+    );
+    assert!(
+        !fail_out.status.success(),
+        "partial clone --dissociate must fail closed on corrupt alternate object; stdout={} stderr={}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        stderr.contains("--dissociate") || stderr.contains("corrupt"),
+        "failure must explain dissociation error: {stderr}"
+    );
 }

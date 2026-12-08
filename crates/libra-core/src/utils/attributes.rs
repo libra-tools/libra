@@ -20,12 +20,195 @@ use crate::utils::util;
 const LIBRA_ATTRIBUTES_FILE: &str = ".libra_attributes";
 const GIT_ATTRIBUTES_FILE: &str = ".gitattributes";
 const CORE_ATTRIBUTES_FILE_KEY: &str = "core.attributesFile";
+const GIT_ATTR_SOURCE_ENV: &str = "GIT_ATTR_SOURCE";
 const BENEATH_ATTRIBUTE_CACHE_CAP: usize = 512;
 /// Maximum byte size accepted for a single attributes file (4 MiB), bounding
 /// memory and preventing unbounded reads from adversarial or special files.
 const MAX_ATTRIBUTE_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum compiled rules accepted from a single attributes file.
 const MAX_ATTRIBUTE_RULES_PER_FILE: usize = 65_536;
+/// Maximum tag-peeling hops when resolving `--attr-source` / `GIT_ATTR_SOURCE`.
+const MAX_ATTR_TAG_PEEL_DEPTH: usize = 16;
+/// Maximum tree nesting depth when resolving `.gitattributes` blobs from a tree.
+const MAX_ATTR_TREE_DEPTH: usize = 256;
+
+#[derive(Debug, Clone)]
+struct CachedAttrSourceTree {
+    spec: String,
+    storage_path: Option<PathBuf>,
+    tree_oid: git_internal::hash::ObjectHash,
+}
+
+static CLI_ATTR_SOURCE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+static RESOLVED_ATTR_SOURCE_TREE: Lazy<Mutex<Option<CachedAttrSourceTree>>> =
+    Lazy::new(|| Mutex::new(None));
+
+/// Set (or clear) the process-wide CLI `--attr-source=<tree-ish>` override.
+/// Takes precedence over the `GIT_ATTR_SOURCE` environment variable.
+pub fn set_cli_attr_source(source: Option<String>) {
+    match CLI_ATTR_SOURCE.lock() {
+        Ok(mut slot) => *slot = source,
+        Err(poisoned) => *poisoned.into_inner() = source,
+    }
+    clear_cached_attr_source_tree();
+}
+
+/// Clear any cached resolved `--attr-source` / `GIT_ATTR_SOURCE` tree OID.
+pub fn clear_cached_attr_source_tree() {
+    match RESOLVED_ATTR_SOURCE_TREE.lock() {
+        Ok(mut slot) => *slot = None,
+        Err(poisoned) => *poisoned.into_inner() = None,
+    }
+}
+
+/// Return the effective attribute source tree-ish specifier, prioritizing the
+/// CLI `--attr-source=<tree-ish>` override over `GIT_ATTR_SOURCE`. Preserves
+/// an explicit empty value (`Some("")`) so callers fail closed matching Git.
+pub fn effective_attr_source() -> Option<String> {
+    let cli = match CLI_ATTR_SOURCE.lock() {
+        Ok(slot) => slot.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    cli.or_else(|| std::env::var(GIT_ATTR_SOURCE_ENV).ok())
+}
+
+/// Peel `oid` (tree, commit, or annotated tag chain) to a tree OID using the
+/// current repository's object store, failing closed on blobs/missing objects.
+fn peel_oid_to_tree(
+    oid: git_internal::hash::ObjectHash,
+) -> Result<git_internal::hash::ObjectHash, String> {
+    use git_internal::internal::object::{
+        ObjectTrait, commit::Commit, tag::Tag, types::ObjectType,
+    };
+
+    const BAD_SOURCE: &str = "bad --attr-source or GIT_ATTR_SOURCE";
+    let storage = util::objects_storage().map_err(|_| BAD_SOURCE.to_string())?;
+    let mut current = oid;
+    for _ in 0..MAX_ATTR_TAG_PEEL_DEPTH {
+        let obj_type = storage
+            .get_object_type_bounded(&current)
+            .map_err(|_| BAD_SOURCE.to_string())?;
+        match obj_type {
+            ObjectType::Tree => return Ok(current),
+            ObjectType::Commit => {
+                let bytes = storage
+                    .get_with_limit(&current, MAX_ATTRIBUTE_FILE_BYTES as u64)
+                    .map_err(|_| BAD_SOURCE.to_string())?;
+                let commit =
+                    Commit::from_bytes(&bytes, current).map_err(|_| BAD_SOURCE.to_string())?;
+                return Ok(commit.tree_id);
+            }
+            ObjectType::Tag => {
+                let bytes = storage
+                    .get_with_limit(&current, MAX_ATTRIBUTE_FILE_BYTES as u64)
+                    .map_err(|_| BAD_SOURCE.to_string())?;
+                let tag = Tag::from_bytes(&bytes, current).map_err(|_| BAD_SOURCE.to_string())?;
+                current = tag.object_hash;
+            }
+            _ => return Err(BAD_SOURCE.to_string()),
+        }
+    }
+    Err(BAD_SOURCE.to_string())
+}
+
+/// Resolve a `--attr-source=<tree-ish>` / `GIT_ATTR_SOURCE` specifier to a
+/// tree `ObjectHash`, failing closed with Git's `"bad --attr-source or
+/// GIT_ATTR_SOURCE"` diagnostic on empty, unknown, or non-tree-ish values.
+pub async fn resolve_attr_source_tree(
+    spec: &str,
+) -> Result<git_internal::hash::ObjectHash, String> {
+    const BAD_SOURCE: &str = "bad --attr-source or GIT_ATTR_SOURCE";
+    if spec.is_empty() {
+        return Err(BAD_SOURCE.to_string());
+    }
+    let resolved = util::resolve_object_spec_typed(spec)
+        .await
+        .map_err(|_| BAD_SOURCE.to_string())?;
+    peel_oid_to_tree(resolved)
+}
+
+/// Resolve and cache the active `--attr-source` / `GIT_ATTR_SOURCE` tree OID
+/// for subsequent synchronous attribute queries in this invocation.
+/// Returns `Ok(None)` when neither `--attr-source` nor `GIT_ATTR_SOURCE` is
+/// set, and `Err("bad --attr-source or GIT_ATTR_SOURCE")` when set to an
+/// invalid or non-tree-ish value.
+pub async fn resolve_and_cache_effective_attr_source()
+-> Result<Option<git_internal::hash::ObjectHash>, String> {
+    let Some(spec) = effective_attr_source() else {
+        clear_cached_attr_source_tree();
+        return Ok(None);
+    };
+    let tree_oid = resolve_attr_source_tree(&spec).await?;
+    let storage_path = util::try_get_storage_path(None).ok();
+    let entry = CachedAttrSourceTree {
+        spec,
+        storage_path,
+        tree_oid,
+    };
+    match RESOLVED_ATTR_SOURCE_TREE.lock() {
+        Ok(mut slot) => *slot = Some(entry),
+        Err(poisoned) => *poisoned.into_inner() = Some(entry),
+    }
+    Ok(Some(tree_oid))
+}
+
+pub fn effective_attr_source_tree_sync() -> Option<git_internal::hash::ObjectHash> {
+    let spec = effective_attr_source()?;
+    if spec.is_empty() {
+        return None;
+    }
+    let storage_path = util::try_get_storage_path(None).ok();
+    {
+        let cache = match RESOLVED_ATTR_SOURCE_TREE.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(entry) = cache.as_ref()
+            && entry.spec == spec
+            && entry.storage_path == storage_path
+        {
+            return Some(entry.tree_oid);
+        }
+    }
+    // Fast synchronous path for full hex OIDs (commits, trees, annotated tags).
+    if let Ok(oid) = crate::internal::object_format::parse_repo_oid(&spec)
+        && let Ok(tree_oid) = peel_oid_to_tree(oid)
+    {
+        let entry = CachedAttrSourceTree {
+            spec,
+            storage_path,
+            tree_oid,
+        };
+        match RESOLVED_ATTR_SOURCE_TREE.lock() {
+            Ok(mut slot) => *slot = Some(entry),
+            Err(poisoned) => *poisoned.into_inner() = Some(entry),
+        }
+        return Some(tree_oid);
+    }
+    // Fallback for ref/expression specs invoked on a multi-thread runtime
+    // without an explicit async preflight (e.g. `check-attr` under
+    // `GIT_ATTR_SOURCE=<ref>`).
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        let spec_owned = spec.clone();
+        if let Ok(tree_oid) =
+            tokio::task::block_in_place(|| handle.block_on(resolve_attr_source_tree(&spec_owned)))
+        {
+            let entry = CachedAttrSourceTree {
+                spec,
+                storage_path,
+                tree_oid,
+            };
+            match RESOLVED_ATTR_SOURCE_TREE.lock() {
+                Ok(mut slot) => *slot = Some(entry),
+                Err(poisoned) => *poisoned.into_inner() = Some(entry),
+            }
+            return Some(tree_oid);
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttributeState {
@@ -320,27 +503,6 @@ fn apply_assignments(
     }
 }
 
-/// Evaluate every source for `absolute`, returning the decided attributes
-/// (unspecified entries are dropped from the result but still block lower
-/// priorities during evaluation).
-fn evaluate_sources(
-    sources: &[AttributeSource],
-    workdir: &Path,
-    absolute: &Path,
-) -> Vec<(String, AttributeState)> {
-    let rule_sets: Vec<RuleSet> = sources
-        .iter()
-        .map(|source| {
-            (
-                source.path.clone(),
-                source.base.clone(),
-                cached_attribute_file(&source.path, &source.base),
-            )
-        })
-        .collect();
-    evaluate_rule_sets(&rule_sets, workdir, absolute)
-}
-
 /// `(source path, base directory, compiled rules)` in match-precedence order.
 type RuleSet = (PathBuf, PathBuf, Arc<Vec<AttributeRule>>);
 
@@ -441,12 +603,7 @@ fn evaluate_rule_sets(
 }
 
 pub fn attribute_state_for_path(attr: &str, path: &Path) -> Option<AttributeState> {
-    // Pure merge helpers are also used before a Libra repository is initialized.
-    // Outside one there are no repository attribute sources to apply.
-    let workdir = util::try_working_dir().ok()?;
-    let absolute = absolute_in_workdir(path, &workdir)?;
-    let sources = attribute_sources_for_path(&workdir, &absolute);
-    evaluate_sources(&sources, &workdir, &absolute)
+    all_attribute_states_for_path(path)
         .into_iter()
         .find(|(name, _)| name == attr)
         .map(|(_, state)| state)
@@ -464,9 +621,100 @@ pub enum AttributeSourceKind<'a> {
     Tree(&'a git_internal::hash::ObjectHash),
 }
 
+/// Collect repository `<git-dir>/info/attributes` paths covering normal
+/// worktrees, linked worktrees, `--git-dir`/`GIT_DIR` overrides, and bare
+/// repositories (deduplicated).
+fn repo_info_attributes_paths(workdir: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = workdir
+        .map(|dir| util::worktree_info_file_paths(dir, "attributes"))
+        .unwrap_or_default();
+    if let Ok(common) = crate::utils::worktree_layout::current_common_storage() {
+        let candidate = common.join("info").join("attributes");
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
+    }
+    if let Ok(storage) = util::try_get_storage_path(None) {
+        let candidate = storage.join("info").join("attributes");
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
+    }
+    paths
+}
+
+/// Read an `info/attributes` file safely with pinned-parent no-follow I/O and
+/// a hard `MAX_ATTRIBUTE_FILE_BYTES` ceiling so symlinks and FIFOs cannot
+/// escape or stall attribute lookups.
+fn parse_info_attributes_no_follow(path: &Path, base: &Path) -> Option<Arc<Vec<AttributeRule>>> {
+    let parent = path.parent()?;
+    let name = path.file_name()?;
+    let parent_root = crate::utils::beneath::open_root(parent).ok()?;
+    let bytes = crate::utils::beneath::read_file_beneath_bounded(
+        &parent_root,
+        Path::new(name),
+        MAX_ATTRIBUTE_FILE_BYTES,
+    )
+    .ok()?;
+    let contents = String::from_utf8_lossy(&bytes);
+    Some(Arc::new(parse_attribute_contents(&contents, base)))
+}
+
+/// Resolve the lexical base root and normalized path for attribute matching,
+/// supporting both normal working trees and bare repositories (`--git-dir`).
+fn resolve_attribute_root_and_target(
+    path: &Path,
+) -> Option<(Option<PathBuf>, PathBuf, PathBuf, PathBuf)> {
+    let workdir_opt = util::try_working_dir().ok();
+    let storage_opt = util::try_get_storage_path(None).ok();
+    let is_real_worktree = match (&workdir_opt, &storage_opt) {
+        (Some(workdir), Some(storage)) => {
+            !util::global_bare_context_active()
+                && workdir != storage
+                && (std::env::var_os("GIT_WORK_TREE").is_some()
+                    || std::env::var_os("LIBRA_WORK_TREE").is_some()
+                    || workdir.join(util::ROOT_DIR).exists()
+                    || workdir.join(util::GIT_DIR).exists())
+        }
+        (Some(_), None) => !util::global_bare_context_active(),
+        (None, _) => false,
+    };
+
+    if is_real_worktree && let Some(workdir) = workdir_opt {
+        let absolute = absolute_in_workdir(path, &workdir)?;
+        let config_base = workdir.clone();
+        return Some((Some(workdir.clone()), workdir, config_base, absolute));
+    }
+
+    // Bare repository (or explicit `--bare` / `--git-dir` without a worktree):
+    // anchor lexical pattern matching against the storage directory root.
+    let base_root = storage_opt.or(workdir_opt)?;
+    let mut normalized_rel = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => normalized_rel.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => return None,
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                if let Ok(stripped) = path.strip_prefix(&base_root) {
+                    normalized_rel = stripped.to_path_buf();
+                    break;
+                }
+                return None;
+            }
+        }
+    }
+    if normalized_rel.as_os_str().is_empty() {
+        return None;
+    }
+    let absolute = base_root.join(&normalized_rel);
+    Some((None, base_root.clone(), base_root, absolute))
+}
+
 /// Read every attribute source that applies to `path` from `kind` and merge
 /// them, mirroring [`all_attribute_states_for_path`] but for a non-worktree
-/// source. Used by `check-attr --cached` / `--source=<tree>`.
+/// source. Used by `check-attr --cached` / `--source=<tree>` and global
+/// `--attr-source=<tree-ish>` / `GIT_ATTR_SOURCE` (including bare repos).
 pub fn all_attribute_states_for_path_from(
     path: &Path,
     kind: AttributeSourceKind<'_>,
@@ -474,42 +722,27 @@ pub fn all_attribute_states_for_path_from(
     if kind == AttributeSourceKind::Worktree {
         return all_attribute_states_for_path(path);
     }
-    let Ok(workdir) = util::try_working_dir() else {
+    let Some((workdir_opt, base_root, config_base, absolute)) =
+        resolve_attribute_root_and_target(path)
+    else {
         return Vec::new();
     };
-    let Some(absolute) = absolute_in_workdir(path, &workdir) else {
-        return Vec::new();
-    };
-    // `.git/info/attributes` and the configured global file are still read from
-    // disk (they are not part of any tree), matching Git's resolution order.
-    let mut sources = Vec::new();
-    if let Some(configured) =
-        util::optional_cascaded_config_path(CORE_ATTRIBUTES_FILE_KEY, &workdir)
-    {
-        push_attribute_source(&mut sources, configured, workdir.to_path_buf());
-    } else if let Some(xdg) = util::xdg_config_home("attributes") {
-        // `core.attributesFile` absent: Git reads `$XDG_CONFIG_HOME/git/attributes`.
-        push_attribute_source(&mut sources, xdg, workdir.to_path_buf());
+    let mut rule_sets: Vec<RuleSet> = Vec::new();
+
+    // 1. Lowest precedence: global `core.attributesFile` / XDG attributes.
+    if let Some(configured) = global_attributes_path(&config_base) {
+        let rules = cached_attribute_file(&configured, &base_root);
+        if !rules.is_empty() {
+            rule_sets.push((configured, base_root.clone(), rules));
+        }
     }
-    for info_attributes in util::worktree_info_file_paths(&workdir, "attributes") {
-        push_attribute_source(&mut sources, info_attributes, workdir.to_path_buf());
-    }
-    let mut rule_sets: Vec<RuleSet> = sources
-        .iter()
-        .map(|source| {
-            (
-                source.path.clone(),
-                source.base.clone(),
-                cached_attribute_file(&source.path, &source.base),
-            )
-        })
-        .collect();
-    // Tree/index attribute files, outermost directory first so a deeper file
-    // wins (Git's precedence).
-    for dir in attribute_dirs(&workdir, &absolute) {
+
+    // 2. Middle precedence: tree/index `.gitattributes` / `.libra_attributes`,
+    // outermost directory first so a deeper directory overrides shallower ones.
+    for dir in attribute_dirs(&base_root, &absolute) {
         for name in [GIT_ATTRIBUTES_FILE, LIBRA_ATTRIBUTES_FILE] {
             let Some(relative) = dir
-                .strip_prefix(&workdir)
+                .strip_prefix(&base_root)
                 .ok()
                 .map(|prefix| prefix.join(name))
             else {
@@ -526,47 +759,114 @@ pub fn all_attribute_states_for_path_from(
             ));
         }
     }
-    evaluate_rule_sets(&rule_sets, &workdir, &absolute)
+
+    // 3. Highest precedence: repository `<git-dir>/info/attributes` (no-follow,
+    // bounded read), working in both worktree and bare repositories.
+    for info_attributes in repo_info_attributes_paths(workdir_opt.as_deref()) {
+        if let Some(rules) = parse_info_attributes_no_follow(&info_attributes, &base_root)
+            && !rules.is_empty()
+        {
+            rule_sets.push((info_attributes, base_root.clone(), rules));
+        }
+    }
+
+    evaluate_rule_sets(&rule_sets, &base_root, &absolute)
+}
+
+/// Look up a blob OID at slash-separated `key` inside `tree_oid` in O(depth)
+/// without expanding unrelated subtrees.
+fn tree_lookup_blob_oid(
+    tree_oid: &git_internal::hash::ObjectHash,
+    key: &str,
+) -> Option<git_internal::hash::ObjectHash> {
+    use git_internal::internal::object::tree::{Tree, TreeItemMode};
+
+    use crate::utils::object_ext::TreeExt;
+
+    let parts: Vec<&str> = key.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() || parts.len() > MAX_ATTR_TREE_DEPTH {
+        return None;
+    }
+    let mut current_tree = Tree::try_load(tree_oid)?;
+    for (idx, part) in parts.iter().enumerate() {
+        let item = current_tree
+            .tree_items
+            .iter()
+            .find(|entry| entry.name == *part)?;
+        let is_last = idx + 1 == parts.len();
+        if is_last {
+            return matches!(item.mode, TreeItemMode::Blob | TreeItemMode::BlobExecutable)
+                .then_some(item.id);
+        }
+        if item.mode != TreeItemMode::Tree {
+            return None;
+        }
+        current_tree = Tree::try_load(&item.id)?;
+    }
+    None
 }
 
 /// One attribute file's text from a non-worktree source, or `None` when the
-/// path is not present there.
+/// path is not present there. Enforces `MAX_ATTRIBUTE_FILE_BYTES`.
 fn read_attribute_source_contents(key: &str, kind: AttributeSourceKind<'_>) -> Option<String> {
     let storage = util::objects_storage().ok()?;
     let oid = match kind {
-        AttributeSourceKind::Worktree => None?,
+        AttributeSourceKind::Worktree => return None,
         AttributeSourceKind::Index => {
             let index =
                 git_internal::internal::index::Index::load(crate::utils::path::index()).ok()?;
             index.get(key, 0).map(|entry| entry.hash)
         }
-        AttributeSourceKind::Tree(tree) => {
-            use crate::utils::object_ext::TreeExt;
-            let loaded = git_internal::internal::object::tree::Tree::try_load(tree)?;
-            loaded
-                .get_plain_items_with_mode()
-                .ok()?
-                .into_iter()
-                .find(|(path, _, mode)| {
-                    path.to_string_lossy() == key
-                        && *mode == git_internal::internal::object::tree::TreeItemMode::Blob
-                })
-                .map(|(_, id, _)| id)
-        }
+        AttributeSourceKind::Tree(tree) => tree_lookup_blob_oid(tree, key),
     }?;
-    let bytes = storage.get(&oid).ok()?;
-    String::from_utf8(bytes).ok()
+    let bytes = storage
+        .get_with_limit(&oid, MAX_ATTRIBUTE_FILE_BYTES as u64)
+        .ok()?;
+    if bytes.len() > MAX_ATTRIBUTE_FILE_BYTES {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub fn all_attribute_states_for_path(path: &Path) -> Vec<(String, AttributeState)> {
-    let Ok(workdir) = util::try_working_dir() else {
+    // Global `--attr-source=<tree-ish>` / `GIT_ATTR_SOURCE` redirects attribute
+    // file reads to the configured tree-ish (including in bare repositories).
+    if let Some(tree_oid) = effective_attr_source_tree_sync() {
+        return all_attribute_states_for_path_from(path, AttributeSourceKind::Tree(&tree_oid));
+    }
+    let Some((workdir_opt, base_root, config_base, absolute)) =
+        resolve_attribute_root_and_target(path)
+    else {
         return Vec::new();
     };
-    let Some(absolute) = absolute_in_workdir(path, &workdir) else {
-        return Vec::new();
-    };
-    let sources = attribute_sources_for_path(&workdir, &absolute);
-    evaluate_sources(&sources, &workdir, &absolute)
+    let mut rule_sets: Vec<RuleSet> = Vec::new();
+    if let Some(configured) = global_attributes_path(&config_base) {
+        let rules = cached_attribute_file(&configured, &base_root);
+        if !rules.is_empty() {
+            rule_sets.push((configured, base_root.clone(), rules));
+        }
+    }
+    if let Some(workdir) = workdir_opt.as_ref() {
+        for dir in attribute_dirs(workdir, &absolute) {
+            for name in [GIT_ATTRIBUTES_FILE, LIBRA_ATTRIBUTES_FILE] {
+                let source_path = dir.join(name);
+                if source_path.exists() {
+                    let rules = cached_attribute_file(&source_path, &dir);
+                    if !rules.is_empty() {
+                        rule_sets.push((source_path, dir.clone(), rules));
+                    }
+                }
+            }
+        }
+    }
+    for info_attributes in repo_info_attributes_paths(workdir_opt.as_deref()) {
+        if let Some(rules) = parse_info_attributes_no_follow(&info_attributes, &base_root)
+            && !rules.is_empty()
+        {
+            rule_sets.push((info_attributes, base_root.clone(), rules));
+        }
+    }
+    evaluate_rule_sets(&rule_sets, &base_root, &absolute)
 }
 
 /// Format the Git `ls-files --eol` / `%(eolattr)` line-ending attribute summary
@@ -660,7 +960,7 @@ impl WorktreeAttributeResolver {
             workdir: workdir.to_path_buf(),
             worktree_root,
             configured: global_attributes_path(workdir),
-            info: util::worktree_info_file_paths(workdir, "attributes"),
+            info: repo_info_attributes_paths(Some(workdir)),
             max_file_bytes,
             cache: Mutex::new(HashMap::new()),
         }
@@ -1348,21 +1648,6 @@ fn global_attributes_path(workdir: &Path) -> Option<PathBuf> {
         .or_else(|| util::xdg_config_home("attributes"))
 }
 
-fn attribute_sources_for_path(workdir: &Path, absolute: &Path) -> Vec<AttributeSource> {
-    let mut sources = Vec::new();
-    if let Some(configured) = global_attributes_path(workdir) {
-        push_attribute_source(&mut sources, configured, workdir.to_path_buf());
-    }
-    for dir in attribute_dirs(workdir, absolute) {
-        push_attribute_source(&mut sources, dir.join(GIT_ATTRIBUTES_FILE), dir.clone());
-        push_attribute_source(&mut sources, dir.join(LIBRA_ATTRIBUTES_FILE), dir);
-    }
-    for info_attributes in util::worktree_info_file_paths(workdir, "attributes") {
-        push_attribute_source(&mut sources, info_attributes, workdir.to_path_buf());
-    }
-    sources
-}
-
 fn attribute_dirs(workdir: &Path, absolute: &Path) -> Vec<PathBuf> {
     let parent = absolute.parent().unwrap_or(workdir);
     let Ok(relative_parent) = parent.strip_prefix(workdir) else {
@@ -1375,12 +1660,6 @@ fn attribute_dirs(workdir: &Path, absolute: &Path) -> Vec<PathBuf> {
         dirs.push(current.clone());
     }
     dirs
-}
-
-fn push_attribute_source(sources: &mut Vec<AttributeSource>, path: PathBuf, base: PathBuf) {
-    if path.exists() {
-        sources.push(AttributeSource { path, base });
-    }
 }
 
 fn cached_attribute_file(path: &Path, base: &Path) -> Arc<Vec<AttributeRule>> {
@@ -2033,6 +2312,56 @@ mod tests {
             "",
             "FIFO .gitattributes and info/attributes must fail closed without blocking"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cli_attr_source_overrides_env_and_preserves_empty() {
+        let prev_env = std::env::var_os(GIT_ATTR_SOURCE_ENV);
+        // SAFETY: serialized test restores GIT_ATTR_SOURCE before returning.
+        unsafe {
+            std::env::set_var(GIT_ATTR_SOURCE_ENV, "env-tree");
+        }
+        set_cli_attr_source(None);
+        assert_eq!(effective_attr_source().as_deref(), Some("env-tree"));
+
+        set_cli_attr_source(Some("cli-tree".to_string()));
+        assert_eq!(effective_attr_source().as_deref(), Some("cli-tree"));
+
+        // Explicit empty override is preserved so resolution fails closed.
+        set_cli_attr_source(Some(String::new()));
+        assert_eq!(effective_attr_source().as_deref(), Some(""));
+
+        set_cli_attr_source(None);
+        match prev_env {
+            Some(val) => unsafe { std::env::set_var(GIT_ATTR_SOURCE_ENV, val) },
+            None => unsafe { std::env::remove_var(GIT_ATTR_SOURCE_ENV) },
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_info_attributes_no_follow_rejects_symlink() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let outside = scratch.path().join("outside_attrs");
+        fs::write(&outside, "*.txt diff=escaped\n")?;
+
+        let bare = scratch.path().join("bare.git");
+        let info = bare.join("info");
+        fs::create_dir_all(&info)?;
+        std::os::unix::fs::symlink(&outside, info.join("attributes"))?;
+
+        assert!(
+            parse_info_attributes_no_follow(&info.join("attributes"), &bare).is_none(),
+            "symlinked info/attributes must not be followed"
+        );
+
+        fs::remove_file(info.join("attributes"))?;
+        fs::write(info.join("attributes"), "*.txt diff=safe\n")?;
+        let rules = parse_info_attributes_no_follow(&info.join("attributes"), &bare)
+            .expect("regular info/attributes must parse");
+        assert!(!rules.is_empty());
         Ok(())
     }
 }

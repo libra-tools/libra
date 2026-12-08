@@ -226,3 +226,9 @@ am applies mail series to an unborn branch.
 
 - Supports full `--whitespace={nowarn,warn,fix,strip,error,error-all}` via the shared `apply` engine, full `--quoted-cr={nowarn,warn,strip}` (and `mailinfo.quotedCr`), and `--empty={stop,drop,keep}` / `--allow-empty` (`SAA-01`).
 - Supports `--continue` and `--skip` after a pause on an unborn branch, plus `ORIG_HEAD` tracking and GC integration (`t4150`; `SAA-10`).
+
+## Wave AG Notes (`DFP-01`, `DFP-03`, `GAW-05`)
+
+- **Empty input & `--empty` validation (`DFP-01` / `#529`)**: rejects empty patch input with exit `128` and validates `--empty=<stop|drop|keep>` strictly.
+- **`am -3` `rerere` integration**: records/replays conflicts via native `.libra/rr-cache` and cleans `.libra/MERGE_RR` on `--continue`/`--skip`/`--abort`.
+- **Git-parity `--abort` / `--skip` & native `.libra/` state cleanup (`DFP-01`/`03`, `GAW-05`)**: `am --abort` after local commits clears the session and exits `0` while keeping local commits intact (`TC-0108`); two-way index cleanup preserves unrelated pre-existing dirty index/worktree entries (`TC-0109`), index stat info (`t4151#17/#18`), and blocking directory checks (`t4151#19/#20`), and removes any stray `.libra/rebase-apply` directory (`TC-0106`).

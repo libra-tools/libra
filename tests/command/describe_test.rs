@@ -1944,3 +1944,80 @@ fn test_describe_contains_all_match_no_match_tc1035() {
     assert_cli_success(&hit, "wildmatch *B matches tags/dir/B");
     assert_eq!(String::from_utf8_lossy(&hit.stdout).trim(), "tags/dir/B");
 }
+
+/// GIC-09 AC3 (`TC-1049`, `TC-1050`, `TC-1051`): global `--git-dir` +
+/// `--work-tree` with `describe --dirty` and `describe --dirty=.mod` invoked
+/// from outside the working tree.
+#[test]
+fn gic09_tc1049_1050_1051_git_dir_work_tree_describe_dirty() {
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    let outside = root.path().join("outside");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+    fs::write(repo.join("file.txt"), "v1\n").expect("write file.txt");
+    assert_cli_success(&run_libra_command(&["add", "file.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], &repo),
+        "commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "v1.0", "v1.0"], &repo),
+        "tag v1.0",
+    );
+
+    let git_dir = repo.join(".libra");
+    // TC-1049: clean worktree -> exact tag without -dirty suffix.
+    let clean = run_libra_command(
+        &[
+            "--git-dir",
+            git_dir.to_str().unwrap(),
+            "--work-tree",
+            repo.to_str().unwrap(),
+            "describe",
+            "--dirty",
+        ],
+        &outside,
+    );
+    assert_cli_success(&clean, "TC-1049 clean describe --dirty");
+    assert_eq!(String::from_utf8_lossy(&clean.stdout).trim(), "v1.0");
+
+    // Modify tracked file in worktree.
+    fs::write(repo.join("file.txt"), "v1-modified\n").expect("modify file.txt");
+
+    // TC-1050: dirty worktree -> v1.0-dirty.
+    let dirty = run_libra_command(
+        &[
+            "--git-dir",
+            git_dir.to_str().unwrap(),
+            "--work-tree",
+            repo.to_str().unwrap(),
+            "describe",
+            "--dirty",
+        ],
+        &outside,
+    );
+    assert_cli_success(&dirty, "TC-1050 dirty describe --dirty");
+    assert_eq!(String::from_utf8_lossy(&dirty.stdout).trim(), "v1.0-dirty");
+
+    // TC-1051: custom dirty mark -> v1.0.mod.
+    let dirty_mod = run_libra_command(
+        &[
+            "--git-dir",
+            git_dir.to_str().unwrap(),
+            "--work-tree",
+            repo.to_str().unwrap(),
+            "describe",
+            "--dirty=.mod",
+        ],
+        &outside,
+    );
+    assert_cli_success(&dirty_mod, "TC-1051 dirty describe --dirty=.mod");
+    assert_eq!(
+        String::from_utf8_lossy(&dirty_mod.stdout).trim(),
+        "v1.0.mod"
+    );
+}

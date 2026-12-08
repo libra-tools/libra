@@ -581,6 +581,69 @@ impl Head {
         Ok(None)
     }
 
+    /// Fail-closed probe over EVERY worktree (including the current one) for an
+    /// active `bisect_state` row whose `orig_head_name` matches `branch`
+    /// (`GIC-07` / `TC-0233` / `t3200#95`).
+    pub async fn branch_used_by_bisect_anywhere_result_with_store(
+        store: &dyn crate::storage::GitStateStore,
+        branch: &str,
+    ) -> Result<Option<String>, BranchStoreError> {
+        let states = store
+            .list_bisect_states()
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        for rec in states {
+            if rec.orig_head_name.as_deref() == Some(branch) {
+                return Ok(Some(if rec.worktree_id.is_empty() {
+                    "(main)".to_string()
+                } else {
+                    rec.worktree_id
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fail-closed probe over worktrees OTHER than `scope` for an active
+    /// `bisect_state` row whose `orig_head_name` matches `branch`.
+    pub async fn branch_used_by_bisect_elsewhere_for_scope_result_with_store(
+        store: &dyn crate::storage::GitStateStore,
+        branch: &str,
+        scope: &WorktreeScope,
+    ) -> Result<Option<String>, BranchStoreError> {
+        let own = scope.storage_key();
+        let states = store
+            .list_bisect_states()
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        for rec in states {
+            if rec.worktree_id != own && rec.orig_head_name.as_deref() == Some(branch) {
+                return Ok(Some(if rec.worktree_id.is_empty() {
+                    "(main)".to_string()
+                } else {
+                    rec.worktree_id
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fail-closed probe for whether `scope` itself holds an active bisect
+    /// session whose `orig_head_name` matches `branch`.
+    pub async fn branch_used_by_bisect_in_scope_result_with_store(
+        store: &dyn crate::storage::GitStateStore,
+        branch: &str,
+        scope: &WorktreeScope,
+    ) -> Result<bool, BranchStoreError> {
+        let rec = store
+            .get_bisect_state(scope.storage_key())
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        Ok(rec
+            .as_ref()
+            .is_some_and(|state| state.orig_head_name.as_deref() == Some(branch)))
+    }
+
     pub async fn update_for_scope_result_with_store(
         store: &dyn crate::storage::GitStore,
         new_head: Self,
@@ -1304,6 +1367,112 @@ impl Head {
             .into_iter()
             .find(|row| row.worktree_id != current)
             .map(|row| row.worktree_id.unwrap_or_else(|| "(main)".to_string())))
+    }
+
+    /// Fail-closed probe over EVERY worktree (including the caller's) for an
+    /// active `bisect_state` row whose `orig_head_name` matches `branch`
+    /// (`GIC-07` / `TC-0233` / `t3200#95`).
+    pub async fn branch_used_by_bisect_anywhere_result(
+        branch: &str,
+    ) -> Result<Option<String>, sea_orm::DbErr> {
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| sea_orm::DbErr::Custom(err.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::branch_used_by_bisect_anywhere_result_with_conn(&db, branch).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_state_store_read_only()
+                    .await
+                    .map_err(|err| sea_orm::DbErr::Custom(err.to_string()))?;
+                Self::branch_used_by_bisect_anywhere_result_with_store(store.as_ref(), branch)
+                    .await
+                    .map_err(|err| sea_orm::DbErr::Custom(err.to_string()))
+            }
+        }
+    }
+
+    /// Transaction-safe SQLite probe over EVERY worktree for an active
+    /// `bisect_state` row whose `orig_head_name` matches `branch`.
+    ///
+    /// Fails closed on any database error (including a missing `bisect_state`
+    /// table from incomplete migration or DB corruption), matching Redb.
+    pub async fn branch_used_by_bisect_anywhere_result_with_conn<C>(
+        db: &C,
+        branch: &str,
+    ) -> Result<Option<String>, sea_orm::DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        let stmt = sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Sqlite,
+            "SELECT worktree_id FROM bisect_state WHERE orig_head_name = ? ORDER BY worktree_id ASC LIMIT 1",
+            [branch.into()],
+        );
+        match db.query_one_raw(stmt).await? {
+            Some(row) => {
+                let worktree_id: String = row.try_get_by_index(0)?;
+                Ok(Some(if worktree_id.is_empty() {
+                    "(main)".to_string()
+                } else {
+                    worktree_id
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Transaction-safe SQLite probe over worktrees OTHER than `scope` for an
+    /// active `bisect_state` row whose `orig_head_name` matches `branch`.
+    ///
+    /// Fails closed on any database error (including a missing `bisect_state`
+    /// table from incomplete migration or DB corruption), matching Redb.
+    pub async fn branch_used_by_bisect_elsewhere_for_scope_result_with_conn<C>(
+        db: &C,
+        branch: &str,
+        scope: &WorktreeScope,
+    ) -> Result<Option<String>, sea_orm::DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        let stmt = sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Sqlite,
+            "SELECT worktree_id FROM bisect_state WHERE orig_head_name = ? AND worktree_id <> ? ORDER BY worktree_id ASC LIMIT 1",
+            [branch.into(), scope.storage_key().into()],
+        );
+        match db.query_one_raw(stmt).await? {
+            Some(row) => {
+                let worktree_id: String = row.try_get_by_index(0)?;
+                Ok(Some(if worktree_id.is_empty() {
+                    "(main)".to_string()
+                } else {
+                    worktree_id
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Transaction-safe SQLite probe for whether `scope` itself holds an active
+    /// bisect session whose `orig_head_name` matches `branch`.
+    ///
+    /// Fails closed on any database error (including a missing `bisect_state`
+    /// table from incomplete migration or DB corruption), matching Redb.
+    pub async fn branch_used_by_bisect_in_scope_result_with_conn<C>(
+        db: &C,
+        branch: &str,
+        scope: &WorktreeScope,
+    ) -> Result<bool, sea_orm::DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        let stmt = sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Sqlite,
+            "SELECT 1 FROM bisect_state WHERE orig_head_name = ? AND worktree_id = ? LIMIT 1",
+            [branch.into(), scope.storage_key().into()],
+        );
+        Ok(db.query_one_raw(stmt).await?.is_some())
     }
 
     /// Deprecated shim retained ONLY for call sites that have already
@@ -2714,6 +2883,175 @@ mod tests {
         assert_eq!(
             reflog_count, 0,
             "busy exhaustion must write zero reflog rows"
+        );
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn bisect_occupancy_probes_sqlite() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("bisect_probe.db");
+        let db = crate::internal::db::create_database(db_path.to_str().expect("utf8"))
+            .await
+            .expect("create db");
+
+        let zero = "1".repeat(40);
+        db.execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Sqlite,
+            "INSERT INTO bisect_state (worktree_id, orig_head, orig_head_name, good, steps, completed, first_parent) VALUES (?, ?, ?, ?, 0, 0, 0)",
+            ["my7".into(), zero.clone().into(), Some("my7".to_string()).into(), "[]".into()],
+        ))
+        .await
+        .expect("insert linked bisect_state");
+
+        assert_eq!(
+            Head::branch_used_by_bisect_anywhere_result_with_conn(&db, "my7")
+                .await
+                .expect("anywhere"),
+            Some("my7".to_string())
+        );
+        assert_eq!(
+            Head::branch_used_by_bisect_anywhere_result_with_conn(&db, "other")
+                .await
+                .expect("other"),
+            None
+        );
+        let main_scope = WorktreeScope::Main;
+        let wt_scope = WorktreeScope::Linked("my7".to_string());
+        assert_eq!(
+            Head::branch_used_by_bisect_elsewhere_for_scope_result_with_conn(
+                &db,
+                "my7",
+                &main_scope
+            )
+            .await
+            .expect("elsewhere from main"),
+            Some("my7".to_string())
+        );
+        assert_eq!(
+            Head::branch_used_by_bisect_elsewhere_for_scope_result_with_conn(&db, "my7", &wt_scope)
+                .await
+                .expect("elsewhere from wt"),
+            None
+        );
+        assert!(
+            Head::branch_used_by_bisect_in_scope_result_with_conn(&db, "my7", &wt_scope)
+                .await
+                .expect("in scope wt")
+        );
+        assert!(
+            !Head::branch_used_by_bisect_in_scope_result_with_conn(&db, "my7", &main_scope)
+                .await
+                .expect("in scope main")
+        );
+        db.close().await.expect("close");
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn bisect_occupancy_probes_sqlite_fail_closed_when_table_missing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("bisect_missing.db");
+        let db = crate::internal::db::create_database(db_path.to_str().expect("utf8"))
+            .await
+            .expect("create db");
+
+        db.execute_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "DROP TABLE bisect_state".to_string(),
+        ))
+        .await
+        .expect("drop bisect_state");
+
+        let main_scope = WorktreeScope::Main;
+        assert!(
+            Head::branch_used_by_bisect_anywhere_result_with_conn(&db, "topic")
+                .await
+                .is_err(),
+            "anywhere probe must fail closed when bisect_state table is missing"
+        );
+        assert!(
+            Head::branch_used_by_bisect_elsewhere_for_scope_result_with_conn(
+                &db,
+                "topic",
+                &main_scope
+            )
+            .await
+            .is_err(),
+            "elsewhere probe must fail closed when bisect_state table is missing"
+        );
+        assert!(
+            Head::branch_used_by_bisect_in_scope_result_with_conn(&db, "topic", &main_scope)
+                .await
+                .is_err(),
+            "in-scope probe must fail closed when bisect_state table is missing"
+        );
+        db.close().await.expect("close");
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn bisect_occupancy_probes_redb() {
+        use crate::storage::{BisectStateRecord, GitStateStore, RedbGitStateStore};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let redb_path = tmp.path().join("git.redb");
+        let state_store = RedbGitStateStore::create(&redb_path).expect("create state store");
+
+        state_store
+            .put_bisect_state(&BisectStateRecord {
+                worktree_id: "my7".to_string(),
+                orig_head: "1".repeat(40),
+                orig_head_name: Some("my7".to_string()),
+                bad: None,
+                good: "[]".to_string(),
+                current: None,
+                skipped: None,
+                steps: Some(0),
+                completed: false,
+                first_parent: false,
+            })
+            .await
+            .expect("put bisect state");
+
+        assert_eq!(
+            Head::branch_used_by_bisect_anywhere_result_with_store(&state_store, "my7")
+                .await
+                .expect("anywhere"),
+            Some("my7".to_string())
+        );
+        assert_eq!(
+            Head::branch_used_by_bisect_anywhere_result_with_store(&state_store, "other")
+                .await
+                .expect("other"),
+            None
+        );
+        let main_scope = WorktreeScope::Main;
+        let wt_scope = WorktreeScope::Linked("my7".to_string());
+        assert_eq!(
+            Head::branch_used_by_bisect_elsewhere_for_scope_result_with_store(
+                &state_store,
+                "my7",
+                &main_scope
+            )
+            .await
+            .expect("elsewhere from main"),
+            Some("my7".to_string())
+        );
+        assert_eq!(
+            Head::branch_used_by_bisect_elsewhere_for_scope_result_with_store(
+                &state_store,
+                "my7",
+                &wt_scope
+            )
+            .await
+            .expect("elsewhere from wt"),
+            None
+        );
+        assert!(
+            Head::branch_used_by_bisect_in_scope_result_with_store(&state_store, "my7", &wt_scope)
+                .await
+                .expect("in scope wt")
         );
     }
 }

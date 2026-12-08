@@ -1157,6 +1157,13 @@ async fn resolve_decorate_colors(enabled: bool) -> CliResult<DecorateColors> {
 }
 
 /// Every `log.excludeDecoration` value, in configuration order.
+///
+/// Valueless entries (`is_valueless() == true`, e.g. `-c log.excludeDecoration`
+/// or bare `[log] excludeDecoration`) emit Git's exact missing-value diagnostic
+/// (`error: missing value for 'log.excludeDecoration'`) on stderr and are
+/// skipped so `log` exits 0 with decorations preserved (`t/t4202-log.sh#63` /
+/// TC-1716). Explicit empty-string entries (`log.excludeDecoration=`) are NOT
+/// valueless and stay in the returned list as Git's empty-string exclusion rule.
 async fn resolve_exclude_decoration_config() -> CliResult<Vec<String>> {
     let entries = ConfigKv::get_var_all_case_insensitive("log.", "excludeDecoration")
         .await
@@ -1166,7 +1173,15 @@ async fn resolve_exclude_decoration_config() -> CliResult<Vec<String>> {
             ))
             .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
-    Ok(entries.into_iter().map(|entry| entry.value).collect())
+    let mut excludes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.is_valueless() {
+            eprintln!("error: missing value for 'log.excludeDecoration'");
+            continue;
+        }
+        excludes.push(entry.value);
+    }
+    Ok(excludes)
 }
 
 fn decorate_ref_allowed(
@@ -1643,13 +1658,19 @@ async fn determine_decorate_option(args: &LogArgs) -> Result<DecorateOptions, St
 
     // An invalid `log.decorate` value means "no decoration" in Git (the parsed
     // style is 0); it must not error, and must not fall back to `auto`.
-    if let Some(config_deco) = ConfigKv::get("log.decorate")
+    // A valueless `log.decorate` key (`-c log.decorate` or bare `[log] decorate`)
+    // maps directly to `short`, matching Git's `parse_decorate_color_config`
+    // (`t/t4202-log.sh#62` / TC-1715).
+    if let Some(entry) = ConfigKv::get_var_case_insensitive("log.", "decorate")
         .await
         .ok()
         .flatten()
-        .map(|e| e.value)
-        .map(|s| str_to_decorate_option(&s).unwrap_or(DecorateOptions::No))
     {
+        let config_deco = if entry.is_valueless() {
+            DecorateOptions::Short
+        } else {
+            str_to_decorate_option(&entry.value).unwrap_or(DecorateOptions::No)
+        };
         Ok(config_deco)
     } else {
         str_to_decorate_option("auto")
@@ -1710,7 +1731,7 @@ pub async fn get_reachable_commits(
             continue;
         }
 
-        let commit = load_object::<Commit>(&commit_id).map_err(log_missing_history_error)?;
+        let commit = load_commit_checked(&commit_id)?;
 
         // If depth is limited and the current depth exceeds the limit, skip further processing
         if let Some(max_depth) = depth
@@ -1926,7 +1947,7 @@ async fn reachable_commit_ids(tip: ObjectHash) -> CliResult<HashSet<ObjectHash>>
         if !reachable.insert(commit_id) {
             continue;
         }
-        let commit = load_object::<Commit>(&commit_id).map_err(log_missing_history_error)?;
+        let commit = load_commit_checked(&commit_id)?;
         for parent in history_parents(&shallow, &commit) {
             queue.push_back(*parent);
         }
@@ -2487,11 +2508,34 @@ pub(crate) fn reset_debug_log_commits_loaded() {
     LOG_COMMITS_LOADED.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
+fn load_commit_checked(commit_id: &ObjectHash) -> Result<Commit, CliError> {
+    match load_object::<Commit>(commit_id) {
+        Ok(commit) => Ok(commit),
+        Err(err) => {
+            const MAX_TAG_PROBE_BYTES: u64 = 64 * 1024 * 1024;
+            if let Ok(storage) = util::objects_storage() {
+                let resolved = libra_core::internal::replace::resolve(*commit_id);
+                if let Ok(actual) =
+                    storage.get_object_type_streaming(&resolved, MAX_TAG_PROBE_BYTES)
+                    && actual != git_internal::internal::object::types::ObjectType::Commit
+                {
+                    return Err(CliError::fatal(format!(
+                        "object {commit_id} is a {actual}, not a commit"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                    .with_exit_code(128));
+                }
+            }
+            Err(log_missing_history_error(err))
+        }
+    }
+}
+
 /// Load one commit for a history walk and count it under debug assertions.
 ///
 /// `get_reachable_commits` stays uncounted: it is a set helper for other commands.
 fn load_history_commit(commit_id: &ObjectHash) -> Result<Commit, CliError> {
-    let mut commit = load_object::<Commit>(commit_id).map_err(log_missing_history_error)?;
+    let mut commit = load_commit_checked(commit_id)?;
     // `refs/replace/<oid>` substitutes the object *content*; Git still prints the
     // original oid and decorates it with `replaced`.
     if commit.id != *commit_id {
@@ -8615,6 +8659,11 @@ pub(crate) async fn generate_diff_with_options(
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_default();
             item.data = diff::rewrite_unified_diff_histogram(&item.data, &old_text, &new_text);
+        }
+        // DFP-01 AC2: canonicalize empty-old-side hunk headers (`@@ -1,0 +1,1 @@` -> `@@ -0,0 +1 @@`)
+        // before attaching function context so `log -p`/`show`/`format-patch` agree on root commits.
+        if item.data.contains("\n@@ ") {
+            item.data = diff::canonicalize_hunk_headers(&item.data);
         }
         // DFP-28 / DIFF-11 (#913): attach hunk-header function context for
         // `format-patch`, `show`, and `log -p`, honoring `.gitattributes`

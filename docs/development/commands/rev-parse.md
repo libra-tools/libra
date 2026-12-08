@@ -94,3 +94,7 @@ Triple-dot specs resolve to the symmetric-difference tuple: right tip, left tip,
 ## Wave AF（2026-12-07，`CFP-13` / `#750`）
 
 - `--show-ref-storage-format` 优先读取 `extensions.refstorage`（`files`/`reftable`），否则回落至当前后端（`sqlite`/`redb`）。
+
+## Wave AG（2026-12-08，`CFP-19` / `#876`）
+
+- 解析未配置远端的 `refs/remotes/*` 与任意 `refs/*` 自定义命名空间时，在 SQLite 与 Redb 双后端回退查询 `generic_reference`。

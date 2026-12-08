@@ -249,9 +249,10 @@ pub struct GrepArgs {
     #[clap(long)]
     column: bool,
 
-    /// Recurse into submodules. Accepted for Git parity; silently skips
-    /// unpopulated gitlinks and refuses populated submodules in scope until
-    /// submodule search lands. Paired with `--no-recurse-submodules`; last wins.
+    /// Recursively search in each populated submodule (both `.libra` and `.git`
+    /// repositories) in scope across worktree, `--cached`, and tree/revision
+    /// modes. Unpopulated gitlinks are silently skipped. Paired with
+    /// `--no-recurse-submodules`; last wins.
     #[clap(
         long = "recurse-submodules",
         overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
@@ -778,6 +779,12 @@ struct SearchFile {
     apply_cwd_display: bool,
     /// Blob hash for tree/index searches (None for working tree / `--no-index`).
     blob_hash: Option<git_internal::hash::ObjectHash>,
+    /// Index blob fallback for `SKIP_WORKTREE` worktree entries when the file
+    /// is absent from disk.
+    fallback_blob_hash: Option<git_internal::hash::ObjectHash>,
+    /// Optional explicit objects directory for reading submodule blobs via
+    /// read-only `LocalStorage` (None uses the current superproject store).
+    objects_dir: Option<PathBuf>,
     /// Absolute path to read content from, used by `--no-index` (which may run
     /// outside a repository, where the working-dir resolution would panic). When
     /// `None`, the on-disk read resolves `path` against the repository working dir.
@@ -2526,7 +2533,7 @@ async fn get_search_files(
         )
     } else if !revs.is_empty() {
         (
-            get_revision_files(revs, pathspec, args.recurse_submodules)?,
+            get_revision_files(revs, pathspec, args.recurse_submodules).await?,
             None,
             0,
         )
@@ -3070,6 +3077,8 @@ fn get_no_index_files(
                 revision: None,
                 apply_cwd_display: false,
                 blob_hash: None,
+                fallback_blob_hash: None,
+                objects_dir: None,
                 read_override: Some(absolute.clone()),
                 beneath_root: Some(base_dir_norm.clone()),
                 beneath_rel: Some(rel_to_base),
@@ -3214,7 +3223,7 @@ fn get_no_index_files(
     Ok(files)
 }
 
-fn get_revision_files(
+async fn get_revision_files(
     revs: &[ResolvedGrepRev],
     pathspec: &[String],
     recurse_submodules: bool,
@@ -3235,6 +3244,8 @@ fn get_revision_files(
                     revision: Some(rev.raw_name.clone()),
                     apply_cwd_display: false,
                     blob_hash: Some(*blob_id),
+                    fallback_blob_hash: None,
+                    objects_dir: None,
                     read_override: None,
                     beneath_root: None,
                     beneath_rel: None,
@@ -3254,10 +3265,10 @@ fn get_revision_files(
                     .map_err(|e| {
                         grep_corrupt_error(format!("failed to expand tree '{}': {}", tree_id, e))
                     })?;
-                let gitlinks: Vec<PathBuf> = all_items
+                let gitlinks: Vec<(PathBuf, git_internal::hash::ObjectHash)> = all_items
                     .iter()
                     .filter(|(_, _, mode)| *mode == TreeItemMode::Commit)
-                    .map(|(path, _, _)| path.clone())
+                    .map(|(path, oid, _)| (path.clone(), *oid))
                     .collect();
                 all_items.retain(|(_, _, mode)| *mode != TreeItemMode::Commit);
                 all_items.sort_by(|a, b| a.0.cmp(&b.0));
@@ -3271,7 +3282,11 @@ fn get_revision_files(
                         work,
                     )
                 } else if pathspec.is_empty() {
-                    (None, PathBuf::new(), PathBuf::new())
+                    (
+                        None,
+                        PathBuf::new(),
+                        util::try_working_dir().unwrap_or_default(),
+                    )
                 } else {
                     (
                         Some(
@@ -3279,26 +3294,11 @@ fn get_revision_files(
                                 .map_err(pathspec_error_to_cli)?,
                         ),
                         PathBuf::new(),
-                        PathBuf::new(),
+                        util::try_working_dir().unwrap_or_default(),
                     )
                 };
 
-                if recurse_submodules && !gitlinks.is_empty() {
-                    let effective_set = match &pathspecs {
-                        Some(set) => set.clone(),
-                        None => PathspecSet::from_workdir(&[], Path::new(""), Path::new(""))
-                            .map_err(pathspec_error_to_cli)?,
-                    };
-                    check_populated_gitlinks(
-                        true,
-                        &gitlinks,
-                        &effective_set,
-                        pathspec,
-                        &cur_dir,
-                        &working_dir,
-                    )?;
-                }
-
+                let mut rev_files = Vec::new();
                 for (item_path, blob_hash, _) in all_items {
                     if let Some(ref set) = pathspecs
                         && !set.is_empty()
@@ -3306,11 +3306,13 @@ fn get_revision_files(
                     {
                         continue;
                     }
-                    files.push(SearchFile {
+                    rev_files.push(SearchFile {
                         path: item_path,
                         revision: Some(rev.raw_name.clone()),
                         apply_cwd_display: *apply_cwd_scope,
                         blob_hash: Some(blob_hash),
+                        fallback_blob_hash: None,
+                        objects_dir: None,
                         read_override: None,
                         beneath_root: None,
                         beneath_rel: None,
@@ -3318,6 +3320,30 @@ fn get_revision_files(
                         attr_path: None,
                     });
                 }
+
+                if recurse_submodules && !gitlinks.is_empty() && !working_dir.as_os_str().is_empty()
+                {
+                    let effective_set = match &pathspecs {
+                        Some(set) => set.clone(),
+                        None => PathspecSet::from_workdir(&[], Path::new(""), Path::new(""))
+                            .map_err(pathspec_error_to_cli)?,
+                    };
+                    let sub_files = collect_submodule_tree_files(
+                        &gitlinks,
+                        &effective_set,
+                        pathspec,
+                        &cur_dir,
+                        &working_dir,
+                        Some(rev.raw_name.clone()),
+                        *apply_cwd_scope,
+                        *attr_mode,
+                    )
+                    .await?;
+                    rev_files.extend(sub_files);
+                    rev_files.sort_by(|a, b| a.path.cmp(&b.path));
+                }
+
+                files.extend(rev_files);
             }
         }
     }
@@ -3369,6 +3395,8 @@ fn get_working_tree_files_with_untracked(
                 revision: None,
                 apply_cwd_display: true,
                 blob_hash: None,
+                fallback_blob_hash: None,
+                objects_dir: None,
                 read_override: None,
                 attr_mode: GrepAttrMode::WorktreeOrIndex,
                 attr_path: None,
@@ -3405,16 +3433,16 @@ async fn get_tree_files(
     })?;
 
     // Expand tree entries without emitting gitlink warnings; separate out
-    // gitlinks (`160000`) for silent skipping / `--recurse-submodules` checks.
+    // gitlinks (`160000`) for silent skipping / `--recurse-submodules` search.
     let mut all_items =
         crate::utils::object_ext::try_get_plain_items_with_mode(&tree).map_err(|e| {
             CliError::fatal(format!("failed to expand tree '{}': {}", commit.tree_id, e))
                 .with_stable_code(StableErrorCode::RepoCorrupt)
         })?;
-    let gitlinks: Vec<PathBuf> = all_items
+    let gitlinks: Vec<(PathBuf, git_internal::hash::ObjectHash)> = all_items
         .iter()
         .filter(|(_, _, mode)| *mode == TreeItemMode::Commit)
-        .map(|(path, _, _)| path.clone())
+        .map(|(path, oid, _)| (path.clone(), *oid))
         .collect();
     all_items.retain(|(_, _, mode)| *mode != TreeItemMode::Commit);
     all_items.sort_by(|a, b| a.0.cmp(&b.0));
@@ -3422,16 +3450,8 @@ async fn get_tree_files(
     let cur_dir = util::cur_dir();
     let working_dir = util::working_dir();
     let pathspecs = scoped_repo_pathspecs(pathspec, &cur_dir, &working_dir)?;
-    check_populated_gitlinks(
-        recurse_submodules,
-        &gitlinks,
-        &pathspecs,
-        pathspec,
-        &cur_dir,
-        &working_dir,
-    )?;
 
-    let files: Vec<SearchFile> = if pathspecs.is_empty() {
+    let mut files: Vec<SearchFile> = if pathspecs.is_empty() {
         all_items
             .into_iter()
             .map(|(path, blob_hash, _)| SearchFile {
@@ -3439,6 +3459,8 @@ async fn get_tree_files(
                 revision: None,
                 apply_cwd_display: true,
                 blob_hash: Some(blob_hash),
+                fallback_blob_hash: None,
+                objects_dir: None,
                 read_override: None,
                 beneath_root: None,
                 beneath_rel: None,
@@ -3455,6 +3477,8 @@ async fn get_tree_files(
                 revision: None,
                 apply_cwd_display: true,
                 blob_hash: Some(blob_hash),
+                fallback_blob_hash: None,
+                objects_dir: None,
                 read_override: None,
                 beneath_root: None,
                 beneath_rel: None,
@@ -3463,6 +3487,22 @@ async fn get_tree_files(
             })
             .collect()
     };
+
+    if recurse_submodules && !gitlinks.is_empty() {
+        let sub_files = collect_submodule_tree_files(
+            &gitlinks,
+            &pathspecs,
+            pathspec,
+            &cur_dir,
+            &working_dir,
+            None,
+            true,
+            GrepAttrMode::WorktreeOnly,
+        )
+        .await?;
+        files.extend(sub_files);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
 
     Ok(files)
 }
@@ -3476,15 +3516,19 @@ fn get_index_files(
     let cur_dir = util::cur_dir();
     let working_dir = util::working_dir();
     let pathspecs = scoped_repo_pathspecs(pathspec, &cur_dir, &working_dir)?;
-    let (files, gitlinks) = tracked_files_from_index(&index, &pathspecs, true);
-    check_populated_gitlinks(
-        recurse_submodules,
-        &gitlinks,
-        &pathspecs,
-        pathspec,
-        &cur_dir,
-        &working_dir,
-    )?;
+    let (mut files, gitlinks) = tracked_files_from_index(&index, &pathspecs, true);
+    if recurse_submodules && !gitlinks.is_empty() {
+        let sub_files = collect_submodule_index_files(
+            &gitlinks,
+            &pathspecs,
+            pathspec,
+            &cur_dir,
+            &working_dir,
+            true,
+        )?;
+        files.extend(sub_files);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     Ok((files, index))
 }
 
@@ -3497,15 +3541,19 @@ fn get_working_tree_files(
     let cur_dir = util::cur_dir();
     let working_dir = util::working_dir();
     let pathspecs = scoped_repo_pathspecs(pathspec, &cur_dir, &working_dir)?;
-    let (files, gitlinks) = tracked_files_from_index(&index, &pathspecs, false);
-    check_populated_gitlinks(
-        recurse_submodules,
-        &gitlinks,
-        &pathspecs,
-        pathspec,
-        &cur_dir,
-        &working_dir,
-    )?;
+    let (mut files, gitlinks) = tracked_files_from_index(&index, &pathspecs, false);
+    if recurse_submodules && !gitlinks.is_empty() {
+        let sub_files = collect_submodule_index_files(
+            &gitlinks,
+            &pathspecs,
+            pathspec,
+            &cur_dir,
+            &working_dir,
+            false,
+        )?;
+        files.extend(sub_files);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     Ok((files, index))
 }
 
@@ -3518,6 +3566,12 @@ fn load_index() -> CliResult<Index> {
 
 const GITLINK_MODE_MASK: u32 = 0o170000;
 const GITLINK_MODE_VALUE: u32 = 0o160000;
+/// Maximum nested submodule recursion depth (`GAW-01` cycle/depth guard).
+const MAX_SUBMODULE_DEPTH: usize = 16;
+/// Maximum byte length of a `.libra` / `.git` gitdir pointer file (4 KiB).
+const MAX_SUBMODULE_GITDIR_FILE_BYTES: usize = 4096;
+/// Maximum directory depth when expanding a submodule commit tree.
+const MAX_SUBMODULE_TREE_DEPTH: usize = 256;
 
 fn is_gitlink_mode(mode: u32) -> bool {
     (mode & GITLINK_MODE_MASK) == GITLINK_MODE_VALUE
@@ -3648,44 +3702,809 @@ fn gitlink_in_scope(
     Ok(positive_matches)
 }
 
-fn check_populated_gitlinks(
-    recurse_submodules: bool,
-    gitlinks: &[PathBuf],
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SubmoduleDirIdentity {
+    #[cfg(unix)]
+    Unix(u64, u64),
+    Path(PathBuf),
+}
+
+struct SubmoduleHandle {
+    workdir: PathBuf,
+    objects_dir: PathBuf,
+    index_path: PathBuf,
+    identity: SubmoduleDirIdentity,
+}
+
+fn dir_identity_from_fd(dir_fd: &fs::File, fallback_path: &Path) -> SubmoduleDirIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = dir_fd.metadata() {
+            return SubmoduleDirIdentity::Unix(meta.dev(), meta.ino());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir_fd;
+    SubmoduleDirIdentity::Path(
+        fs::canonicalize(fallback_path).unwrap_or_else(|_| fallback_path.to_path_buf()),
+    )
+}
+
+fn dir_identity_for_root(root_path: &Path) -> SubmoduleDirIdentity {
+    if let Ok(root_fd) = beneath::open_root(root_path) {
+        return dir_identity_from_fd(&root_fd, root_path);
+    }
+    SubmoduleDirIdentity::Path(
+        fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf()),
+    )
+}
+
+fn parse_submodule_pointer_dir(sub_workdir: &Path, raw: &[u8]) -> Option<PathBuf> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let first_line = text.lines().next()?.trim();
+    let target = first_line
+        .strip_prefix("gitdir:")
+        .or_else(|| first_line.strip_prefix("libradir:"))?
+        .trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target_path = Path::new(target);
+    let resolved = if target_path.is_absolute() {
+        lexical_normalize(target_path)
+    } else {
+        lexical_normalize(&sub_workdir.join(target_path))
+    };
+    let meta = fs::symlink_metadata(&resolved).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Validate `gitlink_rel` beneath `parent_workdir` (no-follow symlink safety,
+/// depth cap, cycle check) and open its populated `.libra` or `.git` storage.
+/// Returns `Ok(None)` for unpopulated gitlinks, and `Err(...)` fail-closed on
+/// symlink traversal, invalid paths, cycles, or depth exhaustion.
+fn open_populated_submodule(
+    parent_workdir: &Path,
+    gitlink_rel: &Path,
+    display_path: &str,
+    depth: usize,
+    ancestors: &[SubmoduleDirIdentity],
+) -> CliResult<Option<SubmoduleHandle>> {
+    if depth >= MAX_SUBMODULE_DEPTH {
+        return Err(CliError::fatal(format!(
+            "submodule recursion depth exceeded limit ({MAX_SUBMODULE_DEPTH}) at '{display_path}'"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+
+    let rel_norm = normalize_repo_rel_path(gitlink_rel);
+    crate::internal::gitmodules::validate_submodule_path(&rel_norm).map_err(|err| {
+        CliError::fatal(format!("invalid submodule path '{display_path}': {err}"))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+    })?;
+
+    let parent_fd = match beneath::open_root(parent_workdir) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to open parent worktree for submodule '{display_path}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+
+    let stat = match beneath::lstat_beneath(&parent_fd, gitlink_rel) {
+        Ok(stat) => stat,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) if beneath::is_beneath_reparse_or_escape_error(&err) => {
+            return Err(CliError::fatal(format!(
+                "submodule path '{display_path}' traverses a symbolic link"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CliError::fatal(format!(
+                "submodule path '{display_path}' traverses a symbolic link"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to inspect submodule '{display_path}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+
+    if stat.is_symlink {
+        return Err(CliError::fatal(format!(
+            "submodule path '{display_path}' is a symbolic link"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidTarget));
+    }
+    if !stat.is_dir {
+        return Ok(None);
+    }
+
+    let sub_dir_fd = match beneath::open_beneath(&parent_fd, gitlink_rel) {
+        Ok(fd) => fd,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) if beneath::is_beneath_reparse_or_escape_error(&err) => {
+            return Err(CliError::fatal(format!(
+                "submodule path '{display_path}' traverses a symbolic link"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CliError::fatal(format!(
+                "submodule path '{display_path}' traverses a symbolic link"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to open submodule directory '{display_path}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+
+    let sub_workdir = parent_workdir.join(gitlink_rel);
+    let identity = dir_identity_from_fd(&sub_dir_fd, &sub_workdir);
+    if ancestors.contains(&identity) {
+        return Err(CliError::fatal(format!(
+            "submodule recursion cycle detected at '{display_path}'"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidTarget));
+    }
+
+    // Probe `.libra` (SQLite/Redb) first, then `.git` (standard Git submodule),
+    // supporting both embedded directories and absorbed `gitdir:`/`libradir:`
+    // pointer files without following symlinks on the marker itself.
+    let mut storage_dir: Option<PathBuf> = None;
+    for marker in [util::ROOT_DIR, util::GIT_DIR] {
+        let marker_stat = match beneath::lstat_beneath(&sub_dir_fd, Path::new(marker)) {
+            Ok(stat) => stat,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(err) if beneath::is_beneath_reparse_or_escape_error(&err) => {
+                return Err(CliError::fatal(format!(
+                    "submodule metadata '{display_path}/{marker}' traverses a symbolic link"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidTarget));
+            }
+            #[cfg(unix)]
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(CliError::fatal(format!(
+                    "submodule metadata '{display_path}/{marker}' traverses a symbolic link"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidTarget));
+            }
+            Err(_) => continue,
+        };
+        if marker_stat.is_symlink {
+            return Err(CliError::fatal(format!(
+                "submodule metadata '{display_path}/{marker}' is a symbolic link"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        let candidate = if marker_stat.is_dir {
+            Some(sub_workdir.join(marker))
+        } else if marker_stat.is_file {
+            beneath::read_file_beneath_bounded(
+                &sub_dir_fd,
+                Path::new(marker),
+                MAX_SUBMODULE_GITDIR_FILE_BYTES,
+            )
+            .ok()
+            .and_then(|bytes| parse_submodule_pointer_dir(&sub_workdir, &bytes))
+        } else {
+            None
+        };
+        if let Some(dir) = candidate
+            && dir.join("objects").is_dir()
+        {
+            storage_dir = Some(dir);
+            break;
+        }
+    }
+
+    let Some(storage_dir) = storage_dir else {
+        return Ok(None);
+    };
+    Ok(Some(SubmoduleHandle {
+        workdir: sub_workdir,
+        objects_dir: storage_dir.join("objects"),
+        index_path: storage_dir.join("index"),
+        identity,
+    }))
+}
+
+/// Lightweight stage-0 submodule index entry parsed without invoking
+/// `git-internal`'s `Index::load` extension logger (which prints extension
+/// signatures like `"TREE"` to stdout on real `.git` indexes).
+struct SubmoduleIndexEntry {
+    name: String,
+    mode: u32,
+    hash: git_internal::hash::ObjectHash,
+    assume_valid: bool,
+    intent_to_add: bool,
+    skip_worktree: bool,
+}
+
+const MAX_SUBMODULE_INDEX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Parse stage-0 entries from a `.libra/index` or `.git/index` (v2/v3/v4) file
+/// silently with a bounded, no-follow read. Returns an empty vector when the
+/// index file does not exist.
+fn read_submodule_index_entries(
+    index_path: &Path,
+    display_prefix: &str,
+) -> CliResult<Vec<SubmoduleIndexEntry>> {
+    let Some(storage_dir) = index_path.parent() else {
+        return Ok(Vec::new());
+    };
+    let Some(file_name) = index_path.file_name() else {
+        return Ok(Vec::new());
+    };
+    let root = match crate::utils::beneath::open_root(storage_dir) {
+        Ok(root) => root,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to open storage directory for submodule '{display_prefix}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+    let data = match crate::utils::beneath::read_file_beneath_bounded(
+        &root,
+        Path::new(file_name),
+        MAX_SUBMODULE_INDEX_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to read index for submodule '{display_prefix}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    if data.len() < 12 || &data[0..4] != b"DIRC" {
+        return Err(CliError::fatal(format!(
+            "invalid index header for submodule '{display_prefix}'"
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt));
+    }
+    let version = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if !(2..=4).contains(&version) {
+        return Err(CliError::fatal(format!(
+            "unsupported index version {version} for submodule '{display_prefix}'"
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt));
+    }
+    let num_entries = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    let hash_kind = git_internal::hash::get_hash_kind();
+    let hash_len = hash_kind.size();
+
+    let mut pos = 12usize;
+    let mut entries = Vec::with_capacity(num_entries.min(4096));
+    let mut prev_name: Vec<u8> = Vec::new();
+
+    for _ in 0..num_entries {
+        let entry_start = pos;
+        let fixed_end = entry_start.checked_add(40 + hash_len + 2).ok_or_else(|| {
+            CliError::fatal(format!("truncated index for submodule '{display_prefix}'"))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        if fixed_end > data.len() {
+            return Err(CliError::fatal(format!(
+                "truncated index entry for submodule '{display_prefix}'"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        }
+
+        let mode = u32::from_be_bytes([
+            data[entry_start + 24],
+            data[entry_start + 25],
+            data[entry_start + 26],
+            data[entry_start + 27],
+        ]);
+        let oid_slice = &data[entry_start + 40..entry_start + 40 + hash_len];
+        let hash = git_internal::hash::ObjectHash::from_bytes_for_kind(hash_kind, oid_slice)
+            .map_err(|err| {
+                CliError::fatal(format!(
+                    "invalid object id in index for submodule '{display_prefix}': {err}"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+        let flags_off = entry_start + 40 + hash_len;
+        let flags = u16::from_be_bytes([data[flags_off], data[flags_off + 1]]);
+        let assume_valid = (flags & 0x8000) != 0;
+        let extended = (flags & 0x4000) != 0;
+        let stage = ((flags >> 12) & 0x3) as u8;
+        let name_len = (flags & 0x0fff) as usize;
+        pos = fixed_end;
+
+        let (intent_to_add, skip_worktree) = if version >= 3 && extended {
+            if pos + 2 > data.len() {
+                return Err(CliError::fatal(format!(
+                    "truncated extended flags in index for submodule '{display_prefix}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+            let ext = u16::from_be_bytes([data[pos], data[pos + 1]]);
+            pos += 2;
+            ((ext & 0x2000) != 0, (ext & 0x4000) != 0)
+        } else {
+            (false, false)
+        };
+
+        let name_bytes: Vec<u8> = if version == 4 {
+            // Git index v4 path prefix compression: varint strip_len + NUL-terminated suffix.
+            if pos >= data.len() {
+                return Err(CliError::fatal(format!(
+                    "truncated v4 path in index for submodule '{display_prefix}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+            let mut b = data[pos];
+            pos += 1;
+            let mut strip_len = (b & 0x7f) as usize;
+            while (b & 0x80) != 0 {
+                if pos >= data.len() {
+                    return Err(CliError::fatal(format!(
+                        "truncated v4 varint in index for submodule '{display_prefix}'"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt));
+                }
+                b = data[pos];
+                pos += 1;
+                strip_len = strip_len
+                    .checked_add(1)
+                    .and_then(|v| v.checked_shl(7))
+                    .map(|v| v | ((b & 0x7f) as usize))
+                    .ok_or_else(|| {
+                        CliError::fatal(format!(
+                            "corrupt v4 varint in index for submodule '{display_prefix}'"
+                        ))
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?;
+            }
+            let nul_rel = data[pos..].iter().position(|&ch| ch == 0).ok_or_else(|| {
+                CliError::fatal(format!(
+                    "unterminated v4 path in index for submodule '{display_prefix}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            let suffix = &data[pos..pos + nul_rel];
+            pos += nul_rel + 1;
+            if strip_len > prev_name.len() {
+                return Err(CliError::fatal(format!(
+                    "invalid v4 prefix strip length in index for submodule '{display_prefix}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+            let keep = prev_name.len() - strip_len;
+            let mut full = Vec::with_capacity(keep + suffix.len());
+            full.extend_from_slice(&prev_name[..keep]);
+            full.extend_from_slice(suffix);
+            prev_name = full.clone();
+            full
+        } else {
+            let name_end = if name_len < 0x0fff {
+                let end = pos.checked_add(name_len).ok_or_else(|| {
+                    CliError::fatal(format!(
+                        "truncated entry name in index for submodule '{display_prefix}'"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                if end > data.len() {
+                    return Err(CliError::fatal(format!(
+                        "truncated entry name in index for submodule '{display_prefix}'"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt));
+                }
+                end
+            } else {
+                let nul_rel = data[pos..].iter().position(|&ch| ch == 0).ok_or_else(|| {
+                    CliError::fatal(format!(
+                        "unterminated entry name in index for submodule '{display_prefix}'"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                pos + nul_rel
+            };
+            let raw = data[pos..name_end].to_vec();
+            let entry_len_without_nul = name_end - entry_start;
+            let pad = 8 - (entry_len_without_nul % 8);
+            pos = name_end.checked_add(pad).ok_or_else(|| {
+                CliError::fatal(format!(
+                    "truncated padding in index for submodule '{display_prefix}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            if pos > data.len() {
+                return Err(CliError::fatal(format!(
+                    "truncated padding in index for submodule '{display_prefix}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+            raw
+        };
+
+        if stage == 0 {
+            let name = String::from_utf8(name_bytes).map_err(|err| {
+                CliError::fatal(format!(
+                    "non-utf8 entry path in index for submodule '{display_prefix}': {err}"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            entries.push(SubmoduleIndexEntry {
+                name,
+                mode,
+                hash,
+                assume_valid,
+                intent_to_add,
+                skip_worktree,
+            });
+        }
+    }
+
+    Ok(entries)
+}
+
+/// Recursively collect tracked/cached `SearchFile` entries from populated
+/// submodules (supporting nested submodules, `.libra` SQLite/Redb and `.git`
+/// stores, `CE_VALID`, and `SKIP_WORKTREE`).
+fn collect_submodule_index_files(
+    root_gitlinks: &[(PathBuf, git_internal::hash::ObjectHash)],
     pathspecs: &PathspecSet,
     raw_pathspecs: &[String],
     cur_dir: &Path,
-    working_dir: &Path,
-) -> CliResult<()> {
-    if !recurse_submodules || gitlinks.is_empty() {
-        return Ok(());
+    super_workdir: &Path,
+    include_blob_hash: bool,
+) -> CliResult<Vec<SearchFile>> {
+    struct IndexSubmoduleTask {
+        parent_workdir: PathBuf,
+        gitlink_rel: PathBuf,
+        full_prefix: PathBuf,
+        depth: usize,
+        ancestors: Vec<SubmoduleDirIdentity>,
     }
-    let mut sorted = gitlinks.to_vec();
-    sorted.sort();
-    sorted.dedup();
-    for gitlink in sorted {
-        if !gitlink_in_scope(&gitlink, pathspecs, raw_pathspecs, cur_dir, working_dir)? {
+
+    let root_identity = dir_identity_for_root(super_workdir);
+    let mut sorted = root_gitlinks.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted.dedup_by(|a, b| a.0 == b.0);
+
+    let mut stack: Vec<IndexSubmoduleTask> = sorted
+        .into_iter()
+        .rev()
+        .map(|(rel, _)| IndexSubmoduleTask {
+            parent_workdir: super_workdir.to_path_buf(),
+            full_prefix: rel.clone(),
+            gitlink_rel: rel,
+            depth: 0,
+            ancestors: vec![root_identity.clone()],
+        })
+        .collect();
+
+    let mut files = Vec::new();
+    while let Some(task) = stack.pop() {
+        if !gitlink_in_scope(
+            &task.full_prefix,
+            pathspecs,
+            raw_pathspecs,
+            cur_dir,
+            super_workdir,
+        )? {
             continue;
         }
-        let abs = util::workdir_to_absolute(&gitlink);
-        if abs.join(".git").exists() || abs.join(".libra").exists() {
-            let display = normalize_repo_rel_path(&gitlink);
-            return Err(CliError::failure(format!(
-                "--recurse-submodules cannot search populated submodule '{display}'"
-            ))
-            .with_stable_code(StableErrorCode::Unsupported)
-            .with_hint(
-                "Libra does not search submodules yet; run libra grep inside the submodule",
-            ));
+        let display_prefix = normalize_repo_rel_path(&task.full_prefix);
+        let Some(handle) = open_populated_submodule(
+            &task.parent_workdir,
+            &task.gitlink_rel,
+            &display_prefix,
+            task.depth,
+            &task.ancestors,
+        )?
+        else {
+            continue;
+        };
+
+        let sub_entries = read_submodule_index_entries(&handle.index_path, &display_prefix)?;
+
+        let mut nested_gitlinks: Vec<PathBuf> = Vec::new();
+        for entry in sub_entries {
+            let read_from_index = include_blob_hash || entry.assume_valid;
+            if entry.intent_to_add && (read_from_index || entry.skip_worktree) {
+                continue;
+            }
+            if is_gitlink_mode(entry.mode) {
+                nested_gitlinks.push(PathBuf::from(&entry.name));
+                continue;
+            }
+            let full_path = task.full_prefix.join(&entry.name);
+            if !pathspecs.is_empty() && !pathspecs.matches_path(&full_path) {
+                continue;
+            }
+            let entry_rel = PathBuf::from(&entry.name);
+            files.push(SearchFile {
+                beneath_root: (!read_from_index).then(|| handle.workdir.clone()),
+                beneath_rel: (!read_from_index).then_some(entry_rel),
+                path: full_path,
+                revision: None,
+                apply_cwd_display: true,
+                blob_hash: read_from_index.then_some(entry.hash),
+                fallback_blob_hash: (!read_from_index && entry.skip_worktree).then_some(entry.hash),
+                objects_dir: Some(handle.objects_dir.clone()),
+                read_override: None,
+                attr_mode: GrepAttrMode::WorktreeOrIndex,
+                attr_path: None,
+            });
+        }
+
+        if !nested_gitlinks.is_empty() {
+            nested_gitlinks.sort();
+            nested_gitlinks.dedup();
+            let mut next_ancestors = task.ancestors;
+            next_ancestors.push(handle.identity);
+            for nested_rel in nested_gitlinks.into_iter().rev() {
+                let next_prefix = task.full_prefix.join(&nested_rel);
+                stack.push(IndexSubmoduleTask {
+                    parent_workdir: handle.workdir.clone(),
+                    gitlink_rel: nested_rel,
+                    full_prefix: next_prefix,
+                    depth: task.depth + 1,
+                    ancestors: next_ancestors.clone(),
+                });
+            }
         }
     }
-    Ok(())
+
+    Ok(files)
+}
+
+/// Expand all blob entries and nested gitlink entries from `root_tree_id`
+/// inside a submodule's read-only `LocalStorage` without touching the parent
+/// repository store.
+async fn expand_submodule_tree(
+    storage: &crate::utils::storage::local::LocalStorage,
+    root_tree_id: &git_internal::hash::ObjectHash,
+    display_prefix: &str,
+) -> CliResult<(
+    Vec<(PathBuf, git_internal::hash::ObjectHash)>,
+    Vec<(PathBuf, git_internal::hash::ObjectHash)>,
+)> {
+    use git_internal::internal::object::{
+        ObjectTrait,
+        tree::{Tree, TreeItemMode},
+        types::ObjectType,
+    };
+
+    use crate::utils::storage::Storage;
+
+    let mut blobs = Vec::new();
+    let mut gitlinks = Vec::new();
+    let mut stack: Vec<(git_internal::hash::ObjectHash, PathBuf, usize)> =
+        vec![(*root_tree_id, PathBuf::new(), 0)];
+
+    while let Some((tree_id, dir_prefix, depth)) = stack.pop() {
+        if depth > MAX_SUBMODULE_TREE_DEPTH {
+            return Err(grep_corrupt_error(format!(
+                "tree depth exceeded limit ({MAX_SUBMODULE_TREE_DEPTH}) in submodule '{display_prefix}'"
+            )));
+        }
+        let (bytes, obj_type) = storage.get(&tree_id).await.map_err(|err| {
+            grep_corrupt_error(format!(
+                "unable to read tree '{tree_id}' in submodule '{display_prefix}': {err}"
+            ))
+        })?;
+        if obj_type != ObjectType::Tree {
+            return Err(grep_corrupt_error(format!(
+                "object '{tree_id}' in submodule '{display_prefix}' is not a tree"
+            )));
+        }
+        let tree = Tree::from_bytes(&bytes, tree_id).map_err(|err| {
+            grep_corrupt_error(format!(
+                "failed to parse tree '{tree_id}' in submodule '{display_prefix}': {err}"
+            ))
+        })?;
+        for item in tree.tree_items.into_iter().rev() {
+            let entry_path = if dir_prefix.as_os_str().is_empty() {
+                PathBuf::from(&item.name)
+            } else {
+                dir_prefix.join(&item.name)
+            };
+            match item.mode {
+                TreeItemMode::Tree => {
+                    stack.push((item.id, entry_path, depth + 1));
+                }
+                TreeItemMode::Commit => {
+                    gitlinks.push((entry_path, item.id));
+                }
+                TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link => {
+                    blobs.push((entry_path, item.id));
+                }
+            }
+        }
+    }
+
+    blobs.sort_by(|a, b| a.0.cmp(&b.0));
+    gitlinks.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((blobs, gitlinks))
+}
+
+/// Recursively collect `SearchFile` entries from populated submodules for a
+/// commit/tree revision search (`libra grep --recurse-submodules <pat> <rev>`
+/// or `--tree <rev>`).
+#[allow(clippy::too_many_arguments)]
+async fn collect_submodule_tree_files(
+    root_gitlinks: &[(PathBuf, git_internal::hash::ObjectHash)],
+    pathspecs: &PathspecSet,
+    raw_pathspecs: &[String],
+    cur_dir: &Path,
+    super_workdir: &Path,
+    revision: Option<String>,
+    apply_cwd_display: bool,
+    attr_mode: GrepAttrMode,
+) -> CliResult<Vec<SearchFile>> {
+    use git_internal::internal::object::{ObjectTrait, commit::Commit, types::ObjectType};
+
+    use crate::utils::storage::{Storage, local::LocalStorage};
+
+    struct TreeSubmoduleTask {
+        parent_workdir: PathBuf,
+        gitlink_rel: PathBuf,
+        full_prefix: PathBuf,
+        commit_oid: git_internal::hash::ObjectHash,
+        depth: usize,
+        ancestors: Vec<SubmoduleDirIdentity>,
+    }
+
+    let root_identity = dir_identity_for_root(super_workdir);
+    let mut sorted = root_gitlinks.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted.dedup_by(|a, b| a.0 == b.0);
+
+    let mut stack: Vec<TreeSubmoduleTask> = sorted
+        .into_iter()
+        .rev()
+        .map(|(rel, commit_oid)| TreeSubmoduleTask {
+            parent_workdir: super_workdir.to_path_buf(),
+            full_prefix: rel.clone(),
+            gitlink_rel: rel,
+            commit_oid,
+            depth: 0,
+            ancestors: vec![root_identity.clone()],
+        })
+        .collect();
+
+    let mut files = Vec::new();
+    while let Some(task) = stack.pop() {
+        if !gitlink_in_scope(
+            &task.full_prefix,
+            pathspecs,
+            raw_pathspecs,
+            cur_dir,
+            super_workdir,
+        )? {
+            continue;
+        }
+        let display_prefix = normalize_repo_rel_path(&task.full_prefix);
+        let Some(handle) = open_populated_submodule(
+            &task.parent_workdir,
+            &task.gitlink_rel,
+            &display_prefix,
+            task.depth,
+            &task.ancestors,
+        )?
+        else {
+            continue;
+        };
+
+        let storage = LocalStorage::open_no_create_with_alternates(handle.objects_dir.clone());
+        let (commit_bytes, obj_type) = storage.get(&task.commit_oid).await.map_err(|err| {
+            grep_corrupt_error(format!(
+                "unable to read commit '{}' in submodule '{}': {err}",
+                task.commit_oid, display_prefix
+            ))
+        })?;
+        if obj_type != ObjectType::Commit {
+            return Err(grep_corrupt_error(format!(
+                "gitlink '{}' in submodule '{}' does not point to a commit",
+                task.commit_oid, display_prefix
+            )));
+        }
+        let commit = Commit::from_bytes(&commit_bytes, task.commit_oid).map_err(|err| {
+            grep_corrupt_error(format!(
+                "failed to parse commit '{}' in submodule '{}': {err}",
+                task.commit_oid, display_prefix
+            ))
+        })?;
+
+        let (blobs, nested_gitlinks) =
+            expand_submodule_tree(&storage, &commit.tree_id, &display_prefix).await?;
+        for (entry_rel, blob_oid) in blobs {
+            let full_path = task.full_prefix.join(&entry_rel);
+            if !pathspecs.is_empty() && !pathspecs.matches_path(&full_path) {
+                continue;
+            }
+            files.push(SearchFile {
+                path: full_path,
+                revision: revision.clone(),
+                apply_cwd_display,
+                blob_hash: Some(blob_oid),
+                fallback_blob_hash: None,
+                objects_dir: Some(handle.objects_dir.clone()),
+                read_override: None,
+                beneath_root: None,
+                beneath_rel: None,
+                attr_mode,
+                attr_path: None,
+            });
+        }
+
+        if !nested_gitlinks.is_empty() {
+            let mut next_ancestors = task.ancestors;
+            next_ancestors.push(handle.identity);
+            for (nested_rel, nested_oid) in nested_gitlinks.into_iter().rev() {
+                let next_prefix = task.full_prefix.join(&nested_rel);
+                stack.push(TreeSubmoduleTask {
+                    parent_workdir: handle.workdir.clone(),
+                    gitlink_rel: nested_rel,
+                    full_prefix: next_prefix,
+                    commit_oid: nested_oid,
+                    depth: task.depth + 1,
+                    ancestors: next_ancestors.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(files)
 }
 
 fn tracked_files_from_index(
     index: &Index,
     pathspecs: &PathspecSet,
     include_blob_hash: bool,
-) -> (Vec<SearchFile>, Vec<PathBuf>) {
+) -> (
+    Vec<SearchFile>,
+    Vec<(PathBuf, git_internal::hash::ObjectHash)>,
+) {
     let mut files = Vec::new();
     let mut gitlinks = Vec::new();
     let workdir = util::working_dir();
@@ -3693,17 +4512,19 @@ fn tracked_files_from_index(
         // Git `builtin/grep.c:grep_cache`:
         // - Under `--cached`, skip `intent-to-add` entries (placeholder only)
         //   and read index blobs for all others (including entries carrying
-        //   both `CE_VALID` and `SKIP_WORKTREE`, TC-1590).
+        //   both `CE_VALID` and `SKIP_WORKTREE`, TC-1589 / TC-1590).
         // - Under worktree grep, entries carrying `CE_VALID` (`assume_valid`)
         //   are read from the index blob rather than the working tree
         //   (TC-1593); if `intent_to_add` is ALSO set on an `assume_valid`
         //   entry, skip it completely so `grep -L` excludes it (#918 / GAW-09).
+        // - Entries carrying `SKIP_WORKTREE` read from disk if present and
+        //   fall back to their index blob when absent from the working tree.
         let read_from_index = include_blob_hash || entry.flags.assume_valid;
-        if entry.flags.intent_to_add && read_from_index {
+        if entry.flags.intent_to_add && (read_from_index || entry.flags.skip_worktree) {
             continue;
         }
         if is_gitlink_mode(entry.mode) {
-            gitlinks.push(PathBuf::from(&entry.name));
+            gitlinks.push((PathBuf::from(&entry.name), entry.hash));
             continue;
         }
         if !pathspecs.matches_path(&entry.name) {
@@ -3717,6 +4538,9 @@ fn tracked_files_from_index(
             revision: None,
             apply_cwd_display: true,
             blob_hash: read_from_index.then_some(entry.hash),
+            fallback_blob_hash: (!read_from_index && entry.flags.skip_worktree)
+                .then_some(entry.hash),
+            objects_dir: None,
             read_override: None,
             attr_mode: GrepAttrMode::WorktreeOrIndex,
             attr_path: None,
@@ -3908,6 +4732,52 @@ fn read_attr_file_safe(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+async fn read_blob_content(
+    blob_hash: &git_internal::hash::ObjectHash,
+    objects_dir: Option<&Path>,
+) -> Result<Vec<u8>, GrepReadError> {
+    if let Some(sub_objects_dir) = objects_dir {
+        use git_internal::internal::object::types::ObjectType;
+
+        use crate::utils::storage::{Storage, local::LocalStorage};
+
+        if let Some(size) = read_loose_blob_size_in(sub_objects_dir, blob_hash)?
+            && size > MAX_FILE_SIZE
+        {
+            return Err(GrepReadError::Skippable(format!(
+                "file too large ({} bytes, max {} bytes)",
+                size, MAX_FILE_SIZE
+            )));
+        }
+        let storage = LocalStorage::open_no_create_with_alternates(sub_objects_dir.to_path_buf());
+        let (bytes, obj_type) = storage
+            .get_with_limit(blob_hash, MAX_FILE_SIZE)
+            .await
+            .map_err(|err| {
+                let msg = err.to_string();
+                if msg.contains("exceeds") || msg.contains("limit") {
+                    GrepReadError::Skippable(format!(
+                        "file too large (max {} bytes): {msg}",
+                        MAX_FILE_SIZE
+                    ))
+                } else {
+                    GrepReadError::Fatal(format!("failed to load blob '{}': {msg}", blob_hash))
+                }
+            })?;
+        if obj_type != ObjectType::Blob {
+            return Err(GrepReadError::Skippable(
+                "skipped non-blob object".to_string(),
+            ));
+        }
+        return Ok(bytes);
+    }
+
+    ensure_blob_within_size_limit(blob_hash).await?;
+    let blob: git_internal::internal::object::blob::Blob = load_object(blob_hash)
+        .map_err(|e| GrepReadError::Fatal(format!("failed to load blob: {}", e)))?;
+    Ok(blob.data)
+}
+
 /// Read file content from working tree, `--no-index`, or a blob object.
 ///
 /// Worktree and `--no-index` candidates always go through:
@@ -3916,12 +4786,7 @@ fn read_attr_file_safe(path: &Path) -> Option<String> {
 /// 3. bounded stream read (`read_bounded_content`).
 async fn read_file_content(search_file: &SearchFile) -> Result<Vec<u8>, GrepReadError> {
     let content = if let Some(blob_hash) = &search_file.blob_hash {
-        ensure_blob_within_size_limit(blob_hash).await?;
-
-        // Read from blob object (tree/index search)
-        let blob: git_internal::internal::object::blob::Blob = load_object(blob_hash)
-            .map_err(|e| GrepReadError::Fatal(format!("failed to load blob: {}", e)))?;
-        blob.data
+        read_blob_content(blob_hash, search_file.objects_dir.as_deref()).await?
     } else {
         let (beneath_root, beneath_rel) =
             match (&search_file.beneath_root, &search_file.beneath_rel) {
@@ -3947,58 +4812,70 @@ async fn read_file_content(search_file: &SearchFile) -> Result<Vec<u8>, GrepRead
                 },
             };
 
-        let root_fd = match beneath::open_root(&beneath_root) {
-            Ok(fd) => fd,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(GrepReadError::SilentSkip);
-            }
-            Err(err) => {
-                return Err(GrepReadError::Skippable(format!(
-                    "failed to stat file: {err}"
-                )));
-            }
-        };
+        let disk_read = (|| -> Result<Vec<u8>, GrepReadError> {
+            let root_fd = match beneath::open_root(&beneath_root) {
+                Ok(fd) => fd,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(GrepReadError::SilentSkip);
+                }
+                Err(err) => {
+                    return Err(GrepReadError::Skippable(format!(
+                        "failed to stat file: {err}"
+                    )));
+                }
+            };
 
-        let stat = match beneath::lstat_beneath(&root_fd, &beneath_rel) {
-            Ok(stat) => stat,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(GrepReadError::SilentSkip);
-            }
-            Err(err) if beneath::is_beneath_reparse_or_escape_error(&err) => {
+            let stat = match beneath::lstat_beneath(&root_fd, &beneath_rel) {
+                Ok(stat) => stat,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(GrepReadError::SilentSkip);
+                }
+                Err(err) if beneath::is_beneath_reparse_or_escape_error(&err) => {
+                    return Err(GrepReadError::Skippable(
+                        "skipped symbolic link".to_string(),
+                    ));
+                }
+                Err(err) => {
+                    return Err(GrepReadError::Skippable(format!(
+                        "failed to stat file: {err}"
+                    )));
+                }
+            };
+
+            if stat.is_symlink {
                 return Err(GrepReadError::Skippable(
                     "skipped symbolic link".to_string(),
                 ));
             }
-            Err(err) => {
+            if !stat.is_file {
+                return Err(GrepReadError::Skippable(
+                    "skipped non-regular file".to_string(),
+                ));
+            }
+            if stat.len > MAX_FILE_SIZE {
                 return Err(GrepReadError::Skippable(format!(
-                    "failed to stat file: {err}"
+                    "file too large ({} bytes, max {} bytes)",
+                    stat.len, MAX_FILE_SIZE
                 )));
             }
-        };
 
-        if stat.is_symlink {
-            return Err(GrepReadError::Skippable(
-                "skipped symbolic link".to_string(),
-            ));
-        }
-        if !stat.is_file {
-            return Err(GrepReadError::Skippable(
-                "skipped non-regular file".to_string(),
-            ));
-        }
-        if stat.len > MAX_FILE_SIZE {
-            return Err(GrepReadError::Skippable(format!(
-                "file too large ({} bytes, max {} bytes)",
-                stat.len, MAX_FILE_SIZE
-            )));
-        }
+            let file = open_beneath_regular_file(&root_fd, &beneath_rel)?;
+            let declared_len = file
+                .metadata()
+                .map_err(|e| GrepReadError::Skippable(format!("failed to stat file: {e}")))?
+                .len();
+            read_bounded_content(file, declared_len, MAX_FILE_SIZE)
+        })();
 
-        let file = open_beneath_regular_file(&root_fd, &beneath_rel)?;
-        let declared_len = file
-            .metadata()
-            .map_err(|e| GrepReadError::Skippable(format!("failed to stat file: {e}")))?
-            .len();
-        read_bounded_content(file, declared_len, MAX_FILE_SIZE)?
+        match disk_read {
+            Ok(bytes) => bytes,
+            Err(GrepReadError::SilentSkip)
+                if let Some(fallback_oid) = search_file.fallback_blob_hash.as_ref() =>
+            {
+                read_blob_content(fallback_oid, search_file.objects_dir.as_deref()).await?
+            }
+            Err(err) => return Err(err),
+        }
     };
 
     if content.len() as u64 > MAX_FILE_SIZE {
@@ -4089,10 +4966,16 @@ async fn lookup_indexed_blob_size(
 fn read_loose_blob_size(
     blob_hash: &git_internal::hash::ObjectHash,
 ) -> Result<Option<u64>, GrepReadError> {
+    read_loose_blob_size_in(&path::objects(), blob_hash)
+}
+
+fn read_loose_blob_size_in(
+    objects_dir: &Path,
+    blob_hash: &git_internal::hash::ObjectHash,
+) -> Result<Option<u64>, GrepReadError> {
     let hex = blob_hash.to_string();
-    let objects_dir = path::objects();
     let rel = PathBuf::from(&hex[0..2]).join(&hex[2..]);
-    let root_fd = match beneath::open_root(&objects_dir) {
+    let root_fd = match beneath::open_root(objects_dir) {
         Ok(fd) => fd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {

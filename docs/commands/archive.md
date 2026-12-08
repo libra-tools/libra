@@ -109,3 +109,7 @@ Zip archives write directly to seekable staged output files for `-o` (and buffer
 | Output file cannot be created/written, symlink output target, or non-UTF-8 ZIP entry path | `LBR-IO-002` |
 
 Failure output uses Libra's standard structured CLI error report.
+
+## Wave AG Notes (`GIC-09`)
+
+- Honors global `--attr-source=<tree-ish>` / `GIT_ATTR_SOURCE` (with bounded tag peeling) and bare-repository `<storage>/info/attributes` pinned no-follow loading for attribute evaluation (`export-ignore`, `export-subst`, and `:(attr:...)` pathspecs), closing `DEFER-AR-15` (`TC-0146`, `TC-1065`; `GIC-09` / `#801`).

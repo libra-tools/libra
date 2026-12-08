@@ -7,8 +7,7 @@
 ## 对比 Git 与兼容性
 
 - 兼容级别：`partial`。
-- 已对齐面：11 个核心子命令（`status`、`add`、`init`、`update`、`deinit`、`foreach`、`sync`、`set-url`、`set-branch`、`summary`、`absorbgitdirs`）、无子命令默认 `status`、`.gitmodules` 与本地配置同步、`0o160000` gitlink 条目、`<gitdir>/modules/<name>/` 吸收与 `gitdir:` 指针布局、`--[no-]recommend-shallow`、`foreach` 环境变量（`$name`/`$sm_path`/`$displaypath`/`$sha1`/`$toplevel`）、`clone --recurse-submodules` / `--shallow-submodules` / `--remote-submodules` / `--also-filter-submodules` / `-j`，以及 `--json` / `--machine` 结构化输出。
-- 仍延后项：`grep --recurse-submodules` 子模块内容检索（`DEFER-SM-03`）。
+- 已对齐面：11 个核心子命令（`status`、`add`、`init`、`update`、`deinit`、`foreach`、`sync`、`set-url`、`set-branch`、`summary`、`absorbgitdirs`）、无子命令默认 `status`、`.gitmodules` 与本地配置同步、`0o160000` gitlink 条目、`<gitdir>/modules/<name>/` 吸收与 `gitdir:` 指针布局、`--[no-]recommend-shallow`、`foreach` 环境变量（`$name`/`$sm_path`/`$displaypath`/`$sha1`/`$toplevel`）、`clone --recurse-submodules` / `--shallow-submodules` / `--remote-submodules` / `--also-filter-submodules` / `-j`、`grep --recurse-submodules` 子模块内容检索（Wave AG `GAW-01` / `#535` 已交付），以及 `--json` / `--machine` 结构化输出。
 
 ## 设计方案
 
@@ -33,6 +32,7 @@ flowchart TD
 
 - 2026-11（`issues/552.md` `SM-01`/`SM-05`）：曾按 D1 政策在 `Commands` 枚举之外显式拒绝顶层 `submodule`。
 - 2026-12-07 Wave AF（`GAW-04` / `#552`）：重开并取代 D1/D4，完整交付 `libra submodule` 11 个子命令、`.gitmodules`、`0o160000` gitlink、浅子模块推荐（`TC-0660`）以及 `clone --recurse-submodules` 全家桶；双后端集成测试落位 `tests/command/submodule_test.rs`。
+- 2026-12-08 Wave AG（`GAW-01` / `#535`）：完成跨命令联动 `grep --recurse-submodules`（关闭历史延后项 `DEFER-SM-03` / `DEFER-GP-04`），支持 `.libra`（SQLite/Redb）与 `.git` 子模块的工作树/`--cached`/`<rev>`/`--tree <rev>` 递归内容检索。
 
 ## 当前状态
 
@@ -45,7 +45,7 @@ flowchart TD
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 跨命令联动 | `grep --recurse-submodules` 递归检索子模块内容（`DEFER-SM-03`） | 保持延后，由 `#535` / `DEFER-GP-04` 后续承接。 |
+| 跨命令联动 | `checkout --recurse-submodules` 递归检出子模块（`CSR2-09` / `#718`） | 由 Wave AH `CSR2-09` 承接。 |
 
 ## 维护要求
 

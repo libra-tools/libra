@@ -20,12 +20,18 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `--json` | `-J` | 输出 JSON（格式：`pretty`、`compact`、`ndjson`） |
 | `--machine` | | 严格机器模式（隐含 `--json=ndjson --no-pager --color=never --quiet`） |
 | `-C <path>` | | 运行命令前按顺序切换到 `<path>`；可重复并位于其它全局标志之后。空路径不切换。 |
-| `-c <key>=<value>` | | 仅在本次调用中覆盖配置键值（仅限子命令前的根级全局选项，区别于 `diff`/`grep`/`shortlog`/`ls-files`/`commit`/`branch` 的本地 `-c`；可重复、后出现者生效；无等号 `-c <key>` 与受保护键以 `LBR-CLI-002` 及无值脱敏诊断 fail-closed 拒绝；`issues/557` 32/32 编码已收口，发布由 `REL-CFG-01` 追踪）。 |
+| `-c <key>[=<value>]` | | 仅在本次调用中覆盖配置键值（仅限子命令前的根级全局选项，区别于 `diff`/`grep`/`shortlog`/`ls-files`/`commit`/`branch` 的本地 `-c`；可重复、后出现者生效；支持无等号无值键 `-c <key>`；受保护键以 `LBR-CLI-002` 及无值脱敏诊断 fail-closed 拒绝）。 |
 | `--bare` | | 本次调用把当前目录视为裸仓库（不写入 `core.bare`）；与 `init` 组合等价于 `init --bare`。 |
 | `--git-dir=<path>` / `--git-dir <path>` | | 使用 `<path>` 作为仓库存储目录。 |
 | `--work-tree=<path>` / `--work-tree <path>` | | 使用 `<path>` 作为工作树。 |
+| `--attr-source=<tree-ish>` | | 从 `<tree-ish>`（含有限深度 tag 剥离）读取 `.gitattributes` / `.libra_attributes` 而非工作树；覆盖 `GIT_ATTR_SOURCE`。 |
+| `--no-lazy-fetch` | | 本次调用禁用按需 promisor 惰性拉取缺失对象；与 `GIT_NO_LAZY_FETCH` 配套。 |
+| `--no-replace-objects` | | 本次调用绕过 `refs/replace/*` 对象替换；与 `GIT_NO_REPLACE_OBJECTS` 和 `GIT_REPLACE_REF_BASE` 配套。 |
 | `GIT_DIR` | env | 仓库存储目录；被 `--git-dir` 覆盖。 |
 | `GIT_WORK_TREE` | env | 工作树根；被 `--work-tree` 覆盖。 |
+| `GIT_ATTR_SOURCE` | env | 默认属性来源 `<tree-ish>`；被 `--attr-source` 覆盖。 |
+| `GIT_NO_LAZY_FETCH` | env | 设为真值（`1`/`true`/`yes`/`on`）时禁用 promisor 惰性拉取。 |
+| `GIT_REFLOG_ACTION` | env | 覆盖 reflog 写者记录的动作前缀（如 `rebase`）。 |
 | `alias.<name>` | config | 未匹配内置子命令时按 local/global 配置展开，支持 POSIX 风格引号；拒绝 `!` shell 别名。 |
 | `--no-pager` | | 禁用分页器（`less`） |
 | `--color` | | 何时使用颜色（`auto`、`never`、`always`） |

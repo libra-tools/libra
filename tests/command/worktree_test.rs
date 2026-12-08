@@ -4991,3 +4991,60 @@ async fn sy13_dangling_head_worktree_lifecycle_fixture() {
     );
     conn.close().await.expect("close conn");
 }
+
+/// GIC-07 (`#686`, AC2, `DEFER-BR-02` / `t/t3200-branch.sh#39`, TC-0248):
+/// `worktree add --detach` + `-C <wt> checkout --orphan` + `branch -m` on both
+/// SQLite and pure-Redb.
+#[test]
+fn worktree_t3200_defer_br02_detach_orphan_branch_rename_tc0248() {
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    fs::write(p.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    let wt = p.join("orphan-wt");
+    let wt_str = wt.to_str().expect("utf8 wt");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "--detach", wt_str], p),
+        "worktree add --detach orphan-wt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "checkout", "--orphan", "unborn-branch"], p),
+        "-C orphan-wt checkout --orphan unborn-branch",
+    );
+    let sym = run_libra_command(&["-C", wt_str, "symbolic-ref", "HEAD"], p);
+    assert_cli_success(&sym, "symbolic-ref HEAD in orphan wt");
+    assert_eq!(
+        String::from_utf8_lossy(&sym.stdout).trim(),
+        "refs/heads/unborn-branch"
+    );
+
+    fs::write(wt.join("orphan.txt"), "orphan\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "add", "orphan.txt"], p),
+        "add orphan",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", wt_str, "commit", "-m", "orphan root", "--no-verify"],
+            p,
+        ),
+        "commit orphan",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "branch", "-m", "renamed-orphan"], p),
+        "-C orphan-wt branch -m renamed-orphan",
+    );
+    let cur = run_libra_command(&["-C", wt_str, "branch", "--show-current"], p);
+    assert_cli_success(&cur, "branch --show-current after rename");
+    assert_eq!(
+        String::from_utf8_lossy(&cur.stdout).trim(),
+        "renamed-orphan"
+    );
+}

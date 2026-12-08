@@ -12908,3 +12908,173 @@ fn checkout_force_leading_dir_symlink_parallel_workers_tc0353() {
         );
     }
 }
+
+/// GIC-09 AC2 & AC3 (`TC-1065`, `TC-1308`, `TC-2239`, `TC-2537`, `TC-3398`):
+/// Verify `checkout -B <branch>` never misparses `<branch>` as a pathspec
+/// (unborn HEAD, existing branch, detached HEAD, file colliding with branch
+/// name), and verify `--git-dir` / `--work-tree` flows for `add .`, `config`,
+/// `reset`, and `core.worktree`.
+#[test]
+fn gic09_tc1065_checkout_b_and_git_dir_flows() {
+    let root = tempdir().expect("tempdir");
+
+    // 1. `checkout -B master` on unborn HEAD, with a file named `master`,
+    //    from detached HEAD, and resetting an existing branch.
+    let repo = root.path().join("co-repo");
+    fs::create_dir_all(&repo).expect("mkdir co-repo");
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+
+    let unborn_b = run_libra_command(&["checkout", "-B", "master"], &repo);
+    assert_cli_success(&unborn_b, "checkout -B master on unborn HEAD");
+    let sym = run_libra_command(&["symbolic-ref", "HEAD"], &repo);
+    assert_cli_success(&sym, "symbolic-ref HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&sym.stdout).trim(),
+        "refs/heads/master"
+    );
+
+    fs::write(repo.join("master"), "file named master\n").expect("write master file");
+    assert_cli_success(&run_libra_command(&["add", "master"], &repo), "add master");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", "HEAD"], &repo),
+        "detach HEAD",
+    );
+    // Even with a tracked file named `master` and detached HEAD, `-B master`
+    // must switch/reset branch `master`, never failing with LBR-CLI-003.
+    let reset_b = run_libra_command(&["checkout", "-B", "master"], &repo);
+    assert_cli_success(&reset_b, "checkout -B master with file named master");
+    let sym2 = run_libra_command(&["symbolic-ref", "HEAD"], &repo);
+    assert_cli_success(&sym2, "symbolic-ref HEAD after -B");
+    assert_eq!(
+        String::from_utf8_lossy(&sym2.stdout).trim(),
+        "refs/heads/master"
+    );
+
+    // 2. TC-1065 / TC-1308 (`t4018#88`): `libra --git-dir=<dir> add .` from an
+    //    external fixture directory (cwd = external worktree).
+    let ext_wt = root.path().join("external-wt");
+    fs::create_dir_all(&ext_wt).expect("mkdir external-wt");
+    fs::write(ext_wt.join("fixture.c"), "int main() { return 0; }\n").expect("write fixture.c");
+    let ext_git = root.path().join("ext-repo");
+    fs::create_dir_all(&ext_git).expect("mkdir ext-repo");
+    init_repo_via_cli(&ext_git);
+    configure_identity_via_cli(&ext_git);
+    let ext_git_dir = ext_git.join(".libra");
+    let add_ext = run_libra_command(
+        &[
+            "--git-dir",
+            ext_git_dir.to_str().unwrap(),
+            "--work-tree",
+            ext_wt.to_str().unwrap(),
+            "add",
+            ".",
+        ],
+        &ext_wt,
+    );
+    assert_cli_success(&add_ext, "TC-1065/1308 --git-dir --work-tree add .");
+    let ls_ext = run_libra_command(
+        &[
+            "--git-dir",
+            ext_git_dir.to_str().unwrap(),
+            "--work-tree",
+            ext_wt.to_str().unwrap(),
+            "ls-files",
+        ],
+        &ext_wt,
+    );
+    assert_cli_success(&ls_ext, "ls-files after external add .");
+    assert_eq!(String::from_utf8_lossy(&ls_ext.stdout).trim(), "fixture.c");
+
+    // 3. TC-2239: `--git-dir=no-thin/.libra config receive.unpacklimit 0`
+    let no_thin = root.path().join("no-thin");
+    fs::create_dir_all(&no_thin).expect("mkdir no-thin");
+    init_repo_via_cli(&no_thin);
+    let no_thin_dir = no_thin.join(".libra");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "--git-dir",
+                no_thin_dir.to_str().unwrap(),
+                "config",
+                "receive.unpacklimit",
+                "0",
+            ],
+            root.path(),
+        ),
+        "TC-2239 --git-dir config receive.unpacklimit 0",
+    );
+    let get_unpack = run_libra_command(
+        &[
+            "--git-dir",
+            no_thin_dir.to_str().unwrap(),
+            "config",
+            "--get",
+            "receive.unpacklimit",
+        ],
+        root.path(),
+    );
+    assert_cli_success(&get_unpack, "get receive.unpacklimit");
+    assert_eq!(String::from_utf8_lossy(&get_unpack.stdout).trim(), "0");
+
+    // 4. TC-2537: `--git-dir` + `--work-tree` `reset` from outside worktree
+    let outside = root.path().join("outside");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::write(repo.join("staged.txt"), "staged\n").expect("write staged.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "staged.txt"], &repo),
+        "add staged",
+    );
+    let reset_out = run_libra_command(
+        &[
+            "--git-dir",
+            repo.join(".libra").to_str().unwrap(),
+            "--work-tree",
+            repo.to_str().unwrap(),
+            "reset",
+            "HEAD",
+        ],
+        &outside,
+    );
+    assert_cli_success(&reset_out, "TC-2537 --git-dir --work-tree reset HEAD");
+
+    // 5. TC-3398: `--git-dir=repo.git config core.worktree ...`
+    let bare = root.path().join("repo.git");
+    fs::create_dir_all(&bare).expect("mkdir repo.git");
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare"], &bare),
+        "init --bare",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "core.worktree",
+                ext_wt.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "TC-3398 --git-dir config core.worktree",
+    );
+    let get_wt = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "config",
+            "--get",
+            "core.worktree",
+        ],
+        root.path(),
+    );
+    assert_cli_success(&get_wt, "get core.worktree");
+    assert_eq!(
+        String::from_utf8_lossy(&get_wt.stdout).trim(),
+        ext_wt.to_str().unwrap()
+    );
+}

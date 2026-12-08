@@ -15180,3 +15180,558 @@ fn log_cc_patch_stat_color_moved_matches_git_tc1169() {
         );
     }
 }
+
+/// LSD-07 (`#950`, TC-1715 / `t/t4202-log.sh#62`): valueless `log.decorate`
+/// (via `-c log.decorate` and persisted SQLite/Redb config row) maps to
+/// `short` decorations while `--pretty=raw` still suppresses config decoration
+/// and explicit boolean spellings stay intact.
+#[tokio::test]
+async fn log_decorate_valueless_key_and_raw_suppression_tc1715() {
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "main"], p),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "user.email",
+    );
+    std::fs::write(p.join("a.txt"), "hello\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "v1"], p), "tag v1");
+
+    // 1. `-c log.decorate log --oneline` enables short decorations.
+    let cli_deco = run_libra_command(&["-c", "log.decorate", "log", "--oneline"], p);
+    assert_cli_success(&cli_deco, "-c log.decorate log --oneline");
+    let cli_deco_out = String::from_utf8_lossy(&cli_deco.stdout);
+    assert!(
+        cli_deco_out.contains("(HEAD -> main, tag: v1) initial"),
+        "valueless `-c log.decorate` must enable short decorations: {cli_deco_out}"
+    );
+
+    // 2. `--pretty=raw` suppresses config decoration, while explicit `--decorate=short` overrides it.
+    let cli_raw = run_libra_command(&["-c", "log.decorate", "log", "--pretty=raw"], p);
+    assert_cli_success(&cli_raw, "-c log.decorate log --pretty=raw");
+    let cli_raw_out = String::from_utf8_lossy(&cli_raw.stdout);
+    assert!(
+        !cli_raw_out.contains("HEAD -> main") && !cli_raw_out.contains("tag: v1"),
+        "--pretty=raw must suppress valueless log.decorate: {cli_raw_out}"
+    );
+    let cli_raw_explicit = run_libra_command(
+        &[
+            "-c",
+            "log.decorate",
+            "log",
+            "--pretty=raw",
+            "--decorate=short",
+        ],
+        p,
+    );
+    assert_cli_success(&cli_raw_explicit, "--pretty=raw --decorate=short");
+    assert!(
+        String::from_utf8_lossy(&cli_raw_explicit.stdout).contains("(HEAD -> main, tag: v1)"),
+        "explicit --decorate=short must still decorate --pretty=raw"
+    );
+
+    // 3. Explicit boolean/named values via `-c` stay intact.
+    for truthy in ["true", "yes", "on", "1", "short"] {
+        let out = run_libra_command(
+            &["-c", &format!("log.decorate={truthy}"), "log", "--oneline"],
+            p,
+        );
+        assert_cli_success(&out, truthy);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("(HEAD -> main, tag: v1)"),
+            "log.decorate={truthy} must enable short decorations"
+        );
+    }
+    let full = run_libra_command(&["-c", "log.decorate=full", "log", "--oneline"], p);
+    assert_cli_success(&full, "log.decorate=full");
+    assert!(
+        String::from_utf8_lossy(&full.stdout)
+            .contains("(HEAD -> refs/heads/main, tag: refs/tags/v1)"),
+        "log.decorate=full must render full ref names: {}",
+        String::from_utf8_lossy(&full.stdout)
+    );
+    for falsy in ["false", "no", "off", "0", "invalid"] {
+        let out = run_libra_command(
+            &["-c", &format!("log.decorate={falsy}"), "log", "--oneline"],
+            p,
+        );
+        assert_cli_success(&out, falsy);
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("HEAD ->"),
+            "log.decorate={falsy} must disable decorations: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // 4. Persisted valueless `log.decorate` row (SQLite & pure-Redb) enables short decorations.
+    let store = libra::storage::runtime::open_repo_config_store_read_write(&p.join(".libra"))
+        .await
+        .expect("open repo config store");
+    libra::internal::config::ConfigKv::set_valueless_with_store(store.as_ref(), "log.decorate")
+        .await
+        .expect("seed valueless log.decorate");
+    drop(store);
+
+    let db_deco = run_libra_command(&["log", "--oneline"], p);
+    assert_cli_success(&db_deco, "persisted valueless log.decorate");
+    let db_deco_out = String::from_utf8_lossy(&db_deco.stdout);
+    assert!(
+        db_deco_out.contains("(HEAD -> main, tag: v1) initial"),
+        "persisted valueless log.decorate must enable short decorations: {db_deco_out}"
+    );
+    let db_raw = run_libra_command(&["log", "--pretty=raw"], p);
+    assert_cli_success(&db_raw, "persisted valueless log.decorate --pretty=raw");
+    assert!(
+        !String::from_utf8_lossy(&db_raw.stdout).contains("HEAD -> main"),
+        "--pretty=raw must suppress persisted valueless log.decorate"
+    );
+}
+
+/// LSD-08 (`#951`, TC-1716 / `t/t4202-log.sh#63`): valueless
+/// `log.excludeDecoration` emits `error: missing value for 'log.excludeDecoration'`
+/// once on stderr, exits 0, and leaves decorations unchanged, while explicit
+/// empty string `log.excludeDecoration=` still excludes all non-HEAD refs.
+#[tokio::test]
+async fn log_exclude_decoration_valueless_diagnostic_tc1716() {
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "main"], p),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "user.email",
+    );
+    std::fs::write(p.join("a.txt"), "hello\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "v1"], p), "tag v1");
+
+    // 1. `-c log.excludeDecoration` (any casing) emits exact Git diagnostic once, exits 0, keeps decorations.
+    for key in ["log.excludeDecoration", "log.excludedecoration"] {
+        let out = run_libra_command(&["-c", key, "log", "--decorate=short", "--oneline"], p);
+        assert_cli_success(&out, &format!("-c {key} log"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr, "error: missing value for 'log.excludeDecoration'\n",
+            "exact Git missing-value diagnostic expected for {key}"
+        );
+        assert!(
+            stdout.contains("(HEAD -> main, tag: v1) initial"),
+            "decorations must stay unchanged for valueless {key}: {stdout}"
+        );
+    }
+
+    // 2. Explicit empty string `log.excludeDecoration=` stays distinct (no error, excludes non-HEAD refs).
+    let empty_out = run_libra_command(
+        &[
+            "-c",
+            "log.excludeDecoration=",
+            "log",
+            "--decorate=short",
+            "--oneline",
+        ],
+        p,
+    );
+    assert_cli_success(&empty_out, "-c log.excludeDecoration=");
+    assert_eq!(String::from_utf8_lossy(&empty_out.stderr), "");
+    assert!(
+        String::from_utf8_lossy(&empty_out.stdout).contains("(HEAD) initial"),
+        "empty log.excludeDecoration= must exclude non-HEAD refs: {}",
+        String::from_utf8_lossy(&empty_out.stdout)
+    );
+
+    // 3. Sibling valid glob + valueless entry: valid glob still applies, valueless emits error once.
+    let mixed = run_libra_command(
+        &[
+            "-c",
+            "log.excludeDecoration=refs/tags/*",
+            "-c",
+            "log.excludeDecoration",
+            "log",
+            "--decorate=short",
+            "--oneline",
+        ],
+        p,
+    );
+    assert_cli_success(&mixed, "mixed valid + valueless log.excludeDecoration");
+    assert_eq!(
+        String::from_utf8_lossy(&mixed.stderr),
+        "error: missing value for 'log.excludeDecoration'\n"
+    );
+    let mixed_out = String::from_utf8_lossy(&mixed.stdout);
+    assert!(
+        mixed_out.contains("(HEAD -> main) initial") && !mixed_out.contains("tag: v1"),
+        "sibling valid refs/tags/* exclusion must still apply: {mixed_out}"
+    );
+
+    // 4. `--decorate-refs` overrides `log.excludeDecoration`.
+    let override_out = run_libra_command(
+        &[
+            "-c",
+            "log.excludeDecoration=refs/tags/*",
+            "-c",
+            "log.excludeDecoration",
+            "log",
+            "--decorate=short",
+            "--decorate-refs=refs/tags/*",
+            "--oneline",
+        ],
+        p,
+    );
+    assert_cli_success(&override_out, "--decorate-refs precedence");
+    assert!(
+        String::from_utf8_lossy(&override_out.stdout).contains("tag: v1"),
+        "--decorate-refs must take precedence over log.excludeDecoration"
+    );
+
+    // 5. Persisted valueless `log.excludeDecoration` in SQLite/Redb repo store.
+    let store = libra::storage::runtime::open_repo_config_store_read_write(&p.join(".libra"))
+        .await
+        .expect("open repo config store");
+    libra::internal::config::ConfigKv::add_valueless_with_store(
+        store.as_ref(),
+        "log.excludeDecoration",
+    )
+    .await
+    .expect("seed valueless log.excludeDecoration");
+    drop(store);
+
+    let db_out = run_libra_command(&["log", "--decorate=short", "--oneline"], p);
+    assert_cli_success(&db_out, "persisted valueless log.excludeDecoration");
+    assert_eq!(
+        String::from_utf8_lossy(&db_out.stderr),
+        "error: missing value for 'log.excludeDecoration'\n"
+    );
+    assert!(
+        String::from_utf8_lossy(&db_out.stdout).contains("(HEAD -> main, tag: v1) initial"),
+        "persisted valueless entry must leave decorations unchanged"
+    );
+}
+
+/// LSD-27 (`#1040`, TC-2368, TC-2395, TC-2409): `log -g --format=%gs` matches
+/// host Git 2.56.0 across all 12 sub-tests (`--merge` & `--apply` × default &
+/// `GIT_REFLOG_ACTION=my-reflog-action` × `--continue`, `--skip`, `--abort`),
+/// plus cross-process `GIT_REFLOG_ACTION` behavior.
+#[test]
+fn log_walk_reflogs_rebase_messages_and_git_reflog_action_tc2368_tc2409() {
+    let setup_pair = || {
+        let dir = tempdir().expect("tempdir");
+        let lp = dir.path().join("libra");
+        let gp = dir.path().join("git");
+        std::fs::create_dir_all(&lp).unwrap();
+        std::fs::create_dir_all(&gp).unwrap();
+
+        assert_cli_success(
+            &run_libra_command(&["init", "--initial-branch", "main"], &lp),
+            "libra init",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Test"], &lp),
+            "l name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "test@example.com"], &lp),
+            "l email",
+        );
+        assert!(lsd_run_git(&gp, &["init", "-b", "main"]).status.success());
+        assert!(
+            lsd_run_git(&gp, &["config", "user.name", "Test"])
+                .status
+                .success()
+        );
+        assert!(
+            lsd_run_git(&gp, &["config", "user.email", "test@example.com"])
+                .status
+                .success()
+        );
+
+        let commit_both = |file: &str, content: &str, msg: &str| {
+            std::fs::write(lp.join(file), content).unwrap();
+            std::fs::write(gp.join(file), content).unwrap();
+            assert_cli_success(&run_libra_command(&["add", file], &lp), "l add");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", msg, "--no-verify"], &lp),
+                "l commit",
+            );
+            assert!(lsd_run_git(&gp, &["add", file]).status.success());
+            assert!(lsd_run_git(&gp, &["commit", "-m", msg]).status.success());
+        };
+
+        commit_both("f.txt", "base\n", "base");
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], &lp),
+            "l topic",
+        );
+        assert!(
+            lsd_run_git(&gp, &["checkout", "-b", "topic"])
+                .status
+                .success()
+        );
+        commit_both("ok1.txt", "ok1\n", "pick-one");
+        commit_both("f.txt", "topic-edit\n", "conflict-commit");
+        commit_both("ok2.txt", "ok2\n", "pick-two");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], &lp), "l main");
+        assert!(lsd_run_git(&gp, &["checkout", "main"]).status.success());
+        commit_both("f.txt", "main-edit\n", "main-change");
+
+        assert_cli_success(&run_libra_command(&["switch", "topic"], &lp), "l topic2");
+        assert!(lsd_run_git(&gp, &["checkout", "topic"]).status.success());
+        (dir, lp, gp)
+    };
+
+    for mode in ["--merge", "--apply"] {
+        for action_env in [None, Some("my-reflog-action")] {
+            let env_pairs: Vec<(&str, &str)> = action_env
+                .into_iter()
+                .map(|v| ("GIT_REFLOG_ACTION", v))
+                .collect();
+
+            for op in ["continue", "skip", "abort"] {
+                let (_dir, lp, gp) = setup_pair();
+
+                let l_start =
+                    run_libra_command_with_env(&["rebase", mode, "main"], &lp, &env_pairs);
+                assert!(
+                    !l_start.status.success(),
+                    "libra conflict expected: {mode} {op}"
+                );
+
+                let mut g_cmd = std::process::Command::new("git");
+                g_cmd
+                    .current_dir(&gp)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                    .args(["rebase", mode, "main"]);
+                for (k, v) in &env_pairs {
+                    g_cmd.env(k, v);
+                }
+                let g_start = g_cmd.output().expect("git rebase start");
+                assert!(
+                    !g_start.status.success(),
+                    "git conflict expected: {mode} {op}"
+                );
+
+                let (l_op, g_op) = match op {
+                    "continue" => {
+                        std::fs::write(lp.join("f.txt"), "resolved\n").unwrap();
+                        std::fs::write(gp.join("f.txt"), "resolved\n").unwrap();
+                        assert_cli_success(&run_libra_command(&["add", "f.txt"], &lp), "l add res");
+                        assert!(lsd_run_git(&gp, &["add", "f.txt"]).status.success());
+                        let l =
+                            run_libra_command_with_env(&["rebase", "--continue"], &lp, &env_pairs);
+                        let mut gc = std::process::Command::new("git");
+                        gc.current_dir(&gp)
+                            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                            .env("GIT_EDITOR", "true")
+                            .args(["rebase", "--continue"]);
+                        for (k, v) in &env_pairs {
+                            gc.env(k, v);
+                        }
+                        (l, gc.output().expect("git continue"))
+                    }
+                    "skip" => {
+                        let l = run_libra_command_with_env(&["rebase", "--skip"], &lp, &env_pairs);
+                        let mut gc = std::process::Command::new("git");
+                        gc.current_dir(&gp)
+                            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                            .args(["rebase", "--skip"]);
+                        for (k, v) in &env_pairs {
+                            gc.env(k, v);
+                        }
+                        (l, gc.output().expect("git skip"))
+                    }
+                    _ => {
+                        let l = run_libra_command_with_env(&["rebase", "--abort"], &lp, &env_pairs);
+                        let mut gc = std::process::Command::new("git");
+                        gc.current_dir(&gp)
+                            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                            .args(["rebase", "--abort"]);
+                        for (k, v) in &env_pairs {
+                            gc.env(k, v);
+                        }
+                        (l, gc.output().expect("git abort"))
+                    }
+                };
+                assert_cli_success(&l_op, &format!("libra {mode} {action_env:?} {op}"));
+                assert!(g_op.status.success(), "git {mode} {action_env:?} {op}");
+
+                let head_count = match op {
+                    "continue" => "-5",
+                    "skip" => "-4",
+                    _ => "-3",
+                };
+                let l_head = run_libra_command(&["log", "-g", "--format=%gs", head_count], &lp);
+                assert_cli_success(&l_head, "libra HEAD reflog");
+                let g_head = lsd_run_git(&gp, &["log", "-g", "--format=%gs", head_count]);
+                assert!(g_head.status.success(), "git HEAD reflog");
+                assert_eq!(
+                    String::from_utf8_lossy(&l_head.stdout),
+                    String::from_utf8_lossy(&g_head.stdout),
+                    "HEAD reflog %gs mismatch for mode={mode} env={action_env:?} op={op}"
+                );
+
+                // Branch reflog: compare normalized onto-OID format on finish, unchanged on abort.
+                let l_main_oid =
+                    String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], &lp).stdout)
+                        .trim()
+                        .to_string();
+                let g_main_oid =
+                    String::from_utf8_lossy(&lsd_run_git(&gp, &["rev-parse", "main"]).stdout)
+                        .trim()
+                        .to_string();
+                let l_br = run_libra_command(&["log", "-g", "--format=%gs", "-2", "topic"], &lp);
+                assert_cli_success(&l_br, "libra topic reflog");
+                let g_br = lsd_run_git(&gp, &["log", "-g", "--format=%gs", "-2", "topic"]);
+                assert!(g_br.status.success(), "git topic reflog");
+                let l_br_norm =
+                    String::from_utf8_lossy(&l_br.stdout).replace(&l_main_oid, "<ONTO>");
+                let g_br_norm =
+                    String::from_utf8_lossy(&g_br.stdout).replace(&g_main_oid, "<ONTO>");
+                assert_eq!(
+                    l_br_norm, g_br_norm,
+                    "topic reflog %gs mismatch for mode={mode} env={action_env:?} op={op}"
+                );
+            }
+        }
+    }
+
+    // Cross-process GIT_REFLOG_ACTION: start with `custom-action`, continue with unset env uses `rebase`.
+    let (_dir, lp, _gp) = setup_pair();
+    let start = run_libra_command_with_env(
+        &["rebase", "--merge", "main"],
+        &lp,
+        &[("GIT_REFLOG_ACTION", "custom-action")],
+    );
+    assert!(!start.status.success());
+    std::fs::write(lp.join("f.txt"), "resolved\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &lp), "add res");
+    let cont = run_libra_command(&["rebase", "--continue"], &lp);
+    assert_cli_success(&cont, "continue without GIT_REFLOG_ACTION");
+    let head = run_libra_command(&["log", "-g", "--format=%gs", "-5"], &lp);
+    assert_cli_success(&head, "cross-process HEAD reflog");
+    let lines: Vec<String> = String::from_utf8_lossy(&head.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "rebase (finish): returning to refs/heads/topic",
+            "rebase (pick): pick-two",
+            "rebase (continue): conflict-commit",
+            "custom-action (pick): pick-one",
+            "custom-action (start): checkout main",
+        ]
+    );
+}
+
+/// LSD-27 AC3 (`I1040-08` / TC-3456): starting on default `main`, Option B
+/// (`ADR-I1040-03`) keeps unflagged `branch -m main A` locked while
+/// `branch --git-compat -m main A` renames `main` to `A` and the full `t6016`
+/// history renders `log --graph --format=%s --all` line-for-line equal to
+/// `t6016:53-72`.
+#[test]
+fn log_issue1040_tc3456_git_compat_main_rename_and_graph_all() {
+    let repo = i1040_init_repo_with_branch("main");
+    let p = repo.path();
+    let base: u64 = 1_700_000_000;
+
+    i1040_commit_at(p, "foo.txt", "A1\n", "A1", base + 60, Some("A1"));
+    // Unflagged `branch -m main A` remains locked per ADR-I1040-03 Option B.
+    let denied = run_libra_command(&["branch", "-m", "main", "A"], p);
+    assert!(
+        !denied.status.success(),
+        "default branch -m main A stays locked"
+    );
+    // Explicit `--git-compat` renames `main` -> `A`.
+    assert_cli_success(
+        &run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], p),
+        "branch --git-compat -m main A",
+    );
+
+    i1040_commit_at(p, "foo.txt", "A2\n", "A2", base + 120, Some("A2"));
+    i1040_commit_at(p, "foo.txt", "A3\n", "A3", base + 180, Some("A3"));
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "B", "A1"], p),
+        "co B",
+    );
+    i1040_commit_at(p, "bar.txt", "B1\n", "B1", base + 240, Some("B1"));
+    i1040_commit_at(p, "bar.txt", "B2\n", "B2", base + 300, Some("B2"));
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "C", "A2"], p),
+        "co C",
+    );
+    i1040_commit_at(p, "baz.txt", "C1\n", "C1", base + 360, Some("C1"));
+    i1040_commit_at(p, "baz.txt", "C2\n", "C2", base + 420, Some("C2"));
+
+    assert_cli_success(&run_libra_command(&["checkout", "A"], p), "co A");
+    let ts_a4 = format!("{} +0000", base + 480);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "B", "C", "-m", "A4", "--no-verify"],
+            p,
+            &[("GIT_AUTHOR_DATE", &ts_a4), ("GIT_COMMITTER_DATE", &ts_a4)],
+        ),
+        "octopus A4",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "A4"], p), "tag A4");
+    i1040_commit_at(p, "foo.txt", "A5\n", "A5", base + 540, Some("A5"));
+
+    assert_cli_success(&run_libra_command(&["checkout", "C"], p), "co C2");
+    i1040_commit_at(p, "baz.txt", "C3\n", "C3", base + 600, Some("C3"));
+    i1040_commit_at(p, "baz.txt", "C4\n", "C4", base + 660, Some("C4"));
+
+    assert_cli_success(&run_libra_command(&["checkout", "A"], p), "co A2");
+    let ts_a6 = format!("{} +0000", base + 720);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "-s", "ours", "C", "-m", "A6", "--no-verify"],
+            p,
+            &[("GIT_AUTHOR_DATE", &ts_a6), ("GIT_COMMITTER_DATE", &ts_a6)],
+        ),
+        "merge -s ours A6",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "A6"], p), "tag A6");
+    i1040_commit_at(p, "bar.txt", "A7\n", "A7", base + 780, Some("A7"));
+
+    let out = run_libra_command(&["log", "--graph", "--format=%s", "--all"], p);
+    assert_cli_success(&out, "log --graph --format=%s --all");
+    let actual: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| line.trim_end().to_string())
+        .collect();
+    let expected: Vec<&str> = vec![
+        "* A7", "*   A6", "|\\", "| * C4", "| * C3", "* | A5", "| |", "|  \\", "*-. | A4",
+        "|\\ \\|", "| | * C2", "| | * C1", "| * | B2", "| * | B1", "* | | A3", "| |/", "|/|",
+        "* | A2", "|/", "* A1",
+    ];
+    assert_eq!(actual, expected);
+}

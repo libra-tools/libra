@@ -313,3 +313,8 @@ Git 将分支引用存储为 `.git/refs/heads/` 下的单独文件。这在规�
 ## Wave AE 补充说明（`CFP-03`）
 
 - 新增 `--delete-merged <pattern>` 删除已合并本地分支，并配套 `--dry-run` / `--no-dry-run` 预览开关（后出现优先）。
+
+## Wave AG 补充说明（`GIC-07`、`LSD-27`）
+
+- **Bisect 使用中删除守卫（`GIC-07` / `#686`）**：当目标分支正处于活动 bisect 会话时，`libra branch -d`/`-D` 在 SQLite 与 Redb 双后端均 fail-closed 拒绝删除（`TC-0233` / `t3200#95`），正式收口 `DEFER-BR-02`。
+- **Reflog 动作对齐（`LSD-27` / `#1040`）**：分支 reflog 写入尊重 `GIT_REFLOG_ACTION`，且 `TC-3456` 按 Option B（`ADR-I1040-03`）验收通过。

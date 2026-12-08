@@ -466,7 +466,7 @@ libra log --decorate=full
 
 `log.decorate` 既接受 Git 的装饰样式（`no`、`short`、`full`、`auto`），也接受布尔值：真值（`true`/`yes`/`on`/`1`）等同 `short`，假值（`false`/`no`/`off`/`0`）关闭装饰，无法识别的取值同样关闭装饰且不报错（Git 将样式解析为 0）。命令行 `--pretty=raw` 或 `--format=raw` 会抑制配置装饰；显式 `--decorate=<样式>` 仍然优先，而 `format.pretty=raw` 默认值不会抑制。
 
-`log.excludeDecoration`（可重复）把匹配的引用排除在装饰之外；显式 `--decorate-refs` 会替换该配置过滤。空串值即 Git 的空排除模式：隐藏全部引用但保留 `HEAD` 标记。Libra 无法表示 Git 的无值键 `[log] excludeDecoration`（配置值为 `NOT NULL`），因此 Git 的「缺值」诊断在此无对应形态。
+`log.excludeDecoration`（可重复）把匹配的引用排除在装饰之外；显式 `--decorate-refs` 会替换该配置过滤。空串值即 Git 的空排除模式：隐藏全部引用但保留 `HEAD` 标记。无值键 `log.excludeDecoration`（经 `-c log.excludeDecoration`、`--file` 或持久配置）会向 stderr 输出与 Git 完全一致的 `error: missing value for 'log.excludeDecoration'`，同时退出码为 `0` 且保留装饰（`LSD-08` / `#951`）；无值键 `log.decorate` 按 `short` 生效（`LSD-07` / `#950`）。
 
 装饰包含远程跟踪引用（`origin/main`），按 Git 顺序排在 tag 之后、本地分支之前。
 
@@ -920,3 +920,9 @@ libra log --format=format:
 - **合并差异着色与移动行（`LSD-03`、`LSD-25`）**：支持着色 `log --cc -p --stat --color-moved`（排序列对齐 `--stat` 与 `blocks`/`zebra`/`dimmed-zebra`），新增 `--no-color-moved-ws`（`DEFER-DIFF-14`）。
 - **差异格式与行前缀选项（`LSD-19`、`LSD-21`、`LSD-22`）**：新增 `--summary`、`--line-prefix`、`--binary`、`--inter-hunk-context`、`--output-indicator-{new,old,context}` 与 `--full-diff`；对齐 `--word-diff*` + `-L` / `--no-prefix` / 根提交；`-L` 前置拒绝不兼容差异格式（exit `128`）。
 - **对象过滤、反转与 `-L`（`CSR2-03`、`LSD-23`、`LSD-24`、`LSD-26`）**：`--find-object` 支持缩略 OID/spec 并对非 blob/tree 退出 `128`；`-R` 支持真实输入反转（含 `-L -R`）；`-L` 修复未出生 orphan 仓（`TC-1787`）、精确改名与清洁合并跳过；`--diff-filter` 贯通全模式与根提交并对未知类别退出 `129`。
+
+## Wave AG 补充说明（`GAW-05`、`LSD-07`、`LSD-08`、`LSD-27`）
+
+- **无值装饰配置（`LSD-07`、`LSD-08`）**：无值 `log.decorate` 解析为 `short`（`#950`）；无值 `log.excludeDecoration` 向 stderr 输出 Git 同文 `error: missing value for 'log.excludeDecoration'`，退出 `0` 且保留装饰（`#951`）。
+- **Reflog 遍历与 `GIT_REFLOG_ACTION`（`LSD-27` / `#1040`）**：SQLite 与 Redb 双后端 reflog 写入全面遵守 `GIT_REFLOG_ACTION` 并对齐 Git 的 rebase `%gs` 文本（`TC-3456` 按 Option B / `ADR-I1040-03` 验收通过）。
+- **非提交父对象诊断（`GAW-05` / `#670`）**：遇到非提交父对象时输出与 Git 对齐的 `"not a commit"` 诊断（`TC-3498` / `t6102#8`）。

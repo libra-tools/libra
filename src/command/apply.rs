@@ -2605,7 +2605,7 @@ fn format_apply_stat(
     }
     let name_width = entries
         .iter()
-        .map(|entry| entry.target.len())
+        .map(|entry| entry.target.chars().count())
         .max()
         .unwrap_or(0);
     let count_width = entries
@@ -5798,17 +5798,18 @@ fn parse_section_headers_inner(
     Ok(headers)
 }
 
-/// Split `a/<old> b/<new>` from a `diff --git ` line. Quoted paths
-/// (special characters) are refused with an actionable message rather
-/// than mis-parsed.
+/// Split `a/<old> b/<new>` from a `diff --git ` line, including Git C-style
+/// quoted paths that were preserved in quoted form (e.g. paths containing `\"`,
+/// `\t`, or `" b/"`).
 fn parse_diff_git_sides(
     rest: &str,
     strip: u32,
 ) -> Result<(Option<String>, Option<String>), String> {
-    if rest.starts_with('"') {
-        return Err(
-            "quoted (special-character) paths in 'diff --git' headers are not supported".into(),
-        );
+    if rest.starts_with('"') || rest.contains(" \"") {
+        let (left, right) = unquote_diff_git_header_sides(rest)?;
+        let old = Some(strip_header_path(&left, strip)?);
+        let new = Some(strip_header_path(&right, strip)?);
+        return Ok((old, new));
     }
     if let Some((left, right)) = rest.split_once(" b/") {
         if strip == 0 {
@@ -5863,7 +5864,13 @@ fn strip_header_path(path: &str, remaining_strip: u32) -> Result<String, String>
 
 /// Strip a bare (`rename from`-style, unprefixed) header path.
 fn strip_bare_header_path(path: &str, bare_strip: u32) -> Result<String, String> {
-    strip_header_path(path.trim(), bare_strip)
+    let trimmed = path.trim();
+    if trimmed.starts_with('"') {
+        let decoded = unquote_header_path(trimmed)?;
+        strip_header_path(&decoded, bare_strip)
+    } else {
+        strip_header_path(trimmed, bare_strip)
+    }
 }
 
 fn parse_git_mode(rest: &str) -> Result<u32, String> {
@@ -7150,12 +7157,130 @@ fn resolve_object_prefix_in_dirs(
     }
 }
 
-/// Unquote a quoted-prefix (`"a/"sub/file1`, `"b/"sub/file1`) or plain
-/// fully-quoted (`"a/sub/file1"`) patch header path (ADR-AP-02 / AP-03).
+/// Decode one leading Git C-style double-quoted segment (`"..."`), returning
+/// `(decoded_utf8, remainder_after_closing_quote)` (`GAW-08` / `DEFER-AP-01`).
 ///
-/// Full C-style backslash-escaped quoted paths remain deferred (`DEFER-AP-01`)
-/// and are explicitly rejected rather than silently mis-parsed. Unclosed,
-/// empty, or stray quotes are rejected so malformed headers fail closed.
+/// Supports Git's `quote.c:unquote_c_style` escape set:
+/// - Single-letter escapes: `\"`, `\\`, `\a`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`
+/// - 3-digit octal byte escapes: `\000`..`\377` decoded into raw bytes and
+///   validated as UTF-8
+///
+/// Rejects empty quotes (`""`), unclosed quotes, truncated or unknown escapes,
+/// out-of-range octal escapes (`\400`..`\777`), NUL bytes (`\0` / `\000`), and
+/// invalid UTF-8 sequences.
+fn unquote_c_style_prefix(raw: &str) -> Result<(String, &str), String> {
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return Err(format!("expected quoted patch header path: '{raw}'"));
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 1usize;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'"' => {
+                if out.is_empty() {
+                    return Err(format!(
+                        "malformed quoted patch header path (empty quote): '{raw}'"
+                    ));
+                }
+                let decoded = String::from_utf8(out).map_err(|_| {
+                    format!("invalid UTF-8 byte sequence in quoted patch path: '{raw}'")
+                })?;
+                return Ok((decoded, &raw[idx + 1..]));
+            }
+            0 => {
+                return Err(format!("refusing NUL byte in patch path '{raw}'"));
+            }
+            b'\\' => {
+                idx += 1;
+                let Some(&esc) = bytes.get(idx) else {
+                    return Err(format!(
+                        "malformed quoted patch header path (truncated escape): '{raw}'"
+                    ));
+                };
+                match esc {
+                    b'a' => {
+                        out.push(0x07);
+                        idx += 1;
+                    }
+                    b'b' => {
+                        out.push(0x08);
+                        idx += 1;
+                    }
+                    b'f' => {
+                        out.push(0x0c);
+                        idx += 1;
+                    }
+                    b'n' => {
+                        out.push(b'\n');
+                        idx += 1;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        idx += 1;
+                    }
+                    b't' => {
+                        out.push(b'\t');
+                        idx += 1;
+                    }
+                    b'v' => {
+                        out.push(0x0b);
+                        idx += 1;
+                    }
+                    b'\\' => {
+                        out.push(b'\\');
+                        idx += 1;
+                    }
+                    b'"' => {
+                        out.push(b'"');
+                        idx += 1;
+                    }
+                    b'0'..=b'3' => {
+                        let (Some(&d2), Some(&d3)) = (bytes.get(idx + 1), bytes.get(idx + 2))
+                        else {
+                            return Err(format!(
+                                "malformed quoted patch header path (truncated octal escape): '{raw}'"
+                            ));
+                        };
+                        if !(b'0'..=b'7').contains(&d2) || !(b'0'..=b'7').contains(&d3) {
+                            return Err(format!(
+                                "malformed quoted patch header path (invalid octal escape): '{raw}'"
+                            ));
+                        }
+                        let byte_val = ((esc - b'0') << 6) | ((d2 - b'0') << 3) | (d3 - b'0');
+                        if byte_val == 0 {
+                            return Err(format!(
+                                "refusing NUL byte (\\000) in quoted patch path '{raw}'"
+                            ));
+                        }
+                        out.push(byte_val);
+                        idx += 3;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "malformed quoted patch header path (invalid escape sequence): '{raw}'"
+                        ));
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                idx += 1;
+            }
+        }
+    }
+    Err(format!(
+        "malformed quoted patch header path (unclosed quote): '{raw}'"
+    ))
+}
+
+/// Unquote a quoted-prefix (`"a/"sub/file1`, `"b/"sub/file1`) or full Git
+/// C-style quoted (`"a/s\303\274b/file"`, `"a/say\"hi\".txt"`) patch header
+/// path (`ADR-AP-02` / `AP-03` / `GAW-08`).
+///
+/// Unclosed, empty, or stray quotes, invalid C-style/octal escapes, NUL bytes,
+/// and invalid UTF-8 byte sequences are rejected so malformed headers fail
+/// closed with zero writes.
 fn unquote_header_path(raw: &str) -> Result<String, String> {
     if !raw.starts_with('"') {
         if raw.contains('"') {
@@ -7163,32 +7288,18 @@ fn unquote_header_path(raw: &str) -> Result<String, String> {
                 "malformed quoted patch header path (unexpected quote): '{raw}'"
             ));
         }
+        if raw.contains('\0') {
+            return Err(format!("refusing NUL byte in patch path '{raw}'"));
+        }
         return Ok(raw.to_string());
     }
-    let rest = &raw[1..];
-    let Some(close_idx) = rest.find('"') else {
-        return Err(format!(
-            "malformed quoted patch header path (unclosed quote): '{raw}'"
-        ));
-    };
-    let quoted_part = &rest[..close_idx];
-    let remainder = &rest[close_idx + 1..];
-    if quoted_part.is_empty() {
-        return Err(format!(
-            "malformed quoted patch header path (empty quote): '{raw}'"
-        ));
-    }
-    if quoted_part.contains('\\') {
-        return Err(format!(
-            "quoted (special-character) paths with backslash escapes are not supported: '{raw}'"
-        ));
-    }
+    let (quoted_part, remainder) = unquote_c_style_prefix(raw)?;
     if remainder.contains('"') {
         return Err(format!(
             "malformed quoted patch header path (unexpected quote): '{raw}'"
         ));
     }
-    if quoted_part.contains('\0') || remainder.contains('\0') {
+    if remainder.contains('\0') {
         return Err(format!("refusing NUL byte in patch path '{raw}'"));
     }
     if !remainder.is_empty() && !quoted_part.ends_with('/') {
@@ -7200,31 +7311,13 @@ fn unquote_header_path(raw: &str) -> Result<String, String> {
 }
 
 /// Unquote a `diff --git <left> <right>` header tail when either side uses
-/// quoted-prefix or plain quoted syntax.
+/// quoted-prefix or full Git C-style quoted syntax (including escaped quotes,
+/// spaces, and octal UTF-8 sequences inside `"..."`).
 fn unquote_diff_git_header_sides(rest: &str) -> Result<(String, String), String> {
-    if let Some(after_open) = rest.strip_prefix('"') {
-        let Some(close_idx) = after_open.find('"') else {
-            return Err(format!(
-                "malformed quoted path in 'diff --git' header (unclosed quote): '{rest}'"
-            ));
-        };
-        let quoted_part = &after_open[..close_idx];
-        if quoted_part.is_empty() {
-            return Err(format!(
-                "malformed quoted path in 'diff --git' header (empty quote): '{rest}'"
-            ));
-        }
-        if quoted_part.contains('\\') {
-            return Err(
-                "quoted (special-character) paths in 'diff --git' headers are not supported".into(),
-            );
-        }
-        if quoted_part.contains('\0') {
-            return Err(format!("refusing NUL byte in 'diff --git' header '{rest}'"));
-        }
-        let tail = &after_open[close_idx + 1..];
+    if rest.starts_with('"') {
+        let (quoted_part, tail) = unquote_c_style_prefix(rest)?;
         let (left, right_rest) = if let Some(right_rest) = tail.strip_prefix(' ') {
-            (quoted_part.to_string(), right_rest)
+            (quoted_part, right_rest)
         } else if quoted_part.ends_with('/') {
             let Some((left_suffix, right_rest)) = tail.split_once(' ') else {
                 return Err(format!(
@@ -7255,6 +7348,9 @@ fn unquote_diff_git_header_sides(rest: &str) -> Result<(String, String), String>
                 "malformed quoted path in 'diff --git' header (unexpected quote): '{rest}'"
             ));
         }
+        if left_raw.contains('\0') {
+            return Err(format!("refusing NUL byte in 'diff --git' header '{rest}'"));
+        }
         let right = unquote_header_path(&format!("\"{right_after_quote}"))?;
         return Ok((left_raw.to_string(), right));
     }
@@ -7264,8 +7360,61 @@ fn unquote_diff_git_header_sides(rest: &str) -> Result<(String, String), String>
     ))
 }
 
-/// Normalize quoted-prefix headers (`"a/"sub/file1`, `"b/"sub/file1`) inside a
-/// single patch section BEFORE `diffy` or extended-header parsing (ADR-AP-03).
+/// Whether an unquoted header path can safely be inlined directly into a
+/// line-oriented unified diff header without breaking re-parsing or `diffy`.
+///
+/// Rejects decoded CR/LF bytes (preventing header line injection). Returns
+/// `Ok(false)` when keeping the validated C-quoted token verbatim is required
+/// (paths containing literal `"`, `\t`, leading/trailing spaces, or `" b/"`),
+/// allowing downstream parsers (`parse_diff_git_sides`, `strip_validated_raw_path`,
+/// `strip_bare_header_path`) to unquote cleanly without double-unquoting.
+fn can_inline_unquoted_header_path(path: &str) -> Result<bool, String> {
+    if path.contains('\n') || path.contains('\r') {
+        return Err(format!(
+            "patch header path containing CR/LF control characters is not supported: '{path}'"
+        ));
+    }
+    Ok(!path.contains('"')
+        && !path.contains('\\')
+        && !path.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && !path.starts_with(' ')
+        && !path.ends_with(' ')
+        && !path.contains(" b/"))
+}
+
+/// Split a `--- ` / `+++ ` header tail into `(raw_path, optional_tab_suffix)`,
+/// respecting C-style quotes so any tab inside quotes is not mistaken for a
+/// timestamp separator.
+fn split_header_path_and_tab_suffix(rest: &str) -> (&str, &str) {
+    if rest.starts_with('"') {
+        let bytes = rest.as_bytes();
+        let mut idx = 1usize;
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b'\\' => idx = (idx + 2).min(bytes.len()),
+                b'"' => {
+                    let after_close = idx + 1;
+                    if let Some(rel_tab) = rest[after_close..].find('\t') {
+                        let split_at = after_close + rel_tab;
+                        return (&rest[..split_at], &rest[split_at..]);
+                    }
+                    return (rest, "");
+                }
+                _ => idx += 1,
+            }
+        }
+        // Unclosed quote: return the full tail so `unquote_header_path` reports it.
+        return (rest, "");
+    }
+    match rest.find('\t') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    }
+}
+
+/// Normalize and validate quoted headers (`"a/"sub/file1`, `"a/s\303\274b/file"`,
+/// `"a/say\"hi\".txt"`) inside a single patch section BEFORE `diffy` or
+/// extended-header parsing (`ADR-AP-03`, `GAW-08`).
 /// Stops scanning headers at the first hunk (`@@ `) or `GIT binary patch` so
 /// patch body content is never modified. Zero-alloc fast path when no header
 /// line contains `"`.
@@ -7315,11 +7464,17 @@ fn normalize_section_quoted_prefixes(section: &str) -> Result<std::borrow::Cow<'
             && rest.contains('"')
         {
             let (left, right) = unquote_diff_git_header_sides(rest)?;
-            out.push_str("diff --git ");
-            out.push_str(&left);
-            out.push(' ');
-            out.push_str(&right);
-            out.push_str(eol);
+            let inline_left = can_inline_unquoted_header_path(&left)?;
+            let inline_right = can_inline_unquoted_header_path(&right)?;
+            if inline_left && inline_right {
+                out.push_str("diff --git ");
+                out.push_str(&left);
+                out.push(' ');
+                out.push_str(&right);
+                out.push_str(eol);
+            } else {
+                out.push_str(line);
+            }
             continue;
         }
         if let Some((prefix, rest)) = body
@@ -7327,16 +7482,17 @@ fn normalize_section_quoted_prefixes(section: &str) -> Result<std::borrow::Cow<'
             .map(|rest| ("--- ", rest))
             .or_else(|| body.strip_prefix("+++ ").map(|rest| ("+++ ", rest)))
         {
-            let (raw_path, tab_suffix) = match rest.find('\t') {
-                Some(idx) => (&rest[..idx], &rest[idx..]),
-                None => (rest, ""),
-            };
+            let (raw_path, tab_suffix) = split_header_path_and_tab_suffix(rest);
             if raw_path.contains('"') {
                 let unquoted = unquote_header_path(raw_path)?;
-                out.push_str(prefix);
-                out.push_str(&unquoted);
-                out.push_str(tab_suffix);
-                out.push_str(eol);
+                if can_inline_unquoted_header_path(&unquoted)? {
+                    out.push_str(prefix);
+                    out.push_str(&unquoted);
+                    out.push_str(tab_suffix);
+                    out.push_str(eol);
+                } else {
+                    out.push_str(line);
+                }
                 continue;
             }
         }
@@ -7346,9 +7502,13 @@ fn normalize_section_quoted_prefixes(section: &str) -> Result<std::borrow::Cow<'
                 && rest.contains('"')
             {
                 let unquoted = unquote_header_path(rest.trim())?;
-                out.push_str(keyword);
-                out.push_str(&unquoted);
-                out.push_str(eol);
+                if can_inline_unquoted_header_path(&unquoted)? {
+                    out.push_str(keyword);
+                    out.push_str(&unquoted);
+                    out.push_str(eol);
+                } else {
+                    out.push_str(line);
+                }
                 handled_bare = true;
                 break;
             }
@@ -7431,10 +7591,17 @@ fn split_file_patches(patch: &str) -> Vec<String> {
 /// Validate a raw header path (rejecting absolute paths and NUL bytes BEFORE
 /// `-p<n>` stripping) and strip `strip` leading components.
 fn strip_validated_raw_path(raw: &str, strip: u32) -> Result<Option<String>, String> {
-    if Path::new(raw).is_absolute() || raw.contains('\0') {
-        return Err(format!("refusing absolute or NUL patch path '{raw}'"));
+    let decoded;
+    let effective = if raw.starts_with('"') {
+        decoded = unquote_header_path(raw)?;
+        decoded.as_str()
+    } else {
+        raw
+    };
+    if Path::new(effective).is_absolute() || effective.contains('\0') {
+        return Err(format!("refusing absolute or NUL patch path '{effective}'"));
     }
-    Ok(strip_path(raw, strip))
+    Ok(strip_path(effective, strip))
 }
 
 /// Resolve the target path of a file patch, stripping `strip` leading
@@ -9065,5 +9232,70 @@ index 1111111..2222222 100644\n\
                 0o700
             );
         }
+    }
+
+    #[test]
+    fn gaw08_c_style_quoted_path_unescaping_and_validation() {
+        // 3-digit octal UTF-8 sequences (`ü` = 0xC3 0xBC = \303\274).
+        assert_eq!(
+            unquote_header_path("\"a/s\\303\\274b/a/b/file\"").expect("octal utf8"),
+            "a/süb/a/b/file"
+        );
+        // All single-character Git C-style escapes.
+        assert_eq!(
+            unquote_header_path("\"a/\\a\\b\\f\\n\\r\\t\\v\\\\\\\"end\"").expect("all C escapes"),
+            "a/\x07\x08\x0c\n\r\t\x0b\\\"end"
+        );
+        // `diff --git` with escaped quotes, spaces, and octal UTF-8 on both sides.
+        let (left, right) = unquote_diff_git_header_sides(
+            "\"a/say \\\"hi\\\" s\\303\\274b\" \"b/say \\\"hi\\\" s\\303\\274b\"",
+        )
+        .expect("diff --git escaped sides");
+        assert_eq!(left, "a/say \"hi\" süb");
+        assert_eq!(right, "b/say \"hi\" süb");
+
+        // Reject NUL, truncated octal, out-of-range octal, unknown escape, invalid UTF-8, unclosed/empty.
+        for bad in [
+            "\"a/\\000bad\"",
+            "\"a/\\30\"",
+            "\"a/\\3\"",
+            "\"a/\\400\"",
+            "\"a/\\q\"",
+            "\"a/\\377\"",
+            "\"a/\\303\"",
+            "\"a/unclosed",
+            "\"\"",
+            "\"a/foo\\\"",
+        ] {
+            assert!(
+                unquote_header_path(bad).is_err(),
+                "expected malformed quoted path {bad:?} to be rejected"
+            );
+        }
+
+        // CR/LF header injection is rejected by `normalize_section_quoted_prefixes`.
+        let crlf_injection = "--- \"a/foo\\n+++ b/evil\"\n+++ \"b/bar\"\n@@ -1 +1 @@\n-old\n+new\n";
+        assert!(
+            normalize_section_quoted_prefixes(crlf_injection).is_err(),
+            "CR/LF control bytes in header path must be rejected"
+        );
+
+        // Paths with escaped quotes or tabs stay C-quoted idempotently across double normalization.
+        let quoted_section = concat!(
+            "diff --git \"a/say\\\"hi\\\".txt\" \"b/say\\\"hi\\\".txt\"\n",
+            "--- \"a/say\\\"hi\\\".txt\"\n",
+            "+++ \"b/say\\\"hi\\\".txt\"\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        let once = normalize_section_quoted_prefixes(quoted_section).expect("first pass");
+        let twice = normalize_section_quoted_prefixes(once.as_ref()).expect("second pass");
+        assert_eq!(once.as_ref(), twice.as_ref());
+        let mut budget = PatchMemoryBudget::new(MAX_TOTAL_PATCH_DECODED_BYTES);
+        let headers = parse_section_headers_metadata(twice.as_ref(), 1, &mut budget)
+            .expect("headers parse after double normalization");
+        assert_eq!(headers.git_old.as_deref(), Some("say\"hi\".txt"));
+        assert_eq!(headers.git_new.as_deref(), Some("say\"hi\".txt"));
     }
 }

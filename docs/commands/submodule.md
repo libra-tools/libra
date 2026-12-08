@@ -161,7 +161,7 @@ Other subcommands emit `{ "ok": true, "command": "submodule", "data": { "subcomm
 | `.gitmodules` & `0o160000` gitlinks | Supported | Supported | N/A |
 | Shallow recommendations (`--[no-]recommend-shallow`) | Supported | Supported | N/A |
 | `clone --recurse-submodules` / `--shallow-submodules` / `--remote-submodules` / `--also-filter-submodules` / `-j` | Supported | Supported | N/A |
-| `grep --recurse-submodules` content search | Deferred (`DEFER-SM-03`) | Supported | N/A |
+| `grep --recurse-submodules` content search | Supported | Supported | N/A |
 | Structured JSON output | `--json` / `--machine` | N/A | N/A |
 
 ## Exit Codes & Error Handling

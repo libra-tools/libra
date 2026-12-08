@@ -10467,3 +10467,214 @@ fn fetch_multi_refspec_atomic_and_dry_run_cfp25() {
         ]
     );
 }
+
+/// CFP-19 (Issue #876 / DEFER-CL-03 / TC-1382 / `t/t5510-fetch.sh#30`):
+/// 1. `clone` writes `+refs/heads/*:refs/remotes/origin/*` to `remote.origin.fetch`
+///    and `remote add remote_one ./one` writes `+refs/heads/*:refs/remotes/remote_one/*`.
+/// 2. `clone`, `config --add remote.origin.fetch 'refs/heads/main:refs/remotes/origin/pr/42'`,
+///    and `fetch --prune origin` create `refs/remotes/origin/pr/42` while keeping
+///    `refs/remotes/origin/main`.
+/// 3. Full `t5510#30`: upstream `update-ref refs/pull/42/head <oid>` with overlapping
+///    refspecs (`+refs/heads/*:refs/remotes/origin/*` and `+refs/pull/*/head:refs/remotes/origin/pr/*`)
+///    and `fetch --prune` fetches and subsequently prunes `refs/remotes/origin/pr/42`
+///    without pruning `refs/remotes/origin/main`.
+/// 4. Custom-namespace stale ref created via `update-ref refs/hidden/foo/otherbranch`
+///    is cleanly pruned by `fetch --prune --refmap="" origin "+refs/heads/*:refs/hidden/*"`.
+#[test]
+fn cfp19_remote_origin_fetch_clone_remote_add_and_overlapping_refspec_prune_tc1382() {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    init_repo_via_cli(&src);
+    run_libra_command(&["config", "set", "user.name", "CFP19"], &src);
+    run_libra_command(&["config", "set", "user.email", "cfp19@example.com"], &src);
+    fs::write(src.join("a.txt"), "v1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &src), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &src),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(src.join("a.txt"), "v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &src), "add a.txt v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &src),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+
+    // AC2: `clone` default `remote.origin.fetch` and `remote add` default `remote.<name>.fetch`.
+    let dst = root.path().join("dst");
+    assert_cli_success(
+        &run_libra_command(
+            &["clone", src.to_str().unwrap(), dst.to_str().unwrap()],
+            root.path(),
+        ),
+        "clone src dst",
+    );
+    let origin_fetch = run_libra_command(&["config", "--get-all", "remote.origin.fetch"], &dst);
+    assert_cli_success(&origin_fetch, "config --get-all remote.origin.fetch");
+    assert_eq!(
+        String::from_utf8_lossy(&origin_fetch.stdout).trim(),
+        "+refs/heads/*:refs/remotes/origin/*"
+    );
+
+    let one_repo = root.path().join("one");
+    fs::create_dir_all(&one_repo).unwrap();
+    init_repo_via_cli(&one_repo);
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "remote_one", one_repo.to_str().unwrap()],
+            &dst,
+        ),
+        "remote add remote_one",
+    );
+    let remote_one_fetch =
+        run_libra_command(&["config", "--get-all", "remote.remote_one.fetch"], &dst);
+    assert_cli_success(
+        &remote_one_fetch,
+        "config --get-all remote.remote_one.fetch",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&remote_one_fetch.stdout).trim(),
+        "+refs/heads/*:refs/remotes/remote_one/*"
+    );
+
+    // AC3 (DEFER-CL-03): clone + config --add remote.origin.fetch + fetch --prune origin.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "refs/heads/main:refs/remotes/origin/pr/42",
+            ],
+            &dst,
+        ),
+        "config --add remote.origin.fetch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prune", "origin"], &dst),
+        "fetch --prune origin (DEFER-CL-03)",
+    );
+    let pr42 = run_libra_command(&["rev-parse", "refs/remotes/origin/pr/42"], &dst);
+    assert_cli_success(&pr42, "rev-parse refs/remotes/origin/pr/42");
+    assert_eq!(String::from_utf8_lossy(&pr42.stdout).trim(), c2);
+    let origin_main = run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &dst);
+    assert_cli_success(&origin_main, "rev-parse refs/remotes/origin/main");
+    assert_eq!(String::from_utf8_lossy(&origin_main.stdout).trim(), c2);
+
+    // AC4 (TC-1382 / t/t5510-fetch.sh#30): upstream `update-ref refs/pull/42/head` +
+    // overlapping refspecs + `fetch --prune` create and prune cleanly.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/pull/42/head", &c1], &src),
+        "upstream update-ref refs/pull/42/head",
+    );
+    let dst2 = root.path().join("dst2");
+    assert_cli_success(
+        &run_libra_command(
+            &["clone", src.to_str().unwrap(), dst2.to_str().unwrap()],
+            root.path(),
+        ),
+        "clone src dst2",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/pull/*/head:refs/remotes/origin/pr/*",
+            ],
+            &dst2,
+        ),
+        "config --add overlapping pull refspec",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prune", "origin"], &dst2),
+        "fetch --prune overlapping pull refspec",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/remotes/origin/pr/42"], &dst2).stdout
+        )
+        .trim(),
+        c1,
+        "overlapping refspec must fetch refs/pull/42/head into refs/remotes/origin/pr/42"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &dst2).stdout
+        )
+        .trim(),
+        c2,
+        "refs/remotes/origin/main must remain intact"
+    );
+
+    // Delete refs/pull/42/head on upstream; fetch --prune removes pr/42 while keeping main.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "-d", "refs/pull/42/head"], &src),
+        "upstream delete refs/pull/42/head",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prune", "origin"], &dst2),
+        "fetch --prune after deleting pull/42/head",
+    );
+    assert!(
+        !run_libra_command(
+            &["show-ref", "--verify", "refs/remotes/origin/pr/42"],
+            &dst2
+        )
+        .status
+        .success(),
+        "stale refs/remotes/origin/pr/42 must be pruned"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &dst2).stdout
+        )
+        .trim(),
+        c2,
+        "refs/remotes/origin/main must survive pruning of pr/42"
+    );
+
+    // Also verify pruning a generic ref created by `update-ref refs/hidden/foo/otherbranch`.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/hidden/foo/otherbranch", &c1], &dst2),
+        "seed generic refs/hidden/foo/otherbranch",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "fetch",
+                "--prune",
+                "--refmap=",
+                "origin",
+                "+refs/heads/*:refs/hidden/*",
+            ],
+            &dst2,
+        ),
+        "fetch --prune --refmap='' custom hidden namespace",
+    );
+    assert!(
+        !run_libra_command(
+            &["show-ref", "--verify", "refs/hidden/foo/otherbranch"],
+            &dst2
+        )
+        .status
+        .success(),
+        "stale generic ref refs/hidden/foo/otherbranch must be pruned"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/hidden/main"], &dst2).stdout
+        )
+        .trim(),
+        c2
+    );
+}

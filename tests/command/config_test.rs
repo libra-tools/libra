@@ -15252,3 +15252,209 @@ fn gic16_reject_invalid_extension_writes_across_mutations() {
         "allow setting core.repositoryformatversion=0",
     );
 }
+
+/// LSD-07 (`#950`): Valueless config keys work across root `-c <key>` without
+/// `=`, `--file` INI parsing, and persisted SQLite / Redb repository config
+/// without turning into empty strings `""`.
+#[tokio::test]
+async fn config_valueless_keys_cli_file_and_db_roundtrip_lsd07() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init");
+
+    // 1. Root `-c <key>` without `=` behaves as Git's implicit-NULL valueless key.
+    let get_bool = run_libra_command(
+        &[
+            "-c",
+            "custom.flag",
+            "config",
+            "--bool",
+            "--get",
+            "custom.flag",
+        ],
+        p,
+    );
+    assert_cli_success(&get_bool, "-c custom.flag --bool --get");
+    assert_eq!(String::from_utf8_lossy(&get_bool.stdout).trim(), "true");
+
+    let get_bool_or_int = run_libra_command(
+        &[
+            "-c",
+            "custom.flag",
+            "config",
+            "--type=bool-or-int",
+            "--get",
+            "custom.flag",
+        ],
+        p,
+    );
+    assert_cli_success(&get_bool_or_int, "-c custom.flag --type=bool-or-int");
+    assert_eq!(
+        String::from_utf8_lossy(&get_bool_or_int.stdout).trim(),
+        "true"
+    );
+
+    let get_bool_or_str = run_libra_command(
+        &[
+            "-c",
+            "custom.flag",
+            "config",
+            "--type=bool-or-str",
+            "--get",
+            "custom.flag",
+        ],
+        p,
+    );
+    assert_cli_success(&get_bool_or_str, "-c custom.flag --type=bool-or-str");
+    assert_eq!(
+        String::from_utf8_lossy(&get_bool_or_str.stdout).trim(),
+        "true"
+    );
+
+    let get_raw = run_libra_command(&["-c", "custom.flag", "config", "--get", "custom.flag"], p);
+    assert_cli_success(&get_raw, "-c custom.flag --get");
+    assert_eq!(String::from_utf8_lossy(&get_raw.stdout), "\n");
+
+    let get_int = run_libra_command(
+        &[
+            "-c",
+            "custom.flag",
+            "config",
+            "--type=int",
+            "--get",
+            "custom.flag",
+        ],
+        p,
+    );
+    assert!(
+        !get_int.status.success(),
+        "valueless key must fail --type=int"
+    );
+
+    // Explicit empty `-c custom.flag=` remains distinct (`false` under `--bool`).
+    let empty_bool = run_libra_command(
+        &[
+            "-c",
+            "custom.flag=",
+            "config",
+            "--bool",
+            "--get",
+            "custom.flag",
+        ],
+        p,
+    );
+    assert_cli_success(&empty_bool, "-c custom.flag= --bool --get");
+    assert_eq!(String::from_utf8_lossy(&empty_bool.stdout).trim(), "false");
+
+    // Malformed & protected valueless `-c` keys stay rejected.
+    for bad in [
+        "nodot",
+        ".var",
+        "core.",
+        "vault.env.foo",
+        "core.objectformat",
+        "upgrade.mode",
+    ] {
+        let out = run_libra_command(&["-c", bad, "status"], p);
+        assert!(
+            !out.status.success(),
+            "malformed/protected valueless `-c {bad}` must fail"
+        );
+    }
+
+    // 2. `--file` INI preserves valueless keys distinct from empty-string keys.
+    let ini_path = p.join("valueless.gitconfig");
+    std::fs::write(
+        &ini_path,
+        "[log]\n\tdecorate\n\texcludeDecoration\n\tempty =\n",
+    )
+    .expect("write ini");
+    let ini_str = ini_path.to_str().expect("utf8 path");
+
+    let file_list = run_libra_command(&["config", "--file", ini_str, "--list"], p);
+    assert_cli_success(&file_list, "--file --list");
+    assert_eq!(
+        String::from_utf8_lossy(&file_list.stdout),
+        "log.decorate\nlog.excludedecoration\nlog.empty=\n"
+    );
+
+    let file_list_z = run_libra_command(&["config", "--file", ini_str, "--list", "-z"], p);
+    assert_cli_success(&file_list_z, "--file --list -z");
+    assert_eq!(
+        file_list_z.stdout,
+        b"log.decorate\0log.excludedecoration\0log.empty\n\0"
+    );
+
+    let file_bool = run_libra_command(
+        &[
+            "config",
+            "--file",
+            ini_str,
+            "--bool",
+            "--get",
+            "log.decorate",
+        ],
+        p,
+    );
+    assert_cli_success(&file_bool, "--file --bool --get log.decorate");
+    assert_eq!(String::from_utf8_lossy(&file_bool.stdout).trim(), "true");
+
+    let file_empty_bool = run_libra_command(
+        &["config", "--file", ini_str, "--bool", "--get", "log.empty"],
+        p,
+    );
+    assert_cli_success(&file_empty_bool, "--file --bool --get log.empty");
+    assert_eq!(
+        String::from_utf8_lossy(&file_empty_bool.stdout).trim(),
+        "false"
+    );
+
+    // 3. Persisted valueless key in repository store (SQLite OR pure-Redb) roundtrips cleanly.
+    let store = libra::storage::runtime::open_repo_config_store_read_write(&p.join(".libra"))
+        .await
+        .expect("open repo config store");
+    libra::internal::config::ConfigKv::set_valueless_with_store(store.as_ref(), "log.decorate")
+        .await
+        .expect("seed valueless log.decorate");
+    libra::internal::config::ConfigKv::set_with_store(store.as_ref(), "log.empty", "", false)
+        .await
+        .expect("seed empty log.empty");
+    drop(store);
+
+    let db_bool = run_libra_command(&["config", "--local", "--bool", "--get", "log.decorate"], p);
+    assert_cli_success(&db_bool, "--local --bool --get log.decorate");
+    assert_eq!(String::from_utf8_lossy(&db_bool.stdout).trim(), "true");
+
+    let db_raw = run_libra_command(&["config", "--local", "--get", "log.decorate"], p);
+    assert_cli_success(&db_raw, "--local --get log.decorate");
+    assert_eq!(String::from_utf8_lossy(&db_raw.stdout), "\n");
+
+    let db_list = run_libra_command(&["config", "--local", "--list"], p);
+    assert_cli_success(&db_list, "--local --list");
+    let db_list_text = String::from_utf8_lossy(&db_list.stdout);
+    assert!(
+        db_list_text.lines().any(|line| line == "log.decorate"),
+        "valueless key must render without `=` in --list:\n{db_list_text}"
+    );
+    assert!(
+        db_list_text.lines().any(|line| line == "log.empty="),
+        "empty key must render with `=` in --list:\n{db_list_text}"
+    );
+
+    let db_list_z = run_libra_command(&["config", "--local", "--list", "-z"], p);
+    assert_cli_success(&db_list_z, "--local --list -z");
+    assert!(
+        db_list_z
+            .stdout
+            .windows(b"log.decorate\0".len())
+            .any(|w| w == b"log.decorate\0"),
+        "valueless key must omit newline under -z"
+    );
+    assert!(
+        db_list_z
+            .stdout
+            .windows(b"log.empty\n\0".len())
+            .any(|w| w == b"log.empty\n\0"),
+        "empty key must include newline under -z"
+    );
+}

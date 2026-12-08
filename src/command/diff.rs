@@ -1342,6 +1342,13 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
         }
     }
     validate_combined_diff_args(&args)?;
+    crate::utils::attributes::resolve_and_cache_effective_attr_source()
+        .await
+        .map_err(|msg| {
+            CliError::fatal(msg)
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+                .with_exit_code(128)
+        })?;
     let diff_algorithm = resolve_diff_algorithm(&args).map_err(CliError::from)?;
     parse_diff_filter(args.diff_filter.as_deref()).map_err(CliError::from)?;
     let pickaxe = parse_diff_pickaxe(&args).map_err(CliError::from)?;
@@ -1391,29 +1398,45 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
         apply_orderfile(&mut result, patterns).map_err(CliError::from)?;
     }
     apply_rotate_or_skip(&args, &mut result).map_err(CliError::from)?;
-    // External-driver output is verbatim: skip the internal relative-path rewrite
-    // and word-diff transforms (they would mangle the driver's own format).
-    if !result.external_diff_applied {
-        apply_relative_filter(&args, &mut result);
-        apply_word_diff(
-            &args,
-            &word_diff,
-            &mut result,
-            output,
-            io::stdout().is_terminal(),
-        )?;
-        apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
-    }
+    let stdout_is_terminal = io::stdout().is_terminal();
+    let word_diff_color_enabled = word_diff_should_colorize(&word_diff, output, stdout_is_terminal);
     let palette = if !result.external_diff_applied
         && !output.is_json()
         && !output.quiet
         && patch_body_is_shown(&args)
-        && should_colorize_output(output)
+        && (should_colorize_output(output) || word_diff_color_enabled)
     {
         options::load_diff_color_palette().await
     } else {
         options::DiffColorPalette::default()
     };
+    // External-driver output is verbatim: skip the internal relative-path rewrite
+    // and word-diff transforms (they would mangle the driver's own format).
+    if !result.external_diff_applied {
+        let rel_prefix = relative_prefix(&args);
+        apply_relative_filter(&args, &mut result);
+        apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
+        let per_file_word_regexes = if should_run_word_diff(&args, &word_diff, output) {
+            resolve_word_diff_regexes_for_files(
+                &result.files,
+                rel_prefix.as_deref(),
+                &word_diff,
+                true,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        apply_word_diff(
+            &args,
+            &word_diff,
+            &mut result,
+            output,
+            stdout_is_terminal,
+            &palette,
+            &per_file_word_regexes,
+        )?;
+    }
     render_diff_output(
         &args,
         &result,
@@ -2702,6 +2725,7 @@ async fn compute_no_index_diff_with_budget(
     let diff_algorithm = resolve_diff_algorithm(args).map_err(CliError::from)?;
     let ignore_regexes =
         parse_ignore_matching_lines(&args.ignore_matching_lines).map_err(CliError::from)?;
+    let word_diff = resolve_word_diff_options(args)?;
     options::resolve_cli_rename_limit(args).map_err(CliError::from)?;
     options::parse_color_moved_ws(&args.color_moved_ws).map_err(CliError::from)?;
     let ws_error_highlight =
@@ -2710,6 +2734,15 @@ async fn compute_no_index_diff_with_budget(
         .await
         .map_err(CliError::from)?;
     let in_repo = util::require_repo().is_ok();
+    if in_repo {
+        crate::utils::attributes::resolve_and_cache_effective_attr_source()
+            .await
+            .map_err(|msg| {
+                CliError::fatal(msg)
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
+                    .with_exit_code(128)
+            })?;
+    }
     let color_moved = options::resolve_effective_color_moved(args, in_repo)
         .await
         .map_err(CliError::from)?;
@@ -2727,10 +2760,12 @@ async fn compute_no_index_diff_with_budget(
     } else {
         true
     };
+    let stdout_is_terminal = io::stdout().is_terminal();
+    let word_diff_color_enabled = word_diff_should_colorize(&word_diff, output, stdout_is_terminal);
     let palette = if !output.is_json()
         && !output.quiet
         && patch_body_is_shown(args)
-        && should_colorize_output(output)
+        && (should_colorize_output(output) || word_diff_color_enabled)
     {
         options::load_diff_color_palette().await
     } else {
@@ -3351,6 +3386,19 @@ async fn compute_no_index_diff_with_budget(
         apply_orderfile(&mut result, patterns).map_err(CliError::from)?;
     }
     apply_rotate_or_skip(args, &mut result).map_err(CliError::from)?;
+    if should_run_word_diff(args, &word_diff, output) {
+        let per_file_word_regexes =
+            resolve_word_diff_regexes_for_files(&result.files, None, &word_diff, in_repo).await?;
+        apply_word_diff(
+            args,
+            &word_diff,
+            &mut result,
+            output,
+            stdout_is_terminal,
+            &palette,
+            &per_file_word_regexes,
+        )?;
+    }
     Ok((
         result,
         color_moved,
@@ -3961,6 +4009,13 @@ pub(crate) async fn run_diff_for_service_word_diff(
     if util::require_repo().is_err() {
         return Err(DiffError::NotInRepo.into());
     }
+    crate::utils::attributes::resolve_and_cache_effective_attr_source()
+        .await
+        .map_err(|msg| {
+            CliError::fatal(msg)
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+                .with_exit_code(128)
+        })?;
     resolve_positional_revisions(&mut args)
         .await
         .map_err(CliError::from)?;
@@ -3997,10 +4052,25 @@ pub(crate) async fn run_diff_for_service_word_diff(
     .await
     .map_err(CliError::from)?;
     if !result.external_diff_applied {
-        if word_diff.mode.is_some() {
-            apply_word_diff(&args, &word_diff, &mut result, &output, false)?;
-        }
         apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
+        if should_run_word_diff(&args, &word_diff, &output) {
+            let palette = if color_enabled {
+                options::load_diff_color_palette().await
+            } else {
+                options::DiffColorPalette::default()
+            };
+            let per_file_word_regexes =
+                resolve_word_diff_regexes_for_files(&result.files, None, &word_diff, true).await?;
+            apply_word_diff(
+                &args,
+                &word_diff,
+                &mut result,
+                &output,
+                false,
+                &palette,
+                &per_file_word_regexes,
+            )?;
+        }
     }
     Ok(result)
 }
@@ -4274,11 +4344,12 @@ pub(crate) fn word_diff_transform_patch(
     let Some(mode) = resolved.mode else {
         return Ok(patch.to_string());
     };
-    let color = mode == WordDiffMode::Color && color_enabled;
-    Ok(word_diff_transform(
+    let palette = options::DiffColorPalette::default();
+    Ok(word_diff_transform_with_palette(
         patch,
         mode,
-        color,
+        color_enabled,
+        &palette,
         resolved.regex.as_ref(),
     ))
 }
@@ -4314,7 +4385,7 @@ fn resolve_word_diff_parts(
     Ok(ResolvedWordDiff {
         mode,
         regex,
-        force_auto_color: color_words.is_some(),
+        force_auto_color: mode == Some(WordDiffMode::Color),
     })
 }
 
@@ -4353,8 +4424,134 @@ fn resolve_word_diff_options(args: &DiffArgs) -> CliResult<ResolvedWordDiff> {
     Ok(ResolvedWordDiff {
         mode,
         regex,
-        force_auto_color: args.color_words.is_some(),
+        force_auto_color: mode == Some(WordDiffMode::Color),
     })
+}
+
+fn should_run_word_diff(
+    args: &DiffArgs,
+    resolved: &ResolvedWordDiff,
+    output: &OutputConfig,
+) -> bool {
+    resolved.mode.is_some()
+        && !(args.check
+            || args.name_only
+            || args.name_status
+            || args.numstat
+            || stat_output_requested(args)
+            || args.shortstat
+            || args.summary
+            || args.dirstat.is_some()
+            || args.raw
+            || args.no_patch
+            || output.is_json()
+            || (output.quiet && args.output.is_none()))
+}
+
+fn word_diff_should_colorize(
+    resolved: &ResolvedWordDiff,
+    output: &OutputConfig,
+    stdout_is_terminal: bool,
+) -> bool {
+    resolved.mode.is_some()
+        && match output.color {
+            ColorChoice::Always => true,
+            ColorChoice::Never => false,
+            ColorChoice::Auto => resolved.force_auto_color || stdout_is_terminal,
+        }
+}
+
+/// Resolve per-file `wordRegex` patterns for `files` following Git's exact
+/// precedence: CLI `--word-diff-regex` / `--color-words=<pat>` > `.gitattributes`
+/// `diff.<driver>.wordRegex` > `diff.wordRegex` config > default whitespace.
+/// Scoped per file so one file's driver regex never leaks to subsequent files.
+async fn resolve_word_diff_regexes_for_files(
+    files: &[DiffFileStat],
+    relative_strip: Option<&str>,
+    resolved: &ResolvedWordDiff,
+    in_repo: bool,
+) -> CliResult<Vec<Option<regex::Regex>>> {
+    if resolved.regex.is_some() || files.is_empty() {
+        return Ok(vec![None; files.len()]);
+    }
+    let config_target = if in_repo {
+        crate::internal::config::LocalIdentityTarget::CurrentRepo
+    } else {
+        crate::internal::config::LocalIdentityTarget::None
+    };
+    let read_config_pattern = |key: String| async move {
+        match crate::internal::config::read_cascaded_config_value_strict(config_target, &key).await
+        {
+            Ok(Some(value)) if !value.is_empty() => Ok(Some(value)),
+            Ok(_) => Ok(None),
+            Err(error) => Err(
+                CliError::fatal(format!("failed to read config '{key}': {error}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            ),
+        }
+    };
+    let compile_config_regex = |source_key: &str, pattern: &str| -> CliResult<regex::Regex> {
+        regex::Regex::new(pattern).map_err(|error| {
+            CliError::fatal(format!("invalid {source_key} '{pattern}': {error}"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128)
+        })
+    };
+
+    let global_word_pattern = read_config_pattern("diff.wordRegex".to_string()).await?;
+    let mut compiled_global: Option<regex::Regex> = None;
+    let mut driver_patterns: HashMap<String, Option<regex::Regex>> = HashMap::new();
+    let mut per_file = Vec::with_capacity(files.len());
+
+    for file in files {
+        let mut selected: Option<regex::Regex> = None;
+        if in_repo {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(old_no_index) = file.no_index_old_path.as_deref() {
+                candidates.push(PathBuf::from(old_no_index));
+            }
+            if let Some(from) = file.rename_from.as_deref() {
+                let full_from = match relative_strip {
+                    Some(strip) => format!("{strip}{from}"),
+                    None => from.to_string(),
+                };
+                candidates.push(PathBuf::from(full_from));
+            }
+            let full_new = match relative_strip {
+                Some(strip) => format!("{strip}{}", file.path),
+                None => file.path.clone(),
+            };
+            candidates.push(PathBuf::from(full_new));
+
+            let driver = candidates
+                .iter()
+                .find_map(|candidate| crate::utils::attributes::diff_driver_for_path(candidate));
+            if let Some(driver) = driver {
+                if !driver_patterns.contains_key(&driver) {
+                    let key = format!("diff.{driver}.wordRegex");
+                    let compiled = match read_config_pattern(key.clone()).await? {
+                        Some(pattern) => Some(compile_config_regex(&key, &pattern)?),
+                        None => None,
+                    };
+                    driver_patterns.insert(driver.clone(), compiled);
+                }
+                if let Some(Some(regex)) = driver_patterns.get(&driver) {
+                    selected = Some(regex.clone());
+                }
+            }
+        }
+        if selected.is_none()
+            && let Some(pattern) = global_word_pattern.as_deref()
+        {
+            if compiled_global.is_none() {
+                compiled_global = Some(compile_config_regex("diff.wordRegex", pattern)?);
+            }
+            selected = compiled_global.clone();
+        }
+        per_file.push(selected);
+    }
+
+    Ok(per_file)
 }
 
 /// Apply `--word-diff`: rewrite each file's unified diff body into word-diff
@@ -4366,82 +4563,98 @@ fn apply_word_diff(
     result: &mut DiffOutput,
     output: &OutputConfig,
     stdout_is_terminal: bool,
+    palette: &options::DiffColorPalette,
+    per_file_regexes: &[Option<regex::Regex>],
 ) -> CliResult<()> {
     let Some(mode) = resolved.mode else {
         return Ok(());
     };
-    // Word-diff only rewrites the textual patch body. Summary/check/JSON paths
-    // read `raw_diff` (or the per-file stats) differently — e.g. `--check`
-    // scans `raw_diff` for added-line whitespace errors — so leave it untouched
-    // for them (matching Git, where those modes ignore `--word-diff`). A
-    // status-only `--quiet` with no `--output` emits no patch, so skip the
-    // (potentially large) transform; `--quiet --output <file>` still writes the
-    // file and so must run it.
-    if args.check
-        || args.name_only
-        || args.name_status
-        || args.numstat
-        || stat_output_requested(args)
-        || args.shortstat
-        || args.summary
-        || args.dirstat.is_some()
-        || args.raw
-        || args.no_patch
-        || output.is_json()
-        || (output.quiet && args.output.is_none())
-    {
+    if !should_run_word_diff(args, resolved, output) {
         return Ok(());
     }
-    // `plain` must stay bracketed even on a terminal or under `--color=always`.
-    // `--word-diff=color` follows the global color policy, while the dedicated
-    // `--color-words` shorthand enables color under `auto` even when redirected
-    // (matching Git's shorthand); an explicit global `--color=never` still wins.
-    let color = mode == WordDiffMode::Color
-        && match output.color {
-            ColorChoice::Always => true,
-            ColorChoice::Never => false,
-            ColorChoice::Auto => resolved.force_auto_color || stdout_is_terminal,
-        };
-    for file in &mut result.files {
-        file.raw_diff = word_diff_transform(&file.raw_diff, mode, color, resolved.regex.as_ref());
+    let color = word_diff_should_colorize(resolved, output, stdout_is_terminal);
+    for (idx, file) in result.files.iter_mut().enumerate() {
+        let effective_regex = resolved
+            .regex
+            .as_ref()
+            .or_else(|| per_file_regexes.get(idx).and_then(Option::as_ref));
+        file.raw_diff =
+            word_diff_transform_with_palette(&file.raw_diff, mode, color, palette, effective_regex);
     }
     Ok(())
 }
 
 /// Rewrite one file's unified diff text into the chosen word-diff mode. Header
-/// lines (`diff --git`, `index`, `---`, `+++`, `@@`) are preserved; each hunk's
-/// body is reconstructed into its old side (context + removed lines) and new
-/// side (context + added lines), word-diffed, and re-rendered.
-fn word_diff_transform(
+/// lines (`diff --git`, `index`, `---`, `+++`, `@@`) are preserved (and colored
+/// when `color` is enabled); each contiguous `-`/`+` run within a hunk is
+/// word-diffed while unchanged context lines flush through verbatim.
+fn word_diff_transform_with_palette(
     raw_diff: &str,
     mode: WordDiffMode,
     color: bool,
+    palette: &options::DiffColorPalette,
     regex: Option<&regex::Regex>,
 ) -> String {
     let lines: Vec<&str> = raw_diff.lines().collect();
     let mut out = String::new();
     let mut i = 0;
+    let flush_change_run =
+        |out: &mut String, old_lines: &mut Vec<&str>, new_lines: &mut Vec<&str>| {
+            if old_lines.is_empty() && new_lines.is_empty() {
+                return;
+            }
+            let with_trailing = |lines: &[&str]| -> String {
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", lines.join("\n"))
+                }
+            };
+            let old_side = with_trailing(old_lines);
+            let new_side = with_trailing(new_lines);
+            out.push_str(&render_word_diff_with_palette(
+                &old_side, &new_side, mode, color, palette, regex,
+            ));
+            old_lines.clear();
+            new_lines.clear();
+        };
     while i < lines.len() {
         let line = lines[i];
         if !line.starts_with("@@") {
-            out.push_str(line);
+            if color {
+                out.push_str(&format_word_diff_meta_line(line, palette));
+            } else {
+                out.push_str(line);
+            }
             out.push('\n');
             i += 1;
             continue;
         }
-        // Hunk header: keep it, then collect the body up to the next hunk/EOF.
-        out.push_str(line);
+        // Hunk header: keep it (coloring frag + optional funcname when `color`).
+        if color {
+            out.push_str(&format_word_diff_frag_line(line, palette));
+        } else {
+            out.push_str(line);
+        }
         out.push('\n');
         i += 1;
         let mut old_lines: Vec<&str> = Vec::new();
         let mut new_lines: Vec<&str> = Vec::new();
-        while i < lines.len() && !lines[i].starts_with("@@") {
+        while i < lines.len()
+            && !lines[i].starts_with("@@")
+            && !lines[i].starts_with("diff --git")
+            && !lines[i].starts_with("diff --cc")
+        {
             let body = lines[i];
             match body.as_bytes().first() {
                 Some(b' ') => {
-                    let content = &body[1..];
-                    old_lines.push(content);
-                    new_lines.push(content);
+                    flush_change_run(&mut out, &mut old_lines, &mut new_lines);
+                    out.push_str(&format_word_diff_context_line(
+                        &body[1..],
+                        mode,
+                        color,
+                        palette,
+                    ));
                 }
                 Some(b'-') => old_lines.push(&body[1..]),
                 Some(b'+') => new_lines.push(&body[1..]),
@@ -4451,19 +4664,7 @@ fn word_diff_transform(
             }
             i += 1;
         }
-        // Append the trailing newline that each hunk line carried in the source
-        // (the common case — files ending in a newline), so the final line break
-        // is word-diffed too (e.g. porcelain's closing `~`).
-        let with_trailing = |lines: &[&str]| -> String {
-            if lines.is_empty() {
-                String::new()
-            } else {
-                format!("{}\n", lines.join("\n"))
-            }
-        };
-        let old_side = with_trailing(&old_lines);
-        let new_side = with_trailing(&new_lines);
-        out.push_str(&render_word_diff(&old_side, &new_side, mode, color, regex));
+        flush_change_run(&mut out, &mut old_lines, &mut new_lines);
     }
     out
 }
@@ -9051,10 +9252,13 @@ fn compute_unified_hunks_with_inter_hunk_context_into(
     writer: &mut BoundedDiffWriter,
 ) -> Result<(), DiffBudgetExceeded> {
     let indent_heuristic = diff_algorithm.indent_heuristic();
+    let run_compact_rediff =
+        indent_heuristic || matches!(diff_algorithm.inner(), DiffAlgorithm::Histogram);
+    let backend = diff_algorithm.backend();
     let mut finalize =
         |mut changes: Vec<(ChangeTag, &str, bool)>| -> Result<(), DiffBudgetExceeded> {
-            if indent_heuristic {
-                changes = apply_indent_heuristic_changes(changes);
+            if run_compact_rediff {
+                changes = apply_compact_and_rediff_changes(changes, indent_heuristic, backend);
             }
             assemble_unified_hunks_into(
                 &changes,
@@ -9393,15 +9597,6 @@ fn compact_group_slide_up<T: PartialEq>(
     }
 }
 
-fn compact_change_groups<T: PartialEq>(
-    keys: &[T],
-    score_lines: &[&str],
-    rchg: &mut [bool],
-    rchg_other: &[bool],
-) {
-    compact_change_groups_with_heuristic(keys, score_lines, rchg, rchg_other, true);
-}
-
 fn compact_change_groups_with_heuristic<T: PartialEq>(
     keys: &[T],
     score_lines: &[&str],
@@ -9540,8 +9735,104 @@ pub(crate) fn compact_equal_pairs(
     pairs
 }
 
-fn apply_indent_heuristic_changes<'a>(
+/// Upper bound on compaction + shifted/merged group re-diff passes so a
+/// pathological input can never loop unboundedly.
+/// Run Git's `xdiff/xdiffi.c:xdl_change_compact` hunk compaction together with
+/// Git's shifted/merged diff group re-diff pass (`t4074`): after compacting
+/// both sides once, scan every paired non-empty change block
+/// `(old_keys[s1..e1], new_keys[s2..e2])` that shares at least one equal
+/// comparison key (e.g. exposed by shifting/merging a `--histogram` group) and
+/// re-diff that bounded span using `rediff_backend` (preserving active
+/// normalized comparison keys such as `-w`/`--ignore-all-space`).
+#[allow(clippy::too_many_arguments)]
+fn compact_and_rediff_change_groups<T: PartialEq + Eq + Ord + std::hash::Hash>(
+    old_keys: &[T],
+    old_score_lines: &[&str],
+    new_keys: &[T],
+    new_score_lines: &[&str],
+    rchg1: &mut [bool],
+    rchg2: &mut [bool],
+    use_indent_heuristic: bool,
+    rediff_backend: Algorithm,
+) {
+    compact_change_groups_with_heuristic(
+        old_keys,
+        old_score_lines,
+        rchg1,
+        rchg2,
+        use_indent_heuristic,
+    );
+    compact_change_groups_with_heuristic(
+        new_keys,
+        new_score_lines,
+        rchg2,
+        rchg1,
+        use_indent_heuristic,
+    );
+
+    let (mut i1, mut i2) = (0usize, 0usize);
+    while i1 < rchg1.len() || i2 < rchg2.len() {
+        let s1 = i1;
+        while i1 < rchg1.len() && rchg1[i1] {
+            i1 += 1;
+        }
+        let e1 = i1;
+        let s2 = i2;
+        while i2 < rchg2.len() && rchg2[i2] {
+            i2 += 1;
+        }
+        let e2 = i2;
+
+        if e1 > s1 && e2 > s2 {
+            let old_slice = &old_keys[s1..e1];
+            let new_slice = &new_keys[s2..e2];
+            let has_shared_key = if old_slice.len() <= new_slice.len() {
+                let set: HashSet<&T> = old_slice.iter().collect();
+                new_slice.iter().any(|key| set.contains(key))
+            } else {
+                let set: HashSet<&T> = new_slice.iter().collect();
+                old_slice.iter().any(|key| set.contains(key))
+            };
+            if has_shared_key {
+                let mut ops = similar::capture_diff_slices(rediff_backend, old_slice, new_slice);
+                let mut matched_any = ops
+                    .iter()
+                    .any(|op| matches!(op, similar::DiffOp::Equal { len, .. } if *len > 0));
+                if !matched_any && rediff_backend != Algorithm::Myers {
+                    ops = similar::capture_diff_slices(Algorithm::Myers, old_slice, new_slice);
+                    matched_any = ops
+                        .iter()
+                        .any(|op| matches!(op, similar::DiffOp::Equal { len, .. } if *len > 0));
+                }
+                if matched_any {
+                    for op in &ops {
+                        if let similar::DiffOp::Equal {
+                            old_index,
+                            new_index,
+                            len,
+                        } = *op
+                        {
+                            for offset in 0..len {
+                                rchg1[s1 + old_index + offset] = false;
+                                rchg2[s2 + new_index + offset] = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if i1 < rchg1.len() && i2 < rchg2.len() {
+            i1 += 1;
+            i2 += 1;
+        }
+    }
+}
+
+fn apply_compact_and_rediff_changes<'a>(
     changes: Vec<(ChangeTag, &'a str, bool)>,
+    use_indent_heuristic: bool,
+    rediff_backend: Algorithm,
 ) -> Vec<(ChangeTag, &'a str, bool)> {
     let mut old_lines: Vec<(&'a str, bool)> = Vec::new();
     let mut new_lines: Vec<(&'a str, bool)> = Vec::new();
@@ -9569,8 +9860,16 @@ fn apply_indent_heuristic_changes<'a>(
 
     let old_strs: Vec<&str> = old_lines.iter().map(|(s, _)| *s).collect();
     let new_strs: Vec<&str> = new_lines.iter().map(|(s, _)| *s).collect();
-    compact_change_groups(&old_lines, &old_strs, &mut rchg1, &rchg2);
-    compact_change_groups(&new_lines, &new_strs, &mut rchg2, &rchg1);
+    compact_and_rediff_change_groups(
+        &old_lines,
+        &old_strs,
+        &new_lines,
+        &new_strs,
+        &mut rchg1,
+        &mut rchg2,
+        use_indent_heuristic,
+        rediff_backend,
+    );
 
     let mut out = Vec::with_capacity(old_lines.len() + new_lines.len());
     let (mut i1, mut i2) = (0usize, 0usize);
@@ -9802,24 +10101,54 @@ fn compute_unified_hunks_normalized_into(
             materialize_indexed_changes(&indexed, &old_lines, &new_lines)
         }
         _ => {
+            let backend = diff_algorithm.backend();
             let diff = TextDiff::configure()
-                .algorithm(diff_algorithm.backend())
+                .algorithm(backend)
                 .diff_slices(&old_norm_ref, &new_norm_ref);
-            let mut changes = Vec::with_capacity(old_lines.len() + new_lines.len());
+            let mut rchg1 = vec![true; old_lines.len()];
+            let mut rchg2 = vec![true; new_lines.len()];
             for change in diff.iter_all_changes() {
-                let tag = change.tag();
-                let text = match tag {
-                    ChangeTag::Delete => change.old_index().map(|i| old_lines[i]).unwrap_or(""),
-                    ChangeTag::Insert => change.new_index().map(|i| new_lines[i]).unwrap_or(""),
+                if change.tag() == ChangeTag::Equal {
+                    if let Some(oi) = change.old_index() {
+                        rchg1[oi] = false;
+                    }
+                    if let Some(ni) = change.new_index() {
+                        rchg2[ni] = false;
+                    }
+                }
+            }
+            if diff_algorithm.indent_heuristic()
+                || matches!(diff_algorithm.inner(), DiffAlgorithm::Histogram)
+            {
+                compact_and_rediff_change_groups(
+                    &old_norm_ref,
+                    &old_lines,
+                    &new_norm_ref,
+                    &new_lines,
+                    &mut rchg1,
+                    &mut rchg2,
+                    diff_algorithm.indent_heuristic(),
+                    backend,
+                );
+            }
+            let mut changes = Vec::with_capacity(old_lines.len() + new_lines.len());
+            let (mut i1, mut i2) = (0usize, 0usize);
+            while i1 < old_lines.len() || i2 < new_lines.len() {
+                while i1 < old_lines.len() && rchg1[i1] {
+                    changes.push((ChangeTag::Delete, old_lines[i1]));
+                    i1 += 1;
+                }
+                while i2 < new_lines.len() && rchg2[i2] {
+                    changes.push((ChangeTag::Insert, new_lines[i2]));
+                    i2 += 1;
+                }
+                if i1 < old_lines.len() && i2 < new_lines.len() {
                     // Context: both sides are equal under `normalize`; Git emits
-                    // the post-image (new) line, falling back to the old side.
-                    ChangeTag::Equal => change
-                        .new_index()
-                        .map(|i| new_lines[i])
-                        .or_else(|| change.old_index().map(|i| old_lines[i]))
-                        .unwrap_or(""),
-                };
-                changes.push((tag, text));
+                    // the post-image (new) line.
+                    changes.push((ChangeTag::Equal, new_lines[i2]));
+                    i1 += 1;
+                    i2 += 1;
+                }
             }
             changes
         }
@@ -12020,8 +12349,11 @@ mod test {
     #[test]
     #[serial_test::serial(hash_kind)]
     fn test_diff_algorithms_use_selected_line_anchors() {
-        let old = "void alpha() {\n    one();\n}\n\nvoid beta() {\n    two();\n}\n";
-        let new = "void beta() {\n    two();\n}\n\nvoid alpha() {\n    one();\n}\n";
+        // Myers matches the longer repeated `COMMON` run (LCS=2), whereas
+        // Patience and Histogram anchor on the unique `UNIQUE` line even after
+        // Git's unconditional xdiff change-group compaction.
+        let old = "COMMON\nCOMMON\nUNIQUE\n";
+        let new = "UNIQUE\nCOMMON\nCOMMON\n";
         let myers = compute_unified_hunks(old, new, 3, &DiffAlgorithm::Myers);
         let minimal = compute_unified_hunks(old, new, 3, &DiffAlgorithm::MyersMinimal);
         let patience = compute_unified_hunks(old, new, 3, &DiffAlgorithm::Patience);
@@ -12033,6 +12365,54 @@ mod test {
             !histogram.is_empty() && DiffAlgorithm::Histogram.backend() == Algorithm::Histogram,
             "histogram must select the histogram backend"
         );
+    }
+
+    #[test]
+    fn compact_and_rediff_change_groups_minimizes_shifted_merged_groups() {
+        // t4074#1: pre-compaction histogram matched `b, a` at old[1..3] == new[2..4],
+        // leaving `X` unmatched across a split group. Shifting old[3..8] up merges
+        // with old[0..1], exposing `X` for re-diffing to match Git 2.56 (`t4074#1`).
+        let old = ["Y", "b", "a", "X", "X", "X", "b", "a"];
+        let new = ["X", "Z", "b", "a"];
+        let mut rchg1 = vec![true, false, false, true, true, true, true, true];
+        let mut rchg2 = vec![true, true, false, false];
+        compact_and_rediff_change_groups(
+            &old,
+            &old,
+            &new,
+            &new,
+            &mut rchg1,
+            &mut rchg2,
+            true,
+            Algorithm::Histogram,
+        );
+        assert_eq!(
+            rchg1,
+            vec![true, true, true, true, true, false, false, false]
+        );
+        assert_eq!(rchg2, vec![false, true, false, false]);
+
+        // t4074#4: shifted-group re-diff preserves `-w` normalized comparison keys.
+        let new_raw = ["  X", "Z", "b", "a"];
+        let old_norm: Vec<String> = old.iter().map(|s| s.trim().to_string()).collect();
+        let new_norm: Vec<String> = new_raw.iter().map(|s| s.trim().to_string()).collect();
+        let mut rchg1_ws = vec![true, false, false, true, true, true, true, true];
+        let mut rchg2_ws = vec![true, true, false, false];
+        compact_and_rediff_change_groups(
+            &old_norm,
+            &old,
+            &new_norm,
+            &new_raw,
+            &mut rchg1_ws,
+            &mut rchg2_ws,
+            true,
+            Algorithm::Histogram,
+        );
+        assert_eq!(
+            rchg1_ws,
+            vec![true, true, true, true, true, false, false, false]
+        );
+        assert_eq!(rchg2_ws, vec![false, true, false, false]);
     }
 
     #[test]

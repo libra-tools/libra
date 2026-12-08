@@ -13,6 +13,7 @@ enum ConflictFlow {
     Merge,
     Rebase,
     CherryPick,
+    Revert,
 }
 
 impl ConflictFlow {
@@ -21,6 +22,7 @@ impl ConflictFlow {
             ConflictFlow::Merge => "merge",
             ConflictFlow::Rebase => "rebase",
             ConflictFlow::CherryPick => "cherry-pick",
+            ConflictFlow::Revert => "revert",
         }
     }
 }
@@ -108,7 +110,18 @@ impl TestRepo {
             ConflictFlow::Merge => self.create_merge_conflict(),
             ConflictFlow::Rebase => self.create_rebase_conflict(),
             ConflictFlow::CherryPick => self.create_cherry_pick_conflict(),
+            ConflictFlow::Revert => {
+                let _ = self.create_revert_conflict();
+            }
         }
+    }
+
+    fn create_revert_conflict(&self) -> String {
+        self.commit_conflict_text("second", "second");
+        let target = self.stdout(&["rev-parse", "HEAD"]).trim().to_string();
+        self.commit_conflict_text("third", "third");
+        self.expect_conflict(&["revert", "--no-edit", &target]);
+        target
     }
 
     fn create_merge_conflict(&self) {
@@ -165,11 +178,56 @@ fn conflict_paths_are_unmerged_across_status_ls_files_and_diff() {
         ConflictFlow::Merge,
         ConflictFlow::Rebase,
         ConflictFlow::CherryPick,
+        ConflictFlow::Revert,
     ] {
         let repo = TestRepo::new();
         repo.create_conflict(flow);
         assert_unmerged_contract(&repo, flow.label(), "UU");
     }
+}
+
+/// GIC-04 AC4 (#638, TC-2773 / t7512#2 and TC-2804 / t7512#39):
+/// `status --untracked-files=no` reports `Unmerged paths:` / `both modified:`
+/// after both merge conflicts and revert conflicts, and prints Git's
+/// `You are currently reverting commit <short>.` advisory for revert conflicts.
+#[test]
+fn tc2773_merge_and_tc2804_revert_status_untracked_no_human_contract() {
+    // TC-2773: merge conflict renders `Unmerged paths:` / `both modified:` (not `deleted:`).
+    let merge_repo = TestRepo::new();
+    merge_repo.create_conflict(ConflictFlow::Merge);
+    let merge_status = merge_repo.stdout(&["status", "--untracked-files=no"]);
+    assert!(
+        merge_status.contains("Unmerged paths:"),
+        "TC-2773: missing Unmerged paths:\n{merge_status}"
+    );
+    assert!(
+        merge_status.contains("both modified:") && merge_status.contains("conflict.txt"),
+        "TC-2773: missing both modified:\n{merge_status}"
+    );
+    assert!(
+        !merge_status.contains("deleted: conflict.txt"),
+        "TC-2773: conflict must not render as deleted:\n{merge_status}"
+    );
+
+    // TC-2804: revert conflict renders `You are currently reverting commit <short>.` + `Unmerged paths:` + `both modified:`.
+    let revert_repo = TestRepo::new();
+    let reverted = revert_repo.create_revert_conflict();
+    let revert_status = revert_repo.stdout(&["status", "--untracked-files=no"]);
+    assert!(
+        revert_status.contains(&format!(
+            "You are currently reverting commit {}.",
+            &reverted[..7]
+        )),
+        "TC-2804: missing revert commit advisory:\n{revert_status}"
+    );
+    assert!(
+        revert_status.contains("Unmerged paths:"),
+        "TC-2804: missing Unmerged paths:\n{revert_status}"
+    );
+    assert!(
+        revert_status.contains("both modified:") && revert_status.contains("conflict.txt"),
+        "TC-2804: missing both modified:\n{revert_status}"
+    );
 }
 
 #[test]

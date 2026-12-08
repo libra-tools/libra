@@ -237,3 +237,7 @@ Symmetric-difference `A...B` (an omitted side resolves as `HEAD`) prints `<B_oid
 ## Wave AF Notes (`CFP-13`)
 
 - **`--show-ref-storage-format` (`CFP-13` / `#750`)**: reports the repository's configured `extensions.refstorage` format (`files` / `reftable`) when set, or the active storage backend (`sqlite` / `redb`) otherwise.
+
+## Wave AG Notes (`CFP-19`)
+
+- Falls back to `generic_reference` lookup when resolving arbitrary `refs/*` custom namespaces and unconfigured `refs/remotes/*` generic references across both SQLite and Redb (`CFP-19` / `#876`).

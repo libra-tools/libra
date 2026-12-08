@@ -477,7 +477,7 @@ Git 的 porcelain v1 不包含 upstream tracking 信息；porcelain v2 会添加
 | 列显示 | `git status --column` | N/A | `libra status --column`（`--no-column` 撤销） |
 | Ahead/behind 显示 | `git status -sb`（仅文本） | N/A | 人类 + JSON 中结构化 `upstream` 对象 |
 | 查找 renames | `git status -M` | 自动 | `-M[<n>]` / `--find-renames` / `--renames` |
-| 忽略 submodules | `git status --ignore-submodules` | N/A | N/A（无 submodules） |
+| 忽略 submodules | `git status --ignore-submodules` | N/A | `--ignore-submodules[=<when>]`（`none`、`untracked`、`dirty`、`all`） |
 | 结构化 JSON 输出 | N/A | N/A | `--json` / `--machine` |
 | 错误提示 | 最少 | 最少 | 每种错误类型都有可操作提示 |
 
@@ -527,3 +527,8 @@ Git 的 porcelain v1 不包含 upstream tracking 信息；porcelain v2 会添加
 ## Wave AE 补充说明（`GIC-11`）
 
 - 对齐 `-v`（已暂存 `c/`/`i/` 差异）与 `-vv`（已暂存 `c/`/`i/` + 未暂存 `i/`/`w/` 差异）前缀与格式，完成 `GII-10` 验收闭环（`#834`）。
+
+## Wave AG 补充说明（`GIC-04`）
+
+- **参数与解析对齐（`GIC-04` / `#638`）**：支持 `-M=<score>`（含非 UTF-8 `OsStr` argv）、对齐 Git 的仅紧贴 `-u[<mode>]` 语义（`TC-3614`），并新增 `--ignore-submodules[=<when>]`。
+- **Porcelain v2 头部与冲突状态（`TC-2734`、`TC-2773`、`TC-2804`）**：按 `# branch.oid` 在前、`# branch.head` 在后的顺序输出，准确格式化 `# branch.ab +0 -0` / `+? -?` 与 `[different]`，将未合并冲突路径排除出 `staged.deleted`，并在 revert 冲突期间输出 `You are currently reverting commit <short-oid>.` 提示。

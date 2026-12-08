@@ -51,6 +51,7 @@ enum RepoType {
 pub struct LocalClient {
     repo_path: PathBuf,
     source_type: RepoType,
+    upload_pack: Option<String>,
 }
 
 static LOCAL_PROTOCOL_CWD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -372,6 +373,7 @@ impl ProtocolClient for LocalClient {
                     RepoType::GitRepo
                 }
             },
+            upload_pack: None,
         }
     }
 }
@@ -382,6 +384,19 @@ impl LocalClient {
     /// source's `git gc` does not consult Libra's borrowers file.
     pub fn is_libra_source(&self) -> bool {
         matches!(self.source_type, RepoType::LibraRepo)
+    }
+
+    /// Configure a custom upload-pack command (`--upload-pack`/`-u` or
+    /// `remote.<name>.uploadpack`, `CFP-09`).
+    pub fn with_upload_pack(mut self, upload_pack: Option<String>) -> Self {
+        self.upload_pack = upload_pack.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    /// Whether this client executes a custom upload-pack subprocess rather
+    /// than reading objects and refs in-process.
+    pub fn uses_custom_upload_pack(&self) -> bool {
+        self.upload_pack.is_some()
     }
 
     async fn with_repo_current_dir<T, E, F, Fut>(&self, operation: F) -> Result<T, E>
@@ -451,10 +466,12 @@ impl LocalClient {
                 (true, false) => Ok(Self {
                     repo_path: absolute,
                     source_type: RepoType::LibraRepo,
+                    upload_pack: None,
                 }),
                 (false, true) => Ok(Self {
                     repo_path: absolute,
                     source_type: RepoType::GitRepo,
+                    upload_pack: None,
                 }),
                 _ => Err(IoError::other(format!(
                     "No valid Git directory structure found at: {}",
@@ -465,22 +482,26 @@ impl LocalClient {
             Ok(Self {
                 repo_path: absolute.join(".git"),
                 source_type: RepoType::GitRepo,
+                upload_pack: None,
             })
         } else if is_libra_storage_dir(&absolute.join(".libra")) {
             Ok(Self {
                 repo_path: absolute.join(".libra"),
                 source_type: RepoType::LibraRepo,
+                upload_pack: None,
             })
         } else if let Some(resolved_gitdir) = crate::utils::util::resolve_repo_gitdir(&absolute) {
             if is_libra_storage_dir(&resolved_gitdir) {
                 Ok(Self {
                     repo_path: resolved_gitdir,
                     source_type: RepoType::LibraRepo,
+                    upload_pack: None,
                 })
             } else if resolved_gitdir.join("HEAD").try_exists().unwrap_or(false) {
                 Ok(Self {
                     repo_path: resolved_gitdir,
                     source_type: RepoType::GitRepo,
+                    upload_pack: None,
                 })
             } else {
                 Err(IoError::other(format!(
@@ -710,6 +731,11 @@ impl LocalClient {
                 "Unsupported service type for local protocol".to_string(),
             ));
         }
+        if matches!(service, ServiceType::UploadPack)
+            && let Some(upload_pack) = self.upload_pack.as_deref()
+        {
+            return self.discover_via_custom_upload_pack(upload_pack).await;
+        }
         match self.source_type {
             RepoType::GitRepo => {
                 // In-process discovery: read the foreign Git repository's refs
@@ -935,6 +961,18 @@ impl LocalClient {
     ) -> Result<FetchStream, IoError> {
         if let Some(active_filter) = filter.as_ref() {
             crate::utils::trace::emit_pack_objects_filter_trace(&active_filter.config_value());
+        }
+        if let Some(upload_pack) = self.upload_pack.as_deref() {
+            return self
+                .fetch_via_custom_upload_pack(
+                    upload_pack,
+                    have,
+                    want,
+                    shallow,
+                    depth,
+                    filter.as_ref(),
+                )
+                .await;
         }
         match self.source_type {
             RepoType::GitRepo => {
@@ -1213,6 +1251,571 @@ impl LocalClient {
                 .await
             }
         }
+    }
+
+    async fn discover_via_custom_upload_pack(
+        &self,
+        upload_pack: &str,
+    ) -> Result<DiscoveryResult, GitError> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut child = spawn_custom_upload_pack(upload_pack, &self.repo_path)
+            .await
+            .map_err(|err| {
+                GitError::NetworkError(format!(
+                    "failed to spawn upload-pack '{upload_pack}': {err}"
+                ))
+            })?;
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            GitError::NetworkError("failed to capture upload-pack stdin".to_string())
+        })?;
+        let mut stdout = child.stdout.take().ok_or_else(|| {
+            GitError::NetworkError("failed to capture upload-pack stdout".to_string())
+        })?;
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut limited = stderr.take(MAX_LOCAL_UPLOAD_PACK_STDERR_BYTES as u64);
+                let _ = limited.read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
+
+        let adv_result = read_local_upload_pack_advertisement(&mut stdout).await;
+        // Signal immediate end of negotiation so git-upload-pack exits cleanly.
+        let _ = stdin.write_all(b"0000").await;
+        let _ = stdin.shutdown().await;
+        drop(stdin);
+        drop(stdout);
+
+        let status = tokio::time::timeout(LOCAL_UPLOAD_PACK_TIMEOUT, child.wait())
+            .await
+            .ok()
+            .and_then(|res| res.ok());
+        let stderr_text = match stderr_handle {
+            Some(handle) => handle.await.unwrap_or_default(),
+            None => String::new(),
+        };
+
+        let advertisement = match adv_result {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let detail = format_upload_pack_failure(upload_pack, status, &stderr_text, &err);
+                return Err(GitError::NetworkError(detail));
+            }
+        };
+
+        if let Some(exit) = status
+            && !exit.success()
+            && advertisement.is_empty()
+        {
+            let detail = format_upload_pack_failure(
+                upload_pack,
+                Some(exit),
+                &stderr_text,
+                &IoError::other("upload-pack exited without sending references"),
+            );
+            return Err(GitError::NetworkError(detail));
+        }
+
+        super::parse_discovered_references(advertisement, ServiceType::UploadPack).map_err(|err| {
+            if !stderr_text.is_empty() {
+                GitError::NetworkError(format!(
+                    "upload-pack '{upload_pack}' protocol error ({err}): {stderr_text}"
+                ))
+            } else {
+                err
+            }
+        })
+    }
+
+    async fn fetch_via_custom_upload_pack(
+        &self,
+        upload_pack: &str,
+        have: &[String],
+        want: &[String],
+        shallow: &[String],
+        depth: Option<usize>,
+        filter: Option<&ObjectFilter>,
+    ) -> Result<FetchStream, IoError> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut child = spawn_custom_upload_pack(upload_pack, &self.repo_path)
+            .await
+            .map_err(|err| {
+                IoError::other(format!(
+                    "failed to spawn upload-pack '{upload_pack}': {err}"
+                ))
+            })?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| IoError::other("failed to capture upload-pack stdin"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| IoError::other("failed to capture upload-pack stdout"))?;
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut limited = stderr.take(MAX_LOCAL_UPLOAD_PACK_STDERR_BYTES as u64);
+                let _ = limited.read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
+
+        let advertisement = match read_local_upload_pack_advertisement(&mut stdout).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = child.kill().await;
+                let status = child.wait().await.ok();
+                let stderr_text = match stderr_handle {
+                    Some(handle) => handle.await.unwrap_or_default(),
+                    None => String::new(),
+                };
+                return Err(IoError::other(format_upload_pack_failure(
+                    upload_pack,
+                    status,
+                    &stderr_text,
+                    &err,
+                )));
+            }
+        };
+
+        let discovery = super::parse_discovered_references(advertisement, ServiceType::UploadPack)
+            .map_err(|err| {
+                IoError::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid upload-pack advertisement from '{upload_pack}': {err}"),
+                )
+            })?;
+        let filter_spec = filter.map(ObjectFilter::config_value);
+        let request = super::generate_upload_pack_content_with_capabilities_and_filter(
+            have,
+            want,
+            shallow,
+            depth,
+            &discovery.capabilities,
+            filter_spec.as_deref(),
+        )?;
+        super::packet_trace::trace_pkt_line_bytes('>', &request);
+
+        tokio::time::timeout(LOCAL_UPLOAD_PACK_TIMEOUT, stdin.write_all(&request))
+            .await
+            .map_err(|_| {
+                IoError::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("upload-pack '{upload_pack}' stdin write timed out"),
+                )
+            })??;
+        let _ = stdin.shutdown().await;
+        drop(stdin);
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, IoError>>(32);
+        let upload_pack_owned = upload_pack.to_string();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match tokio::time::timeout(LOCAL_UPLOAD_PACK_TIMEOUT, stdout.read(&mut buf)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        if tx
+                            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                            .await
+                            .is_err()
+                        {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let _ = tx
+                            .send(Err(IoError::other(format!(
+                                "failed to read upload-pack '{upload_pack_owned}' stdout: {err}"
+                            ))))
+                            .await;
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = tx
+                            .send(Err(IoError::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!("upload-pack '{upload_pack_owned}' stdout timed out"),
+                            )))
+                            .await;
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return;
+                    }
+                }
+            }
+            drop(stdout);
+            let status = tokio::time::timeout(LOCAL_UPLOAD_PACK_TIMEOUT, child.wait())
+                .await
+                .ok()
+                .and_then(|res| res.ok());
+            let stderr_text = match stderr_handle {
+                Some(handle) => handle.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            if let Some(exit) = status
+                && !exit.success()
+            {
+                let detail = format_upload_pack_failure(
+                    &upload_pack_owned,
+                    Some(exit),
+                    &stderr_text,
+                    &IoError::other("upload-pack exited with error"),
+                );
+                let _ = tx.send(Err(IoError::other(detail))).await;
+            }
+        });
+
+        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
+    }
+}
+
+const MAX_LOCAL_UPLOAD_PACK_ADVERTISEMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOCAL_UPLOAD_PACK_STDERR_BYTES: usize = 64 * 1024;
+const LOCAL_UPLOAD_PACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn is_valid_posix_env_name(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedUploadPackCommand {
+    pub(crate) envs: Vec<(String, String)>,
+    pub(crate) program: String,
+    pub(crate) args: Vec<String>,
+}
+
+/// Strictly tokenize a custom `upload-pack` / `receive-pack` command
+/// specification into optional leading `KEY=VAL` environment assignments, an
+/// executable program, and literal arguments without ever invoking a shell.
+///
+/// Supports POSIX single quotes (`'...'`), double quotes (`"..."`, strictly
+/// literal except `\"` and `\\`, rejecting unescaped `$` and `` ` ``), and
+/// backslash-escaped characters outside quotes (e.g. `\ ` in paths).
+/// Rejects NUL/newline/carriage-return bytes, unquoted shell control
+/// metacharacters (`;`, `|`, `&`, `$`, `` ` ``, `(`, `)`, `<`, `>`),
+/// unterminated quotes/escapes, and missing/empty executables.
+pub(crate) fn parse_upload_pack_command(spec: &str) -> Result<ParsedUploadPackCommand, IoError> {
+    if spec.contains('\0') || spec.contains('\n') || spec.contains('\r') {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command contains disallowed control character",
+        ));
+    }
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command cannot be empty",
+        ));
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuoteState {
+        Unquoted,
+        Single,
+        Double,
+    }
+
+    struct RawToken {
+        value: String,
+        unquoted_eq: Option<usize>,
+    }
+
+    let mut tokens: Vec<RawToken> = Vec::new();
+    let mut state = QuoteState::Unquoted;
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut saw_quote_or_escape = false;
+    let mut unquoted_eq: Option<usize> = None;
+
+    let mut chars = trimmed.chars();
+    while let Some(ch) = chars.next() {
+        match state {
+            QuoteState::Unquoted => match ch {
+                ' ' | '\t' => {
+                    if in_token {
+                        tokens.push(RawToken {
+                            value: std::mem::take(&mut current),
+                            unquoted_eq,
+                        });
+                        in_token = false;
+                        saw_quote_or_escape = false;
+                        unquoted_eq = None;
+                    }
+                }
+                '\'' => {
+                    in_token = true;
+                    saw_quote_or_escape = true;
+                    state = QuoteState::Single;
+                }
+                '"' => {
+                    in_token = true;
+                    saw_quote_or_escape = true;
+                    state = QuoteState::Double;
+                }
+                '\\' => {
+                    let Some(escaped) = chars.next() else {
+                        return Err(IoError::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "upload-pack command has an unterminated escape sequence",
+                        ));
+                    };
+                    in_token = true;
+                    saw_quote_or_escape = true;
+                    current.push(escaped);
+                }
+                ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' => {
+                    return Err(IoError::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "upload-pack command contains disallowed shell metacharacter '{ch}'"
+                        ),
+                    ));
+                }
+                other => {
+                    if other == '=' && !saw_quote_or_escape && unquoted_eq.is_none() {
+                        unquoted_eq = Some(current.len());
+                    }
+                    in_token = true;
+                    current.push(other);
+                }
+            },
+            QuoteState::Single => {
+                if ch == '\'' {
+                    state = QuoteState::Unquoted;
+                } else {
+                    current.push(ch);
+                }
+            }
+            QuoteState::Double => match ch {
+                '"' => {
+                    state = QuoteState::Unquoted;
+                }
+                '$' | '`' => {
+                    return Err(IoError::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "upload-pack command contains disallowed shell expansion character '{ch}' inside double quotes"
+                        ),
+                    ));
+                }
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return Err(IoError::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "upload-pack command has an unterminated escape sequence inside double quotes",
+                        ));
+                    };
+                    match next {
+                        '"' | '\\' => current.push(next),
+                        other => {
+                            current.push('\\');
+                            current.push(other);
+                        }
+                    }
+                }
+                other => current.push(other),
+            },
+        }
+    }
+
+    if state != QuoteState::Unquoted {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command has an unterminated quote",
+        ));
+    }
+    if in_token {
+        tokens.push(RawToken {
+            value: current,
+            unquoted_eq,
+        });
+    }
+
+    let mut iter = tokens.into_iter().peekable();
+    let mut envs = Vec::new();
+    while let Some(tok) = iter.peek() {
+        if let Some(eq_idx) = tok.unquoted_eq
+            && is_valid_posix_env_name(&tok.value[..eq_idx])
+        {
+            let tok = iter.next().ok_or_else(|| {
+                IoError::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "upload-pack command is missing an executable",
+                )
+            })?;
+            let key = tok.value[..eq_idx].to_string();
+            let val = tok.value[eq_idx + 1..].to_string();
+            envs.push((key, val));
+        } else {
+            break;
+        }
+    }
+
+    let Some(program_tok) = iter.next() else {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command is missing an executable",
+        ));
+    };
+    if program_tok.value.is_empty() {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command executable cannot be empty",
+        ));
+    }
+    let args = iter.map(|t| t.value).collect();
+    Ok(ParsedUploadPackCommand {
+        envs,
+        program: program_tok.value,
+        args,
+    })
+}
+
+async fn spawn_custom_upload_pack(
+    upload_pack: &str,
+    repo_path: &Path,
+) -> Result<tokio::process::Child, IoError> {
+    let parsed = parse_upload_pack_command(upload_pack)?;
+    let mut cmd = tokio::process::Command::new(parsed.program);
+    cmd.envs(parsed.envs).args(parsed.args).arg(repo_path);
+
+    // Force v0 negotiation so custom upload-pack executables match `parse_discovered_references`.
+    cmd.env_remove("GIT_PROTOCOL");
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut attempts = 0u8;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn read_local_upload_pack_advertisement<R: tokio::io::AsyncRead + Unpin>(
+    stdout: &mut R,
+) -> Result<Bytes, IoError> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut buf = BytesMut::new();
+    loop {
+        let mut len_buf = [0u8; 4];
+        let header_res = tokio::time::timeout(LOCAL_UPLOAD_PACK_TIMEOUT, async {
+            let mut received = 0usize;
+            while received < 4 {
+                let n = stdout.read(&mut len_buf[received..]).await?;
+                if n == 0 {
+                    return if received == 0 && buf.is_empty() {
+                        Err(IoError::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "upload-pack closed stdout before sending advertisement",
+                        ))
+                    } else if received == 0 {
+                        Ok(false)
+                    } else {
+                        Err(IoError::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "truncated pkt-line header from upload-pack",
+                        ))
+                    };
+                }
+                received += n;
+            }
+            Ok(true)
+        })
+        .await
+        .map_err(|_| {
+            IoError::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for upload-pack advertisement",
+            )
+        })??;
+
+        if !header_res {
+            break;
+        }
+        let len_str = std::str::from_utf8(&len_buf).map_err(|_| {
+            IoError::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid non-UTF-8 pkt-line length from upload-pack",
+            )
+        })?;
+        let pkt_len = usize::from_str_radix(len_str, 16).map_err(|_| {
+            IoError::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid pkt-line length '{len_str}' from upload-pack"),
+            )
+        })?;
+        if pkt_len == 0 {
+            buf.extend_from_slice(&len_buf);
+            break;
+        }
+        if !(4..=65520).contains(&pkt_len) {
+            return Err(IoError::new(
+                std::io::ErrorKind::InvalidData,
+                format!("pkt-line length {pkt_len} out of protocol bounds"),
+            ));
+        }
+        if buf.len().saturating_add(pkt_len) > MAX_LOCAL_UPLOAD_PACK_ADVERTISEMENT_BYTES {
+            return Err(IoError::new(
+                std::io::ErrorKind::InvalidData,
+                "upload-pack advertisement exceeds 16 MiB safety limit",
+            ));
+        }
+        buf.extend_from_slice(&len_buf);
+        let payload_len = pkt_len - 4;
+        if payload_len > 0 {
+            let mut payload = vec![0u8; payload_len];
+            tokio::time::timeout(LOCAL_UPLOAD_PACK_TIMEOUT, stdout.read_exact(&mut payload))
+                .await
+                .map_err(|_| {
+                    IoError::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out reading upload-pack advertisement payload",
+                    )
+                })??;
+            buf.extend_from_slice(&payload);
+        }
+    }
+    Ok(buf.freeze())
+}
+
+fn format_upload_pack_failure(
+    upload_pack: &str,
+    status: Option<std::process::ExitStatus>,
+    stderr_text: &str,
+    err: &IoError,
+) -> String {
+    let status_part = match status {
+        Some(exit) => format!(" ({exit})"),
+        None => String::new(),
+    };
+    if stderr_text.is_empty() {
+        format!("custom upload-pack '{upload_pack}' failed{status_part}: {err}")
+    } else {
+        format!("custom upload-pack '{upload_pack}' failed{status_part}: {stderr_text}")
     }
 }
 
@@ -3551,6 +4154,117 @@ mod tests {
             cleaned,
             "OID spool file '{}' must be cleaned up when FetchStream is dropped early",
             dropped_spool.display()
+        );
+    }
+
+    #[test]
+    fn parse_upload_pack_command_accepts_env_quotes_and_escaped_spaces() {
+        let env_cmd =
+            parse_upload_pack_command("GIT_TEST_ASSUME_DIFFERENT_OWNER=true git-upload-pack")
+                .expect("env prefix + program");
+        assert_eq!(
+            env_cmd.envs,
+            vec![(
+                "GIT_TEST_ASSUME_DIFFERENT_OWNER".to_string(),
+                "true".to_string()
+            )]
+        );
+        assert_eq!(env_cmd.program, "git-upload-pack");
+        assert!(env_cmd.args.is_empty());
+
+        let quoted = parse_upload_pack_command(
+            r#"FOO="bar baz" '/opt/my bin/git' upload-pack --strict --opt='x y'"#,
+        )
+        .expect("quoted env, program, and args");
+        assert_eq!(
+            quoted.envs,
+            vec![("FOO".to_string(), "bar baz".to_string())]
+        );
+        assert_eq!(quoted.program, "/opt/my bin/git");
+        assert_eq!(quoted.args, vec!["upload-pack", "--strict", "--opt=x y"]);
+
+        let escaped = parse_upload_pack_command(r#"/opt/my\ bin/git-upload-pack --flag"#)
+            .expect("backslash-escaped space");
+        assert!(escaped.envs.is_empty());
+        assert_eq!(escaped.program, "/opt/my bin/git-upload-pack");
+        assert_eq!(escaped.args, vec!["--flag"]);
+    }
+
+    #[test]
+    fn parse_upload_pack_command_rejects_shell_metacharacters_and_malformed_input() {
+        for bad in [
+            "",
+            "   ",
+            "''",
+            "FOO=bar",
+            "git-upload-pack; touch /tmp/pwned",
+            "git-upload-pack | cat",
+            "git-upload-pack && id",
+            "git-upload-pack &",
+            "git-upload-pack $(id)",
+            "git-upload-pack `id`",
+            "git-upload-pack \"$(id)\"",
+            "git-upload-pack \"`id`\"",
+            "git-upload-pack > /tmp/out",
+            "git-upload-pack < /etc/passwd",
+            "git-upload-pack\nid",
+            "git-upload-pack\rid",
+            "git-upload-pack\0id",
+            "git-upload-pack 'unterminated",
+            "git-upload-pack \"unterminated",
+            "git-upload-pack \\",
+        ] {
+            let err = parse_upload_pack_command(bad)
+                .expect_err(&format!("must reject unsafe upload-pack spec: {bad:?}"));
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "expected InvalidInput for {bad:?}, got {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_custom_upload_pack_rejects_injection_without_executing_shell() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().expect("tempdir");
+        let sentinel = dir.path().join("pwned");
+        let malicious = format!("git-upload-pack; touch {}", sentinel.display());
+        let err = spawn_custom_upload_pack(&malicious, dir.path())
+            .await
+            .expect_err("shell injection in upload-pack must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            !sentinel.exists(),
+            "shell injection must never execute side effects"
+        );
+
+        // Quoted executable path with spaces works directly without invoking `sh -c`.
+        let spaced_dir = dir.path().join("dir with spaces");
+        fs::create_dir_all(&spaced_dir).expect("create spaced dir");
+        let log_file = dir.path().join("ran.log");
+        let wrapper = spaced_dir.join("up.sh");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s' \"$CUSTOM_FLAG\" \"$1\" > '{}'\n",
+                log_file.display()
+            ),
+        )
+        .expect("write wrapper");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+
+        let spec = format!("CUSTOM_FLAG='ok val' '{}'", wrapper.display());
+        let mut child = spawn_custom_upload_pack(&spec, dir.path())
+            .await
+            .expect("spawn quoted wrapper");
+        let status = child.wait().await.expect("wait wrapper");
+        assert!(status.success());
+        assert_eq!(
+            fs::read_to_string(&log_file).expect("read log"),
+            format!("ok val|{}", dir.path().display())
         );
     }
 }

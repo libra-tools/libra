@@ -960,6 +960,13 @@ async fn run_rename_remote(old: String, new: String) -> Result<RemoteOutput, Rem
                     .map_err(|error| RemoteError::ConfigRead {
                         detail: error.to_string(),
                     })?;
+            let generic_refs =
+                git_store
+                    .list_generic_refs()
+                    .await
+                    .map_err(|error| RemoteError::ConfigRead {
+                        detail: error.to_string(),
+                    })?;
             let new_tracking_prefix = format!("refs/remotes/{new}/");
             let new_short_prefix = format!("{new}/");
             let namespace_conflict = all_refs.iter().any(|rec| match &rec.key {
@@ -973,6 +980,8 @@ async fn run_rename_remote(old: String, new: String) -> Result<RemoteOutput, Rem
                     name.starts_with(&new_tracking_prefix) || name.starts_with(&new_short_prefix)
                 }
                 _ => false,
+            }) || generic_refs.iter().any(|(name, _)| {
+                name.starts_with(&new_tracking_prefix) || name.starts_with(&new_short_prefix)
             });
             if namespace_conflict {
                 return Err(RemoteError::ConfigWrite {
@@ -1104,7 +1113,15 @@ async fn run_rename_remote(old: String, new: String) -> Result<RemoteOutput, Rem
                         )
                         .all(txn)
                         .await?;
-                    if !target_rows.is_empty() || !prefixed_rows.is_empty() {
+                    let generic_refs = Branch::list_generic_refs_result_with_conn(txn).await?;
+                    let new_tracking_prefix_check = format!("refs/remotes/{new_for_txn}/");
+                    let new_short_prefix_check = format!("{new_for_txn}/");
+                    let has_generic_conflict = generic_refs.iter().any(|(name, _)| {
+                        name.starts_with(&new_tracking_prefix_check)
+                            || name.starts_with(&new_short_prefix_check)
+                    });
+                    if !target_rows.is_empty() || !prefixed_rows.is_empty() || has_generic_conflict
+                    {
                         return Err(anyhow::anyhow!(
                             "tracking reference namespace for remote '{}' already exists",
                             new_for_txn

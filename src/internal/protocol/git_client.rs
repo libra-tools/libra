@@ -268,6 +268,7 @@ impl GitClient {
             &discovery.capabilities,
             filter,
         )?;
+        super::packet_trace::trace_pkt_line_bytes('>', &body);
         self.write_all_idle(&mut stream, &body).await?;
 
         // Read the pack with a per-read IDLE bound (the timer resets whenever

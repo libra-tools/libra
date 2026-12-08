@@ -24,12 +24,18 @@ Every Libra command accepts the following global flags:
 | `--json` | `-J` | Output as JSON (formats: `pretty`, `compact`, `ndjson`) |
 | `--machine` | | Strict machine mode (implies `--json=ndjson --no-pager --color=never --quiet`) |
 | `-C <path>` | | Change to `<path>` before running the command; repeatable in order and usable after other global flags. Empty path is a no-op. |
-| `-c <key>=<value>` | | Override a configuration key for this invocation only (pre-subcommand root flag only — distinct from local `-c` on `diff`/`grep`/`shortlog`/`ls-files`/`commit`/`branch`; repeatable, last wins; valueless `-c <key>` and protected keys fail closed with `LBR-CLI-002` and value-free diagnostics; `issues/557` 32/32 coding complete, release tracked under `REL-CFG-01`). |
+| `-c <key>[=<value>]` | | Override a configuration key for this invocation only (pre-subcommand root flag only — distinct from local `-c` on `diff`/`grep`/`shortlog`/`ls-files`/`commit`/`branch`; repeatable, last wins; valueless `-c <key>` creates an implicit-null entry like Git; protected keys fail closed with `LBR-CLI-002` and value-free diagnostics). |
 | `--bare` | | Treat the current directory as a bare repository for this invocation (does not write `core.bare`); with `init`, same as `init --bare`. |
 | `--git-dir=<path>` / `--git-dir <path>` | | Use `<path>` as the repository storage directory. |
 | `--work-tree=<path>` / `--work-tree <path>` | | Use `<path>` as the work tree. |
+| `--attr-source=<tree-ish>` | | Read `.gitattributes` / `.libra_attributes` from `<tree-ish>` (with bounded tag peeling) instead of the working tree; overrides `GIT_ATTR_SOURCE`. |
+| `--no-lazy-fetch` | | Disable on-demand promisor lazy fetching of missing objects for this invocation; paired with `GIT_NO_LAZY_FETCH`. |
+| `--no-replace-objects` | | Bypass `refs/replace/*` object substitution for this invocation; paired with `GIT_NO_REPLACE_OBJECTS` and `GIT_REPLACE_REF_BASE`. |
 | `GIT_DIR` | env | Repository storage directory; overridden by `--git-dir`. |
 | `GIT_WORK_TREE` | env | Work tree root; overridden by `--work-tree`. |
+| `GIT_ATTR_SOURCE` | env | Default tree-ish attribute source; overridden by `--attr-source`. |
+| `GIT_NO_LAZY_FETCH` | env | Disable promisor lazy fetching when set to a truthy value (`1`/`true`/`yes`/`on`). |
+| `GIT_REFLOG_ACTION` | env | Override the reflog action prefix recorded by reflog-writing commands (e.g. `rebase`). |
 | `alias.<name>` | config | Expand an unknown subcommand from local/global config using POSIX-style quoting; `!` shell aliases are rejected. |
 | `--no-pager` | | Disable pager (`less`) |
 | `--color` | | When to use colors (`auto`, `never`, `always`) |

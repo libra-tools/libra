@@ -297,3 +297,8 @@ format-patch signoff identity failures exit LBR-CLI-003.
 
 - Adds `--description-file <path>` for cover-letter composition in place of or alongside `branch.<name>.description` (`TC-1504`; `DFP-25`).
 - Applies per-driver `diff.<driver>.xfuncname` and `diff.<driver>.funcname` hunk-header patterns in generated patches (`DFP-28`).
+
+## Wave AG Notes (`DFP-01`)
+
+- **Unhidden `--all` (`DFP-01` / `#529`)**: `format-patch --all` enumerates all repository refs across SQLite and pure-Redb as revision tips.
+- **Git exit-128 parity & hunk-header canonicalization**: passing `--base=<commit>` inside the selected revision list exits `128` (`fatal: base commit shouldn't be in revision list`), option conflicts exit `128`, and root-commit / `log`-backed patches canonicalize empty-old-side hunk headers to `@@ -0,0 +1 @@`.

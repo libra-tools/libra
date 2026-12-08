@@ -654,24 +654,24 @@ pub(crate) async fn run_pull(
     let cli_log = parse_cli_log_option(&args)?;
     let branch = current_branch_for_pull().await;
     let effective = resolve_effective_pull_options(&args, branch.as_deref()).await?;
+    // W2 r8 #2: a persisted merge must refuse the pull BEFORE target resolution
+    // or fetch — the control slot only excludes concurrent control actions, and
+    // a fetch would move FETCH_HEAD and the remote refs for a pull that has
+    // nowhere to integrate.
+    if !effective.rebase() && merge::merge_in_progress().map_err(PullError::LocalStateProbe)? {
+        return Err(PullError::MergeInProgress);
+    }
+    // `DEFER-PL-03` (TC-2124): refuse an unmerged index before target
+    // resolution or fetch with Git's exact diagnostic.
+    if merge::has_unmerged_index_entries().map_err(PullError::LocalStateProbe)? {
+        return Err(PullError::UnmergedFiles);
+    }
     let ResolvedPullTarget {
         branch: target_branch,
         upstream: mut target_upstream,
         fetch_target,
         remote_config,
     } = resolve_pull_target(&args, branch.clone(), effective.rebase()).await?;
-    // W2 r8 #2: a persisted merge must refuse the pull BEFORE the fetch — the
-    // control slot only excludes concurrent control actions, and a fetch
-    // would move FETCH_HEAD and the remote refs for a pull that has nowhere
-    // to integrate.
-    if !effective.rebase() && merge::merge_in_progress().map_err(PullError::LocalStateProbe)? {
-        return Err(PullError::MergeInProgress);
-    }
-    // `DEFER-PL-03` (TC-2124): refuse an unmerged index before fetch with
-    // Git's exact diagnostic.
-    if merge::has_unmerged_index_entries().map_err(PullError::LocalStateProbe)? {
-        return Err(PullError::UnmergedFiles);
-    }
     let pull_autostash_config = read_pull_autostash_config().await?;
     let effective_rebase_autostash = if args.autostash {
         true

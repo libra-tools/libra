@@ -114,5 +114,10 @@ libra diff-tree --name-only HEAD~1 HEAD
 | Diff two trees (raw) | `libra diff-tree a b` | `git diff-tree a b` |
 | Recurse with `-r` | `libra diff-tree -r a b` | `git diff-tree -r a b` |
 | Patch form | `libra diff-tree -p a b` | `git diff-tree -p a b` |
+| Read revisions from stdin | `libra diff-tree --stdin` (16 MiB bounded) | `git diff-tree --stdin` |
 
-Intentionally unsupported / deferred: `--stdin`, `-m`, named presets other than `oneline`, and `tformat:` terminator semantics. Use [`libra diff-pairs`](diff-pairs.md) for pre-computed NUL raw pair pipelines or [`libra diff`](diff.md) for richer porcelain options.
+Intentionally unsupported / deferred: named presets other than `oneline`, and `tformat:` terminator semantics. Use [`libra diff-pairs`](diff-pairs.md) for pre-computed NUL raw pair pipelines or [`libra diff`](diff.md) for richer porcelain options.
+
+## Wave AG Notes (`DFP-03`)
+
+- **Full `DEFER-DTR-05` plumbing flag surface (`DFP-03` / `#555`)**: supports `--stdin` (16 MiB bounded), `-m`, `--first-parent`, `--diff-merges=<how>`, `--always`, `--abbrev[=<n>]` / `--no-abbrev`, `--binary`, `--no-prefix` / `--src-prefix` / `--dst-prefix`, `--numstat`, `--shortstat`, `--summary`, `--compact-summary`, `--patch-with-raw`, `--patch-with-stat`, `-U<n>` / `--unified=<n>`, `-R` / `--reverse`, `--diff-filter=<filter>`, `--no-ext-diff`, `--no-renames`, `--check`, and `-a` / `--text`.

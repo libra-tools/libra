@@ -2157,20 +2157,24 @@ fn test_diff_word_diff_modes() {
     // `--word-diff=plain` is identical to the default.
     assert_eq!(plain, body(&["--word-diff=plain"]));
 
-    // Plain mode stays bracketed even when global color is forced. Previously
-    // terminal/color state leaked into the renderer and silently changed plain
-    // mode into a bracket-less color diff.
+    // Plain mode keeps `[-...-]`/`{+...+}` delimiters AND colorizes headers,
+    // hunk ranges, and changed word spans when `--color=always` is active,
+    // matching Git (`t4034-diff-words.sh` / `PLM-09` / `TC-1187`).
     let forced_plain =
         run_libra_command(&["--color=always", "diff", "--word-diff=plain", "w.txt"], p);
     assert_cli_success(&forced_plain, "forced-color plain word-diff");
     let forced_plain = String::from_utf8_lossy(&forced_plain.stdout);
     assert!(
-        forced_plain.contains("[-beta-]{+BETA+}"),
-        "plain mode remains bracketed: {forced_plain}"
+        forced_plain.contains("\x1b[1mdiff --git"),
+        "plain word-diff with --color=always must colorize meta header: {forced_plain:?}"
     );
     assert!(
-        !forced_plain.contains("\u{1b}["),
-        "plain word-diff bypasses line colorization: {forced_plain}"
+        forced_plain.contains("\x1b[36m@@ -1 +1 @@\x1b[m"),
+        "plain word-diff with --color=always must colorize @@ header: {forced_plain:?}"
+    );
+    assert!(
+        forced_plain.contains("\x1b[31m[-beta-]\x1b[m\x1b[32m{+BETA+}\x1b[m"),
+        "plain word-diff with --color=always must keep brackets AND ANSI colors: {forced_plain:?}"
     );
 
     // The bare Git-compatible shorthand selects color word diff and forces
@@ -15791,5 +15795,538 @@ fn diff_no_color_moved_ws_and_blocks_dimmed_zebra() {
     assert!(
         ws_reenabled_str.contains("\x1b[1;35m") && ws_reenabled_str.contains("\x1b[1;36m"),
         "later --color-moved-ws must override earlier --no-color-moved-ws:\n{ws_reenabled_str:?}"
+    );
+}
+
+// ============================================================================
+// PLM-09 (#839) & GIC-09 (#801) regression tests
+// ============================================================================
+
+/// PLM-09 AC1 (`TC-1187`, `TC-1305..1307`, `t4034-diff-words.sh`):
+/// Verify `--word-diff=plain --color`, `--word-diff=color`, `--word-diff=porcelain`,
+/// `--word-diff=none`, `@@ -1 +1 @@` headers, and `--no-index` word-diff match
+/// Git 2.56 byte-for-byte.
+#[test]
+fn plm09_t4034_word_diff_plain_color_porcelain_none_git_golden() {
+    let (libra_repo, git_repo) = diff09_init_pair(&[
+        ("single.txt", "alpha beta gamma\n"),
+        ("multi.txt", "ctx1\na b\nc d\nctx2\n"),
+    ]);
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    for root in [lp, gp] {
+        fs::write(root.join("single.txt"), "alpha BETA gamma\n").expect("modify single.txt");
+        fs::write(root.join("multi.txt"), "ctx1\na B\nc D\nctx2\n").expect("modify multi.txt");
+    }
+
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "plain --color=always single",
+            &["diff", "--word-diff=plain", "--color=always", "single.txt"],
+        ),
+        (
+            "plain --color=never single",
+            &["diff", "--word-diff=plain", "--color=never", "single.txt"],
+        ),
+        (
+            "plain --color=always multi",
+            &["diff", "--word-diff=plain", "--color=always", "multi.txt"],
+        ),
+        (
+            "color --color=always single",
+            &["diff", "--word-diff=color", "--color=always", "single.txt"],
+        ),
+        (
+            "color --color=never single",
+            &["diff", "--word-diff=color", "--color=never", "single.txt"],
+        ),
+        (
+            "color piped default single",
+            &["diff", "--word-diff=color", "single.txt"],
+        ),
+        (
+            "porcelain --color=always multi",
+            &[
+                "diff",
+                "--word-diff=porcelain",
+                "--color=always",
+                "multi.txt",
+            ],
+        ),
+        (
+            "porcelain --color=never multi",
+            &[
+                "diff",
+                "--word-diff=porcelain",
+                "--color=never",
+                "multi.txt",
+            ],
+        ),
+        (
+            "none --color=always single",
+            &["diff", "--word-diff=none", "--color=always", "single.txt"],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let l = run_libra_command(args, lp);
+        let g = diff08_git(gp, args);
+        assert_cli_success(&l, label);
+        assert_eq!(
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout),
+            "PLM-09 t4034 case '{label}' must match Git byte-for-byte"
+        );
+    }
+
+    // `--no-index` word-diff (used throughout upstream `t4034-diff-words.sh`)
+    let tmp = tempdir().expect("no-index tempdir");
+    let pre = tmp.path().join("pre");
+    let post = tmp.path().join("post");
+    fs::write(&pre, "a b c\n").expect("write pre");
+    fs::write(&post, "a B c\n").expect("write post");
+    let l_ni = run_libra_command(
+        &[
+            "diff",
+            "--no-index",
+            "--word-diff=plain",
+            "--color=always",
+            pre.to_str().unwrap(),
+            post.to_str().unwrap(),
+        ],
+        tmp.path(),
+    );
+    assert_eq!(
+        l_ni.status.code(),
+        Some(1),
+        "no-index differing files exit 1"
+    );
+    let l_ni_str = String::from_utf8_lossy(&l_ni.stdout);
+    assert!(
+        l_ni_str
+            .contains("\x1b[36m@@ -1 +1 @@\x1b[m\na \x1b[31m[-b-]\x1b[m\x1b[32m{+B+}\x1b[m c\n"),
+        "no-index --word-diff=plain --color=always output: {l_ni_str:?}"
+    );
+}
+
+/// PLM-09 AC2 (`TC-1309`, `TC-1310`, `t4034-diff-words.sh`):
+/// Verify per-file `.gitattributes` `diff.<driver>.wordRegex`, `diff.wordRegex`,
+/// and CLI `--word-diff-regex` precedence (`CLI > driver > config > default`),
+/// with zero leakage from file 1's driver into file 2.
+#[test]
+fn plm09_t4034_word_regex_per_file_driver_and_precedence_git_golden() {
+    let (libra_repo, git_repo) = diff09_init_pair(&[
+        (".gitattributes", "a.txt diff=custom\n"),
+        ("a.txt", "foo.bar\n"),
+        ("b.txt", "foo.bar\n"),
+    ]);
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["config", "diff.custom.wordRegex", "[a-z]+"], lp),
+        "libra config diff.custom.wordRegex",
+    );
+    diff08_git(gp, &["config", "diff.custom.wordRegex", "[a-z]+"]);
+
+    for root in [lp, gp] {
+        fs::write(root.join("a.txt"), "foo.baz\n").expect("modify a.txt");
+        fs::write(root.join("b.txt"), "foo.baz\n").expect("modify b.txt");
+    }
+
+    // 1. Driver wordRegex applies ONLY to a.txt; b.txt falls back to default whitespace.
+    let l_driver = run_libra_command(&["diff", "--word-diff=plain", "a.txt", "b.txt"], lp);
+    let g_driver = diff08_git(gp, &["diff", "--word-diff=plain", "a.txt", "b.txt"]);
+    assert_cli_success(&l_driver, "driver wordRegex diff");
+    assert_eq!(
+        String::from_utf8_lossy(&l_driver.stdout),
+        String::from_utf8_lossy(&g_driver.stdout),
+        "TC-1309: per-file driver wordRegex must not leak to b.txt"
+    );
+    let driver_out = String::from_utf8_lossy(&l_driver.stdout);
+    assert!(driver_out.contains("foo.[-bar-]{+baz+}"));
+    assert!(driver_out.contains("[-foo.bar-]{+foo.baz+}"));
+
+    // 2. diff.wordRegex applies to b.txt while driver wordRegex still wins for a.txt.
+    let l_cfg = run_libra_command(
+        &[
+            "-c",
+            "diff.wordRegex=[a-z.]",
+            "diff",
+            "--word-diff=plain",
+            "a.txt",
+            "b.txt",
+        ],
+        lp,
+    );
+    let g_cfg = diff08_git(
+        gp,
+        &[
+            "-c",
+            "diff.wordRegex=[a-z.]",
+            "diff",
+            "--word-diff=plain",
+            "a.txt",
+            "b.txt",
+        ],
+    );
+    assert_cli_success(&l_cfg, "diff.wordRegex + driver");
+    assert_eq!(
+        String::from_utf8_lossy(&l_cfg.stdout),
+        String::from_utf8_lossy(&g_cfg.stdout),
+        "diff.<driver>.wordRegex must win over diff.wordRegex for a.txt"
+    );
+
+    // 3. CLI `--word-diff-regex` overrides BOTH driver and diff.wordRegex.
+    let l_cli = run_libra_command(
+        &[
+            "-c",
+            "diff.wordRegex=[a-z.]",
+            "diff",
+            "--word-diff=plain",
+            "--word-diff-regex=[a-z]",
+            "a.txt",
+            "b.txt",
+        ],
+        lp,
+    );
+    let g_cli = diff08_git(
+        gp,
+        &[
+            "-c",
+            "diff.wordRegex=[a-z.]",
+            "diff",
+            "--word-diff=plain",
+            "--word-diff-regex=[a-z]",
+            "a.txt",
+            "b.txt",
+        ],
+    );
+    assert_cli_success(&l_cli, "CLI --word-diff-regex override");
+    assert_eq!(
+        String::from_utf8_lossy(&l_cli.stdout),
+        String::from_utf8_lossy(&g_cli.stdout),
+        "TC-1310: --word-diff-regex must override both driver and config"
+    );
+}
+
+/// PLM-09 AC3 (`TC-1253`, `TC-1294..1296`, `t4074-diff-shifted-matched-group.sh` #1-#4):
+/// Verify `--histogram` shifted/merged diff group re-diff minimization on either
+/// side, merged groups, and with `-w` (`--ignore-all-space`) matches Git 2.56.
+#[test]
+fn plm09_t4074_histogram_shifted_merged_group_rediff_git_golden() {
+    let f1 = "a\nb\nW\nX\na\nb\nY\n";
+    let f2 = "a\nb\nZ\nW\nX\n";
+    let r1 = "Y\nb\na\nW\nX\nb\na\n";
+    let r2 = "W\nX\nZ\nb\na\n";
+    let r2_ws = "  W\n  X\nZ\nb\na\n";
+
+    let (libra_repo, git_repo) = diff09_init_pair(&[
+        ("side1.txt", r1),
+        ("side2.txt", r2),
+        ("forward.txt", f1),
+        ("ws.txt", r1),
+    ]);
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    for root in [lp, gp] {
+        fs::write(root.join("side1.txt"), r2).expect("write side1");
+        fs::write(root.join("side2.txt"), r1).expect("write side2");
+        fs::write(root.join("forward.txt"), f2).expect("write forward");
+        fs::write(root.join("ws.txt"), r2_ws).expect("write ws");
+    }
+
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "t4074#1 shift on first side",
+            &["diff", "--histogram", "side1.txt"],
+        ),
+        (
+            "t4074#2 shift on second side",
+            &["diff", "--histogram", "side2.txt"],
+        ),
+        (
+            "t4074#3 forward merged group",
+            &["diff", "--histogram", "forward.txt"],
+        ),
+        (
+            "t4074#4 re-diff preserves -w",
+            &["diff", "--histogram", "-w", "ws.txt"],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let l = run_libra_command(args, lp);
+        let g = diff08_git(gp, args);
+        assert_cli_success(&l, label);
+        assert_eq!(
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout),
+            "PLM-09 {label} must match Git 2.56 byte-for-byte"
+        );
+    }
+}
+
+/// PLM-09 AC4 (`TC-1193`, `TC-1188`, `TC-1189`, `TC-1247`, `TC-1248`, `TC-2533`):
+/// Verify `--color-moved=plain` (normal, `ignore-all-space`,
+/// `allow-indentation-change`), `t4015` whitespace diff cases, and `t7102#24`
+/// reset+diff parity against Git 2.56.
+#[test]
+fn plm09_t4015_color_moved_plain_whitespace_and_t7102_reset_diff() {
+    let (libra_repo, git_repo) = diff09_init_pair(&[
+        (
+            "plain.txt",
+            "line one\nshort\nonly_old\nkeep1\nkeep2\nkeep3\n",
+        ),
+        ("ws.txt", "  beta\nkeep1\nkeep2\n"),
+    ]);
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    for root in [lp, gp] {
+        fs::write(
+            root.join("plain.txt"),
+            "keep1\nkeep2\nkeep3\nline one\nonly_new\nshort\n",
+        )
+        .expect("plain");
+        fs::write(root.join("ws.txt"), "keep1\nkeep2\n    beta\n").expect("ws");
+    }
+
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "t4015#112 --color-moved=plain",
+            &["diff", "--color-moved=plain", "--color=always", "plain.txt"],
+        ),
+        (
+            "t4015 --color-moved=zebra contrast",
+            &["diff", "--color-moved=zebra", "--color=always", "plain.txt"],
+        ),
+        (
+            "t4015 --color-moved=plain ignore-all-space",
+            &[
+                "diff",
+                "--color-moved=plain",
+                "--color-moved-ws=ignore-all-space",
+                "--color=always",
+                "ws.txt",
+            ],
+        ),
+        (
+            "t4015 --color-moved=plain allow-indentation-change",
+            &[
+                "diff",
+                "--color-moved=plain",
+                "--color-moved-ws=allow-indentation-change",
+                "--color=always",
+                "ws.txt",
+            ],
+        ),
+        ("t4015 -w", &["diff", "-w", "ws.txt"]),
+        ("t4015 -b", &["diff", "-b", "ws.txt"]),
+    ];
+
+    for (label, args) in cases {
+        let l = run_libra_command(args, lp);
+        let g = diff08_git(gp, args);
+        assert_cli_success(&l, label);
+        assert_eq!(
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout),
+            "PLM-09 {label} must match Git 2.56 byte-for-byte"
+        );
+    }
+
+    // TC-2533 (t7102#24): commit change, reset --soft HEAD^, verify diff --cached
+    // matches Git verbatim.
+    for (is_libra, root) in [(true, lp), (false, gp)] {
+        if is_libra {
+            assert_cli_success(&run_libra_command(&["add", "plain.txt"], root), "add");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", "second", "--no-verify"], root),
+                "commit",
+            );
+            assert_cli_success(
+                &run_libra_command(&["reset", "--soft", "HEAD~1"], root),
+                "reset --soft HEAD~1",
+            );
+        } else {
+            diff08_git(root, &["add", "plain.txt"]);
+            diff08_git(root, &["commit", "-q", "-m", "second"]);
+            diff08_git(root, &["reset", "--soft", "HEAD~1"]);
+        }
+    }
+    let l_cached = run_libra_command(&["diff", "--cached", "plain.txt"], lp);
+    let g_cached = diff08_git(gp, &["diff", "--cached", "plain.txt"]);
+    assert_cli_success(&l_cached, "TC-2533 diff --cached after reset --soft");
+    assert_eq!(
+        String::from_utf8_lossy(&l_cached.stdout),
+        String::from_utf8_lossy(&g_cached.stdout),
+        "TC-2533: diff --cached after reset --soft HEAD~1 must match Git"
+    );
+}
+
+/// GIC-09 AC2 (`TC-1065` / `t4018#80`): `GIT_ATTR_SOURCE=<tree-ish>` drives
+/// diff funcname & `wordRegex` lookup in both worktree and bare repositories,
+/// and invalid/empty `GIT_ATTR_SOURCE` fails closed with exit 128.
+#[test]
+fn gic09_git_attr_source_diff_funcname_word_regex_and_bare_repo() {
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+
+    fs::write(
+        repo.join("a.c"),
+        "CUSTOM_HDR foo()\nline1\nline2\nline3\nline4\nfoo.bar\n",
+    )
+    .expect("write a.c");
+    fs::write(repo.join(".gitattributes"), "a.c diff=mycustom\n").expect("write .gitattributes");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "attr-v1"], &repo),
+        "tag attr-v1",
+    );
+
+    // Remove .gitattributes in c2 and modify line 6 so funcname & wordRegex
+    // only apply when reading attributes from `attr-v1`.
+    fs::remove_file(repo.join(".gitattributes")).expect("remove .gitattributes");
+    fs::write(
+        repo.join("a.c"),
+        "CUSTOM_HDR foo()\nline1\nline2\nline3\nline4\nfoo.baz\n",
+    )
+    .expect("update a.c");
+    assert_cli_success(&run_libra_command(&["add", "-A"], &repo), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
+        "commit c2",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "diff.mycustom.xfuncname", "^CUSTOM_HDR .*"],
+            &repo,
+        ),
+        "config xfuncname",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "diff.mycustom.wordRegex", "[a-z]+"], &repo),
+        "config wordRegex",
+    );
+
+    // Without GIT_ATTR_SOURCE: .gitattributes is gone, so word-diff uses default whitespace.
+    let without = run_libra_command(
+        &["diff", "--word-diff=plain", "HEAD~1", "HEAD", "--", "a.c"],
+        &repo,
+    );
+    assert_cli_success(&without, "diff without GIT_ATTR_SOURCE");
+    let without_str = String::from_utf8_lossy(&without.stdout);
+    assert!(
+        without_str.contains("[-foo.bar-]{+foo.baz+}"),
+        "without GIT_ATTR_SOURCE must use default whitespace word split: {without_str}"
+    );
+
+    // With GIT_ATTR_SOURCE=attr-v1: resolves custom funcname AND driver wordRegex from tree.
+    let with_env = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(&repo)
+        .env("GIT_ATTR_SOURCE", "attr-v1")
+        .args(["diff", "--word-diff=plain", "HEAD~1", "HEAD", "--", "a.c"])
+        .output()
+        .expect("diff with GIT_ATTR_SOURCE");
+    assert_cli_success(&with_env, "diff with GIT_ATTR_SOURCE=attr-v1");
+    let with_str = String::from_utf8_lossy(&with_env.stdout);
+    assert!(
+        with_str.contains("@@ ") && with_str.contains("CUSTOM_HDR foo()"),
+        "GIT_ATTR_SOURCE=attr-v1 must resolve diff.<driver>.xfuncname: {with_str}"
+    );
+    assert!(
+        with_str.contains("foo.[-bar-]{+baz+}"),
+        "GIT_ATTR_SOURCE=attr-v1 must resolve diff.<driver>.wordRegex: {with_str}"
+    );
+
+    // Invalid and empty GIT_ATTR_SOURCE must fail closed with exit 128.
+    for bad in ["nonexistent-ref", ""] {
+        let out = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .current_dir(&repo)
+            .env("GIT_ATTR_SOURCE", bad)
+            .args(["diff", "HEAD~1", "HEAD"])
+            .output()
+            .expect("diff with bad GIT_ATTR_SOURCE");
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "bad GIT_ATTR_SOURCE={bad:?} must exit 128, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("bad --attr-source or GIT_ATTR_SOURCE"),
+            "stderr must match Git diagnostic: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Bare repository (`--git-dir=bare.git` from outside) with GIT_ATTR_SOURCE=attr-v1.
+    let bare = root.path().join("bare.git");
+    let clone_out = run_libra_command(
+        &[
+            "clone",
+            "--bare",
+            repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert_cli_success(&clone_out, "clone --bare");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "diff.mycustom.xfuncname",
+                "^CUSTOM_HDR .*",
+            ],
+            root.path(),
+        ),
+        "bare config xfuncname",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "diff.mycustom.wordRegex",
+                "[a-z]+",
+            ],
+            root.path(),
+        ),
+        "bare config wordRegex",
+    );
+    let bare_diff = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(root.path())
+        .env("GIT_ATTR_SOURCE", "attr-v1")
+        .args([
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "diff",
+            "--word-diff=plain",
+            "HEAD~1",
+            "HEAD",
+            "--",
+            "a.c",
+        ])
+        .output()
+        .expect("bare diff with GIT_ATTR_SOURCE");
+    assert_cli_success(&bare_diff, "bare diff with GIT_ATTR_SOURCE=attr-v1");
+    let bare_str = String::from_utf8_lossy(&bare_diff.stdout);
+    assert!(
+        bare_str.contains("CUSTOM_HDR foo()") && bare_str.contains("foo.[-bar-]{+baz+}"),
+        "bare repo diff with GIT_ATTR_SOURCE must resolve attributes from tree: {bare_str}"
     );
 }

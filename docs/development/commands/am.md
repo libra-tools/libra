@@ -77,3 +77,8 @@ am applies mail series to an unborn branch.
 
 - `SAA-01`（`#547`）：补齐 `--quoted-cr={nowarn,warn,strip}`、共享 `apply` 全量 `WhitespaceMode`（`nowarn`/`warn`/`fix`/`strip`/`error`/`error-all`）以及 `--empty={stop,drop,keep}` / `--allow-empty`。
 - `SAA-10`（`#907`）：补齐 unborn 分支暂停后的 `--continue` / `--skip` 恢复路径，并接入 `ORIG_HEAD` 与 GC 集成（`t4150`）。
+
+## Wave AG（2026-12-08，`DFP-01` / `DFP-03` / `GAW-05`）
+
+- `DFP-01`（`#529`）：空输入退出 128、`--empty` 校验、`am -3` 接入原生 `.libra/rr-cache` `rerere`、脏索引中止对齐（`TC-0109`）、本地提交后 `am --abort` 退出 0 保留提交（`TC-0108`）、双向索引清理保留 stat info/阻塞目录/无关脏文件（`t4151#17..20`）与残余 `.libra/rebase-apply` 清理（`TC-0106`）。
+- `DFP-03` / `GAW-05`：成文 `.libra/` 原生状态目录政策并完成 `t4151#12/#17/#18/#19/#20` 全链路双后端验证。

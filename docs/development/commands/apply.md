@@ -74,3 +74,4 @@ apply rebuilds full-index binary patches without payload.
 
 - 2026-12-06（Wave AD `SAA-01` / `#547`）：共享补丁预处理管线扩展至完整 `WhitespaceMode`（`nowarn`/`warn`/`fix`/`strip`/`error`/`error-all`），同时支撑 `am --whitespace`。
 - 2026-12-06（Wave AE `DFP-22` / `#856`）：暴露 `--whitespace=<mode>`（遵守 `apply.whitespace` / `core.whitespace`），支持跨路径非重命名 `--no-index` 补丁（`a/pre -> b/post`，`t4065#5`）。
+- 2026-12-08（Wave AG `GAW-08` / `#755`）：完整实现 Git C 风格八进制/反斜杠引号路径解转义（关闭 `DEFER-AP-01` / `TC-3106` / `t4120#9`），继续零写入拒绝 `\000`、无效转义/UTF-8 与路径逃逸。

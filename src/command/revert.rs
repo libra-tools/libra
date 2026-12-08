@@ -843,9 +843,14 @@ async fn run_revert_continue() -> Result<RevertOutput, RevertError> {
         });
     }
 
-    // Refuse to finish while conflict markers remain in any *staged* file (the
-    // index is what gets committed, so the user must resolve and re-`add`).
+    // Refuse to finish while unmerged entries or conflict markers remain in the
+    // index (the user must resolve conflicts and stage with `libra add`/`rm`).
     let index = Index::load(path::index()).map_err(|e| RevertError::IndexSave(e.to_string()))?;
+    let unmerged =
+        crate::command::cherry_pick::unmerged_index_paths().map_err(RevertError::IndexLoad)?;
+    if !unmerged.is_empty() {
+        return Err(RevertError::UnmergedIndex(unmerged));
+    }
     for path in index.tracked_files() {
         let Some(key) = path.to_str() else { continue };
         if let Some(hash) = index.get_hash(key, 0)
@@ -1382,14 +1387,23 @@ pub(crate) async fn conclude_stopped_revert(
     // Linked-worktree history can change while reset moves the tree. Recheck
     // ownership under the mutation lock after matching the original bytes.
     refuse_ambiguous_common_state().map_err(|error| error.to_string())?;
-    // Revert currently stores textual conflicts as stage-0 marker blobs.
-    // A soft reset can leave these intact without any unmerged index stages.
-    // Check the observed stop's paths while its sidecar is locked, before
-    // removing the user's abort recovery or marking the item concluded.
+    // Revert records textual conflicts as unmerged stages 1/2/3 (or legacy
+    // stage-0 marker blobs when a user stages unresolved markers). A soft reset
+    // can leave those intact. Check the observed stop's paths while its sidecar
+    // is locked, before removing the user's abort recovery or marking the item
+    // concluded.
     let index = Index::load(path::index()).map_err(|error| {
         format!("could not read the index to check the stopped revert: {error}")
     })?;
     for conflict_path in &state.conflicted_paths {
+        if index.get(conflict_path, 1).is_some()
+            || index.get(conflict_path, 2).is_some()
+            || index.get(conflict_path, 3).is_some()
+        {
+            return Err(format!(
+                "unmerged entries remain in '{conflict_path}'; stopped revert was preserved. Resolve the conflict and stage it with 'libra add' before continuing"
+            ));
+        }
         let Some(hash) = index.get_hash(conflict_path, 0) else {
             // Removing the path from the index is a valid conflict resolution.
             continue;
@@ -1509,6 +1523,21 @@ fn revert_reclaim_race_seam(path: &Path) -> Result<(), String> {
         return Ok(());
     };
     fs::write(path, contents.as_encoded_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Unmerged stage data and worktree marker payload for one conflicted path
+/// produced by a 3-way revert (`GIC-04` / `#638` / `TC-2804`).
+struct RevertConflictEntry {
+    path: PathBuf,
+    /// Stage 1 (base = reverted commit's blob & mode, if present).
+    base: Option<(ObjectHash, TreeItemMode)>,
+    /// Stage 2 (ours = current HEAD's blob & mode, if present).
+    ours: Option<(ObjectHash, TreeItemMode)>,
+    /// Stage 3 (theirs = parent commit's blob & mode, if present).
+    theirs: Option<(ObjectHash, TreeItemMode)>,
+    /// Rendered conflict-marker blob and mode materialized in the working tree.
+    rendered_hash: ObjectHash,
+    rendered_mode: TreeItemMode,
 }
 
 /// Result of reverting one commit against the current worktree.
@@ -1718,6 +1747,7 @@ async fn revert_single_commit(
 
     let mut files_changed: usize = 0;
     let mut conflicted_paths: Vec<String> = Vec::new();
+    let mut conflicted_entries: Vec<RevertConflictEntry> = Vec::new();
 
     for (path, &reverted_hash) in &reverted_files {
         let parent_hash = parent_files.get(path);
@@ -1777,11 +1807,35 @@ async fn revert_single_commit(
                 reverted_modes.get(path).copied(),
                 parent_modes.get(path).copied(),
             );
+            let ours_mode = current_modes
+                .get(path)
+                .copied()
+                .unwrap_or(TreeItemMode::Blob);
+            let base_mode = reverted_modes
+                .get(path)
+                .copied()
+                .unwrap_or(TreeItemMode::Blob);
             current_files.insert(path.clone(), merged_hash);
             current_modes.insert(path.clone(), merged_mode);
             files_changed += 1;
             if conflicted {
                 conflicted_paths.push(path.display().to_string());
+                conflicted_entries.push(RevertConflictEntry {
+                    path: path.clone(),
+                    base: Some((reverted_hash, base_mode)),
+                    ours: Some((current_hash, ours_mode)),
+                    theirs: parent_hash.copied().map(|hash| {
+                        (
+                            hash,
+                            parent_modes
+                                .get(path)
+                                .copied()
+                                .unwrap_or(TreeItemMode::Blob),
+                        )
+                    }),
+                    rendered_hash: merged_hash,
+                    rendered_mode: merged_mode,
+                });
             }
             continue;
         }
@@ -1826,11 +1880,27 @@ async fn revert_single_commit(
                         reverted_modes.get(path).copied(),
                         parent_modes.get(path).copied(),
                     );
+                    let ours_mode = current_modes
+                        .get(path)
+                        .copied()
+                        .unwrap_or(TreeItemMode::Blob);
+                    let theirs_mode = parent_modes
+                        .get(path)
+                        .copied()
+                        .unwrap_or(TreeItemMode::Blob);
                     current_files.insert(path.clone(), merged_hash);
                     current_modes.insert(path.clone(), merged_mode);
                     files_changed += 1;
                     if conflicted {
                         conflicted_paths.push(path.display().to_string());
+                        conflicted_entries.push(RevertConflictEntry {
+                            path: path.clone(),
+                            base: None,
+                            ours: Some((current_hash, ours_mode)),
+                            theirs: Some((parent_hash, theirs_mode)),
+                            rendered_hash: merged_hash,
+                            rendered_mode: merged_mode,
+                        });
                     }
                     continue;
                 }
@@ -1875,15 +1945,58 @@ async fn revert_single_commit(
         });
     }
 
+    let current_index =
+        Index::load(path::index()).map_err(|e| RevertError::IndexLoad(e.to_string()))?;
+
+    // Conflicts: record unmerged index stages 1/2/3 (base/ours/theirs) and write
+    // conflict-marker blobs to the working tree; stop before committing so the
+    // user can resolve and `--continue`.
+    if !conflicted_entries.is_empty() {
+        let conflicted_set: HashSet<PathBuf> = conflicted_entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        let mut new_index = Index::new();
+        let mut clean_paths: Vec<PathBuf> = current_files
+            .keys()
+            .filter(|path| !conflicted_set.contains(*path))
+            .cloned()
+            .collect();
+        clean_paths.sort();
+        for path in clean_paths {
+            let hash = current_files[&path];
+            let mode = current_modes
+                .get(&path)
+                .copied()
+                .unwrap_or(TreeItemMode::Blob);
+            add_index_entry_with_stage(&mut new_index, &path, hash, 0, mode)?;
+        }
+        for entry in &conflicted_entries {
+            if let Some((hash, mode)) = entry.base {
+                add_index_entry_with_stage(&mut new_index, &entry.path, hash, 1, mode)?;
+            }
+            if let Some((hash, mode)) = entry.ours {
+                add_index_entry_with_stage(&mut new_index, &entry.path, hash, 2, mode)?;
+            }
+            if let Some((hash, mode)) = entry.theirs {
+                add_index_entry_with_stage(&mut new_index, &entry.path, hash, 3, mode)?;
+            }
+        }
+        crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut new_index);
+        reset_workdir_safely_with_conflicts(&current_index, &new_index, &conflicted_entries)?;
+        crate::utils::index_tx::publish(&new_index, &path::index())
+            .map_err(|e| RevertError::IndexSave(e.to_string()))?;
+        return Ok(SingleRevertOutcome::Conflicted { conflicted_paths });
+    }
+
     let final_tree_id = build_tree_from_map(current_files, &current_modes).await?;
     let final_tree: Tree =
         load_object(&final_tree_id).map_err(|e| RevertError::LoadObject(e.to_string()))?;
 
     // Resolve the (possibly `--edit`-ed) commit message BEFORE mutating the
     // working tree, so an editor failure on a clean revert leaves nothing
-    // applied. Conflicts defer the message to `--continue`; `--no-commit` needs
-    // no message.
-    let prepared_message = if conflicted_paths.is_empty() && !params.no_commit {
+    // applied. `--no-commit` needs no message.
+    let prepared_message = if !params.no_commit {
         Some(
             resolve_revert_message(
                 commit_id,
@@ -1900,18 +2013,10 @@ async fn revert_single_commit(
 
     let mut new_index = Index::new();
     rebuild_index_from_tree(&final_tree, &mut new_index, "")?;
-    let current_index =
-        Index::load(path::index()).map_err(|e| RevertError::IndexLoad(e.to_string()))?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut new_index);
     reset_workdir_safely(&current_index, &new_index)?;
     crate::utils::index_tx::publish(&new_index, &path::index())
         .map_err(|e| RevertError::IndexSave(e.to_string()))?;
-
-    // Conflicts: the index/worktree now hold the partially-reverted tree with
-    // markers; stop before committing so the user can resolve and `--continue`.
-    if !conflicted_paths.is_empty() {
-        return Ok(SingleRevertOutcome::Conflicted { conflicted_paths });
-    }
 
     let revert_commit_id = match prepared_message {
         Some(message) => {
@@ -2106,14 +2211,82 @@ fn tree_mode_to_index_mode(mode: TreeItemMode) -> u32 {
     }
 }
 
-fn reset_workdir_safely(current_index: &Index, new_index: &Index) -> Result<(), RevertError> {
-    let workdir = util::working_dir();
-    let new_tracked_paths: HashSet<_> = new_index.tracked_files().into_iter().collect();
+fn add_index_entry_with_stage(
+    index: &mut Index,
+    path: &Path,
+    hash: ObjectHash,
+    stage: u8,
+    mode: TreeItemMode,
+) -> Result<(), RevertError> {
+    let size = if mode == TreeItemMode::Commit {
+        0
+    } else {
+        let blob: Blob = load_object(&hash).map_err(|e| RevertError::LoadObject(e.to_string()))?;
+        blob.data.len() as u32
+    };
+    let mut entry = IndexEntry::new_from_blob(path_to_utf8(path)?.to_string(), hash, size);
+    entry.mode = tree_mode_to_index_mode(mode);
+    entry.flags.stage = stage;
+    index.add(entry);
+    Ok(())
+}
 
-    for path_buf in current_index.tracked_files() {
+fn write_worktree_blob_entry(
+    target_path: &Path,
+    hash: &ObjectHash,
+    mode: u32,
+) -> Result<(), RevertError> {
+    let blob: Blob = load_object(hash).map_err(|e| RevertError::LoadObject(e.to_string()))?;
+    if mode & 0o170000 == 0o120000 {
+        crate::utils::worktree_blob::write_worktree_symlink(target_path, &blob.data).map_err(
+            |e| {
+                RevertError::WriteWorktree(format!(
+                    "failed to write symlink '{}': {e}",
+                    target_path.display()
+                ))
+            },
+        )?;
+    } else {
+        crate::utils::worktree_blob::write_worktree_blob(
+            target_path,
+            &blob.data,
+            mode & 0o111 != 0,
+        )
+        .map_err(|e| {
+            RevertError::WriteWorktree(format!("failed to write '{}': {e}", target_path.display()))
+        })?;
+    }
+    Ok(())
+}
+
+fn reset_workdir_safely(current_index: &Index, new_index: &Index) -> Result<(), RevertError> {
+    reset_workdir_safely_with_conflicts(current_index, new_index, &[])
+}
+
+fn reset_workdir_safely_with_conflicts(
+    current_index: &Index,
+    new_index: &Index,
+    conflicts: &[RevertConflictEntry],
+) -> Result<(), RevertError> {
+    let workdir = util::working_dir();
+    let mut new_tracked_paths: HashSet<PathBuf> = new_index.tracked_files().into_iter().collect();
+    for conflict in conflicts {
+        new_tracked_paths.insert(conflict.path.clone());
+    }
+
+    let mut current_paths: HashSet<PathBuf> = HashSet::new();
+    for stage in 0..=3 {
+        for entry in current_index.tracked_entries(stage) {
+            current_paths.insert(PathBuf::from(&entry.name));
+        }
+    }
+
+    for path_buf in current_paths {
         if !new_tracked_paths.contains(&path_buf) {
-            let full_path = workdir.join(path_buf);
-            if full_path.exists() {
+            let full_path = workdir.join(&path_buf);
+            if let Ok(meta) = fs::symlink_metadata(&full_path)
+                && !meta.file_type().is_dir()
+            {
                 fs::remove_file(&full_path).map_err(|e| {
                     RevertError::WriteWorktree(format!(
                         "failed to remove '{}': {e}",
@@ -2127,30 +2300,22 @@ fn reset_workdir_safely(current_index: &Index, new_index: &Index) -> Result<(), 
     for path_buf in new_index.tracked_files() {
         let path_str = path_to_utf8(&path_buf)?;
         if let Some(entry) = new_index.get(path_str, 0) {
-            let blob = git_internal::internal::object::blob::Blob::load(&entry.hash)?;
-            let target_path = workdir.join(path_str);
-            if entry.mode & 0o170000 == 0o120000 {
-                crate::utils::worktree_blob::write_worktree_symlink(&target_path, &blob.data)
-                    .map_err(|e| {
-                        RevertError::WriteWorktree(format!(
-                            "failed to write symlink '{}': {e}",
-                            target_path.display()
-                        ))
-                    })?;
-            } else {
-                crate::utils::worktree_blob::write_worktree_blob(
-                    &target_path,
-                    &blob.data,
-                    entry.mode & 0o111 != 0,
-                )
-                .map_err(|e| {
-                    RevertError::WriteWorktree(format!(
-                        "failed to write '{}': {e}",
-                        target_path.display()
-                    ))
-                })?;
+            if entry.mode & 0o170000 == 0o160000 {
+                continue;
             }
+            let target_path = workdir.join(path_str);
+            write_worktree_blob_entry(&target_path, &entry.hash, entry.mode)?;
         }
+    }
+
+    for conflict in conflicts {
+        let path_str = path_to_utf8(&conflict.path)?;
+        let target_path = workdir.join(path_str);
+        write_worktree_blob_entry(
+            &target_path,
+            &conflict.rendered_hash,
+            tree_mode_to_index_mode(conflict.rendered_mode),
+        )?;
     }
 
     Ok(())

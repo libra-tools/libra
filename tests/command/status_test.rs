@@ -6673,3 +6673,307 @@ fn issue_834_status_verbose_git_parity_and_readonly() {
         "GII-10 AC7 worktree unchanged"
     );
 }
+
+/// GIC-04 AC1 (#638, TC-2815 / TC-2816 / t7525#13,#14): `-M=100%`, `-M=01%`,
+/// `-sM=100%`, `-sM=01%`, and `-M=` strip optional leading `=` and match
+/// `--find-renames=<score>`.
+#[test]
+fn gic04_status_m_equals_rename_threshold_tc2815_tc2816() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init");
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("orig.txt"), "line1\nline2\nline3\nline4\n").expect("write orig");
+    assert_cli_success(&run_libra_command(&["add", "orig.txt"], p), "add orig");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["mv", "orig.txt", "moved.txt"], p),
+        "mv orig moved",
+    );
+    fs::write(p.join("moved.txt"), "line1\nline2\nline3\nCHANGED\n").expect("edit moved");
+    assert_cli_success(&run_libra_command(&["add", "moved.txt"], p), "add moved");
+
+    // `-M=100%` requires exact match, so the modified rename stays A + D.
+    let m100 = run_libra_command(&["status", "--porcelain", "-M=100%"], p);
+    assert_cli_success(&m100, "status --porcelain -M=100%");
+    let m100_out = String::from_utf8_lossy(&m100.stdout);
+    assert!(
+        m100_out.contains("A  moved.txt") && m100_out.contains("D  orig.txt"),
+        "TC-2815: -M=100% must report separate A/D, got:\n{m100_out}"
+    );
+    assert!(
+        !m100_out.contains("R  "),
+        "TC-2815: -M=100% must not report inexact rename, got:\n{m100_out}"
+    );
+
+    // `-M=01%` detects the inexact rename as `R  orig.txt -> moved.txt`.
+    let m01 = run_libra_command(&["status", "--porcelain", "-M=01%"], p);
+    assert_cli_success(&m01, "status --porcelain -M=01%");
+    let m01_out = String::from_utf8_lossy(&m01.stdout);
+    assert!(
+        m01_out.contains("R  orig.txt -> moved.txt"),
+        "TC-2816: -M=01% must report rename, got:\n{m01_out}"
+    );
+
+    // Clustered `-sM=100%` and `-sM=01%` plus bare `-M=` also work.
+    let sm100 = run_libra_command(&["status", "-sM=100%"], p);
+    assert_cli_success(&sm100, "status -sM=100%");
+    assert!(!String::from_utf8_lossy(&sm100.stdout).contains("R  "));
+    let sm01 = run_libra_command(&["status", "-sM=01%"], p);
+    assert_cli_success(&sm01, "status -sM=01%");
+    assert!(String::from_utf8_lossy(&sm01.stdout).contains("R  orig.txt -> moved.txt"));
+    let meq = run_libra_command(&["status", "--porcelain", "-M="], p);
+    assert_cli_success(&meq, "status --porcelain -M=");
+    assert!(String::from_utf8_lossy(&meq.stdout).contains("R  orig.txt -> moved.txt"));
+}
+
+/// GIC-04 AC2 (#638, TC-3614 / t7061#26): `-u` is glued-only so
+/// `status --porcelain --ignored -u tracke` keeps `tracke` as a pathspec.
+#[test]
+fn gic04_status_glued_u_leaves_pathspec_tc3614() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init");
+    fs::create_dir_all(p.join("tracke")).expect("mkdir tracke");
+    fs::write(p.join("tracke/f.txt"), "x\n").expect("write tracke/f.txt");
+    fs::write(p.join("other.txt"), "y\n").expect("write other.txt");
+
+    let out = run_libra_command(&["status", "--porcelain", "--ignored", "-u", "tracke"], p);
+    assert_cli_success(&out, "TC-3614: status --porcelain --ignored -u tracke");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| line == "?? tracke/f.txt"),
+        "TC-3614: -u defaults to all and scopes to pathspec tracke, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("other.txt"),
+        "TC-3614: pathspec tracke must filter out other.txt, got:\n{stdout}"
+    );
+
+    let uno = run_libra_command(&["status", "--porcelain", "-uno", "tracke"], p);
+    assert_cli_success(&uno, "status --porcelain -uno tracke");
+    assert!(
+        String::from_utf8_lossy(&uno.stdout).trim().is_empty(),
+        "-uno must hide untracked files"
+    );
+
+    let su = run_libra_command(&["status", "-su", "tracke"], p);
+    assert_cli_success(&su, "status -su tracke");
+    assert!(String::from_utf8_lossy(&su.stdout).contains("?? tracke/f.txt"));
+    assert!(!String::from_utf8_lossy(&su.stdout).contains("other.txt"));
+
+    let bad = run_libra_command(&["status", "--porcelain", "-u=all", "tracke"], p);
+    assert!(
+        !bad.status.success(),
+        "-u=all must fail as invalid mode (matching Git)"
+    );
+}
+
+/// GIC-04 AC3 (#638, TC-2734 / t7064#20): porcelain v2 emits `# branch.oid`
+/// FIRST and `# branch.head` SECOND, and matches Git's `# branch.ab` rules
+/// under both `--branch` and `--branch --no-ahead-behind`.
+#[test]
+fn gic04_status_porcelain_v2_header_order_and_ab_tc2734() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init");
+    configure_identity_via_cli(p);
+
+    // 1. Unborn repo: `# branch.oid (initial)` before `# branch.head main`.
+    let initial = run_libra_command(&["status", "--porcelain=v2", "--branch"], p);
+    assert_cli_success(&initial, "initial porcelain v2");
+    let initial_lines: Vec<String> = String::from_utf8_lossy(&initial.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        &initial_lines[..2],
+        &["# branch.oid (initial)", "# branch.head main"]
+    );
+
+    // 2. Committed repo with equal upstream: `# branch.oid` -> `# branch.head` -> `# branch.upstream` -> `# branch.ab +0 -0`.
+    fs::write(p.join("a.txt"), "a\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["branch", "upstream"], p),
+        "branch upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--set-upstream-to=upstream"], p),
+        "set-upstream-to",
+    );
+
+    let eq_no_ab = run_libra_command(
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--no-ahead-behind",
+            "--untracked-files=all",
+        ],
+        p,
+    );
+    assert_cli_success(&eq_no_ab, "equal tips --no-ahead-behind");
+    let eq_lines: Vec<String> = String::from_utf8_lossy(&eq_no_ab.stdout)
+        .lines()
+        .filter(|line| line.starts_with("# "))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        eq_lines,
+        vec![
+            format!("# branch.oid {c1}"),
+            "# branch.head main".to_string(),
+            "# branch.upstream upstream".to_string(),
+            "# branch.ab +0 -0".to_string(),
+        ]
+    );
+
+    // 3. Diverged tips under `--no-ahead-behind`: `# branch.ab +? -?` in v2 and `[different]` in short/porcelain v1.
+    fs::write(p.join("b.txt"), "b\n").expect("write b");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], p), "add b");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    let div_no_ab = run_libra_command(
+        &["status", "--porcelain=v2", "--branch", "--no-ahead-behind"],
+        p,
+    );
+    assert_cli_success(&div_no_ab, "diverged --no-ahead-behind");
+    let div_lines: Vec<String> = String::from_utf8_lossy(&div_no_ab.stdout)
+        .lines()
+        .filter(|line| line.starts_with("# "))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        div_lines,
+        vec![
+            format!("# branch.oid {c2}"),
+            "# branch.head main".to_string(),
+            "# branch.upstream upstream".to_string(),
+            "# branch.ab +? -?".to_string(),
+        ]
+    );
+
+    let short_no_ab = run_libra_command(&["status", "--short", "--branch", "--no-ahead-behind"], p);
+    assert_cli_success(&short_no_ab, "short --no-ahead-behind");
+    assert_eq!(
+        String::from_utf8_lossy(&short_no_ab.stdout).trim(),
+        "## main...upstream [different]"
+    );
+}
+
+/// GIC-04 AC5 (#638, t7508 cascade + TC-2704/2705/2729): `--ignore-submodules[=<when>]`
+/// is accepted without exit-129 rejection, and `status -s -b` / `-s -z -b` /
+/// `--porcelain -b` report `## main...upstream [ahead 1, behind 2]`.
+#[test]
+fn gic04_status_ignore_submodules_and_upstream_ab_tc2704_tc2705_tc2729() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init");
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("a.txt"), "a\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "upstream"], p),
+        "branch upstream",
+    );
+
+    // Advance upstream by 2 commits, then create 1 divergent commit on main.
+    assert_cli_success(
+        &run_libra_command(&["switch", "upstream"], p),
+        "switch upstream",
+    );
+    for idx in 1..=2 {
+        fs::write(p.join(format!("up{idx}.txt")), format!("up{idx}\n")).expect("write up");
+        assert_cli_success(
+            &run_libra_command(&["add", &format!("up{idx}.txt")], p),
+            "add up",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", &format!("up{idx}"), "--no-verify"], p),
+            "commit up",
+        );
+    }
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    fs::write(p.join("local.txt"), "local\n").expect("write local");
+    assert_cli_success(&run_libra_command(&["add", "local.txt"], p), "add local");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "local", "--no-verify"], p),
+        "commit local",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--set-upstream-to=upstream"], p),
+        "set upstream",
+    );
+
+    // TC-2704 / TC-2705 / TC-2729: `-s -b`, `--porcelain -b`, `-s -z -b`.
+    for args in [
+        &["status", "-s", "-b"][..],
+        &["status", "--porcelain", "-b"][..],
+    ] {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &args.join(" "));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "## main...upstream [ahead 1, behind 2]"
+        );
+    }
+    let szb = run_libra_command(&["status", "-s", "-z", "-b"], p);
+    assert_cli_success(&szb, "status -s -z -b");
+    assert_eq!(szb.stdout, b"## main...upstream [ahead 1, behind 2]\0");
+
+    // `--ignore-submodules[=<when>]` accepts all valid values and leaves space-separated pathspec.
+    fs::create_dir_all(p.join("dirty")).expect("mkdir dirty");
+    fs::write(p.join("dirty/x.txt"), "x\n").expect("write dirty/x.txt");
+    fs::write(p.join("other.txt"), "o\n").expect("write other.txt");
+    for args in [
+        &["status", "--ignore-submodules"][..],
+        &["status", "--ignore-submodules=none"][..],
+        &["status", "--ignore-submodules=untracked"][..],
+        &["status", "--ignore-submodules=dirty"][..],
+        &["status", "--ignore-submodules=all"][..],
+    ] {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &args.join(" "));
+    }
+    let with_pathspec = run_libra_command(
+        &["status", "--porcelain", "--ignore-submodules", "dirty"],
+        p,
+    );
+    assert_cli_success(
+        &with_pathspec,
+        "status --porcelain --ignore-submodules dirty",
+    );
+    let ws_out = String::from_utf8_lossy(&with_pathspec.stdout);
+    assert!(ws_out.contains("?? dirty/"), "got:\n{ws_out}");
+    assert!(!ws_out.contains("other.txt"), "got:\n{ws_out}");
+
+    let bogus = run_libra_command(&["status", "--ignore-submodules=bogus"], p);
+    assert!(
+        !bogus.status.success(),
+        "--ignore-submodules=bogus must fail"
+    );
+}

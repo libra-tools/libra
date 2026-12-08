@@ -565,3 +565,8 @@ Allowing `--new` without `--old` would create an ambiguous comparison (new compa
 
 - Adds `--line-prefix=<prefix>`, `--output-indicator-new`, `--output-indicator-old`, `--output-indicator-context`, and `--no-color-moved-ws` (`DEFER-DIFF-14`).
 - Aligns per-file `--diff-filter` across all diff modes (including root commits, hyphen values, and exit-`129` `unknown change class` diagnostics).
+
+## Wave AG Notes (`PLM-09`, `GIC-09`)
+
+- **Word-diff & color-moved parity (`PLM-09` / `#839`)**: decouples `--word-diff=plain --color=always` delimiters (`[-...-]`, `{+...+}`) from ANSI color codes, resolves per-file `.gitattributes` `diff.<driver>.wordRegex` > `diff.wordRegex` > default (`TC-1309`, `TC-1310`), performs xdiff shifted/merged group compaction & re-diff for `--histogram` (`t4074`), and supports `ColorMovedMode::Plain` (`TC-1193`).
+- **Global attributes & bare rev-vs-rev diff (`GIC-09` / `#801`)**: honors global `--attr-source=<tree-ish>` / `GIT_ATTR_SOURCE` (with bounded tag peeling) and bare-repository `<storage>/info/attributes`, and supports bare-repository revision-vs-revision `libra diff <rev1> <rev2>`.

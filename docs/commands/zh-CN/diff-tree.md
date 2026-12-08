@@ -84,5 +84,10 @@ libra diff-tree main feature -- src/
 | 任务 | Libra | Git |
 |------|-------|-----|
 | 比较两个 tree | `libra diff-tree a b` | `git diff-tree a b` |
+| 从标准输入读取修订 | `libra diff-tree --stdin`（16 MiB 上界） | `git diff-tree --stdin` |
 
-明确不支持 / 延后：`--stdin`、`-m`、`oneline` 之外的命名预设与 `tformat:` 终止符语义。NUL 原始文件对管线可使用 [`libra diff-pairs`](diff-pairs.md)，更多选项用 [`libra diff`](diff.md)。
+明确不支持 / 延后：`oneline` 之外的命名预设与 `tformat:` 终止符语义。NUL 原始文件对管线可使用 [`libra diff-pairs`](diff-pairs.md)，更多选项用 [`libra diff`](diff.md)。
+
+## Wave AG 补充说明（`DFP-03`）
+
+- **完整 `DEFER-DTR-05` plumbing 选项面（`DFP-03` / `#555`）**：支持 `--stdin`（16 MiB 有界读取）、`-m`、`--first-parent`、`--diff-merges=<how>`、`--always`、`--abbrev[=<n>]`/`--no-abbrev`、`--binary`、`--no-prefix`/`--src-prefix`/`--dst-prefix`、`--numstat`/`--shortstat`/`--summary`/`--compact-summary`/`--patch-with-raw`/`--patch-with-stat`、`-U`/`--unified`、`-R`/`--reverse`、`--diff-filter`、`--no-ext-diff`、`--no-renames`、`--check` 与 `-a`/`--text`。

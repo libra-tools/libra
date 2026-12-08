@@ -375,3 +375,8 @@ listed in refname order; the current branch is marked but not moved
 ## Wave AE Notes (`CFP-03`)
 
 - Adds `--delete-merged <pattern>` to remove local branches already merged into the target ref, paired with `--dry-run` / `--no-dry-run` preview controls (last-wins).
+
+## Wave AG Notes (`GIC-07`, `LSD-27`)
+
+- **Bisect-in-use deletion guard (`GIC-07` / `#686`)**: `libra branch -d` / `-D` fails closed across both SQLite and Redb when the target branch is currently checked out by an active bisect session (`TC-0233` / `t3200#95`), closing `DEFER-BR-02`.
+- **Reflog action parity (`LSD-27` / `#1040`)**: branch reflog entries honor `GIT_REFLOG_ACTION`, and `TC-3456` is verified under Option B (`ADR-I1040-03`).

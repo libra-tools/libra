@@ -4485,3 +4485,156 @@ fn dfp02_apply_whitespace_modes_and_t4124_rules() {
             .contains("error: 1 line adds whitespace errors.")
     );
 }
+
+/// GAW-08 AC2 (#755, DEFER-AP-01): full Git C-style quoted-path unescaping in
+/// `apply` (octal UTF-8 sequences, `\"`, `\\`, `\t`, rename headers, `--stat -p3`)
+/// plus fail-closed exit-128 zero-write rejection of `\000`, malformed octal,
+/// invalid UTF-8, CR/LF injection, and octal-obfuscated `../`/`.libra/` escapes.
+#[test]
+fn gaw08_c_style_quoted_paths_apply_and_rejections() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+
+    // 1. Octal-escaped UTF-8 modify + `--stat -p3`.
+    std::fs::create_dir_all(p.join("süb/a/b")).expect("mkdir süb/a/b");
+    std::fs::write(p.join("süb/a/b/file"), "alpha\n").expect("write süb/a/b/file");
+    let utf8_patch = p.join("utf8-octal.patch");
+    std::fs::write(
+        &utf8_patch,
+        concat!(
+            "diff --git \"a/s\\303\\274b/a/b/file\" \"b/s\\303\\274b/a/b/file\"\n",
+            "--- \"a/s\\303\\274b/a/b/file\"\n",
+            "+++ \"b/s\\303\\274b/a/b/file\"\n",
+            "@@ -1 +1,2 @@\n",
+            " alpha\n",
+            "+beta\n",
+        ),
+    )
+    .expect("write utf8-octal.patch");
+
+    let stat = run_libra_command(
+        &["apply", "--stat", "-p3", utf8_patch.to_str().expect("path")],
+        p,
+    );
+    assert_cli_success(&stat, "apply --stat -p3 utf8-octal.patch");
+    let stat_out = String::from_utf8_lossy(&stat.stdout);
+    assert!(stat_out.contains("b/file"), "stat_out:\n{stat_out}");
+
+    assert_cli_success(
+        &run_libra_command(&["apply", utf8_patch.to_str().expect("path")], p),
+        "apply utf8-octal.patch",
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("süb/a/b/file")).expect("read süb/a/b/file"),
+        "alpha\nbeta\n"
+    );
+
+    // 2. Quoted rename with octal UTF-8 `rename from` / `rename to`.
+    let rename_patch = p.join("utf8-rename.patch");
+    std::fs::write(
+        &rename_patch,
+        concat!(
+            "diff --git \"a/s\\303\\274b/a/b/file\" \"b/s\\303\\274b/a/b/caf\\303\\251.txt\"\n",
+            "similarity index 100%\n",
+            "rename from \"s\\303\\274b/a/b/file\"\n",
+            "rename to \"s\\303\\274b/a/b/caf\\303\\251.txt\"\n",
+        ),
+    )
+    .expect("write utf8-rename.patch");
+    assert_cli_success(
+        &run_libra_command(&["apply", rename_patch.to_str().expect("path")], p),
+        "apply utf8-rename.patch",
+    );
+    assert!(!p.join("süb/a/b/file").exists());
+    assert_eq!(
+        std::fs::read_to_string(p.join("süb/a/b/café.txt")).expect("read café.txt"),
+        "alpha\nbeta\n"
+    );
+
+    // 3. Paths containing escaped quote `\"`, backslash `\\`, and tab `\t` (Unix filenames).
+    #[cfg(unix)]
+    {
+        for (disk_name, escaped_name) in [
+            ("say\"hi\".txt", "say\\\"hi\\\".txt"),
+            ("back\\slash.txt", "back\\\\slash.txt"),
+            ("col\t1.txt", "col\\t1.txt"),
+        ] {
+            std::fs::write(p.join(disk_name), "before\n").expect("write special file");
+            let special_patch = p.join("special.patch");
+            std::fs::write(
+                &special_patch,
+                format!(
+                    "diff --git \"a/{escaped_name}\" \"b/{escaped_name}\"\n\
+                     --- \"a/{escaped_name}\"\n\
+                     +++ \"b/{escaped_name}\"\n\
+                     @@ -1 +1 @@\n\
+                     -before\n\
+                     +after\n"
+                ),
+            )
+            .expect("write special patch");
+            assert_cli_success(
+                &run_libra_command(&["apply", special_patch.to_str().expect("path")], p),
+                &format!("apply escaped filename {escaped_name}"),
+            );
+            assert_eq!(
+                std::fs::read_to_string(p.join(disk_name)).expect("read special file"),
+                "after\n"
+            );
+        }
+    }
+
+    // 4. Fail-closed rejections: exit 128, zero writes.
+    std::fs::write(p.join("guard.txt"), "safe\n").expect("write guard");
+    for (name, body) in [
+        (
+            "nul-escape.patch",
+            "--- /dev/null\n+++ \"b/bad\\000file\"\n@@ -0,0 +1 @@\n+x\n",
+        ),
+        (
+            "bad-utf8.patch",
+            "--- /dev/null\n+++ \"b/bad\\377file\"\n@@ -0,0 +1 @@\n+x\n",
+        ),
+        (
+            "bad-octal-range.patch",
+            "--- /dev/null\n+++ \"b/bad\\400file\"\n@@ -0,0 +1 @@\n+x\n",
+        ),
+        (
+            "truncated-octal.patch",
+            "--- /dev/null\n+++ \"b/bad\\30\"\n@@ -0,0 +1 @@\n+x\n",
+        ),
+        (
+            "unknown-escape.patch",
+            "--- /dev/null\n+++ \"b/bad\\qfile\"\n@@ -0,0 +1 @@\n+x\n",
+        ),
+        (
+            "octal-parent-escape.patch",
+            "--- /dev/null\n+++ \"b/\\056\\056/pwn-octal\"\n@@ -0,0 +1 @@\n+x\n",
+        ),
+        (
+            "octal-libra-escape.patch",
+            "--- /dev/null\n+++ \"b/\\056libra/pwn-octal\"\n@@ -0,0 +1 @@\n+x\n",
+        ),
+        (
+            "crlf-header-inject.patch",
+            "--- /dev/null\n+++ \"b/foo\\n+++ b/guard.txt\"\n@@ -0,0 +1 @@\n+x\n",
+        ),
+    ] {
+        let patch_path = p.join(name);
+        std::fs::write(&patch_path, body).expect("write bad patch");
+        let out = run_libra_command(&["apply", patch_path.to_str().expect("path")], p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "GAW-08 rejection {name} must exit 128, got {:?}, stderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(p.join("guard.txt")).expect("read guard"),
+        "safe\n"
+    );
+    assert!(!p.parent().expect("parent").join("pwn-octal").exists());
+    assert!(!p.join(".libra/pwn-octal").exists());
+}

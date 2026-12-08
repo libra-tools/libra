@@ -149,3 +149,7 @@ With `--3way`, a payloadless full-index binary patch whose target does not match
 
 - Exposes `--whitespace=<mode>` (`nowarn`, `warn`, `fix`, `strip`, `error`, `error-all`), honoring `apply.whitespace` and `core.whitespace` configuration rules.
 - Supports applying non-rename cross-path `--no-index` patches (`a/pre` -> `b/post`, `t4065#5`).
+
+## Wave AG Notes (`GAW-08`)
+
+- Implements full Git C-style octal and backslash quoted-path unescaping (`\"`, `\\`, `\a`/`\b`/`\f`/`\n`/`\r`/`\t`/`\v`, and 3-digit octal UTF-8 sequences such as `\303\274`), closing `DEFER-AP-01` (`TC-3106` / `t4120#9`) while continuing to reject `\000`, invalid UTF-8, invalid escapes, and traversal escapes with zero writes.

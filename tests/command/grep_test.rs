@@ -6377,10 +6377,8 @@ grep_refusal_gates!(
 );
 
 // =========================================================================
-// GP-10: gitlink entries and --recurse-submodules classification (ADR-GP-11)
+// GP-10 / GAW-01: gitlink entries and --recurse-submodules (ADR-GP-11 -> #535)
 // =========================================================================
-
-const GP10_H4: &str = "Libra does not search submodules yet; run libra grep inside the submodule";
 
 fn gp10_setup_fxs(repo: &Path) {
     let upd = run_libra_command(
@@ -6400,8 +6398,24 @@ fn gp10_setup_fxs(repo: &Path) {
 }
 
 fn gp10_setup_fxs_populated(repo: &Path) {
-    gp10_setup_fxs(repo);
-    fs::create_dir_all(repo.join("sm/.git")).expect("create sm/.git");
+    let sm = repo.join("sm");
+    fs::create_dir_all(&sm).expect("create sm dir");
+    super::init_repo_via_cli(&sm);
+    super::configure_identity_via_cli(&sm);
+    fs::write(sm.join("inner"), "text\n").expect("write sm/inner");
+    assert_cli_success(&run_libra_command(&["add", "inner"], &sm), "add sm/inner");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init sm", "--no-verify"], &sm),
+        "commit sm",
+    );
+    let sm_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &sm).stdout)
+        .trim()
+        .to_string();
+    let cacheinfo = format!("160000,{sm_oid},sm");
+    let upd = run_libra_command(&["update-index", "--add", "--cacheinfo", &cacheinfo], repo);
+    assert_cli_success(&upd, "update-index add populated gitlink sm");
+    let commit = run_libra_command(&["commit", "-m", "sm", "--no-verify"], repo);
+    assert_cli_success(&commit, "commit gitlink sm");
 }
 
 #[test]
@@ -6585,71 +6599,50 @@ grep_refusal_gates!(
     setup = gp10_setup_fxs
 );
 
-grep_refusal_gates!(
-    X gp10_populated__msg, gp10_populated__code, gp10_populated__exit,
-      gp10_populated__stdout, gp10_populated__json, gp10_populated__machine_lines,
-      gp10_populated__machine_json, gp10_populated__hint;
-    msg = "--recurse-submodules cannot search populated submodule 'sm'",
-    hint = GP10_H4,
-    argv = &["grep", "--recurse-submodules", "text"],
-    env = &[],
-    setup = gp10_setup_fxs_populated
-);
+#[test]
+fn gp10_populated_searches_worktree_cached_rev_tree_and_pathspecs() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs_populated(&repo);
 
-grep_refusal_gates!(
-    X gp10_populated_cached__msg, gp10_populated_cached__code, gp10_populated_cached__exit,
-      gp10_populated_cached__stdout, gp10_populated_cached__json, gp10_populated_cached__machine_lines,
-      gp10_populated_cached__machine_json, gp10_populated_cached__hint;
-    msg = "--recurse-submodules cannot search populated submodule 'sm'",
-    hint = GP10_H4,
-    argv = &["grep", "--recurse-submodules", "--cached", "text"],
-    env = &[],
-    setup = gp10_setup_fxs_populated
-);
+    // Worktree search includes populated submodule `sm/inner`.
+    let wt = run_libra_command(&["grep", "--recurse-submodules", "text"], &repo);
+    assert_cli_success(&wt, "grep --recurse-submodules text");
+    assert_eq!(wt.stdout, b"sm/inner:text\ntext.txt:text\n");
 
-grep_refusal_gates!(
-    X gp10_populated_rev__msg, gp10_populated_rev__code, gp10_populated_rev__exit,
-      gp10_populated_rev__stdout, gp10_populated_rev__json, gp10_populated_rev__machine_lines,
-      gp10_populated_rev__machine_json, gp10_populated_rev__hint;
-    msg = "--recurse-submodules cannot search populated submodule 'sm'",
-    hint = GP10_H4,
-    argv = &["grep", "--recurse-submodules", "text", "HEAD"],
-    env = &[],
-    setup = gp10_setup_fxs_populated
-);
+    // `--cached` search includes populated submodule `sm/inner`.
+    let cached = run_libra_command(&["grep", "--recurse-submodules", "--cached", "text"], &repo);
+    assert_cli_success(&cached, "grep --recurse-submodules --cached text");
+    assert_eq!(cached.stdout, b"sm/inner:text\ntext.txt:text\n");
 
-grep_refusal_gates!(
-    X gp10_populated_inner_path__msg, gp10_populated_inner_path__code, gp10_populated_inner_path__exit,
-      gp10_populated_inner_path__stdout, gp10_populated_inner_path__json, gp10_populated_inner_path__machine_lines,
-      gp10_populated_inner_path__machine_json, gp10_populated_inner_path__hint;
-    msg = "--recurse-submodules cannot search populated submodule 'sm'",
-    hint = GP10_H4,
-    argv = &["grep", "--recurse-submodules", "text", "--", "sm/inner"],
-    env = &[],
-    setup = gp10_setup_fxs_populated
-);
+    // Positional `<rev>` search prefixes with `HEAD:sm/inner`.
+    let rev = run_libra_command(&["grep", "--recurse-submodules", "text", "HEAD"], &repo);
+    assert_cli_success(&rev, "grep --recurse-submodules text HEAD");
+    assert_eq!(rev.stdout, b"HEAD:sm/inner:text\nHEAD:text.txt:text\n");
 
-grep_refusal_gates!(
-    X gp10_populated_glob_inside__msg, gp10_populated_glob_inside__code, gp10_populated_glob_inside__exit,
-      gp10_populated_glob_inside__stdout, gp10_populated_glob_inside__json, gp10_populated_glob_inside__machine_lines,
-      gp10_populated_glob_inside__machine_json, gp10_populated_glob_inside__hint;
-    msg = "--recurse-submodules cannot search populated submodule 'sm'",
-    hint = GP10_H4,
-    argv = &["grep", "--recurse-submodules", "text", "--", "sm/*"],
-    env = &[],
-    setup = gp10_setup_fxs_populated
-);
+    // `--tree HEAD` search includes `sm/inner`.
+    let tree = run_libra_command(
+        &["grep", "--recurse-submodules", "--tree", "HEAD", "text"],
+        &repo,
+    );
+    assert_cli_success(&tree, "grep --recurse-submodules --tree HEAD text");
+    assert_eq!(tree.stdout, b"sm/inner:text\ntext.txt:text\n");
 
-grep_refusal_gates!(
-    X gp10_populated_tree__msg, gp10_populated_tree__code, gp10_populated_tree__exit,
-      gp10_populated_tree__stdout, gp10_populated_tree__json, gp10_populated_tree__machine_lines,
-      gp10_populated_tree__machine_json, gp10_populated_tree__hint;
-    msg = "--recurse-submodules cannot search populated submodule 'sm'",
-    hint = GP10_H4,
-    argv = &["grep", "--recurse-submodules", "--tree", "HEAD", "text"],
-    env = &[],
-    setup = gp10_setup_fxs_populated
-);
+    // Explicit pathspecs targeting inside the submodule (`sm/inner` and `sm/*`).
+    let inner = run_libra_command(
+        &["grep", "--recurse-submodules", "text", "--", "sm/inner"],
+        &repo,
+    );
+    assert_cli_success(&inner, "grep --recurse-submodules text -- sm/inner");
+    assert_eq!(inner.stdout, b"sm/inner:text\n");
+
+    let glob = run_libra_command(
+        &["grep", "--recurse-submodules", "text", "--", "sm/*"],
+        &repo,
+    );
+    assert_cli_success(&glob, "grep --recurse-submodules text -- sm/*");
+    assert_eq!(glob.stdout, b"sm/inner:text\n");
+}
 
 #[test]
 fn lf08c_icase_max_depth() {
@@ -10168,5 +10161,495 @@ fn plm06_lf02_grep_untracked_respects_nested_repository_boundaries() {
         lines,
         vec!["tracked.txt:top_needle", "untracked_top.txt:top_needle",],
         "grep --untracked must not descend into nested .git/.libra repositories: {text}"
+    );
+}
+
+// ============================================================================
+// GAW-01 (#535): Real `grep --recurse-submodules`, pattern-type propagation,
+// and `SKIP_WORKTREE` index-blob coverage
+// ============================================================================
+
+/// GAW-01 AC1/AC2/AC3 (`TC-1584`, `TC-1585`, `TC-1589`):
+/// Real `.libra` submodule (SQLite & pure-Redb) testing worktree edits
+/// without `--cached` (`TC-1584`), `--cached` ignoring worktree edits (`TC-1585`),
+/// `SKIP_WORKTREE` entries searched via index blobs (`TC-1589`), and `<rev>` search.
+#[test]
+fn gaw01_recurse_submodules_worktree_cached_and_skip_worktree() {
+    let root = tempdir().expect("tempdir");
+    let super_repo = root.path().join("super");
+    fs::create_dir_all(&super_repo).expect("mkdir super");
+    super::init_repo_via_cli(&super_repo);
+    super::configure_identity_via_cli(&super_repo);
+
+    fs::write(super_repo.join("top.txt"), "shared_token top\n").expect("write top.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "top.txt"], &super_repo),
+        "add top.txt",
+    );
+
+    // Create a populated `.libra` submodule inside `sub/`.
+    let sub = super_repo.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    super::init_repo_via_cli(&sub);
+    super::configure_identity_via_cli(&sub);
+    fs::write(sub.join("a.txt"), "shared_token committed_sub\n").expect("write sub/a.txt");
+    fs::write(sub.join("sparse.txt"), "skip_worktree_secret\n").expect("write sub/sparse.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "sparse.txt"], &sub),
+        "add sub files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sub init", "--no-verify"], &sub),
+        "commit sub",
+    );
+    let sub_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &sub).stdout)
+        .trim()
+        .to_string();
+
+    // Register gitlink in superproject and commit.
+    let cacheinfo = format!("160000,{sub_oid},sub");
+    assert_cli_success(
+        &run_libra_command(
+            &["update-index", "--add", "--cacheinfo", &cacheinfo],
+            &super_repo,
+        ),
+        "register gitlink",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add sub", "--no-verify"], &super_repo),
+        "commit super",
+    );
+
+    // Mark sub/sparse.txt with SKIP_WORKTREE and delete it from disk (TC-1589).
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--skip-worktree", "sparse.txt"], &sub),
+        "mark sub/sparse.txt skip-worktree",
+    );
+    fs::remove_file(sub.join("sparse.txt")).expect("remove sub/sparse.txt from disk");
+
+    // Modify sub/a.txt in the working tree without staging (TC-1584 / TC-1585).
+    fs::write(sub.join("a.txt"), "shared_token dirty_worktree_edit\n").expect("modify sub/a.txt");
+
+    // TC-1584: without --cached considers submodule worktree modifications.
+    let wt_hit = run_libra_command(
+        &["grep", "--recurse-submodules", "dirty_worktree_edit"],
+        &super_repo,
+    );
+    assert_cli_success(&wt_hit, "TC-1584 worktree edit found");
+    assert_eq!(
+        wt_hit.stdout,
+        b"sub/a.txt:shared_token dirty_worktree_edit\n"
+    );
+
+    let wt_miss = run_libra_command(
+        &["grep", "--recurse-submodules", "committed_sub"],
+        &super_repo,
+    );
+    assert_eq!(
+        wt_miss.status.code(),
+        Some(1),
+        "TC-1584 old text not in dirty worktree"
+    );
+
+    // TC-1585: with --cached ignores worktree modifications and searches index blobs.
+    let cached_miss = run_libra_command(
+        &[
+            "grep",
+            "--recurse-submodules",
+            "--cached",
+            "dirty_worktree_edit",
+        ],
+        &super_repo,
+    );
+    assert_eq!(
+        cached_miss.status.code(),
+        Some(1),
+        "TC-1585 --cached must ignore uncommitted submodule worktree edits"
+    );
+
+    let cached_hit = run_libra_command(
+        &["grep", "--recurse-submodules", "--cached", "committed_sub"],
+        &super_repo,
+    );
+    assert_cli_success(
+        &cached_hit,
+        "TC-1585 --cached finds staged submodule content",
+    );
+    assert_eq!(cached_hit.stdout, b"sub/a.txt:shared_token committed_sub\n");
+
+    // TC-1589: --recurse-submodules --cached searches SKIP_WORKTREE index blobs.
+    let skip_cached = run_libra_command(
+        &[
+            "grep",
+            "--recurse-submodules",
+            "--cached",
+            "skip_worktree_secret",
+        ],
+        &super_repo,
+    );
+    assert_cli_success(&skip_cached, "TC-1589 --cached finds SKIP_WORKTREE blob");
+    assert_eq!(skip_cached.stdout, b"sub/sparse.txt:skip_worktree_secret\n");
+
+    // Worktree grep also falls back to index blob for absent SKIP_WORKTREE entries.
+    let skip_wt = run_libra_command(
+        &["grep", "--recurse-submodules", "skip_worktree_secret"],
+        &super_repo,
+    );
+    assert_cli_success(&skip_wt, "worktree grep falls back to SKIP_WORKTREE blob");
+    assert_eq!(skip_wt.stdout, b"sub/sparse.txt:skip_worktree_secret\n");
+
+    // Revision search (`HEAD`) prefixes with `HEAD:sub/...`.
+    let rev_hit = run_libra_command(
+        &["grep", "--recurse-submodules", "committed_sub", "HEAD"],
+        &super_repo,
+    );
+    assert_cli_success(&rev_hit, "rev grep finds submodule committed blob");
+    assert_eq!(
+        rev_hit.stdout,
+        b"HEAD:sub/a.txt:shared_token committed_sub\n"
+    );
+}
+
+/// GAW-01 AC4 (`TC-1640`): pattern-type options (`-E`, `-F`, `-G`, `-P`),
+/// `-i`, `-w`, `-v`, `-c`, `-l`, `-L`, `-n`, `--column`, and boolean
+/// expressions propagate into populated submodules.
+#[test]
+fn gaw01_tc1640_recurse_submodules_propagates_pattern_types_and_flags() {
+    let root = tempdir().expect("tempdir");
+    let super_repo = root.path().join("super");
+    fs::create_dir_all(&super_repo).expect("mkdir super");
+    super::init_repo_via_cli(&super_repo);
+    super::configure_identity_via_cli(&super_repo);
+    fs::write(super_repo.join("root.txt"), "root line\n").expect("write root.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "root.txt"], &super_repo),
+        "add root.txt",
+    );
+
+    let sub = super_repo.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    super::init_repo_via_cli(&sub);
+    super::configure_identity_via_cli(&sub);
+    fs::write(sub.join("pat.txt"), "(foo|bar)\nfoo\nFOO_BAR\nalpha beta\n")
+        .expect("write sub/pat.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "pat.txt"], &sub),
+        "add sub/pat.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sub pat", "--no-verify"], &sub),
+        "commit sub",
+    );
+    let sub_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &sub).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_oid},sub"),
+            ],
+            &super_repo,
+        ),
+        "add gitlink",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "super", "--no-verify"], &super_repo),
+        "commit super",
+    );
+
+    // -E (ERE): alternation matches `foo` and `(foo|bar)`
+    let ere = run_libra_command(
+        &["grep", "--recurse-submodules", "-E", "^(foo|baz)$"],
+        &super_repo,
+    );
+    assert_cli_success(&ere, "TC-1640 -E in submodule");
+    assert_eq!(ere.stdout, b"sub/pat.txt:foo\n");
+
+    // -F (fixed strings): literal `(foo|bar)` matches only line 1
+    let fixed = run_libra_command(
+        &["grep", "--recurse-submodules", "-F", "(foo|bar)"],
+        &super_repo,
+    );
+    assert_cli_success(&fixed, "TC-1640 -F in submodule");
+    assert_eq!(fixed.stdout, b"sub/pat.txt:(foo|bar)\n");
+
+    // -G (BRE): `\(foo\)` matches `foo`
+    let bre = run_libra_command(
+        &["grep", "--recurse-submodules", "-G", "^\\(foo\\)$"],
+        &super_repo,
+    );
+    assert_cli_success(&bre, "TC-1640 -G in submodule");
+    assert_eq!(bre.stdout, b"sub/pat.txt:foo\n");
+
+    // -P (PCRE): lookahead matches `alpha` only when followed by ` beta`
+    let pcre = run_libra_command(
+        &["grep", "--recurse-submodules", "-P", "alpha(?= beta)"],
+        &super_repo,
+    );
+    assert_cli_success(&pcre, "TC-1640 -P in submodule");
+    assert_eq!(pcre.stdout, b"sub/pat.txt:alpha beta\n");
+
+    // -n --column -i -w + boolean --and
+    let flags = run_libra_command(
+        &[
+            "grep",
+            "--recurse-submodules",
+            "-n",
+            "--column",
+            "-i",
+            "-w",
+            "-e",
+            "alpha",
+            "--and",
+            "-e",
+            "BETA",
+        ],
+        &super_repo,
+    );
+    assert_cli_success(&flags, "TC-1640 flags + boolean expr in submodule");
+    assert_eq!(flags.stdout, b"sub/pat.txt:4:1:alpha beta\n");
+
+    // -c and -L
+    let count = run_libra_command(
+        &["grep", "--recurse-submodules", "-c", "alpha"],
+        &super_repo,
+    );
+    assert_cli_success(&count, "-c in submodule");
+    assert_eq!(count.stdout, b"sub/pat.txt:1\n");
+
+    let without = run_libra_command(
+        &["grep", "--recurse-submodules", "-L", "alpha"],
+        &super_repo,
+    );
+    assert_cli_success(&without, "-L across super + submodule");
+    assert_eq!(without.stdout, b"root.txt\n");
+}
+
+/// GAW-01 AC1: nested submodules (`sub/nested/deep.txt`), `.git` submodules,
+/// and absorbed `gitdir:` pointer submodules all search cleanly.
+#[test]
+fn gaw01_recurse_submodules_nested_and_git_submodules() {
+    let root = tempdir().expect("tempdir");
+    let super_repo = root.path().join("super");
+    fs::create_dir_all(&super_repo).expect("mkdir super");
+    super::init_repo_via_cli(&super_repo);
+    super::configure_identity_via_cli(&super_repo);
+    fs::write(super_repo.join("top.txt"), "top\n").expect("write top");
+    assert_cli_success(
+        &run_libra_command(&["add", "top.txt"], &super_repo),
+        "add top",
+    );
+
+    // 1. Two-level nested `.libra` submodule: `sub/nested/deep.txt`
+    let sub = super_repo.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    super::init_repo_via_cli(&sub);
+    super::configure_identity_via_cli(&sub);
+    let nested = sub.join("nested");
+    fs::create_dir_all(&nested).expect("mkdir nested");
+    super::init_repo_via_cli(&nested);
+    super::configure_identity_via_cli(&nested);
+    fs::write(nested.join("deep.txt"), "deep_needle\n").expect("write deep.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "deep.txt"], &nested),
+        "add deep.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "nested init", "--no-verify"], &nested),
+        "commit nested",
+    );
+    let nested_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &nested).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{nested_oid},nested"),
+            ],
+            &sub,
+        ),
+        "register nested gitlink",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sub with nested", "--no-verify"], &sub),
+        "commit sub",
+    );
+    let sub_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &sub).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_oid},sub"),
+            ],
+            &super_repo,
+        ),
+        "register sub gitlink",
+    );
+
+    // 2. Real `.git` submodule alongside `.libra` submodule (created via `git`).
+    let git_sub = super_repo.join("gitsub");
+    fs::create_dir_all(&git_sub).expect("mkdir gitsub");
+    let git_init = std::process::Command::new("git")
+        .current_dir(&git_sub)
+        .args(["init", "-q"])
+        .output()
+        .expect("git init gitsub");
+    assert!(git_init.status.success(), "git init gitsub");
+    let _ = std::process::Command::new("git")
+        .current_dir(&git_sub)
+        .args(["config", "user.name", "Test"])
+        .output();
+    let _ = std::process::Command::new("git")
+        .current_dir(&git_sub)
+        .args(["config", "user.email", "test@example.com"])
+        .output();
+    fs::write(git_sub.join("g.txt"), "deep_needle from git\n").expect("write g.txt");
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&git_sub)
+            .args(["add", "g.txt"])
+            .status()
+            .expect("git add")
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&git_sub)
+            .args(["commit", "-q", "-m", "init gitsub"])
+            .status()
+            .expect("git commit")
+            .success()
+    );
+    let git_oid = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .current_dir(&git_sub)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git rev-parse")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{git_oid},gitsub"),
+            ],
+            &super_repo,
+        ),
+        "register gitsub gitlink",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "super with nested and git", "--no-verify"],
+            &super_repo,
+        ),
+        "commit super",
+    );
+
+    // Worktree, --cached, and HEAD revision modes all find BOTH nested `.libra`
+    // and `.git` submodule matches!
+    let wt = run_libra_command(
+        &["grep", "--recurse-submodules", "deep_needle"],
+        &super_repo,
+    );
+    assert_cli_success(&wt, "nested + git worktree grep");
+    assert_eq!(
+        wt.stdout,
+        b"gitsub/g.txt:deep_needle from git\nsub/nested/deep.txt:deep_needle\n"
+    );
+
+    let cached = run_libra_command(
+        &["grep", "--recurse-submodules", "--cached", "deep_needle"],
+        &super_repo,
+    );
+    assert_cli_success(&cached, "nested + git --cached grep");
+    assert_eq!(
+        cached.stdout,
+        b"gitsub/g.txt:deep_needle from git\nsub/nested/deep.txt:deep_needle\n"
+    );
+
+    let rev = run_libra_command(
+        &["grep", "--recurse-submodules", "deep_needle", "HEAD"],
+        &super_repo,
+    );
+    assert_cli_success(&rev, "nested + git HEAD grep");
+    assert_eq!(
+        rev.stdout,
+        b"HEAD:gitsub/g.txt:deep_needle from git\nHEAD:sub/nested/deep.txt:deep_needle\n"
+    );
+}
+
+/// GAW-01 security guard: symlinked submodule paths fail closed without
+/// following outside the repository working tree.
+#[cfg(unix)]
+#[test]
+fn gaw01_recurse_submodules_rejects_symlink_traversal() {
+    let root = tempdir().expect("tempdir");
+    let outside = root.path().join("outside-sub");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    super::init_repo_via_cli(&outside);
+    super::configure_identity_via_cli(&outside);
+    fs::write(outside.join("secret.txt"), "leaked_secret\n").expect("write secret.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "secret.txt"], &outside),
+        "add secret",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "secret", "--no-verify"], &outside),
+        "commit secret",
+    );
+    let out_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &outside).stdout)
+            .trim()
+            .to_string();
+
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+    fs::write(repo.join("a.txt"), "safe\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{out_oid},evil_sub"),
+            ],
+            &repo,
+        ),
+        "add gitlink evil_sub",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add evil_sub", "--no-verify"], &repo),
+        "commit",
+    );
+    std::os::unix::fs::symlink(&outside, repo.join("evil_sub")).expect("symlink evil_sub");
+
+    let out = run_libra_command(&["grep", "--recurse-submodules", "leaked_secret"], &repo);
+    assert!(
+        !out.status.success(),
+        "symlinked submodule must fail closed, stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "symlinked submodule must never leak file contents"
     );
 }

@@ -470,7 +470,10 @@ pub fn sanitize_git_dir_and_work_tree_argv(argv: &[std::ffi::OsString]) -> Vec<s
             index += 1;
             continue;
         }
-        if matches!(text, "-c" | "-C" | "--max-connections" | "--namespace") {
+        if matches!(
+            text,
+            "-c" | "-C" | "--max-connections" | "--namespace" | "--attr-source"
+        ) {
             out.push(argv[index].clone());
             if let Some(value) = argv.get(index + 1) {
                 out.push(value.clone());
@@ -832,8 +835,8 @@ pub(crate) struct Cli {
     current_dir: Vec<std::path::PathBuf>,
 
     /// Pass a configuration parameter for this invocation only (repeatable,
-    /// before the subcommand). Accepts `-c <key>=<value>` or `-c<key>=<value>`;
-    /// the last occurrence for a given key wins.
+    /// before the subcommand). Accepts `-c <key>=<value>`, `-c<key>=<value>`,
+    /// or valueless `-c <key>`; the last occurrence for a given key wins.
     #[arg(
         short = 'c',
         value_name = "key>=<value",
@@ -847,10 +850,20 @@ pub(crate) struct Cli {
     #[arg(long = "bare")]
     bare: bool,
 
+    /// Read `.gitattributes` from this tree-ish instead of the working tree
+    /// (Git's global `--attr-source=<tree-ish>`, overrides `GIT_ATTR_SOURCE`).
+    #[arg(long = "attr-source", value_name = "TREE-ISH")]
+    attr_source: Option<String>,
+
     /// Do not use replacement refs to replace repository objects
     /// (Git's global `--no-replace-objects`).
     #[arg(long = "no-replace-objects")]
     no_replace_objects: bool,
+
+    /// Do not fetch missing objects from promisor remotes on demand
+    /// (Git's global `--no-lazy-fetch`).
+    #[arg(long = "no-lazy-fetch")]
+    no_lazy_fetch: bool,
 
     /// Emit machine-readable JSON to stdout.
     /// Use `--json` alone for pretty output, or `--json=compact` / `--json=ndjson`
@@ -3024,10 +3037,11 @@ fn is_joined_non_utf8_root_option(root_cmd: &clap::Command, token: &std::ffi::Os
 }
 
 fn check_protected_raw_override_bytes(raw_operand: &[u8]) -> CliResult<()> {
-    let Some(eq_pos) = raw_operand.iter().position(|&b| b == b'=') else {
-        return Ok(());
+    let key_bytes = match raw_operand.iter().position(|&b| b == b'=') {
+        Some(eq_pos) => &raw_operand[..eq_pos],
+        None => raw_operand,
     };
-    let Ok(raw_key) = std::str::from_utf8(&raw_operand[..eq_pos]) else {
+    let Ok(raw_key) = std::str::from_utf8(key_bytes) else {
         return Ok(());
     };
     if crate::internal::config::is_protected_cli_override_key(raw_key) {
@@ -5413,6 +5427,7 @@ fn pin_invocation_scope() -> crate::internal::worktree_scope::ScopeOverrideGuard
 fn prepare_cli_invocation_state() {
     utils::output::reset_warning_tracker();
     utils::client_storage::reset_global_config_schema_future_warning_for_invocation();
+    crate::utils::attributes::set_cli_attr_source(None);
     // Pick up `LIBRA_SYNC_DATA` so atomic object writes fsync when requested
     // (lore.md §7.7; the `--sync-data` flag of §0.5 layers on top).
     utils::atomic_write::init_sync_data_from_env();
@@ -6959,6 +6974,9 @@ async fn parse_async_scoped_inner(
                 init.bare = true;
             }
         }
+        if let Some(ref attr_source) = args.attr_source {
+            crate::utils::attributes::set_cli_attr_source(Some(attr_source.clone()));
+        }
         for directory in &args.current_dir {
             if directory.as_os_str().is_empty() {
                 continue;
@@ -7352,6 +7370,7 @@ async fn parse_async_scoped_inner(
         };
         let auto_maintenance_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
         let no_replace_objects = args.no_replace_objects;
+        let no_lazy_fetch = args.no_lazy_fetch;
         let raw_command_future = async {
             match args.command {
                 Commands::Init(cmd_args) => {
@@ -7724,11 +7743,14 @@ async fn parse_async_scoped_inner(
             }
             Ok(())
         };
-        let command_future = Box::pin(libra_core::internal::replace::with_peel_suppressed_if(
-            no_replace_objects,
-            command::commit::with_auto_maintenance_request_slot(
-                auto_maintenance_slot.clone(),
-                raw_command_future,
+        let command_future = Box::pin(libra_core::utils::util::with_lazy_fetch_suppressed_if(
+            no_lazy_fetch,
+            libra_core::internal::replace::with_peel_suppressed_if(
+                no_replace_objects,
+                command::commit::with_auto_maintenance_request_slot(
+                    auto_maintenance_slot.clone(),
+                    raw_command_future,
+                ),
             ),
         ));
         let command_result: CliResult<()> = if let Some(scope) =

@@ -7720,34 +7720,181 @@ fn merge_map_changes<'a>(
         .collect()
 }
 
+/// Collect the minimal set of missing blobs a non-sparse partial-clone merge
+/// actually requires (`GAW-08` / `TC-0733`), avoiding fetches of blobs whose
+/// paths were untouched by the incoming branch (`base == theirs`) or unrelated
+/// to the merge.
+fn collect_minimal_partial_merge_missing(
+    base_commits: &[git_internal::internal::object::commit::Commit],
+    base_map: &std::collections::BTreeMap<String, ObjectHash>,
+    our_map: &std::collections::BTreeMap<String, ObjectHash>,
+    their_map: &std::collections::BTreeMap<String, ObjectHash>,
+    storage: &crate::utils::client_storage::ClientStorage,
+) -> Result<Vec<ObjectHash>, PullMergeError> {
+    let mut needed = std::collections::BTreeSet::new();
+
+    if base_commits.len() > 1 {
+        // Multi-base recursive fold: collect blobs from all bases plus any path
+        // that differs across ours/theirs/first base.
+        for base_commit in base_commits {
+            let map = flat_merge_blob_map(base_commit)?;
+            for (path, oid) in &map {
+                if our_map.get(path) != Some(oid) || their_map.get(path) != Some(oid) {
+                    needed.insert(*oid);
+                }
+            }
+        }
+        for (path, oid) in their_map {
+            if our_map.get(path) != Some(oid) {
+                needed.insert(*oid);
+                if let Some(our_oid) = our_map.get(path) {
+                    needed.insert(*our_oid);
+                }
+            }
+        }
+    } else if base_commits.is_empty() {
+        // Unrelated histories: need every blob from theirs (and conflicting ours)
+        // that differs from ours.
+        for (path, their_oid) in their_map {
+            if our_map.get(path) != Some(their_oid) {
+                needed.insert(*their_oid);
+                if let Some(our_oid) = our_map.get(path) {
+                    needed.insert(*our_oid);
+                }
+            }
+        }
+    } else {
+        let mut ours_deleted_theirs_modified = false;
+        let mut theirs_deleted_ours_modified = false;
+
+        for (path, their_oid) in their_map {
+            let base_oid = base_map.get(path);
+            let our_oid = our_map.get(path);
+            if base_oid == Some(their_oid) || our_oid == Some(their_oid) {
+                continue;
+            }
+            needed.insert(*their_oid);
+            if let Some(base_oid) = base_oid {
+                needed.insert(*base_oid);
+                if our_oid.is_none() {
+                    ours_deleted_theirs_modified = true;
+                }
+            }
+            if let Some(our_oid) = our_oid {
+                needed.insert(*our_oid);
+            }
+        }
+
+        for (path, base_oid) in base_map {
+            if !their_map.contains_key(path)
+                && let Some(our_oid) = our_map.get(path)
+                && our_oid != base_oid
+            {
+                needed.insert(*base_oid);
+                needed.insert(*our_oid);
+                theirs_deleted_ours_modified = true;
+            }
+        }
+
+        if ours_deleted_theirs_modified {
+            for (path, our_oid) in our_map {
+                if !base_map.contains_key(path) {
+                    needed.insert(*our_oid);
+                }
+            }
+        }
+        if theirs_deleted_ours_modified {
+            for (path, their_oid) in their_map {
+                if !base_map.contains_key(path) {
+                    needed.insert(*their_oid);
+                }
+            }
+        }
+    }
+
+    Ok(needed
+        .into_iter()
+        .filter(|oid| storage.get_object_type(oid).is_err())
+        .collect())
+}
+
+async fn resolve_sparse_merge_preflight_config_with<FPartial, FutPartial, FSparse, FutSparse>(
+    read_partial: FPartial,
+    read_sparse: FSparse,
+) -> Result<(Option<String>, bool), PullMergeError>
+where
+    FPartial: FnOnce() -> FutPartial,
+    FutPartial: std::future::Future<Output = anyhow::Result<Option<crate::internal::config::ConfigKvEntry>>>,
+    FSparse: FnOnce() -> FutSparse,
+    FutSparse: std::future::Future<Output = anyhow::Result<Option<String>>>,
+{
+    let partial_remote = match read_partial().await.map_err(|error| {
+        PullMergeError::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
+            key: "extensions.partialClone".to_string(),
+            detail: format!("{error:#}"),
+        })
+    })? {
+        Some(entry) if entry.is_valueless() => {
+            return Err(PullMergeError::HistoryConfig(
+                crate::command::history_config::HistoryConfigError::Invalid {
+                    key: "extensions.partialClone".to_string(),
+                    value: String::new(),
+                    expected: "a remote name",
+                },
+            ));
+        }
+        Some(entry) => Some(entry.value),
+        None => None,
+    };
+    let sparse = match read_sparse().await.map_err(|error| {
+        PullMergeError::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
+            key: "core.sparseCheckout".to_string(),
+            detail: format!("{error:#}"),
+        })
+    })? {
+        Some(value) => crate::internal::config::parse_git_config_bool(&value).ok_or_else(|| {
+            PullMergeError::HistoryConfig(
+                crate::command::history_config::HistoryConfigError::Invalid {
+                    key: "core.sparseCheckout".to_string(),
+                    value,
+                    expected: "a boolean",
+                },
+            )
+        })?,
+        None => false,
+    };
+    Ok((partial_remote, sparse))
+}
+
 /// Guard a sparse-checkout merge and prefetch the objects it needs.
 ///
 /// Sparse checkouts support exactly one shape today (Git's t6421#2): our side
 /// renamed whole directories (blobs preserved) while their side only added
 /// files. Any modification, deletion on their side, or path collision stays
 /// fail-closed. In both sparse and non-sparse partial clones the blobs this
-/// merge needs are fetched in ONE batch.
+/// merge needs are fetched in ONE batch and reported via `GIT_TRACE2_PERF`.
 async fn ensure_sparse_merge_supported(
     ours: &git_internal::internal::object::commit::Commit,
     theirs: &git_internal::internal::object::commit::Commit,
     base_commits: &[git_internal::internal::object::commit::Commit],
 ) -> Result<(), PullMergeError> {
-    let partial = crate::internal::config::ConfigKv::get("extensions.partialClone")
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-    let sparse = crate::internal::config::ConfigKv::get("core.sparseCheckout")
-        .await
-        .ok()
-        .flatten()
-        .map(|entry| {
-            matches!(
-                entry.value.trim().to_ascii_lowercase().as_str(),
-                "true" | "1" | "yes" | "on"
+    let (partial_remote, sparse) = resolve_sparse_merge_preflight_config_with(
+        || crate::internal::config::ConfigKv::get("extensions.partialClone"),
+        || async {
+            if let Some(entry) =
+                crate::internal::config::current_cli_config_override_last("core.sparseCheckout")
+            {
+                return Ok(Some(entry.to_config_kv_entry().value));
+            }
+            crate::internal::config::read_cascaded_config_value_strict(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                "core.sparseCheckout",
             )
-        })
-        .unwrap_or(false);
+            .await
+        },
+    )
+    .await?;
+    let partial = partial_remote.is_some();
     if !partial && !sparse {
         return Ok(());
     }
@@ -7802,25 +7949,48 @@ async fn ensure_sparse_merge_supported(
         }
     }
 
-    // One batch for every blob this merge reads from the other side.
+    // One batch for every blob this merge needs.
     let storage = crate::utils::util::try_objects_storage()
         .map_err(|error| PullMergeError::MergePrefetchFailed(error.to_string()))?;
-    // The merge reads both sides' files, so prefetch their union in one batch.
-    let missing = our_map
-        .values()
-        .chain(their_map.values())
-        .filter(|oid| storage.get_object_type(oid).is_err())
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+    let missing = if sparse {
+        our_map
+            .values()
+            .chain(their_map.values())
+            .filter(|oid| storage.get_object_type(oid).is_err())
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    } else {
+        collect_minimal_partial_merge_missing(
+            base_commits,
+            &base_map,
+            &our_map,
+            &their_map,
+            &storage,
+        )?
+    };
     if missing.is_empty() {
         return Ok(());
     }
-    crate::command::fetch::lazy_fetch_objects(&missing)
-        .await
-        .map_err(|error| PullMergeError::MergePrefetchFailed(error.to_string()))?;
-    Ok(())
+    let trace_guard = partial_remote
+        .as_deref()
+        .map(|remote| crate::utils::trace2::start_promisor_fetch(remote, missing.len() as u64));
+    let fetch_result = crate::command::fetch::lazy_fetch_objects(&missing).await;
+    match fetch_result {
+        Ok(_) => {
+            if let Some(guard) = trace_guard {
+                guard.finish(0);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(guard) = trace_guard {
+                guard.finish(128);
+            }
+            Err(PullMergeError::MergePrefetchFailed(error.to_string()))
+        }
+    }
 }
 
 fn commit_tree_split_for_merge(
@@ -19055,5 +19225,94 @@ mod rename_conflict {
                 None => std::env::remove_var("PATH"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sparse_merge_preflight_config_propagates_errors_and_handles_valueless_bool() {
+        use crate::{
+            command::history_config::HistoryConfigError,
+            internal::config::{ConfigKvEntry, VALUELESS_CONFIG_SENTINEL},
+        };
+
+        // 1. Valueless `core.sparseCheckout` sentinel is treated as `true`.
+        let (partial, sparse) = super::resolve_sparse_merge_preflight_config_with(
+            || async { Ok(None) },
+            || async { Ok(Some(VALUELESS_CONFIG_SENTINEL.to_string())) },
+        )
+        .await
+        .expect("valueless core.sparseCheckout must parse as true");
+        assert_eq!(partial, None);
+        assert!(
+            sparse,
+            "valueless core.sparseCheckout must enable sparse mode"
+        );
+
+        // 2. Standard Git booleans and integer bools work via shared parser.
+        let (partial, sparse) = super::resolve_sparse_merge_preflight_config_with(
+            || async {
+                Ok(Some(ConfigKvEntry {
+                    key: "extensions.partialClone".to_string(),
+                    value: "origin".to_string(),
+                    encrypted: false,
+                }))
+            },
+            || async { Ok(Some("0".to_string())) },
+        )
+        .await
+        .expect("false core.sparseCheckout with partialClone must succeed");
+        assert_eq!(partial.as_deref(), Some("origin"));
+        assert!(!sparse);
+
+        // 3. Malformed `core.sparseCheckout` fails closed.
+        let err = super::resolve_sparse_merge_preflight_config_with(
+            || async { Ok(None) },
+            || async { Ok(Some("not-a-bool".to_string())) },
+        )
+        .await
+        .expect_err("malformed core.sparseCheckout must fail closed");
+        assert!(matches!(
+            err,
+            super::PullMergeError::HistoryConfig(HistoryConfigError::Invalid { ref key, .. })
+                if key == "core.sparseCheckout"
+        ));
+
+        // 4. `extensions.partialClone` read error propagates fail-closed.
+        let err = super::resolve_sparse_merge_preflight_config_with(
+            || async { Err(anyhow::anyhow!("sqlite config_kv missing")) },
+            || async { Ok(None) },
+        )
+        .await
+        .expect_err("extensions.partialClone read error must fail closed");
+        assert!(matches!(
+            err,
+            super::PullMergeError::HistoryConfig(HistoryConfigError::Read { ref key, .. })
+                if key == "extensions.partialClone"
+        ));
+
+        // 5. `core.sparseCheckout` read error propagates fail-closed.
+        let err = super::resolve_sparse_merge_preflight_config_with(
+            || async { Ok(None) },
+            || async { Err(anyhow::anyhow!("config db unreadable")) },
+        )
+        .await
+        .expect_err("core.sparseCheckout read error must fail closed");
+        assert!(matches!(
+            err,
+            super::PullMergeError::HistoryConfig(HistoryConfigError::Read { ref key, .. })
+                if key == "core.sparseCheckout"
+        ));
+
+        // 6. Valueless `extensions.partialClone` fails closed instead of passing sentinel.
+        let err = super::resolve_sparse_merge_preflight_config_with(
+            || async { Ok(Some(ConfigKvEntry::valueless("extensions.partialClone"))) },
+            || async { Ok(None) },
+        )
+        .await
+        .expect_err("valueless extensions.partialClone must fail closed");
+        assert!(matches!(
+            err,
+            super::PullMergeError::HistoryConfig(HistoryConfigError::Invalid { ref key, .. })
+                if key == "extensions.partialClone"
+        ));
     }
 }

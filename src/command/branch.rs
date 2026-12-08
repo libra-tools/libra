@@ -1507,6 +1507,11 @@ enum BranchError {
     #[error("Cannot {0} branch '{1}': it is checked out at worktree '{2}'")]
     CheckedOutElsewhere(&'static str, String, String),
 
+    /// The branch is the original branch (`orig_head_name`) of an active
+    /// `bisect` session in this or another worktree (`GIC-07` / `TC-0233`).
+    #[error("cannot delete branch '{0}' used by worktree at '{1}' for bisect")]
+    UsedByBisect(String, String),
+
     #[error("the branch '{0}' is not fully merged")]
     NotFullyMerged(String),
 
@@ -1703,6 +1708,12 @@ impl From<BranchError> for CliError {
             .with_hint(
                 "switch that worktree to another branch first, or run the command there",
             ),
+            BranchError::UsedByBisect(name, worktree) => CliError::failure(format!(
+                "cannot delete branch '{name}' used by worktree at '{worktree}' for bisect"
+            ))
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_exit_code(1)
+            .with_hint("finish or reset the bisect session first ('libra bisect reset')"),
             BranchError::NotFullyMerged(name) => {
                 CliError::failure(format!("the branch '{name}' is not fully merged"))
                     .with_stable_code(StableErrorCode::RepoStateInvalid)
@@ -1890,6 +1901,47 @@ async fn checked_out_elsewhere_or_refuse(branch: &str) -> Result<Option<String>,
         .map_err(|error| {
             BranchError::StorageQueryFailed(format!(
                 "cannot determine whether branch '{branch}' is checked out in another worktree: \
+                 {error}"
+            ))
+        })
+}
+
+fn resolve_worktree_display_path(worktree_id: &str) -> String {
+    let Ok(common_storage) = crate::utils::util::try_get_storage_path(None) else {
+        return worktree_id.to_string();
+    };
+    if worktree_id == "(main)" {
+        return common_storage
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| worktree_id.to_string());
+    }
+    let gitdir_file = common_storage
+        .join("worktrees")
+        .join(worktree_id)
+        .join("gitdir");
+    if let Ok(raw) = std::fs::read_to_string(&gitdir_file) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let pointer_path = std::path::Path::new(trimmed);
+            if let Some(checkout_dir) = pointer_path.parent() {
+                return checkout_dir.display().to_string();
+            }
+            return trimmed.to_string();
+        }
+    }
+    worktree_id.to_string()
+}
+
+/// Fail-closed check for whether `branch` is held by an active `bisect`
+/// session in THIS or ANY OTHER worktree (`GIC-07` / `TC-0233` / `t3200#95`).
+async fn used_by_bisect_or_refuse(branch: &str) -> Result<Option<String>, BranchError> {
+    Head::branch_used_by_bisect_anywhere_result(branch)
+        .await
+        .map(|opt| opt.map(|wt| resolve_worktree_display_path(&wt)))
+        .map_err(|error| {
+            BranchError::StorageQueryFailed(format!(
+                "cannot determine whether branch '{branch}' is used by an active bisect session: \
                  {error}"
             ))
         })
@@ -3789,6 +3841,9 @@ async fn delete_branch_impl(branch_name: String, force: bool) -> Result<BranchOu
                     other,
                 ));
             }
+            if let Some(bisect_wt) = used_by_bisect_or_refuse(&branch_name).await? {
+                return Err(BranchError::UsedByBisect(branch_name, bisect_wt));
+            }
             let deleted_target =
                 crate::internal::symbolic_ref::delete_branch_symbolic_ref_with_reflog(&branch_name)
                     .await
@@ -3838,6 +3893,11 @@ async fn delete_branch_impl(branch_name: String, force: bool) -> Result<BranchOu
             branch_name,
             other,
         ));
+    }
+    // GIC-07 / TC-0233 (`t3200#95`): refuse to delete a branch currently held
+    // by an active `bisect` session in THIS or ANY OTHER worktree.
+    if let Some(bisect_wt) = used_by_bisect_or_refuse(&branch_name).await? {
+        return Err(BranchError::UsedByBisect(branch_name, bisect_wt));
     }
 
     if !force {

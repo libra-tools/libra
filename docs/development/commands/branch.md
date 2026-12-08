@@ -147,3 +147,4 @@ branch -d 三类拒绝以 exit 1 结束（稳定错误码不变）
 
 - 2026-12-06（Wave AD `RBT-08` #685、`RBT-11` #700）：① `RBT-08` 在 `--edit-description`/创建/`-f`/`-m`/`-c` 即使原分支已删除也展开 `@{-1}`；② `RBT-11` 在分支列表/`--format`/`--sort`/`-v`/`-vv` 枚举 `refs/heads/*` 符号引用（闭环 `t3203#32/#33`）。
 - 2026-12-06（Wave AE `CFP-03` / `#683`）：新增 `--delete-merged <pattern>` 与 `--dry-run`/`--no-dry-run` 预览开关。
+- 2026-12-08（Wave AG `GIC-07` / `#686`、`LSD-27` / `#1040`）：`branch -d`/`-D` 在 SQLite 与 Redb 双后端新增 bisect-in-use fail-closed 守卫（`TC-0233` / `t3200#95`），关闭 `DEFER-BR-02`；完成 `TC-3456`（Option B / `ADR-I1040-03`）验证。

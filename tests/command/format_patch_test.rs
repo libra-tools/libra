@@ -2422,17 +2422,15 @@ fn unsupported_git_options_are_classified() {
         "-p suppresses the diffstat"
     );
 
-    // `--all` remains a named refusal, not a typo; `--relative` is now
-    // implemented and covered by `diff_relative_filters_paths`.
+    // DFP-01 AC4: `--all` enumerates repository refs via storage-agnostic APIs
+    // and exits 0.
     let args = ["format-patch", "--all", "--stdout"];
     let output = run_libra_command(&args, repo.path());
-    assert_eq!(output.status.code(), Some(128), "{args:?}");
-    let (_h, report) = parse_cli_error_stderr(&output.stderr);
-    assert_eq!(report.error_code, "LBR-UNSUPPORTED-001", "{args:?}");
+    assert_cli_success(&output, "format-patch --all --stdout");
     assert!(
-        report.message.contains("--all is not supported"),
-        "{args:?}: {}",
-        report.message
+        String::from_utf8_lossy(&output.stdout).contains("Subject: [PATCH"),
+        "expected patch output from --all:\n{}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
@@ -2497,7 +2495,12 @@ fn format_patch_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec
     snapshot
 }
 
-fn assert_format_patch_refusal(argv: &[&str], message: &str, gate: RefusalGate) {
+fn assert_format_patch_refusal_with_exit(
+    argv: &[&str],
+    message: &str,
+    expected_exit: i32,
+    gate: RefusalGate,
+) {
     let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
     let before = matches!(gate, RefusalGate::Files).then(|| format_patch_snapshot(repo.path()));
     let mut args = argv.to_vec();
@@ -2514,7 +2517,7 @@ fn assert_format_patch_refusal(argv: &[&str], message: &str, gate: RefusalGate) 
             Some(format!("fatal: {message}").as_str())
         ),
         RefusalGate::Code => assert_eq!(stderr.lines().nth(1), Some("Error-Code: LBR-CLI-002")),
-        RefusalGate::Exit => assert_eq!(output.status.code(), Some(129), "{stderr}"),
+        RefusalGate::Exit => assert_eq!(output.status.code(), Some(expected_exit), "{stderr}"),
         RefusalGate::Stdout => assert!(
             output.stdout.is_empty(),
             "unexpected stdout: {:?}",
@@ -2544,11 +2547,27 @@ fn assert_format_patch_refusal(argv: &[&str], message: &str, gate: RefusalGate) 
                 actual,
                 serde_json::json!({
                     "ok": false, "error_code": "LBR-CLI-002", "category": "cli",
-                    "exit_code": 129, "severity": "fatal", "message": message,
+                    "exit_code": expected_exit, "severity": "fatal", "message": message,
                 })
             );
         }
     }
+}
+
+fn assert_format_patch_refusal(argv: &[&str], message: &str, gate: RefusalGate) {
+    assert_format_patch_refusal_with_exit(argv, message, 128, gate);
+}
+
+macro_rules! refusal_gates_with_exit {
+    ($args:expr, $message:expr, $exit:expr; $($name:ident => $gate:ident),+ $(,)?) => {
+        $(
+            #[test]
+            #[allow(non_snake_case)]
+            fn $name() {
+                assert_format_patch_refusal_with_exit($args, $message, $exit, RefusalGate::$gate);
+            }
+        )+
+    };
 }
 
 macro_rules! refusal_gates {
@@ -2950,9 +2969,10 @@ fn repo_with_rename_branch() -> tempfile::TempDir {
     repo
 }
 
-refusal_gates!(
+refusal_gates_with_exit!(
     &["format-patch", "-Mfoo", "-1", "--stdout"],
-    "invalid argument to find-renames: 'foo'";
+    "invalid argument to find-renames: 'foo'",
+    129;
     fp06_bad_threshold__msg => Message,
     fp06_bad_threshold__code => Code,
     fp06_bad_threshold__exit => Exit,
@@ -9190,7 +9210,7 @@ fn assert_fp09_refusal(argv: &[&str], sentinel: bool, gate: RefusalGate, message
             Some(format!("fatal: {message}").as_str())
         ),
         RefusalGate::Code => assert_eq!(stderr.lines().nth(1), Some("Error-Code: LBR-CLI-002")),
-        RefusalGate::Exit => assert_eq!(output.status.code(), Some(129), "{stderr}"),
+        RefusalGate::Exit => assert_eq!(output.status.code(), Some(128), "{stderr}"),
         RefusalGate::Stdout => assert!(output.stdout.is_empty()),
         RefusalGate::Files => {
             let before = before.expect("snapshot");
@@ -9212,7 +9232,7 @@ fn assert_fp09_refusal(argv: &[&str], sentinel: bool, gate: RefusalGate, message
                 actual,
                 serde_json::json!({
                     "ok": false, "error_code": "LBR-CLI-002", "category": "cli",
-                    "exit_code": 129, "severity": "fatal", "message": message,
+                    "exit_code": 128, "severity": "fatal", "message": message,
                 })
             );
         }
@@ -9485,7 +9505,7 @@ fn assert_fp08_refusal(
     };
 
     let (expected_code, expected_category, expected_exit) = match kind {
-        Fp08ErrorKind::Usage => ("LBR-CLI-002", "cli", 129),
+        Fp08ErrorKind::Usage => ("LBR-CLI-002", "cli", 128),
         Fp08ErrorKind::Io => ("LBR-IO-002", "io", 128),
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -10019,7 +10039,7 @@ fn assert_fp10_config_refusal(
             ),
             RefusalGate::Exit => assert_eq!(
                 output.status.code(),
-                Some(129),
+                Some(128),
                 "format.coverLetter={value}: {stderr}"
             ),
             RefusalGate::Stdout => assert!(
@@ -10056,7 +10076,7 @@ fn assert_fp10_config_refusal(
                         "ok": false,
                         "error_code": "LBR-CLI-002",
                         "category": "cli",
-                        "exit_code": 129,
+                        "exit_code": 128,
                         "severity": "fatal",
                         "message": message,
                     }),
@@ -15853,4 +15873,199 @@ line5_edited
         String::from_utf8_lossy(&fp_root.stdout).contains("@@   == SECTION Alpha ==\n"),
         "format-patch --root series must apply xfuncname on modified commits"
     );
+}
+
+#[test]
+fn dfp01_base_in_revision_list_exits_128_with_git_message() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    for (file, content, msg) in [
+        ("a.txt", "one\n", "commit one"),
+        ("b.txt", "two\n", "commit two"),
+        ("c.txt", "three\n", "commit three"),
+    ] {
+        fs::write(p.join(file), content).expect("write");
+        assert_cli_success(&run_libra_command(&["add", file], p), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", msg, "--no-verify"], p),
+            "commit",
+        );
+    }
+    let tip = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let mid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD~1"], p).stdout)
+        .trim()
+        .to_string();
+
+    for base in [&tip, &mid] {
+        let out = run_libra_command(
+            &[
+                "format-patch",
+                &format!("--base={base}"),
+                "--stdout",
+                "HEAD~2..HEAD",
+            ],
+            p,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "expected exit 128 when base is in revision list: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("base commit shouldn't be in revision list"),
+            "expected Git base-in-rev-list diagnostic, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("should be the ancestor"),
+            "must not emit ancestor error when base is inside revision list:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn dfp01_root_commit_hunk_header_canonicalized() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "--vault=false"], p), "init");
+    configure_identity_via_cli(p);
+    fs::write(p.join("single.txt"), "only-one-line\n").expect("write single");
+    fs::write(p.join("multi.txt"), "line1\nline2\n").expect("write multi");
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root commit", "--no-verify"], p),
+        "commit root",
+    );
+
+    let out = run_libra_command(&["format-patch", "--root", "--stdout", "HEAD"], p);
+    assert_cli_success(&out, "format-patch --root");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("@@ -0,0 +1 @@\n+only-one-line\n"),
+        "single-line root hunk header must be canonicalized to @@ -0,0 +1 @@:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("@@ -0,0 +1,2 @@\n+line1\n+line2\n"),
+        "multi-line root hunk header must be canonicalized to @@ -0,0 +1,2 @@:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("@@ -1,0 "),
+        "root hunk header must never emit @@ -1,0 ... @@:\n{stdout}"
+    );
+}
+
+#[test]
+fn dfp01_format_patch_all_enumerates_branches_and_tags() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(p.join("main_only.txt"), "main\n").expect("write main");
+    assert_cli_success(&run_libra_command(&["add", "main_only.txt"], p), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main change", "--no-verify"], p),
+        "commit main",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "side", &base], p),
+        "checkout side",
+    );
+    fs::write(p.join("side_only.txt"), "side\n").expect("write side");
+    assert_cli_success(&run_libra_command(&["add", "side_only.txt"], p), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side change", "--no-verify"], p),
+        "commit side",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1.0", "-m", "release v1.0"], p),
+        "annotated tag",
+    );
+
+    // Full `--all` includes commits from both branches and exits 0.
+    let all_out = run_libra_command(&["format-patch", "--stdout", "--all"], p);
+    assert_cli_success(&all_out, "format-patch --stdout --all");
+    let all_stdout = String::from_utf8_lossy(&all_out.stdout);
+    assert!(
+        all_stdout.contains("main change") && all_stdout.contains("side change"),
+        "expected commits from all branches in --all output:\n{all_stdout}"
+    );
+
+    // `--all ^<base>` excludes the base commit and its ancestors.
+    let excluded_out = run_libra_command(
+        &["format-patch", "--stdout", "--all", &format!("^{base}")],
+        p,
+    );
+    assert_cli_success(&excluded_out, "format-patch --stdout --all ^base");
+    let excluded_stdout = String::from_utf8_lossy(&excluded_out.stdout);
+    assert!(
+        excluded_stdout.contains("main change") && excluded_stdout.contains("side change"),
+        "expected non-base branch commits:\n{excluded_stdout}"
+    );
+    assert!(
+        !excluded_stdout.contains("Initial commit"),
+        "base commit must be excluded by ^{base}:\n{excluded_stdout}"
+    );
+}
+
+#[test]
+fn dfp01_fp12_tc0072_format_patch_rename_to_detached_am() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    fs::write(p.join("orig.txt"), "line1\nline2\nline3\nline4\n").expect("write orig");
+    assert_cli_success(&run_libra_command(&["add", "orig.txt"], p), "add orig");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add orig", "--no-verify"], p),
+        "commit orig",
+    );
+    let base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    fs::rename(p.join("orig.txt"), p.join("renamed.txt")).expect("rename");
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add rename");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "rename orig to renamed", "--no-verify"],
+            p,
+        ),
+        "commit rename",
+    );
+
+    let fp = run_libra_command(
+        &["format-patch", "-M", "--stdout", &format!("{base}..HEAD")],
+        p,
+    );
+    assert_cli_success(&fp, "format-patch -M --stdout");
+    let patch_bytes = fp.stdout;
+    let patch_text = String::from_utf8_lossy(&patch_bytes);
+    assert!(
+        patch_text.contains("rename from orig.txt") && patch_text.contains("rename to renamed.txt"),
+        "expected rename headers:\n{patch_text}"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", &base], p),
+        "detach at base",
+    );
+    let patch_dir = tempdir().expect("patch dir");
+    let patch_file = patch_dir.path().join("0001-rename.patch");
+    fs::write(&patch_file, &patch_bytes).expect("write patch");
+
+    let am = run_libra_command(&["am", patch_file.to_str().expect("utf8")], p);
+    assert_cli_success(&am, "am rename patch on detached HEAD");
+    assert!(!p.join("orig.txt").exists(), "old path must be removed");
+    assert_eq!(
+        fs::read_to_string(p.join("renamed.txt")).expect("read renamed"),
+        "line1\nline2\nline3\nline4\n"
+    );
+    let new_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_ne!(new_head, base, "detached HEAD must advance");
 }

@@ -6,7 +6,8 @@ use serial_test::serial;
 use tempfile::tempdir;
 
 use crate::command::{
-    assert_cli_success, parse_cli_error_stderr, run_libra_command, run_libra_command_with_env,
+    assert_cli_success, create_committed_repo_via_cli, parse_cli_error_stderr, run_libra_command,
+    run_libra_command_with_env,
 };
 
 fn source_repo_with_commits(count: usize) -> tempfile::TempDir {
@@ -594,23 +595,18 @@ fn am_unborn_abort_refuses_user_commit_after_first_pause() {
     assert_cli_success(&before_index, "snapshot index");
     let before_worktree = fs::read(target.path().join("a.txt")).unwrap();
 
+    // DFP-01 AC7 / t4151#10: Git-parity `am --abort` after a user commit warns
+    // `Not rewinding to ORIG_HEAD`, clears the `am` session with exit 0, and
+    // leaves HEAD, the user commit, index, and worktree intact.
     let abort = run_libra_command(&["am", "--abort"], target.path());
-    assert!(!abort.status.success(), "{abort:?}");
-    let (human, report) = parse_cli_error_stderr(&abort.stderr);
-    assert_eq!(report.error_code, "LBR-REPO-003");
-    let hints: Vec<_> = human
-        .lines()
-        .filter(|line| line.starts_with("Hint: "))
-        .collect();
-    assert_eq!(
-        hints,
-        vec![
-            "Hint: the branch was unborn when am paused, so there is no earlier tip to reset to; save the new commits on another branch first ('libra branch <name>')",
-            "Hint: the new commits stay reachable via the reflog either way",
-        ]
+    assert_cli_success(&abort, "am abort after user commit on unborn branch");
+    let abort_stderr = String::from_utf8_lossy(&abort.stderr);
+    assert!(
+        abort_stderr.contains("Not rewinding to ORIG_HEAD"),
+        "expected HEAD-moved warning, got:\n{abort_stderr}"
     );
     let head = run_libra_command(&["rev-parse", "refs/heads/main"], target.path());
-    assert_cli_success(&head, "branch after refusal");
+    assert_cli_success(&head, "branch after abort");
     assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), user);
     let symbolic = run_libra_command(&["symbolic-ref", "HEAD"], target.path());
     assert_cli_success(&symbolic, "symbolic HEAD");
@@ -619,7 +615,7 @@ fn am_unborn_abort_refuses_user_commit_after_first_pause() {
         "refs/heads/main"
     );
     let after_index = run_libra_command(&["ls-files", "--stage"], target.path());
-    assert_cli_success(&after_index, "index after refusal");
+    assert_cli_success(&after_index, "index after abort");
     assert_eq!(after_index.stdout, before_index.stdout);
     assert_eq!(
         fs::read(target.path().join("a.txt")).unwrap(),
@@ -629,7 +625,7 @@ fn am_unborn_abort_refuses_user_commit_after_first_pause() {
     let cont = run_libra_command(&["am", "--continue"], target.path());
     assert!(!cont.status.success(), "{cont:?}");
     let (_human, cont_report) = parse_cli_error_stderr(&cont.stderr);
-    assert_ne!(cont_report.message, "no am operation is in progress");
+    assert_eq!(cont_report.message, "no am operation is in progress");
 }
 
 fn run_sqlite(args: &[&str], cwd: &std::path::Path) -> std::process::Output {
@@ -841,14 +837,18 @@ fn am_unborn_abort_refuses_when_branch_moved_before_delete() {
         worktree_before,
         "refused unborn am --abort must leave tracked worktree files intact"
     );
-    let again = run_libra_command_with_env(
-        &["am", "--abort"],
-        target.path(),
-        &[("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &x)],
+    // Follow-up `am --abort` now observes the already-moved HEAD upfront and
+    // clears the session with exit 0 while keeping `x` and workspace intact.
+    let again = run_sqlite(&["am", "--abort"], target.path());
+    assert_cli_success(&again, "follow-up abort after observed branch move");
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("Not rewinding to ORIG_HEAD"),
+        "expected Not rewinding warning: {}",
+        String::from_utf8_lossy(&again.stderr)
     );
-    assert!(!again.status.success(), "{again:?}");
-    let (_human, again_report) = parse_cli_error_stderr(&again.stderr);
-    assert_eq!(again_report.error_code, "LBR-REPO-003");
+    let head_after = run_sqlite(&["rev-parse", "refs/heads/main"], target.path());
+    assert_cli_success(&head_after, "branch preserved after follow-up abort");
+    assert_eq!(String::from_utf8_lossy(&head_after.stdout).trim(), x);
 
     // First-patch shape: expected_head=None, then a concurrent branch creation Y.
     let (_patches2, files2) = conflicting_two_patch_series();
@@ -873,14 +873,11 @@ fn am_unborn_abort_refuses_when_branch_moved_before_delete() {
     let head = run_sqlite(&["rev-parse", "refs/heads/main"], target2.path());
     assert_cli_success(&head, "created branch after refusal");
     assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), y);
-    let again = run_libra_command_with_env(
-        &["am", "--abort"],
-        target2.path(),
-        &[("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &y)],
-    );
-    assert!(!again.status.success(), "{again:?}");
-    let (_human, again_report) = parse_cli_error_stderr(&again.stderr);
-    assert_eq!(again_report.error_code, "LBR-REPO-003");
+    let again = run_sqlite(&["am", "--abort"], target2.path());
+    assert_cli_success(&again, "follow-up abort clears session keeping Y");
+    let head_after2 = run_sqlite(&["rev-parse", "refs/heads/main"], target2.path());
+    assert_cli_success(&head_after2, "branch Y preserved");
+    assert_eq!(String::from_utf8_lossy(&head_after2.stdout).trim(), y);
 }
 
 /// I1041-06: `src/command/am.rs` routes production index publishing through `index_tx::publish`.
@@ -1631,7 +1628,9 @@ fn saa10_am_orig_head_gc_safety_and_second_mail_user_commit_abort_refusal() {
         "gc during paused unborn am",
     );
 
-    // AC3: user makes a manual commit -> `am --abort` refuses with LBR-REPO-003 preserving commit.
+    // AC3 (DFP-01 AC7 Git-parity): user makes a manual commit -> `am --abort`
+    // warns `Not rewinding to ORIG_HEAD`, clears the session with exit 0, and
+    // preserves the user commit.
     fs::write(unborn.path().join("user.txt"), "keep me\n").unwrap();
     assert_cli_success(
         &run_libra_command(&["add", "user.txt"], unborn.path()),
@@ -1645,13 +1644,13 @@ fn saa10_am_orig_head_gc_safety_and_second_mail_user_commit_abort_refusal() {
         String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], unborn.path()).stdout)
             .trim()
             .to_string();
-    let refused = run_libra_command(&["am", "--abort"], unborn.path());
+    let aborted = run_libra_command(&["am", "--abort"], unborn.path());
+    assert_cli_success(&aborted, "am --abort clears session keeping user commit");
     assert!(
-        !refused.status.success(),
-        "am --abort must refuse user commit"
+        String::from_utf8_lossy(&aborted.stderr).contains("Not rewinding to ORIG_HEAD"),
+        "expected Not rewinding warning: {}",
+        String::from_utf8_lossy(&aborted.stderr)
     );
-    let (_h, report) = parse_cli_error_stderr(&refused.stderr);
-    assert_eq!(report.error_code, "LBR-REPO-003");
     assert_eq!(
         String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], unborn.path()).stdout)
             .trim(),
@@ -1687,5 +1686,459 @@ fn saa10_am_orig_head_gc_safety_and_second_mail_user_commit_abort_refusal() {
     assert_cli_success(
         &run_libra_command(&["am", "--abort"], born.path()),
         "abort born am",
+    );
+}
+
+#[test]
+fn dfp01_am_three_way_rerere_records_reuses_and_cleans_merge_rr() {
+    for use_rr_cache_dir in [false, true] {
+        let repo = tempdir().expect("tempdir");
+        let p = repo.path();
+        assert_cli_success(&run_libra_command(&["init", "--vault=false"], p), "init");
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Rerere Tester"], p),
+            "name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "rerere@example.com"], p),
+            "email",
+        );
+        if use_rr_cache_dir {
+            // Native `.libra/rr-cache` enables rerere even with rerere.enabled unset (TC-0076).
+            fs::create_dir_all(p.join(".libra/rr-cache")).expect("mkdir rr-cache");
+        } else {
+            assert_cli_success(
+                &run_libra_command(&["config", "rerere.enabled", "true"], p),
+                "enable rerere",
+            );
+        }
+
+        fs::write(p.join("f.txt"), "line1\nline2\nline3\n").expect("write base");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+        let base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+            .trim()
+            .to_string();
+
+        fs::write(p.join("f.txt"), "line1\npatch-side\nline3\n").expect("write patch side");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add patch side");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "patch change", "--no-verify"], p),
+            "commit patch side",
+        );
+        let fp = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], p);
+        assert_cli_success(&fp, "format-patch");
+        let patch_dir = tempdir().expect("patch dir");
+        let patch_file = patch_dir.path().join("0001-change.patch");
+        fs::write(&patch_file, &fp.stdout).expect("write patch");
+
+        // Create conflicting local history.
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", &base], p),
+            "reset base",
+        );
+        fs::write(p.join("f.txt"), "line1\nlocal-side\nline3\n").expect("write local");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add local");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "local change", "--no-verify"], p),
+            "commit local",
+        );
+        let diverged =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+                .trim()
+                .to_string();
+
+        // 1. First `am -3` hits conflict and records preimage + MERGE_RR; `--skip` clears MERGE_RR (TC-0096 / t4151#3).
+        let am1 = run_libra_command(&["am", "-3", patch_file.to_str().unwrap()], p);
+        assert!(!am1.status.success(), "first am -3 must pause on conflict");
+        assert!(
+            p.join(".libra/MERGE_RR").exists(),
+            "MERGE_RR must be created on am -3 conflict (use_rr_cache_dir={use_rr_cache_dir})"
+        );
+        assert!(
+            String::from_utf8_lossy(&am1.stdout).contains("Recorded preimage for 'f.txt'"),
+            "expected preimage record output:\n{}",
+            String::from_utf8_lossy(&am1.stdout)
+        );
+        assert_cli_success(&run_libra_command(&["am", "--skip"], p), "am --skip");
+        assert!(
+            !p.join(".libra/MERGE_RR").exists(),
+            "MERGE_RR must be removed after am --skip (t4151#3 / TC-0096)"
+        );
+
+        // 2. Second `am -3` creates MERGE_RR again; `--abort` clears MERGE_RR (TC-0107 / t4151#4).
+        let am2 = run_libra_command(&["am", "-3", patch_file.to_str().unwrap()], p);
+        assert!(!am2.status.success(), "second am -3 must pause on conflict");
+        assert!(p.join(".libra/MERGE_RR").exists());
+        assert_cli_success(&run_libra_command(&["am", "--abort"], p), "am --abort");
+        assert!(
+            !p.join(".libra/MERGE_RR").exists(),
+            "MERGE_RR must be removed after am --abort (t4151#4 / TC-0107)"
+        );
+
+        // 3. Third `am -3`, resolve manually, and `am --continue` -> records postimage and cleans MERGE_RR.
+        let am3 = run_libra_command(&["am", "-3", patch_file.to_str().unwrap()], p);
+        assert!(!am3.status.success(), "third am -3 must pause on conflict");
+        assert!(p.join(".libra/MERGE_RR").exists());
+        fs::write(p.join("f.txt"), "line1\nboth-resolved\nline3\n").expect("write resolution");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "stage resolution");
+        let cont = run_libra_command(&["am", "--continue"], p);
+        assert_cli_success(&cont, "am --continue");
+        assert!(
+            String::from_utf8_lossy(&cont.stdout).contains("Recorded resolution for 'f.txt'"),
+            "expected recorded resolution output:\n{}",
+            String::from_utf8_lossy(&cont.stdout)
+        );
+        assert!(
+            !p.join(".libra/MERGE_RR").exists(),
+            "MERGE_RR must be removed after am --continue"
+        );
+
+        // 4. Replay on reset branch: `am -3` auto-resolves file using recorded rerere resolution (TC-0076 / t4150#70).
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", &diverged], p),
+            "reset to diverged",
+        );
+        let am4 = run_libra_command(&["am", "-3", patch_file.to_str().unwrap()], p);
+        assert!(
+            !am4.status.success(),
+            "fourth am -3 pauses for confirmation"
+        );
+        assert!(
+            String::from_utf8_lossy(&am4.stdout)
+                .contains("Resolved 'f.txt' using a previously recorded resolution."),
+            "expected rerere replay output:\n{}",
+            String::from_utf8_lossy(&am4.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("f.txt")).expect("read replayed"),
+            "line1\nboth-resolved\nline3\n"
+        );
+        assert_cli_success(&run_libra_command(&["am", "--abort"], p), "final abort");
+    }
+}
+
+#[test]
+fn dfp01_am_empty_modes_allow_empty_and_empty_input_diagnostics() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let patch_dir = tempdir().expect("patch dir");
+
+    // 1. Empty / whitespace-only input emits Git's `Patch format detection failed.` (exit 128).
+    let blank_file = patch_dir.path().join("blank.patch");
+    fs::write(&blank_file, "   \n\n").expect("write blank");
+    let blank_out = run_libra_command(&["am", blank_file.to_str().unwrap()], p);
+    assert_eq!(blank_out.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&blank_out.stderr).contains("Patch format detection failed."),
+        "stderr: {}",
+        String::from_utf8_lossy(&blank_out.stderr)
+    );
+
+    // 2. Invalid `--empty` value emits Git's `invalid value for '--empty':`.
+    let empty_mail = patch_dir.path().join("empty.patch");
+    fs::write(
+        &empty_mail,
+        concat!(
+            "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\n",
+            "From: Empty Tester <empty@example.com>\n",
+            "Date: Mon, 1 Jan 2024 00:00:00 +0000\n",
+            "Subject: [PATCH] empty commit subject\n\n",
+            "Body with no diff.\n",
+        ),
+    )
+    .expect("write empty mail");
+    let bad_empty = run_libra_command(&["am", "--empty=bogus", empty_mail.to_str().unwrap()], p);
+    assert!(!bad_empty.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_empty.stderr).contains("invalid value for '--empty': 'bogus'"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_empty.stderr)
+    );
+
+    // 3. Default `--empty=stop` stops with exit 128 `Patch is empty.`, then `--allow-empty` records it.
+    let head_before = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let stop_out = run_libra_command(&["am", "--empty=stop", empty_mail.to_str().unwrap()], p);
+    assert_eq!(stop_out.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&stop_out.stderr).contains("Patch is empty."),
+        "stderr: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let allow_out = run_libra_command(&["am", "--allow-empty"], p);
+    assert_cli_success(&allow_out, "am --allow-empty");
+    let head_after_allow =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+            .trim()
+            .to_string();
+    assert_ne!(
+        head_after_allow, head_before,
+        "empty commit must advance HEAD"
+    );
+
+    // 4. `--empty=drop` drops patchless mail without advancing HEAD.
+    let drop_out = run_libra_command(&["am", "--empty=drop", empty_mail.to_str().unwrap()], p);
+    assert_cli_success(&drop_out, "am --empty=drop");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        head_after_allow,
+        "--empty=drop must not create a commit"
+    );
+
+    // 5. `--empty=keep` records empty commit directly.
+    let keep_out = run_libra_command(&["am", "--empty=keep", empty_mail.to_str().unwrap()], p);
+    assert_cli_success(&keep_out, "am --empty=keep");
+    let head_after_keep =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+            .trim()
+            .to_string();
+    assert_ne!(
+        head_after_keep, head_after_allow,
+        "--empty=keep must record empty commit"
+    );
+}
+
+#[test]
+fn dfp01_am_abort_after_local_commit_clears_session_keeping_commits() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "base\n").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    let patch_dir = tempdir().expect("patch dir");
+    let conflict_patch = patch_dir.path().join("conflict.patch");
+    fs::write(
+        &conflict_patch,
+        concat!(
+            "From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001\n",
+            "From: A <a@example.com>\n",
+            "Date: Mon, 1 Jan 2024 00:00:00 +0000\n",
+            "Subject: [PATCH] conflicting patch\n\n",
+            "---\n",
+            "diff --git a/f.txt b/f.txt\n",
+            "--- a/f.txt\n",
+            "+++ b/f.txt\n",
+            "@@ -1 +1 @@\n",
+            "-missing-context\n",
+            "+patched\n",
+        ),
+    )
+    .expect("write patch");
+    assert!(
+        !run_libra_command(&["am", conflict_patch.to_str().unwrap()], p)
+            .status
+            .success()
+    );
+
+    // Make a local commit while am is paused (t4151#10 / TC-0108).
+    fs::write(p.join("local.txt"), "keep local commit\n").expect("write local");
+    assert_cli_success(&run_libra_command(&["add", "local.txt"], p), "add local");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "local work", "--no-verify"], p),
+        "commit local",
+    );
+    let local_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    let abort = run_libra_command(&["am", "--abort"], p);
+    assert_cli_success(&abort, "am --abort after local commit");
+    assert!(
+        String::from_utf8_lossy(&abort.stderr).contains("Not rewinding to ORIG_HEAD"),
+        "expected warning: {}",
+        String::from_utf8_lossy(&abort.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        local_head,
+        "local commit must remain HEAD"
+    );
+    assert!(
+        p.join("local.txt").exists(),
+        "local worktree file preserved"
+    );
+    let cont = run_libra_command(&["am", "--continue"], p);
+    assert!(!cont.status.success());
+    let (_h, report) = parse_cli_error_stderr(&cont.stderr);
+    assert_eq!(report.message, "no am operation is in progress");
+}
+
+#[test]
+fn dfp01_am_abort_dirty_index_preserves_staged_changes() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    fs::write(p.join("file-1"), "1\n").expect("write 1");
+    fs::write(p.join("file-2"), "2\n").expect("write 2");
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    let base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    fs::write(p.join("file-1"), "1-patched\n").expect("write 1 patched");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add 1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "patch 1", "--no-verify"], p),
+        "commit 1",
+    );
+    let fp = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], p);
+    assert_cli_success(&fp, "format-patch");
+    let patch_dir = tempdir().expect("patch dir");
+    let patch_file = patch_dir.path().join("0001.patch");
+    fs::write(&patch_file, &fp.stdout).expect("write patch");
+
+    assert_cli_success(&run_libra_command(&["reset", "--hard", &base], p), "reset");
+    // Stage a dirty index change on file-2 (t4151#11 / TC-0109).
+    fs::write(p.join("file-2"), "2-staged-dirty\n").expect("write dirty");
+    assert_cli_success(&run_libra_command(&["add", "file-2"], p), "stage dirty");
+
+    let am = run_libra_command(&["am", patch_file.to_str().unwrap()], p);
+    assert_eq!(am.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&am.stderr).contains("Dirty index: cannot apply patches"),
+        "expected Dirty index diagnostic:\n{}",
+        String::from_utf8_lossy(&am.stderr)
+    );
+
+    let abort = run_libra_command(&["am", "--abort"], p);
+    assert_cli_success(&abort, "am --abort on dirty index");
+    let cached = run_libra_command(&["diff", "--cached", "--name-only"], p);
+    assert_cli_success(&cached, "diff --cached");
+    assert_eq!(
+        String::from_utf8_lossy(&cached.stdout).trim(),
+        "file-2",
+        "dirty staged index entry must be preserved intact"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("file-2")).expect("read file-2"),
+        "2-staged-dirty\n"
+    );
+}
+
+#[test]
+fn dfp03_am_abort_cleans_stray_rebase_apply_dir() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let stray = p.join(".libra/rebase-apply");
+    fs::create_dir_all(&stray).expect("mkdir stray rebase-apply");
+    fs::write(stray.join("next"), "1\n").expect("write stray file");
+
+    let abort = run_libra_command(&["am", "--abort"], p);
+    assert_cli_success(
+        &abort,
+        "am --abort cleans stray .libra/rebase-apply (TC-0106)",
+    );
+    assert!(
+        !stray.exists(),
+        "stray .libra/rebase-apply directory must be removed"
+    );
+}
+
+#[test]
+fn dfp01_am_abort_fails_closed_when_rebase_apply_cannot_be_removed() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    fs::write(p.join("file-1"), "1\n").expect("write 1");
+    fs::write(p.join("file-2"), "2\n").expect("write 2");
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    let base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    fs::write(p.join("file-1"), "1-patched\n").expect("write 1 patched");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add 1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "patch 1", "--no-verify"], p),
+        "commit 1",
+    );
+    let fp = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], p);
+    assert_cli_success(&fp, "format-patch");
+    let patch_dir = tempdir().expect("patch dir");
+    let patch_file = patch_dir.path().join("0001.patch");
+    fs::write(&patch_file, &fp.stdout).expect("write patch");
+
+    // 1. Active dirty-index `am` session with `.libra/rebase-apply` replaced by a regular file:
+    // `am --abort` must propagate the cleanup error instead of reporting success.
+    assert_cli_success(&run_libra_command(&["reset", "--hard", &base], p), "reset");
+    fs::write(p.join("file-2"), "2-staged-dirty\n").expect("write dirty");
+    assert_cli_success(&run_libra_command(&["add", "file-2"], p), "stage dirty");
+    let am = run_libra_command(&["am", patch_file.to_str().unwrap()], p);
+    assert_eq!(am.status.code(), Some(128));
+
+    let rebase_apply = p.join(".libra/rebase-apply");
+    fs::write(&rebase_apply, "not-a-directory\n").expect("create regular file rebase-apply");
+
+    let abort_dirty = run_libra_command(&["am", "--abort"], p);
+    assert!(
+        !abort_dirty.status.success(),
+        "am --abort must fail closed when .libra/rebase-apply is a regular file; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&abort_dirty.stdout),
+        String::from_utf8_lossy(&abort_dirty.stderr),
+    );
+    let dirty_err = String::from_utf8_lossy(&abort_dirty.stderr);
+    assert!(
+        dirty_err.contains("rebase-apply"),
+        "expected rebase-apply cleanup error, got: {dirty_err}"
+    );
+    assert!(
+        rebase_apply.exists(),
+        "refused regular file .libra/rebase-apply must remain untouched"
+    );
+    fs::remove_file(&rebase_apply).expect("remove test file");
+
+    // 2. Active conflicted `am` session with `.libra/rebase-apply` replaced by a symlink (Unix)
+    // or regular file (non-Unix): `am --abort` must fail closed and never follow/remove it.
+    assert_cli_success(&run_libra_command(&["reset", "--hard", &base], p), "reset");
+    fs::write(p.join("file-1"), "1-conflicting\n").expect("write conflicting");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add conflict");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "conflict base", "--no-verify"], p),
+        "commit conflict base",
+    );
+    let am_conflict = run_libra_command(&["am", patch_file.to_str().unwrap()], p);
+    assert!(
+        !am_conflict.status.success(),
+        "conflicting patch must pause am"
+    );
+
+    let external_target = patch_dir.path().join("external-dir");
+    fs::create_dir_all(&external_target).expect("mkdir external target");
+    fs::write(external_target.join("keep.txt"), "precious\n").expect("write keep");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&external_target, &rebase_apply)
+        .expect("create symlink rebase-apply");
+    #[cfg(not(unix))]
+    fs::write(&rebase_apply, "not-a-directory\n").expect("create regular file rebase-apply");
+
+    let abort_normal = run_libra_command(&["am", "--abort"], p);
+    assert!(
+        !abort_normal.status.success(),
+        "am --abort must fail closed when .libra/rebase-apply is a symlink/non-dir; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&abort_normal.stdout),
+        String::from_utf8_lossy(&abort_normal.stderr),
+    );
+    let normal_err = String::from_utf8_lossy(&abort_normal.stderr);
+    assert!(
+        normal_err.contains("rebase-apply"),
+        "expected rebase-apply cleanup error, got: {normal_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(external_target.join("keep.txt")).expect("keep intact"),
+        "precious\n",
+        "symlink target directory must never be touched"
     );
 }

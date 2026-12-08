@@ -462,3 +462,8 @@ Change ID，并记录类型化的 `rebase` predecessor 边；不会向 Git commi
 ## `--onto <rev>...` 对称基点上下文（Wave AC `CSR2-10`）
 
 - `rebase [-i] --onto <rev>... [<upstream>] [<branch>]` 在指定 `<branch>` 时按 `<branch>` 上下文解析三点对称 merge base；当存在零个或多个 merge base 时 fail-closed 并报 `"need exactly one merge base"`。
+
+## Wave AG 补充说明（`GIC-07`、`LSD-27`）
+
+- 在 rebase 检出切换时执行 `post-checkout` 钩子（`TC-0421`、`TC-0422`；`GIC-07` / `#686`）。
+- SQLite 与 Redb 双后端 reflog 写入遵守 `GIT_REFLOG_ACTION`，输出与 Git 完全一致的 rebase `%gs` 消息，并支持 `--apply` 兼容模式（`LSD-27` / `#1040`）。

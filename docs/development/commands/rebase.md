@@ -123,3 +123,4 @@ flowchart TD
 - 2026-12-06（Wave AC `CSR2-10`）：`rebase [-i] --onto <rev>...` 在提供 `<branch>` 时按 `<branch>` 上下文解析对称 merge base，零个或多个 merge base 时报 `"need exactly one merge base"` 并 fail-closed。
 
 - 2026-12-06（Wave AD `SAA-08` / `#780`）：实现 `-r`/`--rebase-merges[=rebase-cousins|no-rebase-cousins]`（含 `label`/`reset`/`merge` todo 指令）、`-s`/`--strategy`、`-X`/`--strategy-option`、`--show-current-patch`、`TC-2488` 以及完整 `DEFER-SA-08` 签名暂停恢复。
+- 2026-12-08（Wave AG `GIC-07` / `#686`、`LSD-27` / `#1040`）：rebase 检出切换接入 `post-checkout` 钩子（`TC-0421`/`0422`）；SQLite/Redb reflog 写入遵守 `GIT_REFLOG_ACTION` 与 Git 精确 rebase `%gs`，并支持 `rebase --apply` 兼容模式。

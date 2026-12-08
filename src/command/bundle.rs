@@ -150,15 +150,74 @@ async fn create(
     include_branches: bool,
     include_tags: bool,
 ) -> CliResult<()> {
-    let heads =
-        collect_bundle_heads(revs, all || include_branches, all || include_tags, all).await?;
+    let mut positive_revs: Vec<String> = Vec::new();
+    let mut negative_revs: Vec<String> = Vec::new();
+    for raw in revs {
+        if let Some(neg) = raw.strip_prefix('^') {
+            if neg.is_empty() {
+                return Err(CliError::fatal("not a valid revision '^'")
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidTarget));
+            }
+            negative_revs.push(neg.to_string());
+        } else if let Some((base, tip)) = raw.split_once("..") {
+            if tip.starts_with('.') {
+                return Err(CliError::fatal(format!(
+                    "symmetric revision range '{raw}' is not supported by bundle create"
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            }
+            if !base.is_empty() {
+                negative_revs.push(base.to_string());
+            }
+            if tip.is_empty() {
+                positive_revs.push("HEAD".to_string());
+            } else {
+                positive_revs.push(tip.to_string());
+            }
+        } else {
+            positive_revs.push(raw.clone());
+        }
+    }
 
-    // Collect every object reachable from the tips (deduplicated).
-    let mut seen: HashSet<ObjectHash> = HashSet::new();
+    let heads = collect_bundle_heads(
+        &positive_revs,
+        all || include_branches,
+        all || include_tags,
+        all,
+    )
+    .await?;
+
+    let mut excluded_roots: Vec<ObjectHash> = Vec::new();
+    for neg in &negative_revs {
+        let oid = util::get_commit_base(neg).await.map_err(|error| {
+            CliError::fatal(format!("not a valid revision '^{neg}': {error}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+        })?;
+        excluded_roots.push(oid);
+    }
+
+    let (excluded_commits, excluded_objects) = collect_excluded_closure(&excluded_roots)?;
+
+    // Collect every object reachable from the tips, stopping at excluded commits
+    // and recording boundary commits as v2 prerequisites (`DEP-CLN-05`).
+    let mut seen: HashSet<ObjectHash> = excluded_objects;
     let mut entries: Vec<Entry> = Vec::new();
     let mut raw_object_bytes = 0u64;
+    let mut prereq_oids: Vec<ObjectHash> = Vec::new();
+    let mut prereq_seen: HashSet<ObjectHash> = HashSet::new();
     for head in &heads {
-        collect_reachable_object(&head.oid, &mut seen, &mut entries, &mut raw_object_bytes)?;
+        collect_reachable_object_excluding(
+            &head.oid,
+            &excluded_commits,
+            &mut seen,
+            &mut entries,
+            &mut raw_object_bytes,
+            &mut prereq_oids,
+            &mut prereq_seen,
+        )?;
     }
 
     if entries.is_empty() {
@@ -169,9 +228,32 @@ async fn create(
         );
     }
 
+    let mut prereq_lines: Vec<String> = Vec::with_capacity(prereq_oids.len());
+    for oid in &prereq_oids {
+        let subject = load_object::<Commit>(oid)
+            .ok()
+            .and_then(|c| {
+                c.message
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        if subject.is_empty() {
+            prereq_lines.push(format!("-{oid}"));
+        } else {
+            prereq_lines.push(format!("-{oid} {subject}"));
+        }
+    }
+
     let pack = encode_pack(entries).await?;
     let header_bytes = BUNDLE_SIGNATURE_V2.len()
         + 2
+        + prereq_lines
+            .iter()
+            .map(|line| line.len() + 1)
+            .sum::<usize>()
         + heads
             .iter()
             .map(|head| head.oid.to_string().len() + 1 + head.name.len() + 1)
@@ -199,6 +281,9 @@ async fn create(
             .open(&tmp)?;
         let mut out = std::io::BufWriter::new(output);
         writeln!(out, "{BUNDLE_SIGNATURE_V2}")?;
+        for line in &prereq_lines {
+            writeln!(out, "{line}")?;
+        }
         for head in &heads {
             writeln!(out, "{} {}", head.oid, head.name)?;
         }
@@ -395,15 +480,84 @@ fn full_branch_name(name: &str) -> String {
     }
 }
 
-fn collect_reachable_object(
+fn collect_excluded_closure(
+    excluded_roots: &[ObjectHash],
+) -> CliResult<(HashSet<ObjectHash>, HashSet<ObjectHash>)> {
+    let mut excluded_commits = HashSet::new();
+    let mut excluded_objects = HashSet::new();
+    if excluded_roots.is_empty() {
+        return Ok((excluded_commits, excluded_objects));
+    }
+    let storage = util::objects_storage()?;
+    let mut stack: Vec<ObjectHash> = excluded_roots.to_vec();
+    let mut tree_stack: Vec<ObjectHash> = Vec::new();
+    while let Some(oid) = stack.pop() {
+        if !excluded_objects.insert(oid) {
+            continue;
+        }
+        let Ok(obj_type) = storage.get_object_type(&oid) else {
+            continue;
+        };
+        match obj_type {
+            ObjectType::Commit => {
+                excluded_commits.insert(oid);
+                let commit: Commit =
+                    load_object(&oid).map_err(|error| object_error(&oid, error))?;
+                stack.extend(commit.parent_commit_ids.iter().copied());
+                tree_stack.push(commit.tree_id);
+            }
+            ObjectType::Tag => {
+                let tag: Tag = load_object(&oid).map_err(|error| object_error(&oid, error))?;
+                stack.push(tag.object_hash);
+            }
+            ObjectType::Tree => tree_stack.push(oid),
+            ObjectType::Blob => {}
+            _ => {}
+        }
+    }
+    while let Some(tree_oid) = tree_stack.pop() {
+        if !excluded_objects.insert(tree_oid) && !excluded_roots.contains(&tree_oid) {
+            // Still walk children the first time a tree is popped from `tree_stack`
+            // if it wasn't already expanded.
+        }
+        let Ok(tree) = load_object::<Tree>(&tree_oid) else {
+            continue;
+        };
+        for item in &tree.tree_items {
+            match item.mode {
+                TreeItemMode::Tree => {
+                    if excluded_objects.insert(item.id) {
+                        tree_stack.push(item.id);
+                    }
+                }
+                TreeItemMode::Commit => {}
+                _ => {
+                    excluded_objects.insert(item.id);
+                }
+            }
+        }
+    }
+    Ok((excluded_commits, excluded_objects))
+}
+
+fn collect_reachable_object_excluding(
     root: &ObjectHash,
+    excluded_commits: &HashSet<ObjectHash>,
     seen: &mut HashSet<ObjectHash>,
     entries: &mut Vec<Entry>,
     raw_object_bytes: &mut u64,
+    prereq_oids: &mut Vec<ObjectHash>,
+    prereq_seen: &mut HashSet<ObjectHash>,
 ) -> CliResult<()> {
     let storage = util::objects_storage()?;
     let mut stack = vec![*root];
     while let Some(oid) = stack.pop() {
+        if excluded_commits.contains(&oid) {
+            if prereq_seen.insert(oid) {
+                prereq_oids.push(oid);
+            }
+            continue;
+        }
         if seen.contains(&oid) {
             continue;
         }
@@ -415,7 +569,15 @@ fn collect_reachable_object(
                 let commit: Commit =
                     load_object(&oid).map_err(|error| object_error(&oid, error))?;
                 seen.insert(oid);
-                stack.extend(commit.parent_commit_ids.iter().copied());
+                for &parent in &commit.parent_commit_ids {
+                    if excluded_commits.contains(&parent) {
+                        if prereq_seen.insert(parent) {
+                            prereq_oids.push(parent);
+                        }
+                    } else {
+                        stack.push(parent);
+                    }
+                }
                 collect_tree(&commit.tree_id, seen, entries, raw_object_bytes)?;
                 let entry = serialize_entry(&commit, ObjectType::Commit, oid)?;
                 push_bounded_entry(entry, entries, raw_object_bytes)?;
@@ -1023,6 +1185,55 @@ fn apply_shared_perm_to_staged_bundle_pack(
     Ok(())
 }
 
+/// Resolve any external `REF_DELTA` bases from local object storage when a
+/// bundle carries a thin pack (`DEFER-CLN-07`), returning either the original
+/// bytes (already self-contained) or a completed self-contained pack with an
+/// updated header and checksum.
+fn complete_thin_bundle_pack_if_needed<'a>(
+    pack: &'a [u8],
+    exit_code: i32,
+) -> CliResult<std::borrow::Cow<'a, [u8]>> {
+    let limits = libra_core::utils::thin_pack::ThinPackLimits::default();
+    if pack.len() > limits.max_input_bytes {
+        return Ok(std::borrow::Cow::Borrowed(pack));
+    }
+    let storage = util::try_objects_storage().ok();
+    let hash_kind = git_internal::hash::get_hash_kind();
+    let completed = libra_core::utils::thin_pack::complete_thin_pack_bytes_with_limits(
+        pack,
+        hash_kind,
+        limits,
+        |base_oid| {
+            let Some(store) = storage.as_ref() else {
+                return Err(git_internal::errors::GitError::ObjectNotFound(
+                    base_oid.to_string(),
+                ));
+            };
+            let limit_u64 = u64::try_from(limits.max_decoded_bytes).unwrap_or(u64::MAX);
+            let (data, obj_type) = store.get_typed_with_limit(base_oid, limit_u64)?;
+            Ok((obj_type, data))
+        },
+    )
+    .map_err(|error| {
+        CliError::fatal(format!("failed to complete thin bundle pack: {error}"))
+            .with_exit_code(exit_code)
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+    })?;
+    match completed {
+        Some(updated) => {
+            if updated.len() as u64 > MAX_BUNDLE_BYTES {
+                return Err(CliError::fatal(format!(
+                    "completed thin bundle pack exceeds the {MAX_BUNDLE_BYTES}-byte safety limit"
+                ))
+                .with_exit_code(exit_code)
+                .with_stable_code(StableErrorCode::CliInvalidTarget));
+            }
+            Ok(std::borrow::Cow::Owned(updated))
+        }
+        None => Ok(std::borrow::Cow::Borrowed(pack)),
+    }
+}
+
 /// Atomically install a validated bundle's pack and index into the repository's
 /// `objects/pack/` directory while holding the shared cross-process
 /// `pack-<checksum>.install.lock` (`CLN-10`).
@@ -1046,7 +1257,9 @@ pub(crate) async fn install_bundle_pack(
     exit_code: i32,
 ) -> CliResult<BundleInstallResult> {
     verify_prerequisites(header, exit_code)?;
-    let checksum = validate_bundle_pack(pack, exit_code)?;
+    let _raw_checksum = validate_bundle_pack(pack, exit_code)?;
+    let effective_pack = complete_thin_bundle_pack_if_needed(pack, exit_code)?;
+    let checksum = validate_bundle_pack(&effective_pack, exit_code)?;
 
     let pack_dir = path::try_objects()
         .map_err(|error| {
@@ -1082,22 +1295,212 @@ pub(crate) async fn install_bundle_pack(
         .with_stable_code(StableErrorCode::IoWriteFailed)
     })?;
 
-    install_bundle_pack_under_lock(header, pack, &pack_dir, checksum, exit_code).await
+    install_bundle_pack_under_lock(
+        header,
+        BundlePackSource::Bytes(&effective_pack),
+        &pack_dir,
+        checksum,
+        exit_code,
+    )
+    .await
 }
 
-/// Install a bundle pack under `pack-<checksum>.install.lock`, and while STILL
-/// holding that lock verify that every object listed in the pack index parses
-/// and has all of its direct references present with the expected object types
-/// (ADR-CLN-05). If incomplete (or if verification budget is exceeded), remove
-/// the newly installed `.pack` and `.idx` before releasing the lock (leaving
-/// any pre-existing pack untouched).
-pub(crate) async fn install_bundle_pack_verified(
+enum BundlePackSource<'a> {
+    Bytes(&'a [u8]),
+    FileSlice {
+        file: &'a mut fs::File,
+        offset: u64,
+        len: u64,
+    },
+}
+
+impl BundlePackSource<'_> {
+    fn matches_file(&mut self, dest: &mut fs::File) -> std::io::Result<bool> {
+        match self {
+            Self::Bytes(expected) => file_handle_matches_bytes(dest, expected),
+            Self::FileSlice { file, offset, len } => {
+                if dest.metadata()?.len() != *len {
+                    return Ok(false);
+                }
+                dest.seek(SeekFrom::Start(0))?;
+                file.seek(SeekFrom::Start(*offset))?;
+                let mut remaining = *len;
+                let mut left_buf = [0u8; 64 * 1024];
+                let mut right_buf = [0u8; 64 * 1024];
+                while remaining > 0 {
+                    let want = remaining.min(left_buf.len() as u64) as usize;
+                    let left_count = read_full_chunk(dest, &mut left_buf[..want])?;
+                    let right_count = read_full_chunk(file, &mut right_buf[..want])?;
+                    if left_count != want
+                        || right_count != want
+                        || left_buf[..want] != right_buf[..want]
+                    {
+                        return Ok(false);
+                    }
+                    remaining -= want as u64;
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn write_to(&mut self, dest: &mut fs::File) -> std::io::Result<()> {
+        match self {
+            Self::Bytes(bytes) => dest.write_all(bytes),
+            Self::FileSlice { file, offset, len } => {
+                file.seek(SeekFrom::Start(*offset))?;
+                let mut remaining = *len;
+                let mut buf = [0u8; 64 * 1024];
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let count = read_full_chunk(file, &mut buf[..want])?;
+                    if count == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "bundle pack truncated while staging",
+                        ));
+                    }
+                    dest.write_all(&buf[..count])?;
+                    remaining -= count as u64;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn validate_bundle_pack_file(
+    file: &mut fs::File,
+    pack_offset: u64,
+    pack_len: u64,
+    exit_code: i32,
+) -> CliResult<ObjectHash> {
+    let hash_kind = git_internal::hash::get_hash_kind();
+    let hash_len = hash_kind.size();
+    if pack_len < (12 + hash_len) as u64 {
+        return Err(
+            CliError::fatal("bundle pack is missing or not a version-2 pack".to_string())
+                .with_exit_code(exit_code)
+                .with_stable_code(StableErrorCode::CliInvalidTarget),
+        );
+    }
+    file.seek(SeekFrom::Start(pack_offset))
+        .map_err(|error| read_err(error, exit_code))?;
+    let mut header_buf = [0u8; 12];
+    file.read_exact(&mut header_buf)
+        .map_err(|error| read_err(error, exit_code))?;
+    if &header_buf[0..4] != b"PACK" || header_buf[4..8] != [0, 0, 0, 2] {
+        return Err(
+            CliError::fatal("bundle pack is missing or not a version-2 pack".to_string())
+                .with_exit_code(exit_code)
+                .with_stable_code(StableErrorCode::CliInvalidTarget),
+        );
+    }
+
+    let mut hasher = git_internal::utils::HashAlgorithm::new_for_kind(hash_kind);
+    hasher.update(&header_buf);
+    let mut remaining = pack_len - (12 + hash_len) as u64;
+    let mut chunk = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len() as u64) as usize;
+        let count = read_full_chunk(file, &mut chunk[..want])
+            .map_err(|error| read_err(error, exit_code))?;
+        if count == 0 {
+            return Err(CliError::fatal(
+                "bundle pack ended unexpectedly while verifying checksum".to_string(),
+            )
+            .with_exit_code(exit_code)
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        }
+        hasher.update(&chunk[..count]);
+        remaining -= count as u64;
+    }
+
+    let mut trailer = [0u8; 32];
+    file.read_exact(&mut trailer[..hash_len])
+        .map_err(|error| read_err(error, exit_code))?;
+    let expected =
+        ObjectHash::from_bytes_for_kind(hash_kind, &trailer[..hash_len]).map_err(|error| {
+            CliError::fatal(format!(
+                "bundle pack has an invalid checksum trailer: {error}"
+            ))
+            .with_exit_code(exit_code)
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+    let actual = hasher.finalize_object_hash();
+    if actual != expected {
+        return Err(CliError::fatal(format!(
+            "bundle pack checksum mismatch: expected {expected}, computed {actual}"
+        ))
+        .with_exit_code(exit_code)
+        .with_stable_code(StableErrorCode::RepoCorrupt));
+    }
+    Ok(expected)
+}
+
+/// Stream-install a bundle pack directly from an open bundle file under
+/// `pack-<checksum>.install.lock`, avoiding buffering full (up to 1 GiB) packs
+/// in RAM while still completing thin incremental packs when prerequisites are
+/// declared (`DEFER-CLN-07`) and verifying object closure completeness
+/// (`ADR-CLN-05`).
+pub(crate) async fn install_bundle_pack_from_file_verified(
     header: &BundleHeader,
-    pack: &[u8],
+    file: &mut fs::File,
+    file_len: u64,
     exit_code: i32,
 ) -> CliResult<bundle_uri::BundleVerifiedInstall> {
     verify_prerequisites(header, exit_code)?;
-    let checksum = validate_bundle_pack(pack, exit_code)?;
+    if file_len > MAX_BUNDLE_BYTES {
+        return Err(CliError::fatal(format!(
+            "bundle exceeds the {MAX_BUNDLE_BYTES}-byte safety limit"
+        ))
+        .with_exit_code(exit_code)
+        .with_stable_code(StableErrorCode::CliInvalidTarget));
+    }
+    let pack_offset = header.pack_offset as u64;
+    let Some(pack_len) = file_len.checked_sub(pack_offset) else {
+        return Err(
+            CliError::fatal("bundle pack is missing or truncated".to_string())
+                .with_exit_code(exit_code)
+                .with_stable_code(StableErrorCode::CliInvalidTarget),
+        );
+    };
+    let raw_checksum = validate_bundle_pack_file(file, pack_offset, pack_len, exit_code)?;
+
+    let limits = libra_core::utils::thin_pack::ThinPackLimits::default();
+    let completed_thin: Option<Vec<u8>> =
+        if !header.prerequisites.is_empty() && pack_len <= limits.max_input_bytes as u64 {
+            file.seek(SeekFrom::Start(pack_offset))
+                .map_err(|error| read_err(error, exit_code))?;
+            let mut raw_pack = Vec::with_capacity(pack_len.min(8 << 20) as usize);
+            let mut remaining = pack_len;
+            let mut buf = [0u8; 64 * 1024];
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let count = read_full_chunk(file, &mut buf[..want])
+                    .map_err(|error| read_err(error, exit_code))?;
+                if count == 0 {
+                    return Err(CliError::fatal(
+                        "bundle pack ended unexpectedly while reading thin pack".to_string(),
+                    )
+                    .with_exit_code(exit_code)
+                    .with_stable_code(StableErrorCode::RepoCorrupt));
+                }
+                raw_pack.extend_from_slice(&buf[..count]);
+                remaining -= count as u64;
+            }
+            match complete_thin_bundle_pack_if_needed(&raw_pack, exit_code)? {
+                std::borrow::Cow::Owned(completed) => Some(completed),
+                std::borrow::Cow::Borrowed(_) => None,
+            }
+        } else {
+            None
+        };
+
+    let checksum = match completed_thin.as_deref() {
+        Some(completed) => validate_bundle_pack(completed, exit_code)?,
+        None => raw_checksum,
+    };
 
     let pack_dir = path::try_objects()
         .map_err(|error| {
@@ -1133,8 +1536,16 @@ pub(crate) async fn install_bundle_pack_verified(
         .with_stable_code(StableErrorCode::IoWriteFailed)
     })?;
 
+    let pack_source = match completed_thin.as_deref() {
+        Some(completed) => BundlePackSource::Bytes(completed),
+        None => BundlePackSource::FileSlice {
+            file,
+            offset: pack_offset,
+            len: pack_len,
+        },
+    };
     let installed =
-        install_bundle_pack_under_lock(header, pack, &pack_dir, checksum, exit_code).await?;
+        install_bundle_pack_under_lock(header, pack_source, &pack_dir, checksum, exit_code).await?;
 
     let final_pack = pack_dir.join(format!("pack-{checksum}.pack"));
     let final_index = pack_dir.join(format!("pack-{checksum}.idx"));
@@ -1171,7 +1582,7 @@ pub(crate) async fn install_bundle_pack_verified(
 
 async fn install_bundle_pack_under_lock(
     header: &BundleHeader,
-    pack: &[u8],
+    mut pack_source: BundlePackSource<'_>,
     pack_dir: &Path,
     checksum: ObjectHash,
     exit_code: i32,
@@ -1200,7 +1611,8 @@ async fn install_bundle_pack_under_lock(
             .with_exit_code(exit_code)
             .with_stable_code(StableErrorCode::RepoCorrupt));
         };
-        if !file_handle_matches_bytes(&mut final_pack_file, pack)
+        if !pack_source
+            .matches_file(&mut final_pack_file)
             .map_err(|error| read_err(error, exit_code))?
         {
             return Err(CliError::fatal(format!(
@@ -1239,7 +1651,8 @@ async fn install_bundle_pack_under_lock(
             .with_exit_code(exit_code)
             .with_stable_code(StableErrorCode::RepoCorrupt));
         };
-        if !file_handle_matches_bytes(&mut final_pack_file, pack)
+        if !pack_source
+            .matches_file(&mut final_pack_file)
             .map_err(|error| read_err(error, exit_code))?
         {
             return Err(CliError::fatal(format!(
@@ -1303,9 +1716,8 @@ async fn install_bundle_pack_under_lock(
         check_bundle_install_failpoint("write-pack", exit_code)?;
         let mut staged_pack =
             create_staged_bundle_temp(&pack_dir, &checksum, ".pack.tmp", "pack", exit_code)?;
-        staged_pack
-            .as_file_mut()
-            .write_all(pack)
+        pack_source
+            .write_to(staged_pack.as_file_mut())
             .map_err(write_err)?;
         staged_pack.as_file().sync_all().map_err(write_err)?;
 
@@ -1935,6 +2347,8 @@ pub(crate) mod bundle_uri {
     pub(crate) const MAX_BUNDLE_TOTAL_READ_BYTES: u64 = 4 * (1 << 30);
     /// Maximum aggregate prerequisite rows inspected across a bundle list.
     pub(crate) const MAX_BUNDLE_LIST_TOTAL_PREREQS: usize = 65_536;
+    /// Maximum recursive nesting depth for bundle lists referencing other bundle lists.
+    const MAX_NESTED_BUNDLE_LIST_DEPTH: usize = 8;
 
     /// Verified bundle installation outcome under `PackInstallLock`.
     #[derive(Debug)]
@@ -1967,6 +2381,10 @@ pub(crate) mod bundle_uri {
         pub(crate) warnings: Vec<String>,
         /// Verified heads and retained pack objects.
         pub(crate) verification: BundleVerification,
+        /// Highest `creationToken` among applied bundle entries, if any (`DEFER-CLN-04`).
+        pub(crate) max_creation_token: Option<u64>,
+        /// Whether the applied list declared `heuristic = creationToken`.
+        pub(crate) uses_creation_token_heuristic: bool,
     }
 
     /// Read-only object lookup interface used by [`verify_pack_objects_complete`].
@@ -2070,8 +2488,15 @@ pub(crate) mod bundle_uri {
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum ParsedBundleUri {
         LocalPath(PathBuf),
+        HttpUrl(String),
         UnsupportedScheme(String),
         Invalid,
+    }
+
+    #[derive(Debug, Clone)]
+    enum BundleListBase {
+        LocalDir { dir: PathBuf, is_file_url: bool },
+        HttpBase(url::Url),
     }
 
     fn normalize_lexical_path(path: &Path) -> PathBuf {
@@ -2104,13 +2529,698 @@ pub(crate) mod bundle_uri {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
         {
-            return ParsedBundleUri::UnsupportedScheme(scheme.to_ascii_lowercase());
+            let lower = scheme.to_ascii_lowercase();
+            if lower == "http" || lower == "https" {
+                return match url::Url::parse(raw_uri) {
+                    Ok(parsed) if parsed.host_str().is_some() => {
+                        ParsedBundleUri::HttpUrl(parsed.to_string())
+                    }
+                    _ => ParsedBundleUri::Invalid,
+                };
+            }
+            return ParsedBundleUri::UnsupportedScheme(lower);
         }
         let path = Path::new(raw_uri);
         if path.is_absolute() {
             ParsedBundleUri::LocalPath(normalize_lexical_path(path))
         } else {
             ParsedBundleUri::LocalPath(normalize_lexical_path(&base_dir.join(path)))
+        }
+    }
+
+    fn parse_bundle_uri_relative_to_base(raw_uri: &str, base: &BundleListBase) -> ParsedBundleUri {
+        match base {
+            BundleListBase::LocalDir { dir, .. } => parse_bundle_uri(raw_uri, dir),
+            BundleListBase::HttpBase(base_url) => {
+                // SSRF / local-file disclosure guard: an HTTP(S) bundle list may
+                // only reference HTTP(S) URLs, never `file://` or local paths.
+                if let Some((scheme, _)) = raw_uri.split_once("://")
+                    && !scheme.is_empty()
+                    && scheme.as_bytes()[0].is_ascii_alphabetic()
+                    && scheme
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+                {
+                    let lower = scheme.to_ascii_lowercase();
+                    if lower != "http" && lower != "https" {
+                        return ParsedBundleUri::UnsupportedScheme(lower);
+                    }
+                    return match url::Url::parse(raw_uri) {
+                        Ok(parsed) if parsed.host_str().is_some() => {
+                            ParsedBundleUri::HttpUrl(parsed.to_string())
+                        }
+                        _ => ParsedBundleUri::Invalid,
+                    };
+                }
+                match base_url.join(raw_uri) {
+                    Ok(joined)
+                        if matches!(joined.scheme(), "http" | "https")
+                            && joined.host_str().is_some() =>
+                    {
+                        ParsedBundleUri::HttpUrl(joined.to_string())
+                    }
+                    _ => ParsedBundleUri::Invalid,
+                }
+            }
+        }
+    }
+
+    /// Maximum number of HTTP redirects followed per bundle URI request.
+    const MAX_BUNDLE_HTTP_REDIRECTS: usize = 10;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum LoopbackOriginHost {
+        Ipv4(std::net::Ipv4Addr),
+        Ipv6(std::net::Ipv6Addr),
+        Localhost,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct AllowedLoopbackOrigin {
+        host: LoopbackOriginHost,
+        port: u16,
+    }
+
+    /// SSRF policy governing HTTP(S) bundle URI requests and redirects.
+    ///
+    /// By default (`strict()`), ALL loopback, private RFC 1918, CGNAT,
+    /// link-local / cloud metadata, ULA, unspecified, multicast, broadcast,
+    /// reserved, and IPv4-mapped IPv6 targets are refused.
+    ///
+    /// Loopback is permitted ONLY for the exact `(host, port)` origin of an
+    /// explicitly user-provided loopback URL (CLI `--bundle-uri=http://127.0.0.1:PORT/...`
+    /// or cloning a loopback HTTP(S) remote `http://127.0.0.1:PORT/...`). Even
+    /// then, redirects or list entries targeting a different loopback port, a
+    /// different loopback address, IPv4-mapped IPv6, or any private/link-local/
+    /// metadata IP are strictly refused; once navigation leaves the loopback
+    /// origin, loopback permission is dropped permanently for that chain.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    struct BundleHttpPolicy {
+        allowed_loopback_origin: Option<AllowedLoopbackOrigin>,
+    }
+
+    impl BundleHttpPolicy {
+        fn strict() -> Self {
+            Self {
+                allowed_loopback_origin: None,
+            }
+        }
+
+        fn for_initial_url(url: &url::Url) -> Self {
+            if !matches!(url.scheme(), "http" | "https") {
+                return Self::strict();
+            }
+            let Some(port) = url.port_or_known_default() else {
+                return Self::strict();
+            };
+            let host = match url.host() {
+                Some(url::Host::Ipv4(v4)) if v4.is_loopback() => Some(LoopbackOriginHost::Ipv4(v4)),
+                Some(url::Host::Ipv6(v6)) if v6.is_loopback() => Some(LoopbackOriginHost::Ipv6(v6)),
+                Some(url::Host::Domain(domain)) if domain.eq_ignore_ascii_case("localhost") => {
+                    Some(LoopbackOriginHost::Localhost)
+                }
+                _ => None,
+            };
+            Self {
+                allowed_loopback_origin: host.map(|h| AllowedLoopbackOrigin { host: h, port }),
+            }
+        }
+
+        fn allows_loopback_for(&self, url: &url::Url) -> bool {
+            let Some(allowed) = &self.allowed_loopback_origin else {
+                return false;
+            };
+            if url.port_or_known_default() != Some(allowed.port) {
+                return false;
+            }
+            match (&allowed.host, url.host()) {
+                (LoopbackOriginHost::Ipv4(a), Some(url::Host::Ipv4(b))) => *a == b,
+                (LoopbackOriginHost::Ipv6(a), Some(url::Host::Ipv6(b))) => *a == b,
+                (LoopbackOriginHost::Localhost, Some(url::Host::Domain(d))) => {
+                    d.eq_ignore_ascii_case("localhost")
+                }
+                _ => false,
+            }
+        }
+
+        fn narrow_for_url(&self, url: &url::Url) -> Self {
+            if self.allows_loopback_for(url) {
+                self.clone()
+            } else {
+                Self::strict()
+            }
+        }
+    }
+
+    fn is_blocked_ipv4(v4: std::net::Ipv4Addr, allow_loopback: bool) -> bool {
+        if v4.is_loopback() {
+            return !allow_loopback;
+        }
+        let [a, b, c, _] = v4.octets();
+        if a == 0 {
+            // 0.0.0.0/8 ("this network" / unspecified)
+            return true;
+        }
+        if v4.is_private() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() {
+            return true;
+        }
+        if a == 100 && (b & 0xc0) == 64 {
+            // 100.64.0.0/10 (RFC 6598 CGNAT / shared address space)
+            return true;
+        }
+        if v4.is_documentation() {
+            return true;
+        }
+        if a == 192 && b == 0 && c == 0 {
+            // 192.0.0.0/24 (IETF protocol assignments)
+            return true;
+        }
+        if a == 198 && (b == 18 || b == 19) {
+            // 198.18.0.0/15 (benchmarking)
+            return true;
+        }
+        if a >= 240 {
+            // 240.0.0.0/4 (reserved / future use)
+            return true;
+        }
+        false
+    }
+
+    fn is_blocked_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+        match ip {
+            std::net::IpAddr::V4(v4) => is_blocked_ipv4(v4, allow_loopback),
+            std::net::IpAddr::V6(v6) => {
+                // Unwrap IPv4-mapped IPv6 (`::ffff:x.y.z.w`) and never allow
+                // loopback through the IPv4-mapped representation.
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return is_blocked_ipv4(v4, false);
+                }
+                if v6.is_loopback() {
+                    return !allow_loopback;
+                }
+                if v6.is_unspecified() || v6.is_multicast() {
+                    return true;
+                }
+                let seg = v6.segments();
+                // Deprecated IPv4-compatible IPv6 (`::/96`)
+                if seg[0..6] == [0, 0, 0, 0, 0, 0] {
+                    return true;
+                }
+                // Unique local address (`fc00::/7`)
+                if (seg[0] & 0xfe00) == 0xfc00 {
+                    return true;
+                }
+                // Unicast link-local (`fe80::/10`) and deprecated site-local (`fec0::/10`)
+                if (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xffc0) == 0xfec0 {
+                    return true;
+                }
+                // Discard-only (`100::/64`)
+                if seg[0] == 0x0100 && seg[1..4] == [0, 0, 0] {
+                    return true;
+                }
+                // NAT64 well-known (`64:ff9b::/96`) and local-use (`64:ff9b:1::/48`)
+                if seg[0] == 0x0064
+                    && seg[1] == 0xff9b
+                    && (seg[2..6] == [0, 0, 0, 0] || seg[2] == 0x0001)
+                {
+                    return true;
+                }
+                // Teredo (`2001::/32`), benchmarking (`2001:2::/48`), documentation (`2001:db8::/32`)
+                if seg[0] == 0x2001
+                    && (seg[1] == 0x0000
+                        || (seg[1] == 0x0002 && seg[2] == 0x0000)
+                        || seg[1] == 0x0db8)
+                {
+                    return true;
+                }
+                // 6to4 (`2002::/16`): check embedded IPv4 address.
+                if seg[0] == 0x2002 {
+                    let embedded =
+                        std::net::Ipv4Addr::from(((seg[1] as u32) << 16) | (seg[2] as u32));
+                    if is_blocked_ipv4(embedded, false) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    enum BundleHttpError {
+        Refused(String),
+        Failed,
+    }
+
+    async fn resolve_and_validate_bundle_url(
+        url: &url::Url,
+        policy: &BundleHttpPolicy,
+    ) -> Result<(Option<String>, Vec<std::net::SocketAddr>), BundleHttpError> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(BundleHttpError::Refused(format!(
+                "refused bundle URI: scheme '{}' is not allowed",
+                url.scheme()
+            )));
+        }
+        let Some(port) = url.port_or_known_default() else {
+            return Err(BundleHttpError::Failed);
+        };
+        let allow_loopback = policy.allows_loopback_for(url);
+        let (domain_to_pin, addrs) = match url.host() {
+            Some(url::Host::Ipv4(v4)) => (
+                None,
+                vec![std::net::SocketAddr::new(std::net::IpAddr::V4(v4), port)],
+            ),
+            Some(url::Host::Ipv6(v6)) => (
+                None,
+                vec![std::net::SocketAddr::new(std::net::IpAddr::V6(v6), port)],
+            ),
+            Some(url::Host::Domain(domain)) => {
+                let lower = domain.to_ascii_lowercase();
+                if !allow_loopback && (lower == "localhost" || lower.ends_with(".localhost")) {
+                    return Err(BundleHttpError::Refused(
+                        "refused bundle URI: loopback host 'localhost' is not allowed".to_string(),
+                    ));
+                }
+                let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((domain, port))
+                    .await
+                    .map_err(|_| BundleHttpError::Failed)?
+                    .collect();
+                if resolved.is_empty() {
+                    return Err(BundleHttpError::Failed);
+                }
+                (Some(domain.to_string()), resolved)
+            }
+            None => return Err(BundleHttpError::Failed),
+        };
+
+        for addr in &addrs {
+            if is_blocked_ip(addr.ip(), allow_loopback) {
+                return Err(BundleHttpError::Refused(format!(
+                    "refused bundle URI: destination IP '{}' is not allowed",
+                    addr.ip()
+                )));
+            }
+        }
+
+        Ok((domain_to_pin, addrs))
+    }
+
+    fn build_pinned_bundle_http_client(
+        domain_to_pin: Option<&str>,
+        addrs: &[std::net::SocketAddr],
+    ) -> Result<reqwest::Client, BundleHttpError> {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        if let Some(domain) = domain_to_pin {
+            builder = builder.resolve_to_addrs(domain, addrs);
+        }
+        builder.build().map_err(|_| BundleHttpError::Failed)
+    }
+
+    /// Perform an HTTP(S) GET with strict per-hop SSRF validation, DNS pinning
+    /// (`resolve_to_addrs` + `no_proxy`), `https -> http` downgrade refusal,
+    /// and a manual redirect loop capped at `MAX_BUNDLE_HTTP_REDIRECTS`.
+    async fn send_validated_bundle_http_get(
+        raw_url: &str,
+        policy: &BundleHttpPolicy,
+    ) -> Result<(reqwest::Response, url::Url, BundleHttpPolicy), BundleHttpError> {
+        let mut current_url = url::Url::parse(raw_url).map_err(|_| BundleHttpError::Failed)?;
+        let mut current_policy = policy.clone();
+
+        for hop in 0..=MAX_BUNDLE_HTTP_REDIRECTS {
+            current_policy = current_policy.narrow_for_url(&current_url);
+            let (domain_to_pin, addrs) =
+                resolve_and_validate_bundle_url(&current_url, &current_policy).await?;
+            let client = build_pinned_bundle_http_client(domain_to_pin.as_deref(), &addrs)?;
+            let resp = client
+                .get(current_url.as_str())
+                .send()
+                .await
+                .map_err(|_| BundleHttpError::Failed)?;
+
+            if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if hop == MAX_BUNDLE_HTTP_REDIRECTS {
+                    return Err(BundleHttpError::Refused(format!(
+                        "refused bundle URI: exceeded maximum redirect limit ({MAX_BUNDLE_HTTP_REDIRECTS})"
+                    )));
+                }
+                let Some(loc_hdr) = resp.headers().get(reqwest::header::LOCATION) else {
+                    return Err(BundleHttpError::Failed);
+                };
+                let Ok(loc_str) = loc_hdr.to_str() else {
+                    return Err(BundleHttpError::Failed);
+                };
+                let next_url = current_url
+                    .join(loc_str)
+                    .map_err(|_| BundleHttpError::Failed)?;
+                if !matches!(next_url.scheme(), "http" | "https") {
+                    return Err(BundleHttpError::Refused(format!(
+                        "refused bundle URI redirect: scheme '{}' is not allowed",
+                        next_url.scheme()
+                    )));
+                }
+                if current_url.scheme() == "https" && next_url.scheme() == "http" {
+                    return Err(BundleHttpError::Refused(
+                        "refused bundle URI redirect: https to http downgrade is not allowed"
+                            .to_string(),
+                    ));
+                }
+                current_url = next_url;
+                continue;
+            }
+
+            return Ok((resp, current_url, current_policy));
+        }
+
+        Err(BundleHttpError::Refused(format!(
+            "refused bundle URI: exceeded maximum redirect limit ({MAX_BUNDLE_HTTP_REDIRECTS})"
+        )))
+    }
+
+    /// Download a top-level HTTP(S) bundle or bundle list with strict SSRF /
+    /// redirect validation, streaming-to-disk for bundles (never buffering up
+    /// to `MAX_BUNDLE_BYTES` in RAM), `MAX_BUNDLE_LIST_BYTES` cap for
+    /// non-bundle lists, and shared `ReadBudget` accounting (`DEFER-CLN-03`).
+    async fn download_http_initial_bundle_or_list(
+        url: &str,
+        policy: &BundleHttpPolicy,
+        budget: &mut ReadBudget,
+    ) -> (InitialUriRead, Option<(url::Url, BundleHttpPolicy)>) {
+        use std::io::Write as _;
+
+        let (mut resp, final_url, final_policy) =
+            match send_validated_bundle_http_get(url, policy).await {
+                Ok(triple) => triple,
+                Err(BundleHttpError::Refused(reason)) => {
+                    return (InitialUriRead::Refused(reason), None);
+                }
+                Err(BundleHttpError::Failed) => {
+                    return (InitialUriRead::IoError, None);
+                }
+            };
+        if !resp.status().is_success() {
+            return (InitialUriRead::IoError, None);
+        }
+        if let Some(len) = resp.content_length()
+            && (len > super::MAX_BUNDLE_BYTES || len > budget.remaining())
+        {
+            return (InitialUriRead::IoError, None);
+        }
+
+        let mut small_buf: Vec<u8> = Vec::new();
+        let mut bundle_tmp: Option<tempfile::NamedTempFile> = None;
+        let mut classified_bundle: Option<bool> = None;
+        let mut total_written = 0u64;
+
+        loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => return (InitialUriRead::IoError, None),
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            if !budget.charge(chunk.len() as u64) {
+                return (InitialUriRead::IoError, None);
+            }
+            total_written = total_written.saturating_add(chunk.len() as u64);
+
+            if let Some(tmp) = bundle_tmp.as_mut() {
+                if total_written > super::MAX_BUNDLE_BYTES {
+                    return (InitialUriRead::IoError, None);
+                }
+                if tmp.write_all(&chunk).is_err() {
+                    return (InitialUriRead::IoError, None);
+                }
+                continue;
+            }
+
+            let is_bundle = match classified_bundle {
+                Some(b) => b,
+                None if total_written >= 16 => {
+                    let mut preview = [0u8; 32];
+                    let take_existing = small_buf.len().min(32);
+                    preview[..take_existing].copy_from_slice(&small_buf[..take_existing]);
+                    let take_new = chunk.len().min(32 - take_existing);
+                    preview[take_existing..take_existing + take_new]
+                        .copy_from_slice(&chunk[..take_new]);
+                    let b = looks_like_bundle_prefix(&preview[..take_existing + take_new]);
+                    classified_bundle = Some(b);
+                    b
+                }
+                None => false,
+            };
+
+            if is_bundle {
+                if total_written > super::MAX_BUNDLE_BYTES {
+                    return (InitialUriRead::IoError, None);
+                }
+                let Ok(mut tmp) = tempfile::NamedTempFile::new() else {
+                    return (InitialUriRead::IoError, None);
+                };
+                if (!small_buf.is_empty() && tmp.write_all(&small_buf).is_err())
+                    || tmp.write_all(&chunk).is_err()
+                {
+                    return (InitialUriRead::IoError, None);
+                }
+                small_buf.clear();
+                small_buf.shrink_to_fit();
+                bundle_tmp = Some(tmp);
+            } else {
+                if total_written > MAX_BUNDLE_LIST_BYTES {
+                    return (InitialUriRead::OversizedList, None);
+                }
+                if small_buf.try_reserve(chunk.len()).is_err() {
+                    return (InitialUriRead::IoError, None);
+                }
+                small_buf.extend_from_slice(&chunk);
+            }
+        }
+
+        if let Some(mut tmp) = bundle_tmp {
+            if tmp.flush().is_err() {
+                return (InitialUriRead::IoError, None);
+            }
+            return (
+                InitialUriRead::BundleFile(BundleFileHandle::Temp {
+                    tmp,
+                    len: total_written,
+                }),
+                Some((final_url, final_policy)),
+            );
+        }
+
+        if looks_like_bundle_prefix(&small_buf) {
+            let Ok(mut tmp) = tempfile::NamedTempFile::new() else {
+                return (InitialUriRead::IoError, None);
+            };
+            if tmp.write_all(&small_buf).is_err() || tmp.flush().is_err() {
+                return (InitialUriRead::IoError, None);
+            }
+            (
+                InitialUriRead::BundleFile(BundleFileHandle::Temp {
+                    tmp,
+                    len: total_written,
+                }),
+                Some((final_url, final_policy)),
+            )
+        } else if small_buf.len() as u64 > MAX_BUNDLE_LIST_BYTES {
+            (InitialUriRead::OversizedList, None)
+        } else {
+            (
+                InitialUriRead::ListBytes(small_buf),
+                Some((final_url, final_policy)),
+            )
+        }
+    }
+
+    enum HttpTempDownload {
+        File {
+            tmp: tempfile::NamedTempFile,
+            len: u64,
+            final_url: url::Url,
+            effective_policy: BundleHttpPolicy,
+        },
+        Refused(String),
+        BudgetExhausted,
+        Failed,
+    }
+
+    /// Stream an HTTP(S) bundle list entry into a bounded temporary file with
+    /// strict SSRF / redirect validation so header inspection and full install
+    /// share one bounded download without buffering arbitrarily large bundles
+    /// in RAM.
+    async fn download_http_entry_to_temp(
+        url: &str,
+        policy: &BundleHttpPolicy,
+        budget: &mut ReadBudget,
+    ) -> HttpTempDownload {
+        use std::io::Write as _;
+
+        if budget.exhausted || budget.remaining() == 0 {
+            budget.exhausted = true;
+            return HttpTempDownload::BudgetExhausted;
+        }
+        let (mut resp, final_url, effective_policy) =
+            match send_validated_bundle_http_get(url, policy).await {
+                Ok(triple) => triple,
+                Err(BundleHttpError::Refused(reason)) => return HttpTempDownload::Refused(reason),
+                Err(BundleHttpError::Failed) => return HttpTempDownload::Failed,
+            };
+        if !resp.status().is_success() {
+            return HttpTempDownload::Failed;
+        }
+        if let Some(len) = resp.content_length() {
+            if len > super::MAX_BUNDLE_BYTES {
+                return HttpTempDownload::Failed;
+            }
+            if !budget.require_available(len) {
+                return HttpTempDownload::BudgetExhausted;
+            }
+        }
+        let Ok(mut tmp) = tempfile::NamedTempFile::new() else {
+            return HttpTempDownload::Failed;
+        };
+        let mut written = 0u64;
+        loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => return HttpTempDownload::Failed,
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            written = written.saturating_add(chunk.len() as u64);
+            if written > super::MAX_BUNDLE_BYTES {
+                return HttpTempDownload::Failed;
+            }
+            if !budget.charge(chunk.len() as u64) {
+                return HttpTempDownload::BudgetExhausted;
+            }
+            if tmp.write_all(&chunk).is_err() {
+                return HttpTempDownload::Failed;
+            }
+        }
+        if tmp.flush().is_err() {
+            return HttpTempDownload::Failed;
+        }
+        HttpTempDownload::File {
+            tmp,
+            len: written,
+            final_url,
+            effective_policy,
+        }
+    }
+
+    /// Persist applied bundle heads under `refs/bundles/<tail>` across both
+    /// SQLite and Redb (`DEFER-CLN-01`, `CFP-01` AC1). Non-fatal: returns any
+    /// warning strings without failing the clone.
+    async fn persist_bundle_refs(applied: &[(String, String)]) -> Vec<String> {
+        let mut commands = Vec::new();
+        for (ref_name, oid) in applied {
+            let Some(tail) = ref_name.strip_prefix("refs/") else {
+                continue;
+            };
+            let bundle_ref = format!("refs/bundles/{tail}");
+            if !crate::utils::util::is_valid_refname(&bundle_ref) {
+                continue;
+            }
+            if crate::internal::object_format::parse_repo_oid(oid).is_err() {
+                continue;
+            }
+            commands.push(crate::storage::git_store::UpdateRefBatchCommand {
+                target: crate::storage::git_store::UpdateRefBatchTarget::Generic {
+                    name: bundle_ref,
+                },
+                op: crate::storage::git_store::UpdateRefBatchOp::Update {
+                    new_oid: oid.clone(),
+                    expected: None,
+                },
+                no_deref: true,
+            });
+        }
+        if commands.is_empty() {
+            return Vec::new();
+        }
+        let req = crate::storage::git_store::UpdateRefBatchRequest {
+            worktree_id: crate::utils::util::current_worktree_id(),
+            hash_kind: git_internal::hash::get_hash_kind(),
+            reflog_meta: crate::storage::git_store::UpdateRefLogMeta {
+                committer_name: None,
+                committer_email: None,
+                timestamp: chrono::Utc::now().timestamp(),
+                action: "clone".to_string(),
+                message: "bundle-uri".to_string(),
+            },
+            commands,
+            notes_sync: Vec::new(),
+        };
+        let backend = match crate::storage::runtime::detect_current_repo_backend() {
+            Ok(b) => b,
+            Err(err) => {
+                return vec![format!(
+                    "failed to detect repository backend for refs/bundles/* persistence: {err}"
+                )];
+            }
+        };
+        let apply_res = match backend {
+            crate::storage::StorageBackendKind::Redb => {
+                match crate::storage::runtime::open_current_git_store_read_write().await {
+                    Ok(store) => store
+                        .apply_update_ref_batch_atomic(&req)
+                        .await
+                        .map(|outcome| match outcome {
+                            crate::storage::git_store::UpdateRefBatchOutcome::Applied(_) => Ok(()),
+                            crate::storage::git_store::UpdateRefBatchOutcome::Rejected {
+                                rejection,
+                                ..
+                            } => Err(format!("{rejection:?}")),
+                        })
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                #[cfg(feature = "storage-sqlite")]
+                {
+                    use crate::storage::GitStore as _;
+                    match crate::internal::worktree_scope::request_db().await {
+                        Ok(db) => {
+                            let store = crate::storage::SqliteGitStore::from_connection(db, false);
+                            store
+                                .apply_update_ref_batch_atomic(&req)
+                                .await
+                                .map(|outcome| {
+                                    match outcome {
+                                    crate::storage::git_store::UpdateRefBatchOutcome::Applied(
+                                        _,
+                                    ) => Ok(()),
+                                    crate::storage::git_store::UpdateRefBatchOutcome::Rejected {
+                                        rejection,
+                                        ..
+                                    } => Err(format!("{rejection:?}")),
+                                }
+                                })
+                                .map_err(|e| e.to_string())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                #[cfg(not(feature = "storage-sqlite"))]
+                {
+                    Err("sqlite storage backend is not compiled in".to_string())
+                }
+            }
+        };
+        match apply_res {
+            Ok(Ok(())) => Vec::new(),
+            Ok(Err(rej)) => vec![format!("failed to persist refs/bundles/*: {rej}")],
+            Err(err) => vec![format!("failed to persist refs/bundles/*: {err}")],
         }
     }
 
@@ -2219,17 +3329,45 @@ pub(crate) mod bundle_uri {
         Ok(bytes)
     }
 
+    enum BundleFileHandle {
+        Local {
+            file: fs::File,
+            len: u64,
+        },
+        Temp {
+            tmp: tempfile::NamedTempFile,
+            len: u64,
+        },
+    }
+
+    impl BundleFileHandle {
+        fn as_file_mut(&mut self) -> &mut fs::File {
+            match self {
+                Self::Local { file, .. } => file,
+                Self::Temp { tmp, .. } => tmp.as_file_mut(),
+            }
+        }
+
+        fn len(&self) -> u64 {
+            match self {
+                Self::Local { len, .. } | Self::Temp { len, .. } => *len,
+            }
+        }
+    }
+
     enum InitialUriRead {
-        Bundle(Vec<u8>),
+        BundleFile(BundleFileHandle),
         ListBytes(Vec<u8>),
         OversizedList,
+        Refused(String),
         IoError,
     }
 
     /// Open the top-level `--bundle-uri` file safely (`O_NONBLOCK` + `fstat`),
-    /// peek the leading signature bytes, and stream up to `MAX_BUNDLE_BYTES`
-    /// when it is a bundle or `MAX_BUNDLE_LIST_BYTES` when it is a candidate
-    /// bundle list (preventing large non-bundle files from being buffered).
+    /// peek the leading signature bytes, and either return the already-opened
+    /// handle for streaming bundle install (`MAX_BUNDLE_BYTES` enforced without
+    /// buffering the pack in RAM) or read up to `MAX_BUNDLE_LIST_BYTES` for a
+    /// candidate bundle list.
     fn read_initial_bundle_or_list(path: &Path, budget: &mut ReadBudget) -> InitialUriRead {
         let (mut file, size) = match open_regular_bundle_file(path) {
             Ok(pair) => pair,
@@ -2258,24 +3396,11 @@ pub(crate) mod bundle_uri {
             if size > super::MAX_BUNDLE_BYTES {
                 return InitialUriRead::IoError;
             }
-            let mut bytes = Vec::with_capacity(size.min(8 << 20) as usize);
-            bytes.extend_from_slice(&prefix);
-            let mut chunk = [0u8; 64 * 1024];
-            loop {
-                match file.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        bytes.extend_from_slice(&chunk[..n]);
-                        let _ = budget.charge(n as u64);
-                        if bytes.len() as u64 > super::MAX_BUNDLE_BYTES {
-                            return InitialUriRead::IoError;
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => return InitialUriRead::IoError,
-                }
+            let remaining = size.saturating_sub(prefix.len() as u64);
+            if !budget.charge(remaining) {
+                return InitialUriRead::IoError;
             }
-            InitialUriRead::Bundle(bytes)
+            InitialUriRead::BundleFile(BundleFileHandle::Local { file, len: size })
         } else {
             if size > MAX_BUNDLE_LIST_BYTES {
                 return InitialUriRead::OversizedList;
@@ -2311,19 +3436,22 @@ pub(crate) mod bundle_uri {
         buf.windows(2).any(|w| w == b"\n\n") || buf.windows(4).any(|w| w == b"\r\n\r\n")
     }
 
-    /// Read ONLY the text header of a bundle file (stopping as soon as the
-    /// blank-line terminator is observed, capped at `MAX_BUNDLE_HEADER_BYTES`
-    /// and the shared `ReadBudget`).
-    fn read_regular_bundle_header_bounded(
-        path: &Path,
-        budget: &mut ReadBudget,
+    /// Read ONLY the text header from an open bundle file handle (seeking to 0,
+    /// stopping as soon as the blank-line terminator is observed, capped at
+    /// `MAX_BUNDLE_HEADER_BYTES`, and optionally charging `ReadBudget`).
+    fn read_bundle_header_bounded_from_file(
+        file: &mut fs::File,
+        mut budget: Option<&mut ReadBudget>,
     ) -> BoundedReadResult {
-        let (mut file, _size) = match open_regular_bundle_file(path) {
-            Ok(pair) => pair,
-            Err(_) => return BoundedReadResult::IoError,
-        };
-        if budget.exhausted || budget.remaining() == 0 {
-            budget.exhausted = true;
+        use std::io::Seek as _;
+
+        if file.seek(io::SeekFrom::Start(0)).is_err() {
+            return BoundedReadResult::IoError;
+        }
+        if let Some(b) = budget.as_deref_mut()
+            && (b.exhausted || b.remaining() == 0)
+        {
+            b.exhausted = true;
             return BoundedReadResult::BudgetExhausted;
         }
         let mut buf = Vec::with_capacity(4096);
@@ -2331,23 +3459,26 @@ pub(crate) mod bundle_uri {
         loop {
             let max_left_header = MAX_BUNDLE_HEADER_BYTES.saturating_sub(buf.len());
             if max_left_header == 0 {
-                // Header exceeded 1 MiB without a blank-line terminator.
                 break;
             }
-            let budget_left = budget.remaining();
-            if budget_left == 0 {
-                budget.exhausted = true;
-                return BoundedReadResult::BudgetExhausted;
-            }
-            let want = chunk
-                .len()
-                .min(max_left_header)
-                .min(budget_left.min(usize::MAX as u64) as usize);
+            let budget_cap = if let Some(b) = budget.as_deref_mut() {
+                let left = b.remaining();
+                if left == 0 {
+                    b.exhausted = true;
+                    return BoundedReadResult::BudgetExhausted;
+                }
+                left.min(usize::MAX as u64) as usize
+            } else {
+                usize::MAX
+            };
+            let want = chunk.len().min(max_left_header).min(budget_cap);
             match file.read(&mut chunk[..want]) {
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
-                    if !budget.charge(n as u64) {
+                    if let Some(b) = budget.as_deref_mut()
+                        && !b.charge(n as u64)
+                    {
                         return BoundedReadResult::BudgetExhausted;
                     }
                     if has_bundle_header_terminator(&buf) {
@@ -2361,38 +3492,18 @@ pub(crate) mod bundle_uri {
         BoundedReadResult::Ok(buf)
     }
 
-    /// Read a full bundle file safely (`O_NONBLOCK` + `fstat`), enforcing both
-    /// `MAX_BUNDLE_BYTES` and the shared `ReadBudget`.
-    fn read_regular_bundle_full_bounded(path: &Path, budget: &mut ReadBudget) -> BoundedReadResult {
-        let (mut file, size) = match open_regular_bundle_file(path) {
+    /// Read ONLY the text header of a bundle file (stopping as soon as the
+    /// blank-line terminator is observed, capped at `MAX_BUNDLE_HEADER_BYTES`
+    /// and optional shared `ReadBudget`).
+    fn read_regular_bundle_header_bounded(
+        path: &Path,
+        budget: Option<&mut ReadBudget>,
+    ) -> BoundedReadResult {
+        let (mut file, _size) = match open_regular_bundle_file(path) {
             Ok(pair) => pair,
             Err(_) => return BoundedReadResult::IoError,
         };
-        if size > super::MAX_BUNDLE_BYTES {
-            return BoundedReadResult::IoError;
-        }
-        if !budget.require_available(size) {
-            return BoundedReadResult::BudgetExhausted;
-        }
-        let mut bytes = Vec::with_capacity(size.min(8 << 20) as usize);
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            match file.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    bytes.extend_from_slice(&chunk[..n]);
-                    if bytes.len() as u64 > super::MAX_BUNDLE_BYTES {
-                        return BoundedReadResult::IoError;
-                    }
-                    if !budget.charge(n as u64) {
-                        return BoundedReadResult::BudgetExhausted;
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return BoundedReadResult::IoError,
-            }
-        }
-        BoundedReadResult::Ok(bytes)
+        read_bundle_header_bounded_from_file(&mut file, budget)
     }
 
     // -----------------------------------------------------------------------
@@ -2719,20 +3830,26 @@ pub(crate) mod bundle_uri {
         })
     }
 
-    /// Resolve relative entry URIs against `list_dir`, deduplicate by resolved
-    /// absolute path (keeping the first occurrence), and enforce
+    /// Resolve relative entry URIs against `base`, deduplicate by resolved
+    /// target (keeping the first occurrence), and enforce
     /// `MAX_BUNDLE_LIST_ENTRIES`.
-    fn plan_bundle_list_entries(
+    fn plan_bundle_list_entries_with_base(
         parsed: &ParsedBundleList,
-        list_dir: &Path,
-        list_is_file_url: bool,
+        base: &BundleListBase,
     ) -> Result<Vec<PlannedBundleEntry>, ()> {
         let mut seen_paths: HashSet<PathBuf> = HashSet::new();
         let mut seen_non_local: HashSet<String> = HashSet::new();
         let mut planned = Vec::new();
+        let list_is_file_url = matches!(
+            base,
+            BundleListBase::LocalDir {
+                is_file_url: true,
+                ..
+            }
+        );
 
         for entry in &parsed.entries {
-            let target = parse_bundle_uri(&entry.uri, list_dir);
+            let target = parse_bundle_uri_relative_to_base(&entry.uri, base);
             let display_uri = match &target {
                 ParsedBundleUri::LocalPath(resolved) => {
                     if entry.uri.starts_with("file://") {
@@ -2746,6 +3863,7 @@ pub(crate) mod bundle_uri {
                         crate::utils::redact::redact_url_credentials(&entry.uri)
                     }
                 }
+                ParsedBundleUri::HttpUrl(url) => crate::utils::redact::redact_url_credentials(url),
                 _ => crate::utils::redact::redact_url_credentials(&entry.uri),
             };
 
@@ -2755,6 +3873,7 @@ pub(crate) mod bundle_uri {
                         .unwrap_or_else(|_| normalize_lexical_path(resolved));
                     seen_paths.insert(dedup_key)
                 }
+                ParsedBundleUri::HttpUrl(url) => seen_non_local.insert(url.clone()),
                 _ => seen_non_local.insert(entry.uri.clone()),
             };
 
@@ -2774,6 +3893,21 @@ pub(crate) mod bundle_uri {
         Ok(planned)
     }
 
+    #[cfg(test)]
+    fn plan_bundle_list_entries(
+        parsed: &ParsedBundleList,
+        list_dir: &Path,
+        list_is_file_url: bool,
+    ) -> Result<Vec<PlannedBundleEntry>, ()> {
+        plan_bundle_list_entries_with_base(
+            parsed,
+            &BundleListBase::LocalDir {
+                dir: list_dir.to_path_buf(),
+                is_file_url: list_is_file_url,
+            },
+        )
+    }
+
     // -----------------------------------------------------------------------
     // Bundle list execution engine (shared by production & unit tests)
     // -----------------------------------------------------------------------
@@ -2785,6 +3919,7 @@ pub(crate) mod bundle_uri {
 
     enum HeaderLoadOutcome {
         Bundle(LoadedBundleHeader),
+        NestedList(Vec<u8>),
         DownloadFailed { extra_warning: Option<String> },
         NotABundle,
         UnbundleFailed,
@@ -2803,48 +3938,175 @@ pub(crate) mod bundle_uri {
         BudgetExhausted,
     }
 
+    struct NestedListOutcome {
+        applied_by_name: BTreeMap<String, String>,
+        retained_objects: HashSet<ObjectHash>,
+        provided_oids: Vec<String>,
+        warnings: Vec<String>,
+        had_failure: bool,
+        budget_stopped: bool,
+        max_creation_token: Option<u64>,
+    }
+
     trait BundleListBackend {
+        fn prepare_entry<'a>(
+            &'a mut self,
+            _entry: &'a PlannedBundleEntry,
+        ) -> Pin<Box<dyn Future<Output = ()> + 'a>> {
+            Box::pin(async {})
+        }
         fn load_header(&mut self, entry: &PlannedBundleEntry) -> HeaderLoadOutcome;
         fn has_object(&mut self, oid: &str) -> bool;
         fn install_entry<'a>(
             &'a mut self,
             entry: &'a PlannedBundleEntry,
         ) -> Pin<Box<dyn Future<Output = EntryInstallOutcome> + 'a>>;
+        fn apply_nested_list<'a>(
+            &'a mut self,
+            _entry: &'a PlannedBundleEntry,
+            _list_bytes: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = NestedListOutcome> + 'a>> {
+            Box::pin(async move {
+                NestedListOutcome {
+                    applied_by_name: BTreeMap::new(),
+                    retained_objects: HashSet::new(),
+                    provided_oids: Vec::new(),
+                    warnings: Vec::new(),
+                    had_failure: true,
+                    budget_stopped: false,
+                    max_creation_token: None,
+                }
+            })
+        }
+    }
+
+    enum CachedHttpEntry {
+        File {
+            tmp: tempfile::NamedTempFile,
+            len: u64,
+            final_url: url::Url,
+            effective_policy: BundleHttpPolicy,
+        },
+        Refused(String),
+        BudgetExhausted,
+        Failed,
     }
 
     struct RealBundleListBackend {
         budget: ReadBudget,
         storage: Option<ClientStorage>,
+        http_cache: HashMap<String, CachedHttpEntry>,
+        depth: usize,
+        visited_lists: HashSet<String>,
+        http_policy: BundleHttpPolicy,
     }
 
     impl RealBundleListBackend {
-        fn new(budget: ReadBudget) -> Self {
+        fn new(
+            budget: ReadBudget,
+            depth: usize,
+            visited_lists: HashSet<String>,
+            http_policy: BundleHttpPolicy,
+        ) -> Self {
             Self {
                 budget,
                 storage: None,
+                http_cache: HashMap::new(),
+                depth,
+                visited_lists,
+                http_policy,
+            }
+        }
+
+        fn resolved_entry_file_path<'a>(
+            &'a self,
+            entry: &'a PlannedBundleEntry,
+        ) -> Result<(&'a Path, bool), HeaderLoadOutcome> {
+            match &entry.target {
+                ParsedBundleUri::LocalPath(p) => Ok((p.as_path(), false)),
+                ParsedBundleUri::HttpUrl(url) => match self.http_cache.get(url) {
+                    Some(CachedHttpEntry::File { tmp, .. }) => Ok((tmp.path(), true)),
+                    Some(CachedHttpEntry::Refused(reason)) => {
+                        Err(HeaderLoadOutcome::DownloadFailed {
+                            extra_warning: Some(reason.clone()),
+                        })
+                    }
+                    Some(CachedHttpEntry::BudgetExhausted) => {
+                        Err(HeaderLoadOutcome::BudgetExhausted)
+                    }
+                    Some(CachedHttpEntry::Failed) | None => {
+                        Err(HeaderLoadOutcome::DownloadFailed {
+                            extra_warning: None,
+                        })
+                    }
+                },
+                ParsedBundleUri::UnsupportedScheme(scheme) => {
+                    let message = if scheme == "file" {
+                        "bundle URI scheme 'file' is not allowed inside an HTTP/HTTPS bundle list"
+                            .to_string()
+                    } else {
+                        format!(
+                            "bundle URI scheme '{scheme}' is not supported; only local paths, file://, http://, and https:// URIs are read"
+                        )
+                    };
+                    Err(HeaderLoadOutcome::DownloadFailed {
+                        extra_warning: Some(message),
+                    })
+                }
+                ParsedBundleUri::Invalid => Err(HeaderLoadOutcome::DownloadFailed {
+                    extra_warning: None,
+                }),
             }
         }
     }
 
     impl BundleListBackend for RealBundleListBackend {
+        fn prepare_entry<'a>(
+            &'a mut self,
+            entry: &'a PlannedBundleEntry,
+        ) -> Pin<Box<dyn Future<Output = ()> + 'a>> {
+            Box::pin(async move {
+                let ParsedBundleUri::HttpUrl(ref url) = entry.target else {
+                    return;
+                };
+                if self.http_cache.contains_key(url) {
+                    return;
+                }
+                let cached =
+                    match download_http_entry_to_temp(url, &self.http_policy, &mut self.budget)
+                        .await
+                    {
+                        HttpTempDownload::File {
+                            tmp,
+                            len,
+                            final_url,
+                            effective_policy,
+                        } => CachedHttpEntry::File {
+                            tmp,
+                            len,
+                            final_url,
+                            effective_policy,
+                        },
+                        HttpTempDownload::Refused(reason) => CachedHttpEntry::Refused(reason),
+                        HttpTempDownload::BudgetExhausted => CachedHttpEntry::BudgetExhausted,
+                        HttpTempDownload::Failed => CachedHttpEntry::Failed,
+                    };
+                self.http_cache.insert(url.clone(), cached);
+            })
+        }
+
         fn load_header(&mut self, entry: &PlannedBundleEntry) -> HeaderLoadOutcome {
-            let path = match &entry.target {
-                ParsedBundleUri::LocalPath(p) => p,
-                ParsedBundleUri::UnsupportedScheme(scheme) => {
-                    return HeaderLoadOutcome::DownloadFailed {
-                        extra_warning: Some(format!(
-                            "bundle URI scheme '{scheme}' is not supported; only local paths and file:// URIs are read"
-                        )),
-                    };
-                }
-                ParsedBundleUri::Invalid => {
-                    return HeaderLoadOutcome::DownloadFailed {
-                        extra_warning: None,
-                    };
-                }
+            let (path, already_budgeted) = match self.resolved_entry_file_path(entry) {
+                Ok((p, budgeted)) => (p.to_path_buf(), budgeted),
+                Err(outcome) => return outcome,
             };
 
-            let header_bytes = match read_regular_bundle_header_bounded(path, &mut self.budget) {
+            let budget_opt = if already_budgeted {
+                None
+            } else {
+                Some(&mut self.budget)
+            };
+            let header_bytes = match read_regular_bundle_header_bounded(&path, budget_opt) {
                 BoundedReadResult::Ok(bytes) => bytes,
                 BoundedReadResult::BudgetExhausted => return HeaderLoadOutcome::BudgetExhausted,
                 BoundedReadResult::IoError => {
@@ -2855,6 +4117,19 @@ pub(crate) mod bundle_uri {
             };
 
             if !looks_like_bundle_prefix(&header_bytes) {
+                // Check whether this entry is a nested bundle list (`DEFER-CLN-05`).
+                if let Ok((file, size)) = open_regular_bundle_file(&path)
+                    && size <= MAX_BUNDLE_LIST_BYTES
+                {
+                    let mut full_list = Vec::with_capacity(size as usize);
+                    let mut limited = file.take(MAX_BUNDLE_LIST_BYTES + 1);
+                    if limited.read_to_end(&mut full_list).is_ok()
+                        && full_list.len() as u64 <= MAX_BUNDLE_LIST_BYTES
+                        && parse_bundle_list(&full_list).is_ok()
+                    {
+                        return HeaderLoadOutcome::NestedList(full_list);
+                    }
+                }
                 return HeaderLoadOutcome::NotABundle;
             }
 
@@ -2891,11 +4166,39 @@ pub(crate) mod bundle_uri {
             entry: &'a PlannedBundleEntry,
         ) -> Pin<Box<dyn Future<Output = EntryInstallOutcome> + 'a>> {
             Box::pin(async move {
-                let ParsedBundleUri::LocalPath(ref path) = entry.target else {
-                    return EntryInstallOutcome::DownloadFailed;
+                let (mut file, size) = match &entry.target {
+                    ParsedBundleUri::LocalPath(p) => {
+                        let Ok((file, size)) = open_regular_bundle_file(p) else {
+                            return EntryInstallOutcome::DownloadFailed;
+                        };
+                        if size > super::MAX_BUNDLE_BYTES {
+                            return EntryInstallOutcome::DownloadFailed;
+                        }
+                        if !self.budget.require_available(size) || !self.budget.charge(size) {
+                            return EntryInstallOutcome::BudgetExhausted;
+                        }
+                        (file, size)
+                    }
+                    ParsedBundleUri::HttpUrl(url) => match self.http_cache.get(url) {
+                        Some(CachedHttpEntry::File { tmp, len, .. }) => {
+                            let Ok(file) = tmp.reopen() else {
+                                return EntryInstallOutcome::DownloadFailed;
+                            };
+                            (file, *len)
+                        }
+                        Some(CachedHttpEntry::BudgetExhausted) => {
+                            return EntryInstallOutcome::BudgetExhausted;
+                        }
+                        Some(CachedHttpEntry::Refused(_))
+                        | Some(CachedHttpEntry::Failed)
+                        | None => {
+                            return EntryInstallOutcome::DownloadFailed;
+                        }
+                    },
+                    _ => return EntryInstallOutcome::DownloadFailed,
                 };
 
-                let bytes = match read_regular_bundle_full_bounded(path, &mut self.budget) {
+                let header_bytes = match read_bundle_header_bounded_from_file(&mut file, None) {
                     BoundedReadResult::Ok(bytes) => bytes,
                     BoundedReadResult::BudgetExhausted => {
                         return EntryInstallOutcome::BudgetExhausted;
@@ -2903,17 +4206,18 @@ pub(crate) mod bundle_uri {
                     BoundedReadResult::IoError => return EntryInstallOutcome::DownloadFailed,
                 };
 
-                if !looks_like_bundle_prefix(&bytes) {
+                if !looks_like_bundle_prefix(&header_bytes) {
                     return EntryInstallOutcome::UnbundleFailed;
                 }
 
-                let header = match super::parse_header(&bytes, 128) {
+                let header = match super::parse_header(&header_bytes, 128) {
                     Ok(h) => h,
                     Err(_) => return EntryInstallOutcome::UnbundleFailed,
                 };
 
-                let pack = &bytes[header.pack_offset..];
-                let outcome = match super::install_bundle_pack_verified(&header, pack, 128).await {
+                match super::install_bundle_pack_from_file_verified(&header, &mut file, size, 128)
+                    .await
+                {
                     Ok(BundleVerifiedInstall::Applied { objects, .. }) => {
                         let provided_oids = objects.iter().map(|h| h.to_string()).collect();
                         let heads = header
@@ -2929,10 +4233,161 @@ pub(crate) mod bundle_uri {
                     }
                     Ok(BundleVerifiedInstall::Incomplete) => EntryInstallOutcome::Incomplete,
                     Err(_) => EntryInstallOutcome::UnbundleFailed,
+                }
+            })
+        }
+
+        fn apply_nested_list<'a>(
+            &'a mut self,
+            entry: &'a PlannedBundleEntry,
+            list_bytes: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = NestedListOutcome> + 'a>> {
+            Box::pin(async move {
+                if self.depth >= MAX_NESTED_BUNDLE_LIST_DEPTH {
+                    return NestedListOutcome {
+                        applied_by_name: BTreeMap::new(),
+                        retained_objects: HashSet::new(),
+                        provided_oids: Vec::new(),
+                        warnings: vec![format!(
+                            "nested bundle list at '{}' exceeded maximum nesting depth ({MAX_NESTED_BUNDLE_LIST_DEPTH})",
+                            entry.display_uri
+                        )],
+                        had_failure: true,
+                        budget_stopped: false,
+                        max_creation_token: None,
+                    };
+                }
+
+                let (visit_key, nested_base, child_policy) = match &entry.target {
+                    ParsedBundleUri::LocalPath(p) => {
+                        let canon =
+                            fs::canonicalize(p).unwrap_or_else(|_| normalize_lexical_path(p));
+                        let key = format!("local:{}", canon.display());
+                        let dir = p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+                        let is_file_url = entry.display_uri.starts_with("file://");
+                        (
+                            key,
+                            BundleListBase::LocalDir { dir, is_file_url },
+                            BundleHttpPolicy::strict(),
+                        )
+                    }
+                    ParsedBundleUri::HttpUrl(url) => {
+                        let (resolved_url, policy) = match self.http_cache.get(url) {
+                            Some(CachedHttpEntry::File {
+                                final_url,
+                                effective_policy,
+                                ..
+                            }) => (final_url.clone(), effective_policy.clone()),
+                            _ => {
+                                let Ok(parsed_url) = url::Url::parse(url) else {
+                                    return NestedListOutcome {
+                                        applied_by_name: BTreeMap::new(),
+                                        retained_objects: HashSet::new(),
+                                        provided_oids: Vec::new(),
+                                        warnings: vec![format!(
+                                            "failed to parse nested bundle list URI '{}'",
+                                            entry.display_uri
+                                        )],
+                                        had_failure: true,
+                                        budget_stopped: false,
+                                        max_creation_token: None,
+                                    };
+                                };
+                                let narrowed = self.http_policy.narrow_for_url(&parsed_url);
+                                (parsed_url, narrowed)
+                            }
+                        };
+                        (
+                            format!("http:{resolved_url}"),
+                            BundleListBase::HttpBase(resolved_url),
+                            policy,
+                        )
+                    }
+                    _ => {
+                        return NestedListOutcome {
+                            applied_by_name: BTreeMap::new(),
+                            retained_objects: HashSet::new(),
+                            provided_oids: Vec::new(),
+                            warnings: Vec::new(),
+                            had_failure: true,
+                            budget_stopped: false,
+                            max_creation_token: None,
+                        };
+                    }
                 };
-                // Full bundle bytes are dropped immediately when `bytes` leaves scope.
-                drop(bytes);
-                outcome
+
+                if !self.visited_lists.insert(visit_key.clone()) {
+                    return NestedListOutcome {
+                        applied_by_name: BTreeMap::new(),
+                        retained_objects: HashSet::new(),
+                        provided_oids: Vec::new(),
+                        warnings: vec![format!(
+                            "nested bundle list cycle detected at '{}'",
+                            entry.display_uri
+                        )],
+                        had_failure: true,
+                        budget_stopped: false,
+                        max_creation_token: None,
+                    };
+                }
+
+                let Ok(parsed) = parse_bundle_list(&list_bytes) else {
+                    self.visited_lists.remove(&visit_key);
+                    return NestedListOutcome {
+                        applied_by_name: BTreeMap::new(),
+                        retained_objects: HashSet::new(),
+                        provided_oids: Vec::new(),
+                        warnings: vec![format!(
+                            "file at URI '{}' is not a bundle or bundle list",
+                            entry.display_uri
+                        )],
+                        had_failure: true,
+                        budget_stopped: false,
+                        max_creation_token: None,
+                    };
+                };
+                let Ok(planned) = plan_bundle_list_entries_with_base(&parsed, &nested_base) else {
+                    self.visited_lists.remove(&visit_key);
+                    return NestedListOutcome {
+                        applied_by_name: BTreeMap::new(),
+                        retained_objects: HashSet::new(),
+                        provided_oids: Vec::new(),
+                        warnings: vec![format!(
+                            "file at URI '{}' is not a bundle or bundle list",
+                            entry.display_uri
+                        )],
+                        had_failure: true,
+                        budget_stopped: false,
+                        max_creation_token: None,
+                    };
+                };
+
+                let mut child_backend = RealBundleListBackend::new(
+                    self.budget.clone(),
+                    self.depth + 1,
+                    self.visited_lists.clone(),
+                    child_policy,
+                );
+                let run = Box::pin(execute_bundle_list(
+                    parsed.mode,
+                    parsed.heuristic,
+                    &planned,
+                    &mut child_backend,
+                ))
+                .await;
+                self.budget = child_backend.budget;
+                self.visited_lists.remove(&visit_key);
+
+                let provided_oids = run.retained_objects.iter().map(|h| h.to_string()).collect();
+                NestedListOutcome {
+                    applied_by_name: run.applied_by_name,
+                    retained_objects: run.retained_objects,
+                    provided_oids,
+                    warnings: run.warnings,
+                    had_failure: run.had_failure,
+                    budget_stopped: self.budget.exhausted,
+                    max_creation_token: run.max_creation_token,
+                }
             })
         }
     }
@@ -2950,6 +4405,7 @@ pub(crate) mod bundle_uri {
         retained_objects: HashSet<ObjectHash>,
         warnings: Vec<String>,
         had_failure: bool,
+        max_creation_token: Option<u64>,
     }
 
     /// Incrementally tracks bundle prerequisite readiness so normal scheduling
@@ -3070,14 +4526,19 @@ pub(crate) mod bundle_uri {
         }
     }
 
-    fn record_header_outcome(
+    #[allow(clippy::too_many_arguments)]
+    async fn load_and_record_entry_header<B: BundleListBackend>(
         entry: &PlannedBundleEntry,
-        outcome: HeaderLoadOutcome,
+        backend: &mut B,
         tracker: &mut PrereqTracker,
+        applied_by_name: &mut BTreeMap<String, String>,
+        retained_objects: &mut HashSet<ObjectHash>,
         warnings: &mut Vec<String>,
         had_failure: &mut bool,
-    ) -> (EntryState, bool) {
-        match outcome {
+        max_creation_token: &mut Option<u64>,
+    ) -> (EntryState, Vec<String>, bool) {
+        backend.prepare_entry(entry).await;
+        match backend.load_header(entry) {
             HeaderLoadOutcome::Bundle(header) => {
                 if !tracker.account_header(header.prerequisites.len()) {
                     warnings.push(
@@ -3085,9 +4546,34 @@ pub(crate) mod bundle_uri {
                             .to_string(),
                     );
                     *had_failure = true;
-                    return (EntryState::Failed, true);
+                    return (EntryState::Failed, Vec::new(), true);
                 }
-                (EntryState::Pending(header), false)
+                (EntryState::Pending(header), Vec::new(), false)
+            }
+            HeaderLoadOutcome::NestedList(list_bytes) => {
+                let nested = backend.apply_nested_list(entry, list_bytes).await;
+                warnings.extend(nested.warnings);
+                if nested.had_failure {
+                    *had_failure = true;
+                }
+                if let Some(tok) = nested.max_creation_token {
+                    *max_creation_token = Some(max_creation_token.map_or(tok, |cur| cur.max(tok)));
+                }
+                if !nested.applied_by_name.is_empty() || !nested.retained_objects.is_empty() {
+                    if let Some(tok) = entry.creation_token {
+                        *max_creation_token =
+                            Some(max_creation_token.map_or(tok, |cur| cur.max(tok)));
+                    }
+                    applied_by_name.extend(nested.applied_by_name);
+                    retained_objects.extend(nested.retained_objects);
+                    (
+                        EntryState::Applied,
+                        nested.provided_oids,
+                        nested.budget_stopped,
+                    )
+                } else {
+                    (EntryState::Failed, Vec::new(), nested.budget_stopped)
+                }
             }
             HeaderLoadOutcome::DownloadFailed { extra_warning } => {
                 if let Some(extra) = extra_warning {
@@ -3098,7 +4584,7 @@ pub(crate) mod bundle_uri {
                     entry.display_uri
                 ));
                 *had_failure = true;
-                (EntryState::Failed, false)
+                (EntryState::Failed, Vec::new(), false)
             }
             HeaderLoadOutcome::NotABundle => {
                 warnings.push(format!(
@@ -3106,7 +4592,7 @@ pub(crate) mod bundle_uri {
                     entry.display_uri
                 ));
                 *had_failure = true;
-                (EntryState::Failed, false)
+                (EntryState::Failed, Vec::new(), false)
             }
             HeaderLoadOutcome::UnbundleFailed => {
                 warnings.push(format!(
@@ -3114,16 +4600,17 @@ pub(crate) mod bundle_uri {
                     entry.display_uri
                 ));
                 *had_failure = true;
-                (EntryState::Failed, false)
+                (EntryState::Failed, Vec::new(), false)
             }
             HeaderLoadOutcome::BudgetExhausted => {
                 warnings.push("bundle URI processing stopped: read budget exhausted".to_string());
                 *had_failure = true;
-                (EntryState::Failed, true)
+                (EntryState::Failed, Vec::new(), true)
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_install_outcome(
         entry: &PlannedBundleEntry,
         outcome: EntryInstallOutcome,
@@ -3131,6 +4618,7 @@ pub(crate) mod bundle_uri {
         retained_objects: &mut HashSet<ObjectHash>,
         warnings: &mut Vec<String>,
         had_failure: &mut bool,
+        max_creation_token: &mut Option<u64>,
     ) -> (EntryState, Vec<String>, bool) {
         match outcome {
             EntryInstallOutcome::Applied {
@@ -3138,6 +4626,9 @@ pub(crate) mod bundle_uri {
                 objects,
                 provided_oids,
             } => {
+                if let Some(tok) = entry.creation_token {
+                    *max_creation_token = Some(max_creation_token.map_or(tok, |cur| cur.max(tok)));
+                }
                 for (name, oid) in heads {
                     applied_by_name.insert(name, oid);
                 }
@@ -3203,6 +4694,7 @@ pub(crate) mod bundle_uri {
         let mut retained_objects = HashSet::new();
         let mut warnings = Vec::new();
         let mut had_failure = false;
+        let mut max_creation_token: Option<u64> = None;
 
         if entries.is_empty() {
             return BundleListRunOutcome {
@@ -3210,6 +4702,7 @@ pub(crate) mod bundle_uri {
                 retained_objects,
                 warnings,
                 had_failure,
+                max_creation_token,
             };
         }
 
@@ -3230,47 +4723,58 @@ pub(crate) mod bundle_uri {
 
             for pos in 0..order.len() {
                 let entry = &entries[order[pos]];
+                let mut nested_provided = Vec::new();
                 if matches!(states[pos], EntryState::Unread) {
-                    let hdr_outcome = backend.load_header(entry);
-                    let (next_state, stopped) = record_header_outcome(
+                    let (next_state, provided, stopped) = load_and_record_entry_header(
                         entry,
-                        hdr_outcome,
+                        backend,
                         &mut tracker,
+                        &mut applied_by_name,
+                        &mut retained_objects,
                         &mut warnings,
                         &mut had_failure,
-                    );
+                        &mut max_creation_token,
+                    )
+                    .await;
                     states[pos] = next_state;
+                    nested_provided = provided;
                     if stopped {
                         budget_stopped = true;
                         break;
                     }
                 }
 
-                let ready = match &states[pos] {
-                    EntryState::Pending(hdr) => tracker.advance(pos, hdr, backend, true),
-                    _ => false,
-                };
-                if !ready {
-                    continue;
-                }
+                let provided = if matches!(states[pos], EntryState::Applied) {
+                    nested_provided
+                } else {
+                    let ready = match &states[pos] {
+                        EntryState::Pending(hdr) => tracker.advance(pos, hdr, backend, true),
+                        _ => false,
+                    };
+                    if !ready {
+                        continue;
+                    }
 
-                let inst_outcome = backend.install_entry(entry).await;
-                let (next_state, provided, stopped) = record_install_outcome(
-                    entry,
-                    inst_outcome,
-                    &mut applied_by_name,
-                    &mut retained_objects,
-                    &mut warnings,
-                    &mut had_failure,
-                );
-                states[pos] = next_state;
-                if stopped {
-                    budget_stopped = true;
-                    break;
-                }
-                if !matches!(states[pos], EntryState::Applied) {
-                    continue;
-                }
+                    let inst_outcome = backend.install_entry(entry).await;
+                    let (next_state, provided, stopped) = record_install_outcome(
+                        entry,
+                        inst_outcome,
+                        &mut applied_by_name,
+                        &mut retained_objects,
+                        &mut warnings,
+                        &mut had_failure,
+                        &mut max_creation_token,
+                    );
+                    states[pos] = next_state;
+                    if stopped {
+                        budget_stopped = true;
+                        break;
+                    }
+                    if !matches!(states[pos], EntryState::Applied) {
+                        continue;
+                    }
+                    provided
+                };
                 if mode == BundleListMode::Any {
                     applied_any = true;
                     break;
@@ -3303,6 +4807,7 @@ pub(crate) mod bundle_uri {
                             &mut retained_objects,
                             &mut warnings,
                             &mut had_failure,
+                            &mut max_creation_token,
                         );
                         states[newer] = ns;
                         if stopped {
@@ -3369,6 +4874,7 @@ pub(crate) mod bundle_uri {
                             &mut retained_objects,
                             &mut warnings,
                             &mut had_failure,
+                            &mut max_creation_token,
                         );
                         states[slot] = ns;
                         if stopped {
@@ -3404,6 +4910,7 @@ pub(crate) mod bundle_uri {
                 retained_objects,
                 warnings,
                 had_failure,
+                max_creation_token,
             };
         }
 
@@ -3413,17 +4920,24 @@ pub(crate) mod bundle_uri {
                 let mut budget_stopped = false;
                 let mut applied_any = false;
                 for (idx, entry) in entries.iter().enumerate() {
-                    let hdr_outcome = backend.load_header(entry);
-                    let (state, stopped) = record_header_outcome(
+                    let (state, _nested_provided, stopped) = load_and_record_entry_header(
                         entry,
-                        hdr_outcome,
+                        backend,
                         &mut tracker,
+                        &mut applied_by_name,
+                        &mut retained_objects,
                         &mut warnings,
                         &mut had_failure,
-                    );
+                        &mut max_creation_token,
+                    )
+                    .await;
                     states[idx] = state;
                     if stopped {
                         budget_stopped = true;
+                        break;
+                    }
+                    if matches!(states[idx], EntryState::Applied) {
+                        applied_any = true;
                         break;
                     }
                     let ready = match &states[idx] {
@@ -3443,6 +4957,7 @@ pub(crate) mod bundle_uri {
                         &mut retained_objects,
                         &mut warnings,
                         &mut had_failure,
+                        &mut max_creation_token,
                     );
                     states[idx] = next_state;
                     if stopped {
@@ -3477,6 +4992,7 @@ pub(crate) mod bundle_uri {
                                 &mut retained_objects,
                                 &mut warnings,
                                 &mut had_failure,
+                                &mut max_creation_token,
                             );
                             states[idx] = next_state;
                             if stopped {
@@ -3502,14 +5018,20 @@ pub(crate) mod bundle_uri {
                 let mut states = Vec::with_capacity(entries.len());
                 let mut budget_stopped = false;
                 for entry in entries {
-                    let hdr_outcome = backend.load_header(entry);
-                    let (state, stopped) = record_header_outcome(
+                    let (state, nested_provided, stopped) = load_and_record_entry_header(
                         entry,
-                        hdr_outcome,
+                        backend,
                         &mut tracker,
+                        &mut applied_by_name,
+                        &mut retained_objects,
                         &mut warnings,
                         &mut had_failure,
-                    );
+                        &mut max_creation_token,
+                    )
+                    .await;
+                    if matches!(state, EntryState::Applied) && !nested_provided.is_empty() {
+                        let _ = tracker.record_provided(nested_provided);
+                    }
                     states.push(state);
                     if stopped {
                         budget_stopped = true;
@@ -3522,6 +5044,7 @@ pub(crate) mod bundle_uri {
                         retained_objects,
                         warnings,
                         had_failure,
+                        max_creation_token,
                     };
                 }
 
@@ -3550,6 +5073,7 @@ pub(crate) mod bundle_uri {
                             &mut retained_objects,
                             &mut warnings,
                             &mut had_failure,
+                            &mut max_creation_token,
                         );
                         states[idx] = next_state;
                         if stopped {
@@ -3582,23 +5106,76 @@ pub(crate) mod bundle_uri {
             retained_objects,
             warnings,
             had_failure,
+            max_creation_token,
         }
     }
 
-    /// Apply `--bundle-uri` (either a single bundle or a bundle list) into the
-    /// currently initialized repository (`cwd` = clone repo root; `base_dir` =
-    /// caller's original cwd for relative local paths). All failures degrade to
-    /// credential-redacted warnings (ADR-CLN-05 / ADR-CLN-06).
+    fn empty_bundle_uri_result(uri: String, warnings: Vec<String>) -> BundleUriApplyResult {
+        BundleUriApplyResult {
+            uri,
+            applied: Vec::new(),
+            warnings,
+            verification: BundleVerification::default(),
+            max_creation_token: None,
+            uses_creation_token_heuristic: false,
+        }
+    }
+
+    /// Apply `--bundle-uri` (either a single bundle or a bundle list over local
+    /// path, `file://`, `http://`, or `https://`) into the currently initialized
+    /// repository (`cwd` = clone repo root; `base_dir` = caller's original cwd
+    /// for relative local paths). All failures degrade to credential-redacted
+    /// warnings (ADR-CLN-05 / ADR-CLN-06, CFP-01).
     pub(crate) async fn apply_bundle_uri(raw_uri: &str, base_dir: &Path) -> BundleUriApplyResult {
         let display_uri = crate::utils::redact::redact_url_credentials(raw_uri);
         let mut warnings = Vec::new();
+        let mut budget = ReadBudget::new(MAX_BUNDLE_TOTAL_READ_BYTES);
+        let mut visited_lists: HashSet<String> = HashSet::new();
 
-        let list_is_file_url = raw_uri.starts_with("file://");
-        let path = match parse_bundle_uri(raw_uri, base_dir) {
-            ParsedBundleUri::LocalPath(path) => path,
+        let (initial, list_base, http_policy) = match parse_bundle_uri(raw_uri, base_dir) {
+            ParsedBundleUri::LocalPath(path) => {
+                let canon =
+                    fs::canonicalize(&path).unwrap_or_else(|_| normalize_lexical_path(&path));
+                visited_lists.insert(format!("local:{}", canon.display()));
+                let dir = path.parent().unwrap_or(base_dir).to_path_buf();
+                let is_file_url = raw_uri.starts_with("file://");
+                let read = read_initial_bundle_or_list(&path, &mut budget);
+                (
+                    read,
+                    BundleListBase::LocalDir { dir, is_file_url },
+                    BundleHttpPolicy::strict(),
+                )
+            }
+            ParsedBundleUri::HttpUrl(url) => {
+                visited_lists.insert(format!("http:{url}"));
+                let Ok(parsed_url) = url::Url::parse(&url) else {
+                    warnings.push(format!(
+                        "failed to download bundle from URI '{display_uri}'"
+                    ));
+                    warnings.push(format!(
+                        "failed to fetch objects from bundle URI '{display_uri}'"
+                    ));
+                    return empty_bundle_uri_result(display_uri, warnings);
+                };
+                let initial_policy = BundleHttpPolicy::for_initial_url(&parsed_url);
+                let (read, resolved) =
+                    download_http_initial_bundle_or_list(&url, &initial_policy, &mut budget).await;
+                let (effective_url, effective_policy) = match resolved {
+                    Some((final_url, final_policy)) => {
+                        visited_lists.insert(format!("http:{final_url}"));
+                        (final_url, final_policy)
+                    }
+                    None => (parsed_url, initial_policy),
+                };
+                (
+                    read,
+                    BundleListBase::HttpBase(effective_url),
+                    effective_policy,
+                )
+            }
             ParsedBundleUri::UnsupportedScheme(scheme) => {
                 warnings.push(format!(
-                    "bundle URI scheme '{scheme}' is not supported; only local paths and file:// URIs are read"
+                    "bundle URI scheme '{scheme}' is not supported; only local paths, file://, http://, and https:// URIs are read"
                 ));
                 warnings.push(format!(
                     "failed to download bundle from URI '{display_uri}'"
@@ -3606,12 +5183,7 @@ pub(crate) mod bundle_uri {
                 warnings.push(format!(
                     "failed to fetch objects from bundle URI '{display_uri}'"
                 ));
-                return BundleUriApplyResult {
-                    uri: display_uri,
-                    applied: Vec::new(),
-                    warnings,
-                    verification: BundleVerification::default(),
-                };
+                return empty_bundle_uri_result(display_uri, warnings);
             }
             ParsedBundleUri::Invalid => {
                 warnings.push(format!(
@@ -3620,17 +5192,21 @@ pub(crate) mod bundle_uri {
                 warnings.push(format!(
                     "failed to fetch objects from bundle URI '{display_uri}'"
                 ));
-                return BundleUriApplyResult {
-                    uri: display_uri,
-                    applied: Vec::new(),
-                    warnings,
-                    verification: BundleVerification::default(),
-                };
+                return empty_bundle_uri_result(display_uri, warnings);
             }
         };
 
-        let mut budget = ReadBudget::new(MAX_BUNDLE_TOTAL_READ_BYTES);
-        match read_initial_bundle_or_list(&path, &mut budget) {
+        match initial {
+            InitialUriRead::Refused(reason) => {
+                warnings.push(reason);
+                warnings.push(format!(
+                    "failed to download bundle from URI '{display_uri}'"
+                ));
+                warnings.push(format!(
+                    "failed to fetch objects from bundle URI '{display_uri}'"
+                ));
+                empty_bundle_uri_result(display_uri, warnings)
+            }
             InitialUriRead::IoError => {
                 warnings.push(format!(
                     "failed to download bundle from URI '{display_uri}'"
@@ -3638,12 +5214,7 @@ pub(crate) mod bundle_uri {
                 warnings.push(format!(
                     "failed to fetch objects from bundle URI '{display_uri}'"
                 ));
-                BundleUriApplyResult {
-                    uri: display_uri,
-                    applied: Vec::new(),
-                    warnings,
-                    verification: BundleVerification::default(),
-                }
+                empty_bundle_uri_result(display_uri, warnings)
             }
             InitialUriRead::OversizedList => {
                 warnings.push(format!(
@@ -3652,47 +5223,50 @@ pub(crate) mod bundle_uri {
                 warnings.push(format!(
                     "failed to fetch objects from bundle URI '{display_uri}'"
                 ));
-                BundleUriApplyResult {
-                    uri: display_uri,
-                    applied: Vec::new(),
-                    warnings,
-                    verification: BundleVerification::default(),
-                }
+                empty_bundle_uri_result(display_uri, warnings)
             }
-            InitialUriRead::Bundle(bytes) => {
-                let header = match super::parse_header(&bytes, 128) {
+            InitialUriRead::BundleFile(mut handle) => {
+                let header_bytes =
+                    match read_bundle_header_bounded_from_file(handle.as_file_mut(), None) {
+                        BoundedReadResult::Ok(bytes) => bytes,
+                        BoundedReadResult::BudgetExhausted | BoundedReadResult::IoError => {
+                            warnings.push(format!(
+                                "failed to fetch objects from bundle URI '{display_uri}'"
+                            ));
+                            return empty_bundle_uri_result(display_uri, warnings);
+                        }
+                    };
+                let header = match super::parse_header(&header_bytes, 128) {
                     Ok(header) => header,
                     Err(_) => {
                         warnings.push(format!(
                             "failed to fetch objects from bundle URI '{display_uri}'"
                         ));
-                        return BundleUriApplyResult {
-                            uri: display_uri,
-                            applied: Vec::new(),
-                            warnings,
-                            verification: BundleVerification::default(),
-                        };
+                        return empty_bundle_uri_result(display_uri, warnings);
                     }
                 };
 
                 // Missing prerequisites are silently skipped (probe #25, ADR-CLN-05).
                 if super::verify_prerequisites(&header, 128).is_err() {
-                    return BundleUriApplyResult {
-                        uri: display_uri,
-                        applied: Vec::new(),
-                        warnings,
-                        verification: BundleVerification::default(),
-                    };
+                    return empty_bundle_uri_result(display_uri, warnings);
                 }
 
-                let pack = &bytes[header.pack_offset..];
-                match super::install_bundle_pack_verified(&header, pack, 128).await {
+                let file_len = handle.len();
+                match super::install_bundle_pack_from_file_verified(
+                    &header,
+                    handle.as_file_mut(),
+                    file_len,
+                    128,
+                )
+                .await
+                {
                     Ok(BundleVerifiedInstall::Applied { objects, .. }) => {
                         let mut by_name = BTreeMap::new();
                         for (oid, name) in &header.heads {
                             by_name.insert(name.clone(), oid.clone());
                         }
                         let applied: Vec<(String, String)> = by_name.into_iter().collect();
+                        warnings.extend(persist_bundle_refs(&applied).await);
                         BundleUriApplyResult {
                             uri: display_uri,
                             verification: BundleVerification {
@@ -3701,6 +5275,8 @@ pub(crate) mod bundle_uri {
                             },
                             applied,
                             warnings,
+                            max_creation_token: None,
+                            uses_creation_token_heuristic: false,
                         }
                     }
                     Ok(BundleVerifiedInstall::Incomplete) => {
@@ -3710,23 +5286,13 @@ pub(crate) mod bundle_uri {
                         warnings.push(format!(
                             "failed to fetch objects from bundle URI '{display_uri}'"
                         ));
-                        BundleUriApplyResult {
-                            uri: display_uri,
-                            applied: Vec::new(),
-                            warnings,
-                            verification: BundleVerification::default(),
-                        }
+                        empty_bundle_uri_result(display_uri, warnings)
                     }
                     Err(_) => {
                         warnings.push(format!(
                             "failed to fetch objects from bundle URI '{display_uri}'"
                         ));
-                        BundleUriApplyResult {
-                            uri: display_uri,
-                            applied: Vec::new(),
-                            warnings,
-                            verification: BundleVerification::default(),
-                        }
+                        empty_bundle_uri_result(display_uri, warnings)
                     }
                 }
             }
@@ -3740,18 +5306,12 @@ pub(crate) mod bundle_uri {
                         warnings.push(format!(
                             "failed to fetch objects from bundle URI '{display_uri}'"
                         ));
-                        return BundleUriApplyResult {
-                            uri: display_uri,
-                            applied: Vec::new(),
-                            warnings,
-                            verification: BundleVerification::default(),
-                        };
+                        return empty_bundle_uri_result(display_uri, warnings);
                     }
                 };
                 drop(bytes);
 
-                let list_dir = path.parent().unwrap_or(base_dir);
-                let planned = match plan_bundle_list_entries(&parsed, list_dir, list_is_file_url) {
+                let planned = match plan_bundle_list_entries_with_base(&parsed, &list_base) {
                     Ok(planned) => planned,
                     Err(()) => {
                         warnings.push(format!(
@@ -3760,21 +5320,19 @@ pub(crate) mod bundle_uri {
                         warnings.push(format!(
                             "failed to fetch objects from bundle URI '{display_uri}'"
                         ));
-                        return BundleUriApplyResult {
-                            uri: display_uri,
-                            applied: Vec::new(),
-                            warnings,
-                            verification: BundleVerification::default(),
-                        };
+                        return empty_bundle_uri_result(display_uri, warnings);
                     }
                 };
 
-                let mut backend = RealBundleListBackend::new(budget);
+                let mut backend = RealBundleListBackend::new(budget, 0, visited_lists, http_policy);
                 let run =
                     execute_bundle_list(parsed.mode, parsed.heuristic, &planned, &mut backend)
                         .await;
                 warnings.extend(run.warnings);
                 let applied: Vec<(String, String)> = run.applied_by_name.into_iter().collect();
+                if !applied.is_empty() {
+                    warnings.extend(persist_bundle_refs(&applied).await);
+                }
                 if applied.is_empty() && run.had_failure {
                     warnings.push(format!(
                         "failed to fetch objects from bundle URI '{display_uri}'"
@@ -3788,8 +5346,70 @@ pub(crate) mod bundle_uri {
                     },
                     applied,
                     warnings,
+                    max_creation_token: run.max_creation_token,
+                    uses_creation_token_heuristic: parsed.heuristic
+                        == BundleListHeuristic::CreationToken,
                 }
             }
+        }
+    }
+
+    /// Apply a protocol v2 server-advertised `bundle-uri` key/value list
+    /// (`DEFER-CLN-06`, `CFP-01` AC3), resolving relative URIs against
+    /// `base_remote_url` and enforcing HTTP(S)-only scheme isolation and SSRF
+    /// IP/redirect checks.
+    pub(crate) async fn apply_server_bundle_list(
+        pairs: &[(String, String)],
+        base_remote_url: &str,
+    ) -> BundleUriApplyResult {
+        let display_uri = crate::utils::redact::redact_url_credentials(base_remote_url);
+        let mut warnings = Vec::new();
+        let Ok(base_url) = url::Url::parse(base_remote_url) else {
+            warnings.push(format!(
+                "invalid remote base URL '{display_uri}' for server bundle-uri list"
+            ));
+            return empty_bundle_uri_result(display_uri, warnings);
+        };
+        let rendered =
+            crate::internal::protocol::v2::bundle_uri::render_as_bundle_list_config(pairs);
+        let parsed = match parse_bundle_list(rendered.as_bytes()) {
+            Ok(parsed) => parsed,
+            Err(()) => {
+                warnings.push(format!(
+                    "server bundle-uri list from '{display_uri}' is invalid"
+                ));
+                return empty_bundle_uri_result(display_uri, warnings);
+            }
+        };
+        let http_policy = BundleHttpPolicy::for_initial_url(&base_url);
+        let base = BundleListBase::HttpBase(base_url);
+        let planned = match plan_bundle_list_entries_with_base(&parsed, &base) {
+            Ok(planned) => planned,
+            Err(()) => {
+                warnings.push(format!(
+                    "server bundle-uri list from '{display_uri}' could not be planned"
+                ));
+                return empty_bundle_uri_result(display_uri, warnings);
+            }
+        };
+        let budget = ReadBudget::new(MAX_BUNDLE_TOTAL_READ_BYTES);
+        let mut backend = RealBundleListBackend::new(budget, 0, HashSet::new(), http_policy);
+        let run = execute_bundle_list(parsed.mode, parsed.heuristic, &planned, &mut backend).await;
+        warnings.extend(run.warnings);
+        let applied: Vec<(String, String)> = run.applied_by_name.into_iter().collect();
+        if !applied.is_empty() {
+            warnings.extend(persist_bundle_refs(&applied).await);
+        }
+        BundleUriApplyResult {
+            uri: display_uri,
+            verification: BundleVerification {
+                heads: applied.clone(),
+                objects: run.retained_objects,
+            },
+            applied,
+            warnings,
+            max_creation_token: run.max_creation_token,
+            uses_creation_token_heuristic: parsed.heuristic == BundleListHeuristic::CreationToken,
         }
     }
 
@@ -4648,6 +6268,258 @@ pub(crate) mod bundle_uri {
                 backend_perm.object_lookups, 4,
                 "expected initial lookup + single bounded re-probe for each of the 2 distinct blocking OIDs"
             );
+        }
+
+        #[test]
+        fn bundle_http_ip_safety_blocks_private_metadata_loopback_and_mapped_v6() {
+            use std::net::IpAddr;
+
+            let always_blocked = [
+                "0.0.0.0",
+                "0.1.2.3",
+                "10.0.0.1",
+                "172.16.0.1",
+                "192.168.1.1",
+                "100.64.0.1",
+                "169.254.169.254",
+                "192.0.0.1",
+                "192.0.2.1",
+                "198.18.0.1",
+                "224.0.0.1",
+                "240.0.0.1",
+                "255.255.255.255",
+                "::",
+                "::ffff:127.0.0.1",
+                "::ffff:169.254.169.254",
+                "::ffff:10.0.0.1",
+                "fc00::1",
+                "fd12:3456::1",
+                "fe80::1",
+                "fec0::1",
+                "ff02::1",
+                "100::1",
+                "64:ff9b::127.0.0.1",
+                "2001:db8::1",
+                "2002:7f00:0001::1",
+                "2002:a9fe:a9fe::1",
+            ];
+            for raw in always_blocked {
+                let ip: IpAddr = raw.parse().expect("valid ip literal");
+                assert!(
+                    is_blocked_ip(ip, false),
+                    "IP {raw} must be blocked under strict policy"
+                );
+                assert!(
+                    is_blocked_ip(ip, true),
+                    "IP {raw} must stay blocked even when loopback is permitted"
+                );
+            }
+
+            // Loopback is blocked by default and allowed ONLY when explicitly permitted.
+            for raw in ["127.0.0.1", "127.0.0.2", "::1"] {
+                let ip: IpAddr = raw.parse().expect("valid loopback ip");
+                assert!(
+                    is_blocked_ip(ip, false),
+                    "loopback {raw} must be blocked by default"
+                );
+                assert!(
+                    !is_blocked_ip(ip, true),
+                    "loopback {raw} allowed only when allow_loopback=true"
+                );
+            }
+
+            // Public routable IPs are allowed.
+            for raw in ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] {
+                let ip: IpAddr = raw.parse().expect("valid public ip");
+                assert!(!is_blocked_ip(ip, false), "public IP {raw} must be allowed");
+            }
+        }
+
+        #[test]
+        fn bundle_http_policy_scopes_loopback_to_exact_origin_and_drops_on_pivot() {
+            let public_policy = BundleHttpPolicy::for_initial_url(
+                &url::Url::parse("https://example.com/bundles.cfg").expect("url"),
+            );
+            assert!(!public_policy.allows_loopback_for(
+                &url::Url::parse("http://127.0.0.1:8080/b.bundle").expect("url")
+            ));
+
+            let loop_origin = url::Url::parse("http://127.0.0.1:8080/outer.cfg").expect("url");
+            let loop_policy = BundleHttpPolicy::for_initial_url(&loop_origin);
+            assert!(loop_policy.allows_loopback_for(
+                &url::Url::parse("http://127.0.0.1:8080/inner.cfg").expect("url")
+            ));
+            // Different port, different loopback IP, localhost alias, or IPv4-mapped IPv6 are refused.
+            for other in [
+                "http://127.0.0.1:8081/secret",
+                "http://127.0.0.2:8080/secret",
+                "http://[::1]:8080/secret",
+                "http://localhost:8080/secret",
+                "http://[::ffff:127.0.0.1]:8080/secret",
+            ] {
+                assert!(
+                    !loop_policy.allows_loopback_for(&url::Url::parse(other).expect("url")),
+                    "loopback policy for 127.0.0.1:8080 must NOT permit {other}"
+                );
+            }
+
+            // Leaving the loopback origin permanently drops loopback permission.
+            let narrowed = loop_policy
+                .narrow_for_url(&url::Url::parse("https://example.com/list.cfg").expect("url"));
+            assert!(!narrowed.allows_loopback_for(&loop_origin));
+        }
+
+        #[tokio::test]
+        async fn bundle_http_blocks_direct_ssrf_and_redirects_and_streams_bundle_to_temp() {
+            use std::{
+                io::{Read as _, Write as _},
+                net::TcpListener,
+                sync::{
+                    Arc,
+                    atomic::{AtomicBool, AtomicUsize, Ordering},
+                },
+            };
+
+            let secret_listener = TcpListener::bind("127.0.0.1:0").expect("bind secret server");
+            let secret_port = secret_listener.local_addr().expect("secret addr").port();
+            let secret_hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let secret_hits_srv = secret_hits.clone();
+            let stop_secret = stop.clone();
+            secret_listener.set_nonblocking(true).expect("nonblocking");
+            let secret_thread = std::thread::spawn(move || {
+                while !stop_secret.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = secret_listener.accept() else {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    };
+                    secret_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET",
+                    );
+                }
+            });
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+            let port = listener.local_addr().expect("addr").port();
+            let base = format!("http://127.0.0.1:{port}");
+            let stop_srv = stop.clone();
+            listener.set_nonblocking(true).expect("nonblocking");
+            let synthetic_bundle = b"# v2 git bundle\n0123456789abcdef0123456789abcdef01234567 refs/heads/main\n\nPACKpayload".to_vec();
+            let bundle_for_srv = synthetic_bundle.clone();
+
+            let server_thread = std::thread::spawn(move || {
+                while !stop_srv.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf) else {
+                        continue;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/redir-meta" => "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/redir-private" => "HTTP/1.1 302 Found\r\nLocation: http://10.0.0.1/internal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/redir-other-port" => format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{secret_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                        "/redir-mapped-v6" => format!("HTTP/1.1 302 Found\r\nLocation: http://[::ffff:127.0.0.1]:{port}/bundle\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                        "/redir-file" => "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/redir-ok" => format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/bundle\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                        "/bundle" => {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bundle_for_srv.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&bundle_for_srv);
+                            let _ = stream.flush();
+                            continue;
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+
+            // 1. Strict policy blocks direct loopback, private, metadata, and IPv4-mapped IPv6.
+            let strict = BundleHttpPolicy::strict();
+            for blocked_url in [
+                format!("{base}/bundle"),
+                format!("http://localhost:{port}/bundle"),
+                "http://169.254.169.254/latest/meta-data/".to_string(),
+                "http://10.0.0.1/secret".to_string(),
+                "http://172.16.0.1/secret".to_string(),
+                "http://192.168.1.1/secret".to_string(),
+                format!("http://[::ffff:127.0.0.1]:{port}/bundle"),
+                "http://[fe80::1]/secret".to_string(),
+                "http://[fc00::1]/secret".to_string(),
+            ] {
+                let mut budget = ReadBudget::new(MAX_BUNDLE_TOTAL_READ_BYTES);
+                let (res, _) =
+                    download_http_initial_bundle_or_list(&blocked_url, &strict, &mut budget).await;
+                assert!(
+                    matches!(res, InitialUriRead::Refused(_)),
+                    "strict policy must refuse SSRF URL {blocked_url}"
+                );
+            }
+
+            // 2. Even with an explicit loopback origin policy, redirects to metadata,
+            //    private IPs, another loopback port, IPv4-mapped IPv6, or file:// are refused.
+            let origin_policy =
+                BundleHttpPolicy::for_initial_url(&url::Url::parse(&base).expect("base url"));
+            for path in [
+                "/redir-meta",
+                "/redir-private",
+                "/redir-other-port",
+                "/redir-mapped-v6",
+                "/redir-file",
+            ] {
+                let mut budget = ReadBudget::new(MAX_BUNDLE_TOTAL_READ_BYTES);
+                let url = format!("{base}{path}");
+                let (res, _) =
+                    download_http_initial_bundle_or_list(&url, &origin_policy, &mut budget).await;
+                assert!(
+                    matches!(res, InitialUriRead::Refused(_)),
+                    "redirect {path} must be refused by SSRF policy"
+                );
+            }
+            assert_eq!(
+                secret_hits.load(Ordering::SeqCst),
+                0,
+                "blocked redirect to another loopback port must never connect to the target port"
+            );
+
+            // 3. Same-origin redirect to a bundle streams directly into a disk temp file.
+            let mut budget = ReadBudget::new(MAX_BUNDLE_TOTAL_READ_BYTES);
+            let (ok_res, resolved) = download_http_initial_bundle_or_list(
+                &format!("{base}/redir-ok"),
+                &origin_policy,
+                &mut budget,
+            )
+            .await;
+            let (final_url, _) = resolved.expect("resolved redirect metadata");
+            assert_eq!(final_url.path(), "/bundle");
+            match ok_res {
+                InitialUriRead::BundleFile(BundleFileHandle::Temp { tmp, len }) => {
+                    assert_eq!(len, synthetic_bundle.len() as u64);
+                    let on_disk = fs::read(tmp.path()).expect("read streamed temp bundle");
+                    assert_eq!(on_disk, synthetic_bundle);
+                }
+                _ => panic!("expected HTTP bundle to stream into BundleFileHandle::Temp on disk"),
+            }
+
+            stop.store(true, Ordering::Relaxed);
+            let _ = server_thread.join();
+            let _ = secret_thread.join();
         }
     }
 }

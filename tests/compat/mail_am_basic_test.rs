@@ -1976,20 +1976,21 @@ fn abort_refuses_to_discard_descendant_commits() {
     let manual = fixture.rev_parse("HEAD");
 
     let abort = fixture.run(&fixture.repo, &["am", "--abort"]);
-    assert!(!abort.status.success(), "descendant tip is protected");
+    assert_success(&["am", "--abort"], &abort);
     let stderr = String::from_utf8_lossy(&abort.stderr);
     assert!(
-        stderr.contains("refusing to discard"),
-        "actionable refusal: {stderr}"
+        stderr.contains("Not rewinding to ORIG_HEAD"),
+        "expected HEAD-moved warning: {stderr}"
     );
     assert_eq!(
         fixture.rev_parse("HEAD"),
         manual,
         "the manual resolution commit survives"
     );
-    // Clean up per the hint: move back to the paused tip, then abort.
-    fixture.success(&fixture.repo, &["reset", "--hard", "HEAD~1"]);
-    fixture.success(&fixture.repo, &["am", "--abort"]);
+    assert_failure(
+        &fixture.run(&fixture.repo, &["am", "--continue"]),
+        "no am operation is in progress",
+    );
 }
 
 /// Review #14/#15/#16: multipart edge shapes — boundary transport
@@ -2550,16 +2551,17 @@ fn fix_fp_am_detached_head_drift_and_abort_protects_new_commit() {
         "skip must refuse moved detached HEAD"
     );
 
-    // Abort must refuse to discard the descendant commit made after am paused.
+    // DFP-01 AC7 / t4151#10: abort clears session with exit 0 while keeping new commit.
     let abort = fixture.run(&fixture.repo, &["am", "--abort"]);
+    assert_success(&["am", "--abort"], &abort);
     assert!(
-        !abort.status.success(),
-        "abort must refuse to discard descendant commit on detached HEAD"
+        String::from_utf8_lossy(&abort.stderr).contains("Not rewinding to ORIG_HEAD"),
+        "expected HEAD-moved warning"
     );
     assert_eq!(
         fixture.rev_parse("HEAD"),
         manual_tip,
-        "refused abort must leave the new commit intact"
+        "abort must leave the new commit intact"
     );
     assert!(fixture.repo.join("manual.txt").exists());
 }
@@ -3867,9 +3869,11 @@ fn am14_detached_abort_preserves_new_commit() {
     );
     let extra = fixture.commit_file("extra.txt", "keep me\n", "post-pause commit");
 
-    assert_failure(
-        &fixture.run(&fixture.repo, &["am", "--abort"]),
-        "refusing to discard",
+    let abort = fixture.run(&fixture.repo, &["am", "--abort"]);
+    assert_success(&["am", "--abort"], &abort);
+    assert!(
+        String::from_utf8_lossy(&abort.stderr).contains("Not rewinding to ORIG_HEAD"),
+        "expected HEAD-moved warning"
     );
     assert_eq!(fixture.rev_parse("HEAD"), extra);
     assert_eq!(

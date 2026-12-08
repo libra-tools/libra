@@ -392,9 +392,9 @@ pub struct FormatPatchArgs {
     #[arg(long = "no-relative", overrides_with = "relative")]
     pub no_relative: bool,
 
-    /// Git's revision-set `--all` selector is not implemented here; accepted
-    /// so the refusal names the missing feature.
-    #[arg(long = "all", hide = true)]
+    /// Export commits reachable from all repository refs (branches, remotes,
+    /// tags, and HEAD).
+    #[arg(long = "all")]
     pub all_refs: bool,
 
     /// Do not show the diffstat summary before the diff (Git's `-p` is the
@@ -791,6 +791,7 @@ pub(crate) fn validate_cli_args(args: &FormatPatchArgs) -> CliResult<()> {
     if args.stdout && args.output.is_some() {
         return Err(
             CliError::fatal("options '--stdout' and '--output' cannot be used together")
+                .with_exit_code(128)
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         );
     }
@@ -799,6 +800,7 @@ pub(crate) fn validate_cli_args(args: &FormatPatchArgs) -> CliResult<()> {
         return Err(CliError::fatal(
             "options '--output' and '--output-directory' cannot be used together",
         )
+        .with_exit_code(128)
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
@@ -806,6 +808,7 @@ pub(crate) fn validate_cli_args(args: &FormatPatchArgs) -> CliResult<()> {
         return Err(CliError::fatal(
             "options '--stdout' and '--output-directory' cannot be used together",
         )
+        .with_exit_code(128)
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
@@ -822,9 +825,9 @@ pub(crate) fn validate_cli_args(args: &FormatPatchArgs) -> CliResult<()> {
             None
         };
         if let Some(message) = conflict {
-            return Err(
-                CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidArguments)
-            );
+            return Err(CliError::fatal(message)
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
     }
 
@@ -946,12 +949,14 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
         if args.interdiff.is_some() {
             return Err(
                 CliError::fatal("--interdiff requires --cover-letter or single patch")
+                    .with_exit_code(128)
                     .with_stable_code(StableErrorCode::CliInvalidArguments),
             );
         }
         if args.range_diff.is_some() {
             return Err(
                 CliError::fatal("--range-diff requires --cover-letter or single patch")
+                    .with_exit_code(128)
                     .with_stable_code(StableErrorCode::CliInvalidArguments),
             );
         }
@@ -971,13 +976,6 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
             commit_list_cli || (args.interdiff.is_some() && commits.len() > 1)
         }
     };
-    if args.all_refs {
-        return Err(CliError::failure(
-            "format-patch --all is not supported: Libra's revision grammar does not expose the all-refs selector",
-        )
-        .with_stable_code(StableErrorCode::Unsupported)
-        .with_hint("name the branches explicitly, for example `libra format-patch main..topic`"));
-    }
 
     // An empty series is not an error: Git exits 0 and prints nothing (only an
     // unresolvable revision or a repository with no commits is fatal), so
@@ -1200,19 +1198,137 @@ struct RenderedPatch {
 // Revision range resolution
 // ---------------------------------------------------------------------------
 
+/// Collect all commit OIDs reachable from repository refs (local branches,
+/// remote-tracking branches, tags peeling to commits, other generic refs
+/// peeling to commits, and `HEAD`) via storage-agnostic ref APIs (SQLite +
+/// Redb).
+async fn collect_all_ref_commit_tips() -> Result<Vec<ObjectHash>, CliError> {
+    use git_internal::internal::object::types::ObjectType;
+
+    use crate::internal::{
+        branch::Branch,
+        head::Head,
+        tag::{self, TagObject},
+    };
+
+    let mut named_refs: Vec<(String, ObjectHash)> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+
+    let branches = Branch::list_branches_result(None).await.map_err(|error| {
+        CliError::fatal(format!("failed to list branches for --all: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    for branch in branches {
+        let full = if branch.name.starts_with("refs/") {
+            branch.name
+        } else {
+            format!("refs/heads/{}", branch.name)
+        };
+        if seen_names.insert(full.clone()) {
+            named_refs.push((full, branch.commit));
+        }
+    }
+
+    let remote_branches = Branch::list_all_remote_branches_result()
+        .await
+        .map_err(|error| {
+            CliError::fatal(format!("failed to list remote branches for --all: {error}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    for branch in remote_branches {
+        if let Some(remote) = branch.remote {
+            let short = branch
+                .name
+                .strip_prefix(&format!("refs/remotes/{remote}/"))
+                .unwrap_or(&branch.name);
+            let full = format!("refs/remotes/{remote}/{short}");
+            if seen_names.insert(full.clone()) {
+                named_refs.push((full, branch.commit));
+            }
+        }
+    }
+
+    let generic_refs = Branch::list_generic_refs_result().await.map_err(|error| {
+        CliError::fatal(format!("failed to list generic refs for --all: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    for (full, oid) in generic_refs {
+        if full.starts_with("refs/heads/")
+            || full.starts_with("refs/remotes/")
+            || full.starts_with("refs/tags/")
+            || full.starts_with("refs/replace/")
+        {
+            continue;
+        }
+        if let Ok((commit_id, ObjectType::Commit)) = util::peel_to_non_tag_typed(oid, &full)
+            && seen_names.insert(full.clone())
+        {
+            named_refs.push((full, commit_id));
+        }
+    }
+
+    let tags = tag::list().await.map_err(|error| {
+        CliError::fatal(format!("failed to list tags for --all: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    for t in tags {
+        let full = format!("refs/tags/{}", t.name);
+        let commit_id = match t.object {
+            TagObject::Commit(commit) => Some(commit.id),
+            TagObject::Tag(tag_obj) => {
+                match util::peel_to_non_tag_typed(tag_obj.object_hash, &full) {
+                    Ok((id, ObjectType::Commit)) => Some(id),
+                    _ => None,
+                }
+            }
+            TagObject::Tree(_) | TagObject::Blob(_) => None,
+        };
+        if let Some(commit_id) = commit_id
+            && seen_names.insert(full.clone())
+        {
+            named_refs.push((full, commit_id));
+        }
+    }
+
+    named_refs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut tips: Vec<ObjectHash> = Vec::with_capacity(named_refs.len() + 1);
+    let mut seen_oids: HashSet<ObjectHash> = HashSet::new();
+    for (_, oid) in named_refs {
+        if seen_oids.insert(oid) {
+            tips.push(oid);
+        }
+    }
+
+    if let Some(head_commit) = Head::current_commit_result().await.map_err(|error| {
+        CliError::fatal(format!("failed to resolve HEAD for --all: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? && seen_oids.insert(head_commit)
+    {
+        tips.push(head_commit);
+    }
+
+    Ok(tips)
+}
+
 /// Resolve `A..B` or a single revision into the ordered list of non-merge
 /// commits to export (oldest first).  The excluded side (`A`) is reachable
 /// from the included side (`B`); commits equal to or reachable from `A` are
 /// stripped.
 async fn resolve_range_commits(args: &FormatPatchArgs) -> Result<Vec<Commit>, CliError> {
-    let mut specs: Vec<String> = if args.revisions.is_empty() {
+    let mut specs: Vec<String> = if args.revisions.is_empty() && !args.all_refs {
         vec!["HEAD".to_string()]
     } else {
         args.revisions.clone()
     };
     let mut includes: Vec<String> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
-    let mut range_mode = false;
+    let mut range_mode = args.all_refs;
     for spec in specs.drain(..) {
         if let Some(rest) = spec.strip_prefix('^') {
             excludes.push(if rest.is_empty() {
@@ -1235,6 +1351,11 @@ async fn resolve_range_commits(args: &FormatPatchArgs) -> Result<Vec<Commit>, Cl
             range_mode = true;
         } else {
             includes.push(spec);
+        }
+    }
+    if args.all_refs {
+        for oid in collect_all_ref_commit_tips().await? {
+            includes.push(oid.to_string());
         }
     }
 
@@ -2053,6 +2174,9 @@ async fn auto_base_commit(
         };
         tips.push(resolve_single_rev(positive).await?);
     }
+    if args.all_refs {
+        tips.extend(collect_all_ref_commit_tips().await?);
+    }
     if tips.is_empty() {
         tips.push(resolve_single_rev("HEAD").await?);
     }
@@ -2132,6 +2256,12 @@ async fn build_base_block(
     } else {
         resolve_single_rev(base_spec).await?
     };
+
+    if commits.iter().any(|c| c.id == base) {
+        return Err(CliError::fatal("base commit shouldn't be in revision list")
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+    }
 
     // The series applies on top of the first patch's parent.
     let Some(series_parent) = commits[0].parent_commit_ids.first().copied() else {
@@ -3490,8 +3620,9 @@ async fn diff_engine_patch_parts(
     } else {
         format!("{stat_trimmed}\n{}", summary_lines.join("\n"))
     };
-    let patch =
-        log::generate_diff_with_options(commit, vec![], &commit_diff_options(args)?).await?;
+    let patch = crate::command::diff::canonicalize_hunk_headers(
+        &log::generate_diff_with_options(commit, vec![], &commit_diff_options(args)?).await?,
+    );
     Ok((stat, String::new(), patch))
 }
 

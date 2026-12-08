@@ -109,3 +109,7 @@ Zip 归档在 `-o` 模式下直接写入可 seek 的临时文件后原子重命�
 | 无法创建/写入输出文件、输出目标为符号链接或 ZIP 条目路径非 UTF-8 | `LBR-IO-002` |
 
 失败输出使用 Libra 标准结构化 CLI 错误报告。
+
+## Wave AG 补充说明（`GIC-09`）
+
+- 支持全局 `--attr-source=<tree-ish>` / `GIT_ATTR_SOURCE`（含有界 tag 解包）以及裸仓 `<storage>/info/attributes` 的 pinned no-follow 属性加载（覆盖 `export-ignore`、`export-subst` 与 `:(attr:...)` pathspec），正式收口 `DEFER-AR-15`（`TC-0146`、`TC-1065`；`GIC-09` / `#801`）。

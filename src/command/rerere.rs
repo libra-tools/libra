@@ -38,7 +38,10 @@ use git_internal::internal::index::Index;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    internal::{config::ConfigKv, worktree_scope::WorktreeScope},
+    internal::{
+        config::{ConfigKv, LocalIdentityTarget, read_cascaded_config_value_strict},
+        worktree_scope::WorktreeScope,
+    },
     utils::{
         error::{CliError, CliResult, StableErrorCode},
         output::OutputConfig,
@@ -105,7 +108,7 @@ pub async fn execute_safe(args: RerereArgs, _output: &OutputConfig) -> CliResult
         // The bare `libra rerere` never auto-stages replayed resolutions — that
         // is what `rerere.autoUpdate` / `--rerere-autoupdate` control, and they
         // only apply to the automatic merge/rebase/cherry-pick integration.
-        None => apply(&scope, &rr_dir, false).await,
+        None => apply(&scope, &rr_dir, false, false).await,
         Some(RerereSubcommand::Status) => status(&scope, &rr_dir),
         Some(RerereSubcommand::Remaining) => remaining(&scope, &rr_dir),
         Some(RerereSubcommand::Diff) => diff(&scope, &rr_dir),
@@ -116,30 +119,57 @@ pub async fn execute_safe(args: RerereArgs, _output: &OutputConfig) -> CliResult
 }
 
 /// Whether reuse-recorded-resolution is turned on for this repository
-/// (`rerere.enabled`, default off). The automatic merge/rebase/cherry-pick
-/// integration is a no-op unless this returns `true`, so leaving the config
-/// unset keeps those commands' behaviour byte-for-byte unchanged.
+/// (`rerere.enabled`, or an existing `.libra/rr-cache` directory when unset).
+/// The automatic merge/rebase/cherry-pick/am integration is a no-op unless
+/// this returns `true`, so leaving the config unset (and absent `rr-cache`)
+/// keeps those commands' behaviour byte-for-byte unchanged.
 pub(crate) async fn is_enabled() -> bool {
-    matches!(
-        ConfigKv::get("rerere.enabled")
+    let configured =
+        match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "rerere.enabled")
             .await
+        {
+            Ok(Some(value)) => Some(value),
+            Ok(None) => ConfigKv::get("rerere.enabled")
+                .await
+                .ok()
+                .flatten()
+                .map(|entry| entry.value),
+            Err(_) => ConfigKv::get("rerere.enabled")
+                .await
+                .ok()
+                .flatten()
+                .map(|entry| entry.value),
+        };
+    match configured {
+        Some(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        ),
+        None => util::try_get_storage_path(None)
             .ok()
-            .flatten()
-            .map(|entry| entry.value.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("true" | "1" | "yes" | "on")
-    )
+            .is_some_and(|storage| storage.join("rr-cache").is_dir()),
+    }
 }
 
 /// Whether replayed resolutions should also be staged (`rerere.autoUpdate`,
 /// default off).
 async fn autoupdate_configured() -> bool {
-    matches!(
-        ConfigKv::get("rerere.autoUpdate")
+    let configured = match read_cascaded_config_value_strict(
+        LocalIdentityTarget::CurrentRepo,
+        "rerere.autoUpdate",
+    )
+    .await
+    {
+        Ok(Some(value)) => Some(value),
+        Ok(None) | Err(_) => ConfigKv::get("rerere.autoUpdate")
             .await
             .ok()
             .flatten()
-            .map(|entry| entry.value.trim().to_ascii_lowercase())
+            .map(|entry| entry.value),
+    };
+    matches!(
+        configured
+            .map(|value| value.trim().to_ascii_lowercase())
             .as_deref(),
         Some("true" | "1" | "yes" | "on")
     )
@@ -157,32 +187,55 @@ const fn resolve_auto_update(override_value: Option<bool>, configured: bool) -> 
     }
 }
 
-/// Automatic hook for the merge/rebase/cherry-pick sequencers.
+/// Automatic hook for the merge/rebase/cherry-pick/am sequencers.
 ///
-/// A no-op unless `rerere.enabled` is set. When enabled it runs the same
-/// record/replay pass as `libra rerere`, so calling it at both the moment a
-/// conflict is written and the moment it is resolved (or `--continue`d)
-/// records preimages, replays known resolutions, and records postimages —
-/// whichever applies to the current working-tree state. `override_value`
-/// carries a command's `--rerere-autoupdate`/`--no-rerere-autoupdate` choice:
-/// `None` inherits `rerere.autoUpdate`; either explicit value overrides it.
-/// Errors are surfaced to the caller, which should treat them as non-fatal to
-/// the underlying operation.
+/// A no-op unless `rerere.enabled` is set (or `.libra/rr-cache` exists). When
+/// enabled it runs the same record/replay pass as `libra rerere`, so calling it
+/// at both the moment a conflict is written and the moment it is resolved (or
+/// `--continue`d) records preimages, replays known resolutions, and records
+/// postimages — whichever applies to the current working-tree state.
+/// `override_value` carries a command's `--rerere-autoupdate` /
+/// `--no-rerere-autoupdate` choice: `None` inherits `rerere.autoUpdate`; either
+/// explicit value overrides it. Errors are surfaced to the caller, which should
+/// treat them as non-fatal to the underlying operation.
 pub(crate) async fn auto_update(override_value: Option<bool>) -> CliResult<()> {
+    auto_update_with_output(override_value, false).await
+}
+
+/// Like [`auto_update`], suppressing human stdout lines when `quiet` is true
+/// (for `--quiet` / `--json` / `--machine` callers).
+pub(crate) async fn auto_update_with_output(
+    override_value: Option<bool>,
+    quiet: bool,
+) -> CliResult<()> {
     if !is_enabled().await {
         return Ok(());
     }
     let rr_dir = rerere_dir()?;
     let scope = WorktreeScope::for_request();
     let stage_replayed = resolve_auto_update(override_value, autoupdate_configured().await);
-    apply(&scope, &rr_dir, stage_replayed).await
+    apply(&scope, &rr_dir, stage_replayed, quiet).await
+}
+
+/// Automatic cleanup hook for sequencer `--skip` / `--abort` paths: clears this
+/// worktree's `MERGE_RR` tracking file without deleting previously recorded
+/// resolutions.
+pub(crate) async fn auto_clear() -> CliResult<()> {
+    let rr_dir = rerere_dir()?;
+    let scope = WorktreeScope::for_request();
+    clear(&scope, &rr_dir).await
 }
 
 /// The default action: for every tracked file that currently contains conflict
 /// markers, record its preimage (or replay a known resolution); for every
 /// tracked conflict that has since been resolved, record its postimage. When
 /// `stage_replayed` is set, a file resolved by replay is also staged.
-async fn apply(scope: &WorktreeScope, rr_dir: &Path, stage_replayed: bool) -> CliResult<()> {
+async fn apply(
+    scope: &WorktreeScope,
+    rr_dir: &Path,
+    stage_replayed: bool,
+    quiet: bool,
+) -> CliResult<()> {
     let workdir = util::request_working_dir();
     let index = load_index()?;
     let mut merge_rr = read_merge_rr(scope, rr_dir)?;
@@ -195,7 +248,9 @@ async fn apply(scope: &WorktreeScope, rr_dir: &Path, stage_replayed: bool) -> Cl
         // is no longer a conflict, but we only record a non-empty resolution.
         if !content.is_empty() && !is_conflicted(&content) {
             write_entry(rr_dir, id, "postimage", &content)?;
-            println!("Recorded resolution for '{path}'.");
+            if !quiet {
+                println!("Recorded resolution for '{path}'.");
+            }
             resolved_paths.push(path.clone());
         }
     }
@@ -239,7 +294,9 @@ async fn apply(scope: &WorktreeScope, rr_dir: &Path, stage_replayed: bool) -> Cl
                 replay_recorded_resolution(&recorded_preimage, &content, &resolution)
             {
                 fs::write(&absolute, &replayed).map_err(write_err)?;
-                println!("Resolved '{path}' using a previously recorded resolution.");
+                if !quiet {
+                    println!("Resolved '{path}' using a previously recorded resolution.");
+                }
                 if stage_replayed {
                     stage_path(path).await?;
                 }
@@ -250,7 +307,9 @@ async fn apply(scope: &WorktreeScope, rr_dir: &Path, stage_replayed: bool) -> Cl
             if !merge_rr.iter().any(|(p, _)| p == path) {
                 merge_rr.push((path.to_string(), id));
             }
-            println!("Recorded preimage for '{path}'.");
+            if !quiet {
+                println!("Recorded preimage for '{path}'.");
+            }
         }
     }
 
@@ -779,6 +838,9 @@ async fn write_merge_rr(
     rr_dir: &Path,
     entries: &[(String, String)],
 ) -> CliResult<()> {
+    if entries.is_empty() {
+        return clear(scope, rr_dir).await;
+    }
     let canonical = merge_rr_file(scope)?;
     let body: String = entries
         .iter()
@@ -802,7 +864,13 @@ async fn write_merge_rr(
 
 fn rerere_dir() -> CliResult<PathBuf> {
     let storage = util::try_get_storage_path(None).map_err(|_| CliError::repo_not_found())?;
-    Ok(storage.join("rerere"))
+    let rr_cache = storage.join("rr-cache");
+    let rerere = storage.join("rerere");
+    if rr_cache.is_dir() && !rerere.exists() {
+        Ok(rr_cache)
+    } else {
+        Ok(rerere)
+    }
 }
 
 fn load_index() -> CliResult<Index> {

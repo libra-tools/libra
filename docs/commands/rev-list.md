@@ -352,3 +352,7 @@ The following Git `rev-list` options and option combinations are recognized so L
 - **Object filtering, bitmaps & disk usage (`DEFER-RL-01/02/04/05/06`)**: supports `--missing=print-info`, `--unpacked`, `--filter=sparse:oid=<blob>`, `--filter-print-omitted`, `t6102` object-type mismatch diagnostics, `--disk-usage[=human]`, and `--use-bitmap-index`.
 - **Traversal, input & formatting (`DEFER-RL-03/06`)**: adds `--stdin`, `--topo-order`, `--graph`, `--pretty` / `--format` / `--oneline`, `--commit-header` / `--no-commit-header`, `--end-of-options`, and default TREESAME pathspec history simplification.
 - **Hidden & namespaced refs (`DEFER-RL-08`)**: honors `--exclude-hidden`, `refs/hidden/*`, and `refs/namespaces/*` across both SQLite and Redb storage backends.
+
+## Wave AG Notes (`GAW-05`)
+
+- Emits Git-aligned `"not a commit"` diagnostics when traversing a commit with a non-commit parent object (`TC-3498` / `t6102#8`; `GAW-05` / `#670`).

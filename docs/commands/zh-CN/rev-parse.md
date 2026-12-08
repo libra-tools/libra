@@ -186,3 +186,7 @@ rev-parse resolves MERGE_AUTOSTASH while held.
 ## Wave AF 补充说明（`CFP-13`）
 
 - **`--show-ref-storage-format`（`CFP-13` / `#750`）**：优先回报仓库配置的 `extensions.refstorage` 格式（`files` / `reftable`），未配置时回报当前存储后端（`sqlite` / `redb`）。
+
+## Wave AG 补充说明（`CFP-19`）
+
+- 解析任意 `refs/*` 自定义命名空间及未配置远端的 `refs/remotes/*` 通用引用时，在 SQLite 与 Redb 双后端回退查询 `generic_reference`（`CFP-19` / `#876`）。

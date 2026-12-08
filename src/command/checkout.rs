@@ -77,7 +77,12 @@ pub(crate) fn rewrite_checkout_pathspec_separator_args(
         }
         if matches!(
             token,
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--output"
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--output"
+                | "--attr-source"
         ) {
             i += 2;
             continue;

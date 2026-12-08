@@ -94,3 +94,4 @@ single conflict-label helper
 
 - 2026-12-06（Wave AD `SAA-05` / `#728`）：新增 `--reference`/`--no-reference`/`revert.reference`、冲突时写入 `MERGE_MSG` 供 `commit -a` 使用默认 revert 消息，以及 `revert -`（`@{-1}`）快捷语法。
 - 2026-12-06（Wave AE `PLM-07` / `#543`）：冲突时输出 `could not revert <short>... <subject>` 并返回退出码 `1`，`--no-commit` 冲突不写持久化状态。
+- 2026-12-08（Wave AG `GIC-04` / `#638`）：文本 revert 冲突写入未合并索引阶段 1/2/3，使 `status` 展示未合并路径与 `You are currently reverting commit <short-oid>.` 提示（`TC-2804`）。

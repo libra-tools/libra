@@ -88,7 +88,12 @@ git clone repository.bundle restored
 | List heads | `libra bundle list-heads <f>` | `git bundle list-heads <f>` |
 | Import objects | `libra bundle unbundle <f>` | `git bundle unbundle <f>` |
 
-Deferred surfaces are prerequisite/thin/incremental bundle creation.
 `libra clone <bundle>` reads a Git v2 bundle (directory first, then
-`<path>.bundle`, then `<path>`). `verify` checks checksum integrity but does
-not build a temporary index to exhaustively decode every pack entry.
+`<path>.bundle`, then `<path>`). `verify` checks checksum and prerequisite
+integrity without building a separate temporary index to exhaustively decode
+every pack entry.
+
+## Wave AG Notes (`CFP-01`)
+
+- **Incremental & thin bundles (`CFP-01` / `#530`)**: `bundle create` supports revision ranges (`A..B`, `^A B`) with prerequisite headers, and `bundle unbundle` / `--bundle-uri` supports thin-bundle completion against local repository objects.
+- **Bundle URI ecosystem**: persists applied heads under `refs/bundles/*` across SQLite and Redb, reads/writes `fetch.bundleURI` and `fetch.bundleCreationToken`, supports bounded streaming HTTP/HTTPS URIs with SSRF guards and nested bundle lists, and negotiates protocol v2 `bundle-uri` (`transfer.bundleURI=true`).

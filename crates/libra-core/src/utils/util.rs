@@ -93,6 +93,60 @@ pub fn global_work_tree_override() -> Option<&'static std::path::Path> {
         .map(std::path::PathBuf::as_path)
 }
 
+pub const NO_LAZY_FETCH_ENV: &str = "GIT_NO_LAZY_FETCH";
+
+tokio::task_local! {
+    static SUPPRESS_LAZY_FETCH: bool;
+}
+
+/// Run `fut` with promisor lazy fetching suppressed on the current task
+/// (Git's global `--no-lazy-fetch` / `GIC-07`).
+pub async fn with_lazy_fetch_suppressed<F, R>(fut: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    SUPPRESS_LAZY_FETCH.scope(true, fut).await
+}
+
+/// Conditionally run `fut` with promisor lazy fetching suppressed on the
+/// current task (Git's global `--no-lazy-fetch` / `GIC-07`).
+pub async fn with_lazy_fetch_suppressed_if<F, R>(suppressed: bool, fut: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    if suppressed {
+        SUPPRESS_LAZY_FETCH.scope(true, fut).await
+    } else {
+        fut.await
+    }
+}
+
+/// Return `true` when promisor lazy fetching is suppressed via
+/// `--no-lazy-fetch`, [`with_lazy_fetch_suppressed`], or `GIT_NO_LAZY_FETCH`.
+///
+/// Mirrors Git's `git_env_bool(NO_LAZY_FETCH_ENVIRONMENT, 0)`: boolean truthy
+/// spellings (`true`/`yes`/`on`/`1`) or any non-zero integer return `true`;
+/// `false`/`no`/`off`/`0`, empty, or unset return `false`.
+pub fn is_lazy_fetch_suppressed() -> bool {
+    if SUPPRESS_LAZY_FETCH
+        .try_with(|suppressed| *suppressed)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let Ok(raw) = std::env::var(NO_LAZY_FETCH_ENV) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(parsed) = crate::internal::config::parse_git_bool(trimmed) {
+        return parsed;
+    }
+    trimmed.parse::<i64>().is_ok_and(|n| n != 0)
+}
+
 pub const GIT_DIR: &str = ".git";
 const LIBRAIGNORE_FILE: &str = ".libraignore";
 const GITIGNORE_FILE: &str = ".gitignore";
@@ -3442,8 +3496,10 @@ fn validate_referenced_object_with_tag_limit(
     let actual_type = storage
         .get_object_type_streaming(&object_id, max_tag_bytes)
         .or_else(|error| {
-            // Promisor clones fetch a missing object on demand.
+            // Promisor clones fetch a missing object on demand unless suppressed
+            // via `--no-lazy-fetch` / `GIT_NO_LAZY_FETCH`.
             if matches!(error, GitError::ObjectNotFound(_))
+                && !is_lazy_fetch_suppressed()
                 && crate::internal::object_io::try_lazy_fetch_object(&object_id)
             {
                 storage.get_object_type_streaming(&object_id, max_tag_bytes)
@@ -3584,6 +3640,23 @@ async fn resolve_remote_branch_atom_typed(
                 }));
             }
         }
+    }
+    let generic_full_ref = format!("refs/remotes/{short_name}");
+    if let Some(oid) = Branch::find_generic_ref_result(&generic_full_ref)
+        .await
+        .map_err(|error| {
+            CommitBaseError::from_branch_store_error(
+                format!("failed to resolve ref '{display_name}'"),
+                error,
+            )
+        })?
+    {
+        let storage = objects_storage()?;
+        let object_id = validate_referenced_object(&storage, oid, display_name, None)?;
+        return Ok(Some(ResolvedAtom {
+            object_id,
+            reflog_ref: Some(generic_full_ref),
+        }));
     }
     Ok(None)
 }
@@ -4338,6 +4411,7 @@ fn load_spec_typed_object<T: git_internal::internal::object::ObjectTrait>(
             .get_typed_with_limit(&resolved, read_limit)
             .or_else(|error| {
                 if matches!(error, GitError::ObjectNotFound(_))
+                    && !is_lazy_fetch_suppressed()
                     && crate::internal::object_io::try_lazy_fetch_object(&resolved)
                 {
                     storage.get_typed_with_limit(&resolved, read_limit)
@@ -10041,5 +10115,24 @@ mod tests {
             res.is_err(),
             "$LIBRA_HOME with redb markers must never be adopted as a repository: {res:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod lazy_fetch_suppression_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lazy_fetch_suppression_task_local_scope() {
+        assert!(!is_lazy_fetch_suppressed());
+        let inside = with_lazy_fetch_suppressed(async { is_lazy_fetch_suppressed() }).await;
+        assert!(inside);
+        let conditional_false =
+            with_lazy_fetch_suppressed_if(false, async { is_lazy_fetch_suppressed() }).await;
+        assert!(!conditional_false);
+        let conditional_true =
+            with_lazy_fetch_suppressed_if(true, async { is_lazy_fetch_suppressed() }).await;
+        assert!(conditional_true);
+        assert!(!is_lazy_fetch_suppressed());
     }
 }

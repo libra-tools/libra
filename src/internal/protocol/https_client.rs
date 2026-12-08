@@ -506,6 +506,70 @@ impl HttpsClient {
         Ok(body)
     }
 
+    /// POST a protocol v2 `command=bundle-uri` request and return parsed
+    /// `(key, value)` pairs (`CFP-01` / `DEFER-CLN-06`), strictly capped at 1 MiB.
+    pub(crate) async fn fetch_bundle_uri_list(&self) -> Result<Vec<(String, String)>, GitError> {
+        const MAX_BUNDLE_URI_BYTES: usize = 1 << 20;
+        let url = self
+            .url
+            .join("git-upload-pack")
+            .map_err(|error| GitError::NetworkError(error.to_string()))?;
+        let req_body = v2::bundle_uri::build_request();
+        super::packet_trace::trace_pkt_line_bytes('>', &req_body);
+        let mut res = BasicAuth::send(|| {
+            let url = url.clone();
+            let body = req_body.clone();
+            async move {
+                self.client
+                    .post(url)
+                    .header(GIT_PROTOCOL_HEADER, GIT_PROTOCOL_VERSION_2)
+                    .header(CONTENT_TYPE, "application/x-git-upload-pack-request")
+                    .header(
+                        reqwest::header::ACCEPT,
+                        "application/x-git-upload-pack-result",
+                    )
+                    .body(body)
+            }
+        })
+        .await
+        .map_err(|error| {
+            GitError::NetworkError(format!(
+                "Failed to send bundle-uri request: {}",
+                redact_url_credentials(&error.to_string())
+            ))
+        })?;
+        if res.status() != 200 && res.status() != 304 {
+            return Err(GitError::NetworkError(format!(
+                "bundle-uri request failed with status code: {}",
+                res.status()
+            )));
+        }
+        if let Some(len) = res.content_length()
+            && len > MAX_BUNDLE_URI_BYTES as u64
+        {
+            return Err(GitError::NetworkError(
+                "protocol v2 bundle-uri response exceeds 1 MiB limit".to_string(),
+            ));
+        }
+        let mut collected = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(|error| {
+            GitError::NetworkError(format!(
+                "Failed to read bundle-uri response body: {}",
+                redact_url_credentials(&error.to_string())
+            ))
+        })? {
+            if collected.len().saturating_add(chunk.len()) > MAX_BUNDLE_URI_BYTES {
+                return Err(GitError::NetworkError(
+                    "protocol v2 bundle-uri response exceeds 1 MiB limit".to_string(),
+                ));
+            }
+            collected.extend_from_slice(&chunk);
+        }
+        let raw = bytes::Bytes::from(collected);
+        super::packet_trace::trace_pkt_line_bytes('<', &raw);
+        v2::bundle_uri::parse_response(raw)
+    }
+
     /// POST $GIT_URL/git-upload-pack HTTP/1.0<br>
     /// Fetch the objects from the remote repository, which is specified by `have` and `want`.<br>
     /// `have` is the list of objects' hashes that the client already has, and `want` is the list of objects that the client wants.
@@ -637,6 +701,7 @@ impl HttpsClient {
             .join("git-upload-pack")
             .expect("'git-upload-pack' is a valid relative URL");
         tracing::debug!("fetch_objects with body: {:?}", body);
+        super::packet_trace::trace_pkt_line_bytes('>', &body);
 
         let res = BasicAuth::send(|| {
             let url = url.clone();

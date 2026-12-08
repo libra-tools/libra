@@ -134,3 +134,9 @@ am applies mail series to an unborn branch.
 
 - 完整支持 `--whitespace={nowarn,warn,fix,strip,error,error-all}`、`--quoted-cr={nowarn,warn,strip}`（及 `mailinfo.quotedCr`）与 `--empty={stop,drop,keep}` / `--allow-empty`（`SAA-01`）。
 - 支持 unborn 分支暂停后的 `--continue` 与 `--skip`，并补齐 `ORIG_HEAD` 与 GC 集成（`t4150`；`SAA-10`）。
+
+## Wave AG 补充说明（`DFP-01`、`DFP-03`、`GAW-05`）
+
+- **空输入与 `--empty` 校验（`DFP-01` / `#529`）**：空补丁输入退出 `128`，严格校验 `--empty=<stop|drop|keep>`。
+- **`am -3` `rerere` 集成**：通过原生 `.libra/rr-cache` 自动记录/回放冲突并在 `--continue`/`--skip`/`--abort` 时清理 `.libra/MERGE_RR`。
+- **Git 对齐 `--abort`/`--skip` 与 `.libra/` 原生状态清理（`DFP-01`/`03`、`GAW-05`）**：本地已有提交后的 `am --abort` 退出 `0` 并保留提交（`TC-0108`）；双向索引清理保留无关脏索引/工作树（`TC-0109`）、索引 stat info（`t4151#17/#18`）与阻塞目录校验（`t4151#19/#20`），并清理残余 `.libra/rebase-apply`（`TC-0106`）。

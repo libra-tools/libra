@@ -208,3 +208,9 @@ log --graph keeps topological order across interleaved dates
 ## Wave AF（2026-12-07，`CSR2-03` / `LSD-03` / `LSD-19` / `LSD-21`..`LSD-26`）
 
 - 交付 `--cc -p --stat --color-moved`、`--summary`、`--word-diff*` + `-L`、`--line-prefix`/`--binary`/`--inter-hunk-context`/`--output-indicator-{new,old,context}`/`--full-diff`、`--find-object`、`log -R` / `-L -R`、`--no-color-moved-ws` 与全模式 `--diff-filter`。
+
+## Wave AG（2026-12-08，`GAW-05` / `LSD-07` / `LSD-08` / `LSD-27`）
+
+- `LSD-07`（`#950`）与 `LSD-08`（`#951`）：接入无值 `log.decorate` → `DecorateOptions::Short` 及无值 `log.excludeDecoration` 向 stderr 输出 `error: missing value for 'log.excludeDecoration'`（退出 `0` 且保留装饰）。
+- `LSD-27`（`#1040`）：双后端 reflog 写入尊重 `GIT_REFLOG_ACTION` 与 Git 精确 rebase `%gs`，完成 `TC-3456`（Option B / `ADR-I1040-03`）收口。
+- `GAW-05`（`#670`）：非提交父对象输出 Git 对齐 `"not a commit"` 诊断（`TC-3498` / `t6102#8`）。

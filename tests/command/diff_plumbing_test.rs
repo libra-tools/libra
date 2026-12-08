@@ -6106,3 +6106,522 @@ fn dfp02_diff_files_passthrough_options_and_t4124_pipeline() {
         "rejected patch must leave worktree untouched"
     );
 }
+
+#[test]
+fn dfp03_diff_tree_stdin_single_and_explicit_parents() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let p = repo.path();
+    fs::write(p.join("extra.txt"), "third\n").expect("write extra");
+    assert_cli_success(&run_libra_command(&["add", "extra.txt"], p), "add extra");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "third", "--no-verify"], p),
+        "commit third",
+    );
+    let c3 = rev_parse(&repo, "HEAD");
+
+    // 1. Single-commit lines on stdin with `--root -r`.
+    let stdin_multi = format!("{c3}\n{c2}\n{c1}\n");
+    let out = super::run_libra_command_with_stdin(
+        &["diff-tree", "--stdin", "--root", "-r"],
+        p,
+        &stdin_multi,
+    );
+    assert_cli_success(&out, "diff-tree --stdin --root -r");
+    let stdout = out_str(&out);
+    assert!(
+        stdout.contains(&c3) && stdout.contains("extra.txt"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&c2) && stdout.contains("tracked.txt"),
+        "{stdout}"
+    );
+    assert!(stdout.contains(&c1), "{stdout}");
+
+    // 2. Explicit `<commit> <parent>` line on stdin diffs `<parent>` -> `<commit>`.
+    let pair_stdin = format!("{c3} {c1}\n");
+    let pair_out =
+        super::run_libra_command_with_stdin(&["diff-tree", "--stdin", "-r"], p, &pair_stdin);
+    assert_cli_success(&pair_out, "diff-tree --stdin <commit> <parent>");
+    let pair_stdout = out_str(&pair_out);
+    assert!(
+        pair_stdout.starts_with(&format!("{c3}\n"))
+            && pair_stdout.contains("extra.txt")
+            && pair_stdout.contains("tracked.txt"),
+        "expected diff from c1 to c3 with c3 header:\n{pair_stdout}"
+    );
+
+    // 3. Pathspec filtering with `--stdin` (`-- extra.txt`) and `--output`.
+    let out_file = p.join("stdin-diff.out");
+    let filt_out = super::run_libra_command_with_stdin(
+        &[
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "--output",
+            out_file.to_str().unwrap(),
+            "--",
+            "extra.txt",
+        ],
+        p,
+        &pair_stdin,
+    );
+    assert_cli_success(&filt_out, "diff-tree --stdin --output -- extra.txt");
+    let written = fs::read_to_string(&out_file).expect("read --output file");
+    assert!(
+        written.contains("extra.txt") && !written.contains("tracked.txt"),
+        "{written}"
+    );
+}
+
+#[test]
+fn dfp03_diff_tree_merge_modes_m_first_parent_and_diff_merges() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    fs::write(p.join("a.txt"), "base-a\n").expect("write a");
+    fs::write(p.join("b.txt"), "base-b\n").expect("write b");
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    let base = rev_parse(&repo, "HEAD");
+
+    fs::write(p.join("a.txt"), "main-a\n").expect("write main a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add main a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main edit", "--no-verify"], p),
+        "commit main",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "side", &base], p),
+        "checkout side",
+    );
+    fs::write(p.join("b.txt"), "side-b\n").expect("write side b");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], p), "add side b");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side edit", "--no-verify"], p),
+        "commit side",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["merge", "side", "-m", "merge side"], p),
+        "merge side",
+    );
+    let merge_oid = rev_parse(&repo, "HEAD");
+
+    // Default (no merge flag) produces empty output for merge commit.
+    let def_out = run_libra_command(&["diff-tree", "-r", &merge_oid], p);
+    assert_cli_success(&def_out, "diff-tree default merge");
+    assert!(out_str(&def_out).is_empty(), "{}", out_str(&def_out));
+
+    // `-m` diffs merge against EACH parent separately (b.txt vs p1, a.txt vs p2).
+    let m_out = run_libra_command(&["diff-tree", "-m", "-r", &merge_oid], p);
+    assert_cli_success(&m_out, "diff-tree -m merge");
+    let m_str = out_str(&m_out);
+    assert!(
+        m_str.matches(&merge_oid).count() == 2
+            && m_str.contains("a.txt")
+            && m_str.contains("b.txt"),
+        "expected per-parent headers and both files in -m:\n{m_str}"
+    );
+
+    // `--diff-merges=first-parent` and `-m --first-parent` diff only against parent 1 (b.txt only).
+    for extra in [
+        &["--diff-merges=first-parent"][..],
+        &["-m", "--first-parent"][..],
+    ] {
+        let mut args = vec!["diff-tree", "-r"];
+        args.extend_from_slice(extra);
+        args.push(&merge_oid);
+        let fp_out = run_libra_command(&args, p);
+        assert_cli_success(&fp_out, "diff-tree first-parent merge");
+        let fp_str = out_str(&fp_out);
+        assert!(
+            fp_str.matches(&merge_oid).count() == 1
+                && fp_str.contains("b.txt")
+                && !fp_str.contains("a.txt"),
+            "expected only first-parent diff ({extra:?}):\n{fp_str}"
+        );
+    }
+
+    // `--diff-merges=off` suppresses merge diff cleanly.
+    let off_out = run_libra_command(&["diff-tree", "--diff-merges=off", "-r", &merge_oid], p);
+    assert_cli_success(&off_out, "diff-tree --diff-merges=off");
+    assert!(out_str(&off_out).is_empty());
+}
+
+#[test]
+fn dfp03_diff_tree_always_and_abbrev_flags() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let p = repo.path();
+
+    // `--always` prints commit header even for root commit without `--root`.
+    let always_root = run_libra_command(&["diff-tree", "--always", &c1], p);
+    assert_cli_success(&always_root, "diff-tree --always root");
+    assert_eq!(out_str(&always_root), format!("{c1}\n"));
+
+    // `--always -p` with non-matching pathspec still prints commit header.
+    let always_filtered = run_libra_command(
+        &["diff-tree", "--always", "-p", &c2, "--", "nonexistent.txt"],
+        p,
+    );
+    assert_cli_success(&always_filtered, "diff-tree --always -p filtered");
+    assert_eq!(out_str(&always_filtered), format!("{c2}\n"));
+
+    // `--abbrev=8` abbreviates blob OIDs in raw output while keeping full commit header.
+    let abbrev_out = run_libra_command(&["diff-tree", "--abbrev=8", "-r", &c2], p);
+    assert_cli_success(&abbrev_out, "diff-tree --abbrev=8");
+    let abbrev_str = out_str(&abbrev_out);
+    let mut lines = abbrev_str.lines();
+    assert_eq!(
+        lines.next(),
+        Some(c2.as_str()),
+        "commit header stays full OID"
+    );
+    let rec = lines.next().expect("raw record");
+    let fields: Vec<&str> = rec.split_whitespace().collect();
+    assert_eq!(fields[2].len(), 8, "old OID must be 8 chars: {rec}");
+    assert_eq!(fields[3].len(), 8, "new OID must be 8 chars: {rec}");
+
+    // `--abbrev=8 --no-abbrev` restores full OIDs.
+    let no_abbrev = run_libra_command(&["diff-tree", "--abbrev=8", "--no-abbrev", "-r", &c2], p);
+    assert_cli_success(&no_abbrev, "diff-tree --no-abbrev");
+    let full_rec = out_str(&no_abbrev)
+        .lines()
+        .nth(1)
+        .expect("raw record")
+        .to_string();
+    let full_fields: Vec<&str> = full_rec.split_whitespace().collect();
+    assert!(
+        full_fields[2].len() >= 40 && full_fields[3].len() >= 40,
+        "{full_rec}"
+    );
+}
+
+#[test]
+fn dfp03_diff_tree_combined_raw_null_funny_names_t4038() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let funny = "tab\there.txt";
+    fs::write(p.join(funny), "base\n").expect("write funny base");
+    assert_cli_success(&run_libra_command(&["add", funny], p), "add funny");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base funny", "--no-verify"], p),
+        "commit base funny",
+    );
+    let base = rev_parse(&repo, "HEAD");
+
+    fs::write(p.join(funny), "main-side\n").expect("write main funny");
+    assert_cli_success(&run_libra_command(&["add", funny], p), "add main funny");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main funny", "--no-verify"], p),
+        "commit main funny",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "side", &base], p),
+        "checkout side",
+    );
+    fs::write(p.join(funny), "side-branch\n").expect("write side funny");
+    assert_cli_success(&run_libra_command(&["add", funny], p), "add side funny");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side funny", "--no-verify"], p),
+        "commit side funny",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    // Conflict merge resolved with a third content so combined diff shows the file.
+    let _ = run_libra_command(&["merge", "side"], p);
+    fs::write(p.join(funny), "merged-funny\n").expect("resolve funny");
+    assert_cli_success(&run_libra_command(&["add", funny], p), "stage resolved");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "merge funny", "--no-verify"], p),
+        "commit merge funny",
+    );
+    let merge_oid = rev_parse(&repo, "HEAD");
+
+    // Quoted raw combined output (`-c --raw --combined-all-paths`).
+    let quoted = run_libra_command(
+        &[
+            "diff-tree",
+            "-c",
+            "--raw",
+            "--combined-all-paths",
+            &merge_oid,
+        ],
+        p,
+    );
+    assert_cli_success(&quoted, "diff-tree -c --raw --combined-all-paths");
+    let q_str = out_str(&quoted);
+    assert!(
+        q_str.contains("::100644 100644 100644") && q_str.contains("\"tab\\there.txt\""),
+        "expected combined raw record with C-quoted tab filename:\n{q_str}"
+    );
+
+    // NUL-delimited unquoted output (`-c --raw --combined-all-paths -z`).
+    let nul_out = run_libra_command(
+        &[
+            "diff-tree",
+            "-c",
+            "--raw",
+            "--combined-all-paths",
+            "-z",
+            &merge_oid,
+        ],
+        p,
+    );
+    assert_cli_success(&nul_out, "diff-tree -c --raw --combined-all-paths -z");
+    assert!(
+        nul_out
+            .stdout
+            .windows(funny.len())
+            .any(|w| w == funny.as_bytes()),
+        "expected unquoted literal filename in -z output: {:?}",
+        String::from_utf8_lossy(&nul_out.stdout)
+    );
+    assert!(
+        nul_out.stdout.contains(&0),
+        "expected NUL separators in -z output"
+    );
+}
+
+#[test]
+fn dfp03_diff_tree_binary_full_index_no_prefix_t4103_apply_roundtrip() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let bin_v1: Vec<u8> = vec![0x00, 0x01, 0x02, b'a', b'b', 0xff, 0x00, 0x10];
+    let bin_v2: Vec<u8> = vec![0x00, 0x01, 0x99, b'x', b'y', b'z', 0xfe, 0x00, 0x20, 0x30];
+
+    fs::write(p.join("binary.dat"), &bin_v1).expect("write v1");
+    assert_cli_success(&run_libra_command(&["add", "binary.dat"], p), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "bin v1", "--no-verify"], p),
+        "commit v1",
+    );
+    let c1 = rev_parse(&repo, "HEAD");
+
+    fs::write(p.join("binary.dat"), &bin_v2).expect("write v2");
+    assert_cli_success(&run_libra_command(&["add", "binary.dat"], p), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "bin v2", "--no-verify"], p),
+        "commit v2",
+    );
+    let c2 = rev_parse(&repo, "HEAD");
+
+    // t4103#3/#22 (TC-3096..3097): generate a -p0 binary patch via diff-tree --full-index --binary --no-prefix.
+    let diff_out = run_libra_command(
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--full-index",
+            "--binary",
+            "--no-prefix",
+            &c1,
+            &c2,
+        ],
+        p,
+    );
+    assert_cli_success(&diff_out, "diff-tree --full-index --binary --no-prefix");
+    let patch_text = out_str(&diff_out);
+    assert!(
+        patch_text.contains("diff --git binary.dat binary.dat")
+            && patch_text.contains("GIT binary patch"),
+        "expected -p0 binary patch:\n{patch_text}"
+    );
+
+    let patch_dir = tempfile::tempdir().expect("patch dir");
+    let b0_diff = patch_dir.path().join("B0.diff");
+    fs::write(&b0_diff, &diff_out.stdout).expect("write B0.diff");
+
+    // Reset back to c1 and run `apply --stat -p0` then `apply -p0 --index`.
+    assert_cli_success(&run_libra_command(&["reset", "--hard", &c1], p), "reset c1");
+    let stat_out = run_libra_command(&["apply", "--stat", "-p0", b0_diff.to_str().unwrap()], p);
+    assert_cli_success(&stat_out, "apply --stat -p0 B0.diff (t4103#3 / TC-3096)");
+    assert!(
+        out_str(&stat_out).contains("binary.dat") && out_str(&stat_out).contains("Bin"),
+        "expected binary stat output:\n{}",
+        out_str(&stat_out)
+    );
+
+    let apply_out = run_libra_command(&["apply", "-p0", "--index", b0_diff.to_str().unwrap()], p);
+    assert_cli_success(&apply_out, "apply -p0 --index B0.diff (t4103#22 / TC-3097)");
+    assert_eq!(
+        fs::read(p.join("binary.dat")).expect("read applied binary"),
+        bin_v2,
+        "binary worktree content must match v2"
+    );
+    let cached = run_libra_command(&["diff", "--cached", "--name-only"], p);
+    assert_cli_success(&cached, "diff --cached");
+    assert_eq!(out_str(&cached).trim(), "binary.dat");
+}
+
+#[test]
+fn dfp03_diff_tree_extra_plumbing_format_flags() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let p = repo.path();
+
+    let numstat = run_libra_command(&["diff-tree", "--no-commit-id", "--numstat", &c1, &c2], p);
+    assert_cli_success(&numstat, "diff-tree --numstat");
+    assert!(
+        out_str(&numstat).contains("tracked.txt"),
+        "{}",
+        out_str(&numstat)
+    );
+
+    let shortstat = run_libra_command(&["diff-tree", "--no-commit-id", "--shortstat", &c1, &c2], p);
+    assert_cli_success(&shortstat, "diff-tree --shortstat");
+    assert!(
+        out_str(&shortstat).contains("1 file changed"),
+        "{}",
+        out_str(&shortstat)
+    );
+
+    let pwr = run_libra_command(
+        &["diff-tree", "--no-commit-id", "--patch-with-raw", &c1, &c2],
+        p,
+    );
+    assert_cli_success(&pwr, "diff-tree --patch-with-raw");
+    let pwr_str = out_str(&pwr);
+    assert!(
+        pwr_str.contains(":100644 100644") && pwr_str.contains("diff --git"),
+        "expected raw + patch:\n{pwr_str}"
+    );
+
+    let pws = run_libra_command(
+        &["diff-tree", "--no-commit-id", "--patch-with-stat", &c1, &c2],
+        p,
+    );
+    assert_cli_success(&pws, "diff-tree --patch-with-stat");
+    let pws_str = out_str(&pws);
+    assert!(
+        pws_str.contains("1 file changed") && pws_str.contains("diff --git"),
+        "expected stat + patch:\n{pws_str}"
+    );
+
+    // `-R` reverses the diff; `--diff-filter=A` filters out M; `-s -p` re-enables patch.
+    let rev = run_libra_command(
+        &["diff-tree", "--no-commit-id", "-p", "-R", "-U1", &c1, &c2],
+        p,
+    );
+    assert_cli_success(&rev, "diff-tree -p -R -U1");
+    assert!(
+        out_str(&rev).contains("-second-content"),
+        "{}",
+        out_str(&rev)
+    );
+
+    let filt = run_libra_command(
+        &["diff-tree", "--no-commit-id", "--diff-filter=A", &c1, &c2],
+        p,
+    );
+    assert_cli_success(&filt, "diff-tree --diff-filter=A");
+    assert!(out_str(&filt).is_empty(), "{}", out_str(&filt));
+
+    let sp = run_libra_command(
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--numstat",
+            "-s",
+            "-p",
+            "--no-ext-diff",
+            "--no-renames",
+            &c1,
+            &c2,
+        ],
+        p,
+    );
+    assert_cli_success(&sp, "diff-tree --numstat -s -p");
+    assert!(out_str(&sp).contains("diff --git"), "{}", out_str(&sp));
+}
+
+#[test]
+fn dfp03_diff_tree_stdin_newline_heavy_and_multi_commit_streaming_output() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let p = repo.path();
+    fs::write(p.join("extra.txt"), "third-content\n").expect("write extra");
+    assert_cli_success(&run_libra_command(&["add", "extra.txt"], p), "add extra");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "third", "--no-verify"], p),
+        "commit third",
+    );
+    let c3 = rev_parse(&repo, "HEAD");
+
+    // Newline-heavy stdin with thousands of blank lines interspersed among
+    // multiple commits streams cleanly into `--output` in exact commit order.
+    let mut stdin_payload = String::new();
+    stdin_payload.push_str(&"\n".repeat(4096));
+    stdin_payload.push_str(&c3);
+    stdin_payload.push_str(&"\n".repeat(4096));
+    stdin_payload.push_str(&c2);
+    stdin_payload.push_str(&"\n".repeat(4096));
+    stdin_payload.push_str(&c1);
+    stdin_payload.push_str(&"\n".repeat(4096));
+
+    let out_file = p.join("streamed-multi.out");
+    let out = super::run_libra_command_with_stdin(
+        &[
+            "diff-tree",
+            "--stdin",
+            "--root",
+            "-r",
+            "-p",
+            "--output",
+            out_file.to_str().unwrap(),
+        ],
+        p,
+        &stdin_payload,
+    );
+    assert_cli_success(&out, "diff-tree --stdin newline-heavy --output");
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must remain empty when --output is used"
+    );
+    let written = fs::read_to_string(&out_file).expect("read streamed output");
+    let pos_c3 = written.find(&c3).expect("c3 header present");
+    let pos_c2 = written.find(&c2).expect("c2 header present");
+    let pos_c1 = written.find(&c1).expect("c1 header present");
+    assert!(
+        pos_c3 < pos_c2 && pos_c2 < pos_c1,
+        "commits must stream in stdin order:\n{written}"
+    );
+    assert!(
+        written.contains("+third-content") && written.contains("tracked.txt"),
+        "expected streamed patches for all commits:\n{written}"
+    );
+
+    // Mid-stream invalid revision must fail closed without overwriting an
+    // existing `--output` file with partial output.
+    let guarded_file = p.join("guarded.out");
+    fs::write(&guarded_file, "original-content\n").expect("write guarded");
+    let bad_stdin = format!("{c3}\nnot-a-valid-commit-oid\n");
+    let bad = super::run_libra_command_with_stdin(
+        &[
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "--output",
+            guarded_file.to_str().unwrap(),
+        ],
+        p,
+        &bad_stdin,
+    );
+    assert!(
+        !bad.status.success(),
+        "invalid commit on stdin must fail closed"
+    );
+    assert_eq!(
+        fs::read_to_string(&guarded_file).expect("read guarded"),
+        "original-content\n",
+        "failed streaming --output must not corrupt existing destination"
+    );
+}

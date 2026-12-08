@@ -519,3 +519,8 @@ remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`
 ## Symmetric `--onto <rev>...` Context (Wave AC `CSR2-10`)
 
 - `rebase [-i] --onto <rev>... [<upstream>] [<branch>]` resolves the symmetric three-dot merge base in `<branch>` context (when `<branch>` is provided) and fails closed with `"need exactly one merge base"` when zero or multiple merge bases exist.
+
+## Wave AG Notes (`GIC-07`, `LSD-27`)
+
+- Executes the `post-checkout` hook on rebase checkout transitions (`TC-0421`, `TC-0422`; `GIC-07` / `#686`).
+- Honors `GIT_REFLOG_ACTION` across SQLite and Redb reflog writers, emits Git-exact rebase `%gs` reflog messages, and supports `--apply` compatibility mode (`LSD-27` / `#1040`).

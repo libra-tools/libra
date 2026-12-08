@@ -108,3 +108,4 @@ flowchart TD
 
 `reconcile_df_replaced_blocked_paths` 在全部 4 个 `status` 采集入口对 `io_blocked` 进行后处理：当 `IoBlockedReason::IoError` 路径满足 `fs::symlink_metadata` 返回 `ErrorKind::NotADirectory` 且存在为普通文件的前导组件（例如已跟踪 `dir/file` 的父目录 `dir` 被普通文件替换）时，将该事件及其对应 `WorktreeReadFailed` 警告移除、将路径归入 `unstaged.deleted`（`--porcelain` 输出 ` D dir/file`），并在 `io_blocked` 清空后复位 `base_scan_blocked` / 刷新 `rename_scan_blocked`，避免误报 `LBR-IO-001`。回归：`checkout_test::tracked_dir_replaced_by_file_status_and_noop`。
 - 2026-12-06（Wave AE `GIC-11` / `#834`）：对齐 `status -v`（`c/`/`i/`）与 `-vv`（`i/`/`w/`）差异前缀，完成 `GII-10` 闭环。
+- 2026-12-08（Wave AG `GIC-04` / `#638`）：支持 `-M=<score>`（含非 UTF-8 `OsStr`）、仅紧贴 `-u[<mode>]`（`TC-3614`）、`--ignore-submodules[=<when>]`、porcelain v2 `# branch.oid` 先于 `# branch.head` 与 `# branch.ab +0 -0`/`+? -?`/`[different]`（`TC-2734`）、未合并路径排除出 `staged.deleted`（`TC-2773`）以及 `You are currently reverting commit <short-oid>.` 状态提示（`TC-2804`）。

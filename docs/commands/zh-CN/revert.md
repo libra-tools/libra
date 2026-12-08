@@ -246,3 +246,7 @@ revert 当前把文本冲突保存为 stage-0 blob。整树 reset 收尾前也�
 
 - 冲突时输出与 Git 对齐的 `error: could not revert <short>... <subject>` 并返回退出码 `1`。
 - `--no-commit`（`-n`）冲突不写入持久化 sequencer 状态（`REVERT_HEAD`）。
+
+## Wave AG 补充说明（`GIC-04`）
+
+- 文本 revert 冲突时写入未合并索引阶段 1/2/3，使 `libra status` 正确列出未合并路径（不再误入 `staged.deleted`）并输出 `You are currently reverting commit <short-oid>.` 状态提示（`TC-2804`；`GIC-04` / `#638`）。

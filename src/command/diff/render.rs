@@ -58,11 +58,30 @@ use crate::{
     },
 };
 
+#[cfg(test)]
 pub(super) fn render_word_diff(
     old: &str,
     new: &str,
     mode: WordDiffMode,
     color: bool,
+    regex: Option<&regex::Regex>,
+) -> String {
+    render_word_diff_with_palette(
+        old,
+        new,
+        mode,
+        color,
+        &super::options::DiffColorPalette::default(),
+        regex,
+    )
+}
+
+pub(super) fn render_word_diff_with_palette(
+    old: &str,
+    new: &str,
+    mode: WordDiffMode,
+    color: bool,
+    palette: &super::options::DiffColorPalette,
     regex: Option<&regex::Regex>,
 ) -> String {
     if let Some(regex) = regex {
@@ -71,7 +90,7 @@ pub(super) fn render_word_diff(
             .iter()
             .map(|(tag, text)| (*tag, text.as_str()))
             .collect::<Vec<_>>();
-        render_word_changes(&changes, mode, color)
+        render_word_changes_with_palette(&changes, mode, color, palette)
     } else {
         let old_toks = word_tokens(old);
         let new_toks = word_tokens(new);
@@ -81,22 +100,93 @@ pub(super) fn render_word_diff(
                 .map(|change| (change.tag(), change.value()))
                 .collect(),
         );
-        render_word_changes(&changes, mode, color)
+        render_word_changes_with_palette(&changes, mode, color, palette)
     }
 }
 
-pub(super) fn render_word_changes(
+pub(super) fn format_word_diff_meta_line(
+    line: &str,
+    palette: &super::options::DiffColorPalette,
+) -> String {
+    if line.starts_with("* Unmerged path ")
+        || line.starts_with("Binary files ")
+        || palette.meta.is_empty()
+    {
+        line.to_string()
+    } else {
+        format!("{}{line}{GIT_COLOR_RESET}", palette.meta)
+    }
+}
+
+pub(super) fn format_word_diff_frag_line(
+    line: &str,
+    palette: &super::options::DiffColorPalette,
+) -> String {
+    let mut out = String::with_capacity(line.len() + 24);
+    if let Some((frag_part, func_part)) = split_frag_header(line) {
+        if !palette.frag.is_empty() {
+            out.push_str(&palette.frag);
+            out.push_str(frag_part);
+            out.push_str(GIT_COLOR_RESET);
+        } else {
+            out.push_str(frag_part);
+        }
+        if let Some(func_text) = func_part.strip_prefix(' ') {
+            out.push(' ');
+            if !func_text.is_empty() {
+                let func_color = if palette.func.is_empty() {
+                    GIT_COLOR_RESET
+                } else {
+                    palette.func.as_str()
+                };
+                out.push_str(func_color);
+                out.push_str(func_text);
+                out.push_str(GIT_COLOR_RESET);
+            }
+        } else if !func_part.is_empty() {
+            out.push_str(func_part);
+        }
+    } else if !palette.frag.is_empty() {
+        out.push_str(&palette.frag);
+        out.push_str(line);
+        out.push_str(GIT_COLOR_RESET);
+    } else {
+        out.push_str(line);
+    }
+    out
+}
+
+pub(super) fn format_word_diff_context_line(
+    content: &str,
+    mode: WordDiffMode,
+    color: bool,
+    palette: &super::options::DiffColorPalette,
+) -> String {
+    match (mode, color) {
+        (WordDiffMode::Porcelain, true) => {
+            format!(" {}{content}{GIT_COLOR_RESET}\n~\n", palette.context)
+        }
+        (WordDiffMode::Porcelain, false) => format!(" {content}\n~\n"),
+        (_, true) => format!("{}{content}{GIT_COLOR_RESET}\n", palette.context),
+        (_, false) => format!("{content}\n"),
+    }
+}
+
+pub(super) fn render_word_changes_with_palette(
     changes: &[(ChangeTag, &str)],
     mode: WordDiffMode,
     color: bool,
+    palette: &super::options::DiffColorPalette,
 ) -> String {
     if mode == WordDiffMode::Porcelain {
-        return render_word_porcelain(changes);
+        return render_word_porcelain_with_palette(changes, color, palette);
     }
 
-    // Plain / color: emit a running line per output line; removed-word runs are
-    // wrapped `[-…-]` and added runs `{+…+}` (or colored, bracket-less, when
-    // `color`). A newline token closes any open marker and breaks the line.
+    // Decouple delimiter style (`plain` keeps `[-...-]`/`{+...+}` brackets,
+    // `color` omits brackets) from ANSI colorization (`color` flag), matching
+    // Git's `t4034-diff-words.sh` contract. A newline token closes any open
+    // marker/color span and breaks the line.
+    let plain_markers = mode == WordDiffMode::Plain;
     let mut out = String::new();
     let mut run: Vec<&str> = Vec::new();
     let mut run_tag = ChangeTag::Equal;
@@ -106,27 +196,43 @@ pub(super) fn render_word_changes(
         }
         let text = run.concat();
         match tag {
-            ChangeTag::Equal => out.push_str(&text),
-            ChangeTag::Delete => {
-                if color {
-                    out.push_str("\x1b[31m");
+            ChangeTag::Equal => {
+                if color && !palette.context.is_empty() {
+                    out.push_str(&palette.context);
                     out.push_str(&text);
-                    out.push_str("\x1b[0m");
+                    out.push_str(GIT_COLOR_RESET);
                 } else {
-                    out.push_str("[-");
                     out.push_str(&text);
+                }
+            }
+            ChangeTag::Delete => {
+                if color && !palette.old.is_empty() {
+                    out.push_str(&palette.old);
+                }
+                if plain_markers {
+                    out.push_str("[-");
+                }
+                out.push_str(&text);
+                if plain_markers {
                     out.push_str("-]");
+                }
+                if color && !palette.old.is_empty() {
+                    out.push_str(GIT_COLOR_RESET);
                 }
             }
             ChangeTag::Insert => {
-                if color {
-                    out.push_str("\x1b[32m");
-                    out.push_str(&text);
-                    out.push_str("\x1b[0m");
-                } else {
+                if color && !palette.new.is_empty() {
+                    out.push_str(&palette.new);
+                }
+                if plain_markers {
                     out.push_str("{+");
-                    out.push_str(&text);
+                }
+                out.push_str(&text);
+                if plain_markers {
                     out.push_str("+}");
+                }
+                if color && !palette.new.is_empty() {
+                    out.push_str(GIT_COLOR_RESET);
                 }
             }
         }
@@ -151,7 +257,11 @@ pub(super) fn render_word_changes(
     out
 }
 
-pub(super) fn render_word_porcelain(changes: &[(ChangeTag, &str)]) -> String {
+pub(super) fn render_word_porcelain_with_palette(
+    changes: &[(ChangeTag, &str)],
+    color: bool,
+    palette: &super::options::DiffColorPalette,
+) -> String {
     let mut out = String::new();
     let mut run: Vec<&str> = Vec::new();
     let mut run_tag = ChangeTag::Equal;
@@ -159,14 +269,46 @@ pub(super) fn render_word_porcelain(changes: &[(ChangeTag, &str)]) -> String {
         if run.is_empty() {
             return;
         }
-        let prefix = match tag {
-            ChangeTag::Equal => ' ',
-            ChangeTag::Delete => '-',
-            ChangeTag::Insert => '+',
-        };
-        out.push(prefix);
-        out.push_str(&run.concat());
-        out.push('\n');
+        let text = run.concat();
+        match tag {
+            ChangeTag::Equal => {
+                out.push(' ');
+                if color && !palette.context.is_empty() {
+                    out.push_str(&palette.context);
+                    out.push_str(&text);
+                    out.push_str(GIT_COLOR_RESET);
+                } else {
+                    out.push_str(&text);
+                }
+                out.push('\n');
+            }
+            ChangeTag::Delete => {
+                if color && !palette.old.is_empty() {
+                    out.push_str(&palette.old);
+                    out.push('-');
+                    out.push_str(&text);
+                    out.push('\n');
+                    out.push_str(GIT_COLOR_RESET);
+                } else {
+                    out.push('-');
+                    out.push_str(&text);
+                    out.push('\n');
+                }
+            }
+            ChangeTag::Insert => {
+                if color && !palette.new.is_empty() {
+                    out.push_str(&palette.new);
+                    out.push('+');
+                    out.push_str(&text);
+                    out.push('\n');
+                    out.push_str(GIT_COLOR_RESET);
+                } else {
+                    out.push('+');
+                    out.push_str(&text);
+                    out.push('\n');
+                }
+            }
+        }
         run.clear();
     };
     for &(tag, token) in changes {

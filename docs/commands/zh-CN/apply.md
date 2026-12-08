@@ -117,3 +117,7 @@ apply rebuilds full-index binary patches without payload.
 
 - 新增 `--whitespace=<mode>`（`nowarn`、`warn`、`fix`、`strip`、`error`、`error-all`），并遵守 `apply.whitespace` 与 `core.whitespace` 配置规则。
 - 支持应用跨路径非重命名 `--no-index` 补丁（`a/pre` -> `b/post`，`t4065#5`）。
+
+## Wave AG 补充说明（`GAW-08`）
+
+- 完整支持 Git C 风格八进制与反斜杠引号路径解转义（`\"`、`\\`、`\a`/`\b`/`\f`/`\n`/`\r`/`\t`/`\v` 与三位八进制 UTF-8 序列如 `\303\274`），关闭 `DEFER-AP-01`（`TC-3106` / `t4120#9`），同时继续零写入拒绝 `\000`、非法 UTF-8/转义与路径逃逸。

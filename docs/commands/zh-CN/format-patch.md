@@ -217,3 +217,8 @@ format-patch signoff identity failures exit LBR-CLI-003.
 
 - 新增 `--description-file <path>` 用于从文件合成封面信正文（`TC-1504`；`DFP-25`）。
 - 补丁块头接入按驱动配置的 `diff.<driver>.xfuncname` 与 `diff.<driver>.funcname` 规则（`DFP-28`）。
+
+## Wave AG 补充说明（`DFP-01`）
+
+- **解除隐藏 `--all`（`DFP-01` / `#529`）**：`format-patch --all` 跨 SQLite 与 pure-Redb 枚举全部仓库引用作为修订起点。
+- **退出码 128 与块头规范化**：`--base=<commit>` 落在修订列表内退出 `128`（`fatal: base commit shouldn't be in revision list`），选项冲突退出 `128`，根提交及 `log` 管线补丁空旧侧块头规范化为 `@@ -0,0 +1 @@`。

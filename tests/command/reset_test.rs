@@ -2432,7 +2432,7 @@ fn test_reset_clears_single_pick_and_revert_state_matrix() {
         run_libra_command(&["revert", "--no-edit", &f1], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "S4a revert conflicts"
     );
     assert_cli_success(&run_libra_command(&["reset", "--hard"], p), "S4a reset");
@@ -2486,8 +2486,9 @@ fn test_reset_clears_single_pick_and_revert_state_matrix() {
     // `--merge` resets unmerged paths to the target and concludes stopped
     // sequences (RS-04 / ADR-RS-05; covered by `rs04_pick_*` / `rs04_revert_*`).
 
-    // Natural revert conflicts use stage 0. Keep recovery while those staged
-    // markers remain; clean staged resolutions and mixed resets may conclude.
+    // Natural revert conflicts now record unmerged stages 1/2/3 (`GIC-04` AC4).
+    // Keep recovery while staged conflict markers or missing blobs remain; clean
+    // staged resolutions and mixed resets may conclude.
     for multiple in [false, true] {
         for scenario in ["markers", "resolved", "mixed", "missing-blob"] {
             let (repo, first, second) = multi_revert_repo();
@@ -2498,15 +2499,26 @@ fn test_reset_clears_single_pick_and_revert_state_matrix() {
             if multiple {
                 args.push(&second);
             }
-            assert_eq!(run_libra_command(&args, p).status.code(), Some(128));
+            assert_eq!(run_libra_command(&args, p).status.code(), Some(1));
             let sidecar_path = p.join(".libra/revert-state.json");
             let before_sidecar = fs::read(&sidecar_path).expect("natural revert stop");
             let stages = run_libra_command(&["ls-files", "--unmerged"], p);
             assert_cli_success(&stages, "natural revert conflict listing");
-            assert!(stages.stdout.is_empty(), "natural revert uses stage 0");
+            assert!(
+                !stages.stdout.is_empty(),
+                "natural revert records unmerged stages 1/2/3"
+            );
             let marker_content = fs::read(p.join("a.txt")).expect("natural conflict content");
             assert!(String::from_utf8_lossy(&marker_content).contains("<<<<<<<"));
             let index_path = p.join(".libra/index");
+            if matches!(scenario, "markers" | "missing-blob") {
+                // Stage the marker worktree file to exercise `--soft` reset's
+                // stage-0 conflict-marker / missing-blob preservation guards.
+                assert_cli_success(
+                    &run_libra_command(&["add", "a.txt"], p),
+                    "stage conflicted a.txt for --soft guard test",
+                );
+            }
             let recoverable_index = fs::read(&index_path).expect("recoverable natural index");
             if scenario == "resolved" {
                 fs::write(p.join("a.txt"), "resolved\n").expect("resolve content");
@@ -2651,7 +2663,7 @@ fn test_reset_marks_multi_revert_and_continue_refuses() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "the first revert conflicts"
     );
     assert!(
@@ -2697,7 +2709,7 @@ fn test_reset_marks_multi_revert_and_continue_refuses() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128)
+        Some(1)
     );
     assert_cli_success(
         &run_libra_command(&["reset", "--hard", &target], p),
@@ -2730,7 +2742,7 @@ fn test_reset_conclusion_failure_stops_before_revert_state() {
                 run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
                     .status
                     .code(),
-                Some(128),
+                Some(1),
                 "the first revert conflicts"
             );
             let before = std::fs::read(p.join(".libra/revert-state.json")).expect("revert state");
@@ -2793,7 +2805,7 @@ fn test_reset_conclusion_does_not_clobber_a_reclaimed_revert_state() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "the first revert conflicts"
     );
     let reclaimed = r#"{"reclaimed_by":"a concurrent revert"}"#;
@@ -2832,7 +2844,7 @@ fn test_reset_does_not_conclude_a_sequence_started_after_it() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "the first revert conflicts"
     );
     let started_after = "started-after-the-reset";
@@ -2894,7 +2906,7 @@ fn test_reset_warns_when_a_stopped_state_cannot_be_read() {
             run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
                 .status
                 .code(),
-            Some(128),
+            Some(1),
             "{seam}: the first revert conflicts"
         );
         let before = std::fs::read(p.join(".libra/revert-state.json")).expect("revert state");
@@ -2950,7 +2962,7 @@ fn test_reset_warns_when_a_stopped_state_cannot_be_read() {
             };
             assert_eq!(
                 run_libra_command(&args, p).status.code(),
-                Some(128),
+                Some(1),
                 "revert conflicts"
             );
             let sidecar = p.join(".libra/revert-state.json");
@@ -3025,7 +3037,7 @@ fn test_reset_warns_when_the_revert_state_cannot_be_reread() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "the first revert conflicts"
     );
     let out = spawn_libra_command_with_env(
@@ -3069,7 +3081,7 @@ fn test_reset_conclusion_waits_for_a_concurrent_revert_lock_holder() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "the first revert conflicts"
     );
     let lock = std::fs::OpenOptions::new()
@@ -4918,7 +4930,7 @@ fn rs_f_revert_unmerged() -> RsFixture {
         run_libra_command(&["revert", "--no-edit", &first], &root)
             .status
             .code(),
-        Some(128)
+        Some(1)
     );
     rs_install_unmerged_revert_stages(&root, &first, &original_head, &original_content);
     RsFixture {
@@ -4940,7 +4952,7 @@ fn rs_f_multi_revert_unmerged() -> RsFixture {
         run_libra_command(&["revert", "--no-edit", &first, &second], &root)
             .status
             .code(),
-        Some(128)
+        Some(1)
     );
     rs_install_unmerged_revert_stages(&root, &first, &original_head, &original_content);
     RsFixture {
@@ -11345,4 +11357,355 @@ fn reset_hard_replaces_non_empty_dir_over_unmerged_stage2_t7104_csr214() {
             "nested {marker} sentinel must survive refusal"
         );
     }
+}
+
+fn gaw05_init_t4151_base_repo() -> (tempfile::TempDir, String) {
+    let repo = tempdir().expect("create t4151 repo");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    fs::write(p.join("file-1"), "1-base\n").expect("write file-1");
+    fs::write(p.join("file-2"), "2-base\n").expect("write file-2");
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit initial",
+    );
+    let base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    (repo, base)
+}
+
+#[test]
+fn gaw05_t4151_12_unborn_orphan_reset_am_3way_conflict_and_abort() {
+    let (repo, _base) = gaw05_init_t4151_base_repo();
+    let p = repo.path();
+
+    fs::write(p.join("file-1"), "1-changed\n").expect("write file-1");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add file-1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "change file-1", "--no-verify"], p),
+        "commit change",
+    );
+    let fp = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], p);
+    assert_cli_success(&fp, "format-patch");
+    let patch_dir = tempdir().expect("patch dir");
+    let patch_file = patch_dir.path().join("0001-change.patch");
+    fs::write(&patch_file, &fp.stdout).expect("write patch");
+
+    // 1. Exact upstream t4151#12 (TC-0081): checkout -f --orphan, reset, am -3.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "--orphan", "orphan"], p),
+        "checkout -f --orphan orphan",
+    );
+    assert_cli_success(&run_libra_command(&["reset"], p), "unborn mixed reset");
+    let staged = run_libra_command(&["ls-files"], p);
+    assert_cli_success(&staged, "ls-files after unborn reset");
+    assert!(
+        staged.stdout.is_empty(),
+        "index must be empty after unborn reset"
+    );
+
+    let am = run_libra_command(&["am", "-3", patch_file.to_str().unwrap()], p);
+    assert!(
+        !am.status.success(),
+        "am -3 must stop on conflict/overwrite on unborn branch"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("file-1")).expect("read file-1"),
+        "1-changed\n",
+        "untracked file-1 must not be overwritten"
+    );
+    let abort = run_libra_command(&["am", "--abort"], p);
+    assert_cli_success(&abort, "am --abort on unborn branch");
+    assert!(
+        !run_libra_command(&["rev-parse", "HEAD"], p)
+            .status
+            .success(),
+        "HEAD must stay unborn after abort"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], p).stdout).trim(),
+        "refs/heads/orphan"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("file-1")).expect("read file-1 after abort"),
+        "1-changed\n",
+        "pre-existing untracked file-1 must survive abort"
+    );
+
+    // 2. Clean-worktree unborn variant: remove file-1, am -3 pauses, am --abort restores unborn state.
+    fs::remove_file(p.join("file-1")).expect("remove file-1");
+    let am2 = run_libra_command(&["am", "-3", patch_file.to_str().unwrap()], p);
+    assert!(
+        !am2.status.success(),
+        "am -3 must pause when target missing on unborn branch"
+    );
+    assert_cli_success(
+        &run_libra_command(&["am", "--abort"], p),
+        "abort second unborn am",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "HEAD"], p)
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn gaw05_t4151_17_and_18_am_skip_and_abort_preserve_index_stat_info() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let (repo, base) = gaw05_init_t4151_base_repo();
+    let p = repo.path();
+
+    fs::write(p.join("file-1"), "1-patch\n").expect("write patch");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "patch file-1", "--no-verify"], p),
+        "commit patch",
+    );
+    let fp = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], p);
+    assert_cli_success(&fp, "format-patch");
+    let patch_dir = tempdir().expect("patch dir");
+    let patch_file = patch_dir.path().join("0001.patch");
+    fs::write(&patch_file, &fp.stdout).expect("write patch");
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &base], p),
+        "reset base",
+    );
+    fs::write(p.join("file-1"), "1-diverged\n").expect("write diverged");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add diverged");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "diverge file-1", "--no-verify"], p),
+        "commit diverged",
+    );
+
+    // Pin file-2 mtime to a fixed past epoch timestamp and refresh the index.
+    let fixed_mtime = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    fs::File::options()
+        .write(true)
+        .open(p.join("file-2"))
+        .expect("open file-2")
+        .set_modified(fixed_mtime)
+        .expect("set file-2 mtime");
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--refresh"], p),
+        "update-index --refresh",
+    );
+    let idx_before = git_internal::internal::index::Index::load(p.join(".libra/index"))
+        .expect("load index before");
+    let entry_before = idx_before.get("file-2", 0).expect("file-2 entry before");
+    let before_mtime = entry_before.mtime.clone();
+    let before_ctime = entry_before.ctime.clone();
+
+    // t4151#17 (TC-0098): `am --skip` preserves index stat info on file-2.
+    assert!(
+        !run_libra_command(&["am", patch_file.to_str().unwrap()], p)
+            .status
+            .success()
+    );
+    assert_cli_success(&run_libra_command(&["am", "--skip"], p), "am --skip");
+    let idx_after_skip = git_internal::internal::index::Index::load(p.join(".libra/index"))
+        .expect("load index after skip");
+    let entry_after_skip = idx_after_skip
+        .get("file-2", 0)
+        .expect("file-2 entry after skip");
+    assert_eq!(
+        entry_after_skip.mtime, before_mtime,
+        "am --skip must preserve mtime"
+    );
+    assert_eq!(
+        entry_after_skip.ctime, before_ctime,
+        "am --skip must preserve ctime"
+    );
+    assert_cli_success(
+        &run_libra_command(&["diff-files", "--exit-code", "--quiet"], p),
+        "diff-files clean after am --skip",
+    );
+
+    // t4151#18 (TC-0111): `am --abort` preserves index stat info on file-2.
+    assert!(
+        !run_libra_command(&["am", patch_file.to_str().unwrap()], p)
+            .status
+            .success()
+    );
+    assert_cli_success(&run_libra_command(&["am", "--abort"], p), "am --abort");
+    let idx_after_abort = git_internal::internal::index::Index::load(p.join(".libra/index"))
+        .expect("load index after abort");
+    let entry_after_abort = idx_after_abort
+        .get("file-2", 0)
+        .expect("file-2 entry after abort");
+    assert_eq!(
+        entry_after_abort.mtime, before_mtime,
+        "am --abort must preserve mtime"
+    );
+    assert_eq!(
+        entry_after_abort.ctime, before_ctime,
+        "am --abort must preserve ctime"
+    );
+    assert_cli_success(
+        &run_libra_command(&["diff-files", "--exit-code", "--quiet"], p),
+        "diff-files clean after am --abort",
+    );
+}
+
+#[test]
+fn gaw05_t4151_19_am_abort_fails_cleanly_keeping_blocking_dir() {
+    let (repo, base) = gaw05_init_t4151_base_repo();
+    let p = repo.path();
+
+    // Patch 1 modifies file-2; Patch 2 modifies file-1 (will conflict).
+    fs::write(p.join("file-2"), "2-from-patch1\n").expect("write file-2");
+    assert_cli_success(&run_libra_command(&["add", "file-2"], p), "add p1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "patch 1", "--no-verify"], p),
+        "commit p1",
+    );
+    fs::write(p.join("file-1"), "1-from-patch2\n").expect("write file-1");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add p2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "patch 2", "--no-verify"], p),
+        "commit p2",
+    );
+    let mbox = run_libra_command(&["format-patch", "--stdout", &format!("{base}..HEAD")], p);
+    assert_cli_success(&mbox, "format-patch series");
+    let patch_dir = tempdir().expect("patch dir");
+    let series = patch_dir.path().join("series.mbox");
+    fs::write(&series, &mbox.stdout).expect("write series");
+
+    // Diverge file-1 so patch 1 applies and patch 2 pauses.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &base], p),
+        "reset base",
+    );
+    fs::write(p.join("file-1"), "1-diverged\n").expect("write diverged");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add diverged");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "diverged", "--no-verify"], p),
+        "commit diverged",
+    );
+    let pre_am_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert!(
+        !run_libra_command(&["am", series.to_str().unwrap()], p)
+            .status
+            .success()
+    );
+    let paused_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_ne!(
+        paused_head, pre_am_head,
+        "patch 1 must have committed before patch 2 paused"
+    );
+
+    // Replace file-2 with a directory `file-2/` containing user data (t4151#19 / TC-0084).
+    fs::remove_file(p.join("file-2")).expect("rm file-2");
+    fs::create_dir_all(p.join("file-2")).expect("mkdir file-2");
+    fs::write(p.join("file-2/keep.txt"), "precious\n").expect("write keep.txt");
+
+    let blocked = run_libra_command(&["am", "--abort"], p);
+    assert_eq!(
+        blocked.status.code(),
+        Some(128),
+        "am --abort must fail cleanly when blocked by file-2/"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("file-2/keep.txt")).expect("keep.txt preserved"),
+        "precious\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        paused_head,
+        "HEAD must stay unchanged when clean_index fails"
+    );
+
+    // Once blocking directory is removed and file-2 restored to paused HEAD, abort succeeds.
+    fs::remove_dir_all(p.join("file-2")).expect("remove blocking dir");
+    fs::write(p.join("file-2"), "2-from-patch1\n").expect("restore p1 file-2");
+    assert_cli_success(
+        &run_libra_command(&["am", "--abort"], p),
+        "abort after clearing blocker",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        pre_am_head
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("file-2")).expect("restored base file-2"),
+        "2-base\n"
+    );
+}
+
+#[test]
+fn gaw05_t4151_20_am_abort_cleans_new_file_keeping_modified_file_2() {
+    let (repo, base) = gaw05_init_t4151_base_repo();
+    let p = repo.path();
+
+    // Patch 1 adds `new-file` (leaving `file-2` untouched); Patch 2 conflicts on `file-1`.
+    fs::write(p.join("new-file"), "brand-new\n").expect("write new-file");
+    assert_cli_success(&run_libra_command(&["add", "new-file"], p), "add new-file");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add new-file", "--no-verify"], p),
+        "commit p1",
+    );
+    fs::write(p.join("file-1"), "1-from-patch2\n").expect("write file-1");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add p2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "patch 2", "--no-verify"], p),
+        "commit p2",
+    );
+    let mbox = run_libra_command(&["format-patch", "--stdout", &format!("{base}..HEAD")], p);
+    assert_cli_success(&mbox, "format-patch series");
+    let patch_dir = tempdir().expect("patch dir");
+    let series = patch_dir.path().join("series.mbox");
+    fs::write(&series, &mbox.stdout).expect("write series");
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &base], p),
+        "reset base",
+    );
+    fs::write(p.join("file-1"), "1-diverged\n").expect("write diverged");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add diverged");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "diverged", "--no-verify"], p),
+        "commit diverged",
+    );
+    let pre_am_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert!(
+        !run_libra_command(&["am", series.to_str().unwrap()], p)
+            .status
+            .success()
+    );
+    assert!(
+        p.join("new-file").exists(),
+        "patch 1 must have created new-file"
+    );
+
+    // Modify untouched file-2 locally while paused (t4151#20 / TC-0085).
+    fs::write(p.join("file-2"), "2-local-edit\n").expect("edit file-2");
+
+    assert_cli_success(&run_libra_command(&["am", "--abort"], p), "am --abort");
+    assert!(
+        !p.join("new-file").exists(),
+        "new-file from patch 1 must be removed"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("file-2")).expect("read file-2"),
+        "2-local-edit\n",
+        "local edit on untouched file-2 must be preserved"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        pre_am_head,
+        "HEAD must return to pre-am commit"
+    );
 }

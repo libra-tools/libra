@@ -14005,3 +14005,330 @@ fn cfp03_branch_delete_merged_git_parity() {
     assert_eq!(parsed["data"]["dry_run"], false);
     assert_eq!(parsed["data"]["deleted"][0]["name"], "main");
 }
+
+/// GIC-07 (`#686`, AC1, TC-0233 / `t/t3200-branch.sh#95`):
+/// `branch -d` and `branch -D` refuse deleting a branch held by an active
+/// `bisect` session in THIS or ANY OTHER worktree on both SQLite and pure-Redb.
+#[test]
+fn branch_delete_refuses_active_bisect_in_worktree_tc0233() {
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "main"], p),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "email",
+    );
+    for (idx, content) in [(1, "1\n"), (2, "2\n"), (3, "3\n")] {
+        std::fs::write(p.join("a.txt"), content).unwrap();
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", &format!("c{idx}"), "--no-verify"], p),
+            "commit",
+        );
+    }
+
+    // Create linked worktree `my7` at `./my7` with branch `my7` via `--git-compat -b my7`.
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "--git-compat", "-b", "my7", "my7"], p),
+        "worktree add --git-compat -b my7 my7",
+    );
+    let wt = p.join("my7");
+    let wt_str = wt.to_str().expect("utf8 wt");
+    for (idx, content) in [(1, "w1\n"), (2, "w2\n")] {
+        std::fs::write(wt.join("w.txt"), content).unwrap();
+        assert_cli_success(
+            &run_libra_command(&["-C", wt_str, "add", "w.txt"], p),
+            "wt add",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "-C",
+                    wt_str,
+                    "commit",
+                    "-m",
+                    &format!("w{idx}"),
+                    "--no-verify",
+                ],
+                p,
+            ),
+            "wt commit",
+        );
+    }
+
+    // Start bisect in `my7` (detaching HEAD while recording `orig_head_name = "my7"`).
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "bisect", "start", "HEAD", "HEAD~2"], p),
+        "-C my7 bisect start HEAD HEAD~2",
+    );
+
+    // 1. `branch -d my7` from main worktree must fail with bisect in-use diagnostic.
+    let del_main = run_libra_command(&["branch", "-d", "my7"], p);
+    assert_eq!(del_main.status.code(), Some(1));
+    let del_main_err = String::from_utf8_lossy(&del_main.stderr);
+    assert!(
+        del_main_err.contains("cannot delete branch 'my7' used by worktree")
+            && del_main_err.contains("bisect"),
+        "expected bisect in-use error from main, got: {del_main_err}"
+    );
+
+    // 2. `branch -d my7` from inside `my7` itself must ALSO fail.
+    let del_wt = run_libra_command(&["-C", wt_str, "branch", "-d", "my7"], p);
+    assert_eq!(del_wt.status.code(), Some(1));
+    let del_wt_err = String::from_utf8_lossy(&del_wt.stderr);
+    assert!(
+        del_wt_err.contains("cannot delete branch 'my7' used by worktree")
+            && del_wt_err.contains("bisect"),
+        "expected bisect in-use error from wt, got: {del_wt_err}"
+    );
+
+    // 3. `branch -D my7` must ALSO fail while bisect holds `my7`.
+    let force_del = run_libra_command(&["branch", "-D", "my7"], p);
+    assert_eq!(force_del.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&force_del.stderr)
+            .contains("cannot delete branch 'my7' used by worktree"),
+        "branch -D must also refuse deleting bisect-held branch"
+    );
+
+    // Branch `my7` still exists.
+    assert_cli_success(
+        &run_libra_command(&["rev-parse", "--verify", "refs/heads/my7"], p),
+        "my7 still exists",
+    );
+
+    // After `bisect reset` and detaching `my7`, `branch -D my7` succeeds.
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "bisect", "reset"], p),
+        "-C my7 bisect reset",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "switch", "--detach", "HEAD"], p),
+        "detach wt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "my7"], p),
+        "branch -D my7 after bisect reset & detach",
+    );
+
+    // 4. Main-worktree bisect also guards its own `orig_head_name` branch against `branch -d`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "local-bisect"], p),
+        "switch local-bisect",
+    );
+    assert_cli_success(
+        &run_libra_command(&["bisect", "start", "HEAD", "HEAD~2"], p),
+        "main bisect start",
+    );
+    let del_local = run_libra_command(&["branch", "-d", "local-bisect"], p);
+    assert_eq!(del_local.status.code(), Some(1));
+    let del_local_err = String::from_utf8_lossy(&del_local.stderr);
+    assert!(
+        del_local_err.contains("cannot delete branch 'local-bisect' used by worktree")
+            && del_local_err.contains("bisect"),
+        "main bisect must guard local-bisect: {del_local_err}"
+    );
+}
+
+/// GIC-07 (`#686`, AC2, `DEFER-BR-02` / `t/t3200-branch.sh` #163, #164, #166, #167):
+/// global `-C` works with `branch.sort` validation (`TC-0236`), `--no-sort`
+/// (`TC-0295`/`TC-0297`), and explicit `--sort` override (`TC-0302`).
+#[test]
+fn branch_t3200_defer_br02_global_c_sort_controls_tc0236_tc0295_tc0302() {
+    let outer = tempdir().expect("outer tempdir");
+    let repo = outer.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo_str = repo.to_str().expect("utf8");
+
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "init", "--initial-branch", "main"],
+            outer.path(),
+        ),
+        "-C init",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "config", "user.name", "Test"],
+            outer.path(),
+        ),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "config", "user.email", "test@example.com"],
+            outer.path(),
+        ),
+        "email",
+    );
+    std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["-C", repo_str, "add", "a.txt"], outer.path()),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "commit", "-m", "c1", "--no-verify"],
+            outer.path(),
+        ),
+        "c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", repo_str, "branch", "alpha"], outer.path()),
+        "branch alpha",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", repo_str, "branch", "zeta"], outer.path()),
+        "branch zeta",
+    );
+
+    // TC-0295 / TC-0297 / TC-0302 (`t3200#163,#164,#166`): configured `branch.sort=-refname`,
+    // overridden by `--no-sort` and `--sort=refname`.
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "config", "branch.sort", "-refname"],
+            outer.path(),
+        ),
+        "set branch.sort=-refname",
+    );
+    let desc = run_libra_command(
+        &["-C", repo_str, "branch", "--format=%(refname:short)"],
+        outer.path(),
+    );
+    assert_cli_success(&desc, "branch with configured -refname");
+    let desc_lines: Vec<&str> = std::str::from_utf8(&desc.stdout).unwrap().lines().collect();
+    assert_eq!(desc_lines, vec!["zeta", "main", "alpha"]);
+
+    let no_sort = run_libra_command(
+        &[
+            "-C",
+            repo_str,
+            "branch",
+            "--no-sort",
+            "--format=%(refname:short)",
+        ],
+        outer.path(),
+    );
+    assert_cli_success(&no_sort, "branch --no-sort");
+    let no_sort_lines: Vec<&str> = std::str::from_utf8(&no_sort.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(no_sort_lines, vec!["alpha", "main", "zeta"]);
+
+    let asc = run_libra_command(
+        &[
+            "-C",
+            repo_str,
+            "branch",
+            "--sort=refname",
+            "--format=%(refname:short)",
+        ],
+        outer.path(),
+    );
+    assert_cli_success(&asc, "branch --sort=refname");
+    let asc_lines: Vec<&str> = std::str::from_utf8(&asc.stdout).unwrap().lines().collect();
+    assert_eq!(asc_lines, vec!["alpha", "main", "zeta"]);
+
+    // TC-0236 (`t3200#167`): invalid `branch.sort` fails with diagnostic (and `--no-sort` overrides it).
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "config", "branch.sort", "invalid-sort-key"],
+            outer.path(),
+        ),
+        "set invalid branch.sort",
+    );
+    let bad = run_libra_command(&["-C", repo_str, "branch"], outer.path());
+    assert!(!bad.status.success(), "invalid branch.sort must fail");
+    let override_bad = run_libra_command(
+        &[
+            "-C",
+            repo_str,
+            "branch",
+            "--no-sort",
+            "--format=%(refname:short)",
+        ],
+        outer.path(),
+    );
+    assert_cli_success(&override_bad, "--no-sort overrides invalid branch.sort");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn branch_delete_fails_closed_when_sqlite_bisect_table_missing() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--initial-branch", "main"], p, &env),
+        "init sqlite repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Test"], p, &env),
+        "set name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "test@example.com"], p, &env),
+        "set email",
+    );
+    fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "initial", "--no-verify"], p, &env),
+        "commit",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "topic"], p, &env),
+        "create topic branch",
+    );
+
+    // Drop `bisect_state` after migrations have already run (simulating DB
+    // corruption or an incomplete migration) and verify both `-d` and `-D`
+    // fail closed without deleting `topic`.
+    let db_url = format!(
+        "sqlite://{}?mode=rw",
+        p.join(".libra").join("libra.db").display()
+    );
+    let mut opts = sea_orm::ConnectOptions::new(db_url);
+    opts.max_connections(1);
+    let db = Database::connect(opts).await.expect("connect sqlite");
+    db.execute_raw(Statement::from_string(
+        sea_orm::DatabaseBackend::Sqlite,
+        "DROP TABLE bisect_state".to_string(),
+    ))
+    .await
+    .expect("drop bisect_state");
+    db.close().await.expect("close sqlite");
+
+    for flag in ["-d", "-D"] {
+        let del = run_libra_command_with_env(&["branch", flag, "topic"], p, &env);
+        assert!(
+            !del.status.success(),
+            "branch {flag} must fail closed when bisect_state table is missing; stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&del.stdout),
+            String::from_utf8_lossy(&del.stderr),
+        );
+        let stderr = String::from_utf8_lossy(&del.stderr);
+        assert!(
+            stderr.contains("bisect"),
+            "expected bisect probe error in stderr for branch {flag}, got: {stderr}"
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(&["rev-parse", "--verify", "refs/heads/topic"], p, &env),
+            "topic branch must remain intact after fail-closed delete",
+        );
+    }
+}

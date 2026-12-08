@@ -3399,3 +3399,79 @@ fn plm03_rev_list_malformed_generic_ref_fails_closed_redb() {
         "expected corrupt generic ref error on redb, got:\n{stderr}"
     );
 }
+
+#[test]
+fn gaw05_t6102_non_commit_parent_rev_list_objects_diagnostic() {
+    // Upstream t6102-rev-list-unexpected-objects.sh#8-#9 (TC-3498):
+    // test both an unborn repository and a born repository so rev-list never
+    // misreports unborn HEAD when given an explicit broken commit OID.
+    for is_born in [false, true] {
+        let repo = if is_born {
+            create_committed_repo_via_cli()
+        } else {
+            let dir = tempdir().expect("tempdir");
+            init_repo_via_cli(dir.path());
+            configure_identity_via_cli(dir.path());
+            dir
+        };
+        let p = repo.path();
+
+        // Create a blob via hash-object and a tree via mktree (t6102#8 setup).
+        let blob_out =
+            run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], p, "blob-data\n");
+        assert_cli_success(&blob_out, "hash-object blob");
+        let blob_oid = String::from_utf8_lossy(&blob_out.stdout).trim().to_string();
+
+        let tree_input = format!("100644 blob {blob_oid}\tfile.txt\n");
+        let tree_out = run_libra_command_with_stdin(&["mktree"], p, &tree_input);
+        assert_cli_success(&tree_out, "mktree");
+        let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+        let tag_body = format!(
+            "object {blob_oid}\ntype blob\ntag badtag\ntagger A <a@example.com> 1700000000 +0000\n\nbad tag\n"
+        );
+        let tag_out = run_libra_command_with_stdin(
+            &["hash-object", "-t", "tag", "-w", "--stdin"],
+            p,
+            &tag_body,
+        );
+        assert_cli_success(&tag_out, "hash-object tag");
+        let tag_oid = String::from_utf8_lossy(&tag_out.stdout).trim().to_string();
+
+        for (kind, bad_parent) in [("blob", &blob_oid), ("tree", &tree_oid), ("tag", &tag_oid)] {
+            let commit_body = format!(
+                "tree {tree_oid}\nparent {bad_parent}\nauthor A <a@example.com> 1700000000 +0000\ncommitter A <a@example.com> 1700000000 +0000\n\nbroken {kind} parent\n"
+            );
+            let commit_out = run_libra_command_with_stdin(
+                &["hash-object", "-t", "commit", "-w", "--stdin"],
+                p,
+                &commit_body,
+            );
+            assert_cli_success(&commit_out, "hash-object broken commit");
+            let broken_commit = String::from_utf8_lossy(&commit_out.stdout)
+                .trim()
+                .to_string();
+
+            for args in [
+                vec!["rev-list", "--objects", broken_commit.as_str()],
+                vec!["rev-list", broken_commit.as_str()],
+            ] {
+                let out = run_libra_command(&args, p);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(
+                    out.status.code(),
+                    Some(128),
+                    "expected exit 128 for {args:?} (born={is_born}, parent_kind={kind}), stderr:\n{stderr}"
+                );
+                assert!(
+                    stderr.contains("not a commit") && stderr.contains(bad_parent),
+                    "expected 'not a commit' with parent OID {bad_parent} for {args:?}, got:\n{stderr}"
+                );
+                assert!(
+                    !stderr.contains("unborn"),
+                    "must not misreport unborn HEAD for explicit broken commit:\n{stderr}"
+                );
+            }
+        }
+    }
+}

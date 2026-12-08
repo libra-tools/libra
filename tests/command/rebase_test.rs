@@ -7760,32 +7760,75 @@ fn rebase_merge_backend_flags_are_accepted() {
     }
 }
 
-/// #523 scenario 2: `--apply` names a backend Libra does not have; it is now
-/// diagnosed explicitly (`LBR-UNSUPPORTED-001`) instead of clap's unknown
-/// option, and the branch is untouched.
+/// `LSD-27`: `--apply` executes apply-compatible commit replay while rejecting
+/// merge-only backend options (`-i`, `-r`, `-s`, `-X`, `-x`, `--update-refs`,
+/// `--autosquash`, `--empty`) with Git's exit 128 diagnostics.
 #[test]
 fn rebase_apply_backend_is_diagnosed() {
     let repo = diverged_rebase_repo();
     let before = run_libra_command(&["rev-parse", "HEAD"], repo.path());
-    let out = run_libra_command(&["rebase", "--apply", "main"], repo.path());
-    assert_eq!(
-        out.status.code(),
-        Some(128),
-        "rebase --apply must fail with the unsupported class: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("LBR-UNSUPPORTED-001")
-            && stderr.contains("apply backend")
-            && stderr.contains("merge backend"),
-        "the diagnostic must name the missing backend: {stderr}"
-    );
-    let after = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    for (args, expected_needle) in [
+        (
+            vec!["rebase", "--apply", "-i", "main"],
+            "apply options and merge options cannot be used together",
+        ),
+        (
+            vec!["rebase", "--apply", "-r", "main"],
+            "--rebase-merges requires the merge backend",
+        ),
+        (
+            vec!["rebase", "--apply", "-s", "ort", "main"],
+            "--strategy requires the merge backend",
+        ),
+        (
+            vec!["rebase", "--apply", "-X", "ours", "main"],
+            "--strategy requires the merge backend",
+        ),
+        (
+            vec!["rebase", "--apply", "-x", "true", "main"],
+            "--exec requires the merge backend",
+        ),
+        (
+            vec!["rebase", "--apply", "--update-refs", "main"],
+            "--update-refs requires the merge backend",
+        ),
+        (
+            vec!["rebase", "--apply", "--autosquash", "main"],
+            "--autosquash requires the merge backend",
+        ),
+        (
+            vec!["rebase", "--apply", "--empty=keep", "main"],
+            "--empty requires the merge backend",
+        ),
+    ] {
+        let out = run_libra_command(&args, repo.path());
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "rebase {args:?} must exit 128: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_needle),
+            "rebase {args:?} stderr mismatch: {stderr}"
+        );
+    }
+    let after_rejected = run_libra_command(&["rev-parse", "HEAD"], repo.path());
     assert_eq!(
         String::from_utf8_lossy(&before.stdout),
+        String::from_utf8_lossy(&after_rejected.stdout),
+        "rejected apply+merge flag combinations must not move the branch"
+    );
+
+    // Plain `rebase --apply main` succeeds and replays commits cleanly.
+    let ok = run_libra_command(&["rebase", "--apply", "main"], repo.path());
+    assert_cli_success(&ok, "rebase --apply main");
+    let after = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_ne!(
+        String::from_utf8_lossy(&before.stdout),
         String::from_utf8_lossy(&after.stdout),
-        "a refused backend must not move the branch"
+        "rebase --apply must replay commits onto main"
     );
 }
 
@@ -10465,14 +10508,20 @@ fn saa08_rebase_cli_flags_strategy_options_and_show_current_patch_t3400_31() {
         assert!(stderr.contains(needle), "{args:?}: {stderr}");
     }
 
-    // 3. `--apply` remains explicitly classified as `LBR-UNSUPPORTED-001`.
+    // 3. `--apply` rejects merge-only options (`-s`/`-r`) with exit 128.
     let apply_out = run_libra_command(
-        &["rebase", "--apply", "-f", "--onto", &init_oid, "HEAD^"],
+        &[
+            "rebase", "--apply", "-s", "ort", "--onto", &init_oid, "HEAD^",
+        ],
         p,
     );
     assert_eq!(apply_out.status.code(), Some(128));
-    let (_, apply_rep) = parse_cli_error_stderr(&apply_out.stderr);
-    assert_eq!(apply_rep.error_code, "LBR-UNSUPPORTED-001");
+    let (apply_stderr, apply_rep) = parse_cli_error_stderr(&apply_out.stderr);
+    assert_eq!(apply_rep.error_code, "LBR-CLI-002");
+    assert!(
+        apply_stderr.contains("--strategy requires the merge backend"),
+        "unexpected stderr: {apply_stderr}"
+    );
 
     // 4. `--show-current-patch` fails with exit 128 when idle.
     let idle = run_libra_command(&["rebase", "--show-current-patch"], p);
@@ -11271,5 +11320,259 @@ fn rebase_across_mode_change_dir_symlink_t3433_csr214() {
             assert_eq!(fs::read_to_string(p.join("item")).unwrap(), "plain file\n");
         }
         assert_eq!(fs::read_to_string(p.join("note.txt")).unwrap(), "v1\n");
+    }
+}
+
+/// LSD-27 (`#1040`, TC-2368/2395/2409) & GIC-07 (`TC-0421/0422`):
+/// `rebase --apply` supports conflict -> `--continue` (recording `(pick)` in
+/// HEAD reflog, unlike `--merge` which records `(continue)`), `--skip`, and
+/// `--abort` with and without `GIT_REFLOG_ACTION`, and fires `post-checkout`
+/// on both `--merge` and `--apply`.
+#[test]
+fn rebase_apply_continue_skip_abort_reflog() {
+    let setup_conflict = || {
+        let dir = tempdir().expect("tempdir");
+        let p = dir.path();
+        init_repo_via_cli(p);
+        configure_identity_via_cli(p);
+        fs::write(p.join("f.txt"), "base\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "-c", "topic"], p), "topic");
+        fs::write(p.join("ok1.txt"), "ok1\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "ok1.txt"], p), "add ok1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "pick-one", "--no-verify"], p),
+            "commit pick-one",
+        );
+        fs::write(p.join("f.txt"), "topic-edit\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add conflict");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "conflict-commit", "--no-verify"], p),
+            "commit conflict",
+        );
+        fs::write(p.join("ok2.txt"), "ok2\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "ok2.txt"], p), "add ok2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "pick-two", "--no-verify"], p),
+            "commit pick-two",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        fs::write(p.join("f.txt"), "main-edit\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add main");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "main-change", "--no-verify"], p),
+            "commit main",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "topic"], p), "switch topic");
+        dir
+    };
+
+    for action_env in [None, Some("my-reflog-action")] {
+        let prefix = action_env.unwrap_or("rebase");
+        let env_pairs: Vec<(&str, &str)> = action_env
+            .into_iter()
+            .map(|v| ("GIT_REFLOG_ACTION", v))
+            .collect();
+
+        // 1. --apply + conflict + --continue -> HEAD reflog uses `(pick)` for resolved commit
+        {
+            let repo = setup_conflict();
+            let p = repo.path();
+            let main_oid =
+                String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], p).stdout)
+                    .trim()
+                    .to_string();
+            let orig_topic =
+                String::from_utf8_lossy(&run_libra_command(&["rev-parse", "topic"], p).stdout)
+                    .trim()
+                    .to_string();
+
+            let start = run_libra_command_with_env(&["rebase", "--apply", "main"], p, &env_pairs);
+            assert!(!start.status.success(), "expected conflict on --apply");
+            fs::write(p.join("f.txt"), "resolved\n").unwrap();
+            assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "stage resolved");
+            let cont = run_libra_command_with_env(&["rebase", "--continue"], p, &env_pairs);
+            assert_cli_success(&cont, "rebase --apply --continue");
+
+            let head_gs = run_libra_command(&["log", "-g", "--format=%gs", "-5"], p);
+            assert_cli_success(&head_gs, "HEAD reflog after --apply continue");
+            let head_lines: Vec<String> = String::from_utf8_lossy(&head_gs.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                head_lines,
+                vec![
+                    format!("{prefix} (finish): returning to refs/heads/topic"),
+                    format!("{prefix} (pick): pick-two"),
+                    format!("{prefix} (pick): conflict-commit"),
+                    format!("{prefix} (pick): pick-one"),
+                    format!("{prefix} (start): checkout main"),
+                ]
+            );
+
+            let br_gs = run_libra_command(&["log", "-g", "--format=%gs", "-2", "topic"], p);
+            assert_cli_success(&br_gs, "topic reflog after --apply continue");
+            let br_lines: Vec<String> = String::from_utf8_lossy(&br_gs.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                br_lines,
+                vec![
+                    format!("{prefix} (finish): refs/heads/topic onto {main_oid}"),
+                    "commit: pick-two".to_string(),
+                ]
+            );
+            let prev_topic = run_libra_command(&["rev-parse", "topic@{1}"], p);
+            assert_cli_success(&prev_topic, "topic@{1}");
+            assert_eq!(
+                String::from_utf8_lossy(&prev_topic.stdout).trim(),
+                orig_topic
+            );
+        }
+
+        // 2. --apply + conflict + --skip
+        {
+            let repo = setup_conflict();
+            let p = repo.path();
+            let main_oid =
+                String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], p).stdout)
+                    .trim()
+                    .to_string();
+            let start = run_libra_command_with_env(&["rebase", "--apply", "main"], p, &env_pairs);
+            assert!(!start.status.success(), "expected conflict on --apply");
+            let skip = run_libra_command_with_env(&["rebase", "--skip"], p, &env_pairs);
+            assert_cli_success(&skip, "rebase --apply --skip");
+
+            let head_gs = run_libra_command(&["log", "-g", "--format=%gs", "-4"], p);
+            assert_cli_success(&head_gs, "HEAD reflog after --apply skip");
+            let head_lines: Vec<String> = String::from_utf8_lossy(&head_gs.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                head_lines,
+                vec![
+                    format!("{prefix} (finish): returning to refs/heads/topic"),
+                    format!("{prefix} (pick): pick-two"),
+                    format!("{prefix} (pick): pick-one"),
+                    format!("{prefix} (start): checkout main"),
+                ]
+            );
+            let br_gs = run_libra_command(&["log", "-g", "--format=%gs", "-1", "topic"], p);
+            assert_cli_success(&br_gs, "topic reflog after --apply skip");
+            assert_eq!(
+                String::from_utf8_lossy(&br_gs.stdout).trim(),
+                format!("{prefix} (finish): refs/heads/topic onto {main_oid}")
+            );
+        }
+
+        // 3. --apply + conflict + --abort (branch reflog untouched)
+        {
+            let repo = setup_conflict();
+            let p = repo.path();
+            let br_before = String::from_utf8_lossy(
+                &run_libra_command(&["log", "-g", "--format=%gs", "topic"], p).stdout,
+            )
+            .to_string();
+            let start = run_libra_command_with_env(&["rebase", "--apply", "main"], p, &env_pairs);
+            assert!(!start.status.success(), "expected conflict on --apply");
+            let abort = run_libra_command_with_env(&["rebase", "--abort"], p, &env_pairs);
+            assert_cli_success(&abort, "rebase --apply --abort");
+
+            let head_gs = run_libra_command(&["log", "-g", "--format=%gs", "-3"], p);
+            assert_cli_success(&head_gs, "HEAD reflog after --apply abort");
+            let head_lines: Vec<String> = String::from_utf8_lossy(&head_gs.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                head_lines,
+                vec![
+                    format!("{prefix} (abort): returning to refs/heads/topic"),
+                    format!("{prefix} (pick): pick-one"),
+                    format!("{prefix} (start): checkout main"),
+                ]
+            );
+            let br_after = String::from_utf8_lossy(
+                &run_libra_command(&["log", "-g", "--format=%gs", "topic"], p).stdout,
+            )
+            .to_string();
+            assert_eq!(
+                br_before, br_after,
+                "abort must not append to branch reflog"
+            );
+        }
+    }
+
+    // 4. GIC-07 (`TC-0421/#0422`): post-checkout hook fires on both `--merge` and `--apply`.
+    #[cfg(unix)]
+    for mode in ["--merge", "--apply"] {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = tempdir().expect("hook tempdir");
+        let p = repo.path();
+        init_repo_via_cli(p);
+        configure_identity_via_cli(p);
+        fs::write(p.join("a.txt"), "1\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+            "c1",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "-c", "topic"], p), "topic");
+        fs::write(p.join("b.txt"), "2\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "b.txt"], p), "add b");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+            "c2",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "main");
+        fs::write(p.join("c.txt"), "3\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "c.txt"], p), "add c");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c3", "--no-verify"], p),
+            "c3",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "topic"], p), "topic");
+
+        let hooks_dir = p.join(".libra/hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let hook_log = p.join("post-checkout.log");
+        let hook_path = hooks_dir.join("post-checkout");
+        fs::write(
+            &hook_path,
+            format!(
+                "#!/bin/sh\necho \"$1 $2 $3\" >> \"{}\"\n",
+                hook_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let old_head =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+                .trim()
+                .to_string();
+        let onto_oid =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], p).stdout)
+                .trim()
+                .to_string();
+
+        assert_cli_success(
+            &run_libra_command(&["rebase", mode, "main"], p),
+            &format!("rebase {mode} main with post-checkout hook"),
+        );
+        let recorded = fs::read_to_string(&hook_log).expect("post-checkout hook must run");
+        assert_eq!(
+            recorded.trim(),
+            format!("{old_head} {onto_oid} 1"),
+            "post-checkout args for rebase {mode}"
+        );
     }
 }

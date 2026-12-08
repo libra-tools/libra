@@ -211,3 +211,7 @@ tag refs whose object exists in the store.
 
 - Supports `refs/replace/*` and dynamic `GIT_REPLACE_REF_BASE` ref updates synchronized with `libra replace` (`CSN-03`).
 - Handles C-style quoted path/ref tokens (including escaped LF) in `--stdin` transactions (`PLM-01`).
+
+## Wave AG Notes (`CFP-19`)
+
+- Persists arbitrary `refs/*` custom namespaces (for example `refs/pull/42/head` and `refs/bundles/*`) in `generic_reference` across both SQLite and pure-Redb backends, advertised in local fetch and pruned cleanly (`TC-1382`, `TC-1384`).

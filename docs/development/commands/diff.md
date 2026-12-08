@@ -174,3 +174,8 @@ flowchart TD
 ## Wave AF（2026-12-07，`LSD-22` / `LSD-25` / `LSD-26`）
 
 - 新增 `--line-prefix`、`--output-indicator-{new,old,context}`、`--no-color-moved-ws` 并统一全模式 `--diff-filter` 校验与过滤。
+
+## Wave AG（2026-12-08，`PLM-09` / `#839`、`GIC-09` / `#801`）
+
+- `PLM-09`（`#839`）：解耦 `--word-diff=plain --color=always` 界定符与 ANSI 颜色、接入按文件 `.gitattributes` `diff.<driver>.wordRegex` > `diff.wordRegex` > 默认（`TC-1309`/`1310`）、为 `--histogram` 补齐 xdiff 偏移/合并组压缩重算（`t4074`）及 `ColorMovedMode::Plain`（`TC-1193`）。
+- `GIC-09`（`#801`）：接入全局 `--attr-source` / `GIT_ATTR_SOURCE`（有界 tag 解包）与裸仓 `<storage>/info/attributes` 加载，并支持裸仓 rev-vs-rev `diff`。

@@ -1386,12 +1386,12 @@ fn concurrent_linked_merge_and_revert_conflicts_do_not_cross() {
         "the worktree that merged reports its merge: {wt_text}"
     );
     assert!(
-        !wt_text.contains("revert in progress"),
+        !wt_text.contains("you are currently reverting commit"),
         "and not main's revert: {wt_text}"
     );
     let main_text = text_of(main);
     assert!(
-        main_text.contains("revert in progress"),
+        main_text.contains("you are currently reverting commit"),
         "main reports its revert: {main_text}"
     );
     assert!(
@@ -11006,6 +11006,12 @@ fn eol_consumer_am_accepts_clean_representation_and_preserves_real_edits(auto: b
         if dirty {
             fs::write(repo.join("probe.ps1"), b"real change\r\n").unwrap();
         }
+        // Stage `probe.ps1`: when it only has a clean CRLF representation
+        // (`!dirty`), `add` keeps the index clean and `am` succeeds; when it
+        // has a real edit (`dirty`), `add` dirties the index so `am` refuses
+        // with Git's dirty-index guard (`DFP-01` / `TC-0109`) while preserving
+        // HEAD and `probe.ps1` untouched.
+        i1062_ok(&repo, &["add", "probe.ps1"]);
         let before = i1062_ok(&repo, &["rev-parse", "HEAD"]);
         let bytes = fs::read(repo.join("probe.ps1")).unwrap();
         let output = i1062_run(&repo, &["am", patch.to_str().unwrap()]);

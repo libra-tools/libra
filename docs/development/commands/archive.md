@@ -8,7 +8,7 @@
 
 - 兼容级别：`partial`（Issue #545 全部 13 张实施卡已收口）。
 - 已对齐 Git 行为：tree-ish 全来源解析与单次取样默认时间（commit 取 committer time、tree/`REV:path` 取单次采样 now）；空归档（commit tar 10240B `pax_global_header` `comment=<oid>`、tree tar 10240B 零块、prefix 目录空归档、空 ZIP、export-ignore 全排除空归档、空子树丢弃空目录队列）；唯一 `OsString` 原始 argv 投影（重复 `--prefix` 对后续 `--add-file`/`--add-virtual-file` 顺序生效、`--add-file` 保留嵌套相对路径、C 风格引号虚拟文件、`-0`..`-9` 与 `--compression-level` 最后值生效且 ZIP level 0 走 Stored、`-f`/`-o` 附值、`-l`/`-v` 布尔不吞分离值、`--end-of-options` 局部终止）；按需显式目录条目（`ArchiveSource::Directory`、`0o755`、末尾 `/`）与 `--verbose` 目录行；`--remote=.` 本地同管线归档、与 extra-file 互斥、`uploadarchive.allowUnreachable`（大小写不敏感）不可达对象门控；`--list` 仓库外内建四项（`tar`、`tgz`、`tar.gz`、`zip`）与仓库内只读本地 `tar.<name>.{command,remote}` 过滤名投影（不建库、不触碰 global/system DB、不执行命令）。
-- 显式延后/不支持：`export-subst`（DEFER-AR-02）、非 `.` `--remote` / `--exec`（DEFER-AR-01，`LBR-UNSUPPORTED-001`）、自定义 filter 命令执行（DEFER-AR-11）、global/system filter 投影（DEFER-AR-14）、`--git-dir` bare `:(attr:...)`（DEFER-AR-15）。
+- 显式延后/不支持：原 `DEFER-AR-01/02/11/14` 已在 Wave AE 收口，原 `DEFER-AR-15`（`--git-dir` bare `:(attr:...)` 与 `--attr-source` / `GIT_ATTR_SOURCE`）已在 Wave AG（`GIC-09` / `#801`）收口。
 
 ## 设计方案
 
@@ -52,3 +52,4 @@ flowchart TD
 - 禁止重命名 `ArchiveArgs` 的 `output`、`add_file`、`paths` clap arg ID（`static_metadata.rs:367-369`），且每个可见选项必须带非空 `///` 文档注释（`compat_help_flag_descriptions`）。
 - 任何行为变更必须同步用户中英文文档、`COMPATIBILITY.md` 与 SQLite/Redb 回归测试。
 - 2026-12-06（Wave AE `GAW-03` / `#545`、`PLM-01` / `#479`）：支持自定义 `tar.<name>.command` 只读配置级联与执行、非 `.` `--remote=<repo>`/`--exec=<cmd>` 与 `upload-archive`、裸仓 `:(attr:...)` pathspec、`export-subst` 占位符展开、POSIX PAX 扩展头及 `mktree` `TC-0142`。
+- 2026-12-08（Wave AG `GIC-09` / `#801`）：接入全局 `--attr-source` / `GIT_ATTR_SOURCE`（有界 tag 解包）与裸仓 `<storage>/info/attributes` pinned no-follow 加载，收口 `DEFER-AR-15`（`TC-0146`、`TC-1065`）。

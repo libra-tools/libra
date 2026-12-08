@@ -41,6 +41,345 @@ pub mod ssh_client; // to support SSH transport (ssh:// and git@host:path)
 pub(crate) mod ssh_github_port443; // opt-in `ssh.github.com:443` repair after a cut GitHub SSH connection
 pub mod v2; // issues/15: Git wire protocol v2 negotiation, ls-refs and fetch over smart HTTP
 
+/// `GIT_TRACE_PACKET` and `GIT_TRACE_PACKFILE` wire/packfile trace helpers
+/// (`CFP-01` / `DEFER-CLN-02` / `t5558`).
+pub mod packet_trace {
+    use std::{
+        fs::{self, OpenOptions},
+        io::{self, Read, Write},
+        path::{Path, PathBuf},
+    };
+
+    use chrono::Local;
+
+    use super::DiscRef;
+    use crate::git_protocol::{PktFrame, read_pkt_frame};
+
+    pub const GIT_TRACE_PACKET_ENV: &str = "GIT_TRACE_PACKET";
+    pub const GIT_TRACE_PACKFILE_ENV: &str = "GIT_TRACE_PACKFILE";
+    const MAX_TRACE_FD: u32 = 1023;
+    const MAX_TRACED_PACKETS_PER_BUFFER: usize = 16_384;
+
+    #[derive(Debug, Clone)]
+    struct TraceContext {
+        tag: &'static str,
+        packet_path_override: Option<PathBuf>,
+        packfile_path_override: Option<PathBuf>,
+    }
+
+    tokio::task_local! {
+        static ACTIVE_TRACE_CONTEXT: TraceContext;
+    }
+
+    fn parse_disabled_or_path(raw: &str) -> Option<&str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return None;
+        }
+        Some(trimmed)
+    }
+
+    fn resolve_file_target_against(raw: &str, base_dir: &Path) -> Option<PathBuf> {
+        let trimmed = parse_disabled_or_path(raw)?;
+        if trimmed == "1"
+            || trimmed == "2"
+            || trimmed.eq_ignore_ascii_case("true")
+            || (trimmed.bytes().all(|b| b.is_ascii_digit())
+                && trimmed.parse::<u32>().is_ok_and(|fd| fd <= MAX_TRACE_FD))
+        {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            Some(base_dir.join(path))
+        }
+    }
+
+    /// Run `fut` with a scoped packet-trace tag (e.g. `"clone"`) and relative
+    /// `GIT_TRACE_PACKET` / `GIT_TRACE_PACKFILE` paths anchored to `base_dir`
+    /// before any `set_current_dir` call.
+    pub async fn with_trace_context<F: std::future::Future>(
+        tag: &'static str,
+        base_dir: &Path,
+        fut: F,
+    ) -> F::Output {
+        let packet_path_override = std::env::var(GIT_TRACE_PACKET_ENV)
+            .ok()
+            .and_then(|raw| resolve_file_target_against(&raw, base_dir));
+        let packfile_path_override = std::env::var(GIT_TRACE_PACKFILE_ENV)
+            .ok()
+            .and_then(|raw| parse_disabled_or_path(&raw).map(str::to_string))
+            .map(|raw| {
+                let p = PathBuf::from(&raw);
+                if p.is_absolute() { p } else { base_dir.join(p) }
+            });
+        ACTIVE_TRACE_CONTEXT
+            .scope(
+                TraceContext {
+                    tag,
+                    packet_path_override,
+                    packfile_path_override,
+                },
+                fut,
+            )
+            .await
+    }
+
+    enum PacketSink {
+        Stderr,
+        File(PathBuf),
+        #[cfg(unix)]
+        Fd(u32),
+    }
+
+    fn resolve_packet_sink() -> Option<PacketSink> {
+        let raw = std::env::var(GIT_TRACE_PACKET_ENV).ok()?;
+        let trimmed = parse_disabled_or_path(&raw)?;
+        if trimmed == "1" || trimmed == "2" || trimmed.eq_ignore_ascii_case("true") {
+            return Some(PacketSink::Stderr);
+        }
+        #[cfg(unix)]
+        if trimmed.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(fd) = trimmed.parse::<u32>()
+            && (3..=MAX_TRACE_FD).contains(&fd)
+        {
+            return Some(PacketSink::Fd(fd));
+        }
+        let override_path = ACTIVE_TRACE_CONTEXT
+            .try_with(|ctx| ctx.packet_path_override.clone())
+            .ok()
+            .flatten();
+        Some(PacketSink::File(
+            override_path.unwrap_or_else(|| PathBuf::from(trimmed)),
+        ))
+    }
+
+    pub fn is_packet_trace_enabled() -> bool {
+        resolve_packet_sink().is_some()
+    }
+
+    fn current_tag() -> &'static str {
+        ACTIVE_TRACE_CONTEXT
+            .try_with(|ctx| ctx.tag)
+            .unwrap_or("fetch")
+    }
+
+    fn sanitize_packet_payload(raw: &str) -> String {
+        let redacted = crate::utils::redact::redact_url_credentials(raw);
+        let mut out = String::with_capacity(redacted.len());
+        for ch in redacted.chars() {
+            match ch {
+                '\0' => out.push(' '),
+                '\r' | '\n' => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    fn write_to_packet_sink(sink: &PacketSink, line: &str) {
+        match sink {
+            PacketSink::Stderr => {
+                let mut stderr = io::stderr().lock();
+                let _ = stderr.write_all(line.as_bytes());
+                let _ = stderr.flush();
+            }
+            PacketSink::File(path) => {
+                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = file.write_all(line.as_bytes());
+                    let _ = file.flush();
+                }
+            }
+            #[cfg(unix)]
+            PacketSink::Fd(fd) => {
+                let mut remaining = line.as_bytes();
+                let raw_fd = *fd as libc::c_int;
+                while !remaining.is_empty() {
+                    let written = unsafe {
+                        libc::write(
+                            raw_fd,
+                            remaining.as_ptr().cast::<libc::c_void>(),
+                            remaining.len(),
+                        )
+                    };
+                    if written < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    let n = written as usize;
+                    if n == 0 {
+                        break;
+                    }
+                    remaining = &remaining[n..];
+                }
+            }
+        }
+    }
+
+    /// Emit one `GIT_TRACE_PACKET` line matching Git's `pkt-line.c` format.
+    pub fn emit_packet(direction: char, payload: &str) {
+        let Some(sink) = resolve_packet_sink() else {
+            return;
+        };
+        let tag = current_tag();
+        let ts = Local::now().format("%H:%M:%S%.6f");
+        let clean = sanitize_packet_payload(payload);
+        let line = format!("{ts} pkt-line.c:85           packet: {tag:>12}{direction} {clean}\n");
+        write_to_packet_sink(&sink, &line);
+    }
+
+    /// Parse a pkt-line encoded buffer and trace every frame.
+    pub fn trace_pkt_line_bytes(direction: char, raw: &[u8]) {
+        let Some(sink) = resolve_packet_sink() else {
+            return;
+        };
+        let tag = current_tag();
+        let mut cursor = bytes::Bytes::copy_from_slice(raw);
+        let mut count = 0usize;
+        while !cursor.is_empty() && count < MAX_TRACED_PACKETS_PER_BUFFER {
+            let Ok(frame) = read_pkt_frame(&mut cursor) else {
+                break;
+            };
+            count += 1;
+            let ts = Local::now().format("%H:%M:%S%.6f");
+            let rendered = match frame {
+                PktFrame::Flush => "0000".to_string(),
+                PktFrame::Delim => "0001".to_string(),
+                PktFrame::ResponseEnd => "0002".to_string(),
+                PktFrame::Data(payload) => {
+                    let text = String::from_utf8_lossy(&payload);
+                    sanitize_packet_payload(&text)
+                }
+            };
+            let line =
+                format!("{ts} pkt-line.c:85           packet: {tag:>12}{direction} {rendered}\n");
+            write_to_packet_sink(&sink, &line);
+        }
+    }
+
+    /// Trace discovered references (`< <oid> <ref>`) when `GIT_TRACE_PACKET` is active.
+    pub fn trace_discovery_refs(refs: &[DiscRef]) {
+        if !is_packet_trace_enabled() {
+            return;
+        }
+        for r in refs.iter().take(MAX_TRACED_PACKETS_PER_BUFFER) {
+            emit_packet('<', &format!("{} {}", r._hash, r._ref));
+        }
+        emit_packet('<', "0000");
+    }
+
+    /// Trace local / in-process or short-circuited negotiation (`want`/`have`/`done`)
+    /// so `GIT_TRACE_PACKET` records `clone> have <tip>` and omits `clone> want`
+    /// when a bundle already satisfies every wanted commit (`CFP-01` AC2).
+    pub fn trace_negotiation(
+        have: &[String],
+        want: &[String],
+        shallow: &[String],
+        depth: Option<usize>,
+        filter: Option<&str>,
+    ) {
+        if !is_packet_trace_enabled() {
+            return;
+        }
+        for w in want {
+            emit_packet('>', &format!("want {w}"));
+        }
+        for s in shallow {
+            emit_packet('>', &format!("shallow {s}"));
+        }
+        if let Some(d) = depth {
+            emit_packet('>', &format!("deepen {d}"));
+        }
+        if let Some(spec) = filter {
+            emit_packet('>', &format!("filter {spec}"));
+        }
+        if !want.is_empty() {
+            emit_packet('>', "0000");
+        }
+        for h in have {
+            emit_packet('>', &format!("have {h}"));
+        }
+        if !want.is_empty() {
+            emit_packet('>', "done");
+        } else {
+            emit_packet('>', "0000");
+        }
+    }
+
+    /// Resolve the active `GIT_TRACE_PACKFILE` destination path, if enabled.
+    pub fn resolve_packfile_trace_path() -> Option<PathBuf> {
+        let raw = std::env::var(GIT_TRACE_PACKFILE_ENV).ok()?;
+        let trimmed = parse_disabled_or_path(&raw)?;
+        let override_path = ACTIVE_TRACE_CONTEXT
+            .try_with(|ctx| ctx.packfile_path_override.clone())
+            .ok()
+            .flatten();
+        Some(override_path.unwrap_or_else(|| PathBuf::from(trimmed)))
+    }
+
+    /// Copy the received raw packfile from `spool_path` to `GIT_TRACE_PACKFILE`
+    /// using bounded chunk streaming and no-follow open (`CFP-01` AC4).
+    /// Non-fatal: warns to stderr on failure without failing the clone/fetch.
+    pub fn write_packfile_trace_from_spool(spool_path: &Path) {
+        let Some(dest_path) = resolve_packfile_trace_path() else {
+            return;
+        };
+        if let Err(err) = copy_packfile_nofollow(spool_path, &dest_path) {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "warning: GIT_TRACE_PACKFILE could not write '{}': {err}",
+                dest_path.display()
+            );
+        }
+    }
+
+    fn copy_packfile_nofollow(src: &Path, dest: &Path) -> io::Result<()> {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut reader = fs::File::open(src)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(not(unix))]
+        if let Ok(meta) = fs::symlink_metadata(dest)
+            && meta.file_type().is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to follow symlink for GIT_TRACE_PACKFILE",
+            ));
+        }
+        let mut writer = opts.open(dest)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+        }
+        writer.flush()?;
+        Ok(())
+    }
+}
+
 pub trait ProtocolClient {
     /// create client from url
     fn from_url(url: &Url) -> Self;

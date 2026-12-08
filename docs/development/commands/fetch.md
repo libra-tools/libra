@@ -494,3 +494,10 @@ ext:: runs the command as an argument vector and does not use a shell
 - `CFP-08`（重开并闭环 D20/PD-06）：本地 Libra 远程支持 `--depth` 与 `--unshallow`，计算真实深度边界并维护 `.libra/shallow`。
 - `CFP-16`：空 `remote.<name>.fetch` 仅拉取 `HEAD`（不回退默认分支通配映射）。
 - 2026-12-06（Wave AE `CFP-24` / `#997`、`CFP-25` / `#1000`、`MP2-08` / `#998`）：支持无目标 tag/非分支 refspec DWIM（关闭 `DEFER-I997-01`）、多 refspec 运行时失败原子回滚与 `--dry-run` 校验。
+
+## Wave AG（2026-12-08，`CFP-01` / `CFP-09` / `CFP-14` / `CFP-19`）
+
+- `CFP-01`：`fetch.bundleURI`/`fetch.bundleCreationToken`、protocol v2 `bundle-uri`、`refs/bundles/*` 持久化与 `GIT_TRACE_PACKET`/`GIT_TRACE_PACKFILE`。
+- `CFP-09`：本地与 SSH fetch 消费 `remote.<name>.uploadpack`。
+- `CFP-14`：`apply_alternates_to_negotiation` 真实 alternates 协商。
+- `CFP-19`：任意 `refs/*` 自定义命名空间（`generic_reference`）本地 fetch 广告与 `--prune` 清理（`TC-1382`、`TC-1384`）。

@@ -899,3 +899,10 @@ By default, `ext::` remote specs are denied before SSH spec parsing and before a
 
 - Supports destination-less tag and non-branch refspec sources (for example `libra fetch origin v1.0` or `refs/tags/v1.0`) via Git DWIM resolution (`CFP-24`, `MP2-08`).
 - Makes multi-refspec `fetch` atomic on runtime failures so partial ref updates are not committed, and verifies `--dry-run` behavior without mutating refs (`CFP-25`).
+
+## Wave AG Notes (`CFP-01`, `CFP-09`, `CFP-14`, `CFP-19`)
+
+- **Bundle URI & wire tracing (`CFP-01`)**: honors `fetch.bundleURI` / `fetch.bundleCreationToken`, protocol v2 server `bundle-uri` (`transfer.bundleURI=true`), `refs/bundles/*` persistence across SQLite/Redb, and `GIT_TRACE_PACKET` / `GIT_TRACE_PACKFILE`.
+- **Custom upload-pack (`CFP-09`)**: consults `remote.<name>.uploadpack` for local and SSH transports.
+- **Alternate negotiation (`CFP-14`)**: advertises registered alternates as negotiation `have` tips via `apply_alternates_to_negotiation` so `--reference` clones avoid re-fetching shared objects.
+- **Arbitrary `refs/*` namespaces (`CFP-19`)**: advertises, fetches, and prunes custom `refs/*` namespaces (such as `refs/pull/42/head`) stored in `generic_reference` across SQLite and Redb (`TC-1382`, `TC-1384`).

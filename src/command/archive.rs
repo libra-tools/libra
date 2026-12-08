@@ -632,7 +632,54 @@ fn read_regular_file_beneath_bounded(
     )
 }
 
+fn collect_attr_source_tree_attribute_sources(
+    root_tree_oid: ObjectHash,
+) -> Result<Vec<TreeAttributeSource>, CliError> {
+    const MAX_ATTR_TREE_DEPTH: usize = 256;
+    let storage = crate::utils::client_storage::ClientStorage::init_local_existing_with_alternates(
+        crate::utils::path::objects(),
+    );
+    let mut sources = Vec::new();
+    let mut stack: Vec<(PathBuf, ObjectHash, usize)> = vec![(PathBuf::new(), root_tree_oid, 0)];
+    while let Some((prefix, tree_oid, depth)) = stack.pop() {
+        if depth > MAX_ATTR_TREE_DEPTH {
+            continue;
+        }
+        let tree: Tree = load_object(&tree_oid).map_err(|error| {
+            CliError::fatal(format!(
+                "failed to load attribute source tree '{tree_oid}': {error}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        for item in tree.tree_items {
+            match item.mode {
+                TreeItemMode::Tree => {
+                    stack.push((prefix.join(&item.name), item.id, depth + 1));
+                }
+                TreeItemMode::Blob | TreeItemMode::BlobExecutable
+                    if item.name == tree_attributes::GIT_ATTRIBUTES_FILE
+                        || item.name == tree_attributes::LIBRA_ATTRIBUTES_FILE =>
+                {
+                    let Ok(contents) = storage.get_with_limit(&item.id, MAX_ATTRIBUTES_FILE_BYTES)
+                    else {
+                        continue;
+                    };
+                    sources.push(TreeAttributeSource {
+                        path: prefix.join(&item.name),
+                        contents,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(sources)
+}
+
 fn collect_worktree_attribute_sources() -> Result<Vec<TreeAttributeSource>, CliError> {
+    if let Some(tree_oid) = crate::utils::attributes::effective_attr_source_tree_sync() {
+        return collect_attr_source_tree_attribute_sources(tree_oid);
+    }
     let root = util::try_working_dir()
         .map_err(|error| CliError::fatal(format!("cannot locate the working tree: {error}")))?;
     let mut sources = Vec::new();
@@ -1016,6 +1063,19 @@ fn read_optional_regular_attributes_file(path: &Path) -> Option<Vec<u8>> {
         .and_then(Result::ok)
 }
 
+/// Read `<storage_dir>/info/attributes` via pinned directory fd (`O_NOFOLLOW`,
+/// `O_NONBLOCK`, regular-file verification, and a hard byte cap) so symlinks
+/// and FIFOs inside untrusted repositories cannot escape or stall archive creation.
+fn read_optional_info_attributes_file(storage_dir: &Path) -> Option<Vec<u8>> {
+    let root = crate::utils::beneath::open_root(storage_dir).ok()?;
+    crate::utils::beneath::read_file_beneath_bounded(
+        &root,
+        Path::new("info/attributes"),
+        MAX_ATTRIBUTES_FILE_BYTES as usize,
+    )
+    .ok()
+}
+
 /// Build the full layered [`TreeAttributeMatcher`] for an archive operation,
 /// combining global attributes (`core.attributesFile` / XDG), tree or worktree
 /// `.gitattributes` / `.libra_attributes`, and `<git-dir>/info/attributes`
@@ -1041,21 +1101,21 @@ fn load_archive_attribute_matcher(
         .as_deref()
         .and_then(read_optional_regular_attributes_file);
 
-    // Collect `<git-dir>/info/attributes` (checking both storage path and common
-    // storage for bare repos & linked worktrees, deduplicated).
-    let mut info_candidates: Vec<PathBuf> = Vec::new();
+    // Collect `<git-dir>/info/attributes` (checking both common storage and
+    // current storage for bare repos & linked worktrees, deduplicated, using
+    // pinned no-follow bounded reads).
+    let mut storage_candidates: Vec<PathBuf> = Vec::new();
     if let Ok(common) = crate::utils::worktree_layout::current_common_storage() {
-        info_candidates.push(common.join("info").join("attributes"));
+        storage_candidates.push(common);
     }
-    if let Ok(storage) = util::try_get_storage_path(None) {
-        let candidate = storage.join("info").join("attributes");
-        if !info_candidates.contains(&candidate) {
-            info_candidates.push(candidate);
-        }
+    if let Ok(storage) = util::try_get_storage_path(None)
+        && !storage_candidates.contains(&storage)
+    {
+        storage_candidates.push(storage);
     }
     let mut info_buf = Vec::new();
-    for candidate in info_candidates {
-        if let Some(bytes) = read_optional_regular_attributes_file(&candidate) {
+    for storage_dir in storage_candidates {
+        if let Some(bytes) = read_optional_info_attributes_file(&storage_dir) {
             if !info_buf.is_empty() && !info_buf.ends_with(b"\n") {
                 info_buf.push(b'\n');
             }
@@ -4756,6 +4816,16 @@ pub(crate) async fn execute_safe_with_projection(
     if args.list {
         return execute_list(&args, projection, is_remote).await;
     }
+
+    // Fail closed if `--attr-source` / `GIT_ATTR_SOURCE` points to an empty or
+    // unresolvable tree-ish, matching Git (`GIC-09` / `TC-1065`).
+    crate::utils::attributes::resolve_and_cache_effective_attr_source()
+        .await
+        .map_err(|msg| {
+            CliError::fatal(msg)
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+                .with_exit_code(128)
+        })?;
 
     let custom_filters = if args.format.is_some() || args.output.is_some() {
         configured_tar_filters().await?

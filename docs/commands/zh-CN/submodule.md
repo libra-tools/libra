@@ -101,7 +101,7 @@ libra --json submodule status                                # 输出结构化 J
 | `.gitmodules` 与 `0o160000` gitlink | 已支持 | 已支持 | N/A |
 | 浅子模块推荐（`--[no-]recommend-shallow`） | 已支持 | 已支持 | N/A |
 | `clone --recurse-submodules` / `--shallow-submodules` / `--remote-submodules` / `--also-filter-submodules` / `-j` | 已支持 | 已支持 | N/A |
-| `grep --recurse-submodules` 子模块内容检索 | 延后（`DEFER-SM-03`） | 已支持 | N/A |
+| `grep --recurse-submodules` 子模块内容检索 | 已支持 | 已支持 | N/A |
 | 结构化 JSON 输出 | `--json` / `--machine` | N/A | N/A |
 
 ## 退出码与错误处理

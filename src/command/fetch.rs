@@ -369,6 +369,14 @@ fn local_or_bundle_client(path: PathBuf, spec: &str) -> Result<RemoteClient, Str
 }
 
 impl RemoteClient {
+    pub(crate) fn with_upload_pack(self, upload_pack: Option<String>) -> Self {
+        match self {
+            Self::Local(client) => Self::Local(client.with_upload_pack(upload_pack)),
+            Self::Ssh(client) => Self::Ssh(client.with_upload_pack(upload_pack)),
+            other => other,
+        }
+    }
+
     pub(crate) fn with_network_timeouts(
         self,
         connect_timeout: Duration,
@@ -437,6 +445,17 @@ impl RemoteClient {
             RemoteClient::Git(client) => client.discovery_reference(service).await,
             RemoteClient::Ssh(client) => client.discovery_reference(service).await,
             RemoteClient::Bundle(client) => client.discovery_reference(service).await,
+        }
+    }
+
+    /// Negotiate the protocol v2 `bundle-uri` command on remotes that support it
+    /// (`CFP-01` / `DEFER-CLN-06`).
+    pub(crate) async fn fetch_bundle_uri_list(&self) -> Result<Vec<(String, String)>, GitError> {
+        match self {
+            RemoteClient::Http(client) => client.fetch_bundle_uri_list().await,
+            _ => Err(GitError::NetworkError(
+                "protocol v2 bundle-uri command requires an HTTP(S) remote".to_string(),
+            )),
         }
     }
 
@@ -2785,6 +2804,67 @@ pub(crate) async fn discover_remote_with_name_and_confirmation(
     remote_name: Option<&str>,
     host_key_confirmation: Option<HostKeyConfirmation>,
 ) -> Result<(RemoteClient, DiscoveryResult), FetchError> {
+    discover_remote_with_name_and_confirmation_and_upload_pack(
+        remote_spec,
+        remote_name,
+        host_key_confirmation,
+        None,
+    )
+    .await
+}
+
+async fn resolve_configured_upload_pack<F, Fut>(
+    remote_name: Option<&str>,
+    upload_pack_override: Option<&str>,
+    has_repo_storage: bool,
+    read_config: F,
+) -> Result<Option<String>, FetchError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    if let Some(cmd) = upload_pack_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(cmd.to_string()));
+    }
+    let Some(name) = remote_name else {
+        return Ok(None);
+    };
+    if !has_repo_storage {
+        return Ok(None);
+    }
+    let key = format!("remote.{name}.uploadpack");
+    let raw = read_config(key.clone())
+        .await
+        .map_err(|message| FetchError::ConfigRead { key, message })?;
+    Ok(raw
+        .map(|value| value.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+/// Like [`discover_remote_with_name_and_confirmation`] but also accepts an
+/// explicit `--upload-pack` override (`CFP-09`); falls back to
+/// `remote.<name>.uploadpack` when configured in the current repository.
+pub(crate) async fn discover_remote_with_name_and_confirmation_and_upload_pack(
+    remote_spec: &str,
+    remote_name: Option<&str>,
+    host_key_confirmation: Option<HostKeyConfirmation>,
+    upload_pack_override: Option<&str>,
+) -> Result<(RemoteClient, DiscoveryResult), FetchError> {
+    let effective_upload_pack = resolve_configured_upload_pack(
+        remote_name,
+        upload_pack_override,
+        util::try_get_storage_path(None).is_ok(),
+        |key| async move {
+            ConfigKv::get(&key)
+                .await
+                .map(|entry| entry.map(|e| e.value))
+                .map_err(|error| error.to_string())
+        },
+    )
+    .await?;
     let remote_client = match RemoteClient::from_spec_with_remote_and_confirmation(
         remote_spec,
         remote_name,
@@ -2793,6 +2873,7 @@ pub(crate) async fn discover_remote_with_name_and_confirmation(
     .await
     {
         Ok(client) => client
+            .with_upload_pack(effective_upload_pack)
             .with_resolved_fetch_timeouts(remote_name)
             .await
             .map_err(|message| {
@@ -2826,6 +2907,7 @@ pub(crate) async fn discover_remote_with_name_and_confirmation(
     // discovery mutates anything. Network Git sha256 remains DEFER-B3-10.
     if let RemoteClient::Local(client) = &remote_client
         && !client.is_libra_source()
+        && !client.uses_custom_upload_pack()
     {
         match git_repo_hash_kind(client.repo_path()) {
             Ok(HashKind::Sha256) => return Err(FetchError::UnsupportedLocalGitSha256),
@@ -2840,6 +2922,7 @@ pub(crate) async fn discover_remote_with_name_and_confirmation(
             remote: redact_url_credentials(remote_spec),
             source,
         })?;
+    crate::internal::protocol::packet_trace::trace_discovery_refs(&discovery.refs);
     Ok((remote_client, discovery))
 }
 
@@ -3699,7 +3782,7 @@ pub(crate) async fn lazy_fetch_object(oid: &ObjectHash) -> Result<bool, FetchErr
 /// seam line `libra-test: lazy-fetch want=<n>` reports the batch size, which is
 /// how the sparse/partial merge contract ("one fetch, six objects") is observed.
 pub(crate) async fn lazy_fetch_objects(oids: &[ObjectHash]) -> Result<usize, FetchError> {
-    if oids.is_empty() {
+    if oids.is_empty() || crate::utils::util::is_lazy_fetch_suppressed() {
         return Ok(0);
     }
     let Some(remote_name) = ConfigKv::get("extensions.partialClone")
@@ -3893,6 +3976,229 @@ fn append_bundle_autofollow_tag_wants(
     want.dedup();
 }
 
+const MAX_ALTERNATE_CLOSURE_PROBES: usize = 100_000;
+
+/// Check iteratively whether `root` and every object reachable from it (commits,
+/// parents, trees, blobs, tags; excluding submodule gitlinks) is already present
+/// in `storage` (which includes any registered `objects/info/alternates`).
+/// Fails closed (`false`) on missing/corrupt objects or if `budget` is exceeded.
+fn is_object_closure_present_in_storage(
+    storage: &crate::utils::client_storage::ClientStorage,
+    root: ObjectHash,
+    known_complete: &mut HashSet<ObjectHash>,
+    budget: &mut usize,
+) -> bool {
+    use git_internal::internal::object::{
+        ObjectTrait as _,
+        tag::Tag,
+        tree::{Tree, TreeItemMode},
+        types::ObjectType,
+    };
+
+    if known_complete.contains(&root) {
+        return true;
+    }
+    let mut stack = vec![root];
+    let mut visiting: HashSet<ObjectHash> = HashSet::new();
+    while let Some(oid) = stack.pop() {
+        if known_complete.contains(&oid) || !visiting.insert(oid) {
+            continue;
+        }
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+
+        let Ok(obj_type) = storage.get_object_type(&oid) else {
+            return false;
+        };
+        match obj_type {
+            ObjectType::Blob => {}
+            ObjectType::Commit => {
+                let Ok((raw, ObjectType::Commit)) = storage.get_typed(&oid) else {
+                    return false;
+                };
+                let Ok(commit) = Commit::from_bytes(&raw, oid) else {
+                    return false;
+                };
+                stack.push(commit.tree_id);
+                for parent in commit.parent_commit_ids {
+                    stack.push(parent);
+                }
+            }
+            ObjectType::Tree => {
+                let Ok((raw, ObjectType::Tree)) = storage.get_typed(&oid) else {
+                    return false;
+                };
+                let Ok(tree) = Tree::from_bytes(&raw, oid) else {
+                    return false;
+                };
+                for item in tree.tree_items {
+                    if item.mode != TreeItemMode::Commit {
+                        stack.push(item.id);
+                    }
+                }
+            }
+            ObjectType::Tag => {
+                let Ok((raw, ObjectType::Tag)) = storage.get_typed(&oid) else {
+                    return false;
+                };
+                let Ok(tag) = Tag::from_bytes(&raw, oid) else {
+                    return false;
+                };
+                stack.push(tag.object_hash);
+            }
+            _ => return false,
+        }
+    }
+    known_complete.extend(visiting);
+    true
+}
+
+/// Apply registered `objects/info/alternates` repositories (e.g. from
+/// `clone --reference` / `--reference-if-able`) to fetch negotiation (`CFP-14`):
+/// - Advertise ref tips present in each alternate repository as `have` OIDs so
+///   the remote only transfers objects absent from the alternates.
+/// - Drop from `want` any OID whose full reachable object closure is already
+///   available in `storage` (so a full-overlap reference borrows with zero
+///   transferred objects while a partial-overlap reference fetches only the
+///   missing delta commits).
+async fn apply_alternates_to_negotiation(
+    want: &mut Vec<String>,
+    have: &mut Vec<String>,
+    storage: &crate::utils::client_storage::ClientStorage,
+    discovery_refs: &[DiscRef],
+    tag_mode: TagFetchMode,
+    hash_kind: HashKind,
+) {
+    let Ok(objects_dir) = path::try_objects() else {
+        return;
+    };
+    let alternates = crate::internal::alternates::resolve_chain(&objects_dir);
+    if alternates.is_empty() {
+        return;
+    }
+
+    const MAX_ALTERNATE_HAVE_COMMITS: usize = 1024;
+    let mut have_seen: HashSet<String> = have.iter().cloned().collect();
+    let mut alt_commit_queue: std::collections::VecDeque<ObjectHash> =
+        std::collections::VecDeque::new();
+    let mut alt_commit_visited: HashSet<ObjectHash> = HashSet::new();
+    for alt_objects in &alternates {
+        let Some(alt_gitdir) = alt_objects.parent() else {
+            continue;
+        };
+        let Ok(client) = LocalClient::from_path(alt_gitdir) else {
+            continue;
+        };
+        let Ok(alt_discovery) = client.discovery_reference(UploadPack).await else {
+            continue;
+        };
+        if alt_discovery.hash_kind != hash_kind {
+            continue;
+        }
+        for r in alt_discovery.refs {
+            if r._ref.ends_with("^{}") {
+                continue;
+            }
+            let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, &r._hash)
+            else {
+                continue;
+            };
+            if let Ok(obj_type) = storage.get_object_type(&oid) {
+                let hex = oid.to_string();
+                if have_seen.insert(hex.clone()) {
+                    have.push(hex);
+                }
+                if obj_type == git_internal::internal::object::types::ObjectType::Commit
+                    && alt_commit_visited.insert(oid)
+                {
+                    alt_commit_queue.push_back(oid);
+                }
+            }
+        }
+    }
+    // Walk ancestors of alternate ref tips (bounded) so even when the
+    // alternate repo has diverged ahead of the source repo, shared base
+    // commits are still advertised as `have` and borrowed rather than re-sent.
+    let mut walked_commits = 0usize;
+    while let Some(commit_oid) = alt_commit_queue.pop_front() {
+        if walked_commits >= MAX_ALTERNATE_HAVE_COMMITS {
+            break;
+        }
+        walked_commits += 1;
+        let Ok(raw) = storage.get(&commit_oid) else {
+            continue;
+        };
+        let Ok(commit) =
+            <Commit as git_internal::internal::object::ObjectTrait>::from_bytes(&raw, commit_oid)
+        else {
+            continue;
+        };
+        for parent in commit.parent_commit_ids {
+            if alt_commit_visited.insert(parent) && storage.get_object_type(&parent).is_ok() {
+                let hex = parent.to_string();
+                if have_seen.insert(hex.clone()) {
+                    have.push(hex);
+                }
+                alt_commit_queue.push_back(parent);
+            }
+        }
+    }
+
+    let mut known_complete: HashSet<ObjectHash> = HashSet::new();
+    let mut budget = MAX_ALTERNATE_CLOSURE_PROBES;
+    want.retain(|oid_hex| {
+        let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, oid_hex) else {
+            return true;
+        };
+        if is_object_closure_present_in_storage(storage, oid, &mut known_complete, &mut budget) {
+            let hex = oid.to_string();
+            if have_seen.insert(hex.clone()) {
+                have.push(hex);
+            }
+            false
+        } else {
+            true
+        }
+    });
+
+    if tag_mode == TagFetchMode::AutoFollow {
+        let peeled_targets: std::collections::HashMap<&str, &str> = discovery_refs
+            .iter()
+            .filter_map(|r| {
+                r._ref
+                    .strip_suffix("^{}")
+                    .filter(|base| base.starts_with("refs/tags/"))
+                    .map(|base| (base, r._hash.as_str()))
+            })
+            .collect();
+        for r in discovery_refs {
+            if !r._ref.starts_with("refs/tags/") || r._ref.ends_with("^{}") {
+                continue;
+            }
+            let Some(peeled_hex) = peeled_targets.get(r._ref.as_str()) else {
+                continue;
+            };
+            let Ok(peeled_oid) =
+                crate::internal::object_format::parse_hex_for_kind(hash_kind, peeled_hex)
+            else {
+                continue;
+            };
+            let Ok(tag_oid) =
+                crate::internal::object_format::parse_hex_for_kind(hash_kind, &r._hash)
+            else {
+                continue;
+            };
+            if known_complete.contains(&peeled_oid) && storage.get_object_type(&tag_oid).is_err() {
+                want.push(r._hash.clone());
+            }
+        }
+        want.sort();
+        want.dedup();
+    }
+}
+
 #[cfg(debug_assertions)]
 fn record_fetch_negotiation_log(have: &[String], want: &[String]) {
     if std::env::var_os("LIBRA_TEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
@@ -4018,6 +4324,51 @@ pub(crate) async fn fetch_revision_oid_for_clone(
         notes,
         output,
         false,
+        &[],
+        false,
+        &[],
+        filter,
+        bundle_verification,
+        false,
+        false,
+    )
+    .await?;
+    if let Some(error) = rejection_error {
+        result.release_pack_pin();
+        return Err(error);
+    }
+    Ok(result)
+}
+
+/// Fetch one or more explicit refspecs in a single transfer for `libra clone --bare`
+/// (`DEFER-CLN-08`: maps remote `refs/heads/*` directly into local `refs/heads/*`
+/// without persisting `remote.<name>.fetch` or `refs/remotes/<name>/*`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_refspecs_for_clone(
+    remote_config: RemoteConfig,
+    refspecs: Vec<String>,
+    depth: Option<usize>,
+    tag_mode: TagFetchMode,
+    notes: bool,
+    output: &OutputConfig,
+    filter: Option<ObjectFilter>,
+    bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
+) -> Result<FetchRepositoryResult, FetchError> {
+    let (result, _, rejection_error) = fetch_repository_with_result_internal(
+        remote_config,
+        FetchPlanMode::MultiRefspec {
+            refspecs,
+            refmap: None,
+        },
+        depth,
+        false,
+        Some(tag_mode),
+        false,
+        false,
+        false,
+        notes,
+        output,
+        true,
         &[],
         false,
         &[],
@@ -4791,6 +5142,17 @@ async fn fetch_repository_with_result_internal(
     let have = current_have_safe(discovery.hash_kind).await?;
     let mut have =
         narrow_have_by_negotiation_tips(have, negotiation_tip, discovery.hash_kind).await?;
+    if !unshallow && depth.is_none() {
+        apply_alternates_to_negotiation(
+            &mut want,
+            &mut have,
+            &configured_storage,
+            &discovery.refs,
+            tag_mode,
+            discovery.hash_kind,
+        )
+        .await;
+    }
     if let Some(bv) = bundle_verification {
         apply_bundle_verification_to_negotiation(&mut want, &mut have, bv, discovery.hash_kind);
         if tag_mode == TagFetchMode::AutoFollow {
@@ -4808,6 +5170,22 @@ async fn fetch_repository_with_result_internal(
     }
     let effective_depth = if unshallow { None } else { depth };
     let shallow = shallow_boundaries.iter().cloned().collect::<Vec<_>>();
+    let trace_in_process_negotiation = want.is_empty()
+        || matches!(
+            &remote_client,
+            RemoteClient::Local(client) if !client.uses_custom_upload_pack()
+        )
+        || matches!(&remote_client, RemoteClient::Bundle(_));
+    if trace_in_process_negotiation {
+        let trace_filter = filter.as_ref().map(ObjectFilter::config_value);
+        crate::internal::protocol::packet_trace::trace_negotiation(
+            &have,
+            &want,
+            &shallow,
+            effective_depth,
+            trace_filter.as_deref(),
+        );
+    }
     let (objects_fetched, bytes_received, keep_lock, pack_pin) = run_negotiated_transport(
         &have,
         &want,
@@ -4862,6 +5240,9 @@ async fn fetch_repository_with_result_internal(
             let bytes_received = fetch_data.pack_len;
             let (keep_lock, install_lock, pack_file, pack_pin) =
                 if let Some(spool_path) = fetch_data.take_pack_spool_path() {
+                    crate::internal::protocol::packet_trace::write_packfile_trace_from_spool(
+                        &spool_path,
+                    );
                     write_pack_and_index_from_file(
                         &spool_path,
                         fetch_data.pack_len,
@@ -7211,6 +7592,8 @@ async fn compute_fetch_ref_preview(
         let (storage_name, remote_scope) =
             fetch_destination_storage(&plan.destination, &remote_config.name, &configured_remotes)?;
         let tag_destination = plan.destination.starts_with("refs/tags/");
+        let generic_destination =
+            is_generic_fetch_destination(&storage_name, remote_scope.as_deref(), &plan.destination);
         let old_oid = if let Some(tag_name) = plan.destination.strip_prefix("refs/tags/") {
             tag::find_tag_ref(tag_name)
                 .await
@@ -7221,6 +7604,26 @@ async fn compute_fetch_ref_preview(
                     ),
                 })?
                 .and_then(|tag_ref| tag_ref.target)
+        } else if generic_destination {
+            match Branch::find_generic_ref_result(&storage_name)
+                .await
+                .map_err(|error| FetchError::UpdateRefs {
+                    message: format!(
+                        "failed to inspect fetch destination '{}': {error}",
+                        plan.destination
+                    ),
+                })? {
+                Some(oid) => Some(oid.to_string()),
+                None => Branch::find_branch_result(&storage_name, None)
+                    .await
+                    .map_err(|error| FetchError::UpdateRefs {
+                        message: format!(
+                            "failed to inspect fetch destination '{}': {error}",
+                            plan.destination
+                        ),
+                    })?
+                    .map(|branch| branch.commit.to_string()),
+            }
         } else {
             Branch::find_branch_result(&storage_name, remote_scope.as_deref())
                 .await
@@ -7338,6 +7741,17 @@ fn reject_checked_out_destination(
         });
     }
     Ok(())
+}
+
+fn is_generic_fetch_destination(
+    storage_name: &str,
+    remote_scope: Option<&str>,
+    destination: &str,
+) -> bool {
+    remote_scope.is_none()
+        && !destination.starts_with("refs/heads/")
+        && !destination.starts_with("refs/tags/")
+        && storage_name.starts_with("refs/")
 }
 
 fn fetch_destination_storage(
@@ -7662,6 +8076,7 @@ fn refspec_pattern_matches(pattern: &str, reference_name: &str) -> bool {
 enum PruneTargetStorage {
     RemoteBranch { remote: String },
     LocalCustom { stored_name: String },
+    GenericRef { full_ref: String },
 }
 
 #[derive(Debug, Clone)]
@@ -7840,33 +8255,30 @@ async fn prune_stale_refs_for_specs(
                         branch: display,
                         old_oid: Some(commit.to_string()),
                     },
-                    storage: PruneTargetStorage::LocalCustom {
-                        stored_name: full_ref,
-                    },
+                    storage: PruneTargetStorage::GenericRef { full_ref },
                 });
             }
         }
-        if prunes_local_heads {
-            let checked_out_branch = if !repository_is_bare().await {
-                match Head::current_result().await {
-                    Ok(Head::Branch(name)) => Some(name),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let local = Branch::list_branches_result(None).await.map_err(|error| {
-                FetchError::UpdateRefs {
+        let checked_out_branch = if prunes_local_heads && !repository_is_bare().await {
+            match Head::current_result().await {
+                Ok(Head::Branch(name)) => Some(name),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let local =
+            Branch::list_branches_result(None)
+                .await
+                .map_err(|error| FetchError::UpdateRefs {
                     message: format!("failed to list local branches for prune: {error}"),
-                }
-            })?;
-            for branch in local {
-                if crate::internal::branch::is_locked_branch(&branch.name)
-                    || checked_out_branch.as_deref() == Some(branch.name.as_str())
-                {
+                })?;
+        for branch in local {
+            if branch.name.starts_with("refs/") {
+                let full_ref = branch.name.clone();
+                if full_ref == HEAD || full_ref.ends_with("/HEAD") {
                     continue;
                 }
-                let full_ref = format!("refs/heads/{}", branch.name);
                 if wildcard_dests
                     .iter()
                     .any(|dest| refspec_pattern_matches(dest, &full_ref))
@@ -7885,6 +8297,34 @@ async fn prune_stale_refs_for_specs(
                         },
                     });
                 }
+                continue;
+            }
+            if !prunes_local_heads {
+                continue;
+            }
+            if crate::internal::branch::is_locked_branch(&branch.name)
+                || checked_out_branch.as_deref() == Some(branch.name.as_str())
+            {
+                continue;
+            }
+            let full_ref = format!("refs/heads/{}", branch.name);
+            if wildcard_dests
+                .iter()
+                .any(|dest| refspec_pattern_matches(dest, &full_ref))
+                && !live_destinations.contains(&full_ref)
+                && seen_refs.insert(full_ref.clone())
+            {
+                let display = format_pruned_branch_display(&full_ref);
+                candidates.push(StalePruneCandidate {
+                    entry: FetchPruneEntry {
+                        remote_ref: full_ref,
+                        branch: display,
+                        old_oid: Some(branch.commit.to_string()),
+                    },
+                    storage: PruneTargetStorage::LocalCustom {
+                        stored_name: branch.name,
+                    },
+                });
             }
         }
     }
@@ -7920,9 +8360,24 @@ async fn prune_stale_refs_for_specs(
                 })?;
             let mut batch_ops = Vec::with_capacity(candidates.len());
             let mut op_refs = Vec::with_capacity(candidates.len());
+            let mut generic_delete_commands = Vec::new();
             for candidate in &candidates {
                 let entry = &candidate.entry;
                 let (key, existing) = match &candidate.storage {
+                    PruneTargetStorage::GenericRef { full_ref } => {
+                        generic_delete_commands.push(
+                            crate::storage::git_store::UpdateRefBatchCommand {
+                                target: crate::storage::git_store::UpdateRefBatchTarget::Generic {
+                                    name: full_ref.clone(),
+                                },
+                                op: crate::storage::git_store::UpdateRefBatchOp::Delete {
+                                    expected: None,
+                                },
+                                no_deref: true,
+                            },
+                        );
+                        continue;
+                    }
                     PruneTargetStorage::RemoteBranch { remote } => {
                         let (short, full) = crate::internal::branch::remote_branch_name_variants(
                             &entry.remote_ref,
@@ -8030,6 +8485,38 @@ async fn prune_stale_refs_for_specs(
                     }
                 }
             }
+            if !generic_delete_commands.is_empty() {
+                let now_ts = chrono::Utc::now().timestamp();
+                let batch_req = crate::storage::git_store::UpdateRefBatchRequest {
+                    worktree_id: crate::utils::util::current_worktree_id(),
+                    hash_kind: git_internal::hash::get_hash_kind(),
+                    reflog_meta: crate::storage::git_store::UpdateRefLogMeta {
+                        committer_name: None,
+                        committer_email: None,
+                        timestamp: now_ts,
+                        action: "fetch".to_string(),
+                        message: "fetch: prune".to_string(),
+                    },
+                    commands: generic_delete_commands,
+                    notes_sync: Vec::new(),
+                };
+                match git_store
+                    .apply_update_ref_batch_atomic(&batch_req)
+                    .await
+                    .map_err(|source| FetchError::UpdateRefs {
+                        message: format!("failed to prune stale generic refs atomically: {source}"),
+                    })? {
+                    crate::storage::git_store::UpdateRefBatchOutcome::Applied(_) => {}
+                    crate::storage::git_store::UpdateRefBatchOutcome::Rejected {
+                        rejection,
+                        ..
+                    } => {
+                        return Err(FetchError::UpdateRefs {
+                            message: format!("failed to prune stale generic refs: {rejection:?}"),
+                        });
+                    }
+                }
+            }
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db = crate::internal::sequencer::request_db_checked()
@@ -8083,6 +8570,29 @@ async fn prune_stale_refs_for_specs(
                                             entry.remote_ref
                                         ),
                                     })?;
+                            }
+                            PruneTargetStorage::GenericRef { full_ref } => {
+                                use sea_orm::{ConnectionTrait as _, Statement};
+                                let stmt = Statement::from_sql_and_values(
+                                    txn.get_database_backend(),
+                                    "DELETE FROM generic_reference WHERE name = ?",
+                                    [full_ref.clone().into()],
+                                );
+                                match txn.execute_raw(stmt).await {
+                                    Ok(_) => {}
+                                    Err(err)
+                                        if err
+                                            .to_string()
+                                            .contains("no such table: generic_reference") => {}
+                                    Err(source) => {
+                                        return Err(FetchError::UpdateRefs {
+                                            message: format!(
+                                                "failed to prune stale generic ref '{}': {source}",
+                                                entry.remote_ref
+                                            ),
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -8177,41 +8687,49 @@ async fn prune_stale_mirror_refs(
             .map_err(|error| FetchError::UpdateRefs {
                 message: format!("failed to list mirrored generic refs for prune: {error}"),
             })?;
-    let mut pruned: Vec<FetchPruneEntry> = local
-        .into_iter()
-        .filter(|branch| {
-            // Skip locked short names (`main`, AI capture refs). Fully-qualified
-            // `refs/...` names are still eligible so a mirror can drop extras.
-            !crate::internal::branch::is_locked_branch(&branch.name)
-                || branch.name.starts_with("refs/")
-        })
-        .filter_map(|branch| {
-            let dest = if branch.name.starts_with("refs/") {
-                branch.name.clone()
-            } else {
-                format!("refs/heads/{}", branch.name)
-            };
-            (!live.contains(&dest)).then(|| FetchPruneEntry {
-                remote_ref: dest,
-                branch: branch.name.clone(),
-                old_oid: Some(branch.commit.to_string()),
-            })
-        })
-        .collect();
-    for (full_ref, commit) in generic_refs {
-        if !live.contains(&full_ref) {
-            pruned.push(FetchPruneEntry {
-                remote_ref: full_ref.clone(),
-                branch: full_ref,
-                old_oid: Some(commit.to_string()),
-            });
+    let mut seen_refs = HashSet::new();
+    let mut to_delete: Vec<(FetchPruneEntry, bool)> = Vec::new();
+    for branch in local {
+        // Skip locked short names (`main`, AI capture refs). Fully-qualified
+        // `refs/...` names are still eligible so a mirror can drop extras.
+        if crate::internal::branch::is_locked_branch(&branch.name)
+            && !branch.name.starts_with("refs/")
+        {
+            continue;
+        }
+        let dest = if branch.name.starts_with("refs/") {
+            branch.name.clone()
+        } else {
+            format!("refs/heads/{}", branch.name)
+        };
+        if !live.contains(&dest) && seen_refs.insert(dest.clone()) {
+            to_delete.push((
+                FetchPruneEntry {
+                    remote_ref: dest,
+                    branch: branch.name,
+                    old_oid: Some(branch.commit.to_string()),
+                },
+                false,
+            ));
         }
     }
+    for (full_ref, commit) in generic_refs {
+        if !live.contains(&full_ref) && seen_refs.insert(full_ref.clone()) {
+            to_delete.push((
+                FetchPruneEntry {
+                    remote_ref: full_ref.clone(),
+                    branch: full_ref,
+                    old_oid: Some(commit.to_string()),
+                },
+                true,
+            ));
+        }
+    }
+    let pruned: Vec<FetchPruneEntry> = to_delete.iter().map(|(e, _)| e.clone()).collect();
     if dry_run {
         return Ok(pruned);
     }
 
-    let to_delete = pruned.clone();
     let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
     match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
         FetchError::LocalState {
@@ -8231,7 +8749,22 @@ async fn prune_stale_mirror_refs(
                 .map_err(|error| FetchError::LocalState {
                     message: error.to_string(),
                 })?;
-            for entry in &to_delete {
+            let mut generic_delete_commands = Vec::new();
+            for (entry, is_generic) in &to_delete {
+                if *is_generic {
+                    generic_delete_commands.push(
+                        crate::storage::git_store::UpdateRefBatchCommand {
+                            target: crate::storage::git_store::UpdateRefBatchTarget::Generic {
+                                name: entry.remote_ref.clone(),
+                            },
+                            op: crate::storage::git_store::UpdateRefBatchOp::Delete {
+                                expected: None,
+                            },
+                            no_deref: true,
+                        },
+                    );
+                    continue;
+                }
                 let key = RefKey::LocalBranch {
                     name: entry.branch.clone(),
                 };
@@ -8282,6 +8815,42 @@ async fn prune_stale_mirror_refs(
                     }
                 }
             }
+            if !generic_delete_commands.is_empty() {
+                let now_ts = chrono::Utc::now().timestamp();
+                let batch_req = crate::storage::git_store::UpdateRefBatchRequest {
+                    worktree_id: crate::utils::util::current_worktree_id(),
+                    hash_kind: git_internal::hash::get_hash_kind(),
+                    reflog_meta: crate::storage::git_store::UpdateRefLogMeta {
+                        committer_name: None,
+                        committer_email: None,
+                        timestamp: now_ts,
+                        action: "fetch".to_string(),
+                        message: "fetch: prune".to_string(),
+                    },
+                    commands: generic_delete_commands,
+                    notes_sync: Vec::new(),
+                };
+                match git_store
+                    .apply_update_ref_batch_atomic(&batch_req)
+                    .await
+                    .map_err(|source| FetchError::UpdateRefs {
+                        message: format!(
+                            "failed to prune mirrored generic refs atomically: {source}"
+                        ),
+                    })? {
+                    crate::storage::git_store::UpdateRefBatchOutcome::Applied(_) => {}
+                    crate::storage::git_store::UpdateRefBatchOutcome::Rejected {
+                        rejection,
+                        ..
+                    } => {
+                        return Err(FetchError::UpdateRefs {
+                            message: format!(
+                                "failed to prune mirrored generic refs: {rejection:?}"
+                            ),
+                        });
+                    }
+                }
+            }
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db = crate::internal::sequencer::request_db_checked()
@@ -8289,7 +8858,7 @@ async fn prune_stale_mirror_refs(
                 .map_err(|message| FetchError::LocalState { message })?;
             crate::internal::db::write_transaction(&db, |txn| {
                 Box::pin(async move {
-                    for entry in &to_delete {
+                    for (entry, is_generic) in &to_delete {
                         let context = ReflogContext {
                             old_oid: entry.old_oid.clone().unwrap_or_else(|| zero.clone()),
                             new_oid: zero.clone(),
@@ -8303,14 +8872,38 @@ async fn prune_stale_mirror_refs(
                                     entry.remote_ref
                                 ),
                             })?;
-                        Branch::delete_branch_result_with_conn(txn, &entry.branch, None)
-                            .await
-                            .map_err(|source| FetchError::UpdateRefs {
-                                message: format!(
-                                    "failed to prune mirrored ref '{}': {source}",
-                                    entry.remote_ref
-                                ),
-                            })?;
+                        if *is_generic {
+                            use sea_orm::{ConnectionTrait as _, Statement};
+                            let stmt = Statement::from_sql_and_values(
+                                txn.get_database_backend(),
+                                "DELETE FROM generic_reference WHERE name = ?",
+                                [entry.remote_ref.clone().into()],
+                            );
+                            match txn.execute_raw(stmt).await {
+                                Ok(_) => {}
+                                Err(err)
+                                    if err
+                                        .to_string()
+                                        .contains("no such table: generic_reference") => {}
+                                Err(source) => {
+                                    return Err(FetchError::UpdateRefs {
+                                        message: format!(
+                                            "failed to prune mirrored generic ref '{}': {source}",
+                                            entry.remote_ref
+                                        ),
+                                    });
+                                }
+                            }
+                        } else {
+                            Branch::delete_branch_result_with_conn(txn, &entry.branch, None)
+                                .await
+                                .map_err(|source| FetchError::UpdateRefs {
+                                    message: format!(
+                                        "failed to prune mirrored ref '{}': {source}",
+                                        entry.remote_ref
+                                    ),
+                                })?;
+                        }
                     }
                     Ok::<_, FetchError>(())
                 })
@@ -8516,9 +9109,18 @@ async fn update_references(
             // Phase 1A: Validate every planned ref update before mutating any ref
             // so a rejected destination (e.g., checked-out branch or non-FF) leaves
             // every other ref untouched, matching the SQLite transaction contract.
+            struct PreparedRedbGenericUpdate {
+                full_ref: String,
+                old_oid: Option<String>,
+                new_oid: String,
+                forced: bool,
+            }
             let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
             let mut prepared = Vec::new();
+            let mut prepared_generic: Vec<PreparedRedbGenericUpdate> = Vec::new();
             let mut staged_targets: std::collections::HashMap<RefKey, Option<RefTarget>> =
+                std::collections::HashMap::new();
+            let mut staged_generic_oids: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             for plan in plans {
                 if !plan.update_tracking {
@@ -8530,6 +9132,49 @@ async fn update_references(
                     &configured_remotes,
                 )?;
                 let tag_destination = plan.destination.starts_with("refs/tags/");
+                if is_generic_fetch_destination(
+                    &storage_name,
+                    remote_scope.as_deref(),
+                    &plan.destination,
+                ) {
+                    let old_oid = if let Some(staged) = staged_generic_oids.get(&storage_name) {
+                        Some(staged.clone())
+                    } else {
+                        git_store
+                            .get_generic_ref(&storage_name)
+                            .await
+                            .map_err(|error| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            })?
+                    };
+                    if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
+                        continue;
+                    }
+                    let forced = fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash);
+                    if forced && !force_override && !plan.force {
+                        ref_rejections.push(FetchRefRejection {
+                            remote_ref: plan.destination.clone(),
+                            old_oid,
+                            new_oid: plan.reference._hash.clone(),
+                            reason: format!(
+                                "non-fast-forward update to '{}' requires '+' in the refspec or --force",
+                                plan.destination
+                            ),
+                        });
+                        continue;
+                    }
+                    staged_generic_oids.insert(storage_name.clone(), plan.reference._hash.clone());
+                    prepared_generic.push(PreparedRedbGenericUpdate {
+                        full_ref: storage_name,
+                        old_oid,
+                        new_oid: plan.reference._hash.clone(),
+                        forced,
+                    });
+                    continue;
+                }
                 let (key, existing) = if tag_destination {
                     let key = RefKey::Tag {
                         name: storage_name.clone(),
@@ -8912,6 +9557,82 @@ async fn update_references(
                 }
             }
 
+            if !prepared_generic.is_empty() {
+                let mut generic_cmds = Vec::with_capacity(prepared_generic.len());
+                let mut initial_expected: std::collections::HashMap<&str, Option<&str>> =
+                    std::collections::HashMap::new();
+                for item in &prepared_generic {
+                    initial_expected
+                        .entry(item.full_ref.as_str())
+                        .or_insert(item.old_oid.as_deref());
+                }
+                let mut final_generic: Vec<&PreparedRedbGenericUpdate> = Vec::new();
+                let mut seen_generic: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
+                for item in prepared_generic.iter().rev() {
+                    if seen_generic.insert(item.full_ref.as_str()) {
+                        final_generic.push(item);
+                    }
+                }
+                final_generic.reverse();
+                for item in final_generic {
+                    let expected = match initial_expected
+                        .get(item.full_ref.as_str())
+                        .copied()
+                        .flatten()
+                    {
+                        Some(old) => {
+                            crate::storage::git_store::UpdateRefExpected::Exact(old.to_string())
+                        }
+                        None => crate::storage::git_store::UpdateRefExpected::MustNotExist,
+                    };
+                    generic_cmds.push(crate::storage::git_store::UpdateRefBatchCommand {
+                        target: crate::storage::git_store::UpdateRefBatchTarget::Generic {
+                            name: item.full_ref.clone(),
+                        },
+                        op: crate::storage::git_store::UpdateRefBatchOp::Update {
+                            new_oid: item.new_oid.clone(),
+                            expected: Some(expected),
+                        },
+                        no_deref: true,
+                    });
+                }
+                let now_ts = chrono::Utc::now().timestamp();
+                let batch_req = crate::storage::git_store::UpdateRefBatchRequest {
+                    worktree_id: crate::utils::util::current_worktree_id(),
+                    hash_kind: git_internal::hash::get_hash_kind(),
+                    reflog_meta: crate::storage::git_store::UpdateRefLogMeta {
+                        committer_name: None,
+                        committer_email: None,
+                        timestamp: now_ts,
+                        action: "fetch".to_string(),
+                        message: "fetch".to_string(),
+                    },
+                    commands: generic_cmds,
+                    notes_sync: Vec::new(),
+                };
+                match git_store
+                    .apply_update_ref_batch_atomic(&batch_req)
+                    .await
+                    .map_err(|source| FetchError::UpdateRefs {
+                        message: format!(
+                            "failed to persist generic fetch references atomically: {source}"
+                        ),
+                    })? {
+                    crate::storage::git_store::UpdateRefBatchOutcome::Applied(_) => {}
+                    crate::storage::git_store::UpdateRefBatchOutcome::Rejected {
+                        rejection,
+                        ..
+                    } => {
+                        return Err(FetchError::UpdateRefs {
+                            message: format!(
+                                "concurrent modification while persisting generic fetch references: {rejection:?}"
+                            ),
+                        });
+                    }
+                }
+            }
+
             for tag_ref in deferred_tag_warnings {
                 tracing::warn!(
                     "tag '{}' already exists with a different target; keeping the local tag (use --force to overwrite)",
@@ -8921,6 +9642,14 @@ async fn update_references(
             for item in prepared {
                 updates.push(FetchRefUpdate {
                     remote_ref: item.destination,
+                    forced: item.forced,
+                    old_oid: item.old_oid,
+                    new_oid: item.new_oid,
+                });
+            }
+            for item in prepared_generic {
+                updates.push(FetchRefUpdate {
+                    remote_ref: item.full_ref,
                     forced: item.forced,
                     old_oid: item.old_oid,
                     new_oid: item.new_oid,
@@ -8973,6 +9702,12 @@ async fn update_references(
                             new_oid: String,
                             forced: bool,
                         },
+                        Generic {
+                            full_ref: String,
+                            old_oid: Option<String>,
+                            new_oid: String,
+                            forced: bool,
+                        },
                     }
 
                     struct PreparedSqliteTagWrite {
@@ -8989,6 +9724,8 @@ async fn update_references(
                     let mut prepared = Vec::new();
                     let mut prepared_tags = Vec::new();
                     let mut staged_tag_oids: std::collections::HashMap<String, String> =
+                        std::collections::HashMap::new();
+                    let mut staged_generic_oids: std::collections::HashMap<String, String> =
                         std::collections::HashMap::new();
                     let mut staged_branch_oids: std::collections::HashMap<
                         (String, Option<String>),
@@ -9052,6 +9789,53 @@ async fn update_references(
                             prepared.push(PreparedSqliteRefUpdate::Tag {
                                 storage_name,
                                 destination: plan.destination.clone(),
+                                old_oid,
+                                new_oid: plan.reference._hash.clone(),
+                                forced,
+                            });
+                            continue;
+                        }
+
+                        if is_generic_fetch_destination(
+                            &storage_name,
+                            remote_scope.as_deref(),
+                            &plan.destination,
+                        ) {
+                            let old_oid =
+                                if let Some(staged) = staged_generic_oids.get(&storage_name) {
+                                    Some(staged.clone())
+                                } else {
+                                    Branch::find_generic_ref_result_with_conn(txn, &storage_name)
+                                        .await
+                                        .map_err(|error| FetchError::UpdateRefs {
+                                            message: format!(
+                                                "failed to inspect fetch destination '{}': {error}",
+                                                plan.destination
+                                            ),
+                                        })?
+                                        .map(|oid| oid.to_string())
+                                };
+                            if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
+                                continue;
+                            }
+                            let forced =
+                                fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash);
+                            if forced && !force_override && !plan.force {
+                                ref_rejections.push(FetchRefRejection {
+                                    remote_ref: plan.destination.clone(),
+                                    old_oid,
+                                    new_oid: plan.reference._hash.clone(),
+                                    reason: format!(
+                                        "non-fast-forward update to '{}' requires '+' in the refspec or --force",
+                                        plan.destination
+                                    ),
+                                });
+                                continue;
+                            }
+                            staged_generic_oids
+                                .insert(storage_name.clone(), plan.reference._hash.clone());
+                            prepared.push(PreparedSqliteRefUpdate::Generic {
+                                full_ref: storage_name,
                                 old_oid,
                                 new_oid: plan.reference._hash.clone(),
                                 forced,
@@ -9273,6 +10057,59 @@ async fn update_references(
                                     })?;
                                 updates.push(FetchRefUpdate {
                                     remote_ref: destination,
+                                    forced,
+                                    old_oid,
+                                    new_oid,
+                                });
+                            }
+                            PreparedSqliteRefUpdate::Generic {
+                                full_ref,
+                                old_oid,
+                                new_oid,
+                                forced,
+                            } => {
+                                use sea_orm::{ConnectionTrait as _, Statement};
+                                let backend = txn.get_database_backend();
+                                txn.execute_raw(Statement::from_string(
+                                    backend,
+                                    "CREATE TABLE IF NOT EXISTS generic_reference \
+                                     (name TEXT PRIMARY KEY, target_oid TEXT NOT NULL)",
+                                ))
+                                .await
+                                .map_err(|source| FetchError::UpdateRefs {
+                                    message: format!(
+                                        "failed to ensure generic_reference table for '{}': {source}",
+                                        full_ref
+                                    ),
+                                })?;
+                                txn.execute_raw(Statement::from_sql_and_values(
+                                    backend,
+                                    "INSERT INTO generic_reference (name, target_oid) VALUES (?, ?) \
+                                     ON CONFLICT(name) DO UPDATE SET target_oid = excluded.target_oid",
+                                    [full_ref.clone().into(), new_oid.clone().into()],
+                                ))
+                                .await
+                                .map_err(|source| FetchError::UpdateRefs {
+                                    message: format!(
+                                        "failed to persist generic fetch destination '{}': {source}",
+                                        full_ref
+                                    ),
+                                })?;
+                                let context = ReflogContext {
+                                    old_oid: old_oid.clone().unwrap_or_else(|| zero.clone()),
+                                    new_oid: new_oid.clone(),
+                                    action: ReflogAction::Fetch,
+                                };
+                                Reflog::insert_single_entry(txn, &context, &full_ref)
+                                    .await
+                                    .map_err(|source| FetchError::UpdateRefs {
+                                        message: format!(
+                                            "failed to record reflog for fetch destination '{}': {source}",
+                                            full_ref
+                                        ),
+                                    })?;
+                                updates.push(FetchRefUpdate {
+                                    remote_ref: full_ref,
                                     forced,
                                     old_oid,
                                     new_oid,
@@ -14061,5 +14898,68 @@ mod tests {
             json.contains(expected),
             "expected redacted URL in JSON: {json}"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_configured_upload_pack_propagates_config_errors_and_handles_defaults() {
+        // Explicit CLI override wins without consulting config.
+        let cli = super::resolve_configured_upload_pack(
+            Some("origin"),
+            Some(" /opt/cli-upload-pack "),
+            true,
+            |_key| async { Err("must not be called".to_string()) },
+        )
+        .await
+        .expect("CLI override must succeed");
+        assert_eq!(cli.as_deref(), Some("/opt/cli-upload-pack"));
+
+        // Missing config key falls back cleanly to default (`None`).
+        let absent =
+            super::resolve_configured_upload_pack(Some("origin"), None, true, |key| async move {
+                assert_eq!(key, "remote.origin.uploadpack");
+                Ok(None)
+            })
+            .await
+            .expect("absent config must succeed");
+        assert_eq!(absent, None);
+
+        // Blank/whitespace config value falls back cleanly to default (`None`).
+        let blank =
+            super::resolve_configured_upload_pack(Some("origin"), None, true, |_key| async {
+                Ok(Some("   \t  ".to_string()))
+            })
+            .await
+            .expect("blank config must succeed");
+        assert_eq!(blank, None);
+
+        // Non-empty configured value is returned.
+        let configured =
+            super::resolve_configured_upload_pack(Some("upstream"), None, true, |key| async move {
+                assert_eq!(key, "remote.upstream.uploadpack");
+                Ok(Some(" /usr/local/bin/git-upload-pack ".to_string()))
+            })
+            .await
+            .expect("configured uploadpack must succeed");
+        assert_eq!(
+            configured.as_deref(),
+            Some("/usr/local/bin/git-upload-pack")
+        );
+
+        // Storage/config read error MUST propagate as `FetchError::ConfigRead` instead of being swallowed.
+        let err = super::resolve_configured_upload_pack(Some("origin"), None, true, |_key| async {
+            Err("database is corrupt".to_string())
+        })
+        .await
+        .expect_err("config read error must propagate");
+        match err {
+            FetchError::ConfigRead { key, message } => {
+                assert_eq!(key, "remote.origin.uploadpack");
+                assert!(
+                    message.contains("database is corrupt"),
+                    "unexpected error message: {message}"
+                );
+            }
+            other => panic!("expected FetchError::ConfigRead, got {other:?}"),
+        }
     }
 }

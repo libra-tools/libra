@@ -2743,6 +2743,8 @@ async fn entry_matches_value_pattern(
 ) -> CliResult<bool> {
     let value = if entry.encrypted {
         render_get_value(entry, true, scope, use_cascade).await?
+    } else if entry.is_valueless() {
+        String::new()
     } else {
         entry.value.clone()
     };
@@ -2813,14 +2815,34 @@ fn parse_value_type_name(name: &str) -> CliResult<ConfigValueType> {
 /// Canonicalize a stored value to the requested type when reading, mirroring
 /// `git config --type`. Errors on values that are not valid for the type.
 fn canonicalize_typed_value(value: &str, ty: ConfigValueType) -> CliResult<String> {
+    if crate::internal::config::is_valueless_config_raw(value) {
+        return match ty {
+            ConfigValueType::Bool | ConfigValueType::BoolOrStr | ConfigValueType::BoolOrInt => {
+                Ok("true".to_string())
+            }
+            ConfigValueType::Int => Err(CliError::command_usage(
+                "error: cannot convert missing value to int",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)),
+            ConfigValueType::Path => Err(CliError::command_usage(
+                "error: missing value for path config",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)),
+            ConfigValueType::Color => Err(CliError::fatal("error: missing value for color config")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)),
+            ConfigValueType::ExpiryDate => Err(CliError::fatal(
+                "error: missing value for expiry-date config",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)),
+        };
+    }
     match ty {
         ConfigValueType::Bool => {
             // git `git_parse_maybe_bool_text`: true/yes/on/1 → true; an explicit
             // empty value and false/no/off/0 → false (`if (!*value) return 0`).
-            // Only a *valueless* key (NULL) is true, but Libra always stores an
-            // explicit string, so empty → false. The comparison is on the raw
-            // value (no trimming), so a padded " true " is not a valid bool →
-            // error, matching Git.
+            // Valueless keys (implicit NULL) are handled above as true. The
+            // comparison is on the raw value (no trimming), so a padded " true "
+            // is not a valid bool → error, matching Git.
             match value.to_ascii_lowercase().as_str() {
                 "true" | "yes" | "on" | "1" => Ok("true".to_string()),
                 "false" | "no" | "off" | "0" | "" => Ok("false".to_string()),
@@ -2925,7 +2947,13 @@ fn canonicalize_typed_value_for_store(value: &str, ty: ConfigValueType) -> CliRe
 fn apply_value_type(value: String, ty: Option<ConfigValueType>) -> CliResult<String> {
     match ty {
         Some(t) => canonicalize_typed_value(&value, t),
-        None => Ok(value),
+        None => {
+            if crate::internal::config::is_valueless_config_raw(&value) {
+                Ok(String::new())
+            } else {
+                Ok(value)
+            }
+        }
     }
 }
 
@@ -3301,16 +3329,16 @@ async fn handle_get(
                     read_record_prefix_with_path(**s, origin_path, show_origin, show_scope, null);
                 if null {
                     // `git config -z --get-regexp`: [prefix\0]key\nvalue\0.
-                    // If name_only: [prefix\0]key\0
+                    // If name_only or valueless without --type: [prefix\0]key\0
                     if !prefix.is_empty() {
                         print!("{prefix}\0");
                     }
-                    if name_only {
+                    if name_only || (e.is_valueless() && value_type.is_none()) {
                         print!("{}\0", e.key);
                     } else {
                         print!("{}\n{val}\0", e.key);
                     }
-                } else if name_only {
+                } else if name_only || (e.is_valueless() && value_type.is_none()) {
                     if !prefix.is_empty() {
                         println!("{prefix}\t{}", e.key);
                     } else {
@@ -3465,14 +3493,9 @@ async fn handle_get(
             if let Some(override_entry) =
                 crate::internal::config::current_cli_config_override_last(key)
             {
-                Some((
-                    ConfigKvEntry {
-                        key: override_entry.identity.canonical_key(),
-                        value: override_entry.value,
-                        encrypted: false,
-                    },
-                    ResolvedGetOrigin::Command,
-                ))
+                let mut kv_entry = override_entry.to_config_kv_entry();
+                kv_entry.key = override_entry.identity.canonical_key();
+                Some((kv_entry, ResolvedGetOrigin::Command))
             } else {
                 get_cascaded(key)
                     .await
@@ -4055,7 +4078,14 @@ async fn serve_config_file(
             .collect()
     };
     if let Some(re) = &value_re {
-        matches.retain(|(_, v)| re.is_match(v));
+        matches.retain(|(_, v)| {
+            let effective = if crate::internal::config::is_valueless_config_raw(v) {
+                ""
+            } else {
+                v.as_str()
+            };
+            re.is_match(effective)
+        });
     }
 
     if matches.is_empty() {
@@ -4088,10 +4118,14 @@ async fn serve_config_file(
             .with_exit_code(1));
     }
 
-    let mut typed_matches = Vec::with_capacity(matches.len());
+    let mut typed_matches: Vec<(String, Option<String>)> = Vec::with_capacity(matches.len());
     for (k, v) in matches {
-        let v = apply_value_type(v, value_type)?;
-        typed_matches.push((k, v));
+        if value_type.is_none() && crate::internal::config::is_valueless_config_raw(&v) {
+            typed_matches.push((k, None));
+        } else {
+            let v = apply_value_type(v, value_type)?;
+            typed_matches.push((k, Some(v)));
+        }
     }
     let matches = typed_matches;
 
@@ -4119,78 +4153,88 @@ async fn serve_config_file(
     if list {
         for (k, v) in &matches {
             if null {
-                if name_only {
+                if name_only || v.is_none() {
                     if prefix.is_empty() {
                         print!("{k}\0");
                     } else {
                         print!("{prefix}\0{k}\0");
                     }
-                } else if prefix.is_empty() {
-                    print!("{k}\n{v}\0");
-                } else {
-                    print!("{prefix}\0{k}\n{v}\0");
+                } else if let Some(val) = v {
+                    if prefix.is_empty() {
+                        print!("{k}\n{val}\0");
+                    } else {
+                        print!("{prefix}\0{k}\n{val}\0");
+                    }
                 }
-            } else if name_only {
+            } else if name_only || v.is_none() {
                 if prefix.is_empty() {
                     println!("{k}");
                 } else {
                     println!("{prefix}\t{k}");
                 }
-            } else if prefix.is_empty() {
-                println!("{k}={v}");
-            } else {
-                println!("{prefix}\t{k}={v}");
+            } else if let Some(val) = v {
+                if prefix.is_empty() {
+                    println!("{k}={val}");
+                } else {
+                    println!("{prefix}\t{k}={val}");
+                }
             }
         }
     } else if regexp {
         for (k, v) in &matches {
             if null {
-                if name_only {
+                if name_only || v.is_none() {
                     if prefix.is_empty() {
                         print!("{k}\0");
                     } else {
                         print!("{prefix}\0{k}\0");
                     }
-                } else if prefix.is_empty() {
-                    print!("{k}\n{v}\0");
-                } else {
-                    print!("{prefix}\0{k}\n{v}\0");
+                } else if let Some(val) = v {
+                    if prefix.is_empty() {
+                        print!("{k}\n{val}\0");
+                    } else {
+                        print!("{prefix}\0{k}\n{val}\0");
+                    }
                 }
-            } else if name_only {
+            } else if name_only || v.is_none() {
                 if prefix.is_empty() {
                     println!("{k}");
                 } else {
                     println!("{prefix}\t{k}");
                 }
-            } else if prefix.is_empty() {
-                println!("{k} {v}");
-            } else {
-                println!("{prefix}\t{k} {v}");
+            } else if let Some(val) = v {
+                if prefix.is_empty() {
+                    println!("{k} {val}");
+                } else {
+                    println!("{prefix}\t{k} {val}");
+                }
             }
         }
     } else if all {
         for (_, v) in &matches {
+            let val = v.as_deref().unwrap_or("");
             if null {
                 if !prefix.is_empty() {
                     print!("{prefix}\0");
                 }
-                print!("{v}\0");
+                print!("{val}\0");
             } else if prefix.is_empty() {
-                println!("{v}");
+                println!("{val}");
             } else {
-                println!("{prefix}\t{v}");
+                println!("{prefix}\t{val}");
             }
         }
     } else if let Some((_, value)) = matches.last() {
+        let val = value.as_deref().unwrap_or("");
         if null {
             if !prefix.is_empty() {
                 print!("{prefix}\0");
             }
-            print!("{value}\0");
+            print!("{val}\0");
         } else if prefix.is_empty() {
-            println!("{value}");
+            println!("{val}");
         } else {
-            println!("{prefix}\t{value}");
+            println!("{prefix}\t{val}");
         }
     }
     Ok(())
@@ -4246,16 +4290,16 @@ fn parse_git_config_text(text: &str) -> Vec<(String, String)> {
             continue;
         }
         let (name, value) = match line.split_once('=') {
-            Some((name, value)) => (name.trim(), value.trim()),
-            None => (line, "true"),
+            Some((name, value)) => (name.trim(), unquote_ini_value(value)),
+            None => (
+                line,
+                crate::internal::config::VALUELESS_CONFIG_SENTINEL.to_string(),
+            ),
         };
         if name.is_empty() {
             continue;
         }
-        entries.push((
-            format!("{}.{}", section, name.to_ascii_lowercase()),
-            unquote_ini_value(value),
-        ));
+        entries.push((format!("{}.{}", section, name.to_ascii_lowercase()), value));
     }
     entries
 }
@@ -4721,6 +4765,8 @@ async fn handle_list(
                         None
                     } else if let Some(v) = typed_value {
                         Some(v)
+                    } else if e.is_valueless() {
+                        None
                     } else if e.encrypted {
                         Some("<REDACTED>".to_string())
                     } else {

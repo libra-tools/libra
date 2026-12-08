@@ -664,9 +664,11 @@ still wins, and a `format.pretty=raw` default does not suppress it.
 
 `log.excludeDecoration` (repeatable) excludes matching refs from the decorations; an
 explicit `--decorate-refs` replaces that configured filter. An empty value is Git's
-empty exclusion pattern: every ref is hidden but the `HEAD` marker remains. Libra
-cannot represent Git's valueless `[log] excludeDecoration` key (config values are
-`NOT NULL`), so Git's `missing value` diagnostic has no equivalent here.
+empty exclusion pattern: every ref is hidden but the `HEAD` marker remains. A valueless
+`log.excludeDecoration` key (via `-c log.excludeDecoration`, `--file`, or persistent
+config) emits Git's exact `error: missing value for 'log.excludeDecoration'` diagnostic
+to stderr while exiting `0` and preserving decorations (`LSD-08` / `#951`), and a
+valueless `log.decorate` key resolves to `short` (`LSD-07` / `#950`).
 
 Decorations include remote-tracking refs (`origin/main`) between tags and local
 branch names, matching Git's ordering.
@@ -1278,3 +1280,9 @@ flag only affects the human rendering layer.
 - **Combined merge diff & color-moved (`LSD-03`, `LSD-25`)**: colorizes combined `diff --cc` headers/hunks with `--stat` column alignment and `--color-moved` (`blocks`/`zebra`/`dimmed-zebra`), adds `--no-color-moved-ws` (`DEFER-DIFF-14`).
 - **Diff format flags (`LSD-19`, `LSD-21`, `LSD-22`)**: adds `--summary`, `--line-prefix=<prefix>`, `--binary`, `--inter-hunk-context=<n>`, `--output-indicator-new`/`old`/`context`, and `--full-diff`; aligns `--word-diff*` with `-L`, `--no-prefix`, and root commits; and validates `-L` diff-format incompatibilities before path checks (exit `128`).
 - **Filtering, reversal & `-L` (`CSR2-03`, `LSD-23`, `LSD-24`, `LSD-26`)**: `--find-object` resolves abbreviated OIDs/specs and rejects non-blob/tree objects (exit `128`); `-R` performs genuine diff-input reversal (including `-L -R`); `-L` fixes unborn orphan repos (`TC-1787`), exact renames, and clean-merge skipping; and `--diff-filter` applies per-file across all modes (including root commits, hyphen values, and exit-`129` `unknown change class` diagnostics).
+
+## Wave AG Notes (`GAW-05`, `LSD-07`, `LSD-08`, `LSD-27`)
+
+- **Valueless decoration config (`LSD-07`, `LSD-08`)**: valueless `log.decorate` resolves to `short` (`#950`), and valueless `log.excludeDecoration` emits exact Git `error: missing value for 'log.excludeDecoration'` to stderr with exit `0` and decorations preserved (`#951`).
+- **Reflog walking & `GIT_REFLOG_ACTION` (`LSD-27` / `#1040`)**: `GIT_REFLOG_ACTION` is honored across SQLite and Redb reflog writers with Git-exact rebase `%gs` subjects (`TC-3456` verified under Option B / `ADR-I1040-03`).
+- **Non-commit parent diagnostic (`GAW-05` / `#670`)**: emits Git-aligned `"not a commit"` diagnostics on commits with non-commit parent objects (`TC-3498` / `t6102#8`).

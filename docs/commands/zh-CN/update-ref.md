@@ -133,3 +133,7 @@ Wave AC（`RBT-02`）已全量关闭 #479 `DEFER-04` 与 `DEFER-UR-01..07`：全
 
 - 支持 `refs/replace/*` 与动态 `GIT_REPLACE_REF_BASE` 引用更新并与 `libra replace` 同步（`CSN-03`）。
 - `--stdin` 事务支持 C 风格引号路径/引用解码（含转义 LF，`PLM-01`）。
+
+## Wave AG 补充说明（`CFP-19`）
+
+- 跨 SQLite 与 pure-Redb 在 `generic_reference` 中持久化任意 `refs/*` 自定义命名空间（如 `refs/pull/42/head`、`refs/bundles/*`），支持本地 fetch 广告与 `--prune` 清理（`TC-1382`、`TC-1384`）。

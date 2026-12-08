@@ -55,22 +55,70 @@ pub(crate) mod global_migration;
 // ConfigKv — new flat key/value API backed by the `config_kv` table
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Internal wire/storage sentinel representing a Git valueless (implicit-NULL)
+/// configuration entry (`[section] key` or `-c section.key` without `=`).
+///
+/// Git config values are NUL-terminated C strings and can never contain a NUL
+/// byte (`\0`). Encoding valueless entries with this sentinel lets SQLite
+/// `config_kv`, Redb `CONFIG_KV_TABLE` (codec v1), `ConfigStore`, `ScopedConfig`,
+/// and bidirectional SQLite<->Redb migration round-trip valueless keys
+/// losslessly without altering database schema version ledgers or breaking
+/// existing `ConfigKvEntry` / `ConfigEntry` struct literals.
+pub const VALUELESS_CONFIG_SENTINEL: &str = "\0__libra_valueless__";
+
+/// Return `true` when `raw` is the internal storage sentinel for a valueless
+/// (implicit-NULL) configuration entry.
+#[inline]
+pub fn is_valueless_config_raw(raw: &str) -> bool {
+    raw == VALUELESS_CONFIG_SENTINEL
+}
+
 /// One row from the `config_kv` table, decoded for application use.
 ///
 /// `encrypted == true` means `value` is hex-encoded ciphertext that must be
 /// decrypted via [`decrypt_value`] before display. The encrypt flag is stored
 /// as INTEGER (0/1) in SQLite; this struct normalises it to `bool`.
+///
+/// A valueless (implicit-NULL) entry is encoded with `encrypted == false` and
+/// `value == VALUELESS_CONFIG_SENTINEL`; inspect it with [`Self::is_valueless`]
+/// or [`Self::effective_value`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigKvEntry {
     /// Dotted config key, e.g. `remote.origin.url` or `vault.env.GEMINI_API_KEY`.
     pub key: String,
-    /// Either plaintext or hex ciphertext depending on `encrypted`.
+    /// Either plaintext, hex ciphertext (when `encrypted`), or
+    /// [`VALUELESS_CONFIG_SENTINEL`] for a valueless key.
     pub value: String,
     /// `true` when `value` is hex-encoded ciphertext.
     pub encrypted: bool,
 }
 
 impl ConfigKvEntry {
+    /// Construct a valueless (implicit-NULL) configuration entry for `key`.
+    pub fn valueless(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            value: VALUELESS_CONFIG_SENTINEL.to_string(),
+            encrypted: false,
+        }
+    }
+
+    /// Return `true` when this entry represents a valueless (implicit-NULL) key.
+    #[inline]
+    pub fn is_valueless(&self) -> bool {
+        !self.encrypted && is_valueless_config_raw(&self.value)
+    }
+
+    /// Return `None` for a valueless key and `Some(&self.value)` otherwise.
+    #[inline]
+    pub fn effective_value(&self) -> Option<&str> {
+        if self.is_valueless() {
+            None
+        } else {
+            Some(self.value.as_str())
+        }
+    }
+
     /// Convert a sea-orm row into the public [`ConfigKvEntry`] shape.
     fn from_model(m: &config_kv::Model) -> Self {
         Self {
@@ -132,6 +180,9 @@ fn rewrite_fetch_refspec_destination(value: &str, old: &str, new: &str) -> Strin
 /// SHARED by every `core.bare` reader so a valid non-literal spelling can
 /// never classify differently across commands.
 pub fn parse_git_bool(value: &str) -> Option<bool> {
+    if is_valueless_config_raw(value) {
+        return Some(true);
+    }
     match value.trim() {
         v if v.eq_ignore_ascii_case("true")
             || v.eq_ignore_ascii_case("yes")
@@ -635,6 +686,14 @@ impl ConfigKv {
             .map_err(|err| anyhow!("failed to set config_kv in store: {err}"))
     }
 
+    /// Store a valueless (implicit-NULL) configuration entry in `store`.
+    pub async fn set_valueless_with_store(
+        store: &dyn crate::storage::ConfigStore,
+        key: &str,
+    ) -> Result<()> {
+        Self::set_with_store(store, key, VALUELESS_CONFIG_SENTINEL, false).await
+    }
+
     pub async fn add_with_store(
         store: &dyn crate::storage::ConfigStore,
         key: &str,
@@ -645,6 +704,14 @@ impl ConfigKv {
             .add(key, value, encrypted)
             .await
             .map_err(|err| anyhow!("failed to add config_kv in store: {err}"))
+    }
+
+    /// Append a valueless (implicit-NULL) configuration entry in `store`.
+    pub async fn add_valueless_with_store(
+        store: &dyn crate::storage::ConfigStore,
+        key: &str,
+    ) -> Result<()> {
+        Self::add_with_store(store, key, VALUELESS_CONFIG_SENTINEL, false).await
     }
 
     pub async fn unset_with_store(
@@ -725,11 +792,7 @@ impl ConfigKv {
     /// Pool-acquiring counterpart of [`Self::get_with_conn`].
     pub async fn get(key: &str) -> Result<Option<ConfigKvEntry>> {
         if let Some(entry) = current_cli_config_override_last(key) {
-            return Ok(Some(ConfigKvEntry {
-                key: entry.raw_key,
-                value: entry.value,
-                encrypted: false,
-            }));
+            return Ok(Some(entry.to_config_kv_entry()));
         }
         record_persistent_config_open();
         match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
@@ -759,11 +822,7 @@ impl ConfigKv {
     /// Non-panicking counterpart of [`Self::get`].
     pub async fn get_best_effort(key: &str) -> Result<Option<ConfigKvEntry>> {
         if let Some(entry) = current_cli_config_override_last(key) {
-            return Ok(Some(ConfigKvEntry {
-                key: entry.raw_key,
-                value: entry.value,
-                encrypted: false,
-            }));
+            return Ok(Some(entry.to_config_kv_entry()));
         }
         record_persistent_config_open();
         let storage_dir = try_get_storage_path(None)
@@ -809,11 +868,7 @@ impl ConfigKv {
             }
         };
         for entry in current_cli_config_override_all(key) {
-            entries.push(ConfigKvEntry {
-                key: entry.raw_key,
-                value: entry.value,
-                encrypted: false,
-            });
+            entries.push(entry.to_config_kv_entry());
         }
         Ok(entries)
     }
@@ -835,7 +890,7 @@ impl ConfigKv {
                 let store = crate::storage::runtime::open_current_repo_config_store_read_only()
                     .await
                     .map_err(|err| anyhow!(err))?;
-                let rows = Self::get_by_prefix_with_store(store.as_ref(), prefix).await?;
+                let rows = Self::list_all_with_store(store.as_ref()).await?;
                 rows.into_iter()
                     .filter(|row| {
                         row.key
@@ -847,11 +902,7 @@ impl ConfigKv {
         };
         let requested = format!("{prefix}{variable}");
         for entry in current_cli_config_override_all(&requested) {
-            entries.push(ConfigKvEntry {
-                key: entry.raw_key,
-                value: entry.value,
-                encrypted: false,
-            });
+            entries.push(entry.to_config_kv_entry());
         }
         Ok(entries)
     }
@@ -870,6 +921,26 @@ impl ConfigKv {
                 Self::set_with_store(store.as_ref(), key, value, encrypted).await
             }
         }
+    }
+
+    /// Store a valueless (implicit-NULL) entry on `db`.
+    pub async fn set_valueless_with_conn<C: ConnectionTrait>(db: &C, key: &str) -> Result<()> {
+        Self::set_with_conn(db, key, VALUELESS_CONFIG_SENTINEL, false).await
+    }
+
+    /// Append a valueless (implicit-NULL) entry on `db`.
+    pub async fn add_valueless_with_conn<C: ConnectionTrait>(db: &C, key: &str) -> Result<()> {
+        Self::add_with_conn(db, key, VALUELESS_CONFIG_SENTINEL, false).await
+    }
+
+    /// Store a valueless (implicit-NULL) entry in the current repository.
+    pub async fn set_valueless(key: &str) -> Result<()> {
+        Self::set(key, VALUELESS_CONFIG_SENTINEL, false).await
+    }
+
+    /// Append a valueless (implicit-NULL) entry in the current repository.
+    pub async fn add_valueless(key: &str) -> Result<()> {
+        Self::add(key, VALUELESS_CONFIG_SENTINEL, false).await
     }
 
     /// Pool-acquiring counterpart of [`Self::add_with_conn`].
@@ -1000,11 +1071,7 @@ impl ConfigKv {
     ) -> Result<Option<ConfigKvEntry>> {
         let requested = format!("{prefix}{variable}");
         if let Some(entry) = current_cli_config_override_last(&requested) {
-            return Ok(Some(ConfigKvEntry {
-                key: entry.raw_key,
-                value: entry.value,
-                encrypted: false,
-            }));
+            return Ok(Some(entry.to_config_kv_entry()));
         }
         match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
             crate::storage::StorageBackendKind::Sqlite => {
@@ -1030,6 +1097,7 @@ impl ConfigKv {
         let entry = Self::get_with_store(store, key).await?;
         match entry {
             None => Ok(None),
+            Some(e) if e.is_valueless() => Ok(Some(true)),
             Some(e) => {
                 let v = e.value.to_ascii_lowercase();
                 match v.as_str() {
@@ -1050,6 +1118,7 @@ impl ConfigKv {
     ///
     /// Boundary conditions:
     /// - Returns `Ok(None)` when the key is absent.
+    /// - Returns `Ok(Some(true))` for a valueless (implicit-NULL) key.
     /// - Returns `Err` if the value is present but does not match any of the
     ///   recognised tokens.
     /// - Encrypted values display as `<REDACTED>` in the error message so
@@ -1058,6 +1127,7 @@ impl ConfigKv {
         let entry = Self::get_with_conn(db, key).await?;
         match entry {
             None => Ok(None),
+            Some(e) if e.is_valueless() => Ok(Some(true)),
             Some(e) => {
                 let v = e.value.to_ascii_lowercase();
                 match v.as_str() {
@@ -1082,6 +1152,9 @@ impl ConfigKv {
         let entry = Self::get_with_conn(db, key).await?;
         match entry {
             None => Ok(None),
+            Some(e) if e.is_valueless() => {
+                Err(anyhow!("missing value for key '{}': expected integer", key))
+            }
             Some(e) => {
                 let s = e.value.trim().to_ascii_lowercase();
                 let (num_str, multiplier) = if s.ends_with('k') {
@@ -2359,10 +2432,13 @@ pub async fn read_cascaded_config_value(
 pub async fn core_file_mode() -> crate::utils::error::CliResult<bool> {
     use crate::utils::error::{CliError, StableErrorCode};
 
-    if let Some(entry) = current_cli_config_override_last("core.fileMode")
-        && let Some(value) = trim_non_empty_config_value(entry.value)
-    {
-        return resolve_core_file_mode(Some(&value)).map_err(CliError::command_usage);
+    if let Some(entry) = current_cli_config_override_last("core.fileMode") {
+        if entry.is_valueless {
+            return Ok(true);
+        }
+        if let Some(value) = trim_non_empty_config_value(entry.value) {
+            return resolve_core_file_mode(Some(&value)).map_err(CliError::command_usage);
+        }
     }
 
     let mut raw = None;
@@ -2403,6 +2479,9 @@ pub fn resolve_core_file_mode(raw: Option<&str>) -> Result<bool, String> {
 /// family (plan-20260708 P1-05) deliberately rejects present-but-empty
 /// values instead of adopting Git's implicit-bool reading of them.
 pub fn parse_git_config_bool(value: &str) -> Option<bool> {
+    if is_valueless_config_raw(value) {
+        return Some(true);
+    }
     let normalized = value.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "true" | "yes" | "on" => return Some(true),
@@ -4979,6 +5058,16 @@ pub fn split_cli_config_override(raw: &str) -> Result<(&str, &str), ConfigOverri
         .ok_or(ConfigOverrideParseError::MissingEquals)
 }
 
+/// Split a raw `-c <key>[=<value>]` operand on the first `=`, returning
+/// `(key, Some(value))` when `=` is present and `(key, None)` for a valueless
+/// override (`-c <key>` without `=`).
+pub fn split_cli_config_override_optional(raw: &str) -> (&str, Option<&str>) {
+    match raw.split_once('=') {
+        Some((key, value)) => (key, Some(value)),
+        None => (raw, None),
+    }
+}
+
 fn is_valid_config_key_first_char(ch: char) -> bool {
     ch.is_ascii_alphabetic()
 }
@@ -5134,36 +5223,69 @@ impl ConfigKeyIdentity {
     }
 }
 
-/// One validated `-c <key>=<value>` override entry.
+/// One validated `-c <key>[=<value>]` override entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigOverrideEntry {
     /// Raw key spelling as supplied on the command line.
     pub raw_key: String,
     /// Validated canonical key identity.
     pub identity: ConfigKeyIdentity,
-    /// Verbatim value after the first `=` (empty string for present-empty).
+    /// Verbatim value after the first `=` (empty string for present-empty or
+    /// valueless; inspect [`Self::is_valueless`] or [`Self::effective_value`]
+    /// to distinguish them).
     pub value: String,
+    /// `true` when the `-c <key>` operand omitted `=`, matching Git's implicit
+    /// `NULL` valueless config entry.
+    pub is_valueless: bool,
 }
 
 impl ConfigOverrideEntry {
-    /// Parse a single `-c` operand (`<key>=<value>`) into a validated entry.
+    /// Return `None` for a valueless `-c <key>` override and `Some(&self.value)`
+    /// for an explicit `-c <key>=<value>` override (including empty `""`).
+    #[inline]
+    pub fn effective_value(&self) -> Option<&str> {
+        (!self.is_valueless).then_some(self.value.as_str())
+    }
+
+    /// Convert this CLI override entry into a [`ConfigKvEntry`], encoding
+    /// valueless overrides with [`VALUELESS_CONFIG_SENTINEL`].
+    pub fn to_config_kv_entry(&self) -> ConfigKvEntry {
+        ConfigKvEntry {
+            key: self.raw_key.clone(),
+            value: if self.is_valueless {
+                VALUELESS_CONFIG_SENTINEL.to_string()
+            } else {
+                self.value.clone()
+            },
+            encrypted: false,
+        }
+    }
+
+    /// Parse a single `-c` operand (`<key>=<value>` or valueless `<key>`) into
+    /// a validated entry.
     ///
-    /// Splits at the first `=` and checks protected-key classification BEFORE
-    /// general key syntax validation so legacy internal names containing `_`
-    /// (e.g. `vault.roottoken_enc`, `vault.gpg.seckey_enc`) fail closed with
-    /// [`ConfigOverrideParseError::ProtectedKey`] and zero value leakage.
+    /// Splits at the first `=` (if present) and checks protected-key
+    /// classification BEFORE general key syntax validation so legacy internal
+    /// names containing `_` (e.g. `vault.roottoken_enc`, `vault.gpg.seckey_enc`)
+    /// fail closed with [`ConfigOverrideParseError::ProtectedKey`] and zero
+    /// value leakage.
     pub fn parse(raw: &str) -> Result<Self, ConfigOverrideParseError> {
-        let (raw_key, value) = split_cli_config_override(raw)?;
+        let (raw_key, maybe_value) = split_cli_config_override_optional(raw);
         if is_protected_cli_override_key(raw_key) {
             return Err(ConfigOverrideParseError::ProtectedKey {
                 key: raw_key.to_string(),
             });
         }
         let identity = ConfigKeyIdentity::parse(raw_key)?;
+        let (value, is_valueless) = match maybe_value {
+            Some(v) => (v.to_string(), false),
+            None => (String::new(), true),
+        };
         Ok(Self {
             raw_key: raw_key.to_string(),
             identity,
-            value: value.to_string(),
+            value,
+            is_valueless,
         })
     }
 }
@@ -10309,6 +10431,159 @@ mod tests {
             );
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod valueless_config_tests {
+    use super::*;
+
+    #[test]
+    fn cli_override_parses_valueless_and_rejects_malformed_or_protected() {
+        let valueless =
+            ConfigOverrideEntry::parse("log.decorate").expect("valueless dotted key parses");
+        assert!(valueless.is_valueless);
+        assert_eq!(valueless.value, "");
+        assert_eq!(valueless.effective_value(), None);
+        let kv = valueless.to_config_kv_entry();
+        assert!(kv.is_valueless());
+        assert_eq!(kv.effective_value(), None);
+
+        let empty = ConfigOverrideEntry::parse("log.decorate=").expect("present-empty key parses");
+        assert!(!empty.is_valueless);
+        assert_eq!(empty.value, "");
+        assert_eq!(empty.effective_value(), Some(""));
+        let empty_kv = empty.to_config_kv_entry();
+        assert!(!empty_kv.is_valueless());
+        assert_eq!(empty_kv.effective_value(), Some(""));
+
+        assert_eq!(
+            ConfigOverrideEntry::parse("nodot"),
+            Err(ConfigOverrideParseError::MissingDot)
+        );
+        assert_eq!(
+            ConfigOverrideEntry::parse(".var"),
+            Err(ConfigOverrideParseError::EmptySection)
+        );
+        assert_eq!(
+            ConfigOverrideEntry::parse("core."),
+            Err(ConfigOverrideParseError::EmptyVariable)
+        );
+        assert_eq!(
+            ConfigOverrideEntry::parse("1core.var"),
+            Err(ConfigOverrideParseError::InvalidSectionStart)
+        );
+        for protected in [
+            "vault.env.foo",
+            "core.objectformat",
+            "upgrade.mode",
+            "include.path",
+            "user.password",
+        ] {
+            assert!(
+                matches!(
+                    ConfigOverrideEntry::parse(protected),
+                    Err(ConfigOverrideParseError::ProtectedKey { .. })
+                ),
+                "valueless protected key {protected} must be rejected"
+            );
+        }
+
+        assert_eq!(parse_git_bool(VALUELESS_CONFIG_SENTINEL), Some(true));
+        assert_eq!(parse_git_config_bool(VALUELESS_CONFIG_SENTINEL), Some(true));
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn sqlite_config_kv_roundtrips_valueless_entry() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("valueless.db");
+        let db = create_database(db_path.to_str().expect("utf8"))
+            .await
+            .expect("create db");
+        ConfigKv::set_valueless_with_conn(&db, "log.decorate")
+            .await
+            .expect("set valueless");
+        ConfigKv::set_with_conn(&db, "log.empty", "", false)
+            .await
+            .expect("set empty");
+
+        let entry = ConfigKv::get_with_conn(&db, "log.decorate")
+            .await
+            .expect("get")
+            .expect("present");
+        assert!(entry.is_valueless());
+        assert_eq!(entry.effective_value(), None);
+        assert_eq!(
+            ConfigKv::get_bool_with_conn(&db, "log.decorate")
+                .await
+                .expect("get_bool"),
+            Some(true)
+        );
+        assert!(
+            ConfigKv::get_int_with_conn(&db, "log.decorate")
+                .await
+                .is_err(),
+            "valueless key must fail integer parsing"
+        );
+
+        let ci = ConfigKv::get_var_case_insensitive_with_conn(&db, "log.", "DECORATE")
+            .await
+            .expect("case-insensitive get")
+            .expect("present");
+        assert!(ci.is_valueless());
+
+        let empty = ConfigKv::get_with_conn(&db, "log.empty")
+            .await
+            .expect("get empty")
+            .expect("present");
+        assert!(!empty.is_valueless());
+        assert_eq!(empty.effective_value(), Some(""));
+        db.close().await.expect("close");
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn redb_config_store_roundtrips_valueless_entry() {
+        use crate::storage::redb::RedbConfigStore;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let redb_path = tmp.path().join("git.redb");
+        let store = RedbConfigStore::create(&redb_path, DatabaseRole::Repository)
+            .expect("create redb config store");
+        ConfigKv::set_valueless_with_store(&store, "log.decorate")
+            .await
+            .expect("set valueless");
+        ConfigKv::set_with_store(&store, "log.empty", "", false)
+            .await
+            .expect("set empty");
+
+        let entry = ConfigKv::get_with_store(&store, "log.decorate")
+            .await
+            .expect("get")
+            .expect("present");
+        assert!(entry.is_valueless());
+        assert_eq!(entry.effective_value(), None);
+        assert_eq!(
+            ConfigKv::get_bool_with_store(&store, "log.decorate")
+                .await
+                .expect("get_bool"),
+            Some(true)
+        );
+        let ci = ConfigKv::get_var_case_insensitive_with_store(&store, "log.", "DECORATE")
+            .await
+            .expect("case-insensitive get")
+            .expect("present");
+        assert!(ci.is_valueless());
+
+        let empty = ConfigKv::get_with_store(&store, "log.empty")
+            .await
+            .expect("get empty")
+            .expect("present");
+        assert!(!empty.is_valueless());
+        assert_eq!(empty.effective_value(), Some(""));
     }
 }
 

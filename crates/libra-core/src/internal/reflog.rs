@@ -107,7 +107,7 @@ impl Display for ReflogContext {
             ReflogAction::Pull => write!(f, "fast-forward"),
             ReflogAction::InitialPull => write!(f, "initial pull"),
             ReflogAction::Push => write!(f, "push"),
-            ReflogAction::Rebase { state, details } => write!(f, "({state}) {details}"),
+            ReflogAction::Rebase { details, .. } => write!(f, "{details}"),
             ReflogAction::Clone { from } => write!(f, "from {from}"),
             ReflogAction::Branch { message } => write!(f, "{message}"),
             ReflogAction::UpdateRef { message } => write!(f, "{message}"),
@@ -207,6 +207,31 @@ impl Display for ReflogActionKind {
 }
 
 impl ReflogAction {
+    /// Return the effective reflog `action` string for this operation, honoring
+    /// a non-empty `GIT_REFLOG_ACTION` environment variable when set.
+    ///
+    /// For [`ReflogAction::Rebase`], formats `<base> (<state>)` (where `<base>`
+    /// defaults to `"rebase"` unless overridden by a non-empty
+    /// `GIT_REFLOG_ACTION`), so `%gs` (`<action>: <message>`) matches Git's
+    /// `rebase (start): checkout <onto>`, `rebase (pick): <subject>`,
+    /// `my-reflog-action (finish): returning to refs/heads/<branch>`, etc.
+    pub fn effective_action(&self) -> String {
+        let env_action = std::env::var("GIT_REFLOG_ACTION")
+            .ok()
+            .filter(|v| !v.is_empty());
+        match self {
+            Self::Rebase { state, .. } => {
+                let base = env_action.as_deref().unwrap_or("rebase");
+                if state.is_empty() {
+                    base.to_string()
+                } else {
+                    format!("{base} ({state})")
+                }
+            }
+            _ => env_action.unwrap_or_else(|| self.kind().to_string()),
+        }
+    }
+
     fn kind(&self) -> ReflogActionKind {
         match self {
             Self::Commit { .. } => ReflogActionKind::Commit,
@@ -275,7 +300,7 @@ impl Reflog {
             ref_name: Set(ref_to_log.to_string()),
             old_oid: Set(context.old_oid.clone()),
             new_oid: Set(context.new_oid.clone()),
-            action: Set(context.action.kind().to_string()),
+            action: Set(context.action.effective_action()),
             committer_name: Set(name),
             committer_email: Set(email),
             timestamp: Set(timestamp_seconds()),
@@ -511,7 +536,7 @@ impl Reflog {
             timestamp: timestamp_seconds(),
             committer_name: name,
             committer_email: email,
-            action: context.action.kind().to_string(),
+            action: context.action.effective_action(),
             message: context.to_string(),
             worktree_id,
         })
@@ -616,7 +641,7 @@ impl Reflog {
                 ref_name: Set(new_ref_name.to_string()),
                 old_oid: Set(context.old_oid.clone()),
                 new_oid: Set(context.new_oid.clone()),
-                action: Set(context.action.kind().to_string()),
+                action: Set(context.action.effective_action()),
                 committer_name: Set(name),
                 committer_email: Set(email),
                 timestamp: Set(now_seconds().max(max_old_ts)),
@@ -787,7 +812,7 @@ impl Reflog {
                 ref_name: Set(dst_ref_name.to_string()),
                 old_oid: Set(context.old_oid.clone()),
                 new_oid: Set(context.new_oid.clone()),
-                action: Set(context.action.kind().to_string()),
+                action: Set(context.action.effective_action()),
                 committer_name: Set(name),
                 committer_email: Set(email),
                 timestamp: Set(now_seconds().max(max_src_ts)),
@@ -1491,5 +1516,33 @@ mod tests {
         cyclic.insert("y", vec!["x".to_string()]);
         let visited = collect_reachable(&["x".to_string()], |oid| cyclic.get(oid).cloned());
         assert_eq!(visited.len(), 2);
+    }
+
+    #[test]
+    fn rebase_reflog_action_and_details_format_matches_git() {
+        use super::{ReflogAction, ReflogContext};
+
+        let ctx = ReflogContext {
+            old_oid: "0".repeat(40),
+            new_oid: "1".repeat(40),
+            action: ReflogAction::Rebase {
+                state: "start".to_string(),
+                details: "checkout main".to_string(),
+            },
+        };
+        assert_eq!(ctx.to_string(), "checkout main");
+        // Without GIT_REFLOG_ACTION override in the test environment, action
+        // formats as `rebase (start)` so `%gs` renders `rebase (start): checkout main`.
+        if std::env::var("GIT_REFLOG_ACTION")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            assert_eq!(ctx.action.effective_action(), "rebase (start)");
+            assert_eq!(
+                format!("{}: {}", ctx.action.effective_action(), ctx),
+                "rebase (start): checkout main"
+            );
+        }
     }
 }

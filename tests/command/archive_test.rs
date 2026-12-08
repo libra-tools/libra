@@ -5582,3 +5582,101 @@ fn gaw03_tc0129_repack_ad_followed_by_archive_zip() {
         "TC-0129 zip must preserve big.bin after repack -Ad"
     );
 }
+
+/// GIC-09 AC1 (`TC-0146` / `t5000-tar-tree.sh#81` / `DEFER-AR-15`):
+/// `libra --git-dir=bare.git archive -v HEAD ":(attr:files_named_a)"` loads
+/// `<git-dir>/info/attributes` without a worktree, refuses symlinked
+/// `info/attributes` (no-follow safety), and fails closed on invalid
+/// `GIT_ATTR_SOURCE`.
+#[test]
+fn gic09_tc0146_bare_repo_info_attributes_and_attr_source_guard() {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    fs::create_dir_all(src.join("a")).expect("mkdir a");
+    fs::create_dir_all(src.join("b")).expect("mkdir b");
+    init_repo_via_cli(&src);
+    configure_identity_via_cli(&src);
+
+    fs::write(src.join("a/a"), "alpha\n").expect("write a/a");
+    fs::write(src.join("b/b"), "beta\n").expect("write b/b");
+    assert_cli_success(&run_libra_command(&["add", "."], &src), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &src),
+        "commit",
+    );
+
+    let bare = root.path().join("bare.git");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                src.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "clone --bare",
+    );
+
+    let info_dir = bare.join("info");
+    fs::create_dir_all(&info_dir).expect("mkdir bare.git/info");
+    fs::write(info_dir.join("attributes"), "a files_named_a\n").expect("write info/attributes");
+
+    let out = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "archive",
+            "-v",
+            "HEAD",
+            ":(attr:files_named_a)",
+        ],
+        root.path(),
+    );
+    assert_cli_success(&out, "TC-0146 bare archive :(attr:files_named_a)");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr, "a/\na/a\n",
+        "TC-0146 stderr must list a/ and a/a from bare.git/info/attributes"
+    );
+
+    // Invalid GIT_ATTR_SOURCE must fail closed with exit 128.
+    let bad_attr_source = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(root.path())
+        .env("GIT_ATTR_SOURCE", "no-such-treeish")
+        .args(["--git-dir", bare.to_str().unwrap(), "archive", "HEAD"])
+        .output()
+        .expect("archive with bad GIT_ATTR_SOURCE");
+    assert_eq!(
+        bad_attr_source.status.code(),
+        Some(128),
+        "invalid GIT_ATTR_SOURCE must fail archive closed with exit 128"
+    );
+
+    // No-follow symlink safety: replacing bare.git/info/attributes with a
+    // symlink pointing outside bare.git must NOT be followed.
+    #[cfg(unix)]
+    {
+        let external = root.path().join("external_attrs");
+        fs::write(&external, "a files_named_a\n").expect("write external attrs");
+        fs::remove_file(info_dir.join("attributes")).expect("remove regular info/attributes");
+        std::os::unix::fs::symlink(&external, info_dir.join("attributes"))
+            .expect("symlink info/attributes");
+        let sym_out = run_libra_command(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "archive",
+                "-v",
+                "HEAD",
+                ":(attr:files_named_a)",
+            ],
+            root.path(),
+        );
+        assert!(
+            !sym_out.status.success(),
+            "symlinked bare.git/info/attributes must not be followed"
+        );
+    }
+}

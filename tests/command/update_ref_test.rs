@@ -6231,3 +6231,87 @@ fn plm01_update_ref_stdin_lf_c_quoting_and_malformed_rejection() {
         c3
     );
 }
+
+#[test]
+fn cfp19_update_ref_custom_pull_and_hidden_namespaces_cas_delete_stdin() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let p = repo.path();
+
+    // 1. Direct CLI create, rev-parse, show-ref --verify, CAS mismatch, CAS update, and -d
+    //    for arbitrary `refs/*` namespaces (`refs/pull/42/head` & `refs/hidden/foo/otherbranch`).
+    for custom_ref in ["refs/pull/42/head", "refs/hidden/foo/otherbranch"] {
+        let create = run_libra_command(&["update-ref", custom_ref, &c1], p);
+        assert_eq!(
+            create.status.code(),
+            Some(0),
+            "create {custom_ref}: {}",
+            stderr_of(&create)
+        );
+        assert_eq!(stdout_trimmed(&rev_parse(&repo, custom_ref)), c1);
+
+        let verify = run_libra_command(&["show-ref", "--verify", custom_ref], p);
+        assert_eq!(verify.status.code(), Some(0));
+        assert_eq!(stdout_trimmed(&verify), format!("{c1} {custom_ref}"));
+
+        // Wrong oldvalue fails CAS cleanly without changing ref.
+        let bad_cas = run_libra_command(&["update-ref", custom_ref, &c2, &c2], p);
+        assert_eq!(bad_cas.status.code(), Some(128));
+        assert_eq!(stdout_trimmed(&rev_parse(&repo, custom_ref)), c1);
+
+        // Correct oldvalue advances ref.
+        let good_cas = run_libra_command(&["update-ref", custom_ref, &c2, &c1], p);
+        assert_eq!(
+            good_cas.status.code(),
+            Some(0),
+            "CAS update {custom_ref}: {}",
+            stderr_of(&good_cas)
+        );
+        assert_eq!(stdout_trimmed(&rev_parse(&repo, custom_ref)), c2);
+
+        // Delete with oldvalue check removes the ref.
+        let del = run_libra_command(&["update-ref", "-d", custom_ref, &c2], p);
+        assert_eq!(
+            del.status.code(),
+            Some(0),
+            "delete {custom_ref}: {}",
+            stderr_of(&del)
+        );
+        assert_ne!(
+            run_libra_command(&["show-ref", "--verify", custom_ref], p)
+                .status
+                .code(),
+            Some(0),
+            "{custom_ref} must be absent after delete"
+        );
+    }
+
+    // 2. `--stdin` batch create/verify/update/delete across arbitrary `refs/*`.
+    let batch_create = format!(
+        "create refs/pull/42/head {c1}\n\
+         create refs/hidden/foo/otherbranch {c2}\n"
+    );
+    let r1 = run_libra_command_with_stdin(&["update-ref", "--stdin"], p, &batch_create);
+    assert_eq!(r1.status.code(), Some(0), "{}", stderr_of(&r1));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/pull/42/head")), c1);
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/hidden/foo/otherbranch")),
+        c2
+    );
+
+    let batch_verify = format!("verify refs/pull/42/head {c1}\n");
+    let r_verify = run_libra_command_with_stdin(&["update-ref", "--stdin"], p, &batch_verify);
+    assert_eq!(r_verify.status.code(), Some(0), "{}", stderr_of(&r_verify));
+
+    let batch_mut = format!(
+        "update refs/pull/42/head {c2} {c1}\n\
+         delete refs/hidden/foo/otherbranch {c2}\n"
+    );
+    let r2 = run_libra_command_with_stdin(&["update-ref", "--stdin"], p, &batch_mut);
+    assert_eq!(r2.status.code(), Some(0), "{}", stderr_of(&r2));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/pull/42/head")), c2);
+    assert!(!ref_exists(&repo, "refs/hidden/foo/otherbranch"));
+
+    // 3. Invalid custom refnames (`refs/pull/..bad/head`) are rejected cleanly.
+    let invalid = run_libra_command(&["update-ref", "refs/pull/..bad/head", &c1], p);
+    assert_ne!(invalid.status.code(), Some(0));
+}

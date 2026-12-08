@@ -217,3 +217,4 @@ flowchart TD
 
 format-patch signoff identity failures exit LBR-CLI-003.
 - 2026-12-06（Wave AE `DFP-25` / `#891`、`DFP-28` / `#913`）：新增 `--description-file <path>` 封面信合成（`TC-1504`）并接入 `diff.<driver>.xfuncname`/`funcname`。
+- 2026-12-08（Wave AG `DFP-01` / `#529`）：`--base` 在修订列表内退出 128、选项冲突退出 128、`--all` 解除隐藏并跨 SQLite/Redb 枚举，以及根提交 `@@ -0,0 +1 @@` 块头规范化。

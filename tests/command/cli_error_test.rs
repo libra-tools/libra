@@ -565,19 +565,26 @@ fn cfg19_missing_equals() {
     let temp = tempdir().expect("tempdir");
     init_cfg557_repo(temp.path());
 
+    // LSD-07: valid dotted valueless `-c <key>` without `=` is accepted (Git parity).
     for args in [
         &["-c", "core.sample", "status"][..],
         &["-ccore.sample", "status"][..],
     ] {
         let output = run_libra(args, temp.path());
+        assert_eq!(output.status.code(), Some(0), "args={args:?}");
+    }
+
+    // Malformed valueless keys without a valid `<section>.<variable>` still exit 129.
+    for args in [
+        &["-c", "nodot", "status"][..],
+        &["-c", ".var", "status"][..],
+        &["-c", "core.", "status"][..],
+    ] {
+        let output = run_libra(args, temp.path());
         assert_eq!(output.status.code(), Some(129), "args={args:?}");
-        let (stderr, report) = parse_cli_error_stderr(&output.stderr);
+        let (_stderr, report) = parse_cli_error_stderr(&output.stderr);
         assert_eq!(report.error_code, "LBR-CLI-002");
         assert_eq!(report.exit_code, 129);
-        assert!(
-            stderr.contains("missing '='"),
-            "expected missing '=' diagnostic, got: {stderr}"
-        );
     }
 }
 

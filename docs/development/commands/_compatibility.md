@@ -94,7 +94,7 @@ unsupported 子面。
 |---|---|---|---|
 | 命令接入治理 | `package`、`prune`、`stats` 的开发文档或源码文件存在，但用户可见 CLI 与 `COMPATIBILITY.md` 未公开。 | `for-each-ref`、`ls-files`、`ls-tree`、`archive` 和 `notes` 已在 `src/cli.rs::Commands`、`COMPATIBILITY.md` 和命令开发文档中公开，`gc` 已随 MX-07（#481）接入公开 CLI 并同步 `COMPATIBILITY.md`、命令文档与集成场景，不能再列为未公开命令。其余命令仍需按当前 CLI surface 核对是否返回 `LBR-CLI-001` 或应降级为内部资料。 | 作为全局未收口项保留；后续必须二选一：接入 CLI 并同步 `COMPATIBILITY.md`、命令文档和集成场景，或把对应命令文档降级为内部/历史资料。 |
 | 兼容证据治理 | 参数级缺口不能只停留在文字说明；需要在命令开发文档、用户文档和 compat/integration 测试之间闭环。 | 删除独立参数 YAML 后，不再存在 `test_evidence`/`last_verified` 字段；证据必须落到具体测试、脚本或 D 编号说明中。 | 不允许把未验证参数当作完成承诺；新增兼容项时补测试证据，或把状态改为拒绝、延后、有意差异并给出 D 编号。 |
-| 拒绝/延后决策 | submodule family（含三路合并中的 gitlink 内容合并，D24）、Git hooks bridge、clone recurse-submodules、Git LFS filter/hooks bridge、bisect replay/terms、stash create/store、sparse checkout、patch mode、interactive rebase/todo、empty commit message、跨网/foreign-Git/push 侧 notes travel、依赖过滤克隆的工作树磁盘收窄（本地路径 push 已实现，仅目标侧 `updateInstead`/hook 延后，见 D2）。（clean pathspec 的共享 magic 已随 PD-07 落地，D-clean-pathspec 于 2026-08-08 收口，不再是活跃延后项。） | 对应 D1-D10、D15、D16、D17、D18、D24、D-empty-message；源码/CLI 未暴露或显式拒绝这些 surface。 | 维持 D 编号；只有出现明确需求、设计和测试方案时再重启。 |
+| 拒绝/延后决策 | 三路合并中的 gitlink 内容合并（D24；顶层 `submodule`、`clone --recurse-submodules` 与 `grep --recurse-submodules` 已于 Wave AF `GAW-04` / Wave AG `GAW-01` 重开并交付，见 D1/D4）、Git hooks bridge（已修订为有界沙箱级联，见 D3）、Git LFS filter/hooks bridge、bisect replay、stash create/store、sparse checkout、patch mode、interactive rebase/todo、empty commit message、跨网/foreign-Git/push 侧 notes travel、依赖过滤克隆的工作树磁盘收窄（本地路径 push 已实现，仅目标侧 `updateInstead`/hook 延后，见 D2）。（clean pathspec 的共享 magic 已随 PD-07 落地，D-clean-pathspec 于 2026-08-08 收口，不再是活跃延后项。） | 对应 D1-D10、D15、D16、D17、D18、D24、D-empty-message；保留项在源码/CLI 未暴露或显式拒绝，已重开项（D1/D3/D4/D7）见对应条目更新。 | 维持 D 编号；只有出现明确需求、设计和测试方案时再重启。 |
 | staging/worktree Git surface | `add --intent-to-add`、`clean -i` 以及其余跨命令 patch mode（`checkout -p` 已随 CSR-02 落地；`clean <pathspec>` 已随 PD-07 经共享 `PathspecSet` 落地；`reset --merge/--keep` 与 `restore --overlay`/`--ours`/`--theirs`/`--merge`/`--conflict` 已实现；`restore --progress` 是全局 `--progress` 冲突，DEAD。） | `mv -k` / `--skip-errors` 已实现，`mv --sparse` 与 `rm --sparse` 均已作为 no-op 暴露；`add`、`clean` 的参数结构仍未暴露这些剩余 flag；其余 patch mode 由 D15 拒绝；`switch --detach` 已实现，不能再把 detached HEAD 作为全局缺口。 | 作为命令级 Git 兼容缺口保留；实现时同步命令文档、`COMPATIBILITY.md` 和 integration scenarios。 |
 | commit/rewrite/sequencer | `commit --allow-empty-message`、`rebase -i/--edit-todo/--rebase-merges/--empty=stop|ask`、sequencer strategy 扩展。 | `CommitArgs` 已公开并实现 identity/date/message-source、fixup/squash/cleanup/editor/verbose/porcelain/status/template/trailer 等常用面；`--allow-empty-message` 仍由 D-empty-message 拒绝。`RebaseArgs` 已支持 `--onto`、autosquash、reapply-cherry-picks、empty controls，以及 P1-07a 的 `--autostash`、可重复且 required-sandbox 的 `--exec`、captured-tip/checked-out-safe 的 `--update-refs`、reflog `--fork-point`（均含负向 toggle）；这些不能再列为缺口。`cherry-pick` / `revert` 已有完整非交互 sequencer 基础。注意 `pull --rebase` 已实现。 | 仅保留 interactive/todo/rebase-merges/halt-on-empty 与其余 sequencer strategy 缺口；不能把已实现的 rebase non-interactive controls 或 commit 常用面当作缺失。 |
 | merge/pull strategy surface | octopus merge、`ours` 以外 strategy、`ours/theirs` 以外 strategy option。 | `MergeArgs` 已实现 P1-07b 的 `-s ours`、重复 last-wins `-X ours/theirs`、`--allow-unrelated-histories`、`--log[=<n>]`/`--no-log`，以及既有 merge flags；`PullArgs` 不暴露这些 merge-only controls。 | 仅 octopus 和其它 strategy/option 仍为缺口；不能再把已实现的 P1-07b controls 或既有 merge/pull flags 当作缺失。 |
@@ -109,8 +109,8 @@ unsupported 子面。
 
 ### D1：`submodule` 子命令族
 
-- 状态：**已于 2026-12-07（Wave AF `GAW-04` / `#552`）重开并交付**。顶层 `libra submodule` 现已纳入 `Commands` 枚举，支持 `status`/`add`/`init`/`update`/`deinit`/`foreach`/`sync`/`set-url`/`set-branch`/`summary`/`absorbgitdirs` 11 个子命令、`.gitmodules`、`0o160000` gitlink 与浅子模块推荐（`TC-0660`），同时支持 `clone --recurse-submodules`（见 D4）；仅 `grep --recurse-submodules` 子模块内容搜索保持延后（`DEFER-SM-03`）。
-- 历史记录：2026-11 曾以 D1 拒绝顶层 `submodule`（`issues/552.md` `SM-01`/`SM-05`）；Wave AF `GAW-04` 已以真实实现替代，见 `docs/commands/submodule.md`。
+- 状态：**已于 2026-12-07（Wave AF `GAW-04` / `#552`）及 2026-12-08（Wave AG `GAW-01` / `#535`）全量重开并交付**。顶层 `libra submodule` 现已纳入 `Commands` 枚举，支持 `status`/`add`/`init`/`update`/`deinit`/`foreach`/`sync`/`set-url`/`set-branch`/`summary`/`absorbgitdirs` 11 个子命令、`.gitmodules`、`0o160000` gitlink 与浅子模块推荐（`TC-0660`），同时支持 `clone --recurse-submodules`（见 D4）及递归 `grep --recurse-submodules` 贯穿工作树、`--cached`、`<rev>` 与 `--tree <rev>`（支持 `.libra` SQLite/Redb 与 `.git` 子模块、`TC-1640` 模式透传及 `TC-1589` `SKIP_WORKTREE` 索引回退，`DEFER-SM-03`/`DEFER-GP-04` 已关闭）。
+- 历史记录：2026-11 曾以 D1 拒绝顶层 `submodule`（`issues/552.md` `SM-01`/`SM-05`）；Wave AF `GAW-04` 与 Wave AG `GAW-01` 已以真实实现替代，见 `docs/commands/submodule.md` 与 `docs/commands/grep.md`。
 
 ### D2：本地 Git 目标 push 的 `updateInstead` 与目标侧 hook
 
@@ -126,7 +126,7 @@ unsupported 子面。
 
 ### D4：`clone --recurse-submodules`
 
-- 状态：**已于 2026-12-07（Wave AF `GAW-04` / `#552`）随 D1 同步重开并交付**。`clone` 现已支持 `--recurse-submodules[=<pathspec>]` / `--recursive`、`--no-recurse-submodules` / `--no-recursive`（末次生效）、`--shallow-submodules`/`--no-shallow-submodules`、`--remote-submodules`、`--also-filter-submodules`/`--no-also-filter-submodules` 与 `-j`/`--jobs`。
+- 状态：**已于 2026-12-07（Wave AF `GAW-04` / `#552`）及 2026-12-08（Wave AG `CFP-01` / `#530`）随 D1 同步重开并交付**。`clone` 现已支持 `--recurse-submodules[=<pathspec>]` / `--recursive`、`--no-recurse-submodules` / `--no-recursive`（末次生效）、`--shallow-submodules`/`--no-shallow-submodules`、`--remote-submodules`、`--also-filter-submodules`/`--no-also-filter-submodules`（含 `clone.filterSubmodules` 与 `--reference-if-able` 子模块借用查找）与 `-j`/`--jobs`。
 - 历史记录：此前 `CLN-08` 曾在 D1 拒绝期间以 `LBR-UNSUPPORTED-001`（退出 128）拒绝。
 
 ### D5：Git LFS `.gitattributes` filter / hooks bridge

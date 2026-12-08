@@ -91,9 +91,24 @@ pub struct StatusArgs {
         long = "untracked-files",
         value_name = "MODE",
         num_args = 0..=1,
-        default_missing_value = "all"
+        default_missing_value = "all",
+        overrides_with = "untracked_files"
     )]
     pub untracked_files: Option<UntrackedFiles>,
+
+    /// Ignore changes to submodules when looking for changes (`none`,
+    /// `untracked`, `dirty`, or `all`; default `all`). Accepted for Git parity
+    /// as a validated no-op filter since Libra does not track submodule trees.
+    #[clap(
+        long = "ignore-submodules",
+        value_name = "WHEN",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "all",
+        value_parser = ["none", "untracked", "dirty", "all"],
+        overrides_with = "ignore_submodules"
+    )]
+    pub ignore_submodules: Option<String>,
 
     /// Libra extension (lore.md 1.1): consume the dirty-set cache instead of
     /// walking the working tree. Requires a fresh cache (`status --scan`);
@@ -485,10 +500,23 @@ pub(crate) fn normalize_status_argv(
             // bytes for clap, which rejects the whole command line.
             let Some(tok) = argv[j].to_str().map(str::to_string) else {
                 if os_starts_with(&argv[j], "--find-renames=") {
-                    occurrences.push(RenameThresholdOccurrence::FindRaw(raw_find_renames_value(
+                    occurrences.push(RenameThresholdOccurrence::FindRaw(raw_value_after_prefix(
                         &argv[j],
+                        "--find-renames=",
                     )));
                     argv[j] = std::ffi::OsString::from("--find-renames=50");
+                } else if let Some((prefix, raw)) =
+                    extract_non_utf8_short_rename(&argv[j], &status_shorts)
+                {
+                    for ch in prefix.chars() {
+                        match ch {
+                            'z' => format.z_explicit = true,
+                            's' => format.short_explicit = true,
+                            _ => {}
+                        }
+                    }
+                    occurrences.push(RenameThresholdOccurrence::FindRaw(raw));
+                    argv[j] = std::ffi::OsString::from(format!("-{prefix}M50"));
                 }
                 j += 1;
                 continue;
@@ -506,8 +534,9 @@ pub(crate) fn normalize_status_argv(
                 // the UTF-8 copy: `--find-renames=<invalid utf-8>` must reach
                 // the resolver intact, and only fail if it is the occurrence
                 // that wins.
-                occurrences.push(RenameThresholdOccurrence::FindRaw(raw_find_renames_value(
+                occurrences.push(RenameThresholdOccurrence::FindRaw(raw_value_after_prefix(
                     &argv[j],
+                    "--find-renames=",
                 )));
                 // Placeholder keeps clap from rejecting Git raw syntax the
                 // resolver validates later.
@@ -520,10 +549,21 @@ pub(crate) fn normalize_status_argv(
                 occurrences.push(RenameThresholdOccurrence::FindRaw(std::ffi::OsString::new()));
                 argv[j] = std::ffi::OsString::from("-M50");
             } else if let Some(raw) = tok.strip_prefix("-M") {
+                // GIC-04 (#638, TC-2815/2816): Git accepts an optional `=`
+                // directly after `-M` (e.g. `-M=100%`, `-M=01%`, `-M=`).
+                let raw = raw.strip_prefix('=').unwrap_or(raw);
                 occurrences.push(RenameThresholdOccurrence::FindRaw(
                     std::ffi::OsString::from(raw),
                 ));
                 argv[j] = std::ffi::OsString::from("-M50");
+            } else if tok == "-u" || tok == "--untracked-files" || tok == "--untracked-files=" {
+                // GIC-04 (#638, TC-3614): Git's `PARSE_OPT_OPTARG` makes `-u` /
+                // `--untracked-files` glued/equals-only so a following token
+                // like `tracke` remains a pathspec instead of being swallowed
+                // by clap's `num_args = 0..=1`.
+                argv[j] = std::ffi::OsString::from("--untracked-files=all");
+            } else if let Some(mode) = tok.strip_prefix("-u") {
+                argv[j] = std::ffi::OsString::from(format!("--untracked-files={mode}"));
             } else if tok == "--renames" {
                 occurrences.push(RenameThresholdOccurrence::EnableDefault);
             } else if tok == "--no-renames" {
@@ -555,12 +595,13 @@ pub(crate) fn normalize_status_argv(
                     }
                     match status_shorts.get(&ch) {
                         Some(true) => {
-                            // `-M` is the one OPTIONAL-value short (WT-02): the
-                            // rest of the cluster after `M` is its raw
-                            // threshold, so `-sM90` is `-s` plus `-M90`. Every
-                            // other value-taking short keeps the plain break.
+                            // `-M` is an OPTIONAL-value short (WT-02): the
+                            // rest of the cluster after `M` (with optional `=`)
+                            // is its raw threshold, so `-sM90` / `-sM=90%` is
+                            // `-s` plus `-M90` / `-M90%`.
                             if ch == 'M' {
                                 let rest = &cluster[idx + ch.len_utf8()..];
+                                let rest = rest.strip_prefix('=').unwrap_or(rest);
                                 let raw = if rest.is_empty() {
                                     std::ffi::OsString::new()
                                 } else {
@@ -571,6 +612,17 @@ pub(crate) fn normalize_status_argv(
                                 // is replaced by the clap-safe placeholder.
                                 argv[j] =
                                     std::ffi::OsString::from(format!("-{}M50", &cluster[..idx]));
+                            } else if ch == 'u' {
+                                // GIC-04 (#638, TC-3614): trailing `-u` in a
+                                // cluster (e.g. `-su tracke`) defaults to `all`
+                                // without consuming the next argv token.
+                                let rest = &cluster[idx + ch.len_utf8()..];
+                                if rest.is_empty() {
+                                    argv[j] = std::ffi::OsString::from(format!(
+                                        "-{}uall",
+                                        &cluster[..idx]
+                                    ));
+                                }
                             }
                             break;
                         }
@@ -611,17 +663,17 @@ fn os_starts_with(token: &std::ffi::OsStr, prefix: &str) -> bool {
     }
 }
 
-/// The RAW bytes after `--find-renames=`, preserved as an `OsString`.
+/// The RAW bytes after `prefix`, preserved as an `OsString`.
 ///
 /// Splitting on the UTF-8 rendering would lose exactly the values this exists
 /// to carry, so the split happens on the platform representation.
-fn raw_find_renames_value(token: &std::ffi::OsStr) -> std::ffi::OsString {
-    const PREFIX_LEN: usize = "--find-renames=".len();
+fn raw_value_after_prefix(token: &std::ffi::OsStr, prefix: &str) -> std::ffi::OsString {
+    let prefix_len = prefix.len();
     #[cfg(unix)]
     {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
         let bytes = token.as_bytes();
-        std::ffi::OsString::from_vec(bytes[PREFIX_LEN.min(bytes.len())..].to_vec())
+        std::ffi::OsString::from_vec(bytes[prefix_len.min(bytes.len())..].to_vec())
     }
     #[cfg(not(unix))]
     {
@@ -629,8 +681,55 @@ fn raw_find_renames_value(token: &std::ffi::OsStr) -> std::ffi::OsString {
         // losslessly; such a token is not valid UTF-8 as a whole, and the
         // resolver rejects it if it wins.
         match token.to_str() {
-            Some(text) => std::ffi::OsString::from(&text[PREFIX_LEN.min(text.len())..]),
+            Some(text) => std::ffi::OsString::from(&text[prefix_len.min(text.len())..]),
             None => std::ffi::OsString::from(token),
+        }
+    }
+}
+
+/// Match a non-UTF-8 short option token carrying `-M[=]<bytes>` (including
+/// clusters such as `-sM=<bytes>`), returning `(preceding_short_flags, raw_value)`
+/// with one optional leading `'='` stripped from `raw_value`.
+fn extract_non_utf8_short_rename(
+    token: &std::ffi::OsStr,
+    status_shorts: &std::collections::HashMap<char, bool>,
+) -> Option<(String, std::ffi::OsString)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = token.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'-' || bytes[1] == b'-' {
+            return None;
+        }
+        let mut prefix = String::new();
+        for (offset, &b) in bytes[1..].iter().enumerate() {
+            if !b.is_ascii() {
+                return None;
+            }
+            let ch = b as char;
+            if ch == 'M' {
+                let mut rest = &bytes[1 + offset + 1..];
+                if let Some(stripped) = rest.strip_prefix(b"=") {
+                    rest = stripped;
+                }
+                return Some((prefix, std::ffi::OsString::from_vec(rest.to_vec())));
+            }
+            match status_shorts.get(&ch) {
+                Some(false) => prefix.push(ch),
+                _ => return None,
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status_shorts;
+        if os_starts_with(token, "-M=") {
+            Some((String::new(), raw_value_after_prefix(token, "-M=")))
+        } else if os_starts_with(token, "-M") {
+            Some((String::new(), raw_value_after_prefix(token, "-M")))
+        } else {
+            None
         }
     }
 }
@@ -1034,6 +1133,149 @@ mod tests {
             let res_joined = normalize_status_argv(non_utf8_joined, &root);
             assert_eq!(res_joined.argv.last(), Some(&OsString::from("-M50")));
             assert_eq!(res_joined.rename_occurrences.len(), 1);
+        }
+    }
+
+    #[test]
+    fn gic04_status_argv_normalization_and_flags() {
+        let root = crate::cli::build_cli_command();
+
+        // `-M=100%`, `-M=01%`, `-M=`, and clustered `-sM=100%` strip optional leading `=`.
+        for (input, expected_raw) in [
+            (&["libra", "status", "-M=100%"][..], "100%"),
+            (&["libra", "status", "-M=01%"][..], "01%"),
+            (&["libra", "status", "-M="][..], ""),
+            (&["libra", "status", "-sM=100%"][..], "100%"),
+        ] {
+            let res = normalize_status_argv(os_args(input), &root);
+            assert_eq!(res.rename_occurrences.len(), 1, "input={input:?}");
+            match &res.rename_occurrences[0] {
+                RenameThresholdOccurrence::FindRaw(raw) => {
+                    assert_eq!(raw, &OsString::from(expected_raw), "input={input:?}");
+                }
+                other => panic!("expected FindRaw for {input:?}, got {other:?}"),
+            }
+        }
+
+        // Glued-only `-u` and `--untracked-files` leave following token as pathspec.
+        let glued = normalize_status_argv(
+            os_args(&[
+                "libra",
+                "status",
+                "--porcelain",
+                "--ignored",
+                "-u",
+                "tracke",
+            ]),
+            &root,
+        );
+        assert_eq!(
+            glued.argv,
+            os_args(&[
+                "libra",
+                "status",
+                "--porcelain",
+                "--ignored",
+                "--untracked-files=all",
+                "tracke",
+            ])
+        );
+        let parsed =
+            StatusArgs::try_parse_from(glued.argv[1..].iter().map(|s| s.to_str().unwrap()))
+                .expect("normalized -u tracke parses");
+        assert_eq!(parsed.untracked_files, Some(UntrackedFiles::All));
+        assert_eq!(parsed.pathspec, vec!["tracke".to_string()]);
+
+        let clustered =
+            normalize_status_argv(os_args(&["libra", "status", "-su", "tracke"]), &root);
+        assert_eq!(
+            clustered.argv,
+            os_args(&["libra", "status", "-suall", "tracke"])
+        );
+
+        let long_bare = normalize_status_argv(
+            os_args(&["libra", "status", "--untracked-files", "tracke"]),
+            &root,
+        );
+        assert_eq!(
+            long_bare.argv,
+            os_args(&["libra", "status", "--untracked-files=all", "tracke"])
+        );
+
+        // `--ignore-submodules[=<when>]` accepts valid values and leaves space-separated pathspec.
+        for (argv, expected_val, expected_paths) in [
+            (
+                &["status", "--ignore-submodules"][..],
+                Some("all"),
+                Vec::<&str>::new(),
+            ),
+            (
+                &["status", "--ignore-submodules", "dirty"][..],
+                Some("all"),
+                vec!["dirty"],
+            ),
+            (
+                &["status", "--ignore-submodules=none"][..],
+                Some("none"),
+                vec![],
+            ),
+            (
+                &["status", "--ignore-submodules=untracked"][..],
+                Some("untracked"),
+                vec![],
+            ),
+            (
+                &["status", "--ignore-submodules=dirty"][..],
+                Some("dirty"),
+                vec![],
+            ),
+            (
+                &["status", "--ignore-submodules=all"][..],
+                Some("all"),
+                vec![],
+            ),
+        ] {
+            let parsed = StatusArgs::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("expected {argv:?} to parse: {e}"));
+            assert_eq!(
+                parsed.ignore_submodules.as_deref(),
+                expected_val,
+                "argv={argv:?}"
+            );
+            assert_eq!(
+                parsed.pathspec,
+                expected_paths
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+                "argv={argv:?}"
+            );
+        }
+        assert!(StatusArgs::try_parse_from(["status", "--ignore-submodules=bogus"]).is_err());
+        assert!(StatusArgs::try_parse_from(["status", "--ignore-submodules="]).is_err());
+
+        // Non-UTF-8 `-M=<bytes>` survives intact until override/resolution.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = vec![
+                OsString::from("libra"),
+                OsString::from("status"),
+                OsString::from_vec(b"-M=\xff".to_vec()),
+                OsString::from("-M=50%"),
+            ];
+            let res = normalize_status_argv(non_utf8, &root);
+            assert_eq!(res.rename_occurrences.len(), 2);
+            match &res.rename_occurrences[0] {
+                RenameThresholdOccurrence::FindRaw(raw) => {
+                    assert_eq!(raw, &OsString::from_vec(vec![0xff]));
+                }
+                other => panic!("expected raw non-utf8 FindRaw, got {other:?}"),
+            }
+            let parsed = StatusArgs::try_parse_from(["status", "-M50"]).expect("placeholder");
+            let threshold = resolve_status_threshold(&parsed, Some(&res))
+                .expect("later -M=50% overrides earlier non-utf8 -M=");
+            assert_eq!(threshold, Some(30000));
         }
     }
 }

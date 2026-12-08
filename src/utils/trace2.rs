@@ -359,6 +359,24 @@ impl Drop for VirtualChildHandle {
     }
 }
 
+/// Scoped guard for an in-process promisor lazy-fetch transfer (`GAW-08` / `TC-0733`).
+///
+/// Emits Git-compatible `child_start` (with `fetch.negotiationAlgorithm=noop`),
+/// `promisor` / `fetch_count:<N>` data event, and paired `child_exit` when
+/// finished or dropped. Performs zero allocation and zero I/O when trace2 is inactive.
+pub struct PromisorFetchGuard {
+    child: Option<VirtualChildHandle>,
+}
+
+impl PromisorFetchGuard {
+    /// Complete the traced promisor fetch with exit status `code`.
+    pub fn finish(mut self, code: i32) {
+        if let Some(child) = self.child.take() {
+            child.finish(code);
+        }
+    }
+}
+
 /// Active or no-op `GIT_TRACE2_EVENT` / `GIT_TRACE2_PERF` session.
 pub struct Trace2Session {
     state: Option<Trace2State>,
@@ -857,6 +875,33 @@ pub fn start_virtual_git_child(git_args: &[&str]) -> Option<VirtualChildHandle> 
     session.start_virtual_child(&trace_argv)
 }
 
+/// Begin tracing a promisor lazy-fetch transfer of `object_count` objects from
+/// `remote_name` to active `GIT_TRACE2_EVENT` / `GIT_TRACE2_PERF` sinks.
+///
+/// Matches Git's `promisor-remote.c` telemetry shape (`child_start` with
+/// `fetch.negotiationAlgorithm=noop` + `promisor` / `fetch_count:<N>` data line).
+pub fn start_promisor_fetch(remote_name: &str, object_count: u64) -> PromisorFetchGuard {
+    let session = current_session().unwrap_or_else(|| Arc::new(Trace2Session::from_env()));
+    if !session.is_enabled() {
+        return PromisorFetchGuard { child: None };
+    }
+    let trace_argv = [
+        "git",
+        "-c",
+        "fetch.negotiationAlgorithm=noop",
+        "fetch",
+        remote_name,
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--recurse-submodules=no",
+        "--filter=blob:none",
+        "--stdin",
+    ];
+    let child = session.start_virtual_child(&trace_argv);
+    session.emit_data_intmax("promisor", "fetch_count", object_count);
+    PromisorFetchGuard { child }
+}
+
 /// Run a traced subprocess using the active task-local session if present,
 /// otherwise falling back to `GIT_TRACE2_EVENT` from the process environment.
 pub fn run_traced_child(command: &mut Command, trace_argv: &[&str]) -> std::io::Result<ExitStatus> {
@@ -1088,5 +1133,61 @@ mod tests {
             !session_with_reader.is_enabled(),
             "FIFO with reader must be rejected because it is not a regular file"
         );
+    }
+
+    #[tokio::test]
+    async fn start_promisor_fetch_emits_perf_and_event_records() {
+        let dir = tempdir().expect("tempdir");
+        let event_path = dir.path().join("promisor.jsonl");
+        let perf_path = dir.path().join("promisor.perf");
+        let session = Arc::new(Trace2Session {
+            state: Trace2State::new(Some(event_path.clone()), Some(perf_path.clone())),
+        });
+
+        with_session(Arc::clone(&session), async {
+            let guard = start_promisor_fetch("origin", 3);
+            guard.finish(0);
+        })
+        .await;
+
+        let perf = std::fs::read_to_string(&perf_path).expect("read perf trace");
+        assert!(
+            perf.lines().any(|line| {
+                line.contains("| d0 |")
+                    && line.contains("| child_start")
+                    && line.contains("fetch.negotiationAlgorithm=noop")
+                    && line.contains("fetch origin")
+            }),
+            "missing promisor child_start perf line:\n{perf}"
+        );
+        assert!(
+            perf.lines().any(|line| {
+                line.contains("| d0 |")
+                    && line.contains("| data")
+                    && line.contains("| promisor")
+                    && line.contains("..fetch_count:3")
+            }),
+            "missing promisor fetch_count perf line:\n{perf}"
+        );
+        assert!(
+            perf.lines().any(|line| line.contains("| d0 |")
+                && line.contains("| child_exit")
+                && line.contains("code:0")),
+            "missing promisor child_exit perf line:\n{perf}"
+        );
+
+        let event_text = std::fs::read_to_string(&event_path).expect("read event trace");
+        let events: Vec<Value> = event_text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid json line"))
+            .collect();
+        assert_eq!(events.len(), 3, "expected child_start + data + child_exit");
+        assert_eq!(events[0]["event"], "child_start");
+        assert_eq!(events[1]["event"], "data");
+        assert_eq!(events[1]["category"], "promisor");
+        assert_eq!(events[1]["key"], "fetch_count");
+        assert_eq!(events[1]["value"], "3");
+        assert_eq!(events[2]["event"], "child_exit");
+        assert_eq!(events[2]["code"], 0);
     }
 }

@@ -28,10 +28,12 @@ pub fn register_lazy_fetch_port(port: &'static dyn CoreLazyFetchPort) {
 }
 
 fn lazy_fetch_missing_object(hash: &ObjectHash) -> Option<Vec<u8>> {
-    if matches!(
-        crate::utils::read_policy::read_policy(),
-        crate::utils::read_policy::ReadPolicy::LocalOnly
-    ) {
+    if util::is_lazy_fetch_suppressed()
+        || matches!(
+            crate::utils::read_policy::read_policy(),
+            crate::utils::read_policy::ReadPolicy::LocalOnly
+        )
+    {
         return None;
     }
     LAZY_FETCH_PORT

@@ -444,7 +444,20 @@ fn load_local_typed_object_bounded<T: ObjectTrait>(
     max_bytes: u64,
 ) -> Result<(T, usize), GitError> {
     let resolved = replace::resolve(*hash);
-    let (data, actual_type) = storage.get_typed_with_limit(&resolved, max_bytes)?;
+    let (data, actual_type) = match storage.get_typed_with_limit(&resolved, max_bytes) {
+        Ok(result) => result,
+        Err(err) if ClientStorage::classify_read_failure(&err) == ObjectReadFailure::TooLarge => {
+            if let Ok(actual_type) = probe_local_object_type_bounded(storage, hash, max_bytes)
+                && actual_type != expected_type
+            {
+                return Err(GitError::InvalidObjectInfo(format!(
+                    "unexpected object type: {hash} is not a {expected_type} (object {hash} is a {actual_type}, not a {expected_type})"
+                )));
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
     if actual_type != expected_type {
         return Err(GitError::InvalidObjectInfo(format!(
             "unexpected object type: {hash} is not a {expected_type} (object {hash} is a {actual_type}, not a {expected_type})"

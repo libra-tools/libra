@@ -1340,6 +1340,9 @@ pub struct SshClient {
     /// Optional custom remote receive-pack executable (`--receive-pack`/`--exec`
     /// or `remote.<name>.receivepack`).
     receive_pack: Option<String>,
+    /// Optional custom remote upload-pack executable (`--upload-pack`/`-u`
+    /// or `remote.<name>.uploadpack`).
+    upload_pack: Option<String>,
 }
 
 impl SshClient {
@@ -1374,12 +1377,19 @@ impl SshClient {
             github_port_443_offered: std::sync::atomic::AtomicBool::new(false),
             ext_spec: Some(spec.to_string()),
             receive_pack: None,
+            upload_pack: None,
         })
     }
 
     /// Override the remote `git-receive-pack` executable for SSH pushes.
     pub fn with_receive_pack(mut self, receive_pack: Option<String>) -> Self {
         self.receive_pack = receive_pack.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    /// Override the remote `git-upload-pack` executable for SSH fetches/clones.
+    pub fn with_upload_pack(mut self, upload_pack: Option<String>) -> Self {
+        self.upload_pack = upload_pack.filter(|s| !s.trim().is_empty());
         self
     }
 
@@ -1524,6 +1534,7 @@ impl SshClient {
             github_port_443_offered: std::sync::atomic::AtomicBool::new(false),
             ext_spec: None,
             receive_pack: None,
+            upload_pack: None,
         })
     }
 
@@ -1552,6 +1563,7 @@ impl SshClient {
             github_port_443_offered: std::sync::atomic::AtomicBool::new(false),
             ext_spec: None,
             receive_pack: None,
+            upload_pack: None,
         })
     }
 
@@ -1578,18 +1590,17 @@ impl SshClient {
             return SshProcess::new(cmd.kill_on_drop(true).spawn()?);
         }
 
-        let service_cmd = match service {
-            ServiceType::UploadPack => "git-upload-pack",
-            ServiceType::ReceivePack => self.receive_pack.as_deref().unwrap_or("git-receive-pack"),
+        let custom_service_cmd = match service {
+            ServiceType::UploadPack => self.upload_pack.as_deref(),
+            ServiceType::ReceivePack => self.receive_pack.as_deref(),
         };
+        let remote_command =
+            format_ssh_remote_command(service, custom_service_cmd, &self.repo_path)?;
         // Build: ssh [opts] user@host "git-upload-pack '/repo/path'"
         let mut cmd = tokio::process::Command::new(self.ssh_binary());
         cmd.args(self.build_transport_ssh_options());
         cmd.arg(format!("{}@{}", self.user, self.host));
-        cmd.arg(format!(
-            "{service_cmd} {}",
-            shell_single_quote(&self.repo_path)
-        ));
+        cmd.arg(remote_command);
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
@@ -2060,6 +2071,7 @@ impl SshClient {
                 );
             }
         };
+        super::packet_trace::trace_pkt_line_bytes('>', &body);
         let mut stdin = child
             .stdin
             .take()
@@ -2744,6 +2756,42 @@ fn normalize_host_key_checking_mode(mode: &str) -> Option<&'static str> {
 fn shell_single_quote(value: &str) -> String {
     let escaped = value.replace('\'', "'\"'\"'");
     format!("'{escaped}'")
+}
+
+/// Format the remote command passed to `ssh` for `git-upload-pack` or
+/// `git-receive-pack`.
+///
+/// The static built-in defaults (`git-upload-pack` / `git-receive-pack`) stay
+/// unquoted for compatibility with restricted Git SSH shells (`git-shell`,
+/// GitHub, GitLab), while any custom override is strictly tokenized (rejecting
+/// shell metacharacters, command substitution, and control characters) and
+/// every token is individually single-quoted before joining.
+fn format_ssh_remote_command(
+    service: ServiceType,
+    custom_cmd: Option<&str>,
+    repo_path: &str,
+) -> Result<String, IoError> {
+    let Some(raw) = custom_cmd else {
+        let default_service = match service {
+            ServiceType::UploadPack => "git-upload-pack",
+            ServiceType::ReceivePack => "git-receive-pack",
+        };
+        return Ok(format!(
+            "{default_service} {}",
+            shell_single_quote(repo_path)
+        ));
+    };
+    let parsed = super::local_client::parse_upload_pack_command(raw)?;
+    let mut parts = Vec::with_capacity(parsed.envs.len() + parsed.args.len() + 2);
+    for (key, val) in &parsed.envs {
+        parts.push(format!("{key}={}", shell_single_quote(val)));
+    }
+    parts.push(shell_single_quote(&parsed.program));
+    for arg in &parsed.args {
+        parts.push(shell_single_quote(arg));
+    }
+    parts.push(shell_single_quote(repo_path));
+    Ok(parts.join(" "))
 }
 
 /// Ordinary SSH transports do not carry a Mega2 traces locator.
@@ -7793,5 +7841,133 @@ identityfile ~/.ssh/id_ed25519
                 source,
             });
         assert_eq!(cli_error.exit_code(), 128);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cfp09_ssh_custom_upload_pack_forwarded_and_errors_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let args_log = tmp.path().join("ssh_args.log");
+        let fake_ssh = write_ext_test_script(
+            tmp.path(),
+            "fake_ssh.sh",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf '0000'\n",
+                args_log.display()
+            ),
+        );
+        let client = SshClient::from_ssh_spec("ssh://git@example.com/org/repo.git")
+            .expect("valid ssh url")
+            .with_ssh_command(fake_ssh)
+            .with_upload_pack(Some("/opt/custom/git-upload-pack".to_string()));
+        let child = client
+            .spawn_service(ServiceType::UploadPack)
+            .await
+            .expect("spawn custom upload-pack");
+        let output = child.child.wait_with_output().await.expect("wait ssh");
+        assert!(output.status.success());
+        let recorded = std::fs::read_to_string(&args_log).expect("read ssh args");
+        assert!(
+            recorded.contains("'/opt/custom/git-upload-pack' 'org/repo.git'"),
+            "expected single-quoted custom upload-pack remote command, got:\n{recorded}"
+        );
+
+        // Failing custom upload-pack over SSH surfaces a clean error.
+        let fail_ssh = write_ext_test_script(
+            tmp.path(),
+            "fail_ssh.sh",
+            "echo 'fatal: custom-upload-pack: command not found' >&2; exit 127",
+        );
+        let failing = SshClient::from_ssh_spec("ssh://git@example.com/org/repo.git")
+            .expect("valid ssh url")
+            .with_ssh_command(fail_ssh)
+            .with_upload_pack(Some("missing-upload-pack".to_string()));
+        let err = failing
+            .discovery_reference(ServiceType::UploadPack)
+            .await
+            .expect_err("failing ssh upload-pack must error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("command not found") || msg.contains("failed") || msg.contains("127"),
+            "expected actionable error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn ssh_remote_command_quotes_custom_upload_and_receive_pack_and_rejects_injection() {
+        assert_eq!(
+            format_ssh_remote_command(ServiceType::UploadPack, None, "org/repo.git")
+                .expect("default upload-pack"),
+            "git-upload-pack 'org/repo.git'"
+        );
+        assert_eq!(
+            format_ssh_remote_command(ServiceType::ReceivePack, None, "org/repo.git")
+                .expect("default receive-pack"),
+            "git-receive-pack 'org/repo.git'"
+        );
+        assert_eq!(
+            format_ssh_remote_command(
+                ServiceType::UploadPack,
+                Some("/usr/bin/git upload-pack --strict"),
+                "org/repo.git",
+            )
+            .expect("multi-word upload-pack"),
+            "'/usr/bin/git' 'upload-pack' '--strict' 'org/repo.git'"
+        );
+        assert_eq!(
+            format_ssh_remote_command(
+                ServiceType::UploadPack,
+                Some(r#"GIT_TRACE=1 '/opt/my bin/git-upload-pack' --opt="a b""#),
+                "org/repo.git",
+            )
+            .expect("quoted env + args upload-pack"),
+            "GIT_TRACE='1' '/opt/my bin/git-upload-pack' '--opt=a b' 'org/repo.git'"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "git-upload-pack; id",
+            "git-upload-pack | cat",
+            "git-upload-pack && id",
+            "git-upload-pack $(id)",
+            "git-upload-pack `id`",
+            "git-upload-pack \"$(id)\"",
+            "git-upload-pack\nid",
+            "git-upload-pack\rid",
+            "git-upload-pack\0id",
+            "git-upload-pack 'unterminated",
+        ] {
+            for svc in [ServiceType::UploadPack, ServiceType::ReceivePack] {
+                let err = format_ssh_remote_command(svc, Some(bad), "org/repo.git")
+                    .expect_err(&format!("must reject unsafe SSH service command: {bad:?}"));
+                assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_spawn_service_rejects_injected_upload_pack_before_spawning_ssh() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sentinel = tmp.path().join("ssh_spawned");
+        let fake_ssh = write_ext_test_script(
+            tmp.path(),
+            "fake_ssh.sh",
+            &format!("touch '{}'\n", sentinel.display()),
+        );
+        let client = SshClient::from_ssh_spec("ssh://git@example.com/org/repo.git")
+            .expect("valid ssh url")
+            .with_ssh_command(fake_ssh)
+            .with_upload_pack(Some("git-upload-pack; id".to_string()));
+        let err = match client.spawn_service(ServiceType::UploadPack).await {
+            Ok(_) => panic!("injected SSH upload-pack must fail before spawning"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            !sentinel.exists(),
+            "ssh binary must not be spawned when upload-pack command fails validation"
+        );
     }
 }

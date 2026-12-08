@@ -1605,6 +1605,18 @@ enum SerialRestoreWork {
 fn write_regular_blob_prepared(
     item: PreparedParallelBlob,
 ) -> Result<(PathBuf, String, Option<fs::Metadata>), RestoreError> {
+    #[cfg(debug_assertions)]
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|v| v == "1")
+        && std::env::var("LIBRA_TEST_RESTORE_FAIL_PATH").is_ok_and(|target_path| {
+            util::path_to_string(&item.path_abs).replace('\\', "/")
+                == target_path.replace('\\', "/")
+                || util::path_to_string(&item.path_wd).replace('\\', "/")
+                    == target_path.replace('\\', "/")
+        })
+    {
+        return Err(RestoreError::WriteWorktree);
+    }
+
     #[cfg(unix)]
     {
         #[cfg(not(test))]

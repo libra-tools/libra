@@ -42,7 +42,7 @@ EXAMPLES:
 
 /// Diff between two trees (`git diff-tree <a> <b>`), or between a commit and
 /// its first parent (`git diff-tree <commit>`).
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 #[command(after_help = DIFF_TREE_EXAMPLES)]
 pub struct DiffTreeArgs {
     /// Recurse into sub-trees (`-r`). Git's default is non-recursive.
@@ -58,19 +58,105 @@ pub struct DiffTreeArgs {
         overrides_with_all = ["patch", "no_patch"]
     )]
     pub patch: bool,
+    /// Emit both raw records and a unified patch (`--patch-with-raw`).
+    #[clap(
+        long = "patch-with-raw",
+        overrides_with_all = ["patch_with_raw", "no_patch"]
+    )]
+    pub patch_with_raw: bool,
+    /// Emit both a diffstat and a unified patch (`--patch-with-stat`).
+    #[clap(
+        long = "patch-with-stat",
+        overrides_with_all = ["patch_with_stat", "no_patch"]
+    )]
+    pub patch_with_stat: bool,
     /// Generate a diffstat (`--stat`). Combined with `-p`, emits the diffstat,
     /// a blank line, and the patch from a single diff pass.
     #[clap(long = "stat", overrides_with_all = ["stat", "no_patch"])]
     pub stat: bool,
+    /// Generate machine-readable insertion/deletion counts per file (`--numstat`).
+    #[clap(long = "numstat", overrides_with_all = ["numstat", "no_patch"])]
+    pub numstat: bool,
+    /// Output only the last line of `--stat` (`--shortstat`).
+    #[clap(long = "shortstat", overrides_with_all = ["shortstat", "no_patch"])]
+    pub shortstat: bool,
+    /// Output a condensed summary of extended header information (`--summary`).
+    #[clap(long = "summary", overrides_with_all = ["summary", "no_patch"])]
+    pub summary: bool,
+    /// Output a condensed summary of extended header information in diffstat (`--compact-summary`).
+    #[clap(
+        long = "compact-summary",
+        overrides_with_all = ["compact_summary", "no_patch"]
+    )]
+    pub compact_summary: bool,
     /// Show the full pre- and post-image blob object names on the `index` line
     /// instead of abbreviated hashes (patch output only).
     #[clap(long = "full-index")]
     pub full_index: bool,
+    /// Output a binary patch (`GIT binary patch`) for binary files. Implies `-p`
+    /// and `--full-index` unless another output mode suppresses patch output.
+    #[clap(long = "binary")]
+    pub binary: bool,
+    /// Treat all files as text (`-a`, `--text`).
+    #[clap(short = 'a', long = "text")]
+    pub text: bool,
+    /// Do not show any source or destination prefix (`--no-prefix`).
+    #[clap(long = "no-prefix")]
+    pub no_prefix: bool,
+    /// Show the given source prefix instead of `a/`.
+    #[clap(long = "src-prefix", value_name = "PREFIX")]
+    pub src_prefix: Option<String>,
+    /// Show the given destination prefix instead of `b/`.
+    #[clap(long = "dst-prefix", value_name = "PREFIX")]
+    pub dst_prefix: Option<String>,
+    /// Generate patches with `<N>` lines of context (`-U<n>`, `--unified=<n>`).
+    #[clap(short = 'U', long = "unified", value_name = "N")]
+    pub unified: Option<usize>,
+    /// Swap the two sides of the diff (`-R`, `--reverse`).
+    #[clap(short = 'R', long = "reverse")]
+    pub reverse: bool,
+    /// Select change kinds by Git status letters (`--diff-filter=<FILTER>`).
+    #[clap(
+        long = "diff-filter",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
+    pub diff_filter: Option<String>,
+    /// Disable external diff drivers (`--no-ext-diff`).
+    #[clap(long = "no-ext-diff")]
+    pub no_ext_diff: bool,
+    /// Warn about whitespace errors and leftover conflict markers (exits 2 if found).
+    #[clap(long = "check")]
+    pub check: bool,
+    /// Abbreviate object names in raw output to `<N>` hex digits (default 7).
+    #[clap(
+        long = "abbrev",
+        value_name = "N",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "7",
+        overrides_with = "no_abbrev"
+    )]
+    pub abbrev: Option<usize>,
+    /// Show full object names in raw output (`--no-abbrev`).
+    #[clap(long = "no-abbrev", overrides_with = "abbrev")]
+    pub no_abbrev: bool,
     /// Suppress the diff body (raw/patch) entirely.
     #[clap(
         short = 's',
         long = "no-patch",
-        overrides_with_all = ["patch", "stat", "raw", "no_patch"]
+        overrides_with_all = [
+            "patch",
+            "patch_with_raw",
+            "patch_with_stat",
+            "stat",
+            "numstat",
+            "shortstat",
+            "summary",
+            "compact_summary",
+            "raw",
+            "no_patch",
+        ]
     )]
     pub no_patch: bool,
     /// Force the raw record (the default when no output-mode flag is given).
@@ -90,6 +176,22 @@ pub struct DiffTreeArgs {
     /// `--quiet`).
     #[clap(long)]
     pub quiet: bool,
+    /// Read commit/parent pairs from standard input instead of command-line arguments.
+    #[clap(long = "stdin")]
+    pub stdin: bool,
+    /// Show diffs for merge commits by comparing against each parent separately (`-m`).
+    #[clap(short = 'm')]
+    pub merge_separate: bool,
+    /// Follow only the first parent on merge commits when combined with `-m`.
+    #[clap(long = "first-parent")]
+    pub first_parent: bool,
+    /// Control how merge commits are diffed (`off`, `none`, `first-parent`, `1`,
+    /// `separate`, `m`, `combined`, `c`, `dense-combined`, or `cc`).
+    #[clap(long = "diff-merges", value_name = "HOW")]
+    pub diff_merges: Option<String>,
+    /// Show the commit header even when the diff is empty (`--always`).
+    #[clap(long = "always")]
+    pub always: bool,
     /// Emit combined diff for merge commits (show changes relative to all parents).
     #[clap(short = 'c')]
     pub combined: bool,
@@ -124,9 +226,13 @@ pub struct DiffTreeArgs {
         value_name = "n",
         num_args = 0..=1,
         default_missing_value = "50",
-        allow_hyphen_values = false
+        allow_hyphen_values = false,
+        overrides_with = "no_renames"
     )]
     pub find_renames: Option<String>,
+    /// Turn off rename detection (`--no-renames`).
+    #[clap(long = "no-renames", overrides_with = "find_renames")]
+    pub no_renames: bool,
     /// Detect copies as well as renames (`-C[<n>]` / `--find-copies[=<n>]`).
     /// Repeatable: passing `-C` twice (`-C -C`) inspects unmodified files too.
     #[clap(
@@ -690,59 +796,656 @@ pub async fn execute_tree(args: DiffTreeArgs) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffMergesMode {
+    Default,
+    Off,
+    Separate,
+    FirstParent,
+    Combined,
+    DenseCombined,
+}
+
+fn parse_diff_merges_mode(args: &DiffTreeArgs) -> CliResult<DiffMergesMode> {
+    if let Some(raw) = args.diff_merges.as_deref() {
+        return match raw {
+            "off" | "none" => Ok(DiffMergesMode::Off),
+            "separate" | "m" => Ok(if args.first_parent {
+                DiffMergesMode::FirstParent
+            } else {
+                DiffMergesMode::Separate
+            }),
+            "first-parent" | "1" => Ok(DiffMergesMode::FirstParent),
+            "combined" | "c" => Ok(DiffMergesMode::Combined),
+            "dense-combined" | "cc" => Ok(DiffMergesMode::DenseCombined),
+            other => Err(CliError::command_usage(format!(
+                "invalid value for '--diff-merges': '{other}'"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)),
+        };
+    }
+    if args.cc {
+        Ok(DiffMergesMode::DenseCombined)
+    } else if args.combined {
+        Ok(DiffMergesMode::Combined)
+    } else if args.merge_separate {
+        if args.first_parent {
+            Ok(DiffMergesMode::FirstParent)
+        } else {
+            Ok(DiffMergesMode::Separate)
+        }
+    } else {
+        Ok(DiffMergesMode::Default)
+    }
+}
+
+fn resolve_abbrev_len(args: &DiffTreeArgs) -> Option<usize> {
+    if args.no_abbrev {
+        return None;
+    }
+    let hex_len = git_internal::hash::get_hash_kind().hex_len();
+    args.abbrev.and_then(|n| {
+        if n == 0 || n >= hex_len {
+            None
+        } else {
+            Some(n.max(4))
+        }
+    })
+}
+
+fn format_raw_oid(oid: Option<git_internal::hash::ObjectHash>, abbrev: Option<usize>) -> String {
+    let full = match oid {
+        Some(id) => id.to_string(),
+        None => git_internal::hash::ObjectHash::zero_str(git_internal::hash::get_hash_kind())
+            .to_string(),
+    };
+    match abbrev {
+        Some(n) => full.get(..n.min(full.len())).unwrap_or(&full).to_string(),
+        None => full,
+    }
+}
+
+fn diff_tree_effective_patch(args: &DiffTreeArgs) -> bool {
+    let suppressed = args.no_patch
+        || args.quiet
+        || args.name_only
+        || args.name_status
+        || args.stat
+        || args.numstat
+        || args.shortstat
+        || args.summary
+        || args.compact_summary;
+    args.patch || args.patch_with_raw || args.patch_with_stat || (args.binary && !suppressed)
+}
+
+fn diff_tree_needs_delegated(args: &DiffTreeArgs, is_combined: bool, recursive: bool) -> bool {
+    let has_copies = !args.no_renames && (!args.find_copies.is_empty() || args.find_copies_harder);
+    diff_tree_effective_patch(args)
+        || args.stat
+        || args.numstat
+        || args.shortstat
+        || args.summary
+        || args.compact_summary
+        || args.name_only
+        || args.name_status
+        || args.check
+        || args.diff_filter.is_some()
+        || args.reverse
+        || args.unified.is_some()
+        || args.no_prefix
+        || args.src_prefix.is_some()
+        || args.dst_prefix.is_some()
+        || (!is_combined && recursive && !args.tree_entries && has_copies)
+}
+
+fn format_commit_header_rendered(
+    commit: &Commit,
+    header_format: Option<&DiffTreeHeaderFormat>,
+    null: bool,
+) -> String {
+    match header_format {
+        Some(format) => {
+            let rendered = render_diff_tree_header(format, commit);
+            if null {
+                format!("{}\0", rendered.trim_end_matches('\n'))
+            } else {
+                rendered
+            }
+        }
+        None => {
+            if null {
+                format!("{}\0", commit.id)
+            } else {
+                format!("{}\n", commit.id)
+            }
+        }
+    }
+}
+
+fn emit_header_only_diff_tree(
+    commit: &Commit,
+    args: &DiffTreeArgs,
+    output: &OutputConfig,
+    header_format: Option<&DiffTreeHeaderFormat>,
+) -> CliResult<()> {
+    if args.quiet || args.no_commit_id {
+        return emit_empty_diff_tree(commit.id.to_string(), args, output);
+    }
+    if output.is_json() {
+        return emit_empty_diff_tree(commit.id.to_string(), args, output);
+    }
+    let rendered = format_commit_header_rendered(commit, header_format, args.null);
+    if let Some(path) = &args.output {
+        crate::command::diff::render::write_diff_output_file(path, rendered.as_bytes())?;
+    } else {
+        let mut pager = crate::utils::pager::Pager::with_config(output)?;
+        pager.write_str(&rendered)?;
+        pager.finish()?;
+    }
+    Ok(())
+}
+
+const MAX_DIFF_TREE_STDIN_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DIFF_TREE_STDIN_LINE_BYTES: usize = 1024 * 1024;
+
+fn diff_tree_output_write_error(path: &str, detail: impl ToString) -> CliError {
+    CliError::from(crate::command::diff::DiffError::OutputWrite {
+        path: path.to_string(),
+        detail: detail.to_string(),
+    })
+    .with_exit_code(128)
+}
+
+/// Read the next line from a bounded `diff-tree --stdin` stream into a single
+/// reused byte buffer (`buf`) without storing lines in a `Vec<String>`.
+///
+/// Enforces both a 16 MiB aggregate input cap and a 1 MiB per-line cap so
+/// newline-heavy or line-heavy inputs use O(1) memory instead of amplifying
+/// into millions of heap-allocated `String` headers.
+fn read_next_diff_tree_stdin_line<R: std::io::BufRead>(
+    reader: &mut R,
+    total_bytes: &mut usize,
+    buf: &mut Vec<u8>,
+) -> CliResult<bool> {
+    use std::io::{BufRead as _, Read as _};
+
+    buf.clear();
+    let remaining_total = MAX_DIFF_TREE_STDIN_BYTES.saturating_sub(*total_bytes);
+    let step_limit = remaining_total
+        .min(MAX_DIFF_TREE_STDIN_LINE_BYTES)
+        .saturating_add(1);
+    let n = reader
+        .by_ref()
+        .take(step_limit as u64)
+        .read_until(b'\n', buf)
+        .map_err(|error| {
+            CliError::fatal(format!("failed to read diff-tree --stdin input: {error}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    if n == 0 {
+        return Ok(false);
+    }
+    *total_bytes = total_bytes.saturating_add(n);
+    if *total_bytes > MAX_DIFF_TREE_STDIN_BYTES {
+        return Err(CliError::fatal(format!(
+            "diff-tree --stdin input exceeds the {} MiB limit",
+            MAX_DIFF_TREE_STDIN_BYTES / (1024 * 1024)
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if buf.len() > MAX_DIFF_TREE_STDIN_LINE_BYTES {
+        return Err(CliError::fatal(format!(
+            "diff-tree --stdin line exceeds the {} KiB limit",
+            MAX_DIFF_TREE_STDIN_LINE_BYTES / 1024
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    Ok(true)
+}
+
+/// Streams multi-commit (`--stdin`) or multi-parent (`-m`) `diff-tree --output`
+/// chunks directly into a same-directory atomic temp file without buffering the
+/// full combined output in memory.
+struct DiffTreeStreamingOutput {
+    target: std::path::PathBuf,
+    display_path: String,
+    writer: std::io::BufWriter<crate::utils::atomic_stream::StreamingAtomicFile>,
+    scratch_dir: tempfile::TempDir,
+}
+
+impl DiffTreeStreamingOutput {
+    fn open(path: &str) -> CliResult<Self> {
+        let target = std::path::Path::new(path);
+        if target.is_dir() {
+            return Err(diff_tree_output_write_error(path, "is a directory"));
+        }
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                if !p.is_dir() {
+                    return Err(diff_tree_output_write_error(
+                        path,
+                        "parent directory does not exist",
+                    ));
+                }
+                p
+            }
+            Some(_) => std::path::Path::new("."),
+            None => {
+                return Err(diff_tree_output_write_error(
+                    path,
+                    "output path has no parent directory",
+                ));
+            }
+        };
+        let atomic = crate::utils::atomic_stream::StreamingAtomicFile::new_in(parent, false)
+            .map_err(|error| diff_tree_output_write_error(path, error))?;
+        let scratch_dir = tempfile::Builder::new()
+            .prefix(".libra-diff-tree-")
+            .tempdir_in(parent)
+            .map_err(|error| diff_tree_output_write_error(path, error))?;
+        Ok(Self {
+            target: target.to_path_buf(),
+            display_path: path.to_string(),
+            writer: std::io::BufWriter::new(atomic),
+            scratch_dir,
+        })
+    }
+
+    fn prepare_chunk_path(&self) -> CliResult<std::path::PathBuf> {
+        let chunk = self.scratch_dir.path().join("chunk");
+        match std::fs::remove_file(&chunk) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CliError::fatal(format!(
+                    "failed to reset temporary diff-tree output file: {error}"
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed));
+            }
+        }
+        Ok(chunk)
+    }
+
+    fn append_chunk(&mut self, chunk_path: &std::path::Path) -> CliResult<()> {
+        let mut file = match std::fs::File::open(chunk_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(CliError::fatal(format!(
+                    "failed to open temporary diff-tree output: {error}"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+        };
+        std::io::copy(&mut file, &mut self.writer)
+            .map_err(|error| diff_tree_output_write_error(&self.display_path, error))?;
+        drop(file);
+        match std::fs::remove_file(chunk_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CliError::fatal(format!(
+                    "failed to remove temporary diff-tree output: {error}"
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> CliResult<()> {
+        use std::io::Write as _;
+
+        self.writer
+            .flush()
+            .map_err(|error| diff_tree_output_write_error(&self.display_path, error))?;
+        let atomic = self.writer.into_inner().map_err(|error| {
+            diff_tree_output_write_error(&self.display_path, error.into_error())
+        })?;
+        atomic
+            .persist(&self.target)
+            .map_err(|error| diff_tree_output_write_error(&self.display_path, error))?;
+        Ok(())
+    }
+}
+
 pub async fn execute_tree_safe(mut args: DiffTreeArgs, output: &OutputConfig) -> CliResult<()> {
     let header_format = match args.format.as_deref() {
         Some(value) => Some(parse_diff_tree_header_format(value)?),
         None => None,
     };
-    if args.combined_all_paths && !(args.combined || args.cc) {
+    let merge_mode = parse_diff_merges_mode(&args)?;
+    let is_combined = matches!(
+        merge_mode,
+        DiffMergesMode::Combined | DiffMergesMode::DenseCombined
+    );
+    if args.combined_all_paths && !is_combined {
         return Err(
             CliError::fatal("--combined-all-paths makes no sense without -c or --cc")
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_exit_code(128),
         );
     }
+    if matches!(merge_mode, DiffMergesMode::Combined) {
+        args.combined = true;
+    } else if matches!(merge_mode, DiffMergesMode::DenseCombined) {
+        args.cc = true;
+    }
+    if args.no_renames {
+        args.find_renames = None;
+        args.find_copies.clear();
+        args.find_copies_harder = false;
+    }
     if util::require_repo().is_err() {
         return Err(CliError::repo_not_found());
     }
+    if args.stdin {
+        normalize_diff_tree_rename_args(&mut args).await?;
+        if let Some(p) = args.tree_a.take() {
+            args.paths.push(p);
+        }
+        if let Some(p) = args.tree_b.take() {
+            args.paths.push(p);
+        }
+        return execute_tree_stdin(args, merge_mode, output, header_format.as_ref()).await;
+    }
     let tree_a = normalize_diff_tree_args(&mut args).await?;
-    let is_combined = args.combined || args.cc;
-    if args.tree_b.is_none() && is_combined {
-        let commit = resolve_commit(&tree_a).await?;
-        if commit.parent_commit_ids.len() >= 2 {
-            return execute_tree_combined_merge(args, commit, output, header_format.as_ref()).await;
+    dispatch_diff_tree_request(
+        args,
+        tree_a,
+        None,
+        merge_mode,
+        output,
+        header_format.as_ref(),
+    )
+    .await
+}
+
+async fn execute_tree_stdin(
+    args: DiffTreeArgs,
+    merge_mode: DiffMergesMode,
+    output: &OutputConfig,
+    header_format: Option<&DiffTreeHeaderFormat>,
+) -> CliResult<()> {
+    let mut output_sink = if !output.is_json()
+        && let Some(path) = args.output.as_deref()
+    {
+        Some(DiffTreeStreamingOutput::open(path)?)
+    } else {
+        None
+    };
+    let mut reader = std::io::BufReader::with_capacity(8192, std::io::stdin());
+    let mut total_bytes = 0usize;
+    let mut line_buf = Vec::new();
+    let mut any_differences = false;
+
+    while read_next_diff_tree_stdin_line(&mut reader, &mut total_bytes, &mut line_buf)? {
+        let line = std::str::from_utf8(&line_buf).map_err(|error| {
+            CliError::command_usage(format!(
+                "diff-tree --stdin input is not valid UTF-8: {error}"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
+        let mut tokens = line.split_whitespace();
+        let Some(commit_tok) = tokens.next() else {
+            continue;
+        };
+        let commit_spec = commit_tok.to_string();
+        let parent_specs: Vec<String> = tokens.map(str::to_string).collect();
+
+        let mut line_args = args.clone();
+        line_args.stdin = false;
+        line_args.tree_b = None;
+        let chunk_path = if let Some(sink) = output_sink.as_ref() {
+            let chunk = sink.prepare_chunk_path()?;
+            line_args.output = Some(chunk.to_string_lossy().into_owned());
+            Some(chunk)
+        } else {
+            None
+        };
+
+        let result = if parent_specs.is_empty() {
+            dispatch_diff_tree_request(
+                line_args,
+                commit_spec,
+                None,
+                merge_mode,
+                output,
+                header_format,
+            )
+            .await
+        } else {
+            let mut explicit_parents = Vec::with_capacity(parent_specs.len());
+            for parent_spec in &parent_specs {
+                explicit_parents.push(resolve_commit(parent_spec).await?.id);
+            }
+            dispatch_diff_tree_request(
+                line_args,
+                commit_spec,
+                Some(explicit_parents),
+                merge_mode,
+                output,
+                header_format,
+            )
+            .await
+        };
+
+        match result {
+            Ok(()) => {}
+            Err(err) if (args.exit_code || args.quiet) && err.exit_code() == 1 => {
+                any_differences = true;
+            }
+            Err(err) => return Err(err),
+        }
+
+        if let (Some(sink), Some(chunk)) = (output_sink.as_mut(), chunk_path.as_deref()) {
+            sink.append_chunk(chunk)?;
         }
     }
-    let has_copies = !args.find_copies.is_empty() || args.find_copies_harder;
-    let recursive = args.recurse || args.tree_entries || args.patch || args.stat;
-    if args.patch
+
+    if let Some(sink) = output_sink {
+        sink.finish()?;
+    }
+    if (args.exit_code || args.quiet) && any_differences {
+        return Err(CliError::silent_exit(1));
+    }
+    Ok(())
+}
+
+async fn dispatch_diff_tree_request(
+    args: DiffTreeArgs,
+    tree_a: String,
+    explicit_parents: Option<Vec<git_internal::hash::ObjectHash>>,
+    merge_mode: DiffMergesMode,
+    output: &OutputConfig,
+    header_format: Option<&DiffTreeHeaderFormat>,
+) -> CliResult<()> {
+    let is_combined = matches!(
+        merge_mode,
+        DiffMergesMode::Combined | DiffMergesMode::DenseCombined
+    );
+    let effective_patch = diff_tree_effective_patch(&args);
+    let recursive = args.recurse
+        || args.tree_entries
+        || effective_patch
         || args.stat
-        || args.name_only
-        || args.name_status
-        || (!is_combined && recursive && !args.tree_entries && has_copies)
-    {
-        let force_raw = !(args.patch || args.stat || args.name_only || args.name_status);
-        return execute_tree_delegated(
+        || args.numstat
+        || args.shortstat
+        || args.summary
+        || args.compact_summary;
+
+    if args.tree_b.is_none() {
+        let mut commit = resolve_commit(&tree_a).await?;
+        if let Some(parents) = explicit_parents {
+            commit.parent_commit_ids = parents;
+        }
+        if commit.parent_commit_ids.len() >= 2 {
+            match merge_mode {
+                DiffMergesMode::Combined | DiffMergesMode::DenseCombined => {
+                    return execute_tree_combined_merge(args, commit, output, header_format).await;
+                }
+                DiffMergesMode::FirstParent => {
+                    let first_parent = commit.parent_commit_ids[0];
+                    return dispatch_single_parent_diff(
+                        args,
+                        tree_a,
+                        Some(first_parent),
+                        is_combined,
+                        recursive,
+                        output,
+                        header_format,
+                    )
+                    .await;
+                }
+                DiffMergesMode::Separate => {
+                    return execute_tree_separate_merge(
+                        args,
+                        tree_a,
+                        commit,
+                        recursive,
+                        output,
+                        header_format,
+                    )
+                    .await;
+                }
+                DiffMergesMode::Default | DiffMergesMode::Off => {
+                    if args.always {
+                        return emit_header_only_diff_tree(&commit, &args, output, header_format);
+                    }
+                    return emit_empty_diff_tree(commit.id.to_string(), &args, output);
+                }
+            }
+        }
+        let single_parent = commit.parent_commit_ids.first().copied();
+        return dispatch_single_parent_diff(
             args,
             tree_a,
+            single_parent,
+            is_combined,
             recursive,
-            force_raw,
             output,
-            header_format.as_ref(),
+            header_format,
         )
         .await;
     }
-    execute_tree_raw(args, tree_a, recursive, output, header_format.as_ref()).await
+
+    dispatch_single_parent_diff(
+        args,
+        tree_a,
+        None,
+        is_combined,
+        recursive,
+        output,
+        header_format,
+    )
+    .await
 }
 
-/// Disambiguate bare `-M` / `-C` followed by `<tree-a> [<tree-b>]` from explicit
-/// `-M<score>` / `-C<score>` and validate any explicit rename/copy thresholds.
-async fn normalize_diff_tree_args(args: &mut DiffTreeArgs) -> CliResult<String> {
+async fn execute_tree_separate_merge(
+    args: DiffTreeArgs,
+    tree_a: String,
+    commit: Commit,
+    recursive: bool,
+    output: &OutputConfig,
+    header_format: Option<&DiffTreeHeaderFormat>,
+) -> CliResult<()> {
+    let mut output_sink = if !output.is_json()
+        && let Some(path) = args.output.as_deref()
+    {
+        Some(DiffTreeStreamingOutput::open(path)?)
+    } else {
+        None
+    };
+    let mut any_differences = false;
+
+    for parent in &commit.parent_commit_ids {
+        let mut per_parent = args.clone();
+        let chunk_path = if let Some(sink) = output_sink.as_ref() {
+            let chunk = sink.prepare_chunk_path()?;
+            per_parent.output = Some(chunk.to_string_lossy().into_owned());
+            Some(chunk)
+        } else {
+            None
+        };
+        let res = dispatch_single_parent_diff(
+            per_parent,
+            tree_a.clone(),
+            Some(*parent),
+            false,
+            recursive,
+            output,
+            header_format,
+        )
+        .await;
+        match res {
+            Ok(()) => {}
+            Err(err) if (args.exit_code || args.quiet) && err.exit_code() == 1 => {
+                any_differences = true;
+            }
+            Err(err) => return Err(err),
+        }
+        if let (Some(sink), Some(chunk)) = (output_sink.as_mut(), chunk_path.as_deref()) {
+            sink.append_chunk(chunk)?;
+        }
+    }
+
+    if let Some(sink) = output_sink {
+        sink.finish()?;
+    }
+    if (args.exit_code || args.quiet) && any_differences {
+        return Err(CliError::silent_exit(1));
+    }
+    Ok(())
+}
+
+async fn dispatch_single_parent_diff(
+    args: DiffTreeArgs,
+    tree_a: String,
+    parent_override: Option<git_internal::hash::ObjectHash>,
+    is_combined: bool,
+    recursive: bool,
+    output: &OutputConfig,
+    header_format: Option<&DiffTreeHeaderFormat>,
+) -> CliResult<()> {
+    if diff_tree_needs_delegated(&args, is_combined, recursive) {
+        let force_raw = !(diff_tree_effective_patch(&args)
+            || args.stat
+            || args.numstat
+            || args.shortstat
+            || args.summary
+            || args.compact_summary
+            || args.name_only
+            || args.name_status
+            || args.check);
+        return execute_tree_delegated(
+            args,
+            tree_a,
+            parent_override,
+            recursive,
+            force_raw,
+            output,
+            header_format,
+        )
+        .await;
+    }
+    execute_tree_raw(
+        args,
+        tree_a,
+        parent_override,
+        recursive,
+        output,
+        header_format,
+    )
+    .await
+}
+
+async fn normalize_diff_tree_rename_args(args: &mut DiffTreeArgs) -> CliResult<()> {
     if let Some(candidate) = args.find_renames.clone() {
-        if args.tree_a.is_none() {
+        if args.tree_a.is_none() && !args.stdin {
             args.tree_a = Some(candidate);
             args.find_renames = Some("50".to_string());
         } else if args.tree_b.is_none()
+            && !args.stdin
             && !candidate.ends_with('%')
             && (crate::command::diff::options::parse_rename_score(&candidate).is_err()
                 || resolve_tree_id(&candidate).await.is_ok())
@@ -755,10 +1458,11 @@ async fn normalize_diff_tree_args(args: &mut DiffTreeArgs) -> CliResult<String> 
     }
     if let Some(last_copy) = args.find_copies.last_mut() {
         let candidate = last_copy.clone();
-        if args.tree_a.is_none() {
+        if args.tree_a.is_none() && !args.stdin {
             args.tree_a = Some(candidate);
             *last_copy = "50".to_string();
         } else if args.tree_b.is_none()
+            && !args.stdin
             && !candidate.ends_with('%')
             && (crate::command::diff::options::parse_rename_score(&candidate).is_err()
                 || resolve_tree_id(&candidate).await.is_ok())
@@ -777,6 +1481,13 @@ async fn normalize_diff_tree_args(args: &mut DiffTreeArgs) -> CliResult<String> 
             .map_err(|_| crate::command::diff::DiffError::InvalidCopyScore(raw.clone()))
             .map_err(CliError::from)?;
     }
+    Ok(())
+}
+
+/// Disambiguate bare `-M` / `-C` followed by `<tree-a> [<tree-b>]` from explicit
+/// `-M<score>` / `-C<score>` and validate any explicit rename/copy thresholds.
+async fn normalize_diff_tree_args(args: &mut DiffTreeArgs) -> CliResult<String> {
+    normalize_diff_tree_rename_args(args).await?;
     args.tree_a.clone().ok_or_else(|| {
         CliError::command_usage("the following required arguments were not provided:\n  <TREE-A>")
             .with_stable_code(StableErrorCode::CliInvalidArguments)
@@ -819,15 +1530,19 @@ fn emit_empty_diff_tree(
 /// Delegating tail for patch/stat/name output: the shared diff engine renders
 /// both the optional single-commit header and the diff body through
 /// `OutputConfig`.
+#[allow(clippy::too_many_arguments)]
 async fn execute_tree_delegated(
     args: DiffTreeArgs,
     tree_a: String,
+    parent_override: Option<git_internal::hash::ObjectHash>,
     recursive: bool,
     force_raw: bool,
     output: &OutputConfig,
     header_format: Option<&DiffTreeHeaderFormat>,
 ) -> CliResult<()> {
     let mut argv = vec!["diff".to_string()];
+    let mut single_commit_for_always: Option<(Commit, Option<git_internal::hash::ObjectHash>)> =
+        None;
     let header_line = match &args.tree_b {
         Some(tree_b) => {
             // Validate both tree-ish operands upfront so revision/object
@@ -852,13 +1567,43 @@ async fn execute_tree_delegated(
             } else {
                 None
             };
-            match commit.parent_commit_ids.as_slice() {
-                [] => {
-                    if !args.root {
-                        // Root commit without `--root` produces empty output
-                        // and exits 0, matching Git.
+            let selected_parent = if let Some(parent) = parent_override {
+                Some(parent)
+            } else {
+                match commit.parent_commit_ids.as_slice() {
+                    [] => None,
+                    [parent] => Some(*parent),
+                    _ => {
+                        // Merge commit without parent selection produces empty
+                        // output (or header under `--always`) and exits 0.
+                        if args.always {
+                            return emit_header_only_diff_tree(
+                                &commit,
+                                &args,
+                                output,
+                                header_format,
+                            );
+                        }
                         return emit_empty_diff_tree(commit.id.to_string(), &args, output);
                     }
+                }
+            };
+            match selected_parent {
+                None => {
+                    if !args.root {
+                        // Root commit without `--root` produces empty output
+                        // (or header under `--always`) and exits 0.
+                        if args.always {
+                            return emit_header_only_diff_tree(
+                                &commit,
+                                &args,
+                                output,
+                                header_format,
+                            );
+                        }
+                        return emit_empty_diff_tree(commit.id.to_string(), &args, output);
+                    }
+                    single_commit_for_always = Some((commit.clone(), None));
                     argv.push("--old".to_string());
                     argv.push(commit.id.to_string());
                     argv.push("--plumbing-empty-old".to_string());
@@ -866,13 +1611,13 @@ async fn execute_tree_delegated(
                     argv.push(commit.id.to_string());
                     header_line
                 }
-                [parent] => {
+                Some(parent) => {
                     // Verify the parent commit object exists and loads so a
                     // missing/corrupt parent reports `LBR-REPO-002` (128)
                     // rather than degrading to `InvalidRevision`.
-                    crate::command::load_object::<git_internal::internal::object::commit::Commit>(
-                        parent,
-                    )
+                    let parent_commit = crate::command::load_object::<
+                        git_internal::internal::object::commit::Commit,
+                    >(&parent)
                     .map_err(|error| {
                         CliError::from(crate::command::diff::DiffError::ObjectLoad {
                             kind: "commit",
@@ -881,21 +1626,57 @@ async fn execute_tree_delegated(
                         })
                         .with_exit_code(128)
                     })?;
+                    single_commit_for_always = Some((commit.clone(), Some(parent_commit.tree_id)));
                     argv.push("--old".to_string());
                     argv.push(parent.to_string());
                     argv.push("--new".to_string());
                     argv.push(commit.id.to_string());
                     header_line
                 }
-                _ => {
-                    // Merge commit without parent selection produces empty
-                    // output and exits 0, matching Git.
-                    return emit_empty_diff_tree(commit.id.to_string(), &args, output);
-                }
             }
         }
     };
     let _ = recursive;
+
+    if args.always
+        && let Some((ref commit, old_tree)) = single_commit_for_always
+    {
+        let path_specs = if args.paths.is_empty() {
+            None
+        } else {
+            let workdir = util::working_dir();
+            let current_dir = std::env::current_dir().map_err(|error| {
+                CliError::fatal(format!("failed to resolve current directory: {error}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            PathspecSet::from_workdir(&args.paths, &current_dir, &workdir)
+                .map(Some)
+                .map_err(|error| CliError::command_usage(format!("invalid pathspec: {error}")))?
+        };
+        let mut old_entries = std::collections::BTreeMap::new();
+        let mut new_entries = std::collections::BTreeMap::new();
+        if let Some(tree) = old_tree {
+            collect_tree_entries(tree, true, false, "", &mut old_entries)?;
+        }
+        collect_tree_entries(commit.tree_id, true, false, "", &mut new_entries)?;
+        let mut has_diff = false;
+        let mut scratch = String::new();
+        emit_two_tree_raw_records(
+            &old_entries,
+            &new_entries,
+            None,
+            path_specs.as_ref(),
+            false,
+            false,
+            false,
+            None,
+            &mut has_diff,
+            &mut scratch,
+        )?;
+        if !has_diff {
+            return emit_header_only_diff_tree(commit, &args, output, header_format);
+        }
+    }
 
     if let Some(header) = header_line {
         argv.push("--plumbing-commit-id".to_string());
@@ -914,6 +1695,33 @@ async fn execute_tree_delegated(
     if args.full_index {
         argv.push("--full-index".to_string());
     }
+    if args.binary {
+        argv.push("--binary".to_string());
+    }
+    if args.text {
+        argv.push("--text".to_string());
+    }
+    if args.no_prefix {
+        argv.push("--no-prefix".to_string());
+    }
+    if let Some(prefix) = &args.src_prefix {
+        argv.push(format!("--src-prefix={prefix}"));
+    }
+    if let Some(prefix) = &args.dst_prefix {
+        argv.push(format!("--dst-prefix={prefix}"));
+    }
+    if let Some(n) = args.unified {
+        argv.push(format!("-U{n}"));
+    }
+    if args.reverse {
+        argv.push("-R".to_string());
+    }
+    if let Some(filter) = &args.diff_filter {
+        argv.push(format!("--diff-filter={filter}"));
+    }
+    if args.no_ext_diff {
+        argv.push("--no-ext-diff".to_string());
+    }
     if args.null {
         argv.push("-z".to_string());
     }
@@ -922,24 +1730,46 @@ async fn execute_tree_delegated(
     } else if args.no_indent_heuristic {
         argv.push("--no-indent-heuristic".to_string());
     }
-    if force_raw {
+
+    let effective_patch = diff_tree_effective_patch(&args);
+    let combined_raw_with_patch = (args.patch_with_raw || (args.raw && effective_patch))
+        && !args.no_patch
+        && !args.quiet
+        && !args.check
+        && !args.name_only
+        && !args.name_status;
+    if force_raw || combined_raw_with_patch {
         argv.push("--plumbing-raw".to_string());
     }
+    if combined_raw_with_patch {
+        argv.push("--plumbing-raw-with-patch".to_string());
+        if !args.no_ext_diff {
+            argv.push("--no-ext-diff".to_string());
+        }
+    }
 
-    push_output_mode(
-        &mut argv,
-        PlumbingOutputMode {
-            patch: args.patch,
-            patch_with_stat: args.stat && args.patch,
-            stat: args.stat,
-            no_patch: args.no_patch,
-            quiet: args.quiet,
-            raw: args.raw || force_raw,
-            name_only: args.name_only,
-            name_status: args.name_status,
-            ..Default::default()
-        },
-    );
+    if args.check {
+        argv.push("--check".to_string());
+    } else {
+        push_output_mode(
+            &mut argv,
+            PlumbingOutputMode {
+                patch: effective_patch,
+                patch_with_stat: args.patch_with_stat || (args.stat && effective_patch),
+                stat: args.stat,
+                numstat: args.numstat,
+                shortstat: args.shortstat,
+                summary: args.summary,
+                compact_summary: args.compact_summary,
+                no_patch: args.no_patch,
+                quiet: args.quiet,
+                raw: args.raw || args.patch_with_raw || force_raw,
+                name_only: args.name_only,
+                name_status: args.name_status,
+                ..Default::default()
+            },
+        );
+    }
     push_paths(&mut argv, &args.paths);
     run_via_diff_with_copies(
         &mut argv,
@@ -1058,8 +1888,8 @@ fn raw_tree_record(
     new: Option<(u32, git_internal::hash::ObjectHash)>,
     null: bool,
     quote_path: bool,
+    abbrev: Option<usize>,
 ) -> Option<String> {
-    use git_internal::hash::ObjectHash;
     let status = match (old, new) {
         (None, Some(_)) => 'A',
         (Some(_), None) => 'D',
@@ -1075,14 +1905,13 @@ fn raw_tree_record(
         }
         (None, None) => return None,
     };
-    let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
     let (old_mode, old_id) = match old {
-        Some((mode, id)) => (format!("{mode:06o}"), id.to_string()),
-        None => ("000000".to_string(), zero.clone()),
+        Some((mode, id)) => (format!("{mode:06o}"), format_raw_oid(Some(id), abbrev)),
+        None => ("000000".to_string(), format_raw_oid(None, abbrev)),
     };
     let (new_mode, new_id) = match new {
-        Some((mode, id)) => (format!("{mode:06o}"), id.to_string()),
-        None => ("000000".to_string(), zero),
+        Some((mode, id)) => (format!("{mode:06o}"), format_raw_oid(Some(id), abbrev)),
+        None => ("000000".to_string(), format_raw_oid(None, abbrev)),
     };
     if null {
         Some(format!(
@@ -1096,6 +1925,7 @@ fn raw_tree_record(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn raw_tree_rename_record(
     old_path: &str,
     new_path: &str,
@@ -1104,18 +1934,21 @@ fn raw_tree_rename_record(
     percent: u32,
     null: bool,
     quote_path: bool,
+    abbrev: Option<usize>,
 ) -> String {
+    let old_id = format_raw_oid(Some(old.1), abbrev);
+    let new_id = format_raw_oid(Some(new.1), abbrev);
     if null {
         format!(
-            ":{:06o} {:06o} {} {} R{:03}\0{old_path}\0{new_path}\0",
-            old.0, new.0, old.1, new.1, percent
+            ":{:06o} {:06o} {old_id} {new_id} R{:03}\0{old_path}\0{new_path}\0",
+            old.0, new.0, percent
         )
     } else {
         let old_disp = crate::command::diff::render::quote_c_style_path(old_path, quote_path);
         let new_disp = crate::command::diff::render::quote_c_style_path(new_path, quote_path);
         format!(
-            ":{:06o} {:06o} {} {} R{:03}\t{old_disp}\t{new_disp}\n",
-            old.0, new.0, old.1, new.1, percent
+            ":{:06o} {:06o} {old_id} {new_id} R{:03}\t{old_disp}\t{new_disp}\n",
+            old.0, new.0, percent
         )
     }
 }
@@ -1139,12 +1972,10 @@ fn render_combined_merge_raw_record(
     combined_all_paths: bool,
     null: bool,
     quote_path: bool,
+    abbrev: Option<usize>,
 ) -> String {
     use std::fmt::Write as _;
 
-    use git_internal::hash::ObjectHash;
-
-    let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
     let mut out = ":".repeat(parents.len());
     for parent in parents {
         match parent.entry {
@@ -1161,25 +1992,11 @@ fn render_combined_merge_raw_record(
         None => out.push_str("000000 "),
     }
     for parent in parents {
-        match parent.entry {
-            Some((_, oid)) => {
-                let _ = write!(out, "{oid} ");
-            }
-            None => {
-                out.push_str(&zero);
-                out.push(' ');
-            }
-        }
+        out.push_str(&format_raw_oid(parent.entry.map(|(_, oid)| oid), abbrev));
+        out.push(' ');
     }
-    match merged_entry {
-        Some((_, oid)) => {
-            let _ = write!(out, "{oid} ");
-        }
-        None => {
-            out.push_str(&zero);
-            out.push(' ');
-        }
-    }
+    out.push_str(&format_raw_oid(merged_entry.map(|(_, oid)| oid), abbrev));
+    out.push(' ');
     for parent in parents {
         out.push(parent.status);
     }
@@ -2097,7 +2914,8 @@ async fn execute_tree_combined_merge(
         None
     };
 
-    let show_header = header.is_some() && differences;
+    let show_header = header.is_some() && (differences || args.always);
+    let abbrev = resolve_abbrev_len(&args);
     if args.quiet {
         if header_format.is_some()
             && show_header
@@ -2148,6 +2966,7 @@ async fn execute_tree_combined_merge(
                     args.combined_all_paths,
                     args.null,
                     quote_path,
+                    abbrev,
                 ));
             }
         }
@@ -2342,6 +3161,7 @@ fn emit_two_tree_raw_records(
     show_diff: bool,
     null: bool,
     quote_path: bool,
+    abbrev: Option<usize>,
     differences: &mut bool,
     body: &mut String,
 ) -> CliResult<()> {
@@ -2373,7 +3193,7 @@ fn emit_two_tree_raw_records(
                 *differences = true;
                 if show_diff {
                     body.push_str(&raw_tree_rename_record(
-                        old_path, name, old_entry, new_entry, *percent, null, quote_path,
+                        old_path, name, old_entry, new_entry, *percent, null, quote_path, abbrev,
                     ));
                 }
             }
@@ -2390,6 +3210,7 @@ fn emit_two_tree_raw_records(
             new_entries.get(name).copied(),
             null,
             quote_path,
+            abbrev,
         ) {
             *differences = true;
             if show_diff {
@@ -2403,6 +3224,7 @@ fn emit_two_tree_raw_records(
 async fn execute_tree_raw(
     args: DiffTreeArgs,
     tree_a: String,
+    parent_override: Option<git_internal::hash::ObjectHash>,
     recursive: bool,
     output: &OutputConfig,
     header_format: Option<&DiffTreeHeaderFormat>,
@@ -2441,6 +3263,7 @@ async fn execute_tree_raw(
         },
         Empty {
             new_ref: String,
+            header: Option<String>,
         },
     }
 
@@ -2454,31 +3277,35 @@ async fn execute_tree_raw(
         None => {
             let commit = resolve_commit(&tree_a).await?;
             let header = if !args.no_commit_id && (!args.quiet || header_format.is_some()) {
-                Some(match header_format {
-                    Some(format) => {
-                        let rendered = render_diff_tree_header(format, &commit);
-                        if args.null {
-                            format!("{}\0", rendered.trim_end_matches('\n'))
-                        } else {
-                            rendered
-                        }
-                    }
-                    None => {
-                        if args.null {
-                            format!("{}\0", commit.id)
-                        } else {
-                            format!("{}\n", commit.id)
-                        }
-                    }
-                })
+                Some(format_commit_header_rendered(
+                    &commit,
+                    header_format,
+                    args.null,
+                ))
             } else {
                 None
             };
-            match commit.parent_commit_ids.as_slice() {
-                [] => {
+            let selected_parent = if let Some(parent) = parent_override {
+                Some(parent)
+            } else {
+                match commit.parent_commit_ids.as_slice() {
+                    [] => None,
+                    [parent] => Some(*parent),
+                    _ => {
+                        return if args.always {
+                            emit_header_only_diff_tree(&commit, &args, output, header_format)
+                        } else {
+                            emit_empty_diff_tree(commit.id.to_string(), &args, output)
+                        };
+                    }
+                }
+            };
+            match selected_parent {
+                None => {
                     if !args.root {
                         RawSource::Empty {
                             new_ref: commit.id.to_string(),
+                            header,
                         }
                     } else {
                         RawSource::SingleCommit {
@@ -2491,10 +3318,10 @@ async fn execute_tree_raw(
                         }
                     }
                 }
-                [parent] => {
+                Some(parent) => {
                     let parent_commit = crate::command::load_object::<
                         git_internal::internal::object::commit::Commit,
-                    >(parent)
+                    >(&parent)
                     .map_err(|error| {
                         CliError::from(DiffError::ObjectLoad {
                             kind: "commit",
@@ -2511,16 +3338,13 @@ async fn execute_tree_raw(
                         header,
                     }
                 }
-                _ => RawSource::Empty {
-                    new_ref: commit.id.to_string(),
-                },
             }
         }
     };
 
     if output.is_json() {
         return match source {
-            RawSource::Empty { new_ref } => emit_empty_diff_tree(new_ref, &args, output),
+            RawSource::Empty { new_ref, .. } => emit_empty_diff_tree(new_ref, &args, output),
             RawSource::TwoTrees {
                 old_spec, new_spec, ..
             } => {
@@ -2594,12 +3418,28 @@ async fn execute_tree_raw(
     let quote_path = crate::command::diff::options::configured_core_quote_path()
         .await
         .map_err(CliError::from)?;
+    let abbrev = resolve_abbrev_len(&args);
     let show_diff = !args.no_patch;
     let mut body = String::new();
     let mut differences = false;
 
     let header = match source {
-        RawSource::Empty { new_ref } => return emit_empty_diff_tree(new_ref, &args, output),
+        RawSource::Empty { new_ref, header } => {
+            if args.always
+                && !args.quiet
+                && let Some(hdr) = header
+            {
+                if let Some(path) = &args.output {
+                    crate::command::diff::render::write_diff_output_file(path, hdr.as_bytes())?;
+                } else {
+                    let mut pager = crate::utils::pager::Pager::with_config(output)?;
+                    pager.write_str(&hdr)?;
+                    pager.finish()?;
+                }
+                return Ok(());
+            }
+            return emit_empty_diff_tree(new_ref, &args, output);
+        }
         RawSource::TwoTrees {
             old_tree, new_tree, ..
         } => {
@@ -2617,6 +3457,7 @@ async fn execute_tree_raw(
                 show_diff,
                 args.null,
                 quote_path,
+                abbrev,
                 &mut differences,
                 &mut body,
             )?;
@@ -2644,6 +3485,7 @@ async fn execute_tree_raw(
                 show_diff,
                 args.null,
                 quote_path,
+                abbrev,
                 &mut differences,
                 &mut body,
             )?;
@@ -2651,8 +3493,9 @@ async fn execute_tree_raw(
         }
     };
 
-    // Git omits the commit header whenever the filtered diff has no records.
-    let show_header = header.is_some() && differences;
+    // Git omits the commit header whenever the filtered diff has no records
+    // (unless `--always` was requested).
+    let show_header = header.is_some() && (differences || args.always);
     if args.quiet {
         if header_format.is_some()
             && show_header
@@ -2951,5 +3794,114 @@ mod tests {
         assert!(reset_to_stat.stat);
         assert!(reset_to_stat.dirstat_by_file.is_none());
         assert!(!reset_to_stat.no_patch);
+    }
+
+    #[test]
+    fn dfp03_streaming_stdin_reader_handles_newline_flood_and_caps() {
+        // 1. Newline-heavy input (64 KiB of blank lines interleaved with two specs)
+        // streams with a single reused buffer and tiny peak capacity.
+        let mut payload = vec![b'\n'; 64 * 1024];
+        payload.extend_from_slice(b"abc123\n");
+        payload.extend(std::iter::repeat_n(b'\n', 64 * 1024));
+        payload.extend_from_slice(b"def456 ghi789\r\n");
+
+        let mut cursor = std::io::Cursor::new(payload);
+        let mut total = 0usize;
+        let mut buf = Vec::new();
+        let mut non_empty = Vec::new();
+        while read_next_diff_tree_stdin_line(&mut cursor, &mut total, &mut buf)
+            .expect("bounded newline flood must succeed")
+        {
+            let text = std::str::from_utf8(&buf).expect("utf8");
+            if !text.trim().is_empty() {
+                non_empty.push(text.trim().to_string());
+            }
+        }
+        assert_eq!(non_empty, vec!["abc123", "def456 ghi789"]);
+        assert!(
+            buf.capacity() <= 1024,
+            "reused line buffer should remain tiny, got capacity {}",
+            buf.capacity()
+        );
+
+        // 2. Exceeding the 16 MiB total stdin cap fails closed.
+        struct RepeatNewlines {
+            remaining: usize,
+        }
+        impl std::io::Read for RepeatNewlines {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = out.len().min(self.remaining);
+                out[..n].fill(b'\n');
+                self.remaining -= n;
+                Ok(n)
+            }
+        }
+        let mut over_total = std::io::BufReader::new(RepeatNewlines {
+            remaining: MAX_DIFF_TREE_STDIN_BYTES + 1,
+        });
+        let mut total_over = 0usize;
+        let mut buf_over = Vec::new();
+        let mut hit_err = None;
+        loop {
+            match read_next_diff_tree_stdin_line(&mut over_total, &mut total_over, &mut buf_over) {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(err) => {
+                    hit_err = Some(err);
+                    break;
+                }
+            }
+        }
+        let err = hit_err.expect("over-16-MiB stdin must fail");
+        assert!(
+            err.render().contains("exceeds the 16 MiB limit"),
+            "{}",
+            err.render()
+        );
+
+        // 3. A single line exceeding MAX_DIFF_TREE_STDIN_LINE_BYTES fails closed.
+        let oversized_line = vec![b'a'; MAX_DIFF_TREE_STDIN_LINE_BYTES + 1];
+        let mut line_reader = std::io::Cursor::new(oversized_line);
+        let mut total_line = 0usize;
+        let mut line_buf = Vec::new();
+        let line_err =
+            read_next_diff_tree_stdin_line(&mut line_reader, &mut total_line, &mut line_buf)
+                .expect_err("oversized single line must fail");
+        assert!(
+            line_err.render().contains("exceeds the"),
+            "{}",
+            line_err.render()
+        );
+    }
+
+    #[test]
+    fn dfp03_streaming_output_sink_appends_chunks_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("diff.out");
+        let mut sink = DiffTreeStreamingOutput::open(target.to_str().expect("utf8"))
+            .expect("open streaming sink");
+
+        let chunk1 = sink.prepare_chunk_path().expect("chunk1");
+        std::fs::write(&chunk1, b"first commit diff\n").expect("write chunk1");
+        sink.append_chunk(&chunk1).expect("append chunk1");
+
+        // Missing chunk (e.g. --quiet commit) is a clean no-op.
+        let chunk_empty = sink.prepare_chunk_path().expect("chunk_empty");
+        sink.append_chunk(&chunk_empty).expect("append empty");
+
+        let chunk2 = sink.prepare_chunk_path().expect("chunk2");
+        std::fs::write(&chunk2, b"second commit diff\n").expect("write chunk2");
+        sink.append_chunk(&chunk2).expect("append chunk2");
+
+        // Destination must not exist before finish().
+        assert!(
+            !target.exists(),
+            "output must not be published before finish"
+        );
+        sink.finish().expect("finish sink");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read target"),
+            "first commit diff\nsecond commit diff\n"
+        );
     }
 }

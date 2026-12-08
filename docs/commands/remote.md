@@ -405,3 +405,7 @@ For at least 30 days after v0.24.1 is released and through at least the next
 patch release, whichever is later, automation should accept `LBR-AUTH-002` plus
 the legacy code for this SSH discovery failure: `LBR-NET-001` for online `show`
 and `set-head --auto`, or `LBR-NET-002` for `update`, `prune`, and `add -f`.
+
+## Wave AG Notes (`CFP-19`)
+
+- `remote rename` checks namespace conflicts across arbitrary `refs/*` generic references stored in `generic_reference` across SQLite and pure-Redb.

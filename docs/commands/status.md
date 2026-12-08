@@ -774,7 +774,7 @@ a branch needs to be pushed or pulled, without having to run separate `libra log
 | Column display | `git status --column` | N/A | `libra status --column` (`--no-column` countermands) |
 | Ahead/behind display | `git status -sb` (text only) | N/A | Human + structured `upstream` object in JSON |
 | Find renames | `git status -M` | Automatic | `-M[<n>]` / `--find-renames` / `--renames` |
-| Ignore submodules | `git status --ignore-submodules` | N/A | N/A (no submodules) |
+| Ignore submodules | `git status --ignore-submodules` | N/A | `--ignore-submodules[=<when>]` (`none`, `untracked`, `dirty`, `all`) |
 | Structured JSON output | N/A | N/A | `--json` / `--machine` |
 | Error hints | Minimal | Minimal | Every error type has an actionable hint |
 
@@ -844,3 +844,8 @@ Tracked paths whose leading components are symbolic links are treated as deleted
 ## Wave AE Notes (`GIC-11`)
 
 - Aligns `-v` (staged `c/`/`i/` diff) and `-vv` (staged `c/`/`i/` plus unstaged `i/`/`w/` diff) prefixes and formatting with Git, completing `GII-10` verification (`#834`).
+
+## Wave AG Notes (`GIC-04`)
+
+- **Option & parsing parity (`GIC-04` / `#638`)**: supports `-M=<score>` (including non-UTF-8 `OsStr` argv), enforces glued-only `-u[<mode>]` matching Git (`TC-3614`), and adds `--ignore-submodules[=<when>]`.
+- **Porcelain v2 headers & conflict state (`TC-2734`, `TC-2773`, `TC-2804`)**: emits `# branch.oid` first and `# branch.head` second, formats `# branch.ab +0 -0` / `+? -?` and `[different]` accurately, excludes unmerged conflict paths from `staged.deleted`, and displays `You are currently reverting commit <short-oid>.` during an active conflicted revert.

@@ -305,3 +305,7 @@ prune 会联系远端，对象格式不匹配时 fail-closed，返回 `LBR-REPO-
 从 v0.24.1 发布起至少30天且至少跨过下一次 patch 发布（两者取较晚），自动化应接受
 `LBR-AUTH-002`，并兼容各入口的旧代码：在线 `show` 与 `set-head --auto` 为
 `LBR-NET-001`，`update`、`prune` 与 `add -f` 为 `LBR-NET-002`。
+
+## Wave AG 补充说明（`CFP-19`）
+
+- `remote rename` 在 SQLite 与 pure-Redb 双后端上校验任意 `refs/*` `generic_reference` 命名空间冲突。

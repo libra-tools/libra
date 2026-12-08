@@ -93,3 +93,7 @@ EOF、直接退出码255、无 stdout 与完整方法列表中的精确 `publick
 ## B3-07 capability-first wire kind
 
 See the user-facing command page for capability-first discovery, `object-format=blake3` negotiation, and mismatch stable codes. Named tests: `parse_discovery_does_not_infer_sha256_from_64_hex`, `blake3_*_round_trip`, `protocol_object_format_mismatch_error_contract`.
+
+## Wave AG（2026-12-08，`CFP-19` / `#876`）
+
+- `remote rename` 增加 SQLite/Redb 任意 `refs/*` `generic_reference` 命名空间冲突检查。
