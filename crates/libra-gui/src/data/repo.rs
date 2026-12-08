@@ -13,7 +13,7 @@ use redb::{ReadableDatabase as _, ReadableTable as _};
 use sea_orm::TransactionTrait;
 
 use super::{
-    snapshot::{DataError, RepoContext},
+    snapshot::{BranchSummary, DataError, RepoContext},
     state::{self, ProbeOutcome, SourceState},
 };
 #[cfg(feature = "storage-sqlite")]
@@ -170,13 +170,33 @@ pub async fn read_context(scope: &RequestScope) -> Result<RepoContext, DataError
                         .map(|branch| branch.commit),
                     Head::Detached(oid) => Some(*oid),
                 };
+                // Best-effort read-only listing of local branches in the same transaction
+                // so the window reflects a consistent snapshot without blocking HEAD reads.
+                let raw_branches: Vec<(String, Option<String>)> =
+                    Branch::list_branches_result_with_conn(&txn, None)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|b| (b.name, Some(b.commit.to_string())))
+                        .collect();
                 let _ = txn.rollback().await;
 
+                let is_detached = matches!(head, Head::Detached(_));
                 let branch = match head {
                     Head::Branch(name) => name,
                     Head::Detached(_) => "detached".to_string(),
                 };
-                Ok(build_repo_context(scope, branch, commit, object_format))
+                let branches = normalize_branches(
+                    raw_branches,
+                    if is_detached { None } else { Some(&branch) },
+                );
+                Ok(build_repo_context(
+                    scope,
+                    branch,
+                    commit,
+                    object_format,
+                    branches,
+                ))
             }
             #[cfg(not(feature = "storage-sqlite"))]
             {
@@ -352,7 +372,27 @@ async fn read_context_redb(scope: &RequestScope) -> Result<RepoContext, DataErro
         }
     };
 
-    Ok(build_repo_context(scope, branch, commit, object_format))
+    let is_detached = matches!(head_target, RefTarget::Direct(_));
+    let raw_branches: Vec<(String, Option<String>)> = records
+        .iter()
+        .filter_map(|record| match (&record.key, &record.target) {
+            (RefKey::LocalBranch { name }, RefTarget::Direct(hex)) => {
+                crate::internal::object_format::parse_hex_for_kind(kind, hex)
+                    .ok()
+                    .map(|oid| (name.clone(), Some(oid.to_string())))
+            }
+            _ => None,
+        })
+        .collect();
+    let branches = normalize_branches(raw_branches, if is_detached { None } else { Some(&branch) });
+
+    Ok(build_repo_context(
+        scope,
+        branch,
+        commit,
+        object_format,
+        branches,
+    ))
 }
 
 #[cfg(feature = "storage-redb")]
@@ -466,11 +506,69 @@ fn map_storage_error(error: &StorageBackendError, default_message: &str) -> Data
     DataError::new(mapped_state, message)
 }
 
+/// Maximum local branches kept in a snapshot (bounded memory).
+const BRANCH_LIST_CAP: usize = 64;
+
+/// Normalize, deduplicate, and sort local branches for read-only display:
+/// active `HEAD` branch first, then `main` / `master`, then alphabetical.
+fn normalize_branches(
+    raw: Vec<(String, Option<String>)>,
+    current_branch: Option<&str>,
+) -> Vec<BranchSummary> {
+    let mut map: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
+    for (name, oid) in raw {
+        if !name.trim().is_empty() {
+            map.insert(name, oid);
+        }
+    }
+    if let Some(current) = current_branch
+        && !current.trim().is_empty()
+    {
+        map.entry(current.to_string()).or_insert(None);
+    }
+
+    let mut list: Vec<BranchSummary> = map
+        .into_iter()
+        .map(|(name, oid)| {
+            let short = oid
+                .as_deref()
+                .map(|hex| hex.chars().take(7).collect::<String>())
+                .unwrap_or_else(|| "unborn".to_string());
+            let is_current = current_branch.is_some_and(|curr| curr == name);
+            BranchSummary {
+                name,
+                oid,
+                short,
+                is_current,
+            }
+        })
+        .collect();
+
+    list.sort_by(|a, b| {
+        let rank = |item: &BranchSummary| -> u8 {
+            if item.is_current {
+                0
+            } else if item.name == "main" {
+                1
+            } else if item.name == "master" {
+                2
+            } else {
+                3
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
+    });
+    list.truncate(BRANCH_LIST_CAP);
+    list
+}
+
 fn build_repo_context(
     scope: &RequestScope,
     branch: String,
     commit: Option<git_internal::hash::ObjectHash>,
     object_format: String,
+    branches: Vec<BranchSummary>,
 ) -> RepoContext {
     let head_label = commit
         .map(|oid| {
@@ -490,5 +588,38 @@ fn build_repo_context(
         head: head_label,
         object_format,
         head_oid: commit.map(|oid| oid.to_string()),
+        branches,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_branches;
+
+    #[test]
+    fn branches_sort_current_then_main_then_alphabetical() {
+        let raw = vec![
+            ("zeta".to_string(), Some("1111111aaaa".to_string())),
+            ("main".to_string(), Some("431c7c4dddd".to_string())),
+            ("feat/ui".to_string(), Some("0e45480eeee".to_string())),
+            ("alpha".to_string(), Some("2222222bbbb".to_string())),
+        ];
+        let sorted = normalize_branches(raw, Some("feat/ui"));
+        let names: Vec<&str> = sorted.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, vec!["feat/ui", "main", "alpha", "zeta"]);
+        assert!(sorted[0].is_current);
+        assert_eq!(sorted[0].short, "0e45480");
+        assert!(!sorted[1].is_current);
+        assert_eq!(sorted[1].short, "431c7c4");
+    }
+
+    #[test]
+    fn unborn_current_branch_is_included_without_oid() {
+        let sorted = normalize_branches(Vec::new(), Some("main"));
+        assert_eq!(sorted.len(), 1);
+        assert_eq!(sorted[0].name, "main");
+        assert_eq!(sorted[0].short, "unborn");
+        assert!(sorted[0].is_current);
+        assert!(sorted[0].oid.is_none());
     }
 }

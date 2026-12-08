@@ -117,6 +117,10 @@ struct Shared {
     latest: Option<Snapshot>,
     delivered: Option<u64>,
     seq: u64,
+    detail_request: Option<(u64, String)>,
+    detail_seq: u64,
+    latest_detail: Option<(u64, super::session_detail::SessionDetail)>,
+    delivered_detail: Option<u64>,
     cancelled: bool,
     done: bool,
     stalled: bool,
@@ -128,6 +132,7 @@ struct Shared {
 #[derive(Clone)]
 pub struct DataHandle {
     inner: Arc<(Mutex<Shared>, Condvar)>,
+    notify: tokio::sync::watch::Sender<u64>,
     reads: Arc<AtomicU64>,
     worker_id: u64,
     worker_thread: Arc<Mutex<Option<thread::ThreadId>>>,
@@ -261,6 +266,10 @@ impl DataHandle {
                 latest: None,
                 delivered: None,
                 seq: 0,
+                detail_request: None,
+                detail_seq: 0,
+                latest_detail: None,
+                delivered_detail: None,
                 cancelled: false,
                 done: false,
                 stalled: false,
@@ -269,6 +278,8 @@ impl DataHandle {
             }),
             Condvar::new(),
         ));
+        let (notify, _) = tokio::sync::watch::channel(0u64);
+        let worker_notify = notify.clone();
         let reads = Arc::new(AtomicU64::new(0));
         let worker_thread: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
         let worker_thread_slot = Arc::clone(&worker_thread);
@@ -282,7 +293,7 @@ impl DataHandle {
                 if let Ok(mut slot) = worker_thread_slot.lock() {
                     *slot = Some(thread::current().id());
                 }
-                worker_loop(worker_inner, worker_reads, reader);
+                worker_loop(worker_inner, worker_notify, worker_reads, reader);
             }) {
             Ok(handle) => {
                 if let Ok(mut slot) = registry().lock() {
@@ -323,10 +334,12 @@ impl DataHandle {
                 });
                 shared.done = true;
                 cv.notify_all();
+                notify.send_modify(|revision| *revision = revision.wrapping_add(1));
             }
         }
         Self {
             inner,
+            notify,
             reads,
             worker_id,
             worker_thread,
@@ -341,6 +354,10 @@ impl DataHandle {
                 latest: None,
                 delivered: None,
                 seq: 0,
+                detail_request: None,
+                detail_seq: 0,
+                latest_detail: None,
+                delivered_detail: None,
                 cancelled: false,
                 done: false,
                 stalled: false,
@@ -349,13 +366,21 @@ impl DataHandle {
             }),
             Condvar::new(),
         ));
-        finish_with_error(&inner, message);
+        let (notify, _) = tokio::sync::watch::channel(0u64);
+        finish_with_error(&inner, &notify, message);
         Self {
             inner,
+            notify,
             reads: Arc::new(AtomicU64::new(0)),
             worker_id: 0,
             worker_thread: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Subscribe to worker publication updates (probes, snapshots, errors)
+    /// without polling on a timer.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.notify.subscribe()
     }
 
     /// Queue a read request; returns the sequence number it will answer.
@@ -370,6 +395,34 @@ impl DataHandle {
         shared.queue.push_back(seq);
         cv.notify_one();
         seq
+    }
+
+    /// Request an on-demand read-only detail snapshot for one session.
+    /// Supersedes any older pending detail request so rapid list navigation
+    /// never builds a backlog.
+    pub fn request_session_detail(&self, session_id: String) -> u64 {
+        let (lock, cv) = &*self.inner;
+        let mut shared = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        shared.detail_seq += 1;
+        let seq = shared.detail_seq;
+        shared.detail_request = Some((seq, session_id));
+        cv.notify_one();
+        seq
+    }
+
+    /// Take the newest on-demand session detail that has not been delivered yet.
+    pub fn take_session_detail(&self) -> Option<super::session_detail::SessionDetail> {
+        let (lock, _) = &*self.inner;
+        let mut shared = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (seq, _) = shared.latest_detail.as_ref()?;
+        if shared.delivered_detail == Some(*seq) {
+            return None;
+        }
+        shared.delivered_detail = Some(*seq);
+        shared
+            .latest_detail
+            .as_ref()
+            .map(|(_, detail)| detail.clone())
     }
 
     /// Take the newest snapshot that has not been delivered yet.
@@ -469,7 +522,12 @@ impl DataHandle {
     }
 }
 
-fn worker_loop(inner: Arc<(Mutex<Shared>, Condvar)>, reads: Arc<AtomicU64>, reader: Arc<Reader>) {
+fn worker_loop(
+    inner: Arc<(Mutex<Shared>, Condvar)>,
+    notify: tokio::sync::watch::Sender<u64>,
+    reads: Arc<AtomicU64>,
+    reader: Arc<Reader>,
+) {
     let workdir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let scope = repo::resolve_scope(workdir);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -478,33 +536,113 @@ fn worker_loop(inner: Arc<(Mutex<Shared>, Condvar)>, reads: Arc<AtomicU64>, read
     let runtime = match runtime {
         Ok(runtime) => runtime,
         Err(error) => {
-            finish_with_error(&inner, format!("the data runtime could not start: {error}"));
+            finish_with_error(
+                &inner,
+                &notify,
+                format!("the data runtime could not start: {error}"),
+            );
             return;
         }
     };
     {
         let _guard = runtime.enter();
+        enum WorkItem {
+            Stop,
+            Snapshot(u64),
+            SessionDetail(u64, String),
+        }
         loop {
-            let mut stop = false;
-            let seq = {
+            let work = {
                 let (lock, cv) = &*inner;
                 let mut shared = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 loop {
                     if shared.cancelled {
-                        stop = true;
-                        break 0;
+                        break WorkItem::Stop;
                     }
                     if let Some(seq) = shared.queue.pop_front() {
-                        break seq;
+                        break WorkItem::Snapshot(seq);
+                    }
+                    if let Some((dseq, sid)) = shared.detail_request.take() {
+                        break WorkItem::SessionDetail(dseq, sid);
                     }
                     shared = cv
                         .wait(shared)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
             };
-            if stop {
-                break;
-            }
+            let seq = match work {
+                WorkItem::Stop => break,
+                WorkItem::SessionDetail(dseq, session_id) => {
+                    let scope_value = match &scope {
+                        Ok(scope) => scope.clone(),
+                        Err(_) => None,
+                    };
+                    let detail = match &scope_value {
+                        Some(req_scope) => {
+                            let req_scope_cloned = req_scope.clone();
+                            let sid = session_id.clone();
+                            runtime.block_on(with_request_scope(
+                                Some(req_scope_cloned.clone()),
+                                async move {
+                                    super::session_detail::read_session_detail(
+                                        &req_scope_cloned,
+                                        &sid,
+                                    )
+                                    .await
+                                },
+                            ))
+                        }
+                        None => super::session_detail::SessionDetail {
+                            session_id: session_id.clone(),
+                            provider_session_id: super::session_detail::short_session_id(
+                                &session_id,
+                            ),
+                            agent_kind: String::new(),
+                            state: String::new(),
+                            scope_state: String::new(),
+                            parent_commit: None,
+                            working_dir_label: String::new(),
+                            started_at: 0,
+                            last_event_at: 0,
+                            stopped_at: None,
+                            receipt_count: 0,
+                            finalizer_status: None,
+                            model: None,
+                            derived_title: None,
+                            summary_excerpt: None,
+                            usage_input: None,
+                            usage_output: None,
+                            usage_cached: None,
+                            usage_reasoning: None,
+                            tool_call_count: 0,
+                            checkpoints: Vec::new(),
+                            lifecycle_events: Vec::new(),
+                            diagnostics: Vec::new(),
+                            files: Vec::new(),
+                            turns: Vec::new(),
+                            transcript_source: "none".to_string(),
+                            transcript_truncated: false,
+                            error: Some("no repository scope available".to_string()),
+                        },
+                    };
+                    let published = {
+                        let (lock, _) = &*inner;
+                        let mut shared =
+                            lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if dseq == shared.detail_seq {
+                            shared.latest_detail = Some((dseq, detail));
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if published {
+                        notify.send_modify(|revision| *revision = revision.wrapping_add(1));
+                    }
+                    continue;
+                }
+                WorkItem::Snapshot(seq) => seq,
+            };
             reads.fetch_add(1, Ordering::SeqCst);
             let scope_value = match &scope {
                 Ok(scope) => scope.clone(),
@@ -523,6 +661,7 @@ fn worker_loop(inner: Arc<(Mutex<Shared>, Condvar)>, reads: Arc<AtomicU64>, read
                 shared.probe_taken = false;
                 cv.notify_all();
             }
+            notify.send_modify(|revision| *revision = revision.wrapping_add(1));
             let outcome = match &scope {
                 Err(error) => Err(error.clone()),
                 Ok(scope) => runtime.block_on(with_request_scope(scope_value, async {
@@ -578,32 +717,45 @@ fn worker_loop(inner: Arc<(Mutex<Shared>, Condvar)>, reads: Arc<AtomicU64>, read
                     runs_error: None,
                 },
             };
-            let (lock, _) = &*inner;
-            let mut shared = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Publish only when this response still answers the newest request;
-            // obsolete in-flight responses are dropped (supersession).
-            if seq == shared.seq {
-                // Keep the probe available for late polls (a fast failure can
-                // finish before the window's next tick).
-                shared.probe_taken = false;
-                shared.latest = Some(snapshot);
+            let published = {
+                let (lock, _) = &*inner;
+                let mut shared = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                // Publish only when this response still answers the newest request;
+                // obsolete in-flight responses are dropped (supersession).
+                if seq == shared.seq {
+                    // Keep the probe available for late polls (a fast failure can
+                    // finish before the window's next tick).
+                    shared.probe_taken = false;
+                    shared.latest = Some(snapshot);
+                    true
+                } else {
+                    false
+                }
+            };
+            if published {
+                notify.send_modify(|revision| *revision = revision.wrapping_add(1));
             }
         }
     }
     // Include runtime teardown before signalling completion so the close
     // budget covers it.
     drop(runtime);
-    mark_done(&inner);
+    mark_done(&inner, &notify);
 }
 
-fn mark_done(inner: &Arc<(Mutex<Shared>, Condvar)>) {
+fn mark_done(inner: &Arc<(Mutex<Shared>, Condvar)>, notify: &tokio::sync::watch::Sender<u64>) {
     let (lock, cv) = &**inner;
     let mut shared = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     shared.done = true;
     cv.notify_all();
+    notify.send_modify(|revision| *revision = revision.wrapping_add(1));
 }
 
-fn finish_with_error(inner: &Arc<(Mutex<Shared>, Condvar)>, message: String) {
+fn finish_with_error(
+    inner: &Arc<(Mutex<Shared>, Condvar)>,
+    notify: &tokio::sync::watch::Sender<u64>,
+    message: String,
+) {
     let (lock, cv) = &**inner;
     let mut shared = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     shared.latest = Some(Snapshot {
@@ -637,4 +789,5 @@ fn finish_with_error(inner: &Arc<(Mutex<Shared>, Condvar)>, message: String) {
     });
     shared.done = true;
     cv.notify_all();
+    notify.send_modify(|revision| *revision = revision.wrapping_add(1));
 }
