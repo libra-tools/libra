@@ -1103,15 +1103,10 @@ async fn resolve_remote_tracking_ref(spec: &str, short_name: &str) -> CliResult<
     }
 
     let generic_full_ref = format!("refs/remotes/{short_name}");
-    if Branch::find_generic_ref_result(&generic_full_ref)
+    Ok(Branch::find_generic_ref_result(&generic_full_ref)
         .await
         .map_err(|error| map_symbolic_ref_resolution_error(spec, error))?
-        .is_some()
-    {
-        return Ok(true);
-    }
-
-    Ok(false)
+        .is_some())
 }
 
 /// Resolve `spec` to its full ref name for `--symbolic-full-name`, in Git's
