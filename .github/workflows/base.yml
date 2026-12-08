@@ -54,6 +54,7 @@ jobs:
       CARGO_HTTP_MULTIPLEXING: "false"
       CARGO_NET_RETRY: "10"
       CARGO_HTTP_TIMEOUT: "120"
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
 
     steps:
       - name: Checkout repository
@@ -124,6 +125,8 @@ jobs:
       CARGO_HTTP_TIMEOUT: "120"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
+      NEXTEST_TEST_THREADS: ${{ vars.LIBRA_NEXTEST_TEST_THREADS || 'num-cpus' }}
+      RUST_TEST_THREADS: ${{ vars.LIBRA_RUST_TEST_THREADS || '8' }}
       # libtest runs each test in a thread with a 2 MiB stack. An unoptimized
       # async state machine — `switch::execute` and friends inline every
       # awaited future into one frame — does not fit, and the test process
@@ -341,6 +344,8 @@ jobs:
       CARGO_HTTP_TIMEOUT: "120"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
+      NEXTEST_TEST_THREADS: ${{ vars.LIBRA_NEXTEST_TEST_THREADS || 'num-cpus' }}
+      RUST_TEST_THREADS: ${{ vars.LIBRA_RUST_TEST_THREADS || '8' }}
       RUST_MIN_STACK: "16777216"
 
     steps:
