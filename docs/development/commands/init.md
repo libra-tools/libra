@@ -87,3 +87,8 @@ Missing or unreadable `--template` paths warn (`warning: templates not found in 
 
 版本 1 校验 `extensions.objectformat` 取值与 `core.objectformat` 一致，并校验 `extensions.refstorage`：`files` 接受、`reftable` 不支持、其它值非法；`config` 仍豁免以修复。
 - 2026-12-06（Wave AE `GIC-16` / `#948`）：非 sha1（`sha256`/`blake3`）仓库写入 `repositoryformatversion=1` + `extensions.objectformat`；仓库打开预检识别 `extensions.noop`（`TC-1706`）。
+## Wave AF（2026-12-07，`GIC-01` / `CFP-07` / `CFP-13`）
+
+- `GIC-01`（`#550`）：`--ref-format` 接入 `GIT_DEFAULT_REF_FORMAT` 与空值 `--ref-format=` 重置，统一 SQLite/Redb 文案并完成 `snapshot.rs` `beneath` 路径加固（收口 `issues/550.md` `IN-02..IN-07` 与 `DEFER-IN-01`）。
+- `CFP-07`（`#740`）：交付非裸 `init --separate-git-dir`、`core.worktree` 持久化并移除 `pointer_layout_permits` 写限制。
+- `CFP-13`（`#750`）：新增 `src/internal/ref_storage_format.rs` 支持 `--ref-storage-format=files|reftable|sqlite|redb`、`extensions.refstorage` 与 `core.repositoryformatversion=1` 校验。

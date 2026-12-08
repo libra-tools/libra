@@ -1049,3 +1049,9 @@ existing command hints and structured error fields retain their behavior.
 
 - Supports general repeated `--filter` combinations (`--filter=combine:...`), emits the Git-compatible `GIT_TRACE` `pack-objects --filter=combine` trace line, and negotiates `--filter` capabilities over network transports (`CFP-10`).
 - Aligns `sparse:oid=` error wording (for example `'main:no-such-name'`) and validates sparse filters consistently across Git, Libra, and network remotes (`CFP-11`).
+## Wave AF Notes (`GIC-13`, `CFP-07`, `CFP-13`, `GAW-04`)
+
+- **`--template=<dir>` (`GIC-13` / `#942`)**: forwards `<dir>` to destination initialization (`TC-3565`).
+- **Pointer layout & `--reference` (`CFP-07` / `#740`)**: `pointer_layout_permits` has been removed so all read and write commands work on `clone --separate-git-dir` repositories; `core.worktree` is persisted, `--reference` resolves `gitdir:` gitfiles, and `LocalClient::from_path` supports pointer layouts.
+- **`--ref-storage-format` (`CFP-13` / `#750`)**: supports `files`, `reftable`, `sqlite`, and `redb`, recording `extensions.refstorage` + `core.repositoryformatversion=1` for `files`/`reftable` and reporting via `rev-parse --show-ref-storage-format`.
+- **Submodule recursion (`GAW-04` / `#552`)**: `--recurse-submodules[=<pathspec>]` / `--recursive` (with last-wins `--no-recurse-submodules`), `--shallow-submodules` / `--no-shallow-submodules`, `--remote-submodules`, `--also-filter-submodules` / `--no-also-filter-submodules`, and `-j` / `--jobs <N>` now populate submodules via [`libra submodule`](./submodule.md).

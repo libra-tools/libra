@@ -2187,3 +2187,245 @@ fn plm06_lf02_clean_respects_nested_repository_boundaries() {
     assert!(!root.join("nested_gitfile").exists());
     assert!(!root.join("nested_libra").exists());
 }
+
+/// GAW-06 (`TC-0558` / `t/t7300-clean.sh#54`): `clean -ffdxn -e untracked` must
+/// prune the excluded `untracked/` subtree BEFORE calling `read_dir` and emit
+/// `directories-visited:1` in `GIT_TRACE2_PERF`. Also verifies a control case
+/// with an un-excluded directory reports `directories-visited:2`, and verifies
+/// unreadable excluded directories are never entered.
+#[test]
+fn gaw06_tc0558_clean_prunes_excluded_dir_and_emits_trace2_perf() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    fs::create_dir_all(root.join("untracked/sub/deep")).unwrap();
+    fs::write(root.join("untracked/sub/deep/file.txt"), "excluded\n").unwrap();
+
+    let trace_dir = tempdir().expect("trace tempdir");
+    let trace_excluded = trace_dir.path().join("trace-excluded.perf");
+    // Remove `.libra-test-home` left by `create_committed_repo_via_cli` and point
+    // `HOME` outside the repo so `clean -ffdxn` sees only the test's own files.
+    let _ = fs::remove_dir_all(root.join(".libra-test-home"));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(root)
+        .env("HOME", trace_dir.path())
+        .env("GIT_TRACE2_PERF", &trace_excluded)
+        .args(["clean", "-ffdxn", "-e", "untracked"])
+        .output()
+        .expect("run libra clean -ffdxn -e untracked");
+    assert_cli_success(&out, "clean -ffdxn -e untracked");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        "excluded untracked/ must not appear in dry-run output: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let perf_content = fs::read_to_string(&trace_excluded).expect("read GIT_TRACE2_PERF output");
+    assert!(
+        perf_content.contains("| version"),
+        "perf trace missing version: {perf_content}"
+    );
+    assert!(
+        perf_content.contains("| start"),
+        "perf trace missing start: {perf_content}"
+    );
+    assert!(
+        perf_content.contains("| cmd_name"),
+        "perf trace missing cmd_name: {perf_content}"
+    );
+    assert!(
+        perf_content.contains("| exit"),
+        "perf trace missing exit: {perf_content}"
+    );
+    assert!(
+        perf_content.contains("read_directo") && perf_content.contains("directories-visited:1"),
+        "expected directories-visited:1 in GIT_TRACE2_PERF output:\n{perf_content}"
+    );
+
+    // Control case: add an un-excluded 1-level directory `visible/a.txt` and
+    // verify `untracked/` is still pruned while `visible/` is visited
+    // (`directories-visited:2`).
+    fs::create_dir_all(root.join("visible")).unwrap();
+    fs::write(root.join("visible/a.txt"), "visible\n").unwrap();
+
+    let trace_control = trace_dir.path().join("trace-control.perf");
+    let out_control = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(root)
+        .env("HOME", trace_dir.path())
+        .env("GIT_TRACE2_PERF", &trace_control)
+        .args(["clean", "-ffdxn", "-e", "untracked"])
+        .output()
+        .expect("run libra clean control");
+    assert_cli_success(&out_control, "clean -ffdxn -e untracked (control)");
+    let stdout_control = String::from_utf8_lossy(&out_control.stdout);
+    assert!(
+        stdout_control.contains("Would remove visible"),
+        "expected visible in dry-run output: {stdout_control}"
+    );
+    assert!(
+        !stdout_control.contains("untracked"),
+        "excluded untracked must stay omitted: {stdout_control}"
+    );
+
+    let perf_control = fs::read_to_string(&trace_control).expect("read control perf trace");
+    assert!(
+        perf_control.contains("directories-visited:2"),
+        "expected directories-visited:2 in control trace:\n{perf_control}"
+    );
+}
+
+/// GAW-06 AC4 (`TC-0552` / `t7300#41`): `clean -f -f -d` removes nested repos
+/// while single `clean -f -d` preserves them.
+#[test]
+fn gaw06_tc0552_double_force_removes_nested_repos_foo_baz_bar() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    for nested in ["foo", "bar", "baz"] {
+        let nested_path = root.join(nested);
+        fs::create_dir_all(&nested_path).unwrap();
+        init_repo_via_cli(&nested_path);
+        fs::write(nested_path.join("nested.txt"), "nested\n").unwrap();
+    }
+
+    // Single `-f -d` preserves all nested repositories.
+    assert_cli_success(
+        &run_libra_command(&["clean", "-f", "-d"], root),
+        "clean -f -d",
+    );
+    for nested in ["foo", "bar", "baz"] {
+        assert!(
+            root.join(nested).join("nested.txt").is_file(),
+            "single -f -d must keep nested repo {nested}"
+        );
+    }
+
+    // Double `-f -f -d` removes all nested repositories (`foo`, `bar`, `baz`).
+    assert_cli_success(
+        &run_libra_command(&["clean", "-f", "-f", "-d"], root),
+        "clean -f -f -d",
+    );
+    for nested in ["foo", "bar", "baz"] {
+        assert!(
+            !root.join(nested).exists(),
+            "double -f -f -d must remove nested repo {nested}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_force_removes_dangling_symlink() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Track a subdirectory so `sub/dangling-sub` is removed by `clean -f` without `-d`.
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/tracked.txt"), "tracked\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/tracked.txt"], root),
+        "add sub/tracked.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "track sub"], root),
+        "commit sub",
+    );
+
+    let dangling_root = root.join("dangling-root");
+    let dangling_sub = root.join("sub/dangling-sub");
+    symlink("/nonexistent/libra-clean-dangling-root", &dangling_root).unwrap();
+    symlink("/nonexistent/libra-clean-dangling-sub", &dangling_sub).unwrap();
+    assert!(fs::symlink_metadata(&dangling_root).is_ok());
+    assert!(fs::symlink_metadata(&dangling_sub).is_ok());
+
+    let out = run_libra_command(&["clean", "-f"], root);
+    assert_cli_success(&out, "libra clean -f with dangling symlinks");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("dangling-root") && stdout.contains("dangling-sub"),
+        "expected both dangling symlinks reported in clean output, got:\n{stdout}"
+    );
+    assert!(
+        fs::symlink_metadata(&dangling_root).is_err(),
+        "root dangling symlink must be removed by clean -f"
+    );
+    assert!(
+        fs::symlink_metadata(&dangling_sub).is_err(),
+        "nested dangling symlink must be removed by clean -f"
+    );
+    assert!(
+        root.join("sub/tracked.txt").is_file(),
+        "tracked file must remain intact"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_rejects_symlink_parent_and_escape_without_removing_outside_target() {
+    use std::path::Path;
+
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let outside = tempdir().unwrap();
+    let victim = outside.path().join("victim.txt");
+    fs::write(&victim, "precious external data\n").unwrap();
+
+    // 1. Pinned removal must reject a candidate whose parent directory is a symlink
+    // without touching the external target.
+    symlink(outside.path(), root.join("symlink-parent")).unwrap();
+    let err = libra::command::clean::remove_clean_candidate_pinned(
+        root,
+        Path::new("symlink-parent/victim.txt"),
+        false,
+    )
+    .expect_err("candidate beneath symlink parent must be rejected fail-closed");
+    assert_eq!(
+        err.stable_code(),
+        libra::utils::error::StableErrorCode::ConflictOperationBlocked
+    );
+    assert!(
+        victim.exists(),
+        "external file must not be removed through symlink parent"
+    );
+
+    // 2. Crafted `..` path escaping worktree must be rejected fail-closed.
+    let err_escape = libra::command::clean::remove_clean_candidate_pinned(
+        root,
+        Path::new("../victim.txt"),
+        false,
+    )
+    .expect_err("crafted parent-traversal candidate must fail closed");
+    assert_eq!(
+        err_escape.stable_code(),
+        libra::utils::error::StableErrorCode::ConflictOperationBlocked
+    );
+    assert!(victim.exists(), "external file must survive escape attempt");
+
+    // 3. CLI `clean -fd` on an untracked directory containing a symlink to `outside`
+    // unlinks the directory and symlink itself without touching `outside/victim.txt`.
+    let dir_with_link = root.join("untracked-dir");
+    fs::create_dir_all(&dir_with_link).unwrap();
+    symlink(outside.path(), dir_with_link.join("escape-link")).unwrap();
+    symlink(
+        "/nonexistent/dangling-inside-dir",
+        dir_with_link.join("dangling-inside"),
+    )
+    .unwrap();
+    assert_cli_success(
+        &run_libra_command(&["clean", "-f", "-d"], root),
+        "clean -fd with symlink and dangling symlink",
+    );
+    assert!(
+        fs::symlink_metadata(&dir_with_link).is_err(),
+        "untracked-dir must be removed"
+    );
+    assert!(
+        fs::symlink_metadata(root.join("symlink-parent")).is_err(),
+        "top-level symlink entry must be unlinked itself"
+    );
+    assert!(
+        victim.exists(),
+        "external target behind symlink must remain completely intact"
+    );
+}

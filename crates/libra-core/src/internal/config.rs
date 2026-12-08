@@ -734,7 +734,17 @@ impl ConfigKv {
         record_persistent_config_open();
         match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
             crate::storage::StorageBackendKind::Sqlite => {
-                let db = get_db_conn_instance().await;
+                let storage_dir = try_get_storage_path(None)
+                    .map_err(|err| anyhow!("not inside a libra repository: {err}"))?;
+                let db_path = storage_dir.join(DATABASE);
+                let db = get_db_conn_instance_for_path(&db_path)
+                    .await
+                    .map_err(|err| {
+                        anyhow!(
+                            "failed to open repository database {}: {err}",
+                            db_path.display()
+                        )
+                    })?;
                 Self::get_with_conn(&db, key).await
             }
             crate::storage::StorageBackendKind::Redb => {

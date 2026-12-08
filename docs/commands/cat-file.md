@@ -407,3 +407,8 @@ Negated forms that select Git's default behavior are accepted as hidden no-ops:
 
 - Transparently honors object replacements under `refs/replace/*` (or the namespace set by `GIT_REPLACE_REF_BASE`, defaulting to `refs/replace/`).
 - Supports disabling replacement lookup via the global `--no-replace-objects` flag or `GIT_NO_REPLACE_OBJECTS=1` (`DEFER-PM-07`).
+## Wave AF Notes (`PLM-02` — closes `#537`)
+
+- **Format atoms (`DEFER-CF-01`)**: supports `%(deltabase)` and `%(objectsize:disk)` in batch format strings.
+- **Content filters & mailmap (`DEFER-CF-02/03`)**: exposes `--textconv`, `--filters`, `--path <PATH>`, `--use-mailmap` / `--mailmap` / `--no-use-mailmap`, `--filter=<spec>`, `--unordered`, and `--allow-unknown-type`.
+- **Batch modes & verbs (`DEFER-CF-03/04/06`)**: supports empty `--batch=` / `--batch-check=` formats, `--batch-all-objects --batch-command`, `mailmap` and `remote-object-info` batch verbs (honoring `transfer.advertiseObjectInfo`), and `GIT_TEST_CAT_FILE_NO_FLUSH_ON_EXIT`.

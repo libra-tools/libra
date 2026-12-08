@@ -294,3 +294,8 @@ Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Li
 
 - 透明遵守 `refs/replace/*`（或 `GIT_REPLACE_REF_BASE` 指定的命名空间，默认 `refs/replace/`）中的对象替换记录。
 - 支持通过全局 `--no-replace-objects` 标志或 `GIT_NO_REPLACE_OBJECTS=1` 禁用替换解析（关闭 `DEFER-PM-07`）。
+## Wave AF 补充说明（`PLM-02` — 收口 `#537`）
+
+- **格式原子（`DEFER-CF-01`）**：批处理格式串新增 `%(deltabase)` 与 `%(objectsize:disk)`。
+- **过滤器与 Mailmap（`DEFER-CF-02/03`）**：公开支持 `--textconv`、`--filters`、`--path <PATH>`、`--use-mailmap`/`--mailmap`/`--no-use-mailmap`、`--filter=<spec>`、`--unordered` 与 `--allow-unknown-type`。
+- **批处理模式与动词（`DEFER-CF-03/04/06`）**：支持空格式 `--batch=`/`--batch-check=`、`--batch-all-objects --batch-command`、`mailmap` 与遵循 `transfer.advertiseObjectInfo` 的 `remote-object-info` 动词，以及 `GIT_TEST_CAT_FILE_NO_FLUSH_ON_EXIT`。

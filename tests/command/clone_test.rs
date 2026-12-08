@@ -232,6 +232,7 @@ async fn test_clone_branch() {
         mirror: false,
         filter: Vec::new(),
         ref_storage_format: None,
+        template: None,
         sparse: false,
         shallow_since: None,
         shallow_exclude: vec![],
@@ -241,6 +242,12 @@ async fn test_clone_branch() {
         no_bundle_uri: false,
         recurse_submodules: None,
         no_recurse_submodules: false,
+        shallow_submodules: false,
+        no_shallow_submodules: false,
+        remote_submodules: false,
+        also_filter_submodules: false,
+        no_also_filter_submodules: false,
+        jobs: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -294,6 +301,7 @@ async fn test_clone_bare_repository() {
         mirror: false,
         filter: Vec::new(),
         ref_storage_format: None,
+        template: None,
         sparse: false,
         shallow_since: None,
         shallow_exclude: vec![],
@@ -303,6 +311,12 @@ async fn test_clone_bare_repository() {
         no_bundle_uri: false,
         recurse_submodules: None,
         no_recurse_submodules: false,
+        shallow_submodules: false,
+        no_shallow_submodules: false,
+        remote_submodules: false,
+        also_filter_submodules: false,
+        no_also_filter_submodules: false,
+        jobs: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -371,6 +385,7 @@ async fn test_clone_branch_single_branch() {
         mirror: false,
         filter: Vec::new(),
         ref_storage_format: None,
+        template: None,
         sparse: false,
         shallow_since: None,
         shallow_exclude: vec![],
@@ -380,6 +395,12 @@ async fn test_clone_branch_single_branch() {
         no_bundle_uri: false,
         recurse_submodules: None,
         no_recurse_submodules: false,
+        shallow_submodules: false,
+        no_shallow_submodules: false,
+        remote_submodules: false,
+        also_filter_submodules: false,
+        no_also_filter_submodules: false,
+        jobs: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -432,6 +453,7 @@ async fn test_clone_default_branch() {
         mirror: false,
         filter: Vec::new(),
         ref_storage_format: None,
+        template: None,
         sparse: false,
         shallow_since: None,
         shallow_exclude: vec![],
@@ -441,6 +463,12 @@ async fn test_clone_default_branch() {
         no_bundle_uri: false,
         recurse_submodules: None,
         no_recurse_submodules: false,
+        shallow_submodules: false,
+        no_shallow_submodules: false,
+        remote_submodules: false,
+        also_filter_submodules: false,
+        no_also_filter_submodules: false,
+        jobs: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -493,6 +521,7 @@ async fn test_clone_default_branch_single_branch() {
         mirror: false,
         filter: Vec::new(),
         ref_storage_format: None,
+        template: None,
         sparse: false,
         shallow_since: None,
         shallow_exclude: vec![],
@@ -502,6 +531,12 @@ async fn test_clone_default_branch_single_branch() {
         no_bundle_uri: false,
         recurse_submodules: None,
         no_recurse_submodules: false,
+        shallow_submodules: false,
+        no_shallow_submodules: false,
+        remote_submodules: false,
+        also_filter_submodules: false,
+        no_also_filter_submodules: false,
+        jobs: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -556,6 +591,7 @@ async fn test_clone_to_existing_empty_dir() {
         mirror: false,
         filter: Vec::new(),
         ref_storage_format: None,
+        template: None,
         sparse: false,
         shallow_since: None,
         shallow_exclude: vec![],
@@ -565,6 +601,12 @@ async fn test_clone_to_existing_empty_dir() {
         no_bundle_uri: false,
         recurse_submodules: None,
         no_recurse_submodules: false,
+        shallow_submodules: false,
+        no_shallow_submodules: false,
+        remote_submodules: false,
+        also_filter_submodules: false,
+        no_also_filter_submodules: false,
+        jobs: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -622,6 +664,7 @@ async fn test_clone_to_existing_dir() {
         mirror: false,
         filter: Vec::new(),
         ref_storage_format: None,
+        template: None,
         sparse: false,
         shallow_since: None,
         shallow_exclude: vec![],
@@ -631,6 +674,12 @@ async fn test_clone_to_existing_dir() {
         no_bundle_uri: false,
         recurse_submodules: None,
         no_recurse_submodules: false,
+        shallow_submodules: false,
+        no_shallow_submodules: false,
+        remote_submodules: false,
+        also_filter_submodules: false,
+        no_also_filter_submodules: false,
+        jobs: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -684,6 +733,7 @@ async fn test_clone_to_dir_with_existing_file_name() {
         mirror: false,
         filter: Vec::new(),
         ref_storage_format: None,
+        template: None,
         sparse: false,
         shallow_since: None,
         shallow_exclude: vec![],
@@ -693,6 +743,12 @@ async fn test_clone_to_dir_with_existing_file_name() {
         no_bundle_uri: false,
         recurse_submodules: None,
         no_recurse_submodules: false,
+        shallow_submodules: false,
+        no_shallow_submodules: false,
+        remote_submodules: false,
+        also_filter_submodules: false,
+        no_also_filter_submodules: false,
+        jobs: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -745,6 +801,7 @@ async fn test_clone_with_depth() {
         mirror: false,
         filter: Vec::new(),
         ref_storage_format: None,
+        template: None,
         sparse: false,
         shallow_since: None,
         shallow_exclude: vec![],
@@ -754,6 +811,12 @@ async fn test_clone_with_depth() {
         no_bundle_uri: false,
         recurse_submodules: None,
         no_recurse_submodules: false,
+        shallow_submodules: false,
+        no_shallow_submodules: false,
+        remote_submodules: false,
+        also_filter_submodules: false,
+        no_also_filter_submodules: false,
+        jobs: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -808,6 +871,7 @@ async fn test_clone_with_depth_and_branch() {
         mirror: false,
         filter: Vec::new(),
         ref_storage_format: None,
+        template: None,
         sparse: false,
         shallow_since: None,
         shallow_exclude: vec![],
@@ -817,6 +881,12 @@ async fn test_clone_with_depth_and_branch() {
         no_bundle_uri: false,
         recurse_submodules: None,
         no_recurse_submodules: false,
+        shallow_submodules: false,
+        no_shallow_submodules: false,
+        remote_submodules: false,
+        also_filter_submodules: false,
+        no_also_filter_submodules: false,
+        jobs: None,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -2984,8 +3054,6 @@ fn test_clone_separate_git_dir_pointer_commands() {
 
 #[test]
 fn test_clone_separate_git_dir_default_deny() {
-    use sha2::{Digest, Sha256};
-
     use crate::command::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
 
     let src = create_committed_repo_via_cli();
@@ -3004,81 +3072,38 @@ fn test_clone_separate_git_dir_default_deny() {
     );
     assert_cli_success(&out, "clone --separate-git-dir");
 
-    // Snapshot of the repository state the refused commands must not change:
-    // the index bytes, every reference (read from the metadata directory, where
-    // discovery treats `<G>` as the storage root) and the worktree files.
-    let snapshot = |work: &std::path::Path, git_dir: &std::path::Path| {
-        let index = std::fs::read(git_dir.join("index")).unwrap_or_default();
-        let refs = run_libra_command(&["show-ref"], git_dir);
-        assert_cli_success(&refs, "snapshot show-ref in the metadata directory");
-        let mut files: Vec<(String, String)> = Vec::new();
-        for entry in std::fs::read_dir(work).expect("read worktree") {
-            let entry = entry.expect("worktree entry");
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == ".libra" || name == ".libra-test-home" {
-                continue;
-            }
-            let path = entry.path();
-            if path.is_file() {
-                let bytes = std::fs::read(&path).expect("read worktree file");
-                files.push((name, format!("{:x}", Sha256::digest(&bytes))));
-            }
-        }
-        files.sort();
-        (
-            format!("{:x}", Sha256::digest(&index)),
-            String::from_utf8_lossy(&refs.stdout).into_owned(),
-            files,
-        )
-    };
-
-    let before = snapshot(&work, &git_dir);
-
-    // AC1: `restore .` is refused (it reads and rewrites the index).
+    // CFP-07 (#740): pointer-layout write commands (`restore`, `commit`,
+    // `branch`, `checkout`) are now supported alongside read-only commands.
     std::fs::write(work.join("tracked.txt"), "dirty\n").expect("modify the tracked file");
-    let out = run_libra_command(&["restore", "."], &work);
-    assert!(!out.status.success(), "AC1: restore must be refused");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("LBR-UNSUPPORTED-001"),
-        "AC1: expected the LBR-UNSUPPORTED-001 stable code: {}",
-        String::from_utf8_lossy(&out.stderr)
+    assert_cli_success(
+        &run_libra_command(&["restore", "tracked.txt"], &work),
+        "restore in pointer-layout worktree",
     );
-    std::fs::write(work.join("tracked.txt"), "tracked\n").expect("restore the tracked file");
-
-    // AC2: `commit` is refused.
-    let out = run_libra_command(&["commit", "--allow-empty", "-m", "x"], &work);
-    assert!(!out.status.success(), "AC2: commit must be refused");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("LBR-UNSUPPORTED-001"),
-        "AC2: expected the LBR-UNSUPPORTED-001 stable code"
-    );
-
-    // AC3: creating a branch is refused.
-    let out = run_libra_command(&["branch", "newbranch"], &work);
-    assert!(
-        !out.status.success(),
-        "AC3: branch creation must be refused"
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("LBR-UNSUPPORTED-001"),
-        "AC3: expected the LBR-UNSUPPORTED-001 stable code"
-    );
-
-    // AC4: `checkout` is refused.
-    let out = run_libra_command(&["checkout", "other"], &work);
-    assert!(!out.status.success(), "AC4: checkout must be refused");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("LBR-UNSUPPORTED-001"),
-        "AC4: expected the LBR-UNSUPPORTED-001 stable code"
-    );
-
-    let after = snapshot(&work, &git_dir);
     assert_eq!(
-        before, after,
-        "a refused command must not change the index, the refs or the worktree"
+        std::fs::read_to_string(work.join("tracked.txt")).expect("restored file"),
+        "tracked\n"
     );
 
-    // The allowed read-only commands still work in the same layout.
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Pointer Tester"], &work),
+        "config user.name in pointer-layout worktree",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "pointer@example.com"], &work),
+        "config user.email in pointer-layout worktree",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "--allow-empty", "-m", "x"], &work),
+        "commit in pointer-layout worktree",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "newbranch"], &work),
+        "branch creation in pointer-layout worktree",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "newbranch"], &work),
+        "checkout in pointer-layout worktree",
+    );
     assert_cli_success(
         &run_libra_command(&["status"], &work),
         "status stays allowed",
@@ -4746,8 +4771,13 @@ fn test_clone_ref_storage_format() {
     let src = create_committed_repo_via_cli();
     let source_url = format!("file://{}", src.path().display());
     let root = tempdir().unwrap();
+    let default_backend = if cfg!(feature = "storage-redb") {
+        "redb\n"
+    } else {
+        "sqlite\n"
+    };
 
-    // AC1/AC3: an explicit `sqlite` is accepted and reported.
+    // Explicit `sqlite` and `redb` are accepted and default init/mirror report the active backend.
     let d = root.path().join("d");
     assert_cli_success(
         &run_libra_command(
@@ -4759,16 +4789,17 @@ fn test_clone_ref_storage_format() {
             ],
             root.path(),
         ),
-        "AC1: clone --ref-storage-format=sqlite",
+        "clone --ref-storage-format=sqlite",
     );
     let out = run_libra_command(&["rev-parse", "--show-ref-storage-format"], &d);
+    assert_cli_success(&out, "rev-parse --show-ref-storage-format on sqlite clone");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "sqlite\n",
-        "AC3: the clone reports its ref backend"
+        default_backend,
+        "default backend ref format"
     );
 
-    // AC2: the mirror clone accepts it too.
+    // Mirror clone accepts `--ref-storage-format`.
     let m = root.path().join("m");
     assert_cli_success(
         &run_libra_command(
@@ -4781,46 +4812,90 @@ fn test_clone_ref_storage_format() {
             ],
             root.path(),
         ),
-        "AC2: mirror clone",
+        "mirror clone",
     );
 
-    // AC4: the answer reflects the backend, not any clone-written config.
     let i = root.path().join("i");
     std::fs::create_dir_all(&i).expect("mkdir i");
     assert_cli_success(&run_libra_command(&["init"], &i), "init");
     for repo in [&m, &i] {
         let out = run_libra_command(&["rev-parse", "--show-ref-storage-format"], repo);
+        assert_cli_success(&out, "rev-parse default ref storage format");
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
-            "sqlite\n",
-            "AC4: {:?}",
+            default_backend,
+            "default backend format for {:?}",
             repo
         );
     }
 
-    // AC5/AC6/AC7: unimplemented and unknown formats fail closed.
-    for (index, (format, code)) in [
-        ("files", "LBR-UNSUPPORTED-001"),
-        ("reftable", "LBR-UNSUPPORTED-001"),
-        ("bogus", "LBR-CLI-002"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let dest = root.path().join(format!("e{index}"));
-        let out = run_libra_command(
+    // CFP-13 AC1 (TC-0638): `--ref-storage-format=files` is accepted and reported by rev-parse.
+    let files_dest = root.path().join("files-clone");
+    assert_cli_success(
+        &run_libra_command(
             &[
                 "clone",
-                &format!("--ref-storage-format={format}"),
+                "--ref-storage-format=files",
                 &source_url,
-                dest.to_str().expect("dest"),
+                files_dest.to_str().expect("files dest"),
             ],
             root.path(),
-        );
-        assert!(!out.status.success(), "{format} must be refused");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains(code), "{format}: expected {code}: {stderr}");
-    }
+        ),
+        "clone --ref-storage-format=files",
+    );
+    let out = run_libra_command(&["rev-parse", "--show-ref-storage-format"], &files_dest);
+    assert_cli_success(&out, "rev-parse on files clone");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "files\n");
+
+    // CFP-13 AC1: `--ref-storage-format=reftable` is accepted during clone and persisted.
+    let reftable_dest = root.path().join("reftable-clone");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--ref-storage-format=reftable",
+                &source_url,
+                reftable_dest.to_str().expect("reftable dest"),
+            ],
+            root.path(),
+        ),
+        "clone --ref-storage-format=reftable",
+    );
+    let stored_reftable = run_libra_command(
+        &["config", "--get", "extensions.refstorage"],
+        &reftable_dest,
+    );
+    assert_cli_success(&stored_reftable, "config get extensions.refstorage");
+    assert_eq!(
+        String::from_utf8_lossy(&stored_reftable.stdout).trim(),
+        "reftable"
+    );
+
+    // CFP-13 AC2 (TC-0639): unknown format fails closed with Git diagnostic and leaves no dest dir.
+    let bogus_dest = root.path().join("bogus-clone");
+    let out = run_libra_command(
+        &[
+            "clone",
+            "--ref-storage-format=garbage",
+            &source_url,
+            bogus_dest.to_str().expect("bogus dest"),
+        ],
+        root.path(),
+    );
+    assert!(!out.status.success(), "garbage must be refused");
+    assert!(
+        !bogus_dest.exists(),
+        "failed clone --ref-storage-format=garbage must not leave destination directory"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("fatal: unknown ref storage format 'garbage'"),
+        "expected Git diagnostic, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("LBR-CLI-002"),
+        "expected LBR-CLI-002, got: {stderr}"
+    );
 }
 
 #[test]
@@ -9935,321 +10010,43 @@ fn cln07_empty_want_skips_transport() {
 }
 
 // ---------------------------------------------------------------------------
-// CLN-08: explicit rejection of --recurse-submodules / --recursive (83 gates)
+// GAW-04 (#552): `--recurse-submodules` / `--recursive` now supported
+// (superseding CLN-08 D1/D4 refusal gates).
 // ---------------------------------------------------------------------------
 
-const CLN08_MSG: &str =
-    "--recurse-submodules is not supported: Libra does not implement submodules";
-const CLN08_HINT: &str = "submodules are an intentional product boundary (see docs/development/commands/_compatibility.md D1 and D4); clone without --recurse-submodules";
-
-macro_rules! cln08_x_refusal_gates {
-    (
-        msg_fn = $msg_fn:ident,
-        code_fn = $code_fn:ident,
-        exit_fn = $exit_fn:ident,
-        stdout_fn = $stdout_fn:ident,
-        fs_fn = $fs_fn:ident,
-        json_fn = $json_fn:ident,
-        machine_fn = $machine_fn:ident,
-        hint_fn = $hint_fn:ident;
-        sentinel = $sentinel:expr,
-        argv = [$($arg:expr),+ $(,)?]
-    ) => {
-        #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let fx = cln02_fx_t();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
-            }
-            let out = super::run_libra_command(&[$($arg),+], &fx.work);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr
-                .lines()
-                .find(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
-                .unwrap_or("");
-            assert_eq!(first, format!("error: {CLN08_MSG}"), "stderr={stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let fx = cln02_fx_t();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
-            }
-            let out = super::run_libra_command(&[$($arg),+], &fx.work);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            let idx = lines
-                .iter()
-                .position(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
-                .expect("fatal/error line");
-            assert_eq!(
-                lines.get(idx + 1).copied().unwrap_or(""),
-                "Error-Code: LBR-UNSUPPORTED-001",
-                "stderr={stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let fx = cln02_fx_t();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
-            }
-            let out = super::run_libra_command(&[$($arg),+], &fx.work);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "stderr={}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let fx = cln02_fx_t();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
-            }
-            let out = super::run_libra_command(&[$($arg),+], &fx.work);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $fs_fn() {
-            let fx = cln02_fx_t();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
-            }
-            let before = cln05_snapshot_tree(&fx.work);
-            let _out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
-                .args(&[$($arg),+])
-                .current_dir(&fx.work)
-                .env("HOME", &fx.home)
-                .env("XDG_CONFIG_HOME", fx.home.join(".config"))
-                .env("LIBRA_CONFIG_GLOBAL_DB", fx.home.join("global.db"))
-                .env("LIBRA_CONFIG_SYSTEM_DB", fx.home.join("system.db"))
-                .output()
-                .expect("run isolated libra");
-            let after = cln05_snapshot_tree(&fx.work);
-            assert_eq!(after, before);
-            if $sentinel {
-                assert_eq!(
-                    std::fs::read_to_string(fx.work.join("d/keep")).unwrap(),
-                    "sentinel"
-                );
-            } else {
-                assert!(!fx.work.join("d").exists());
-            }
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let fx = cln02_fx_t();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
-            }
-            let out = super::run_libra_command(&["--json", $($arg),+], &fx.work);
-            let actual = cln05_parse_last_json_error(&out.stderr);
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-UNSUPPORTED-001",
-                "category": "internal",
-                "exit_code": 128,
-                "severity": "error",
-                "message": CLN08_MSG,
-                "hints": [CLN08_HINT],
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_fn() {
-            let fx = cln02_fx_t();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
-            }
-            let out = super::run_libra_command(&["--machine", $($arg),+], &fx.work);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let last_line = stderr.lines().last().unwrap_or("");
-            let actual: serde_json::Value =
-                serde_json::from_str(last_line).expect("valid machine JSON line");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-UNSUPPORTED-001",
-                "category": "internal",
-                "exit_code": 128,
-                "severity": "error",
-                "message": CLN08_MSG,
-                "hints": [CLN08_HINT],
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $hint_fn() {
-            let fx = cln02_fx_t();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
-            }
-            let out = super::run_libra_command(&[$($arg),+], &fx.work);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let expected = format!("Hint: {CLN08_HINT}");
-            let count = stderr.lines().filter(|l| *l == expected).count();
-            assert_eq!(count, 1, "expected exactly one hint line in stderr:\n{stderr}");
-        }
-    };
+#[test]
+fn cln08_recurse_submodules_flags_accepted() {
+    for (label, argv) in [
+        ("recurse", vec!["clone", "--recurse-submodules", "src", "d"]),
+        (
+            "recurse_pathspec",
+            vec!["clone", "--recurse-submodules=sub", "src", "d"],
+        ),
+        ("recursive", vec!["clone", "--recursive", "src", "d"]),
+        (
+            "recursive_pathspec",
+            vec!["clone", "--recursive=sub", "src", "d"],
+        ),
+        (
+            "last_positive_wins",
+            vec![
+                "clone",
+                "--no-recurse-submodules",
+                "--recurse-submodules",
+                "src",
+                "d",
+            ],
+        ),
+    ] {
+        let fx = cln02_fx_t();
+        let out = super::run_libra_command(&argv, &fx.work);
+        super::assert_cli_success(&out, label);
+        assert!(
+            fx.work.join("d").join(".libra").exists(),
+            "{label}: destination repo must be cloned"
+        );
+    }
 }
-
-cln08_x_refusal_gates!(
-    msg_fn = cln08_recurse__msg,
-    code_fn = cln08_recurse__code,
-    exit_fn = cln08_recurse__exit,
-    stdout_fn = cln08_recurse__stdout,
-    fs_fn = cln08_recurse__fs,
-    json_fn = cln08_recurse__json,
-    machine_fn = cln08_recurse__machine,
-    hint_fn = cln08_recurse__hint;
-    sentinel = false,
-    argv = ["clone", "--recurse-submodules", "src", "d"]
-);
-
-cln08_x_refusal_gates!(
-    msg_fn = cln08_recurse_sentinel__msg,
-    code_fn = cln08_recurse_sentinel__code,
-    exit_fn = cln08_recurse_sentinel__exit,
-    stdout_fn = cln08_recurse_sentinel__stdout,
-    fs_fn = cln08_recurse_sentinel__fs,
-    json_fn = cln08_recurse_sentinel__json,
-    machine_fn = cln08_recurse_sentinel__machine,
-    hint_fn = cln08_recurse_sentinel__hint;
-    sentinel = true,
-    argv = ["clone", "--recurse-submodules", "src", "d"]
-);
-
-cln08_x_refusal_gates!(
-    msg_fn = cln08_recurse_pathspec__msg,
-    code_fn = cln08_recurse_pathspec__code,
-    exit_fn = cln08_recurse_pathspec__exit,
-    stdout_fn = cln08_recurse_pathspec__stdout,
-    fs_fn = cln08_recurse_pathspec__fs,
-    json_fn = cln08_recurse_pathspec__json,
-    machine_fn = cln08_recurse_pathspec__machine,
-    hint_fn = cln08_recurse_pathspec__hint;
-    sentinel = false,
-    argv = ["clone", "--recurse-submodules=sub", "src", "d"]
-);
-
-cln08_x_refusal_gates!(
-    msg_fn = cln08_recurse_pathspec_sentinel__msg,
-    code_fn = cln08_recurse_pathspec_sentinel__code,
-    exit_fn = cln08_recurse_pathspec_sentinel__exit,
-    stdout_fn = cln08_recurse_pathspec_sentinel__stdout,
-    fs_fn = cln08_recurse_pathspec_sentinel__fs,
-    json_fn = cln08_recurse_pathspec_sentinel__json,
-    machine_fn = cln08_recurse_pathspec_sentinel__machine,
-    hint_fn = cln08_recurse_pathspec_sentinel__hint;
-    sentinel = true,
-    argv = ["clone", "--recurse-submodules=sub", "src", "d"]
-);
-
-cln08_x_refusal_gates!(
-    msg_fn = cln08_recursive__msg,
-    code_fn = cln08_recursive__code,
-    exit_fn = cln08_recursive__exit,
-    stdout_fn = cln08_recursive__stdout,
-    fs_fn = cln08_recursive__fs,
-    json_fn = cln08_recursive__json,
-    machine_fn = cln08_recursive__machine,
-    hint_fn = cln08_recursive__hint;
-    sentinel = false,
-    argv = ["clone", "--recursive", "src", "d"]
-);
-
-cln08_x_refusal_gates!(
-    msg_fn = cln08_recursive_sentinel__msg,
-    code_fn = cln08_recursive_sentinel__code,
-    exit_fn = cln08_recursive_sentinel__exit,
-    stdout_fn = cln08_recursive_sentinel__stdout,
-    fs_fn = cln08_recursive_sentinel__fs,
-    json_fn = cln08_recursive_sentinel__json,
-    machine_fn = cln08_recursive_sentinel__machine,
-    hint_fn = cln08_recursive_sentinel__hint;
-    sentinel = true,
-    argv = ["clone", "--recursive", "src", "d"]
-);
-
-cln08_x_refusal_gates!(
-    msg_fn = cln08_recursive_pathspec__msg,
-    code_fn = cln08_recursive_pathspec__code,
-    exit_fn = cln08_recursive_pathspec__exit,
-    stdout_fn = cln08_recursive_pathspec__stdout,
-    fs_fn = cln08_recursive_pathspec__fs,
-    json_fn = cln08_recursive_pathspec__json,
-    machine_fn = cln08_recursive_pathspec__machine,
-    hint_fn = cln08_recursive_pathspec__hint;
-    sentinel = false,
-    argv = ["clone", "--recursive=sub", "src", "d"]
-);
-
-cln08_x_refusal_gates!(
-    msg_fn = cln08_recursive_pathspec_sentinel__msg,
-    code_fn = cln08_recursive_pathspec_sentinel__code,
-    exit_fn = cln08_recursive_pathspec_sentinel__exit,
-    stdout_fn = cln08_recursive_pathspec_sentinel__stdout,
-    fs_fn = cln08_recursive_pathspec_sentinel__fs,
-    json_fn = cln08_recursive_pathspec_sentinel__json,
-    machine_fn = cln08_recursive_pathspec_sentinel__machine,
-    hint_fn = cln08_recursive_pathspec_sentinel__hint;
-    sentinel = true,
-    argv = ["clone", "--recursive=sub", "src", "d"]
-);
-
-cln08_x_refusal_gates!(
-    msg_fn = cln08_last_positive_wins__msg,
-    code_fn = cln08_last_positive_wins__code,
-    exit_fn = cln08_last_positive_wins__exit,
-    stdout_fn = cln08_last_positive_wins__stdout,
-    fs_fn = cln08_last_positive_wins__fs,
-    json_fn = cln08_last_positive_wins__json,
-    machine_fn = cln08_last_positive_wins__machine,
-    hint_fn = cln08_last_positive_wins__hint;
-    sentinel = false,
-    argv = ["clone", "--no-recurse-submodules", "--recurse-submodules", "src", "d"]
-);
-
-cln08_x_refusal_gates!(
-    msg_fn = cln08_last_positive_wins_sentinel__msg,
-    code_fn = cln08_last_positive_wins_sentinel__code,
-    exit_fn = cln08_last_positive_wins_sentinel__exit,
-    stdout_fn = cln08_last_positive_wins_sentinel__stdout,
-    fs_fn = cln08_last_positive_wins_sentinel__fs,
-    json_fn = cln08_last_positive_wins_sentinel__json,
-    machine_fn = cln08_last_positive_wins_sentinel__machine,
-    hint_fn = cln08_last_positive_wins_sentinel__hint;
-    sentinel = true,
-    argv = ["clone", "--no-recurse-submodules", "--recurse-submodules", "src", "d"]
-);
 
 #[test]
 fn cln08_no_recurse_accepted() {
@@ -12255,4 +12052,222 @@ fn cfp10_and_cfp11_http_network_filter_negotiation_and_error_propagation() {
         stderr.contains("unable to access sparse blob in 'main:no-such-name'"),
         "remote ERR diagnostic must surface cleanly, got:\n{stderr}"
     );
+}
+
+#[test]
+fn cfp07_clone_reference_gitfile_pointer_resolves_objects() {
+    use crate::command::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+
+    let src = create_committed_repo_via_cli();
+    let root = tempdir().expect("tempdir");
+
+    // Create M with `.libra` pointing to separate storage L (TC-0668 / t5604#25).
+    let l_dir = root.path().join("L");
+    let m_dir = root.path().join("M");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--separate-git-dir",
+                l_dir.to_str().unwrap(),
+                src.path().to_str().unwrap(),
+                m_dir.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "clone M with separate-git-dir L",
+    );
+    assert!(
+        m_dir.join(".libra").is_file(),
+        "M/.libra must be a pointer file"
+    );
+
+    let n_dir = root.path().join("N");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                &format!("--reference={}", m_dir.display()),
+                src.path().to_str().unwrap(),
+                n_dir.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "clone --reference=M A N",
+    );
+    let alternates =
+        std::fs::read_to_string(n_dir.join(".libra/objects/info/alternates")).expect("alternates");
+    let expected = std::fs::canonicalize(l_dir.join("objects")).expect("canonical L/objects");
+    assert_eq!(
+        alternates.trim(),
+        expected.to_string_lossy(),
+        "TC-0668: alternates must record canonical L/objects"
+    );
+
+    // Direct pointer path `--reference=M/.libra` also resolves to L/objects.
+    let o_dir = root.path().join("O");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                &format!("--reference={}", m_dir.join(".libra").display()),
+                src.path().to_str().unwrap(),
+                o_dir.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "clone --reference=M/.libra A O",
+    );
+    let alternates_o = std::fs::read_to_string(o_dir.join(".libra/objects/info/alternates"))
+        .expect("alternates O");
+    assert_eq!(alternates_o.trim(), expected.to_string_lossy());
+}
+
+#[test]
+fn gic13_clone_template_empty_bare_missing_and_existing() {
+    use crate::command::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+
+    let src = create_committed_repo_via_cli();
+    let root = tempdir().expect("tempdir");
+
+    // 1. Empty `--template=` with `--bare` (TC-3565 / t0003-attributes.sh#32-#33):
+    // skips built-in template hooks/exclude.
+    let bare_dest = root.path().join("bare.git");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--template=",
+                "--bare",
+                src.path().to_str().unwrap(),
+                bare_dest.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "clone --template= --bare",
+    );
+    assert!(
+        !bare_dest.join("info/exclude").exists(),
+        "empty --template= must skip default info/exclude"
+    );
+    assert!(
+        !bare_dest.join("hooks/pre-commit.sample").exists(),
+        "empty --template= must skip default hook samples"
+    );
+
+    // 2. Nonexistent template warns and still completes the clone.
+    let missing_dest = root.path().join("missing-tpl-clone");
+    let missing_out = run_libra_command(
+        &[
+            "clone",
+            "--template=/nonexistent/libra-template-dir-gic13",
+            src.path().to_str().unwrap(),
+            missing_dest.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert_cli_success(&missing_out, "clone --template=/nonexistent");
+    let stderr = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        stderr.contains("warning: templates not found in"),
+        "expected missing-template warning, got: {stderr}"
+    );
+    assert!(missing_dest.join(".libra").is_dir());
+
+    // 3. Relative existing template copies custom template files into `.libra/`.
+    let tpl_dir = root.path().join("my-template");
+    std::fs::create_dir_all(tpl_dir.join("hooks")).unwrap();
+    std::fs::write(tpl_dir.join("hooks/custom-hook"), "#!/bin/sh\necho ok\n").unwrap();
+    let tpl_dest = root.path().join("tpl-clone");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--template=my-template",
+                src.path().to_str().unwrap(),
+                tpl_dest.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "clone --template=my-template (relative)",
+    );
+    assert!(
+        tpl_dest.join(".libra/hooks/custom-hook").is_file(),
+        "custom template file must be copied into cloned .libra/hooks/"
+    );
+}
+
+#[test]
+fn test_clone_separate_git_dir_rejects_nested_target() {
+    use crate::command::{create_committed_repo_via_cli, run_libra_command};
+
+    let src = create_committed_repo_via_cli();
+    let root = tempdir().expect("tempdir");
+    let work = root.path().join("work");
+    let nested = work.join(".libra").join("nested");
+
+    let out = run_libra_command(
+        &[
+            "clone",
+            "--separate-git-dir",
+            nested.to_str().unwrap(),
+            &format!("file://{}", src.path().display()),
+            work.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert!(
+        !out.status.success(),
+        "clone with nested --separate-git-dir <work>/.libra/nested must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("nested inside") || stderr.contains("separate-git-dir"),
+        "expected nested separate-git-dir diagnostic, got: {stderr}"
+    );
+    assert!(
+        !nested.exists(),
+        "nested target must not be created on rejected clone"
+    );
+
+    // Also verify rejecting `--separate-git-dir <work>` (destination containing `.libra`).
+    let out_parent = run_libra_command(
+        &[
+            "clone",
+            "--separate-git-dir",
+            work.to_str().unwrap(),
+            &format!("file://{}", src.path().display()),
+            work.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert!(
+        !out_parent.status.success(),
+        "clone with --separate-git-dir equal to worktree must fail"
+    );
+
+    // Also verify rejecting a symlink-aliased nested target.
+    #[cfg(unix)]
+    {
+        let work2 = root.path().join("work2");
+        std::fs::create_dir_all(&work2).unwrap();
+        let alias = root.path().join("work2-alias");
+        std::os::unix::fs::symlink(&work2, &alias).unwrap();
+        let alias_nested = alias.join(".libra").join("nested");
+        let out_alias = run_libra_command(
+            &[
+                "clone",
+                "--separate-git-dir",
+                alias_nested.to_str().unwrap(),
+                &format!("file://{}", src.path().display()),
+                work2.to_str().unwrap(),
+            ],
+            root.path(),
+        );
+        assert!(
+            !out_alias.status.success(),
+            "clone with symlink-nested --separate-git-dir must fail"
+        );
+        assert!(!work2.join(".libra/nested").exists());
+    }
 }

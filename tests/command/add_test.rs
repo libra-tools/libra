@@ -5700,12 +5700,28 @@ fn add_replays_object_index_markers_in_batches() {
     for index in 0..200 {
         std::fs::write(p.join(format!("f{index}.txt")), format!("{index}\n")).unwrap();
     }
-    assert_cli_success(&run_libra_command(&["add", "."], p), "add 200 files");
+    let stats_dir = tempfile::tempdir().unwrap();
+    let stats_path = stats_dir.path().join("stats");
+    let out = run_libra_command_with_env(
+        &["add", "."],
+        p,
+        &[(
+            "LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH",
+            stats_path.to_str().unwrap(),
+        )],
+    );
+    assert_cli_success(&out, "add 200 files");
     let markers = p.join(".libra/object-index-repair");
     let remaining = std::fs::read_dir(&markers)
         .map(|entries| entries.count())
         .unwrap_or(0);
     assert_eq!(remaining, 0, "batch markers must be replayed");
+    let stats = std::fs::read_to_string(&stats_path)
+        .expect("debug binary should emit object-index replay stats");
+    assert_eq!(
+        stats, "enqueued=0 replay_tx=2",
+        "200 distinct blobs must replay in 2 batches with zero per-object enqueues"
+    );
 }
 
 fn setup_psf_error_repo() -> tempfile::TempDir {

@@ -411,3 +411,9 @@ See the user-facing `clone` page for the local-path Git `objectformat=sha256` re
 - `CFP-15`：支持 `clone -c remote.<name>.fetch=<refspec>` 生效并持久化。
 - `CFP-16`：分离 HEAD 源 `clone --single-branch` 不再生成 `_detached/*` 引用；空 `remote.<name>.fetch` 仅拉取 `HEAD`。
 - 2026-12-06（Wave AE `CFP-10` / `#746`、`CFP-11` / `#748`）：支持通用重复 `--filter` 组合、`GIT_TRACE` `pack-objects --filter=combine` 日志行、网络传输 `--filter` 协商，以及 `sparse:oid=` 精确错误文案（`'main:no-such-name'`）与 Git/Libra/网络远端稀疏过滤器校验。
+## Wave AF（2026-12-07，`GIC-13` / `CFP-07` / `CFP-13` / `GAW-04`）
+
+- `GIC-13`（`#942`）：`CloneArgs.template` 透传至目标 `init`（`TC-3565`）。
+- `CFP-07`（`#740`）：移除 `pointer_layout_permits`，持久化 `core.worktree`，并支持 `--reference` 与 `LocalClient::from_path` 的 gitfile 解析。
+- `CFP-13`（`#750`）：支持 `--ref-storage-format=files|reftable|sqlite|redb`。
+- `GAW-04`（`#552`）：交付 `--recurse-submodules`、`--shallow-submodules`、`--remote-submodules`、`--also-filter-submodules` 与 `-j` 递归子模块初始化更新。

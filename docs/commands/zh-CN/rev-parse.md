@@ -183,3 +183,6 @@ rev-parse resolves MERGE_AUTOSTASH while held.
 ## Wave AE 补充说明（`PLM-04`）
 
 - 支持可重复 `--short[=<n>]`（后出现优先）并遵守 `core.abbrev`、`--abbrev-ref` 原始 OID 处理以及 `--sq` shell 引号输出。
+## Wave AF 补充说明（`CFP-13`）
+
+- **`--show-ref-storage-format`（`CFP-13` / `#750`）**：优先回报仓库配置的 `extensions.refstorage` 格式（`files` / `reftable`），未配置时回报当前存储后端（`sqlite` / `redb`）。

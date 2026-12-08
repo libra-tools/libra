@@ -1232,3 +1232,7 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
 - Supports `--dry-run -p` and interactive preview modes (`TC-0917`; `CSN-08`).
 - Rejects empty-body `amend!` fixup commits unless `--allow-empty-message` is explicitly passed (`TC-0966`, `TC-0967`; `CSN-11`).
 - Runs the `prepare-commit-msg` hook properly with `-t`/`--template` and preserves unchanged-editor checks under default cleanup (`TC-1001`; `CSN-12`).
+## Wave AF Notes (`CSN-09`, `CSN-13`)
+
+- **`commit-msg` hook (`CSN-09` / `#778`)**: executes repository `commit-msg` hooks (`core.hooksPath` -> `.libra/hooks` -> `.git/hooks`), preserves message rewrites, respects `--no-verify`, gracefully skips unreadable global config, and fails closed on corrupt local config across SQLite and Redb.
+- **Scissors cleanup parity (`CSN-13` / `#982`)**: supports column-0 scissors markers, explicit `-F <file> --cleanup=scissors` without `-e`, and 4-line `MERGE_MSG` / `SQUASH_MSG` scissors cut-line blocks honoring `core.commentChar`.

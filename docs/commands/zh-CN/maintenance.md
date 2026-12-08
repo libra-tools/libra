@@ -126,3 +126,6 @@ libra --json maintenance status
 
 - [`libra gc`](./gc.md)
 - [`libra fsck`](./fsck.md)
+## Wave AF 补充说明（`CSR2-03`）
+
+- `pack-refs` 维护任务与新增顶层命令 [`libra pack-refs`](./pack-refs.md) 共享松散引用打包与 `MaintenanceLock::shared` 锁语义。

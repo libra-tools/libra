@@ -61,6 +61,11 @@ const UNCONDITIONAL_BITMAP_COMMITS: usize = 128;
 /// (16M words = 128 MiB = 1B+ packed objects), preventing memory-exhaustion attacks
 /// from crafted `.bitmap` headers.
 const MAX_EWAH_DECODED_WORDS: usize = 16 * 1024 * 1024;
+/// Maximum cumulative decoded bytes permitted across all EWAH bitmaps (the 4 type
+/// bitmaps plus all commit reachability bitmaps) in a single `.bitmap` file
+/// (128 MiB), preventing small compressed `.bitmap` files from expanding into
+/// gigabytes of decoded bitsets.
+const MAX_TOTAL_BITMAP_DECODED_BYTES: usize = 128 * 1024 * 1024;
 /// Minimum encoded size of a commit bitmap entry: 6-byte entry header
 /// (`commit_idx_pos: u32`, `xor_offset: u8`, `flags: u8`) plus minimal 12-byte
 /// EWAH envelope (`bit_size: u32`, `word_len: u32`, `rlw_pos: u32`).
@@ -221,6 +226,22 @@ impl EwahBitmap {
 
     /// Decode an EWAH v2 bitmap from `bytes`, returning `(bitmap, bytes_consumed)`.
     pub fn decode(bytes: &[u8]) -> io::Result<(Self, usize)> {
+        let mut decoded_bytes_used = 0usize;
+        Self::decode_with_budget(
+            bytes,
+            &mut decoded_bytes_used,
+            MAX_TOTAL_BITMAP_DECODED_BYTES,
+        )
+    }
+
+    /// Decode an EWAH v2 bitmap from `bytes` while enforcing a cumulative decoded-byte
+    /// budget shared across multiple bitmaps, checking the budget before reserving any
+    /// decoded storage.
+    fn decode_with_budget(
+        bytes: &[u8],
+        decoded_bytes_used: &mut usize,
+        max_total_decoded_bytes: usize,
+    ) -> io::Result<(Self, usize)> {
         if bytes.len() < 12 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -234,6 +255,31 @@ impl EwahBitmap {
                 io::ErrorKind::InvalidData,
                 format!(
                     "EWAH bitmap decoded word count {valid_words} exceeds maximum ({MAX_EWAH_DECODED_WORDS})"
+                ),
+            ));
+        }
+        let decoded_bytes = valid_words
+            .checked_mul(std::mem::size_of::<u64>())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "EWAH bitmap decoded byte size overflow",
+                )
+            })?;
+        let next_total_decoded_bytes =
+            decoded_bytes_used
+                .checked_add(decoded_bytes)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "pack bitmap aggregate decoded byte count overflow",
+                    )
+                })?;
+        if next_total_decoded_bytes > max_total_decoded_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "pack bitmap aggregate decoded size ({next_total_decoded_bytes} bytes) exceeds maximum limit ({max_total_decoded_bytes} bytes)"
                 ),
             ));
         }
@@ -273,6 +319,12 @@ impl EwahBitmap {
         }
 
         let mut raw_words: Vec<u64> = Vec::new();
+        raw_words.try_reserve_exact(valid_words).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("failed to allocate {valid_words} decoded EWAH words: {err}"),
+            )
+        })?;
         let mut cursor = 0usize;
         while cursor < compressed.len() {
             let rlw = compressed[cursor];
@@ -296,12 +348,6 @@ impl EwahBitmap {
                 ));
             }
             if running_len > 0 {
-                raw_words.try_reserve(running_len).map_err(|err| {
-                    io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        format!("failed to allocate {running_len} EWAH run words: {err}"),
-                    )
-                })?;
                 let fill_word = if running_bit { u64::MAX } else { 0u64 };
                 raw_words.resize(next_after_run, fill_word);
             }
@@ -333,12 +379,6 @@ impl EwahBitmap {
                 ));
             }
             if literal_words > 0 {
-                raw_words.try_reserve(literal_words).map_err(|err| {
-                    io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        format!("failed to allocate {literal_words} EWAH literal words: {err}"),
-                    )
-                })?;
                 raw_words.extend_from_slice(&compressed[cursor..lit_end]);
             }
             cursor = lit_end;
@@ -353,6 +393,7 @@ impl EwahBitmap {
             *last &= (1u64 << rem) - 1;
         }
 
+        *decoded_bytes_used = next_total_decoded_bytes;
         Ok((
             Self {
                 words: raw_words,
@@ -425,6 +466,14 @@ pub struct ParsedPackBitmap {
 
 /// Parse and verify a Git pack bitmap v1 byte buffer (including trailing hash).
 pub fn parse_pack_bitmap(bytes: &[u8], hash_kind: HashKind) -> io::Result<ParsedPackBitmap> {
+    parse_pack_bitmap_with_budget(bytes, hash_kind, MAX_TOTAL_BITMAP_DECODED_BYTES)
+}
+
+fn parse_pack_bitmap_with_budget(
+    bytes: &[u8],
+    hash_kind: HashKind,
+    max_total_decoded_bytes: usize,
+) -> io::Result<ParsedPackBitmap> {
     let hash_len = hash_kind.size();
     let header_len = 12 + hash_len;
     if bytes.len() < header_len + hash_len {
@@ -464,13 +513,30 @@ pub fn parse_pack_bitmap(bytes: &[u8], hash_kind: HashKind) -> io::Result<Parsed
     }
 
     let mut pos = header_len;
-    let (commits_type, consumed) = EwahBitmap::decode(&bytes[pos..payload_end])?;
+    let mut decoded_bytes_used = 0usize;
+    let (commits_type, consumed) = EwahBitmap::decode_with_budget(
+        &bytes[pos..payload_end],
+        &mut decoded_bytes_used,
+        max_total_decoded_bytes,
+    )?;
     pos += consumed;
-    let (trees_type, consumed) = EwahBitmap::decode(&bytes[pos..payload_end])?;
+    let (trees_type, consumed) = EwahBitmap::decode_with_budget(
+        &bytes[pos..payload_end],
+        &mut decoded_bytes_used,
+        max_total_decoded_bytes,
+    )?;
     pos += consumed;
-    let (blobs_type, consumed) = EwahBitmap::decode(&bytes[pos..payload_end])?;
+    let (blobs_type, consumed) = EwahBitmap::decode_with_budget(
+        &bytes[pos..payload_end],
+        &mut decoded_bytes_used,
+        max_total_decoded_bytes,
+    )?;
     pos += consumed;
-    let (tags_type, consumed) = EwahBitmap::decode(&bytes[pos..payload_end])?;
+    let (tags_type, consumed) = EwahBitmap::decode_with_budget(
+        &bytes[pos..payload_end],
+        &mut decoded_bytes_used,
+        max_total_decoded_bytes,
+    )?;
     pos += consumed;
 
     let max_entries = payload_end.saturating_sub(pos) / MIN_COMMIT_BITMAP_ENTRY_BYTES;
@@ -503,7 +569,11 @@ pub fn parse_pack_bitmap(bytes: &[u8], hash_kind: HashKind) -> io::Result<Parsed
         let xor_offset = bytes[pos + 4];
         let entry_flags = bytes[pos + 5];
         pos += 6;
-        let (bitmap, consumed) = EwahBitmap::decode(&bytes[pos..payload_end])?;
+        let (bitmap, consumed) = EwahBitmap::decode_with_budget(
+            &bytes[pos..payload_end],
+            &mut decoded_bytes_used,
+            max_total_decoded_bytes,
+        )?;
         pos += consumed;
         commit_bitmaps.push(ParsedCommitBitmap {
             commit_idx_pos,
@@ -1128,5 +1198,85 @@ mod tests {
                 .expect_err("inflated entry_count must fail closed");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    fn encode_clean_ones_ewah(word_count: u32) -> Vec<u8> {
+        let bit_size = word_count.saturating_mul(64);
+        let mut out = Vec::with_capacity(20);
+        out.extend_from_slice(&bit_size.to_be_bytes());
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&pack_rlw(true, u64::from(word_count), 0).to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out
+    }
+
+    fn build_signed_bitmap(type_bitmaps: [&[u8]; 4], commit_entries: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&BITMAP_MAGIC);
+        bytes.extend_from_slice(&BITMAP_VERSION.to_be_bytes());
+        bytes.extend_from_slice(&BITMAP_OPT_FULL_DAG.to_be_bytes());
+        bytes.extend_from_slice(&(commit_entries.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&[0x33u8; 20]); // pack checksum
+        for tb in type_bitmaps {
+            bytes.extend_from_slice(tb);
+        }
+        for &(commit_idx_pos, bm_bytes) in commit_entries {
+            bytes.extend_from_slice(&commit_idx_pos.to_be_bytes());
+            bytes.push(0); // xor_offset
+            bytes.push(0); // flags
+            bytes.extend_from_slice(bm_bytes);
+        }
+        let mut hasher = HashAlgorithm::new_for_kind(HashKind::Sha1);
+        hasher.update(&bytes);
+        bytes.extend_from_slice(hasher.finalize_object_hash().as_ref());
+        bytes
+    }
+
+    #[test]
+    fn parse_pack_bitmap_rejects_excessive_aggregate_decoded_bytes() {
+        // 1. Small valid-format `.bitmap` (<10 KiB on disk) whose 300 commit
+        //    entries each decode to 65,536 words (512 KiB) -> 150 MiB total,
+        //    exceeding the default 128 MiB MAX_TOTAL_BITMAP_DECODED_BYTES cap.
+        let empty = EwahBitmap::new().encode().expect("encode empty");
+        let per_commit = encode_clean_ones_ewah(65_536);
+        let commit_entries: Vec<(u32, &[u8])> = (0..300u32)
+            .map(|idx| (idx, per_commit.as_slice()))
+            .collect();
+        let bytes = build_signed_bitmap([&empty, &empty, &empty, &empty], &commit_entries);
+        assert!(
+            bytes.len() < 16 * 1024,
+            "crafted bitmap file should be tiny on disk (got {} bytes)",
+            bytes.len()
+        );
+
+        let err = parse_pack_bitmap(&bytes, HashKind::Sha1)
+            .expect_err("aggregate decoded expansion must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("aggregate decoded size")
+                && err.to_string().contains("exceeds maximum limit"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Exact boundary check across both type bitmaps and commit bitmaps:
+        //    4 type bitmaps of 1 word (8 B each = 32 B) + 2 commit bitmaps of
+        //    2 words (16 B each = 32 B) = 64 decoded bytes total.
+        let one_word = encode_clean_ones_ewah(1);
+        let two_words = encode_clean_ones_ewah(2);
+        let small = build_signed_bitmap(
+            [&one_word, &one_word, &one_word, &one_word],
+            &[(0, &two_words), (1, &two_words)],
+        );
+        let ok = parse_pack_bitmap_with_budget(&small, HashKind::Sha1, 64)
+            .expect("bitmap matching exact aggregate decoded budget must succeed");
+        assert_eq!(ok.commit_bitmaps.len(), 2);
+
+        let err_commit = parse_pack_bitmap_with_budget(&small, HashKind::Sha1, 63)
+            .expect_err("commit entry exceeding aggregate budget must fail closed");
+        assert_eq!(err_commit.kind(), io::ErrorKind::InvalidData);
+
+        let err_type = parse_pack_bitmap_with_budget(&small, HashKind::Sha1, 24)
+            .expect_err("type bitmaps exceeding aggregate budget must fail closed");
+        assert_eq!(err_type.kind(), io::ErrorKind::InvalidData);
     }
 }

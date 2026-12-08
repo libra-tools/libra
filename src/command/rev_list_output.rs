@@ -1,16 +1,21 @@
 use std::io::Write;
 
+use git_internal::internal::object::commit::Commit;
 use serde::Serialize;
 
 use super::{
     rev_list_objects::{ObjectWalkBudget, ObjectWalkSource, RevListEvent, object_load_cli_error},
     rev_list_spec::RevListSide,
 };
-use crate::utils::{
-    client_storage::ClientStorage,
-    error::{CliError, CliResult, StableErrorCode},
-    output::OutputConfig,
-    path,
+use crate::{
+    command::log::GraphState,
+    internal::log::formatter::{CommitFormatter, FormatContext, FormatType, LogPreset, Terminator},
+    utils::{
+        client_storage::ClientStorage,
+        error::{CliError, CliResult, StableErrorCode},
+        output::OutputConfig,
+        path,
+    },
 };
 
 /// `--help` examples shown in `libra rev-list --help` output.
@@ -101,6 +106,187 @@ pub(super) struct RevListObject {
     pub(super) path: String,
 }
 
+/// One missing object entry enriched with path and expected object type for
+/// `--missing=print-info` (both LF and `-z` modes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RevListMissingInfo {
+    pub(super) oid: String,
+    pub(super) path: Option<String>,
+    pub(super) object_type: Option<String>,
+}
+
+/// Parsed `--pretty` / `--format` / `--oneline` rendering spec for `rev-list`.
+#[derive(Clone)]
+pub(super) struct RevListPrettySpec {
+    pub(super) format_type: FormatType,
+    pub(super) emit_commit_header: bool,
+    pub(super) abbrev_len: usize,
+}
+
+impl std::fmt::Debug for RevListPrettySpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevListPrettySpec")
+            .field("emit_commit_header", &self.emit_commit_header)
+            .field("abbrev_len", &self.abbrev_len)
+            .finish()
+    }
+}
+
+/// Parse `--pretty`, `--format`, and `--oneline` options for `rev-list`.
+pub(super) fn parse_rev_list_pretty(
+    pretty: Option<&str>,
+    format: Option<&str>,
+    oneline: bool,
+    no_commit_header: bool,
+) -> CliResult<Option<RevListPrettySpec>> {
+    let raw = match (format, pretty, oneline) {
+        (Some(f), _, _) => f,
+        (None, Some(p), _) => p,
+        (None, None, true) => {
+            return Ok(Some(RevListPrettySpec {
+                format_type: FormatType::Oneline,
+                emit_commit_header: false,
+                abbrev_len: 7,
+            }));
+        }
+        (None, None, false) => return Ok(None),
+    };
+
+    let full_oid_len = git_internal::hash::get_hash_kind().hex_len();
+    let (format_type, emit_commit_header, abbrev_len) = match raw {
+        "oneline" => (
+            FormatType::Oneline,
+            false,
+            if oneline { 7 } else { full_oid_len },
+        ),
+        "short" => (FormatType::Preset(LogPreset::Short), false, full_oid_len),
+        "medium" => (FormatType::Full, false, full_oid_len),
+        "full" => (FormatType::Preset(LogPreset::Full), false, full_oid_len),
+        "fuller" => (FormatType::Preset(LogPreset::Fuller), false, full_oid_len),
+        "reference" => (FormatType::Preset(LogPreset::Reference), false, 7),
+        "raw" => (FormatType::Preset(LogPreset::Raw), false, full_oid_len),
+        "" => (FormatType::Silent, !no_commit_header, full_oid_len),
+        other => {
+            if let Some(tmpl) = other.strip_prefix("tformat:") {
+                if tmpl.is_empty() {
+                    (FormatType::Silent, !no_commit_header, full_oid_len)
+                } else {
+                    (
+                        FormatType::Custom {
+                            template: tmpl.to_string(),
+                            terminator: Terminator::Newline,
+                        },
+                        !no_commit_header,
+                        7,
+                    )
+                }
+            } else if let Some(tmpl) = other.strip_prefix("format:") {
+                if tmpl.is_empty() {
+                    (FormatType::Separator, !no_commit_header, full_oid_len)
+                } else {
+                    (
+                        FormatType::Custom {
+                            template: tmpl.to_string(),
+                            terminator: Terminator::None,
+                        },
+                        !no_commit_header,
+                        7,
+                    )
+                }
+            } else if format.is_some() || other.contains('%') {
+                (
+                    FormatType::Custom {
+                        template: other.to_string(),
+                        terminator: Terminator::Newline,
+                    },
+                    !no_commit_header,
+                    7,
+                )
+            } else {
+                return Err(CliError::fatal(format!("invalid --pretty format: {other}"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(129));
+            }
+        }
+    };
+
+    Ok(Some(RevListPrettySpec {
+        format_type,
+        emit_commit_header,
+        abbrev_len,
+    }))
+}
+
+/// C-quote a path for `--missing=print-info` LF output when it contains
+/// whitespace, quotes, backslashes, or control/non-ASCII characters, matching
+/// Git's `quote_c_style` / `t6022`.
+pub(super) fn quote_missing_info_path(path: &str) -> String {
+    let needs_quote = path
+        .bytes()
+        .any(|b| b <= 0x20 || b >= 0x7f || b == b'"' || b == b'\\');
+    if !needs_quote {
+        return path.to_string();
+    }
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('"');
+    for byte in path.bytes() {
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b if !(0x20..0x7f).contains(&b) => out.push_str(&format!("\\{b:03o}")),
+            b => out.push(b as char),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Format one `--missing=print-info` record in LF mode:
+/// `?<oid>[ path=<quoted-or-raw>][ type=<type>]`.
+pub(super) fn format_missing_info_lf(info: &RevListMissingInfo) -> String {
+    let mut line = format!("?{}", info.oid);
+    if let Some(path) = info.path.as_deref()
+        && !path.is_empty()
+    {
+        line.push_str(" path=");
+        line.push_str(&quote_missing_info_path(path));
+    }
+    if let Some(otype) = info.object_type.as_deref()
+        && !otype.is_empty()
+    {
+        line.push_str(" type=");
+        line.push_str(otype);
+    }
+    line
+}
+
+/// Frame one `--missing=print-info` record in `-z` NUL mode:
+/// `<oid>\0missing=yes\0[path=<raw>\0][type=<type>\0]`.
+pub(super) fn format_missing_info_nul(info: &RevListMissingInfo) -> Vec<u8> {
+    let mut out = Vec::with_capacity(info.oid.len() + 32);
+    out.extend_from_slice(info.oid.as_bytes());
+    out.push(0);
+    out.extend_from_slice(b"missing=yes\0");
+    if let Some(path) = info.path.as_deref()
+        && !path.is_empty()
+    {
+        out.extend_from_slice(b"path=");
+        out.extend_from_slice(path.as_bytes());
+        out.push(0);
+    }
+    if let Some(otype) = info.object_type.as_deref()
+        && !otype.is_empty()
+    {
+        out.extend_from_slice(b"type=");
+        out.extend_from_slice(otype.as_bytes());
+        out.push(0);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct RevListOutput {
     pub(super) input: String,
@@ -114,10 +300,32 @@ pub(super) struct RevListOutput {
     /// commits, emitted after the commit (and boundary) lines.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) objects: Vec<RevListObject>,
-    /// `--missing=print`: oids of objects that could not be found, emitted as
-    /// `?<oid>` lines after every ordinary object line (Git's placement).
+    /// `--missing=print` / `--missing=print-info`: oids of objects that could not
+    /// be found, emitted after every ordinary object line (Git's placement).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) missing: Vec<String>,
+    /// Rich missing metadata used when `--missing=print-info` is active.
+    #[serde(skip)]
+    pub(super) missing_info: Vec<RevListMissingInfo>,
+    /// Whether missing objects should be rendered with `print-info` details.
+    #[serde(skip)]
+    pub(super) missing_print_info: bool,
+    /// `--filter-print-omitted`: filtered-out object OIDs emitted as `~<oid>`.
+    #[serde(skip)]
+    pub(super) omitted: Vec<String>,
+    /// `--graph`: draw ASCII commit ancestry graph in human output.
+    #[serde(skip)]
+    pub(super) graph: bool,
+    /// `--pretty` / `--format` / `--oneline`: commit formatting spec.
+    #[serde(skip)]
+    pub(super) pretty_spec: Option<RevListPrettySpec>,
+    /// Loaded commits aligned with `commits` when `--graph` or `--pretty`/`--format`
+    /// is active.
+    #[serde(skip)]
+    pub(super) commit_objects: Vec<Commit>,
+    /// Precomputed disk usage bytes when `--use-bitmap-index` satisfied `--disk-usage`.
+    #[serde(skip)]
+    pub(super) bitmap_disk_usage_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) entries: Option<Vec<RevListEntry>>,
     pub(super) total: usize,
@@ -597,12 +805,237 @@ fn write_rev_list_plain_output<W: Write>(writer: &mut W, result: &RevListOutput)
             }
         }
     }
-    for oid in &result.missing {
-        let line = format!("?{oid}");
+    if !write_missing_and_omitted_lf(writer, result)? {
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn write_missing_and_omitted_lf<W: Write>(
+    writer: &mut W,
+    result: &RevListOutput,
+) -> CliResult<bool> {
+    if result.missing_print_info {
+        for info in &result.missing_info {
+            let line = format_missing_info_lf(info);
+            if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+                return Ok(false);
+            }
+        }
+    } else {
+        for oid in &result.missing {
+            let line = format!("?{oid}");
+            if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+                return Ok(false);
+            }
+        }
+    }
+    for oid in &result.omitted {
+        let line = format!("~{oid}");
+        if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn write_rev_list_formatted_or_graph_output<W: Write>(
+    writer: &mut W,
+    result: &RevListOutput,
+    use_color: bool,
+) -> CliResult<()> {
+    let mut graph_state = if result.graph {
+        Some(GraphState::with_visible(
+            result.commit_objects.iter().map(|c| c.id),
+        ))
+    } else {
+        None
+    };
+    let formatter = result
+        .pretty_spec
+        .as_ref()
+        .map(|spec| CommitFormatter::new(spec.format_type.clone()).with_color_enabled(use_color));
+
+    for (idx, commit) in result.commit_objects.iter().enumerate() {
+        let graph_render = graph_state.as_mut().map(|g| g.render(commit));
+        let graph_padding = graph_state
+            .as_ref()
+            .map(GraphState::padding_line)
+            .unwrap_or_default();
+        let prefix = graph_render
+            .as_ref()
+            .map(|r| r.prefix.as_str())
+            .unwrap_or("");
+
+        if let (Some(spec), Some(fmt)) = (&result.pretty_spec, &formatter) {
+            let extra_hashes = if let Some(entries) = &result.entries
+                && let Some(entry) = entries.get(idx)
+            {
+                let mut extras = Vec::new();
+                if result.parents {
+                    extras.extend(entry.parents.iter().cloned());
+                }
+                if result.children {
+                    extras.extend(entry.children.iter().cloned());
+                }
+                extras.join(" ")
+            } else {
+                String::new()
+            };
+            let ctx = FormatContext {
+                graph_prefix: if spec.emit_commit_header { "" } else { prefix },
+                decoration: "",
+                decoration_wrapped: "",
+                commit_color: None,
+                abbrev_len: spec.abbrev_len,
+                extra_hashes: &extra_hashes,
+                notes: "",
+            };
+            let mut rendered = fmt.format(commit, &ctx);
+            if !use_color {
+                rendered = strip_ansi_sequences(&rendered);
+            }
+            if spec.emit_commit_header {
+                let mut header = format!("{prefix}commit {}", commit.id);
+                if !extra_hashes.is_empty() {
+                    header.push(' ');
+                    header.push_str(&extra_hashes);
+                }
+                if !write_line_bytes(writer, header.as_bytes(), b"\n")? {
+                    return Ok(());
+                }
+                match &spec.format_type {
+                    FormatType::Silent => {}
+                    FormatType::Separator => {
+                        if !write_line_bytes(writer, b"", b"\n")? {
+                            return Ok(());
+                        }
+                    }
+                    FormatType::Custom { terminator, .. } => {
+                        let suffix: &[u8] = match terminator {
+                            Terminator::Newline => b"\n",
+                            Terminator::None => b"\n",
+                        };
+                        if graph_state.is_some() && rendered.contains('\n') {
+                            for line in rendered.split('\n') {
+                                let out_line = format!("{graph_padding}{line}");
+                                if !write_line_bytes(writer, out_line.as_bytes(), b"\n")? {
+                                    return Ok(());
+                                }
+                            }
+                        } else if graph_state.is_some() {
+                            let out_line = format!("{graph_padding}{rendered}");
+                            if !write_line_bytes(writer, out_line.as_bytes(), suffix)? {
+                                return Ok(());
+                            }
+                        } else if !write_line_bytes(writer, rendered.as_bytes(), suffix)? {
+                            return Ok(());
+                        }
+                    }
+                    _ => {
+                        if !write_line_bytes(writer, rendered.as_bytes(), b"\n")? {
+                            return Ok(());
+                        }
+                    }
+                }
+            } else {
+                match &spec.format_type {
+                    FormatType::Oneline | FormatType::Preset(LogPreset::Reference) => {
+                        if !write_line_bytes(writer, rendered.as_bytes(), b"\n")? {
+                            return Ok(());
+                        }
+                    }
+                    FormatType::Full
+                    | FormatType::Preset(
+                        LogPreset::Short | LogPreset::Full | LogPreset::Fuller | LogPreset::Raw,
+                    ) => {
+                        let ends_nl = rendered.ends_with('\n');
+                        if graph_state.is_some() {
+                            let mut lines = rendered.lines();
+                            if let Some(first) = lines.next()
+                                && !write_line_bytes(writer, first.as_bytes(), b"\n")?
+                            {
+                                return Ok(());
+                            }
+                            for line in lines {
+                                let padded = format!("{graph_padding}{line}");
+                                if !write_line_bytes(writer, padded.as_bytes(), b"\n")? {
+                                    return Ok(());
+                                }
+                            }
+                            if !write_line_bytes(writer, graph_padding.as_bytes(), b"\n")? {
+                                return Ok(());
+                            }
+                        } else {
+                            let suffix: &[u8] = if ends_nl { b"\n" } else { b"\n\n" };
+                            if !write_line_bytes(writer, rendered.as_bytes(), suffix)? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    FormatType::Custom { .. } => {
+                        if !write_line_bytes(writer, rendered.as_bytes(), b"\n")? {
+                            return Ok(());
+                        }
+                    }
+                    FormatType::Silent => {}
+                    FormatType::Separator => {
+                        if !write_line_bytes(writer, b"", b"\n")? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        } else {
+            // `--graph` without `--pretty`: prefix the plain commit line.
+            let commit_line = if let Some(entries) = &result.entries
+                && let Some(entry) = entries.get(idx)
+            {
+                result.format_one(entry)
+            } else {
+                commit.id.to_string()
+            };
+            let full_line = format!("{prefix}{commit_line}");
+            if !write_line_bytes(writer, full_line.as_bytes(), b"\n")? {
+                return Ok(());
+            }
+        }
+
+        if let Some(render) = graph_render {
+            for trailing in render.trailing {
+                if !write_line_bytes(writer, trailing.as_bytes(), b"\n")? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let show_object_names = !result.no_object_names;
+    for object in &result.objects {
+        let line = format_rev_list_object(object, show_object_names);
         if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
             return Ok(());
         }
     }
+    let _ = write_missing_and_omitted_lf(writer, result)?;
     Ok(())
 }
 
@@ -715,11 +1148,8 @@ pub(super) fn write_rev_list_header_output_with_source<W: Write, S: ObjectWalkSo
             }
         }
     }
-    for oid in &result.missing {
-        let line = format!("?{oid}");
-        if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
-            return Ok(());
-        }
+    if !write_missing_and_omitted_lf(writer, result)? {
+        return Ok(());
     }
     Ok(())
 }
@@ -791,9 +1221,27 @@ fn write_rev_list_nul_output<W: Write>(writer: &mut W, result: &RevListOutput) -
             }
         }
     }
-    for oid in &result.missing {
-        let line = format!("?{oid}");
-        if !write_line_bytes(writer, line.as_bytes(), b"\0")? {
+    if result.missing_print_info {
+        for info in &result.missing_info {
+            let framed = format_missing_info_nul(info);
+            if !write_line_bytes(writer, &framed, b"")? {
+                return Ok(());
+            }
+        }
+    } else {
+        for oid in &result.missing {
+            let mut framed = Vec::with_capacity(oid.len() + 14);
+            framed.extend_from_slice(oid.as_bytes());
+            framed.push(0);
+            framed.extend_from_slice(b"missing=yes\0");
+            if !write_line_bytes(writer, &framed, b"")? {
+                return Ok(());
+            }
+        }
+    }
+    for oid in &result.omitted {
+        let line = format!("~{oid}");
+        if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
             return Ok(());
         }
     }
@@ -819,6 +1267,17 @@ pub(super) fn emit_human_rev_list(
         let stdout = std::io::stdout();
         let mut writer = stdout.lock();
         write_rev_list_nul_output(&mut writer, result)
+    } else if result.graph || result.pretty_spec.is_some() {
+        let stdout = std::io::stdout();
+        let mut writer = stdout.lock();
+        let use_color = match output.color {
+            crate::utils::output::ColorChoice::Always => true,
+            crate::utils::output::ColorChoice::Never => false,
+            crate::utils::output::ColorChoice::Auto => {
+                colored::control::SHOULD_COLORIZE.should_colorize()
+            }
+        };
+        write_rev_list_formatted_or_graph_output(&mut writer, result, use_color)
     } else {
         let stdout = std::io::stdout();
         let mut writer = stdout.lock();

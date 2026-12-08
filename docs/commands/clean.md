@@ -260,3 +260,7 @@ clean -ff removes nested repositories with -d.
 clean honors clean.requireForce.
 
 clean -e matches directory and basename prefixes.
+## Wave AF Notes (`GAW-06`)
+
+- **Pre-`read_dir` excluded directory pruning (`GAW-06` / `#735`)**: `clean -ffdxn -e <dir>` prunes excluded directories before invoking `read_dir` and records `directories-visited` telemetry under `GIT_TRACE2_PERF` (`TC-0558`).
+- **Nested repository removal (`TC-0552`)**: `clean -f -f -d` removes untracked nested repositories consistently on both SQLite and Redb backends.

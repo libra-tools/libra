@@ -244,44 +244,52 @@ async fn run_clean(
     let exclude_matcher = util::build_exclude_matcher(&workdir_root, &args.exclude)
         .map_err(CleanError::InvalidArgs)?;
 
-    // Collect workdir files and apply ignore policy + `-e` (`EXC_CMDL`) rules.
-    // The default path without `-e` can prune ignored directories; `-x`/`-X`
-    // and any `-e` (which may negate `.gitignore` rules via `-e '!pat'`) must
-    // inspect all files so command-line rules take precedence like Git.
-    let workdir_files = match policy {
-        IgnorePolicy::Respect if exclude_matcher.is_none() => util::list_workdir_files(),
-        _ => util::list_workdir_files_unfiltered(),
-    }
-    .map_err(|e| CleanError::ScanUntracked(e.to_string()))?;
-    // ONE snapshot for this clean (§C.4.1.1), applied below to files AND to the
-    // directory scan. lore.md 2.4: a materialized layer overlay is protected
-    // from `clean` under EVERY policy — including `-x` and `-X -e`, where the
-    // stake is deletion and only a re-apply could restore the file.
+    // ONE snapshot for this clean (§C.4.1.1), applied across both files and
+    // directories in the single pruning walk below. lore.md 2.4: a materialized
+    // layer overlay is protected from `clean` under EVERY policy — including
+    // `-x` and `-X -e`, where the stake is deletion and only a re-apply could
+    // restore the file.
     let layers = crate::internal::layer::ExclusionSnapshot::for_request();
 
-    // Find untracked candidate files under the combined ignore policy and `-e` rules.
-    let mut untracked: Vec<PathBuf> = Vec::new();
-    for path in workdir_files {
-        if is_layer_owned(&path, &layers) {
-            continue;
+    // Without an explicit pathspec, Git confines `clean` to the current
+    // directory and its descendants. Determine the walk root up front so we
+    // never traverse sibling directories outside `cwd`.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| workdir_root.clone());
+    let scan_root = if pathspecs.is_none() {
+        match pathdiff::diff_paths(&cwd, &workdir_root) {
+            Some(rel)
+                if !rel.as_os_str().is_empty()
+                    && !rel
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir)) =>
+            {
+                workdir_root.join(rel)
+            }
+            _ => workdir_root.clone(),
         }
-        let path_str = path.to_str().ok_or_else(|| {
-            CleanError::ScanUntracked(format!("path {:?} is not valid UTF-8", path))
-        })?;
-        if worktree::index_has_any_stage(&index, path_str) {
-            continue;
-        }
-        if is_selected_for_clean(
-            &workdir_root,
-            &path,
-            false,
-            policy,
-            exclude_matcher.as_ref(),
-            &layers,
-        ) {
-            untracked.push(path);
-        }
-    }
+    } else {
+        workdir_root.clone()
+    };
+
+    let scan = scan_clean_candidates(
+        &workdir_root,
+        &scan_root,
+        &index,
+        policy,
+        exclude_matcher.as_ref(),
+        &layers,
+        args.force >= 2,
+    )?;
+
+    crate::utils::trace2::record_perf_data(
+        "read_directory",
+        "directories-visited",
+        scan.directories_visited,
+    );
+    crate::utils::trace2::record_perf_data("read_directory", "paths-visited", scan.paths_visited);
+
+    let mut untracked = scan.untracked_files;
+    let untracked_dirs = scan.untracked_dirs;
 
     // If -d, also find untracked directories. When an explicit pathspec is
     // present, consolidate a directory only if the directory itself matches
@@ -289,8 +297,6 @@ async fn run_clean(
     // excluded by the pathspec; otherwise leave individual matching files and
     // subdirectories so e.g. `clean -fd dir/file.txt` removes only `dir/file.txt`.
     if args.directories {
-        let untracked_dirs =
-            find_untracked_dirs(&index, policy, exclude_matcher.as_ref(), &layers)?;
         let untracked_files_snapshot = pathspecs.is_some().then(|| untracked.clone());
         for dir in &untracked_dirs {
             // Skip the root directory (empty path)
@@ -321,24 +327,9 @@ async fn run_clean(
         }
     }
 
-    // WC-04 / REMOVE_DIR_KEEP_NESTED_GIT: a nested repository (a subdirectory
-    // containing `.git` or `.libra`) is protected under a single force, both in
-    // preview and deletion. Neither its contents nor an ancestor directory that
-    // contains it may be removed.
-    let nested_roots = nested_repository_roots(&workdir_root);
-    if args.force < 2 && !nested_roots.is_empty() {
-        untracked.retain(|candidate| {
-            !nested_roots.iter().any(|root| {
-                candidate == root || candidate.starts_with(root) || root.starts_with(candidate)
-            })
-        });
-    }
-
     // Without `-d` and without an explicit pathspec, Git does not descend
     // into untracked directories. An explicit pathspec lifts that restriction.
     if !args.directories && pathspecs.is_none() {
-        let untracked_dirs =
-            find_untracked_dirs(&index, policy, exclude_matcher.as_ref(), &layers)?;
         untracked.retain(|path| {
             !untracked_dirs
                 .iter()
@@ -346,16 +337,12 @@ async fn run_clean(
         });
     }
 
-    // Without an explicit pathspec, Git confines `clean` to the current
-    // directory and its descendants. JSON keeps repository-root-relative paths.
-    if pathspecs.is_none() {
-        let workdir = util::working_dir();
-        let cwd = std::env::current_dir().unwrap_or_else(|_| workdir.clone());
-        if let Some(cwd_rel) = pathdiff::diff_paths(&cwd, &workdir)
-            && !cwd_rel.as_os_str().is_empty()
-        {
-            untracked.retain(|path| path.starts_with(&cwd_rel));
-        }
+    // Without an explicit pathspec, keep candidates confined to `cwd`.
+    if pathspecs.is_none()
+        && let Some(cwd_rel) = pathdiff::diff_paths(&cwd, &workdir_root)
+        && !cwd_rel.as_os_str().is_empty()
+    {
+        untracked.retain(|path| path.starts_with(&cwd_rel));
     }
 
     // PD-07: apply <pathspec>... limiting through the shared engine. The
@@ -384,30 +371,20 @@ async fn run_clean(
         });
     }
 
-    let workdir = fs::canonicalize(util::working_dir())
-        .map_err(|e| CleanError::ResolveWorkdir(e.to_string()))?;
+    let workdir =
+        fs::canonicalize(&workdir_root).map_err(|e| CleanError::ResolveWorkdir(e.to_string()))?;
+    #[cfg(unix)]
+    let workdir_fd = open_workdir_fd_unix(&workdir)?;
     let mut removed = Vec::new();
     for path in untracked {
-        let abs_path = util::workdir_to_absolute(&path);
-        if abs_path.exists() {
-            let resolved = fs::canonicalize(&abs_path).map_err(|e| CleanError::ResolvePath {
-                path: abs_path.display().to_string(),
-                detail: e.to_string(),
-            })?;
-            if !resolved.starts_with(&workdir) {
-                return Err(CleanError::OutsideWorkdir(abs_path.display().to_string()));
-            }
-            if abs_path.is_dir() {
-                fs::remove_dir_all(&abs_path).map_err(|e| CleanError::RemoveFile {
-                    path: abs_path.display().to_string(),
-                    detail: e.to_string(),
-                })?;
-            } else {
-                fs::remove_file(&abs_path).map_err(|e| CleanError::RemoveFile {
-                    path: abs_path.display().to_string(),
-                    detail: e.to_string(),
-                })?;
-            }
+        let was_removed = remove_clean_candidate(
+            &workdir,
+            #[cfg(unix)]
+            &workdir_fd,
+            &path,
+            args.directories,
+        )?;
+        if was_removed {
             removed.push(path.display().to_string());
         }
     }
@@ -417,33 +394,507 @@ async fn run_clean(
     })
 }
 
-/// Roots (workdir-relative) of nested repositories, recognised by a direct
-/// `.git` or `.libra` entry. The walk stops at a nested root.
-fn nested_repository_roots(workdir: &Path) -> Vec<PathBuf> {
-    fn visit(base: &Path, dir: &Path, roots: &mut Vec<PathBuf>) {
-        if dir != base && (dir.join(".git").exists() || dir.join(".libra").exists()) {
-            if let Ok(relative) = dir.strip_prefix(base) {
-                roots.push(relative.to_path_buf());
-            }
-            return;
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name == OsStr::new(util::ROOT_DIR) || name == OsStr::new(util::GIT_DIR) {
-                continue;
-            }
-            let path = entry.path();
-            if path.is_dir() {
-                visit(base, &path, roots);
+/// Remove a single worktree-relative candidate path without following symlinks
+/// along any parent component or at the leaf, returning `Ok(true)` if removed
+/// and `Ok(false)` if it no longer existed.
+#[doc(hidden)]
+pub fn remove_clean_candidate_pinned(
+    workdir: &Path,
+    relative: &Path,
+    allow_directories: bool,
+) -> CliResult<bool> {
+    let canonical_workdir = fs::canonicalize(workdir)
+        .map_err(|e| clean_cli_error(CleanError::ResolveWorkdir(e.to_string())))?;
+    #[cfg(unix)]
+    let workdir_fd = open_workdir_fd_unix(&canonical_workdir).map_err(clean_cli_error)?;
+    remove_clean_candidate(
+        &canonical_workdir,
+        #[cfg(unix)]
+        &workdir_fd,
+        relative,
+        allow_directories,
+    )
+    .map_err(clean_cli_error)
+}
+
+#[cfg(unix)]
+fn open_workdir_fd_unix(workdir: &Path) -> Result<std::os::fd::OwnedFd, CleanError> {
+    use std::{
+        ffi::CString,
+        os::{fd::FromRawFd, unix::ffi::OsStrExt},
+    };
+
+    let c_path = CString::new(workdir.as_os_str().as_bytes()).map_err(|_| {
+        CleanError::ResolveWorkdir("working directory path contains NUL byte".to_string())
+    })?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `c_path` is a valid NUL-terminated path string.
+    let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if raw < 0 {
+        return Err(CleanError::ResolveWorkdir(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    // SAFETY: `raw >= 0` is a fresh directory descriptor owned exclusively here.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
+}
+
+fn validate_relative_clean_components<'a>(
+    workdir: &Path,
+    relative: &'a Path,
+) -> Result<(Vec<&'a OsStr>, &'a OsStr), CleanError> {
+    let mut components: Vec<&'a OsStr> = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(seg) => components.push(seg),
+            _ => {
+                return Err(CleanError::OutsideWorkdir(
+                    workdir.join(relative).display().to_string(),
+                ));
             }
         }
     }
-    let mut roots = Vec::new();
-    visit(workdir, workdir, &mut roots);
-    roots
+    let Some((leaf, parents)) = components.split_last() else {
+        return Err(CleanError::OutsideWorkdir(
+            workdir.join(relative).display().to_string(),
+        ));
+    };
+    Ok((parents.to_vec(), *leaf))
+}
+
+fn remove_clean_candidate(
+    workdir: &Path,
+    #[cfg(unix)] workdir_fd: &std::os::fd::OwnedFd,
+    relative: &Path,
+    allow_directories: bool,
+) -> Result<bool, CleanError> {
+    let (parents, leaf) = validate_relative_clean_components(workdir, relative)?;
+    #[cfg(unix)]
+    {
+        remove_clean_candidate_unix(
+            workdir,
+            workdir_fd,
+            relative,
+            &parents,
+            leaf,
+            allow_directories,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        remove_clean_candidate_non_unix(workdir, relative, &parents, leaf, allow_directories)
+    }
+}
+
+#[cfg(unix)]
+fn remove_clean_candidate_unix(
+    workdir: &Path,
+    workdir_fd: &std::os::fd::OwnedFd,
+    relative: &Path,
+    parents: &[&OsStr],
+    leaf: &OsStr,
+    allow_directories: bool,
+) -> Result<bool, CleanError> {
+    use std::{
+        ffi::CString,
+        io,
+        os::{
+            fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+    };
+
+    enum DirHandle<'a> {
+        Borrowed(BorrowedFd<'a>),
+        Owned(OwnedFd),
+    }
+
+    impl DirHandle<'_> {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            match self {
+                Self::Borrowed(fd) => fd.as_raw_fd(),
+                Self::Owned(fd) => fd.as_raw_fd(),
+            }
+        }
+    }
+
+    let display_path = workdir.join(relative);
+    let mut current = DirHandle::Borrowed(workdir_fd.as_fd());
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+    for seg in parents {
+        let c_seg = CString::new(seg.as_bytes())
+            .map_err(|_| CleanError::OutsideWorkdir(display_path.display().to_string()))?;
+        // SAFETY: `current` is a valid pinned directory descriptor and `c_seg` is NUL-terminated.
+        let next_raw = unsafe { libc::openat(current.as_raw_fd(), c_seg.as_ptr(), dir_flags) };
+        if next_raw < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                return Err(CleanError::OutsideWorkdir(
+                    display_path.display().to_string(),
+                ));
+            }
+            return Err(CleanError::ResolvePath {
+                path: display_path.display().to_string(),
+                detail: err.to_string(),
+            });
+        }
+        // SAFETY: `next_raw >= 0` is a fresh directory descriptor owned exclusively here.
+        current = DirHandle::Owned(unsafe { OwnedFd::from_raw_fd(next_raw) });
+    }
+
+    let c_leaf = CString::new(leaf.as_bytes())
+        .map_err(|_| CleanError::OutsideWorkdir(display_path.display().to_string()))?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `current` is a valid pinned directory descriptor and `c_leaf` is NUL-terminated.
+    let stat_rc = unsafe {
+        libc::fstatat(
+            current.as_raw_fd(),
+            c_leaf.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if stat_rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(CleanError::ResolvePath {
+            path: display_path.display().to_string(),
+            detail: err.to_string(),
+        });
+    }
+    // SAFETY: `fstatat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    let file_type = st.st_mode & libc::S_IFMT;
+
+    if file_type == libc::S_IFDIR {
+        if !allow_directories {
+            return Err(CleanError::RemoveFile {
+                path: display_path.display().to_string(),
+                detail: "refusing to remove directory without -d".to_string(),
+            });
+        }
+        remove_dir_all_pinned_unix(current.as_raw_fd(), &c_leaf, &display_path)
+    } else {
+        // Regular files, symlinks (including dangling symlinks), and other non-dir entries.
+        // SAFETY: `current` is a valid pinned directory descriptor and `c_leaf` is NUL-terminated.
+        if unsafe { libc::unlinkat(current.as_raw_fd(), c_leaf.as_ptr(), 0) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            return Err(CleanError::RemoveFile {
+                path: display_path.display().to_string(),
+                detail: err.to_string(),
+            });
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(unix)]
+fn remove_dir_all_pinned_unix(
+    parent_fd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    display_path: &Path,
+) -> Result<bool, CleanError> {
+    use std::{
+        ffi::{CStr, CString},
+        io,
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+    };
+
+    struct DirStreamGuard(*mut libc::DIR);
+    impl Drop for DirStreamGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `fdopendir`.
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+    }
+
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `parent_fd` is a valid pinned directory descriptor and `name` is NUL-terminated.
+    let raw_dir = unsafe { libc::openat(parent_fd, name.as_ptr(), dir_flags) };
+    if raw_dir < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            return Err(CleanError::OutsideWorkdir(
+                display_path.display().to_string(),
+            ));
+        }
+        return Err(CleanError::RemoveFile {
+            path: display_path.display().to_string(),
+            detail: err.to_string(),
+        });
+    }
+    // SAFETY: `raw_dir >= 0` is a fresh directory descriptor owned exclusively here.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
+
+    // Duplicate `dir_fd` for `fdopendir` so `dir_fd` remains usable for `fstatat`/`unlinkat`.
+    // SAFETY: `dir_fd` is a valid open directory descriptor.
+    let dup_raw = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_raw < 0 {
+        return Err(CleanError::RemoveFile {
+            path: display_path.display().to_string(),
+            detail: io::Error::last_os_error().to_string(),
+        });
+    }
+    // SAFETY: `dup_raw` is a valid duplicated directory descriptor; `fdopendir` takes ownership on success.
+    let dirp = unsafe { libc::fdopendir(dup_raw) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so we still own `dup_raw`.
+        unsafe {
+            libc::close(dup_raw);
+        }
+        return Err(CleanError::RemoveFile {
+            path: display_path.display().to_string(),
+            detail: err.to_string(),
+        });
+    }
+    let dir_guard = DirStreamGuard(dirp);
+
+    let mut children: Vec<CString> = Vec::new();
+    loop {
+        errno::set_errno(errno::Errno(0));
+        // SAFETY: `dir_guard.0` is a valid live `DIR*`.
+        let entry = unsafe { libc::readdir(dir_guard.0) };
+        if entry.is_null() {
+            let err_num = errno::errno().0;
+            if err_num != 0 {
+                return Err(CleanError::RemoveFile {
+                    path: display_path.display().to_string(),
+                    detail: io::Error::from_raw_os_error(err_num).to_string(),
+                });
+            }
+            break;
+        }
+        // SAFETY: `entry` is non-null and `d_name` is NUL-terminated.
+        let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = c_name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        children.push(c_name.to_owned());
+    }
+    // Close the `DIR*` stream before recursing so descriptor usage stays O(depth).
+    drop(dir_guard);
+
+    for child in children {
+        let child_display = display_path.join(OsStr::from_bytes(child.as_bytes()));
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `dir_fd` is valid and `child` is NUL-terminated.
+        let stat_rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                child.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                continue;
+            }
+            return Err(CleanError::RemoveFile {
+                path: child_display.display().to_string(),
+                detail: err.to_string(),
+            });
+        }
+        // SAFETY: `fstatat` succeeded and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            remove_dir_all_pinned_unix(dir_fd.as_raw_fd(), &child, &child_display)?;
+        } else {
+            // Unlink files and symlinks (including dangling or dir-pointing symlinks)
+            // directly without following them.
+            // SAFETY: `dir_fd` is valid and `child` is NUL-terminated.
+            if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), child.as_ptr(), 0) } != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(CleanError::RemoveFile {
+                        path: child_display.display().to_string(),
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    drop(dir_fd);
+
+    // SAFETY: `parent_fd` is valid and `name` is NUL-terminated.
+    if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(CleanError::RemoveFile {
+            path: display_path.display().to_string(),
+            detail: err.to_string(),
+        });
+    }
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn remove_clean_candidate_non_unix(
+    workdir: &Path,
+    relative: &Path,
+    parents: &[&OsStr],
+    leaf: &OsStr,
+    allow_directories: bool,
+) -> Result<bool, CleanError> {
+    let display_path = workdir.join(relative);
+    let mut cur = workdir.to_path_buf();
+    for seg in parents {
+        cur.push(seg);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(CleanError::ResolvePath {
+                    path: display_path.display().to_string(),
+                    detail: err.to_string(),
+                });
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(CleanError::OutsideWorkdir(
+                display_path.display().to_string(),
+            ));
+        }
+    }
+
+    let leaf_path = cur.join(leaf);
+    let leaf_meta = match fs::symlink_metadata(&leaf_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(CleanError::ResolvePath {
+                path: display_path.display().to_string(),
+                detail: err.to_string(),
+            });
+        }
+    };
+
+    if leaf_meta.file_type().is_symlink() {
+        remove_symlink_non_unix(&leaf_path, &display_path)?;
+        return Ok(true);
+    }
+    if leaf_meta.is_dir() {
+        if !allow_directories {
+            return Err(CleanError::RemoveFile {
+                path: display_path.display().to_string(),
+                detail: "refusing to remove directory without -d".to_string(),
+            });
+        }
+        remove_dir_all_nofollow_non_unix(&leaf_path)?;
+        return Ok(true);
+    }
+
+    match fs::remove_file(&leaf_path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CleanError::RemoveFile {
+            path: display_path.display().to_string(),
+            detail: err.to_string(),
+        }),
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_symlink_non_unix(path: &Path, display_path: &Path) -> Result<(), CleanError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(file_err) => match fs::remove_dir(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(CleanError::RemoveFile {
+                path: display_path.display().to_string(),
+                detail: file_err.to_string(),
+            }),
+        },
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_dir_all_nofollow_non_unix(dir: &Path) -> Result<(), CleanError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(CleanError::RemoveFile {
+                path: dir.display().to_string(),
+                detail: err.to_string(),
+            });
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| CleanError::RemoveFile {
+            path: dir.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        let child_path = entry.path();
+        let meta = match fs::symlink_metadata(&child_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(CleanError::RemoveFile {
+                    path: child_path.display().to_string(),
+                    detail: err.to_string(),
+                });
+            }
+        };
+        if meta.file_type().is_symlink() {
+            remove_symlink_non_unix(&child_path, &child_path)?;
+        } else if meta.is_dir() {
+            remove_dir_all_nofollow_non_unix(&child_path)?;
+        } else {
+            match fs::remove_file(&child_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(CleanError::RemoveFile {
+                        path: child_path.display().to_string(),
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CleanError::RemoveFile {
+            path: dir.display().to_string(),
+            detail: err.to_string(),
+        }),
+    }
+}
+
+struct CleanScanResult {
+    untracked_files: Vec<PathBuf>,
+    untracked_dirs: Vec<PathBuf>,
+    directories_visited: u64,
+    paths_visited: u64,
 }
 
 fn is_layer_owned(relative: &Path, layers: &crate::internal::layer::ExclusionSnapshot) -> bool {
@@ -504,63 +955,70 @@ fn is_effectively_ignored(
     is_entry_ignored_at_level(workdir, &cur, is_dir, policy, exclude_matcher, layers)
 }
 
-/// Whether an untracked, non-layer-owned path is selected for removal under
-/// `policy` and `-e` (`EXC_CMDL`):
-/// - `Respect` (default) and `IncludeIgnored` (`-x`): remove iff NOT ignored.
-/// - `OnlyIgnored` (`-X`): remove iff ignored (standard ignore rules OR `-e`).
-fn is_selected_for_clean(
+/// Single-pass pruning directory walk for `libra clean` (`GAW-06`).
+///
+/// Prunes directories excluded by `-e` (`EXC_CMDL`) or standard ignore rules
+/// under `IgnorePolicy::Respect` / `IgnorePolicy::IncludeIgnored` BEFORE calling
+/// `fs::read_dir`, integrates nested-repository protection (skipping it
+/// completely when `remove_nested_repos` is true, i.e. `-f -f`), preserves
+/// `GAW-07`'s `-X -e` semantics and `libra layer` overlay protection, and
+/// counts `directories_visited` / `paths_visited` for `GIT_TRACE2_PERF`.
+fn scan_clean_candidates(
     workdir: &Path,
-    relative: &Path,
-    is_dir: bool,
-    policy: IgnorePolicy,
-    exclude_matcher: Option<&ignore::gitignore::Gitignore>,
-    layers: &crate::internal::layer::ExclusionSnapshot,
-) -> bool {
-    let ignored =
-        is_effectively_ignored(workdir, relative, is_dir, policy, exclude_matcher, layers);
-    match policy {
-        IgnorePolicy::Respect | IgnorePolicy::IncludeIgnored => !ignored,
-        IgnorePolicy::OnlyIgnored => ignored,
-    }
-}
-
-/// Find untracked directories eligible for whole-directory removal (or, without
-/// `-d`, directory-descent suppression) under `policy` and `-e` (`EXC_CMDL`).
-/// A directory is eligible iff nothing inside it must survive (no tracked file,
-/// no materialized layer overlay, and no non-selected untracked entry).
-fn find_untracked_dirs(
+    scan_root: &Path,
     index: &Index,
     policy: IgnorePolicy,
     exclude_matcher: Option<&ignore::gitignore::Gitignore>,
     layers: &crate::internal::layer::ExclusionSnapshot,
-) -> Result<Vec<PathBuf>, CleanError> {
-    let workdir = util::working_dir();
-    let mut untracked_dirs = Vec::new();
+    remove_nested_repos: bool,
+) -> Result<CleanScanResult, CleanError> {
+    let mut result = CleanScanResult {
+        untracked_files: Vec::new(),
+        untracked_dirs: Vec::new(),
+        directories_visited: 0,
+        paths_visited: 0,
+    };
+
+    let initial_ignored = match scan_root.strip_prefix(workdir) {
+        Ok(rel) if !rel.as_os_str().is_empty() => {
+            is_effectively_ignored(workdir, rel, true, policy, exclude_matcher, layers)
+        }
+        _ => false,
+    };
+    if initial_ignored && matches!(policy, IgnorePolicy::Respect | IgnorePolicy::IncludeIgnored) {
+        result.directories_visited = 1;
+        return Ok(result);
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn scan_dir(
         dir: &Path,
+        scan_root: &Path,
         workdir: &Path,
+        dir_ignored: bool,
         index: &Index,
         policy: IgnorePolicy,
         exclude_matcher: Option<&ignore::gitignore::Gitignore>,
         layers: &crate::internal::layer::ExclusionSnapshot,
-        untracked_dirs: &mut Vec<PathBuf>,
+        remove_nested_repos: bool,
+        result: &mut CleanScanResult,
         // Returns `(can_remove_whole, has_removable)`:
         // - `can_remove_whole`: true iff the entire subtree may be removed as a
         //   single directory (nothing inside must survive AND the directory
         //   itself is eligible under `policy`).
         // - `has_removable`: true iff at least one removable item exists inside.
     ) -> Result<(bool, bool), CleanError> {
+        result.directories_visited += 1;
         let entries = fs::read_dir(dir).map_err(|e| CleanError::ScanUntracked(e.to_string()))?;
         let mut has_protected = false;
         let mut has_removable = false;
-        let mut subdirs = Vec::new();
+        let mut subdirs: Vec<(PathBuf, bool)> = Vec::new();
 
         for entry in entries {
             let entry = entry.map_err(|e| CleanError::ScanUntracked(e.to_string()))?;
+            result.paths_visited += 1;
             let name = entry.file_name();
-            if name == OsStr::new(".git") || name == OsStr::new(util::ROOT_DIR) {
+            if name == OsStr::new(util::GIT_DIR) || name == OsStr::new(util::ROOT_DIR) {
                 continue;
             }
             let path = entry.path();
@@ -573,47 +1031,82 @@ fn find_untracked_dirs(
                 .is_dir();
 
             if is_dir {
-                // Under Respect or IncludeIgnored, a directory that is itself
-                // ignored/excluded must survive, so its parent cannot be
-                // removed as a whole either. Under OnlyIgnored, we still must
-                // descend into ignored directories because they may hold
-                // tracked files (e.g. `src/part1.c` under `-d -X -e src`) or
-                // layer overlays.
-                if matches!(policy, IgnorePolicy::Respect | IgnorePolicy::IncludeIgnored)
-                    && is_effectively_ignored(
-                        workdir,
-                        relative,
-                        true,
-                        policy,
-                        exclude_matcher,
-                        layers,
-                    )
+                // Tracked gitlink directories are always protected.
+                if relative
+                    .to_str()
+                    .is_some_and(|s| worktree::index_has_any_stage(index, s))
                 {
                     has_protected = true;
                     continue;
                 }
-                subdirs.push(path);
-            } else if let Some(path_str) = relative.to_str() {
-                // Tracked files and materialized layer overlays must always survive.
-                if worktree::index_has_any_stage(index, path_str)
-                    || is_layer_owned(relative, layers)
+
+                // Under Respect or IncludeIgnored, prune ignored/excluded
+                // directories BEFORE calling `fs::read_dir` (and before probing
+                // for nested `.git`/`.libra`) so `-e <dir>` never descends into
+                // excluded subtrees (`GAW-06` / `TC-0558`). Under OnlyIgnored,
+                // we still descend into ignored directories because they may
+                // hold tracked files (e.g. `src/part1.c` under `-d -X -e src`)
+                // or layer overlays.
+                let subdir_ignored = dir_ignored
+                    || is_entry_ignored_at_level(
+                        workdir,
+                        &path,
+                        true,
+                        policy,
+                        exclude_matcher,
+                        layers,
+                    );
+                if subdir_ignored
+                    && matches!(policy, IgnorePolicy::Respect | IgnorePolicy::IncludeIgnored)
                 {
                     has_protected = true;
-                } else if is_selected_for_clean(
-                    workdir,
-                    relative,
-                    false,
-                    policy,
-                    exclude_matcher,
-                    layers,
-                ) {
+                    continue;
+                }
+
+                // WC-04 / REMOVE_DIR_KEEP_NESTED_GIT: a nested repository (a
+                // subdirectory containing `.git` or `.libra`) is protected
+                // under a single force. Under `-f -f` (`remove_nested_repos`),
+                // skip nested-repo checks completely.
+                if !remove_nested_repos
+                    && (path.join(util::GIT_DIR).exists() || path.join(util::ROOT_DIR).exists())
+                {
+                    has_protected = true;
+                    continue;
+                }
+
+                subdirs.push((path, subdir_ignored));
+            } else {
+                // Materialized layer overlays must always survive.
+                if is_layer_owned(relative, layers) {
+                    has_protected = true;
+                    continue;
+                }
+                let path_str = relative.to_str().ok_or_else(|| {
+                    CleanError::ScanUntracked(format!("path {:?} is not valid UTF-8", relative))
+                })?;
+                if worktree::index_has_any_stage(index, path_str) {
+                    has_protected = true;
+                    continue;
+                }
+                let file_ignored = dir_ignored
+                    || is_entry_ignored_at_level(
+                        workdir,
+                        &path,
+                        false,
+                        policy,
+                        exclude_matcher,
+                        layers,
+                    );
+                let selected = match policy {
+                    IgnorePolicy::Respect | IgnorePolicy::IncludeIgnored => !file_ignored,
+                    IgnorePolicy::OnlyIgnored => file_ignored,
+                };
+                if selected {
+                    result.untracked_files.push(relative.to_path_buf());
                     has_removable = true;
                 } else {
                     has_protected = true;
                 }
-            } else {
-                // Non-UTF-8 paths cannot be checked in the index; protect conservatively.
-                has_protected = true;
             }
         }
 
@@ -622,15 +1115,18 @@ fn find_untracked_dirs(
         // protects the whole path — deciding before the recursion queued
         // `dst` for removal while `dst/nested/overlay.txt` was still
         // undiscovered, and the tree took the protected file with it.
-        for subdir in subdirs {
+        for (subdir, subdir_ignored) in subdirs {
             let (child_removable_whole, child_has_removable) = scan_dir(
                 &subdir,
+                scan_root,
                 workdir,
+                subdir_ignored,
                 index,
                 policy,
                 exclude_matcher,
                 layers,
-                untracked_dirs,
+                remove_nested_repos,
+                result,
             )?;
             if !child_removable_whole {
                 has_protected = true;
@@ -640,6 +1136,9 @@ fn find_untracked_dirs(
             }
         }
 
+        if dir == scan_root {
+            return Ok((false, has_removable));
+        }
         let relative = dir
             .strip_prefix(workdir)
             .map_err(|e| CleanError::ScanUntracked(e.to_string()))?;
@@ -648,14 +1147,12 @@ fn find_untracked_dirs(
         }
 
         if !has_protected {
-            let dir_ignored =
-                is_effectively_ignored(workdir, relative, true, policy, exclude_matcher, layers);
             let should_include = match policy {
                 IgnorePolicy::Respect | IgnorePolicy::IncludeIgnored => !dir_ignored,
                 IgnorePolicy::OnlyIgnored => dir_ignored || has_removable,
             };
             if should_include {
-                untracked_dirs.push(relative.to_path_buf());
+                result.untracked_dirs.push(relative.to_path_buf());
                 return Ok((true, true));
             }
         }
@@ -664,15 +1161,18 @@ fn find_untracked_dirs(
     }
 
     scan_dir(
-        &workdir,
-        &workdir,
+        scan_root,
+        scan_root,
+        workdir,
+        initial_ignored,
         index,
         policy,
         exclude_matcher,
         layers,
-        &mut untracked_dirs,
+        remove_nested_repos,
+        &mut result,
     )?;
-    Ok(untracked_dirs)
+    Ok(result)
 }
 
 fn clean_cli_error(error: CleanError) -> CliError {
@@ -779,6 +1279,76 @@ mod tests {
             }
             .to_string(),
             "failed to remove build/artifact.o: permission denied",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_clean_removes_dangling_symlink_and_rejects_symlink_parent_or_escape() {
+        use std::{fs, os::unix::fs::symlink, path::Path};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workdir = tmp.path().join("work");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&workdir).expect("create workdir");
+        fs::create_dir_all(&outside).expect("create outside");
+        let victim = outside.join("victim.txt");
+        fs::write(&victim, "do not delete\n").expect("write victim");
+
+        // 1. Dangling symlink is removed cleanly.
+        let dangling = workdir.join("dangling-link");
+        symlink("/nonexistent/libra-clean-dangling-target", &dangling)
+            .expect("create dangling symlink");
+        assert!(
+            super::remove_clean_candidate_pinned(&workdir, Path::new("dangling-link"), false)
+                .expect("remove dangling symlink")
+        );
+        assert!(
+            fs::symlink_metadata(&dangling).is_err(),
+            "dangling symlink must be unlinked"
+        );
+
+        // 2. Candidate whose parent directory is a symlink fails closed without touching victim.
+        symlink(&outside, workdir.join("parent-link")).expect("create parent symlink");
+        let err = super::remove_clean_candidate_pinned(
+            &workdir,
+            Path::new("parent-link/victim.txt"),
+            false,
+        )
+        .expect_err("symlink parent must fail closed");
+        assert_eq!(err.stable_code(), StableErrorCode::ConflictOperationBlocked);
+        assert!(victim.exists(), "external victim must survive");
+
+        // 3. Crafted parent-dir escape path fails closed without touching victim.
+        let err_escape = super::remove_clean_candidate_pinned(
+            &workdir,
+            Path::new("../outside/victim.txt"),
+            false,
+        )
+        .expect_err("escape path must fail closed");
+        assert_eq!(
+            err_escape.stable_code(),
+            StableErrorCode::ConflictOperationBlocked
+        );
+        assert!(
+            victim.exists(),
+            "external victim must survive escape attempt"
+        );
+
+        // 4. Directory removal under `-d` unlinks nested symlinks without descending into target.
+        let nested_dir = workdir.join("nested-dir");
+        fs::create_dir_all(&nested_dir).expect("create nested-dir");
+        symlink(&outside, nested_dir.join("dir-link")).expect("create nested dir symlink");
+        symlink("/nonexistent/nested-dangling", nested_dir.join("dangling"))
+            .expect("create nested dangling symlink");
+        assert!(
+            super::remove_clean_candidate_pinned(&workdir, Path::new("nested-dir"), true)
+                .expect("remove nested-dir")
+        );
+        assert!(!nested_dir.exists());
+        assert!(
+            victim.exists(),
+            "directory symlink target outside workdir must remain untouched"
         );
     }
 }

@@ -107,3 +107,6 @@ show :path reads the index blob
 
 - 2026-12-06（Wave AD `DFP-15` / `LSD-06`）：① `DFP-15`（`#841`）接入统一 `--color-moved` `blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved` 与 `MIN_ALNUM_COUNT=20` 回退；② `LSD-06`（`#862`）支持原始二进制 `<rev>:<path>` 的 `--textconv`/`--no-textconv`（`TC-1332`/`TC-1333`）。
 - 2026-12-06（Wave AE `DFP-28` / `#913`）：提交补丁渲染接入按驱动 `diff.<driver>.xfuncname`/`funcname` 块头函数名规则。
+## Wave AF（2026-12-07，`LSD-22` / `LSD-25` / `LSD-26`）
+
+- 新增 `--full-diff`、`--no-color-moved-ws` 与全模式 `--diff-filter`（含根提交与 exit-129 诊断）。

@@ -95,3 +95,6 @@ flowchart TD
 - **Wave AC（2026-12-06，`CFP-05` / `CSR2-11`）**：远端 DWIM 歧义接入 `advice.checkoutAmbiguousRemoteBranchName`（输出 `hint:`）；同提交 `switch` / `-c` / `-C` / `--detach` 保留暂存与工作区本地修改。
 
 - **Wave AD（2026-12-06，`CSR2-13` / `#724`）**：支持自定义 `remote.<name>.fetch` DWIM refspec、`--track=direct|inherit`、`--no-track` 及 `branch.autoSetupMerge=inherit`。
+## Wave AF（2026-12-07，`CSR2-06` / `CSR2-07` / `CSR2-08`）
+
+- 复用 `filter_process.rs` 长驻过滤器协议与并行 checkout worker + `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 追踪。

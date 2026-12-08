@@ -535,12 +535,23 @@ fn pull_rebase_unsupported_modes_are_reported_explicitly() {
 
         let output = fixture.run(&repo, &["pull"]);
 
-        assert_eq!(output.status.code(), Some(129), "mode={mode}");
+        assert_eq!(output.status.code(), Some(128), "mode={mode}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("LBR-CLI-002"), "mode={mode}: {stderr}");
-        assert!(stderr.contains("unsupported"), "mode={mode}: {stderr}");
-        assert!(stderr.contains(mode), "mode={mode}: {stderr}");
+        assert!(stderr.contains("LBR-REPO-003"), "mode={mode}: {stderr}");
+        assert!(stderr.contains("rebase against"), "mode={mode}: {stderr}");
     }
+
+    let fixture = Fixture::new();
+    let repo = fixture.path("pull-rebase-preserve");
+    fixture.init_repo(&repo);
+    fixture.success(&repo, &["config", "pull.rebase", "preserve"]);
+
+    let output = fixture.run(&repo, &["pull"]);
+
+    assert_eq!(output.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("LBR-CLI-002"), "{stderr}");
+    assert!(stderr.contains("preserve"), "{stderr}");
 }
 
 #[test]

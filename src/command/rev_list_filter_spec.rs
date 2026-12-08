@@ -3,40 +3,372 @@
 //!
 //! Single source of truth for Git's `--filter` grammar (`blob:none`,
 //! `blob:limit=<n>[kmg]`, `tree:<depth>`, `object:type=<commit|tag|tree|blob>`,
-//! `combine:<a>+<b>`), repeatable intersection semantics, `--no-filter` resets,
-//! and explicit unsupported classification for `sparse:oid=`.
+//! `sparse:oid=<blob>`, `combine:<a>+<b>`), repeatable intersection semantics,
+//! and `--no-filter` resets.
 
 use git_internal::internal::object::types::ObjectType;
 
 use crate::utils::error::{CliError, CliResult, StableErrorCode};
 
 const MAX_COMBINE_DEPTH: usize = 64;
-const HINT_SPARSE_OID_UNSUPPORTED: &str =
-    "use blob:none, blob:limit, tree:<depth> or object:type filters";
 
 /// Parsed single `--filter=<spec>` expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ObjectFilterSpec {
+pub(crate) enum ObjectFilterSpec {
     BlobNone,
     BlobLimit(u64),
     TreeDepth(usize),
     ObjectType(ObjectType),
+    SparseOid(String),
     Combine(Vec<ObjectFilterSpec>),
+}
+
+/// One compiled sparse-checkout / gitignore pattern line for
+/// `--filter=sparse:oid=<blob>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SparsePatternRule {
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    pattern: String,
+}
+
+/// Compiled sparse-checkout pattern list loaded from a `sparse:oid=<blob>`
+/// object. Evaluates blob paths using Git's top-down directory-inheriting
+/// last-match-wins semantics (`dir.c:path_matches_pattern_list`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CompiledSparsePatterns {
+    rules: Vec<SparsePatternRule>,
+}
+
+impl CompiledSparsePatterns {
+    pub(super) fn parse(bytes: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(bytes);
+        let mut rules = Vec::new();
+        for raw_line in text.lines() {
+            if let Some(rule) = parse_sparse_pattern_line(raw_line) {
+                rules.push(rule);
+            }
+        }
+        Self { rules }
+    }
+
+    /// Evaluate whether a blob at repo-relative `path` (forward-slash
+    /// separated, no leading `/`) is included by this sparse pattern list.
+    pub(super) fn allows_blob_path(&self, path: &str) -> bool {
+        let path = path.trim_start_matches('/');
+        if path.is_empty() {
+            return false;
+        }
+        let mut decision: Option<bool> = None;
+        // Walk ancestor directory prefixes top-down so directory rules (like
+        // `sub/` or `!/*/`) propagate to descendants unless overridden.
+        for (idx, byte) in path.bytes().enumerate() {
+            if byte == b'/' {
+                let dir_prefix = &path[..idx];
+                if let Some(matched) = self.match_path(dir_prefix, true) {
+                    decision = Some(matched);
+                }
+            }
+        }
+        if let Some(matched) = self.match_path(path, false) {
+            decision = Some(matched);
+        }
+        decision.unwrap_or(false)
+    }
+
+    fn match_path(&self, path: &str, is_dir: bool) -> Option<bool> {
+        let mut matched: Option<bool> = None;
+        for rule in &self.rules {
+            if rule.dir_only && !is_dir {
+                continue;
+            }
+            if sparse_rule_matches(rule, path) {
+                matched = Some(!rule.negated);
+            }
+        }
+        matched
+    }
+}
+
+fn parse_sparse_pattern_line(raw: &str) -> Option<SparsePatternRule> {
+    let line = raw.strip_suffix('\r').unwrap_or(raw);
+    // Strip unescaped trailing spaces.
+    let bytes = line.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b' ' {
+        let mut backslashes = 0usize;
+        let mut pos = end - 1;
+        while pos > 0 && bytes[pos - 1] == b'\\' {
+            backslashes += 1;
+            pos -= 1;
+        }
+        if backslashes % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    let trimmed = &line[..end];
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+
+    let (negated, rest) = if let Some(after_bang) = trimmed.strip_prefix('!') {
+        (true, after_bang)
+    } else if let Some(escaped) = trimmed
+        .strip_prefix("\\!")
+        .or_else(|| trimmed.strip_prefix("\\#"))
+    {
+        // Leading escaped `!` or `#` is literal; retain the character itself.
+        let prefix = &trimmed[1..2];
+        let combined = format!("{prefix}{escaped}");
+        return build_sparse_rule(false, &combined);
+    } else {
+        (false, trimmed)
+    };
+
+    build_sparse_rule(negated, rest)
+}
+
+fn build_sparse_rule(negated: bool, raw_pat: &str) -> Option<SparsePatternRule> {
+    if raw_pat.is_empty() {
+        return None;
+    }
+    let (dir_only, pat) = match raw_pat.strip_suffix('/') {
+        Some(stripped) => (true, stripped),
+        None => (false, raw_pat),
+    };
+    if pat.is_empty() {
+        return None;
+    }
+    let (leading_slash, pat) = match pat.strip_prefix('/') {
+        Some(stripped) => (true, stripped),
+        None => (false, pat),
+    };
+    if pat.is_empty() {
+        return None;
+    }
+    let anchored = leading_slash || pat.contains('/');
+    Some(SparsePatternRule {
+        negated,
+        dir_only,
+        anchored,
+        pattern: pat.to_string(),
+    })
+}
+
+fn sparse_rule_matches(rule: &SparsePatternRule, path: &str) -> bool {
+    if rule.anchored {
+        gitignore_wildmatch(&rule.pattern, path)
+    } else {
+        let basename = path.rsplit('/').next().unwrap_or(path);
+        gitignore_wildmatch(&rule.pattern, basename)
+    }
+}
+
+/// Pathname-aware glob matcher (`WM_PATHNAME` style) supporting `*` (non-`/`),
+/// `?` (non-`/`), `[...]` character classes, `\` escapes, and `**` across
+/// path segments (`**/`, `/**`, `/**/`).
+fn gitignore_wildmatch(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn rec(
+        p: &[char],
+        t: &[char],
+        pi: usize,
+        ti: usize,
+        memo: &mut Vec<Vec<Option<bool>>>,
+    ) -> bool {
+        if let Some(cached) = memo[pi][ti] {
+            return cached;
+        }
+        let ans = if pi == p.len() {
+            ti == t.len()
+        } else if p[pi] == '*' && pi + 1 < p.len() && p[pi + 1] == '*' {
+            // Collapse consecutive `*` runs.
+            let mut next_pi = pi + 2;
+            while next_pi < p.len() && p[next_pi] == '*' {
+                next_pi += 1;
+            }
+            if next_pi < p.len() && p[next_pi] == '/' {
+                // `**/` matches zero or more leading path segments.
+                if rec(p, t, next_pi + 1, ti, memo) {
+                    true
+                } else {
+                    // Advance past next `/` in `t`.
+                    let mut k = ti;
+                    let mut found = false;
+                    while k < t.len() {
+                        if t[k] == '/' && rec(p, t, next_pi + 1, k + 1, memo) {
+                            found = true;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    found
+                }
+            } else if next_pi == p.len() {
+                // Trailing `**` matches everything including `/`.
+                true
+            } else {
+                // `**` followed by non-`/`: matches zero or more of any char.
+                let mut k = ti;
+                let mut found = false;
+                loop {
+                    if rec(p, t, next_pi, k, memo) {
+                        found = true;
+                        break;
+                    }
+                    if k == t.len() {
+                        break;
+                    }
+                    k += 1;
+                }
+                found
+            }
+        } else if p[pi] == '*' {
+            // Single `*` matches zero or more non-`/` characters.
+            let mut k = ti;
+            let mut found = false;
+            loop {
+                if rec(p, t, pi + 1, k, memo) {
+                    found = true;
+                    break;
+                }
+                if k == t.len() || t[k] == '/' {
+                    break;
+                }
+                k += 1;
+            }
+            found
+        } else if ti < t.len() && p[pi] == '?' {
+            t[ti] != '/' && rec(p, t, pi + 1, ti + 1, memo)
+        } else if p[pi] == '\\' {
+            pi + 1 < p.len()
+                && ti < t.len()
+                && p[pi + 1] == t[ti]
+                && rec(p, t, pi + 2, ti + 1, memo)
+        } else if p[pi] == '[' {
+            if ti < t.len() && t[ti] != '/' {
+                if let Some((matched, next_pi)) = match_sparse_char_class(p, pi + 1, t[ti]) {
+                    matched && rec(p, t, next_pi, ti + 1, memo)
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            ti < t.len() && p[pi] == t[ti] && rec(p, t, pi + 1, ti + 1, memo)
+        };
+        memo[pi][ti] = Some(ans);
+        ans
+    }
+    let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+    rec(&p, &t, 0, 0, &mut memo)
+}
+
+fn match_sparse_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+    let mut i = start;
+    if i >= p.len() {
+        return None;
+    }
+    let negated = if p[i] == '!' || p[i] == '^' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut matched = false;
+    let mut first = true;
+    while i < p.len() {
+        if p[i] == ']' && !first {
+            return Some((if negated { !matched } else { matched }, i + 1));
+        }
+        first = false;
+        let item_start = if p[i] == '\\' {
+            i += 1;
+            let c = *p.get(i)?;
+            i += 1;
+            c
+        } else {
+            let c = p[i];
+            i += 1;
+            c
+        };
+        if i + 1 < p.len() && p[i] == '-' && p[i + 1] != ']' {
+            i += 1;
+            let item_end = if p[i] == '\\' {
+                i += 1;
+                let c = *p.get(i)?;
+                i += 1;
+                c
+            } else {
+                let c = p[i];
+                i += 1;
+                c
+            };
+            if item_start <= ch && ch <= item_end {
+                matched = true;
+            }
+        } else if ch == item_start {
+            matched = true;
+        }
+    }
+    None
 }
 
 /// Active intersection of zero or more `--filter=<spec>` expressions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ObjectFilter {
     specs: Vec<ObjectFilterSpec>,
+    sparse_matchers: Vec<CompiledSparsePatterns>,
 }
 
 impl ObjectFilter {
     pub(super) fn new(specs: Vec<ObjectFilterSpec>) -> Self {
-        Self { specs }
+        Self {
+            specs,
+            sparse_matchers: Vec::new(),
+        }
     }
 
     pub(super) fn is_active(&self) -> bool {
         !self.specs.is_empty()
+    }
+
+    /// Return all `sparse:oid=<spec>` targets referenced anywhere inside this
+    /// filter (including inside `combine:...`) in declaration order.
+    pub(super) fn sparse_oid_specs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for spec in &self.specs {
+            collect_sparse_oid_specs(spec, &mut out);
+        }
+        out
+    }
+
+    /// Attach compiled sparse pattern lists loaded for every `sparse:oid=`
+    /// sub-filter.
+    pub(super) fn set_sparse_matchers(&mut self, matchers: Vec<CompiledSparsePatterns>) {
+        self.sparse_matchers = matchers;
+    }
+
+    /// Whether any `sparse:oid=` matcher is attached.
+    pub(super) fn has_sparse_filter(&self) -> bool {
+        !self.sparse_matchers.is_empty() || !self.sparse_oid_specs().is_empty()
+    }
+
+    /// Whether this filter only depends on object types (so a pack `.bitmap`
+    /// type bitset can evaluate it without reading blobs or tree paths).
+    pub(super) fn is_bitmap_compatible(&self) -> bool {
+        self.specs.iter().all(spec_is_bitmap_compatible)
+    }
+
+    /// Whether a blob at `path` passes all active `sparse:oid=` filters.
+    pub(super) fn allows_blob_sparse_path(&self, path: &str) -> bool {
+        self.sparse_matchers
+            .iter()
+            .all(|matcher| matcher.allows_blob_path(path))
     }
 
     /// Return the tightest `tree:<depth>` limit across all active sub-filters,
@@ -133,13 +465,39 @@ enum BlobDecision {
     AcceptIfSmallerThan(u64),
 }
 
+fn collect_sparse_oid_specs(spec: &ObjectFilterSpec, out: &mut Vec<String>) {
+    match spec {
+        ObjectFilterSpec::SparseOid(oid_spec) => out.push(oid_spec.clone()),
+        ObjectFilterSpec::Combine(parts) => {
+            for part in parts {
+                collect_sparse_oid_specs(part, out);
+            }
+        }
+        ObjectFilterSpec::BlobNone
+        | ObjectFilterSpec::BlobLimit(_)
+        | ObjectFilterSpec::TreeDepth(_)
+        | ObjectFilterSpec::ObjectType(_) => {}
+    }
+}
+
+fn spec_is_bitmap_compatible(spec: &ObjectFilterSpec) -> bool {
+    match spec {
+        ObjectFilterSpec::BlobNone | ObjectFilterSpec::ObjectType(_) => true,
+        ObjectFilterSpec::Combine(parts) => parts.iter().all(spec_is_bitmap_compatible),
+        ObjectFilterSpec::BlobLimit(_)
+        | ObjectFilterSpec::TreeDepth(_)
+        | ObjectFilterSpec::SparseOid(_) => false,
+    }
+}
+
 fn spec_min_tree_depth(spec: &ObjectFilterSpec) -> Option<usize> {
     match spec {
         ObjectFilterSpec::TreeDepth(depth) => Some(*depth),
         ObjectFilterSpec::Combine(parts) => parts.iter().filter_map(spec_min_tree_depth).min(),
         ObjectFilterSpec::BlobNone
         | ObjectFilterSpec::BlobLimit(_)
-        | ObjectFilterSpec::ObjectType(_) => None,
+        | ObjectFilterSpec::ObjectType(_)
+        | ObjectFilterSpec::SparseOid(_) => None,
     }
 }
 
@@ -149,7 +507,8 @@ fn spec_allows_commit(spec: &ObjectFilterSpec) -> bool {
         ObjectFilterSpec::Combine(parts) => parts.iter().all(spec_allows_commit),
         ObjectFilterSpec::BlobNone
         | ObjectFilterSpec::BlobLimit(_)
-        | ObjectFilterSpec::TreeDepth(_) => true,
+        | ObjectFilterSpec::TreeDepth(_)
+        | ObjectFilterSpec::SparseOid(_) => true,
     }
 }
 
@@ -159,7 +518,8 @@ fn spec_allows_tag(spec: &ObjectFilterSpec) -> bool {
         ObjectFilterSpec::Combine(parts) => parts.iter().all(spec_allows_tag),
         ObjectFilterSpec::BlobNone
         | ObjectFilterSpec::BlobLimit(_)
-        | ObjectFilterSpec::TreeDepth(_) => true,
+        | ObjectFilterSpec::TreeDepth(_)
+        | ObjectFilterSpec::SparseOid(_) => true,
     }
 }
 
@@ -170,7 +530,9 @@ fn spec_allows_tree_at_depth(spec: &ObjectFilterSpec, depth: usize) -> bool {
         ObjectFilterSpec::Combine(parts) => parts
             .iter()
             .all(|part| spec_allows_tree_at_depth(part, depth)),
-        ObjectFilterSpec::BlobNone | ObjectFilterSpec::BlobLimit(_) => true,
+        ObjectFilterSpec::BlobNone
+        | ObjectFilterSpec::BlobLimit(_)
+        | ObjectFilterSpec::SparseOid(_) => true,
     }
 }
 
@@ -192,6 +554,7 @@ fn spec_blob_requirement(spec: &ObjectFilterSpec, depth: usize) -> BlobDecision 
                 BlobDecision::Reject
             }
         }
+        ObjectFilterSpec::SparseOid(_) => BlobDecision::Accept,
         ObjectFilterSpec::Combine(parts) => {
             let mut min_limit: Option<u64> = None;
             for part in parts {
@@ -219,7 +582,7 @@ fn invalid_filter_spec(raw: &str) -> CliError {
 
 /// Parse one `--filter=<spec>` string using Git's exact validation rules and
 /// diagnostics (ADR-RL-08 / RL-12).
-pub(super) fn parse_filter_spec(raw: &str) -> CliResult<ObjectFilterSpec> {
+pub(crate) fn parse_filter_spec(raw: &str) -> CliResult<ObjectFilterSpec> {
     parse_filter_spec_bounded(raw, 0)
 }
 
@@ -279,13 +642,11 @@ fn parse_filter_spec_bounded(raw: &str, depth: usize) -> CliResult<ObjectFilterS
                 .with_exit_code(129),
         );
     }
-    if raw.starts_with("sparse:oid=") {
-        return Err(CliError::failure(format!(
-            "--filter={raw} is not supported by libra rev-list"
-        ))
-        .with_stable_code(StableErrorCode::Unsupported)
-        .with_exit_code(128)
-        .with_hint(HINT_SPARSE_OID_UNSUPPORTED));
+    if let Some(oid_spec) = raw.strip_prefix("sparse:oid=") {
+        if oid_spec.is_empty() {
+            return Err(invalid_filter_spec(raw));
+        }
+        return Ok(ObjectFilterSpec::SparseOid(oid_spec.to_string()));
     }
 
     Err(invalid_filter_spec(raw))

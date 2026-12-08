@@ -687,3 +687,9 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 
 - 支持通用重复 `--filter` 组合（`--filter=combine:...`）、输出 Git 兼容的 `GIT_TRACE` `pack-objects --filter=combine` 跟踪行，并接入网络传输的 `--filter` 协商（`CFP-10`）。
 - 对齐 `sparse:oid=` 错误文案（如 `'main:no-such-name'`），并在 Git、Libra 与网络远端统一校验稀疏过滤器（`CFP-11`）。
+## Wave AF 补充说明（`GIC-13`、`CFP-07`、`CFP-13`、`GAW-04`）
+
+- **`--template=<dir>`（`GIC-13` / `#942`）**：将模板目录透传至目标仓库初始化（`TC-3565`）。
+- **指针布局与 `--reference`（`CFP-07` / `#740`）**：移除 `pointer_layout_permits` 后，`clone --separate-git-dir` 仓库支持全部读写命令并持久化 `core.worktree`；`--reference` 与 `LocalClient::from_path` 支持 `gitdir:` 指针解析。
+- **`--ref-storage-format`（`CFP-13` / `#750`）**：支持 `files`/`reftable`/`sqlite`/`redb`，为 `files`/`reftable` 持久化 `extensions.refstorage` 与 `core.repositoryformatversion=1`。
+- **递归子模块克隆（`GAW-04` / `#552`）**：已落地 `--recurse-submodules[=<pathspec>]`/`--recursive`、`--shallow-submodules`/`--no-shallow-submodules`、`--remote-submodules`、`--also-filter-submodules`/`--no-also-filter-submodules` 与 `-j`/`--jobs <N>`，联动 [`libra submodule`](./submodule.md)。

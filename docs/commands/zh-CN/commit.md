@@ -604,3 +604,7 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 - 支持 `--dry-run -p` 与交互预览模式（`TC-0917`；`CSN-08`）。
 - 除非显式传入 `--allow-empty-message`，否则拒绝空正文的 `amend!` fixup 提交（`TC-0966`、`TC-0967`；`CSN-11`）。
 - `-t`/`--template` 正确执行 `prepare-commit-msg` 钩子并在默认 cleanup 下保持未改编辑器检查（`TC-1001`；`CSN-12`）。
+## Wave AF 补充说明（`CSN-09`、`CSN-13`）
+
+- **`commit-msg` 钩子（`CSN-09` / `#778`）**：按 `core.hooksPath` -> `.libra/hooks` -> `.git/hooks` 执行 `commit-msg` 钩子并应用消息改写，遵循 `--no-verify`；不可读全局配置容错跳过，损坏本地配置在 SQLite 与 Redb 上 fail-closed。
+- **Scissors 清理对齐（`CSN-13` / `#982`）**：支持 0 列 scissors 标记、不带 `-e` 的显式 `-F <file> --cleanup=scissors`，以及遵循 `core.commentChar` 的 4 行 `MERGE_MSG`/`SQUASH_MSG` 截断块。

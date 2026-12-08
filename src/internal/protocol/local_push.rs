@@ -2068,6 +2068,8 @@ mod sqlite_tests {
 
 #[cfg(test)]
 mod receive_config_store_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use async_trait::async_trait;
 
     use super::*;
@@ -2078,8 +2080,6 @@ mod receive_config_store_tests {
             StorageBackendKind, StorageResult,
         },
     };
-
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Debug)]
     struct CallIndexFailingConfigStore {

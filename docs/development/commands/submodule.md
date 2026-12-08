@@ -1,23 +1,53 @@
-# `submodule` 开发策略（Issue #552 / D1）
+# `libra submodule` 开发设计
 
-## 结论
+## 命令实现目标
 
-依据 [`_compatibility.md`](_compatibility.md) 中的 **D1** 与 [`issues/552.md`](../plan/issues/552.md) ADR-SM-01，Libra 维持 `submodule` 为有意不支持，不新增 `Commands::Submodule` variant，也不新增 `src/command/submodule.rs`。
+`libra submodule`（Wave AF `GAW-04` / `#552`，重开并取代历史 D1/D4 拒绝边界）在 SQLite 与 Redb 双后端上提供 Git 兼容的子模块生命周期管理命令，覆盖 `.gitmodules` 读写、`0o160000` gitlink 索引与检出、浅子模块推荐（`TC-0660`）以及与 `libra clone --recurse-submodules` 的完整协同。
 
-顶层解析失败路径 `src/cli.rs::classify_parse_error` 中的 `DECLINED_TOP_LEVEL_COMMANDS` 表精确匹配顶层未知子命令 `"submodule"`（同时经 `find_subcommand_index` 从 live clap 元数据推导全局选项值形态，并支持 `--` 之后的顶层 `submodule`），直接构造：
+## 对比 Git 与兼容性
 
-- `CliError::failure(...).with_stable_code(StableErrorCode::Unsupported)`（不调用 `with_exit_code`，由默认退出码模型映射为默认 `128`、`LIBRA_FINE_EXIT_CODES=1` 时 `8`）；
-- 跳过 `top_level_unknown_command_hints(err)`，避免生成未知命令文案或误导性的相似命令提示；
-- `expand_git_aliases` 对命中 `DECLINED_TOP_LEVEL_COMMANDS` 的顶层 token 提前退出，保证仓库内调用不打开 SQLite、不触发 WAL/SHM、配置或 `.gitmodules` 读写（零写入）。
+- 兼容级别：`partial`。
+- 已对齐面：11 个核心子命令（`status`、`add`、`init`、`update`、`deinit`、`foreach`、`sync`、`set-url`、`set-branch`、`summary`、`absorbgitdirs`）、无子命令默认 `status`、`.gitmodules` 与本地配置同步、`0o160000` gitlink 条目、`<gitdir>/modules/<name>/` 吸收与 `gitdir:` 指针布局、`--[no-]recommend-shallow`、`foreach` 环境变量（`$name`/`$sm_path`/`$displaypath`/`$sha1`/`$toplevel`）、`clone --recurse-submodules` / `--shallow-submodules` / `--remote-submodules` / `--also-filter-submodules` / `-j`，以及 `--json` / `--machine` 结构化输出。
+- 仍延后项：`grep --recurse-submodules` 子模块内容检索（`DEFER-SM-03`）。
 
-## 范围与边界
+## 设计方案
 
-- **SM-01 交付：** enum 外精确识别、基于 clap 元数据的全局参数定位（必需值 `--progress`/`--max-connections`、可选 `require_equals=true` 的 `--color`/`--json`/`-J`、布尔参数与 `--`）、稳定错误码 `LBR-UNSUPPORTED-001`、D1 / 不执行任何子模块操作主消息、默认 128 / fine 8 退出码、JSON/machine 最终退出码一致、仓库内外零写入、未知/已移除/非顶层/参数值回归（`tests/compat/matrix_alignment.rs` 中 `sm01_a01`..`sm01_a44` 共 44 门）。
-- **SM-05 交付：** 在 `DECLINED_TOP_LEVEL_COMMANDS` 的 `submodule` 条目上添加最多两条有限替代提示：第一条给出目标目录不存在的独立 `libra clone <submodule-url> <independent-dir>`（明确不替父仓库执行 `submodule init`/`update` 且不固定父仓库 gitlink，并指向 `docs/commands/submodule.md`），第二条给出 package manager / vendoring 选择（明确已有 `160000` gitlink 会保留但不会检出）；覆盖 `tests/compat/matrix_alignment.rs` 中 `sm05_a01`..`sm05_a08` 共 8 门。
-- **延后项：** `submodule` 命令族与 `.gitmodules`/gitlink 检出（DEFER-SM-01）、`clone --recurse-submodules`（DEFER-SM-02）、`grep --recurse-submodules` 递归内容搜索（DEFER-SM-03）、未来若注册可见 variant 时的 EXAMPLES 三守卫（DEFER-SM-04）。
+- 入口与分发：已公开接入 `src/cli.rs::Commands::Submodule`，并由 `src/command/mod.rs` 导出 `pub mod submodule;`。
+- 源码分层：
+  - 主命令与 11 子命令实现：`src/command/submodule.rs`（`SubmoduleArgs`、`SubmoduleSubcommand`、`SubmoduleStatusRecord`、`CloneSubmoduleOptions`、`execute_safe` 及各子命令处理函数）。
+  - `.gitmodules` 解析与写入：`crates/libra-core/src/internal/gitmodules.rs` 与 `src/internal/gitmodules.rs`。
+  - `clone` 集成：`src/command/clone.rs` 在克隆完成后按 `CloneSubmoduleOptions` 递归初始化和更新子模块。
+  - 指针布局支撑：`CFP-07` 移除 `pointer_layout_permits` 后，被吸收至 `modules/<name>/` 的子模块可通过 `gitdir:` 指针运行全量读写命令。
 
-## 验收命令
-
-```bash
-source .env.test && cargo nextest run --test compat_matrix_alignment --no-tests=fail -E 'test(/^sm01_a/) or test(/^sm05_a/)'
+```mermaid
+flowchart TD
+    A["入口与分发<br/>src/cli.rs::Commands::Submodule"] --> B["src/command/submodule.rs<br/>11 个子命令 + CloneSubmoduleOptions"]
+    B --> C["internal/gitmodules.rs<br/>.gitmodules 读写与解析"]
+    B --> D["0o160000 gitlink 索引 + modules/ gitdir 指针"]
+    B --> E["SQLite / Redb 双后端配置与对象操作"]
 ```
+
+- 副作用边界：`status` 与 `summary` 严格只读；写子命令按需更新 `.gitmodules`、本地配置、主仓索引 gitlink 条目与子模块工作树/元目录，并通过 `CwdAndHashGuard` 恢复当前工作目录与全局 `HashKind`。
+
+## 实现历史
+
+- 2026-11（`issues/552.md` `SM-01`/`SM-05`）：曾按 D1 政策在 `Commands` 枚举之外显式拒绝顶层 `submodule`。
+- 2026-12-07 Wave AF（`GAW-04` / `#552`）：重开并取代 D1/D4，完整交付 `libra submodule` 11 个子命令、`.gitmodules`、`0o160000` gitlink、浅子模块推荐（`TC-0660`）以及 `clone --recurse-submodules` 全家桶；双后端集成测试落位 `tests/command/submodule_test.rs`。
+
+## 当前状态
+
+- 公开状态：已公开；模块状态：已导出。
+- 用户文档：`docs/commands/submodule.md`、`docs/commands/zh-CN/submodule.md`。
+- Synopsis：`libra submodule [--quiet] [--cached] [SUBCOMMAND]`。
+- 公开子命令：`status`、`add`、`init`、`update`、`deinit`、`foreach`、`sync`、`set-url`、`set-branch`、`summary`、`absorbgitdirs`。
+
+## 还未实现的功能
+
+| 类别 | 未完成项 | 当前处理 |
+|---|---|---|
+| 跨命令联动 | `grep --recurse-submodules` 递归检索子模块内容（`DEFER-SM-03`） | 保持延后，由 `#535` / `DEFER-GP-04` 后续承接。 |
+
+## 维护要求
+
+- 改进本命令前，必须先阅读并遵循 [docs/development/commands/_general.md](_general.md)。
+- 任何行为变更都要先核对 `src/command/submodule.rs` 与 `crates/libra-core/src/internal/gitmodules.rs`，再同步 `COMPATIBILITY.md`、`docs/commands/{,zh-CN/}submodule.md`、`docs/development/plan/plan-20260923-coverage.tsv` 和 `tests/command/submodule_test.rs`。

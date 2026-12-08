@@ -195,3 +195,7 @@ clean -ff removes nested repositories with -d.
 clean honors clean.requireForce.
 
 clean -e matches directory and basename prefixes.
+## Wave AF 补充说明（`GAW-06`）
+
+- **`read_dir` 前排除目录剪枝（`GAW-06` / `#735`）**：`clean -ffdxn -e <dir>` 在调用 `read_dir` 前剪枝被排除目录，并在 `GIT_TRACE2_PERF` 中统计 `directories-visited`（`TC-0558`）。
+- **嵌套仓库移除（`TC-0552`）**：`clean -f -f -d` 在 SQLite 与 Redb 双后端上一致移除未跟踪的嵌套仓库。

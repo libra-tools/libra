@@ -839,3 +839,8 @@ By default, `ext::` remote specs are denied before SSH spec parsing and before a
 - Supports `push.default` fallback (`nothing`, `current`, `upstream`/`tracking`, `simple`, `matching`), `push.autoSetupRemote`, `HEAD` refspecs, `tag <name>` shorthand, and `-u :<branch>` deletion (`CFP-03`).
 - Supports `+` forced refspecs, `--signed[=<true|false|if-asked>]` / `--no-signed`, `--receive-pack` / `--exec` push-certificate delivery and server-side receive hooks, and aligned multi-remote DWIM track hints (`CFP-04`).
 - Expands `remotes.<group>` push groups and rejects combining `--atomic` with a remote group (`TC-2158`, `TC-2266`; `CFP-20`).
+## Wave AF Notes (`CFP-02` — closes `#531`)
+
+- **Non-atomic partial push (`DEFER-PS-03`)**: without `--atomic`, fast-forward refs update while rejected refs report `! [rejected]` and exit with status `1`.
+- **Default push remote precedence (`DEFER-PS-04/06`)**: resolves `branch.<name>.pushRemote` > `remote.pushDefault` > `branch.<name>.remote`, and aligns detached-HEAD / empty-repository `--all` / `--branches` handling.
+- **Anonymous `-u` & progress (`DEFER-PS-07/09/10`)**: bare/anonymous `-u` writes atomic config-only upstream entries without polluting `refs/remotes/*`, and TTY pushes automatically emit Git-aligned 5-line progress output.

@@ -91,3 +91,6 @@ Triple-dot specs resolve to the symmetric-difference tuple: right tip, left tip,
 
 - 2026-12-06（Wave AD `PLM-10` / `#947`）：`--show-ref-format` 别名支持 SQLite/Redb 双后端报告（`sqlite`/`redb`），并新增 `--all`、`--branches`、`--tags`、`--remotes`、`--glob`、`--exclude`、`--exclude-hidden`、`--not` 引用选择伪选项。
 - 2026-12-06（Wave AE `PLM-04` / `#539`）：可重复 `--short[=<n>]` 与 `core.abbrev`、`--abbrev-ref` 原始 OID 处理、`--sq` 输出及 `search_checked` 错误传播。
+## Wave AF（2026-12-07，`CFP-13` / `#750`）
+
+- `--show-ref-storage-format` 优先读取 `extensions.refstorage`（`files`/`reftable`），否则回落至当前后端（`sqlite`/`redb`）。

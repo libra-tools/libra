@@ -1273,3 +1273,8 @@ flag only affects the human rendering layer.
 ## Wave AE Notes (`DFP-28`)
 
 - Applies per-driver `diff.<driver>.xfuncname` and `diff.<driver>.funcname` hunk-header patterns in `libra log -p`.
+## Wave AF Notes (`CSR2-03`, `LSD-03`, `LSD-19`, `LSD-21`..`LSD-26`)
+
+- **Combined merge diff & color-moved (`LSD-03`, `LSD-25`)**: colorizes combined `diff --cc` headers/hunks with `--stat` column alignment and `--color-moved` (`blocks`/`zebra`/`dimmed-zebra`), adds `--no-color-moved-ws` (`DEFER-DIFF-14`).
+- **Diff format flags (`LSD-19`, `LSD-21`, `LSD-22`)**: adds `--summary`, `--line-prefix=<prefix>`, `--binary`, `--inter-hunk-context=<n>`, `--output-indicator-new`/`old`/`context`, and `--full-diff`; aligns `--word-diff*` with `-L`, `--no-prefix`, and root commits; and validates `-L` diff-format incompatibilities before path checks (exit `128`).
+- **Filtering, reversal & `-L` (`CSR2-03`, `LSD-23`, `LSD-24`, `LSD-26`)**: `--find-object` resolves abbreviated OIDs/specs and rejects non-blob/tree objects (exit `128`); `-R` performs genuine diff-input reversal (including `-L -R`); `-L` fixes unborn orphan repos (`TC-1787`), exact renames, and clean-merge skipping; and `--diff-filter` applies per-file across all modes (including root commits, hyphen values, and exit-`129` `unknown change class` diagnostics).

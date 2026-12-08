@@ -1366,7 +1366,12 @@ pub(crate) async fn resolve_current_head_commit_including_non_heads()
 }
 
 /// Analyze a non-force `HEAD -> target_commit` transition using Git's 2-way
-/// merge rules (`CSR-15a`, `CSR-18`, `CSR-20`):
+/// merge rules (`CSR-15a`, `CSR-18`, `CSR-20`, `CSR2-03`, `CSR2-12`):
+/// - When `head_commit` is `None` (unborn or D/F-colliding unborn `HEAD`),
+///   `head_tree` is treated as empty: staged-only paths absent from
+///   `target_commit` (without D/F collisions) are placed into `preserve_paths`
+///   so they stay staged, and index entries already matching `target_commit`
+///   are absorbed (preserving any unstaged worktree edit on them).
 /// - Local staged/unstaged edits on paths unchanged between `HEAD` and
 ///   `target_commit` (with no D/F collision against `target_commit`) are
 ///   collected into `preserve_paths` and carried over untouched.
@@ -1376,21 +1381,33 @@ pub(crate) async fn resolve_current_head_commit_including_non_heads()
 /// - Untracked files that would be overwritten by `target_commit` are rejected
 ///   with `LBR-CONFLICT-002`.
 async fn plan_two_way_switch(
-    head_commit: ObjectHash,
+    head_commit: Option<ObjectHash>,
     target_commit: ObjectHash,
 ) -> Result<SwitchTransitionPlan, SwitchError> {
-    let current_index =
-        Index::load(path::index()).map_err(|err| SwitchError::StatusCheck(err.to_string()))?;
+    let index_path = path::index();
+    let current_index = if index_path.exists() {
+        Index::load(&index_path).map_err(|err| SwitchError::StatusCheck(err.to_string()))?
+    } else {
+        Index::new()
+    };
     ensure_index_has_no_unmerged_entries(&current_index)?;
 
     let unstaged =
         status::changes_to_be_staged().map_err(|err| SwitchError::StatusCheck(err.to_string()))?;
-    let head_tree_snapshot = status::load_head_tree_snapshot(&head_commit)
-        .map_err(|err| SwitchError::StatusCheck(err.to_string()))?;
+    let head_tree_snapshot = match head_commit {
+        Some(oid) => Some(
+            status::load_head_tree_snapshot(&oid)
+                .map_err(|err| SwitchError::StatusCheck(err.to_string()))?,
+        ),
+        None => None,
+    };
     let staged =
-        status::changes_to_be_committed_with_head(&current_index, Some(&head_tree_snapshot));
+        status::changes_to_be_committed_with_head(&current_index, head_tree_snapshot.as_ref());
 
-    let head_tree = commit_tree_entry_map(&head_commit)?;
+    let head_tree = match head_commit {
+        Some(oid) => commit_tree_entry_map(&oid)?,
+        None => HashMap::new(),
+    };
     let target_tree = commit_tree_entry_map(&target_commit)?;
 
     let unstaged_dirty: HashSet<PathBuf> = unstaged
@@ -1411,8 +1428,13 @@ async fn plan_two_way_switch(
     {
         dirty_paths.insert(path.clone());
     }
+    for entry in current_index.tracked_entries(0) {
+        if entry.flags.intent_to_add {
+            dirty_paths.insert(PathBuf::from(&entry.name));
+        }
+    }
 
-    let same_commit = head_commit == target_commit;
+    let same_commit = head_commit == Some(target_commit);
     let mut preserve_paths: HashSet<PathBuf> = HashSet::new();
     let mut conflicting_paths: Vec<PathBuf> = Vec::new();
     for dirty in dirty_paths {
@@ -1432,13 +1454,16 @@ async fn plan_two_way_switch(
             preserve_paths.insert(dirty);
             continue;
         }
-        // Git 2-way merge rule: when worktree matches index and the staged
-        // index entry already equals `target_commit` (with no D/F collision),
-        // the change is cleanly absorbed into `target_commit` without conflict.
-        if !df_collision && !unstaged_dirty.contains(&dirty) {
+        // Git 2-way merge rule: when the staged index entry (excluding
+        // intent-to-add placeholders) already equals `target_commit` with no
+        // D/F collision, the path is cleanly absorbed into `target_commit`; if
+        // the working tree has an unstaged edit on that matching entry, add it
+        // to `preserve_paths` so the worktree modification survives untouched.
+        if !df_collision {
             let index_entry = dirty
                 .to_str()
                 .and_then(|s| current_index.get(s, 0))
+                .filter(|entry| !entry.flags.intent_to_add)
                 .map(|entry| (entry.hash, entry.mode));
             let target_normalized = target_entry.map(|(hash, mode)| {
                 let mode_bits = match mode {
@@ -1451,6 +1476,9 @@ async fn plan_two_way_switch(
                 (*hash, mode_bits)
             });
             if index_entry == target_normalized {
+                if unstaged_dirty.contains(&dirty) {
+                    preserve_paths.insert(dirty);
+                }
                 continue;
             }
         }
@@ -1479,32 +1507,24 @@ async fn plan_two_way_switch(
 }
 
 /// Working-tree precondition before switching to `target_commit`. Without
-/// `--force`, when `HEAD` points to a commit (whether identical to or
-/// different from `target_commit`), applies 2-way merge carry-over for
-/// non-conflicting local edits and rejects conflicting or untracked-overwrite
-/// paths (`CSR-15a`, `CSR-18`, `CSR-20`, `CSR2-12`). With `--force`, local
-/// tracked changes and D/F-blocking entries may be replaced while exact
-/// untracked file overwrites and non-empty gitlink directories remain guarded.
+/// `--force`, applies Git's 2-way merge carry-over for both committed `HEAD`
+/// (same or different commit) and unborn/D/F `HEAD` (`head_commit == None`),
+/// preserving non-conflicting local/staged edits and rejecting conflicting or
+/// untracked-overwrite paths (`CSR-15a`, `CSR-18`, `CSR-20`, `CSR2-03`,
+/// `CSR2-12`). With `--force`, local tracked changes and D/F-blocking entries
+/// may be replaced while exact untracked file overwrites and non-empty gitlink
+/// directories remain guarded.
 pub(crate) async fn ensure_switch_clean_or_force_with_plan(
     force: bool,
     target_commit: ObjectHash,
-    output: &OutputConfig,
+    _output: &OutputConfig,
 ) -> Result<SwitchTransitionPlan, SwitchError> {
     let plan = if force {
         ensure_no_untracked_overwrite_for_force(target_commit)?;
         SwitchTransitionPlan::default()
     } else {
         let head_commit = resolve_current_head_commit_including_non_heads().await?;
-        match head_commit {
-            Some(head_oid) => plan_two_way_switch(head_oid, target_commit).await?,
-            None => {
-                let current_index = Index::load(path::index())
-                    .map_err(|err| SwitchError::StatusCheck(err.to_string()))?;
-                ensure_index_has_no_unmerged_entries(&current_index)?;
-                ensure_clean_status_for_commit(target_commit, output).await?;
-                SwitchTransitionPlan::default()
-            }
-        }
+        plan_two_way_switch(head_commit, target_commit).await?
     };
     // Creation/reset callers must reject unsafe restores before changing refs.
     restore::preflight_worktree_restore_to_commit_with_options(
@@ -6616,11 +6636,17 @@ pub(crate) async fn restore_to_commit_with_options(
     commit_id: ObjectHash,
     force: bool,
     preserve_paths: &HashSet<PathBuf>,
-    _output: &OutputConfig,
+    output: &OutputConfig,
 ) -> Result<(), SwitchError> {
-    restore::restore_to_commit_with_options(commit_id, force, preserve_paths)
-        .await
-        .map_err(CliError::from)?;
+    let progress_mode = restore::RestoreProgressMode::from_output_and_flags(false, output);
+    restore::restore_to_commit_with_options_and_progress(
+        commit_id,
+        force,
+        preserve_paths,
+        progress_mode,
+    )
+    .await
+    .map_err(CliError::from)?;
     Ok(())
 }
 

@@ -1,27 +1,35 @@
 //! Implements `rev-list` to enumerate commits reachable from revisions.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    io::Read,
+};
 
 use clap::Parser;
 use git_internal::{
     hash::ObjectHash,
-    internal::object::{
-        commit::Commit,
-        tree::{TreeItem, TreeItemMode},
+    internal::{
+        object::{commit::Commit, tree::TreeItemMode},
+        pack::pack_index::{parse_idx_v1, parse_idx_v2},
     },
 };
+use libra_core::internal::pack_bitmap::{EwahBitmap, parse_pack_bitmap};
 
+#[cfg(test)]
+use crate::command::rev_list_input::ref_is_hidden;
 use crate::{
     command::rev_list_input::{
-        RevListInputItem, normalize_full_ref_glob, normalize_short_ref_glob, ref_is_hidden,
-        wildmatch,
+        RevListInputItem, git_namespace_prefix, normalize_full_ref_glob, normalize_short_ref_glob,
+        ref_is_hidden_in_namespace, wildmatch,
     },
     internal::{branch::Branch, config::ConfigKv, head::Head},
     utils::{
         client_storage::ClientStorage,
         error::{CliError, CliResult, StableErrorCode},
         output::{OutputConfig, emit_json_data},
-        path, util,
+        path,
+        storage::local::DiskInfoReader,
+        util,
     },
 };
 
@@ -33,6 +41,7 @@ mod rev_list_children;
 mod rev_list_filter;
 #[path = "rev_list_filter_spec.rs"]
 mod rev_list_filter_spec;
+pub(crate) use rev_list_filter_spec::{ObjectFilterSpec, parse_filter_spec};
 #[path = "rev_list_objects.rs"]
 mod rev_list_objects;
 #[path = "rev_list_output.rs"]
@@ -54,15 +63,13 @@ use rev_list_filter::{
     commit_matches_parent_count, commit_matches_time_window, filter_commits_by_pathspecs,
     filter_commits_full_history, parent_count_filter, resolve_rev_list_counts,
     rev_list_author_filter, rev_list_committer_filter, rev_list_message_filter,
-    rev_list_time_window, sort_rev_list_commits,
+    rev_list_time_window, sort_rev_list_commits, sort_rev_list_commits_topo,
 };
-use rev_list_filter_spec::resolve_object_filter;
-#[cfg(test)]
-use rev_list_filter_spec::{ObjectFilter, ObjectFilterSpec, parse_filter_spec};
+use rev_list_filter_spec::{CompiledSparsePatterns, ObjectFilter, resolve_object_filter};
 use rev_list_objects::{
-    HASH_SET_ENTRY_BYTES, MAX_OBJECT_WALK_DEPTH, MAX_TAG_PEEL_DEPTH, ObjectWalkBudget,
-    ObjectWalkOptions, ObjectWalkSource, RevListEvent, collect_rev_list_events_with_budget,
-    commit_memory_bytes, is_missing_object_error, load_local_commit_bounded,
+    HASH_SET_ENTRY_BYTES, MAX_TAG_PEEL_DEPTH, ObjectWalkBudget, ObjectWalkOptions,
+    ObjectWalkSource, RevListEvent, collect_rev_list_events_with_budget, commit_memory_bytes,
+    is_missing_object_error, load_local_blob_bounded, load_local_commit_bounded,
     load_local_tree_bounded, object_load_cli_error, string_set_entry_bytes,
     tree_items_memory_bytes,
 };
@@ -71,7 +78,10 @@ use rev_list_objects::{
     LoadedCommit, LoadedTag, LoadedTree, PendingObject, PendingObjectKind, UninterestingObject,
     collect_rev_list_events,
 };
-use rev_list_output::{REV_LIST_EXAMPLES, RevListEntry, RevListOutput, emit_human_rev_list};
+use rev_list_output::{
+    REV_LIST_EXAMPLES, RevListEntry, RevListMissingInfo, RevListOutput, emit_human_rev_list,
+    parse_rev_list_pretty,
+};
 #[cfg(test)]
 use rev_list_output::{
     RevListObject, commit_prefix_marker, format_rev_list_object, format_rev_list_object_nul,
@@ -102,6 +112,9 @@ pub enum MissingAction {
     AllowAny,
     /// Skip missing objects and append `?<oid>` lines.
     Print,
+    /// Skip missing objects and append `?<oid>` lines with path and object type metadata.
+    #[value(name = "print-info")]
+    PrintInfo,
     /// Skip missing objects reachable from a configured promisor remote's
     /// remote-tracking refs (`refs/remotes/<name>/*` where
     /// `remote.<name>.promisor=true`); fail with `LBR-REPO-002` for any
@@ -217,12 +230,56 @@ pub struct RevListArgs {
     )]
     pub exclude_hidden: Vec<String>,
 
-    /// Show commits in committer-date order (newest first). This is Libra's
-    /// default ordering, so the flag is accepted for Git compatibility and
-    /// makes the ordering explicit. Libra does not additionally enforce Git's
-    /// topo constraint, which is only observable under committer-date skew.
+    /// Show commits in committer-date order (newest first).
     #[clap(long)]
     pub date_order: bool,
+
+    /// Show commits in topological order (children before parents, without
+    /// interleaving parallel lines of history).
+    #[clap(long = "topo-order")]
+    pub topo_order: bool,
+
+    /// Draw a text-based graphical representation of the commit history on the
+    /// left-hand side of the output. Implies `--topo-order`.
+    #[clap(long = "graph")]
+    pub graph: bool,
+
+    /// Pretty-print commit contents using a built-in format (`oneline`, `short`,
+    /// `medium`, `full`, `fuller`, `reference`, `raw`) or custom `format:<string>`
+    /// / `tformat:<string>` template.
+    #[clap(
+        long = "pretty",
+        value_name = "FORMAT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "medium"
+    )]
+    pub pretty: Option<String>,
+
+    /// Pretty-print commit contents using `<FORMAT>` (equivalent to `--pretty=<FORMAT>`).
+    #[clap(long = "format", value_name = "FORMAT")]
+    pub format: Option<String>,
+
+    /// Shorthand for `--pretty=oneline --abbrev-commit`.
+    #[clap(long = "oneline")]
+    pub oneline: bool,
+
+    /// Omit the `commit <oid>` header line when printing custom `--format` output.
+    #[clap(long = "no-commit-header", overrides_with = "commit_header")]
+    pub no_commit_header: bool,
+
+    /// Include the `commit <oid>` header line when printing custom `--format` output.
+    #[clap(long = "commit-header", overrides_with = "no_commit_header")]
+    pub commit_header: bool,
+
+    /// Read additional revision arguments (and optional `--` followed by paths)
+    /// from standard input.
+    #[clap(long = "stdin")]
+    pub stdin: bool,
+
+    /// Stop parsing options; treat subsequent tokens before `--` as revisions.
+    #[clap(long = "end-of-options")]
+    pub end_of_options: bool,
 
     /// Print only the number of commits after filters
     #[clap(long)]
@@ -274,14 +331,13 @@ pub struct RevListArgs {
     )]
     pub ancestry_path: Vec<String>,
 
-    /// Accepted as a no-op for Git compatibility (Libra does not maintain
-    /// packfile bitmap indexes and falls back to normal traversal; rejected
-    /// when combined with `-z`).
+    /// Use packfile reachability bitmaps (`.bitmap`) when available to
+    /// accelerate counting and disk-usage queries, falling back to normal
+    /// traversal when no usable bitmap exists.
     #[clap(long = "use-bitmap-index")]
     pub use_bitmap_index: bool,
 
-    /// Unsupported Git option; declared so Libra emits an explicit
-    /// `LBR-UNSUPPORTED-001` diagnostic instead of an unknown-argument error.
+    /// Print only objects that are not stored in a packfile.
     #[clap(long = "unpacked")]
     pub unpacked: bool,
 
@@ -428,8 +484,9 @@ pub struct RevListArgs {
 
     /// Omit objects from `--objects` output matching `<FILTER_SPEC>`
     /// (`blob:none`, `blob:limit=<n>[kmg]`, `tree:<depth>`,
-    /// `object:type=<commit|tag|tree|blob>`, `combine:<a>+<b>`). Repeatable
-    /// (filters are intersected); `--no-filter` clears previous filters.
+    /// `object:type=<commit|tag|tree|blob>`, `sparse:oid=<blob>`,
+    /// `combine:<a>+<b>`). Repeatable (filters are intersected); `--no-filter`
+    /// clears previous filters.
     #[clap(
         long = "filter",
         value_name = "FILTER_SPEC",
@@ -446,6 +503,11 @@ pub struct RevListArgs {
     /// line as well as objects reached during traversal.
     #[clap(long = "filter-provided-objects")]
     pub filter_provided_objects: bool,
+
+    /// Print a list of objects omitted by `--filter=<spec>`, each prefixed
+    /// with `~`.
+    #[clap(long = "filter-print-omitted")]
+    pub filter_print_omitted: bool,
 
     /// Print object names (paths) after each object ID under `--objects`
     /// (default; overrides `--no-object-names`, human output only).
@@ -467,11 +529,11 @@ pub struct RevListArgs {
 
     /// How to handle `--objects` entries whose object is missing from the
     /// repository: `error` (default) fails, `allow-any` drops them, `print`
-    /// drops them and appends `?<oid>` lines, and `allow-promisor` drops
-    /// missing objects reachable from a configured promisor remote's tracking
-    /// refs (`remote.<name>.promisor=true`) while failing on unattributed
-    /// missing objects. None of these actions trigger on-demand promisor
-    /// fetches.
+    /// drops them and appends `?<oid>` lines, `print-info` also includes
+    /// path and type metadata, and `allow-promisor` drops missing objects
+    /// reachable from a configured promisor remote's tracking refs
+    /// (`remote.<name>.promisor=true`) while failing on unattributed missing
+    /// objects. None of these actions trigger on-demand promisor fetches.
     #[clap(
         long = "missing",
         require_equals = true,
@@ -513,8 +575,8 @@ pub struct RevListArgs {
     pub do_walk: bool,
 
     /// Print the disk usage of the reachable objects instead of the commit list.
-    /// Value is `human` (default) or `raw` bytes.
-    #[clap(long = "disk-usage", value_name = "FORMAT", num_args = 0..=1, default_missing_value = "human", require_equals = true)]
+    /// Defaults to raw byte count; pass `human` for human-readable units.
+    #[clap(long = "disk-usage", value_name = "FORMAT", num_args = 0..=1, default_missing_value = "raw", require_equals = true)]
     pub disk_usage: Option<String>,
 
     /// Paths to limit the commit list after an explicit `--` separator
@@ -527,205 +589,469 @@ pub struct RevListArgs {
     pub(crate) scanned_inputs: Option<Vec<RevListInputItem>>,
 }
 
-/// Total on-disk size of the selected objects: loose objects use their
-/// compressed file size, packed objects their entry size in the pack (no
-/// decompression needed).
-async fn disk_usage_bytes(
-    commit_ids: &[String],
-    include_objects: bool,
-    budget: &mut ObjectWalkBudget,
-) -> CliResult<u64> {
-    const DISK_USAGE_CONTEXT: &str = "rev-list --disk-usage";
-    let pack_sizes = pack_disk_sizes();
-    let storage = if include_objects {
-        Some(ClientStorage::try_init(path::objects())?)
-    } else {
-        None
-    };
+/// Total on-disk size of the resolved objects using [`DiskInfoReader`]
+/// (loose objects use compressed file size; packed objects use pack entry size
+/// across v1/v2 pack indexes and alternates).
+fn disk_usage_bytes_from_output(result: &RevListOutput, want_objects: bool) -> CliResult<u64> {
+    let mut reader = DiskInfoReader::new(&path::objects());
     let mut seen: HashSet<ObjectHash> = HashSet::new();
-    for id in commit_ids {
+    let mut total: u64 = 0;
+
+    for id in &result.commits {
         let hash = crate::internal::object_format::parse_repo_oid(id)
             .map_err(|error| CliError::fatal(format!("bad object id '{id}': {error}")))?;
-        if !seen.insert(hash) {
-            continue;
-        }
-        budget.charge_retained(HASH_SET_ENTRY_BYTES, DISK_USAGE_CONTEXT)?;
-        if let Some(storage) = storage.as_ref() {
-            let commit_limit = budget.commit_read_limit(DISK_USAGE_CONTEXT)?;
-            let loaded_commit = load_local_commit_bounded(storage, &hash, commit_limit)
-                .map_err(|error| object_load_cli_error("commit", &hash, None, error))?;
-            budget.charge_decoded(loaded_commit.raw_bytes, DISK_USAGE_CONTEXT)?;
-            collect_tree_ids(storage, &loaded_commit.commit.tree_id, &mut seen, budget)?;
+        if seen.insert(hash)
+            && let Ok(Some(info)) = reader.object_disk_info(&hash)
+        {
+            total = total.saturating_add(info.disk_size);
         }
     }
-    Ok(seen
-        .into_iter()
-        .map(|hash| object_disk_size(&hash, &pack_sizes))
-        .sum())
-}
-
-fn pack_disk_sizes() -> HashMap<ObjectHash, u64> {
-    let mut sizes = HashMap::new();
-    let pack_dir = path::objects().join("pack");
-    let Ok(entries) = std::fs::read_dir(pack_dir) else {
-        return sizes;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("idx") {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let Ok(index) = super::verify_pack_index_v2::parse_idx_v2(&bytes) else {
-            continue;
-        };
-        let pack_path = path.with_extension("pack");
-        let Ok(metadata) = std::fs::metadata(&pack_path) else {
-            continue;
-        };
-        let Ok(entry_sizes) = super::verify_pack_decode::pack_entry_sizes(&index, metadata.len())
-        else {
-            continue;
-        };
-        sizes.extend(entry_sizes);
-    }
-    sizes
-}
-
-fn object_disk_size(hash: &ObjectHash, pack_sizes: &HashMap<ObjectHash, u64>) -> u64 {
-    if let Some(size) = pack_sizes.get(hash) {
-        return *size;
-    }
-    let text = hash.to_string();
-    let (dir, rest) = text.split_at(2);
-    std::fs::metadata(path::objects().join(dir).join(rest))
-        .map(|metadata| metadata.len())
-        .unwrap_or(0)
-}
-
-fn collect_tree_ids(
-    storage: &ClientStorage,
-    root_tree_id: &ObjectHash,
-    seen: &mut HashSet<ObjectHash>,
-    budget: &mut ObjectWalkBudget,
-) -> CliResult<()> {
-    const DISK_USAGE_CONTEXT: &str = "rev-list --disk-usage";
-    struct DiskUsageFrame {
-        tree_id: ObjectHash,
-        items: Vec<TreeItem>,
-        next_idx: usize,
-        charged_bytes: usize,
-    }
-
-    if seen.contains(root_tree_id) {
-        return Ok(());
-    }
-    let root_limit = budget.tree_read_limit(DISK_USAGE_CONTEXT)?;
-    let loaded_root = load_local_tree_bounded(storage, root_tree_id, root_limit)
-        .map_err(|error| object_load_cli_error("tree", root_tree_id, None, error))?;
-    budget.charge_decoded(loaded_root.raw_bytes, DISK_USAGE_CONTEXT)?;
-    budget.charge_retained(HASH_SET_ENTRY_BYTES, DISK_USAGE_CONTEXT)?;
-    seen.insert(*root_tree_id);
-
-    let root_frame_bytes = std::mem::size_of::<DiskUsageFrame>()
-        .saturating_add(tree_items_memory_bytes(&loaded_root.tree.tree_items))
-        .saturating_add(HASH_SET_ENTRY_BYTES);
-    budget.charge_frame(root_frame_bytes, DISK_USAGE_CONTEXT)?;
-
-    let mut active_ancestors = HashSet::new();
-    active_ancestors.insert(*root_tree_id);
-    let mut stack = vec![DiskUsageFrame {
-        tree_id: *root_tree_id,
-        items: loaded_root.tree.tree_items,
-        next_idx: 0,
-        charged_bytes: root_frame_bytes,
-    }];
-
-    while let Some(frame) = stack.last_mut() {
-        if frame.next_idx >= frame.items.len() {
-            if let Some(finished) = stack.pop() {
-                budget.release_frame(finished.charged_bytes);
-                active_ancestors.remove(&finished.tree_id);
+    if want_objects {
+        for obj in &result.objects {
+            let hash =
+                crate::internal::object_format::parse_repo_oid(&obj.oid).map_err(|error| {
+                    CliError::fatal(format!("bad object id '{}': {error}", obj.oid))
+                })?;
+            if seen.insert(hash)
+                && let Ok(Some(info)) = reader.object_disk_info(&hash)
+            {
+                total = total.saturating_add(info.disk_size);
             }
+        }
+    }
+    Ok(total)
+}
+
+/// Bitwise helpers on [`EwahBitmap`] for reachability queries.
+fn bitmap_xor(a: &EwahBitmap, b: &EwahBitmap) -> EwahBitmap {
+    let max_bits = a.bit_size().max(b.bit_size());
+    let mut out = EwahBitmap::with_capacity(max_bits);
+    let mut a_bits = HashSet::new();
+    for pos in a.iter_ones() {
+        a_bits.insert(pos);
+    }
+    let mut b_bits = HashSet::new();
+    for pos in b.iter_ones() {
+        b_bits.insert(pos);
+    }
+    for &pos in a_bits.symmetric_difference(&b_bits) {
+        out.set(pos);
+    }
+    out
+}
+
+fn bitmap_and_not(included: &EwahBitmap, excluded: &EwahBitmap) -> EwahBitmap {
+    let mut out = EwahBitmap::with_capacity(included.bit_size());
+    for pos in included.iter_ones() {
+        if !excluded.get(pos) {
+            out.set(pos);
+        }
+    }
+    out
+}
+
+fn bitmap_and(a: &EwahBitmap, b: &EwahBitmap) -> EwahBitmap {
+    let mut out = EwahBitmap::with_capacity(a.bit_size().min(b.bit_size()));
+    for pos in a.iter_ones() {
+        if b.get(pos) {
+            out.set(pos);
+        }
+    }
+    out
+}
+
+struct LoadedPackBitmap {
+    pack_sizes_by_pos: Vec<u64>,
+    oid_to_pack_pos: HashMap<ObjectHash, usize>,
+    commits_type: EwahBitmap,
+    trees_type: EwahBitmap,
+    blobs_type: EwahBitmap,
+    tags_type: EwahBitmap,
+    commit_bitmaps: HashMap<ObjectHash, EwahBitmap>,
+}
+
+const MAX_BITMAP_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_IDX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_bounded_file(file_path: &std::path::Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(file_path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn load_first_valid_pack_bitmap(objects_dir: &std::path::Path) -> Option<LoadedPackBitmap> {
+    let hash_kind = git_internal::hash::get_hash_kind();
+    let hash_len = hash_kind.size();
+    let pack_dir = objects_dir.join("pack");
+    let entries = std::fs::read_dir(&pack_dir).ok()?;
+    let mut bitmap_paths: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|ext| ext.to_str()) == Some("bitmap"))
+        .collect();
+    bitmap_paths.sort();
+
+    for bitmap_path in bitmap_paths {
+        let idx_path = bitmap_path.with_extension("idx");
+        let pack_path = bitmap_path.with_extension("pack");
+        let pack_len = std::fs::metadata(&pack_path).ok()?.len();
+        if pack_len < (hash_len as u64).saturating_add(12) {
             continue;
         }
-        budget.charge_entry(DISK_USAGE_CONTEXT)?;
-        let (item_id, item_mode) = {
-            let item = &frame.items[frame.next_idx];
-            frame.next_idx += 1;
-            (item.id, item.mode)
+        let Some(bitmap_bytes) = read_bounded_file(&bitmap_path, MAX_BITMAP_FILE_BYTES) else {
+            continue;
         };
-
-        match item_mode {
-            TreeItemMode::Tree => {
-                if active_ancestors.contains(&item_id) {
-                    return Err(CliError::fatal(format!(
-                        "cycle detected in tree object {item_id}"
-                    ))
-                    .with_stable_code(StableErrorCode::RepoCorrupt)
-                    .with_exit_code(128));
-                }
-                if seen.contains(&item_id) {
+        let Ok(parsed_bm) = parse_pack_bitmap(&bitmap_bytes, hash_kind) else {
+            continue;
+        };
+        let Some(idx_bytes) = read_bounded_file(&idx_path, MAX_IDX_FILE_BYTES) else {
+            continue;
+        };
+        let (idx_entries, idx_pack_checksum): (Vec<(ObjectHash, u64)>, Vec<u8>) =
+            if idx_bytes.len() >= 8 && &idx_bytes[0..4] == b"\xfftOc" {
+                let Ok(idx) = parse_idx_v2(&idx_bytes, hash_kind) else {
+                    continue;
+                };
+                if idx_bytes.len() < hash_len * 2 {
                     continue;
                 }
-                if stack.len() > MAX_OBJECT_WALK_DEPTH {
-                    return Err(CliError::fatal(format!(
-                        "tree nesting depth exceeds maximum allowed depth ({MAX_OBJECT_WALK_DEPTH})"
-                    ))
-                    .with_stable_code(StableErrorCode::RepoCorrupt)
-                    .with_exit_code(128));
+                let pack_cs =
+                    idx_bytes[idx_bytes.len() - hash_len * 2..idx_bytes.len() - hash_len].to_vec();
+                let entries = idx
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.hash, e.offset))
+                    .collect();
+                (entries, pack_cs)
+            } else if hash_kind == git_internal::hash::HashKind::Sha1 {
+                let Ok(idx) = parse_idx_v1(&idx_bytes) else {
+                    continue;
+                };
+                if idx_bytes.len() < hash_len * 2 {
+                    continue;
                 }
-                let sub_limit = budget.tree_read_limit(DISK_USAGE_CONTEXT)?;
-                let loaded_sub = load_local_tree_bounded(storage, &item_id, sub_limit)
-                    .map_err(|error| object_load_cli_error("tree", &item_id, None, error))?;
-                budget.charge_decoded(loaded_sub.raw_bytes, DISK_USAGE_CONTEXT)?;
-                budget.charge_retained(HASH_SET_ENTRY_BYTES, DISK_USAGE_CONTEXT)?;
-                let frame_bytes = std::mem::size_of::<DiskUsageFrame>()
-                    .saturating_add(tree_items_memory_bytes(&loaded_sub.tree.tree_items))
-                    .saturating_add(HASH_SET_ENTRY_BYTES);
-                budget.charge_frame(frame_bytes, DISK_USAGE_CONTEXT)?;
-                seen.insert(item_id);
-                active_ancestors.insert(item_id);
-                stack.push(DiskUsageFrame {
-                    tree_id: item_id,
-                    items: loaded_sub.tree.tree_items,
-                    next_idx: 0,
-                    charged_bytes: frame_bytes,
-                });
-            }
-            TreeItemMode::Commit => {}
-            _ => {
-                if !seen.contains(&item_id) {
-                    budget.charge_retained(HASH_SET_ENTRY_BYTES, DISK_USAGE_CONTEXT)?;
-                    seen.insert(item_id);
+                let pack_cs =
+                    idx_bytes[idx_bytes.len() - hash_len * 2..idx_bytes.len() - hash_len].to_vec();
+                let entries = idx
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.hash, e.offset))
+                    .collect();
+                (entries, pack_cs)
+            } else {
+                continue;
+            };
+
+        if parsed_bm.pack_checksum != idx_pack_checksum {
+            continue;
+        }
+
+        let mut by_offset: Vec<(u64, ObjectHash)> = idx_entries
+            .iter()
+            .map(|(oid, offset)| (*offset, *oid))
+            .collect();
+        by_offset.sort_by_key(|(offset, _)| *offset);
+
+        let pack_data_end = pack_len.saturating_sub(hash_len as u64);
+        let mut pack_sizes_by_pos = Vec::with_capacity(by_offset.len());
+        let mut oid_to_pack_pos = HashMap::with_capacity(by_offset.len());
+        for (pos, &(offset, oid)) in by_offset.iter().enumerate() {
+            let next_offset = by_offset
+                .get(pos + 1)
+                .map(|(next_off, _)| *next_off)
+                .unwrap_or(pack_data_end);
+            let entry_size = next_offset.saturating_sub(offset);
+            pack_sizes_by_pos.push(entry_size);
+            oid_to_pack_pos.insert(oid, pos);
+        }
+
+        // Decode XOR-chained commit bitmaps into standalone commit reachability sets.
+        let mut decoded_entries: Vec<EwahBitmap> =
+            Vec::with_capacity(parsed_bm.commit_bitmaps.len());
+        let mut commit_bitmaps: HashMap<ObjectHash, EwahBitmap> =
+            HashMap::with_capacity(parsed_bm.commit_bitmaps.len());
+        let mut valid_entries = true;
+        for (idx, entry) in parsed_bm.commit_bitmaps.iter().enumerate() {
+            let Some((commit_oid, _)) = idx_entries.get(entry.commit_idx_pos as usize) else {
+                valid_entries = false;
+                break;
+            };
+            let full_bm = if entry.xor_offset == 0 {
+                entry.bitmap.clone()
+            } else {
+                let offset = entry.xor_offset as usize;
+                if offset > idx {
+                    valid_entries = false;
+                    break;
+                }
+                bitmap_xor(&entry.bitmap, &decoded_entries[idx - offset])
+            };
+            commit_bitmaps.insert(*commit_oid, full_bm.clone());
+            decoded_entries.push(full_bm);
+        }
+        if !valid_entries {
+            continue;
+        }
+
+        return Some(LoadedPackBitmap {
+            pack_sizes_by_pos,
+            oid_to_pack_pos,
+            commits_type: parsed_bm.commits_type,
+            trees_type: parsed_bm.trees_type,
+            blobs_type: parsed_bm.blobs_type,
+            tags_type: parsed_bm.tags_type,
+            commit_bitmaps,
+        });
+    }
+    None
+}
+
+fn fill_bitmap_from_commit_tip(
+    bm_index: &LoadedPackBitmap,
+    storage: &ClientStorage,
+    shallow: &crate::internal::shallow::ShallowSet,
+    tip: ObjectHash,
+    want_objects: bool,
+    out: &mut EwahBitmap,
+    budget: &mut ObjectWalkBudget,
+) -> Option<()> {
+    let mut queue = VecDeque::new();
+    let mut seen_commits = HashSet::new();
+    let mut seen_trees = HashSet::new();
+    queue.push_back(tip);
+
+    while let Some(commit_id) = queue.pop_front() {
+        if !seen_commits.insert(commit_id) {
+            continue;
+        }
+        if let Some(commit_bm) = bm_index.commit_bitmaps.get(&commit_id) {
+            out.union_with(commit_bm);
+            continue;
+        }
+        let &pack_pos = bm_index.oid_to_pack_pos.get(&commit_id)?;
+        out.set(pack_pos);
+        let commit_limit = budget
+            .commit_read_limit("rev-list --use-bitmap-index")
+            .ok()?;
+        let loaded = load_local_commit_bounded(storage, &commit_id, commit_limit).ok()?;
+        budget
+            .charge_decoded(loaded.raw_bytes, "rev-list --use-bitmap-index")
+            .ok()?;
+        if want_objects {
+            let mut tree_queue = VecDeque::new();
+            tree_queue.push_back(loaded.commit.tree_id);
+            while let Some(tree_id) = tree_queue.pop_front() {
+                if !seen_trees.insert(tree_id) {
+                    continue;
+                }
+                let &t_pos = bm_index.oid_to_pack_pos.get(&tree_id)?;
+                if out.get(t_pos) {
+                    continue;
+                }
+                out.set(t_pos);
+                let tree_limit = budget.tree_read_limit("rev-list --use-bitmap-index").ok()?;
+                let loaded_tree = load_local_tree_bounded(storage, &tree_id, tree_limit).ok()?;
+                budget
+                    .charge_decoded(loaded_tree.raw_bytes, "rev-list --use-bitmap-index")
+                    .ok()?;
+                for item in &loaded_tree.tree.tree_items {
+                    match item.mode {
+                        TreeItemMode::Tree => tree_queue.push_back(item.id),
+                        TreeItemMode::Commit => {}
+                        _ => {
+                            let &b_pos = bm_index.oid_to_pack_pos.get(&item.id)?;
+                            out.set(b_pos);
+                        }
+                    }
                 }
             }
         }
+        for &parent in shallow.parents_for_walk(&loaded.commit.id, &loaded.commit.parent_commit_ids)
+        {
+            queue.push_back(parent);
+        }
     }
-    Ok(())
+    Some(())
 }
 
-/// Render bytes in Git's human form (`KiB`/`MiB`/…, one decimal).
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0usize;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
+/// Attempt to satisfy `--use-bitmap-index` (`--disk-usage` or `--count`) directly
+/// from a verified `.bitmap` index when all requested tips live in the bitmapped
+/// pack and no incompatible flags are active. Returns `Ok(None)` to fall back
+/// cleanly to the standard traversal whenever no usable bitmap applies.
+#[allow(clippy::too_many_arguments)]
+async fn try_bitmap_index_fast_path(
+    args: &RevListArgs,
+    counts: ResolvedRevListCounts,
+    argv_items: &[RevListInputItem],
+    hidden_rules: &[Vec<String>],
+    object_filter: &ObjectFilter,
+    want_objects: bool,
+    effective_pathspecs: &[String],
+    walk_budget: &mut ObjectWalkBudget,
+) -> CliResult<Option<(usize, u64)>> {
+    if !args.use_bitmap_index || (args.disk_usage.is_none() && !args.count) {
+        return Ok(None);
     }
-    if unit == 0 {
-        format!("{bytes} B")
+    let ineligible = args.unpacked
+        || !effective_pathspecs.is_empty()
+        || args.first_parent
+        || args.full_history
+        || !args.ancestry_path.is_empty()
+        || args.author.is_some()
+        || args.committer.is_some()
+        || !args.grep.is_empty()
+        || args.since.is_some()
+        || args.until.is_some()
+        || args.merges
+        || args.no_merges
+        || counts.min_parents.is_some()
+        || counts.max_parents.is_some()
+        || counts.max_count.is_some()
+        || counts.skip > 0
+        || args.boundary
+        || args.objects_edge
+        || args.objects_edge_aggressive
+        || args.left_right
+        || args.left_only
+        || args.right_only
+        || args.cherry_pick
+        || args.cherry_mark
+        || args.cherry
+        || (!args.do_walk && args.no_walk.is_some())
+        || args.filter_provided_objects
+        || args.missing != MissingAction::Error
+        || !object_filter.is_bitmap_compatible();
+    if ineligible {
+        return Ok(None);
+    }
+
+    let Some(bm_index) = load_first_valid_pack_bitmap(&path::objects()) else {
+        return Ok(None);
+    };
+
+    let (evaluated_inputs, _display_inputs) =
+        evaluate_ordered_rev_list_inputs(argv_items, hidden_rules, walk_budget).await?;
+    let storage = ClientStorage::try_init(path::objects())?;
+    let shallow = load_shallow_set()?;
+
+    let mut included_bm = EwahBitmap::new();
+    let mut excluded_bm = EwahBitmap::new();
+
+    for input in &evaluated_inputs {
+        let EvaluatedRevInput::Single { spec, negated } = input else {
+            return Ok(None);
+        };
+        let (tag_limit, commit_limit, tree_limit, remaining) =
+            walk_budget.spec_read_limits("rev-list --use-bitmap-index")?;
+        let Ok((initial_oid, decoded_bytes)) = util::resolve_object_spec_bounded_with_limits_typed(
+            spec,
+            tag_limit,
+            commit_limit,
+            tree_limit,
+            remaining,
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        walk_budget.charge_decoded(decoded_bytes, "rev-list --use-bitmap-index")?;
+        let Ok(endpoint) = rev_list_spec::peel_object_endpoint_with_budget(
+            &storage,
+            initial_oid,
+            spec,
+            walk_budget,
+        ) else {
+            return Ok(None);
+        };
+        walk_budget.release_frame(endpoint.tags_frame_bytes);
+        if !endpoint.tags.is_empty() {
+            return Ok(None);
+        }
+        let rev_list_spec::ResolvedTarget::Commit(commit_id) = endpoint.target else {
+            return Ok(None);
+        };
+        let target_bm = if *negated {
+            &mut excluded_bm
+        } else {
+            &mut included_bm
+        };
+        if fill_bitmap_from_commit_tip(
+            &bm_index,
+            &storage,
+            &shallow,
+            commit_id,
+            want_objects,
+            target_bm,
+            walk_budget,
+        )
+        .is_none()
+        {
+            return Ok(None);
+        }
+    }
+
+    let reachable = bitmap_and_not(&included_bm, &excluded_bm);
+    let filtered = if !want_objects {
+        bitmap_and(&reachable, &bm_index.commits_type)
+    } else if object_filter.is_active() {
+        let mut allowed_types = EwahBitmap::new();
+        if object_filter.allows_commit() {
+            allowed_types.union_with(&bm_index.commits_type);
+        }
+        if object_filter.allows_tree_at_depth(0) {
+            allowed_types.union_with(&bm_index.trees_type);
+        }
+        if object_filter.allows_blob_without_size_limit(0) {
+            allowed_types.union_with(&bm_index.blobs_type);
+        }
+        if object_filter.allows_tag() {
+            allowed_types.union_with(&bm_index.tags_type);
+        }
+        bitmap_and(&reachable, &allowed_types)
     } else {
-        format!("{value:.1} {}", UNITS[unit])
+        reachable
+    };
+
+    let mut total_bytes: u64 = 0;
+    let ones = filtered.iter_ones();
+    let count = ones.len();
+    for pos in ones {
+        if let Some(&sz) = bm_index.pack_sizes_by_pos.get(pos) {
+            total_bytes = total_bytes.saturating_add(sz);
+        }
+    }
+    Ok(Some((count, total_bytes)))
+}
+
+/// Render bytes matching Git's `strbuf_humanise_bytes` (`strbuf.c`):
+/// `<N> bytes` (or `1 byte`) below 1024, otherwise two decimal places in
+/// `KiB`, `MiB`, or `GiB`.
+pub(super) fn human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes >= (1u64 << 30) {
+        format!("{:.2} GiB", (bytes as f64) / GIB)
+    } else if bytes >= (1u64 << 20) {
+        format!("{:.2} MiB", (bytes as f64) / MIB)
+    } else if bytes >= (1u64 << 10) {
+        format!("{:.2} KiB", (bytes as f64) / KIB)
+    } else if bytes == 1 {
+        "1 byte".to_string()
+    } else {
+        format!("{bytes} bytes")
     }
 }
 
 /// Validate `--disk-usage=<format>` before any revision resolution or walk (RL-19 / ADR-RL-03).
-/// Accepts `human` (Git) and `raw` (retained for LG-23); rejects any other value
-/// with Git's U-type diagnostic (`LBR-CLI-002`, exit 129).
+/// Accepts `human` (Git) and `raw` (retained for backward compatibility); rejects
+/// any other value with Git's U-type diagnostic (`LBR-CLI-002`, exit 129).
 pub(super) fn validate_disk_usage_format(format: &str) -> CliResult<()> {
     match format {
         "human" | "raw" => Ok(()),
@@ -738,16 +1064,8 @@ pub(super) fn validate_disk_usage_format(format: &str) -> CliResult<()> {
 }
 
 /// Classify recognized-but-unsupported Git `rev-list` options before any
-/// revision resolution or walk (RL-20 / ADR-RL-11).
-pub(super) fn classify_unsupported_options(args: &RevListArgs) -> CliResult<()> {
-    if args.unpacked {
-        return Err(
-            CliError::failure("option '--unpacked' is not supported by libra rev-list")
-                .with_stable_code(StableErrorCode::Unsupported)
-                .with_exit_code(128)
-                .with_hint("see the rev-list row of COMPATIBILITY.md for the supported option set"),
-        );
-    }
+/// revision resolution or walk.
+pub(super) fn classify_unsupported_options(_args: &RevListArgs) -> CliResult<()> {
     Ok(())
 }
 
@@ -764,7 +1082,11 @@ pub(super) fn validate_nul_terminated_combinations(args: &RevListArgs) -> CliRes
             || args.objects_edge_aggressive
             || args.left_right
             || args.cherry_mark
-            || args.cherry)
+            || args.cherry
+            || args.graph
+            || args.pretty.is_some()
+            || args.format.is_some()
+            || args.oneline)
     {
         return Err(CliError::fatal("-z option used with unsupported option")
             .with_stable_code(StableErrorCode::CliInvalidArguments)
@@ -800,6 +1122,20 @@ pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
+    if args.graph && args.reverse {
+        return Err(CliError::command_usage(
+            "options '--graph' and '--reverse' cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(129));
+    }
+    let pretty_spec = parse_rev_list_pretty(
+        args.pretty.as_deref(),
+        args.format.as_deref(),
+        args.oneline,
+        args.no_commit_header && !args.commit_header,
+    )?;
+
     // `--count --objects` adds the enumerated objects to a single total, which has
     // no meaning alongside the per-side / cherry-equivalence count buckets of
     // `--left-right` / `--cherry-mark` / `--cherry` (objects carry no side). Git
@@ -815,10 +1151,13 @@ pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult
     }
 
     let mut walk_budget = ObjectWalkBudget::default();
-    let result = resolve_rev_list(&args, counts, &mut walk_budget).await?;
+    let result = resolve_rev_list(&args, counts, pretty_spec, &mut walk_budget).await?;
 
     if let Some(format) = &args.disk_usage {
-        let bytes = disk_usage_bytes(&result.commits, args.objects, &mut walk_budget).await?;
+        let bytes = match result.bitmap_disk_usage_bytes {
+            Some(bitmap_bytes) => bitmap_bytes,
+            None => disk_usage_bytes_from_output(&result, want_objects)?,
+        };
         let rendered = match format.as_str() {
             "raw" => bytes.to_string(),
             "human" => human_bytes(bytes),
@@ -840,6 +1179,132 @@ pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult
     } else {
         emit_human_rev_list(output, &result, &mut walk_budget)
     }
+}
+
+const MAX_STDIN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read additional revision inputs and optional `--` pathspecs from standard
+/// input for `--stdin`.
+fn read_rev_list_stdin_inputs() -> CliResult<(Vec<RevListInputItem>, Vec<String>)> {
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take(MAX_STDIN_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|err| {
+            CliError::fatal(format!("failed to read rev-list --stdin: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+                .with_exit_code(128)
+        })?;
+    if (raw.len() as u64) > MAX_STDIN_BYTES {
+        return Err(CliError::fatal(format!(
+            "rev-list --stdin input exceeded maximum size ({MAX_STDIN_BYTES} bytes)"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+        .with_exit_code(128));
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let mut items = Vec::new();
+    let mut paths = Vec::new();
+    let mut in_paths = false;
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !in_paths {
+            if line == "--" {
+                in_paths = true;
+                continue;
+            }
+            if line == "--not" {
+                items.push(RevListInputItem::Not);
+            } else if line == "--all" {
+                items.push(RevListInputItem::All);
+            } else if line == "--branches" {
+                items.push(RevListInputItem::Branches {
+                    pattern: None,
+                    raw: line.to_string(),
+                });
+            } else if let Some(pat) = line.strip_prefix("--branches=") {
+                items.push(RevListInputItem::Branches {
+                    pattern: Some(pat.to_string()),
+                    raw: line.to_string(),
+                });
+            } else if line == "--tags" {
+                items.push(RevListInputItem::Tags {
+                    pattern: None,
+                    raw: line.to_string(),
+                });
+            } else if let Some(pat) = line.strip_prefix("--tags=") {
+                items.push(RevListInputItem::Tags {
+                    pattern: Some(pat.to_string()),
+                    raw: line.to_string(),
+                });
+            } else if line == "--remotes" {
+                items.push(RevListInputItem::Remotes {
+                    pattern: None,
+                    raw: line.to_string(),
+                });
+            } else if let Some(pat) = line.strip_prefix("--remotes=") {
+                items.push(RevListInputItem::Remotes {
+                    pattern: Some(pat.to_string()),
+                    raw: line.to_string(),
+                });
+            } else if let Some(pat) = line.strip_prefix("--glob=") {
+                items.push(RevListInputItem::Glob {
+                    pattern: pat.to_string(),
+                    raw: line.to_string(),
+                });
+            } else if let Some(pat) = line.strip_prefix("--exclude=") {
+                items.push(RevListInputItem::Exclude {
+                    pattern: pat.to_string(),
+                    raw: line.to_string(),
+                });
+            } else {
+                items.push(RevListInputItem::Spec(line.to_string()));
+            }
+        } else {
+            paths.push(line.to_string());
+        }
+    }
+    Ok((items, paths))
+}
+
+async fn load_sparse_filter_matchers(
+    object_filter: &mut ObjectFilter,
+    storage: &ClientStorage,
+    walk_budget: &mut ObjectWalkBudget,
+) -> CliResult<()> {
+    let oid_specs = object_filter.sparse_oid_specs();
+    if oid_specs.is_empty() {
+        return Ok(());
+    }
+    let mut matchers = Vec::with_capacity(oid_specs.len());
+    for oid_spec in oid_specs {
+        let parse_err = || {
+            CliError::fatal(format!("unable to parse sparse filter data in {oid_spec}"))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+                .with_exit_code(128)
+        };
+        let (tag_limit, commit_limit, tree_limit, remaining) =
+            walk_budget.spec_read_limits("rev-list --filter=sparse:oid")?;
+        let (oid, decoded_bytes) = util::resolve_object_spec_bounded_with_limits_typed(
+            &oid_spec,
+            tag_limit,
+            commit_limit,
+            tree_limit,
+            remaining,
+        )
+        .await
+        .map_err(|_| parse_err())?;
+        walk_budget.charge_decoded(decoded_bytes, "rev-list --filter=sparse:oid")?;
+        let blob_limit = walk_budget.blob_read_limit("rev-list --filter=sparse:oid")?;
+        let bytes = load_local_blob_bounded(storage, &oid, blob_limit).map_err(|_| parse_err())?;
+        walk_budget.charge_decoded(bytes.len(), "rev-list --filter=sparse:oid")?;
+        matchers.push(CompiledSparsePatterns::parse(&bytes));
+    }
+    object_filter.set_sparse_matchers(matchers);
+    Ok(())
 }
 
 /// Fallback input stream synthesizer used only when `execute_safe` is invoked
@@ -926,6 +1391,7 @@ fn synthesize_fallback_inputs(args: &RevListArgs) -> (Vec<RevListInputItem>, boo
 async fn resolve_rev_list(
     args: &RevListArgs,
     counts: ResolvedRevListCounts,
+    pretty_spec: Option<rev_list_output::RevListPrettySpec>,
     walk_budget: &mut ObjectWalkBudget,
 ) -> CliResult<RevListOutput> {
     // Reuse the BRL-03 load-count hook so eligible walker calls can assert
@@ -939,7 +1405,7 @@ async fn resolve_rev_list(
     // RL-05 / RL-06 / ADR-RL-06: use the ordered argv scan produced by `cli.rs`,
     // failing closed if the scanned positional count ever disagrees with clap's
     // parsed `args.specs`.
-    let (argv_items, saw_dash_dash) = match &args.scanned_inputs {
+    let (mut argv_items, saw_dash_dash) = match &args.scanned_inputs {
         Some(scanned) => {
             let scanned_specs = scanned
                 .iter()
@@ -957,6 +1423,20 @@ async fn resolve_rev_list(
         }
         None => synthesize_fallback_inputs(args),
     };
+    let mut stdin_pathspecs = Vec::new();
+    if args.stdin {
+        let (stdin_items, stdin_paths) = read_rev_list_stdin_inputs()?;
+        if argv_items.last() == Some(&RevListInputItem::DashDash) {
+            let dash = argv_items.pop();
+            argv_items.extend(stdin_items);
+            if let Some(d) = dash {
+                argv_items.push(d);
+            }
+        } else {
+            argv_items.extend(stdin_items);
+        }
+        stdin_pathspecs = stdin_paths;
+    }
     // GC-RL-02 / RL-08: validate `--exclude-hidden=<section>` and load its
     // hideRefs rules fail-closed BEFORE any ref enumeration or object reads.
     let hidden_rules = validate_and_load_exclude_hidden(&argv_items).await?;
@@ -970,12 +1450,13 @@ async fn resolve_rev_list(
             _ => None,
         })
         .collect();
-    let object_filter = resolve_object_filter(&filter_ops, want_objects)?;
+    let mut object_filter = resolve_object_filter(&filter_ops, want_objects)?;
     let (ordered_rev_items, implicit_paths) =
         classify_positional_specs(&argv_items, saw_dash_dash, walk_budget).await?;
 
     let mut effective_pathspecs = implicit_paths;
     effective_pathspecs.extend(args.pathspecs.iter().cloned());
+    effective_pathspecs.extend(stdin_pathspecs);
     // GC-RL-02 / RL-15 / RL-16 / ADR-RL-10 / ADR-RL-11: validate unsupported
     // `--full-history` / `--ancestry-path` combinations with pathspecs before
     // any revision walk or output.
@@ -1017,6 +1498,82 @@ async fn resolve_rev_list(
         }
     }
     let storage = ClientStorage::try_init(path::objects())?;
+    load_sparse_filter_matchers(&mut object_filter, &storage, walk_budget).await?;
+
+    // Fast path for `--use-bitmap-index` with `--disk-usage` or `--count`:
+    // satisfy directly from a verified `.bitmap` index when eligible, falling
+    // back seamlessly to the standard walk otherwise.
+    if let Some((bm_count, bm_disk_bytes)) = try_bitmap_index_fast_path(
+        args,
+        counts,
+        &ordered_rev_items,
+        &hidden_rules,
+        &object_filter,
+        want_objects,
+        &effective_pathspecs,
+        walk_budget,
+    )
+    .await?
+    {
+        return Ok(RevListOutput {
+            input: args
+                .specs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "HEAD".to_string()),
+            inputs: args.specs.clone(),
+            commits: Vec::new(),
+            boundary: Vec::new(),
+            objects: Vec::new(),
+            missing: Vec::new(),
+            missing_info: Vec::new(),
+            missing_print_info: false,
+            omitted: Vec::new(),
+            graph: false,
+            pretty_spec: None,
+            commit_objects: Vec::new(),
+            bitmap_disk_usage_bytes: args.disk_usage.is_some().then_some(bm_disk_bytes),
+            entries: None,
+            total: bm_count,
+            count_fields: if args.count {
+                vec![bm_count]
+            } else {
+                Vec::new()
+            },
+            count_only: args.count,
+            objects_edge: false,
+            no_object_names: args.no_object_names,
+            header: args.header,
+            nul_terminated: args.nul_terminated,
+            in_commit_order: args.in_commit_order,
+            events: None,
+            parents: args.parents,
+            children: args.children,
+            timestamp: args.timestamp,
+            reverse: args.reverse,
+            first_parent: args.first_parent,
+            author: args.author.clone(),
+            committer: args.committer.clone(),
+            grep: args.grep.clone(),
+            pathspecs: effective_pathspecs,
+            left_right: args.left_right,
+            left_only: args.left_only,
+            right_only: args.right_only,
+            cherry_pick: args.cherry_pick,
+            cherry_mark: args.cherry_mark,
+            cherry: args.cherry,
+            since: args.since.clone(),
+            until: args.until.clone(),
+            merges: args.merges,
+            no_merges: args.no_merges,
+            min_parents: counts.min_parents,
+            max_parents: counts.max_parents,
+            no_min_parents: args.no_min_parents,
+            no_max_parents: args.no_max_parents,
+            max_count: counts.max_count,
+            skip: counts.skip,
+        });
+    }
     // GC-RL-02 / RL-16: resolve explicit `--ancestry-path=<commit>` anchors
     // using bounded spec resolution before walking history.
     let mut has_implicit_ancestry_path = false;
@@ -1081,6 +1638,10 @@ async fn resolve_rev_list(
         .await?;
         if !unsorted {
             sort_rev_list_commits(&mut selection.commits);
+            if args.topo_order || args.graph {
+                let shallow = load_shallow_set()?;
+                selection.commits = sort_rev_list_commits_topo(selection.commits, &shallow);
+            }
         }
         selection
     };
@@ -1199,7 +1760,7 @@ async fn resolve_rev_list(
 
     // `--objects`: enumerate deduplicated tag, tree, and blob objects via the
     // single unified walker in `rev_list_objects.rs` (RL-09..RL-12).
-    let (mut objects, mut walk_events) = if want_objects {
+    let (mut objects, mut object_types, mut omitted_objects, mut walk_events) = if want_objects {
         walk_budget.release_frame(selection.pending_frame_bytes);
         let outcome = collect_rev_list_events_with_budget(
             &storage,
@@ -1213,6 +1774,7 @@ async fn resolve_rev_list(
                 in_commit_order: args.in_commit_order,
                 filter: &object_filter,
                 filter_provided_objects: args.filter_provided_objects,
+                filter_print_omitted: args.filter_print_omitted,
             },
             walk_budget,
         )?;
@@ -1234,16 +1796,89 @@ async fn resolve_rev_list(
                 RevListEvent::Object(obj_idx) => Some(RevListEvent::Object(obj_idx)),
             })
             .collect();
-        (outcome.objects, Some(remapped_events))
+        (
+            outcome.objects,
+            outcome.object_types,
+            outcome.omitted_objects,
+            Some(remapped_events),
+        )
     } else {
         walk_budget.release_frame(selection.pending_frame_bytes);
-        (Vec::new(), None)
+        (Vec::new(), Vec::new(), Vec::new(), None)
     };
+    // `--unpacked`: suppress commits and non-commit objects that are present
+    // in any packfile (while keeping unpacked objects reachable through them).
+    if args.unpacked {
+        let mut disk_reader = DiskInfoReader::new(&path::objects());
+        let packed_set = disk_reader.packed_object_set().map_err(|error| {
+            CliError::fatal(format!(
+                "failed to inspect pack indexes for --unpacked: {error}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+            .with_exit_code(128)
+        })?;
+        if !packed_set.is_empty() {
+            let mut old_to_new_commit: Vec<Option<usize>> = vec![None; commits.len()];
+            let mut unpacked_commits = Vec::with_capacity(commits.len());
+            for (old_idx, selected) in commits.into_iter().enumerate() {
+                if !packed_set.contains(&selected.commit.id) {
+                    old_to_new_commit[old_idx] = Some(unpacked_commits.len());
+                    unpacked_commits.push(selected);
+                }
+            }
+            commits = unpacked_commits;
+
+            let mut old_to_new_obj: Vec<Option<usize>> = vec![None; objects.len()];
+            let mut unpacked_objects = Vec::with_capacity(objects.len());
+            let mut unpacked_types = Vec::with_capacity(object_types.len());
+            for (old_idx, (object, otype)) in objects.into_iter().zip(object_types).enumerate() {
+                let is_packed = crate::internal::object_format::parse_repo_oid(&object.oid)
+                    .ok()
+                    .is_some_and(|oid| packed_set.contains(&oid));
+                if !is_packed {
+                    old_to_new_obj[old_idx] = Some(unpacked_objects.len());
+                    unpacked_objects.push(object);
+                    unpacked_types.push(otype);
+                }
+            }
+            objects = unpacked_objects;
+            object_types = unpacked_types;
+
+            if let Some(events) = walk_events.as_mut() {
+                let mut write_idx = 0usize;
+                for read_idx in 0..events.len() {
+                    match events[read_idx] {
+                        RevListEvent::Commit(old_idx) => {
+                            if let Some(new_idx) = old_to_new_commit.get(old_idx).copied().flatten()
+                            {
+                                events[write_idx] = RevListEvent::Commit(new_idx);
+                                write_idx += 1;
+                            }
+                        }
+                        RevListEvent::Object(old_idx) => {
+                            if let Some(new_idx) = old_to_new_obj.get(old_idx).copied().flatten() {
+                                events[write_idx] = RevListEvent::Object(new_idx);
+                                write_idx += 1;
+                            }
+                        }
+                    }
+                }
+                events.truncate(write_idx);
+            }
+
+            omitted_objects.retain(|oid_str| {
+                crate::internal::object_format::parse_repo_oid(oid_str)
+                    .ok()
+                    .is_none_or(|oid| !packed_set.contains(&oid))
+            });
+        }
+    }
     // `--missing`: probe the enumerated objects in one bounded batch. Storage
     // errors are reported (never treated as "missing"), matching
     // `exist_checked_many`'s contract. Probing existence does not read object
     // payloads and never triggers promisor lazy fetches.
     let mut missing_objects: Vec<String> = Vec::new();
+    let mut missing_info: Vec<RevListMissingInfo> = Vec::new();
     if want_objects && !objects.is_empty() {
         let hashes: Vec<_> = objects
             .iter()
@@ -1271,6 +1906,17 @@ async fn resolve_rev_list(
                     old_to_new_obj[old_idx] = Some(present.len());
                     present.push(object);
                 } else {
+                    let expected_type = object_types
+                        .get(old_idx)
+                        .copied()
+                        .flatten()
+                        .map(|t| t.to_string());
+                    let path = (!object.path.is_empty()).then_some(object.path);
+                    missing_info.push(RevListMissingInfo {
+                        oid: object.oid.clone(),
+                        path,
+                        object_type: expected_type,
+                    });
                     missing_objects.push(object.oid);
                 }
             }
@@ -1321,11 +1967,13 @@ async fn resolve_rev_list(
                         ));
                     }
                     missing_objects.clear();
+                    missing_info.clear();
                 }
                 MissingAction::AllowAny => {
                     missing_objects.clear();
+                    missing_info.clear();
                 }
-                MissingAction::Print => {}
+                MissingAction::Print | MissingAction::PrintInfo => {}
             }
         }
     }
@@ -1394,6 +2042,14 @@ async fn resolve_rev_list(
                 .collect(),
         )
     };
+    let commit_objects = if args.graph || pretty_spec.is_some() {
+        commits
+            .iter()
+            .map(|selected| selected.commit.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let commits = commits
         .iter()
         .map(|selected| selected.commit.id.to_string())
@@ -1407,6 +2063,13 @@ async fn resolve_rev_list(
         boundary,
         objects,
         missing: missing_objects,
+        missing_info,
+        missing_print_info: args.missing == MissingAction::PrintInfo,
+        omitted: omitted_objects,
+        graph: args.graph,
+        pretty_spec,
+        commit_objects,
+        bitmap_disk_usage_bytes: None,
         entries,
         total,
         count_fields,
@@ -1498,6 +2161,15 @@ fn date_priority_walker_tip(
         || args.full_history
         || !args.ancestry_path.is_empty()
         || args.unpacked
+        || args.filter_print_omitted
+        || args.stdin
+        || args.topo_order
+        || args.graph
+        || args.pretty.is_some()
+        || args.format.is_some()
+        || args.oneline
+        || args.end_of_options
+        || args.use_bitmap_index
         || (!args.do_walk && args.no_walk.is_some())
         || args.disk_usage.is_some()
         || !pathspecs_empty;
@@ -2228,7 +2900,7 @@ async fn load_stored_refs_inventory(
             .with_stable_code(StableErrorCode::IoReadFailed)
     })? {
         crate::storage::StorageBackendKind::Redb => {
-            if load_remotes || load_tags {
+            if load_remotes || load_tags || load_namespace_refs {
                 let store = crate::storage::runtime::open_current_git_store_read_only()
                     .await
                     .map_err(|source| {
@@ -2236,34 +2908,40 @@ async fn load_stored_refs_inventory(
                             .with_exit_code(128)
                             .with_stable_code(StableErrorCode::IoReadFailed)
                     })?;
-                let records = store.list_refs(None).await.map_err(|source| {
-                    CliError::fatal(format!("failed to list stored references: {source}"))
-                        .with_exit_code(128)
-                        .with_stable_code(StableErrorCode::IoReadFailed)
-                })?;
-                for rec in records {
-                    match rec.key {
-                        crate::storage::RefKey::RemoteBranch { remote, name } if load_remotes => {
-                            if let crate::storage::RefTarget::Direct(commit_str) = rec.target {
-                                let commit =
-                                    crate::internal::object_format::parse_repo_oid(&commit_str)
-                                        .map_err(|source| {
-                                            CliError::fatal(format!(
-                                                "stored remote branch '{remote}/{name}' has invalid object id '{commit_str}': {source}"
-                                            ))
-                                            .with_exit_code(128)
-                                            .with_stable_code(StableErrorCode::RepoCorrupt)
-                                        })?;
-                                let short = normalize_stored_remote_short_name(&remote, &name);
-                                remotes.push((short, commit.to_string()));
+                if load_remotes || load_tags {
+                    let records = store.list_refs(None).await.map_err(|source| {
+                        CliError::fatal(format!("failed to list stored references: {source}"))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                    for rec in records {
+                        match rec.key {
+                            crate::storage::RefKey::RemoteBranch { remote, name }
+                                if load_remotes =>
+                            {
+                                if let crate::storage::RefTarget::Direct(commit_str) = rec.target {
+                                    let commit = crate::internal::object_format::parse_repo_oid(
+                                        &commit_str,
+                                    )
+                                    .map_err(|source| {
+                                        CliError::fatal(format!(
+                                            "stored remote branch '{remote}/{name}' has invalid object id '{commit_str}': {source}"
+                                        ))
+                                        .with_exit_code(128)
+                                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                                    })?;
+                                    let short = normalize_stored_remote_short_name(&remote, &name);
+                                    remotes.push((short, commit.to_string()));
+                                }
                             }
-                        }
-                        crate::storage::RefKey::Tag { name: stored_name } if load_tags => {
-                            let target_str = match rec.target {
-                                crate::storage::RefTarget::Direct(s)
-                                | crate::storage::RefTarget::Symbolic(s) => s,
-                            };
-                            let oid = crate::internal::object_format::parse_repo_oid(&target_str)
+                            crate::storage::RefKey::Tag { name: stored_name } if load_tags => {
+                                let target_str = match rec.target {
+                                    crate::storage::RefTarget::Direct(s)
+                                    | crate::storage::RefTarget::Symbolic(s) => s,
+                                };
+                                let oid = crate::internal::object_format::parse_repo_oid(
+                                    &target_str,
+                                )
                                 .map_err(|source| {
                                     CliError::fatal(format!(
                                         "stored tag '{stored_name}' has invalid object id '{target_str}': {source}"
@@ -2271,14 +2949,21 @@ async fn load_stored_refs_inventory(
                                     .with_exit_code(128)
                                     .with_stable_code(StableErrorCode::RepoCorrupt)
                                 })?;
-                            let short = stored_name
-                                .strip_prefix("refs/tags/")
-                                .unwrap_or(&stored_name)
-                                .to_string();
-                            tags.push((short, oid.to_string()));
+                                let short = stored_name
+                                    .strip_prefix("refs/tags/")
+                                    .unwrap_or(&stored_name)
+                                    .to_string();
+                                tags.push((short, oid.to_string()));
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
+                }
+                if load_namespace_refs {
+                    let generic_rows = Branch::list_generic_refs_result_with_store(store.as_ref())
+                        .await
+                        .map_err(map_generic_refs_error)?;
+                    namespace_refs.extend(generic_rows);
                 }
             }
         }
@@ -2391,6 +3076,10 @@ async fn load_stored_refs_inventory(
                         })?;
                     namespace_refs.push((full, oid));
                 }
+                let generic_rows = Branch::list_generic_refs_result_with_conn(&db)
+                    .await
+                    .map_err(map_generic_refs_error)?;
+                namespace_refs.extend(generic_rows);
             }
         }
     }
@@ -2400,6 +3089,16 @@ async fn load_stored_refs_inventory(
         tags,
         namespace_refs,
     })
+}
+
+fn map_generic_refs_error(source: crate::internal::branch::BranchStoreError) -> CliError {
+    let stable_code = match source {
+        crate::internal::branch::BranchStoreError::Corrupt { .. } => StableErrorCode::RepoCorrupt,
+        _ => StableErrorCode::IoReadFailed,
+    };
+    CliError::fatal(format!("failed to list generic references: {source}"))
+        .with_exit_code(128)
+        .with_stable_code(stable_code)
 }
 
 fn route_loose_ref(
@@ -2806,6 +3505,10 @@ async fn evaluate_ordered_rev_list_inputs(
     let mut display_inputs: Vec<String> = Vec::new();
     let mut saw_revision_source = false;
 
+    let namespace_prefix = std::env::var("GIT_NAMESPACE")
+        .ok()
+        .and_then(|raw| git_namespace_prefix(&raw));
+
     for item in items {
         match item {
             RevListInputItem::Not => {
@@ -2823,7 +3526,13 @@ async fn evaluate_ordered_rev_list_inputs(
                 if let Some(inv) = inventory.as_ref() {
                     for (full_name, oid) in inv.all_full_refs() {
                         if !ref_is_excluded(&full_name, &pending_excludes)
-                            && !pending_hidden.is_some_and(|rules| ref_is_hidden(&full_name, rules))
+                            && !pending_hidden.is_some_and(|rules| {
+                                ref_is_hidden_in_namespace(
+                                    &full_name,
+                                    rules,
+                                    namespace_prefix.as_deref(),
+                                )
+                            })
                         {
                             display_inputs.push(if negated {
                                 format!("^{oid}")
@@ -2904,7 +3613,13 @@ async fn evaluate_ordered_rev_list_inputs(
                     for (full_name, oid) in inv.refs_under_refs_namespace() {
                         if wildmatch(&glob, &full_name)
                             && !ref_is_excluded(&full_name, &pending_excludes)
-                            && !pending_hidden.is_some_and(|rules| ref_is_hidden(&full_name, rules))
+                            && !pending_hidden.is_some_and(|rules| {
+                                ref_is_hidden_in_namespace(
+                                    &full_name,
+                                    rules,
+                                    namespace_prefix.as_deref(),
+                                )
+                            })
                         {
                             display_inputs.push(if negated {
                                 format!("^{oid}")
@@ -3040,3 +3755,30 @@ mod tests;
 #[cfg(test)]
 #[path = "rev_list_write_tests.rs"]
 mod write_tests;
+
+#[cfg(test)]
+mod generic_ref_parity_tests {
+    use super::*;
+
+    #[test]
+    fn map_generic_refs_error_preserves_corrupt_and_query_codes() {
+        let corrupt = map_generic_refs_error(crate::internal::branch::BranchStoreError::Corrupt {
+            name: "refs/custom/bad".to_string(),
+            detail: "invalid hex oid".to_string(),
+        });
+        assert_eq!(corrupt.exit_code(), 128);
+        assert_eq!(corrupt.stable_code(), StableErrorCode::RepoCorrupt);
+        assert!(
+            corrupt
+                .message()
+                .contains("failed to list generic references")
+        );
+        assert!(corrupt.message().contains("refs/custom/bad"));
+
+        let query = map_generic_refs_error(crate::internal::branch::BranchStoreError::Query(
+            "io failure".to_string(),
+        ));
+        assert_eq!(query.exit_code(), 128);
+        assert_eq!(query.stable_code(), StableErrorCode::IoReadFailed);
+    }
+}

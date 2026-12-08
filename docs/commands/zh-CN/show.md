@@ -314,3 +314,7 @@ libra --json show HEAD              # 结构化 JSON 输出
 ## Wave AE 补充说明（`DFP-28`）
 
 - 渲染提交补丁时接入按驱动配置的 `diff.<driver>.xfuncname` 与 `diff.<driver>.funcname` 块头函数名规则。
+## Wave AF 补充说明（`LSD-22`、`LSD-25`、`LSD-26`）
+
+- 新增 `--full-diff` 与 `--no-color-moved-ws`（支持 `blocks`/`zebra`/`dimmed-zebra` 移动行着色，`DEFER-DIFF-14`）。
+- 全模式按文件应用 `--diff-filter`（覆盖根提交、含连字符过滤器值与未知类别 exit-`129` 诊断）。

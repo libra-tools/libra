@@ -3647,7 +3647,7 @@ fn pull_merges_in_linked_worktree() {
     let main_head_before = abbrev_head(main);
 
     // Pull (merge mode) in the LINKED worktree — must not be refused.
-    let pull = run_libra_command(&["pull", "origin", "feature"], &wt);
+    let pull = run_libra_command(&["pull", "--no-rebase", "origin", "feature"], &wt);
     assert!(
         pull.status.success(),
         "pull (merge mode) in a linked worktree should work: {}",
@@ -3747,7 +3747,7 @@ fn linked_conflicting_pull_state_not_adopted_by_main() {
     let main_status_before =
         String::from_utf8_lossy(&run_libra_command(&["status", "--porcelain"], main).stdout)
             .to_string();
-    let pull = run_libra_command(&["pull", "origin", "feature"], &wt);
+    let pull = run_libra_command(&["pull", "--no-rebase", "origin", "feature"], &wt);
     assert!(
         !pull.status.success(),
         "the pull must stop on the merge conflict: {}{}",

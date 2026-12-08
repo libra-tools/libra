@@ -1409,8 +1409,10 @@ fn commit_cleanup_whitespace_and_comment_char() {
 /// `6de20f6092`) via:
 /// - AC2/AC3: `git -c core.commentChar=';' commit --cleanup=scissors` with editor
 ///   inserting `headline\n\n; keep\n` above cut-line and `\ndrop\n` below -> `"headline\n\n; keep"`
-/// - AC4: `git -c core.commentChar=';' commit -F <msg> --cleanup=scissors` ->
-///   `"body\n; ------------------------ >8 ------------------------\ntail"`
+/// - AC4 (CSN-13 / #982): explicit `--cleanup=scissors` on `-F <msg>` truncates at
+///   column-0 cut-line while preserving indented cut-lines, whereas config-only
+///   `commit.cleanup=scissors` on `-F <msg>` (no explicit flag, no editor) degrades
+///   to whitespace and retains the cut-line + `tail`.
 /// - AC5: `git -c core.commentChar=';' -c commit.cleanup=scissors commit --no-edit`
 ///   with `MERGE_MSG` containing `Merge branch 'x'`, blank line, cut-line, and
 ///   `; Conflicts:\n;\ta` ->
@@ -1421,8 +1423,12 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
     use std::os::unix::fs::PermissionsExt;
 
     const CUT_LINE: &str = "; ------------------------ >8 ------------------------";
+    const INDENTED_CUT_LINE: &str = "  ; ------------------------ >8 ------------------------";
     const EXPECTED_AC2_AC3: &str = "headline\n\n; keep";
-    const EXPECTED_AC4: &str = "body\n; ------------------------ >8 ------------------------\ntail";
+    const EXPECTED_AC4_EXPLICIT: &str =
+        "body\n  ; ------------------------ >8 ------------------------\nkept indented";
+    const EXPECTED_AC4_CONFIG_NO_EDIT: &str =
+        "body\n; ------------------------ >8 ------------------------\ntail";
     const EXPECTED_AC5: &str = "Merge branch 'x'\n\n; ------------------------ >8 ------------------------\n; Conflicts:\n;\ta";
 
     let temp = tempdir().unwrap();
@@ -1520,17 +1526,22 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
     let msg_ac3 = head_commit_msg_normalized(&repo, &base_env);
     assert_eq!(msg_ac3, msg_ac2, "AC3 MSG must match AC2 byte-for-byte");
 
-    // AC4: `-F <msg> --cleanup=scissors` (no editor) retains cut-line and `tail`.
-    let msg_file = temp.path().join("ac4-msg.txt");
-    fs::write(&msg_file, format!("body\n{CUT_LINE}\ntail\n")).unwrap();
-    let msg_file_s = msg_file.to_string_lossy().into_owned();
-    stage_file(&repo, "a", "ac4\n");
+    // AC4a (CSN-13 / #982): explicit `--cleanup=scissors` on `-F <msg>` truncates
+    // at column-0 cut-line while preserving indented cut-lines.
+    let msg_file_explicit = temp.path().join("ac4-explicit-msg.txt");
+    fs::write(
+        &msg_file_explicit,
+        format!("body\n{INDENTED_CUT_LINE}\nkept indented\n{CUT_LINE}\ntail\n"),
+    )
+    .unwrap();
+    let msg_file_explicit_s = msg_file_explicit.to_string_lossy().into_owned();
+    stage_file(&repo, "a", "ac4a\n");
     let out = run_libra_env(
         &[
             "commit",
             "--no-gpg-sign",
             "-F",
-            &msg_file_s,
+            &msg_file_explicit_s,
             "--cleanup=scissors",
         ],
         &repo,
@@ -1539,13 +1550,36 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
     assert_eq!(
         out.status.code(),
         Some(0),
-        "AC4 commit failed: {}",
+        "AC4a explicit --cleanup=scissors commit failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
         head_commit_msg_normalized(&repo, &base_env),
-        EXPECTED_AC4,
-        "AC4 MSG mismatch"
+        EXPECTED_AC4_EXPLICIT,
+        "AC4a explicit --cleanup=scissors must truncate at column-0 cut-line and keep indented cut-line"
+    );
+
+    // AC4b: config-only `commit.cleanup=scissors` with `-F <msg>` (no explicit flag,
+    // no editor) degrades to whitespace and retains the cut-line and `tail`.
+    let msg_file = temp.path().join("ac4-msg.txt");
+    fs::write(&msg_file, format!("body\n{CUT_LINE}\ntail\n")).unwrap();
+    let msg_file_s = msg_file.to_string_lossy().into_owned();
+    stage_file(&repo, "a", "ac4b\n");
+    let out = run_libra_env(
+        &["commit", "--no-gpg-sign", "-F", &msg_file_s],
+        &repo,
+        &base_env,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC4b config-only scissors -F commit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        head_commit_msg_normalized(&repo, &base_env),
+        EXPECTED_AC4_CONFIG_NO_EDIT,
+        "AC4b config-only scissors without editor must retain cut-line and tail"
     );
 
     // AC5: conflicted merge state with `commit.cleanup=scissors` and self-written
@@ -1696,8 +1730,15 @@ fn commit_cleanup_scissors_squash_msg() {
     );
     let raw_squash_msg = fs::read_to_string(&squash_msg_path).expect("read SQUASH_MSG");
     assert!(
-        raw_squash_msg.contains("; Conflicts:\n;\ta"),
-        "SQUASH_MSG must contain semicolon-prefixed Conflicts section:\n{raw_squash_msg}"
+        raw_squash_msg.contains(
+            "; ------------------------ >8 ------------------------\n\
+             ; Do not modify or remove the line above.\n\
+             ; Everything below it will be ignored.\n\
+             ;\n\
+             ; Conflicts:\n\
+             ;\ta\n"
+        ),
+        "SQUASH_MSG must contain scissors block above semicolon-prefixed Conflicts section:\n{raw_squash_msg}"
     );
     let feat_oid_out = run_libra_env(&["rev-parse", "feat"], &repo, &base_env);
     assert!(feat_oid_out.status.success());

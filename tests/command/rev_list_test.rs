@@ -2051,11 +2051,19 @@ fn test_rev_list_disk_usage_matrix() {
     assert_cli_success(&raw, "raw");
     let raw_text = String::from_utf8_lossy(&raw.stdout).trim().to_string();
     assert!(raw_text.parse::<u64>().expect("numeric raw bytes") > 0);
-    let human = run_libra_command(&["rev-list", "--disk-usage", "HEAD"], repo.path());
+    let default_raw = run_libra_command(&["rev-list", "--disk-usage", "HEAD"], repo.path());
+    assert_cli_success(&default_raw, "default raw");
+    assert_eq!(
+        String::from_utf8_lossy(&default_raw.stdout).trim(),
+        raw_text,
+        "bare --disk-usage defaults to raw bytes"
+    );
+    let human = run_libra_command(&["rev-list", "--disk-usage=human", "HEAD"], repo.path());
     assert_cli_success(&human, "human");
     let human_text = String::from_utf8_lossy(&human.stdout).trim().to_string();
     assert!(
-        human_text.ends_with(" B")
+        human_text.ends_with(" bytes")
+            || human_text.ends_with(" byte")
             || human_text.ends_with(" KiB")
             || human_text.ends_with(" MiB")
             || human_text.ends_with(" GiB"),
@@ -3221,5 +3229,173 @@ fn test_rev_list_pathspec_detects_mode_only_chmod_commit() {
         commits,
         vec![c2, c1],
         "mode-only chmod +x commit must be included by `rev-list -- script.sh`"
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn plm03_rev_list_malformed_generic_ref_fails_closed_sqlite() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", "--initial-branch=main", "--vault", "false"],
+            p,
+            &env,
+        ),
+        "init sqlite repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Test User"], p, &env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "test@example.com"], p, &env),
+        "config user.email",
+    );
+    std::fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "init", "--no-verify"], p, &env),
+        "commit",
+    );
+    let head_oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["update-ref", "refs/custom/bad", &head_oid], p, &env),
+        "create generic ref",
+    );
+
+    let db_path = p.join(".libra/libra.db");
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        let url = format!("sqlite://{}?mode=rw", db_path.display());
+        let db = Database::connect(&url).await.expect("connect sqlite");
+        let stmt = Statement::from_string(
+            db.get_database_backend(),
+            "UPDATE generic_reference SET target_oid = 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' WHERE name = 'refs/custom/bad'".to_string(),
+        );
+        let res = db.execute_raw(stmt).await.expect("corrupt generic_reference");
+        assert_eq!(res.rows_affected(), 1);
+    });
+
+    let out = run_libra_command_with_env(
+        &["rev-list", "--all"],
+        p,
+        &[
+            ("LIBRA_STORAGE_BACKEND", "sqlite"),
+            ("LIBRA_ERROR_JSON", "1"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(128));
+    assert!(out.stdout.is_empty());
+    let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-002", "stderr={stderr}");
+    assert!(
+        stderr.contains("failed to list generic references") && stderr.contains("refs/custom/bad"),
+        "expected corrupt generic ref error on sqlite, got:\n{stderr}"
+    );
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn plm03_rev_list_malformed_generic_ref_fails_closed_redb() {
+    use redb::{Database, ReadableTable, TableDefinition};
+
+    const GENERIC_REF_TABLE: TableDefinition<'static, &str, &[u8]> =
+        TableDefinition::new("generic_reference");
+
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "redb")];
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", "--initial-branch=main", "--vault", "false"],
+            p,
+            &env,
+        ),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Test User"], p, &env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "test@example.com"], p, &env),
+        "config user.email",
+    );
+    std::fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "init", "--no-verify"], p, &env),
+        "commit",
+    );
+    let head_oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(head_oid.len(), 40);
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["update-ref", "refs/custom/bad", &head_oid], p, &env),
+        "create generic ref",
+    );
+
+    let redb_path = libra::storage::runtime::resolve_repo_git_redb_path(&p.join(".libra"))
+        .expect("resolve git.redb path");
+    {
+        let db = Database::open(&redb_path).expect("open git.redb");
+        let wtx = db.begin_write().expect("begin write");
+        {
+            let mut table = wtx
+                .open_table(GENERIC_REF_TABLE)
+                .expect("open generic_reference table");
+            let mut raw = table
+                .get("refs/custom/bad")
+                .expect("read generic_reference row")
+                .expect("refs/custom/bad row must exist")
+                .value()
+                .to_vec();
+            let needle = head_oid.as_bytes();
+            let pos = raw
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .expect("stored generic_reference row must contain head oid bytes");
+            raw[pos..pos + needle.len()]
+                .copy_from_slice(b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz");
+            table
+                .insert("refs/custom/bad", raw.as_slice())
+                .expect("overwrite corrupt generic_reference row");
+        }
+        wtx.commit()
+            .expect("commit corrupted generic_reference row");
+    }
+
+    let out = run_libra_command_with_env(
+        &["rev-list", "--all"],
+        p,
+        &[("LIBRA_STORAGE_BACKEND", "redb"), ("LIBRA_ERROR_JSON", "1")],
+    );
+    assert_eq!(out.status.code(), Some(128));
+    assert!(out.stdout.is_empty());
+    let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-002", "stderr={stderr}");
+    assert!(
+        stderr.contains("failed to list generic references") && stderr.contains("refs/custom/bad"),
+        "expected corrupt generic ref error on redb, got:\n{stderr}"
     );
 }

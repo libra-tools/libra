@@ -524,7 +524,17 @@ pub(super) fn render_diff_output(
             .map(|file| file.raw_diff.as_str())
             .collect()
     } else {
-        format_unified_diff(result)
+        let unified = format_unified_diff(result);
+        if word_diff_active(args) {
+            unified
+        } else {
+            let indicators = super::parse_output_indicators(
+                args.output_indicator_new.as_deref(),
+                args.output_indicator_old.as_deref(),
+                args.output_indicator_context.as_deref(),
+            )?;
+            apply_output_indicators(&unified, indicators)
+        }
     };
 
     // Git's `diff -p --raw` / `--patch-with-raw` prints the raw records, a blank
@@ -598,8 +608,17 @@ pub(super) fn render_diff_output(
         }
     };
 
+    let line_prefix = args.line_prefix.as_deref().unwrap_or("");
+    let apply_prefix_if_needed = |text: String| -> String {
+        if line_prefix.is_empty() || z_records || result.external_diff_applied {
+            text
+        } else {
+            apply_line_prefix(&text, line_prefix)
+        }
+    };
+
     if let Some(path) = &args.output {
-        let combined = prepend_plumbing_header(rendered);
+        let combined = apply_prefix_if_needed(prepend_plumbing_header(rendered));
         let file_text = if combined.is_empty() || z_records || verbatim_patch {
             combined
         } else {
@@ -642,7 +661,12 @@ pub(super) fn render_diff_output(
         if should_colorize {
             let moved_ws =
                 crate::command::diff::options::parse_color_moved_ws(&args.color_moved_ws)
-                    .unwrap_or_default();
+                    .map_err(CliError::from)?;
+            let indicators = super::parse_output_indicators(
+                args.output_indicator_new.as_deref(),
+                args.output_indicator_old.as_deref(),
+                args.output_indicator_context.as_deref(),
+            )?;
             colorize_diff_output(
                 result,
                 moved_mode,
@@ -650,12 +674,13 @@ pub(super) fn render_diff_output(
                 core_whitespace,
                 ws_error_highlight,
                 palette,
+                indicators,
             )?
         } else {
             rendered
         }
     };
-    let final_rendered = prepend_plumbing_header(body);
+    let final_rendered = apply_prefix_if_needed(prepend_plumbing_header(body));
     if final_rendered.is_empty() {
         return diff_exit_result(args, result);
     }
@@ -1113,6 +1138,76 @@ pub(crate) fn format_unified_diff(result: &DiffOutput) -> String {
         .join("\n")
 }
 
+/// Replace hunk-body `+`/`-`/` ` line indicators with custom characters from
+/// `--output-indicator-{new,old,context}`, preserving all file headers
+/// (`diff --git`, `index`, `---`, `+++`, `@@`) and combined-diff hunks.
+pub(crate) fn apply_output_indicators(patch: &str, indicators: super::OutputIndicators) -> String {
+    if indicators.is_default() || patch.is_empty() {
+        return patch.to_string();
+    }
+    let mut out = String::with_capacity(patch.len());
+    let mut in_hunk = false;
+    let mut is_combined = false;
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            is_combined = false;
+            out.push_str(line);
+        } else if line.starts_with("diff --cc ") {
+            in_hunk = false;
+            is_combined = true;
+            out.push_str(line);
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+            if line.starts_with("@@@") {
+                is_combined = true;
+            }
+            out.push_str(line);
+        } else if in_hunk && !is_combined {
+            if let Some(rest) = line.strip_prefix('+') {
+                out.push(indicators.new);
+                out.push_str(rest);
+            } else if let Some(rest) = line.strip_prefix('-') {
+                out.push(indicators.old);
+                out.push_str(rest);
+            } else if let Some(rest) = line.strip_prefix(' ') {
+                out.push(indicators.context);
+                out.push_str(rest);
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Prepend `prefix` to every line of `text` (`--line-prefix=<PREFIX>`).
+pub(crate) fn apply_line_prefix(text: &str, prefix: &str) -> String {
+    if prefix.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + prefix.len() * 16);
+    for line in text.split_inclusive('\n') {
+        out.push_str(prefix);
+        out.push_str(line);
+    }
+    out
+}
+
+fn split_frag_header(raw: &str) -> Option<(&str, &str)> {
+    let at_count = raw.bytes().take_while(|&b| b == b'@').count();
+    if at_count < 2 {
+        return None;
+    }
+    let closing = "@".repeat(at_count);
+    let rest = &raw[at_count..];
+    let pos = rest.find(&closing)?;
+    let end = at_count + pos + at_count;
+    Some(raw.split_at(end))
+}
+
 #[cfg(test)]
 pub(crate) fn maybe_colorize_diff(
     diff_text: &str,
@@ -1130,6 +1225,7 @@ pub(crate) fn maybe_colorize_diff(
 /// Colorize a rendered unified diff patch using the shared `diff` color-moved
 /// engine (`compute_move_tags`) and resolved `DiffColorPalette`, matching
 /// `libra diff --color=always --color-moved[=<mode>]` across `log` and `show`.
+#[allow(dead_code)]
 pub(crate) fn maybe_colorize_diff_with_mode(
     diff_text: &str,
     should_colorize: bool,
@@ -1137,18 +1233,47 @@ pub(crate) fn maybe_colorize_diff_with_mode(
     moved_ws: super::options::ColorMovedWs,
     palette: &options::DiffColorPalette,
 ) -> String {
+    maybe_colorize_diff_with_mode_and_indicators(
+        diff_text,
+        should_colorize,
+        moved_mode,
+        moved_ws,
+        palette,
+        super::OutputIndicators::default(),
+    )
+}
+
+/// Colorize a rendered unified or `--cc` combined diff patch using the shared
+/// `diff` color-moved engine (`compute_move_tags`), `DiffColorPalette`, and
+/// custom `--output-indicator-*` characters.
+pub(crate) fn maybe_colorize_diff_with_mode_and_indicators(
+    diff_text: &str,
+    should_colorize: bool,
+    moved_mode: ColorMovedMode,
+    moved_ws: super::options::ColorMovedWs,
+    palette: &options::DiffColorPalette,
+    indicators: super::OutputIndicators,
+) -> String {
     if !should_colorize {
-        return diff_text.to_string();
+        return apply_output_indicators(diff_text, indicators);
     }
     let mut flat: Vec<FlatDiffLine<'_>> = Vec::new();
+    let mut file_idx = 0usize;
+    let mut seen_file = false;
     let mut in_hunk = false;
+    let mut combined_cols = 0usize;
     let mut old_lineno = 0usize;
     let mut new_lineno = 0usize;
     for raw in diff_text.lines() {
         if raw.starts_with("diff --git") || raw.starts_with("diff --cc") {
+            if seen_file {
+                file_idx += 1;
+            }
+            seen_file = true;
             in_hunk = false;
+            combined_cols = if raw.starts_with("diff --cc") { 2 } else { 0 };
             flat.push(FlatDiffLine {
-                file_idx: 0,
+                file_idx,
                 raw,
                 kind: DiffLineKind::MetaHeader,
                 old_lineno: 0,
@@ -1156,12 +1281,16 @@ pub(crate) fn maybe_colorize_diff_with_mode(
             });
         } else if raw.starts_with("@@") {
             in_hunk = true;
+            let at_count = raw.bytes().take_while(|&b| b == b'@').count();
+            if at_count >= 3 {
+                combined_cols = at_count - 1;
+            }
             if let Some((os, ns)) = parse_hunk_start_lines(raw) {
                 old_lineno = os;
                 new_lineno = ns;
             }
             flat.push(FlatDiffLine {
-                file_idx: 0,
+                file_idx,
                 raw,
                 kind: DiffLineKind::FragHeader,
                 old_lineno,
@@ -1174,15 +1303,34 @@ pub(crate) fn maybe_colorize_diff_with_mode(
                 DiffLineKind::MetaHeader
             };
             flat.push(FlatDiffLine {
-                file_idx: 0,
+                file_idx,
                 raw,
                 kind,
                 old_lineno: 0,
                 new_lineno: 0,
             });
+        } else if combined_cols >= 2 {
+            let prefix_len = combined_cols.min(raw.len());
+            let prefix = &raw[..prefix_len];
+            let kind = if raw.starts_with('\\') {
+                DiffLineKind::Other
+            } else if prefix.contains('-') {
+                DiffLineKind::CombinedOld
+            } else if prefix.contains('+') {
+                DiffLineKind::CombinedNew
+            } else {
+                DiffLineKind::CombinedContext
+            };
+            flat.push(FlatDiffLine {
+                file_idx,
+                raw,
+                kind,
+                old_lineno,
+                new_lineno,
+            });
         } else if raw.starts_with('-') {
             flat.push(FlatDiffLine {
-                file_idx: 0,
+                file_idx,
                 raw,
                 kind: DiffLineKind::Old,
                 old_lineno,
@@ -1191,7 +1339,7 @@ pub(crate) fn maybe_colorize_diff_with_mode(
             old_lineno += 1;
         } else if raw.starts_with('+') {
             flat.push(FlatDiffLine {
-                file_idx: 0,
+                file_idx,
                 raw,
                 kind: DiffLineKind::New,
                 old_lineno,
@@ -1200,7 +1348,7 @@ pub(crate) fn maybe_colorize_diff_with_mode(
             new_lineno += 1;
         } else if raw.starts_with(' ') {
             flat.push(FlatDiffLine {
-                file_idx: 0,
+                file_idx,
                 raw,
                 kind: DiffLineKind::Context,
                 old_lineno,
@@ -1210,7 +1358,7 @@ pub(crate) fn maybe_colorize_diff_with_mode(
             new_lineno += 1;
         } else {
             flat.push(FlatDiffLine {
-                file_idx: 0,
+                file_idx,
                 raw,
                 kind: DiffLineKind::Other,
                 old_lineno,
@@ -1233,12 +1381,7 @@ pub(crate) fn maybe_colorize_diff_with_mode(
                 }
             }
             DiffLineKind::FragHeader => {
-                let split_at = line
-                    .raw
-                    .strip_prefix("@@")
-                    .and_then(|rest| rest.find("@@").map(|pos| pos + 4));
-                if let Some(end) = split_at {
-                    let (frag_part, func_part) = line.raw.split_at(end);
+                if let Some((frag_part, func_part)) = split_frag_header(line.raw) {
                     if !palette.frag.is_empty() {
                         output.push_str(&palette.frag);
                         output.push_str(frag_part);
@@ -1280,7 +1423,7 @@ pub(crate) fn maybe_colorize_diff_with_mode(
                 };
                 emit_colored_hunk_line(
                     &mut output,
-                    '-',
+                    indicators.old,
                     body,
                     color,
                     &palette.whitespace,
@@ -1300,7 +1443,7 @@ pub(crate) fn maybe_colorize_diff_with_mode(
                 };
                 emit_colored_hunk_line(
                     &mut output,
-                    '+',
+                    indicators.new,
                     body,
                     color,
                     &palette.whitespace,
@@ -1313,7 +1456,7 @@ pub(crate) fn maybe_colorize_diff_with_mode(
                 let body = line.raw.strip_prefix(' ').unwrap_or("");
                 emit_colored_hunk_line(
                     &mut output,
-                    ' ',
+                    indicators.context,
                     body,
                     &palette.context,
                     &palette.whitespace,
@@ -1321,6 +1464,21 @@ pub(crate) fn maybe_colorize_diff_with_mode(
                     false,
                     false,
                 );
+            }
+            DiffLineKind::CombinedOld => {
+                output.push_str(&palette.old);
+                output.push_str(line.raw);
+                output.push_str(GIT_COLOR_RESET);
+            }
+            DiffLineKind::CombinedNew => {
+                output.push_str(&palette.new);
+                output.push_str(line.raw);
+                output.push_str(GIT_COLOR_RESET);
+            }
+            DiffLineKind::CombinedContext => {
+                output.push_str(&palette.context);
+                output.push_str(line.raw);
+                output.push_str(GIT_COLOR_RESET);
             }
             DiffLineKind::Other => {
                 if line.raw.starts_with('\\') {
@@ -1355,6 +1513,7 @@ pub(crate) async fn colorize_diff_output_with_repo_config(
         core_whitespace,
         options::WsErrorHighlight::default(),
         &palette,
+        super::OutputIndicators::default(),
     )
 }
 
@@ -1816,6 +1975,9 @@ enum DiffLineKind {
     Old,
     New,
     Context,
+    CombinedOld,
+    CombinedNew,
+    CombinedContext,
     Other,
 }
 
@@ -2661,6 +2823,7 @@ fn colorize_diff_output(
     core_whitespace: options::WhitespaceRule,
     ws_error_highlight: options::WsErrorHighlight,
     palette: &options::DiffColorPalette,
+    indicators: super::OutputIndicators,
 ) -> CliResult<String> {
     let mut flat: Vec<FlatDiffLine<'_>> = Vec::new();
     let mut file_rules: Vec<options::WhitespaceRule> = Vec::with_capacity(result.files.len());
@@ -2782,12 +2945,7 @@ fn colorize_diff_output(
             DiffLineKind::FragHeader => {
                 // Split `@@ -a,b +c,d @@ func` so only the `@@ ... @@` range
                 // uses `frag` color and the trailing function context uses `func`.
-                let split_at = line
-                    .raw
-                    .strip_prefix("@@")
-                    .and_then(|rest| rest.find("@@").map(|pos| pos + 4));
-                if let Some(end) = split_at {
-                    let (frag_part, func_part) = line.raw.split_at(end);
+                if let Some((frag_part, func_part)) = split_frag_header(line.raw) {
                     if !palette.frag.is_empty() {
                         output.push_str(&palette.frag);
                         output.push_str(frag_part);
@@ -2831,7 +2989,7 @@ fn colorize_diff_output(
                     file_trailing_old[line.file_idx].is_some_and(|start| line.old_lineno >= start);
                 emit_colored_hunk_line(
                     &mut output,
-                    '-',
+                    indicators.old,
                     body,
                     color,
                     &palette.whitespace,
@@ -2853,7 +3011,7 @@ fn colorize_diff_output(
                     file_trailing_new[line.file_idx].is_some_and(|start| line.new_lineno >= start);
                 emit_colored_hunk_line(
                     &mut output,
-                    '+',
+                    indicators.new,
                     body,
                     color,
                     &palette.whitespace,
@@ -2866,7 +3024,7 @@ fn colorize_diff_output(
                 let body = line.raw.strip_prefix(' ').unwrap_or("");
                 emit_colored_hunk_line(
                     &mut output,
-                    ' ',
+                    indicators.context,
                     body,
                     &palette.context,
                     &palette.whitespace,
@@ -2874,6 +3032,21 @@ fn colorize_diff_output(
                     ws_error_highlight.context,
                     false,
                 );
+            }
+            DiffLineKind::CombinedOld => {
+                output.push_str(&palette.old);
+                output.push_str(line.raw);
+                output.push_str(GIT_COLOR_RESET);
+            }
+            DiffLineKind::CombinedNew => {
+                output.push_str(&palette.new);
+                output.push_str(line.raw);
+                output.push_str(GIT_COLOR_RESET);
+            }
+            DiffLineKind::CombinedContext => {
+                output.push_str(&palette.context);
+                output.push_str(line.raw);
+                output.push_str(GIT_COLOR_RESET);
             }
             DiffLineKind::Other => {
                 if line.raw.starts_with('\\') {
@@ -4193,5 +4366,200 @@ mod zebra_tests {
             rename_display_with_quote("src/copy/text", "dst/copy/text", true),
             "{src => dst}/copy/text"
         );
+    }
+
+    #[test]
+    fn color_moved_blocks_zebra_and_dimmed_zebra_distinguish_blocks() {
+        // Two adjacent moved blocks (block A then block B in removed; block B
+        // then block A in added), each >= 20 alnum characters so both qualify.
+        let flat = vec![
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-block_alpha_line_one_0123456789",
+                kind: DiffLineKind::Old,
+                old_lineno: 1,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-block_alpha_line_two_0123456789",
+                kind: DiffLineKind::Old,
+                old_lineno: 2,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-block_bravo_line_one_9876543210",
+                kind: DiffLineKind::Old,
+                old_lineno: 3,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-block_bravo_line_two_9876543210",
+                kind: DiffLineKind::Old,
+                old_lineno: 4,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: " separator context line",
+                kind: DiffLineKind::Context,
+                old_lineno: 5,
+                new_lineno: 1,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+block_bravo_line_one_9876543210",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 2,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+block_bravo_line_two_9876543210",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 3,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+block_alpha_line_one_0123456789",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 4,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+block_alpha_line_two_0123456789",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 5,
+            },
+        ];
+
+        // `blocks` uses a single moved color without alternating zebra polarity.
+        let blocks = compute_move_tags(&flat, ColorMovedMode::Blocks, ColorMovedWs::default());
+        assert_eq!(
+            &blocks[0..4],
+            &[
+                MoveTag::OldMoved,
+                MoveTag::OldMoved,
+                MoveTag::OldMoved,
+                MoveTag::OldMoved,
+            ]
+        );
+        assert_eq!(
+            &blocks[5..9],
+            &[
+                MoveTag::NewMoved,
+                MoveTag::NewMoved,
+                MoveTag::NewMoved,
+                MoveTag::NewMoved,
+            ]
+        );
+
+        // `zebra` alternates polarity across adjacent moved blocks.
+        let zebra = compute_move_tags(&flat, ColorMovedMode::Zebra, ColorMovedWs::default());
+        assert_eq!(
+            &zebra[0..4],
+            &[
+                MoveTag::OldMoved,
+                MoveTag::OldMoved,
+                MoveTag::OldMovedAlt,
+                MoveTag::OldMovedAlt,
+            ]
+        );
+        assert_eq!(
+            &zebra[5..9],
+            &[
+                MoveTag::NewMoved,
+                MoveTag::NewMoved,
+                MoveTag::NewMovedAlt,
+                MoveTag::NewMovedAlt,
+            ]
+        );
+
+        // `dimmed-zebra` keeps boundary lines bright and dims interior/outer lines.
+        let dimmed = compute_move_tags(&flat, ColorMovedMode::DimmedZebra, ColorMovedWs::default());
+        assert_eq!(
+            &dimmed[0..4],
+            &[
+                MoveTag::OldMovedDimmed,
+                MoveTag::OldMoved,
+                MoveTag::OldMovedAlt,
+                MoveTag::OldMovedAltDimmed,
+            ]
+        );
+        assert_eq!(
+            &dimmed[5..9],
+            &[
+                MoveTag::NewMovedDimmed,
+                MoveTag::NewMoved,
+                MoveTag::NewMovedAlt,
+                MoveTag::NewMovedAltDimmed,
+            ]
+        );
+    }
+
+    #[test]
+    fn output_indicators_line_prefix_and_cc_colorization() {
+        use super::{
+            apply_line_prefix, apply_output_indicators,
+            maybe_colorize_diff_with_mode_and_indicators,
+        };
+        use crate::command::diff::{OutputIndicators, options::DiffColorPalette};
+
+        let patch = concat!(
+            "diff --git a/f b/f\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/f\n",
+            "+++ b/f\n",
+            "@@ -1,3 +1,3 @@\n",
+            " keep\n",
+            "-old\n",
+            "+new\n",
+        );
+        let indicators = OutputIndicators {
+            new: '>',
+            old: '<',
+            context: '.',
+        };
+        let transformed = apply_output_indicators(patch, indicators);
+        assert!(transformed.contains("--- a/f\n+++ b/f\n"));
+        assert!(transformed.contains(".keep\n<old\n>new\n"));
+
+        let prefixed = apply_line_prefix(&transformed, "| ");
+        for line in prefixed.lines() {
+            assert!(line.starts_with("| "), "missing prefix on: {line:?}");
+        }
+
+        // Combined `--cc` hunk header (`@@@`) and multi-column lines colorize cleanly.
+        let cc_patch = concat!(
+            "diff --cc f\n",
+            "index 1111111,2222222..3333333\n",
+            "--- a/f\n",
+            "+++ b/f\n",
+            "@@@ -1,2 -1,2 +1,2 @@@\n",
+            "  ctx\n",
+            "- p1\n",
+            " -p2\n",
+            "++res\n",
+        );
+        let colored = maybe_colorize_diff_with_mode_and_indicators(
+            cc_patch,
+            true,
+            ColorMovedMode::Zebra,
+            ColorMovedWs::default(),
+            &DiffColorPalette::default(),
+            OutputIndicators::default(),
+        );
+        assert!(
+            colored.contains("\x1b[36m@@@ -1,2 -1,2 +1,2 @@@\x1b[m\n"),
+            "full @@@ header must be cyan:\n{colored:?}"
+        );
+        assert!(colored.contains("\x1b[31m- p1\x1b[m\n"));
+        assert!(colored.contains("\x1b[31m -p2\x1b[m\n"));
+        assert!(colored.contains("\x1b[32m++res\x1b[m\n"));
     }
 }

@@ -18,7 +18,8 @@
 //! - `--ai-list-types`:      list all AI object types present in history
 
 use std::{
-    io::{BufRead, BufWriter, Write},
+    io::{BufRead, BufWriter, Read, Write},
+    path::Path,
     sync::Arc,
 };
 
@@ -37,19 +38,32 @@ use git_internal::{
 
 use crate::{
     command::{
+        check_mailmap::{self, MailmapEntry},
         load_object,
         ls_tree::{mode_string, object_type_for_mode},
+        rev_list::{ObjectFilterSpec, parse_filter_spec},
     },
-    internal::{ai::history::HistoryManager, db},
+    internal::{ai::history::HistoryManager, config::ConfigKv, db},
     utils::{
+        attributes::{AttributeSourceKind, AttributeState, WorktreeAttributeResolver},
         client_storage::ClientStorage,
         error::{CliError, CliResult, StableErrorCode},
         output::{OutputConfig, emit_json_data},
         path,
-        storage::local::LocalStorage,
+        storage::local::{DiskInfoReader, LocalStorage, ObjectDiskInfo},
         util,
     },
 };
+
+const DEFAULT_BATCH_FORMAT: &str = "%(objectname) %(objecttype) %(objectsize)";
+/// Maximum output size accepted from an external textconv or smudge filter (128 MiB).
+const MAX_FILTER_OUTPUT_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum remote Git config size read when probing `transfer.advertiseObjectInfo` (1 MiB).
+const MAX_REMOTE_CONFIG_BYTES: u64 = 1024 * 1024;
+/// Maximum remote HTTP `object-info` response body size (16 MiB).
+const MAX_REMOTE_OBJECT_INFO_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum Git pkt-line length permitted by the wire protocol (`0xfff0` = 65520 bytes).
+const MAX_PKT_LINE_LEN: usize = 65520;
 
 const CAT_FILE_LONG_ABOUT: &str = "Inspect Git objects or Libra AI history objects.
 
@@ -126,7 +140,7 @@ pub struct CatFileArgs {
         doc = " \"<sha> <type> <size>\" for each, or \"<input> missing\" when unresolved."
     )]
     /// Accepts an optional format string (e.g. `--batch-check="%(objectname) %(objecttype)"`).
-    #[clap(long = "batch-check", group = "mode", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    #[clap(long = "batch-check", group = "mode", num_args = 0..=1, require_equals = true, default_missing_value = DEFAULT_BATCH_FORMAT)]
     pub batch_check: Option<String>,
 
     /// Read object names from stdin (one per line) and print
@@ -139,14 +153,13 @@ pub struct CatFileArgs {
         doc = " \"<sha> <type> <size>\\n<contents>\\n\" for each, or \"<input> missing\"."
     )]
     /// Accepts an optional format string (e.g. `--batch="%(objectname) %(objecttype)"`).
-    #[clap(long = "batch", group = "mode", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    #[clap(long = "batch", group = "mode", num_args = 0..=1, require_equals = true, default_missing_value = DEFAULT_BATCH_FORMAT)]
     pub batch: Option<String>,
 
-    /// Read commands from stdin (one per line): `info <object>` prints the
-    /// `<sha> <type> <size>` header and `contents <object>` adds the object
-    /// contents. Accepts an optional format string for the header. The `flush`
-    /// command is accepted only under `--buffer`.
-    #[clap(long = "batch-command", group = "mode", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    /// Read commands from stdin (one per line): `info <object>`, `contents <object>`,
+    /// `mailmap <bool>`, `remote-object-info <remote> <oid>...`, and `flush`
+    /// (under `--buffer`). Accepts an optional format string for the header.
+    #[clap(long = "batch-command", group = "mode", num_args = 0..=1, require_equals = true, default_missing_value = DEFAULT_BATCH_FORMAT)]
     pub batch_command: Option<String>,
 
     /// Buffer batch output instead of flushing it after every object, matching
@@ -175,9 +188,9 @@ pub struct CatFileArgs {
     #[clap(short = 'Z')]
     pub nul_io: bool,
 
-    /// With `--batch` or `--batch-check`, operate on every object in the
-    /// repository (loose and packed) instead of reading names from stdin.
-    /// Output is ordered by object id.
+    /// With `--batch`, `--batch-check`, or `--batch-command`, operate on every
+    /// object in the repository (loose and packed) instead of reading stdin.
+    /// Output is ordered by object id unless `--unordered` is set.
     #[clap(long = "batch-all-objects")]
     pub batch_all_objects: bool,
 
@@ -193,37 +206,33 @@ pub struct CatFileArgs {
     #[clap(long = "no-follow-symlinks", overrides_with = "follow_symlinks")]
     pub no_follow_symlinks: bool,
 
-    // ── Unimplemented Git options explicitly classified (`CF-10`, ADR-CF-09) ──
-    /// Unsupported Git option: run textconv filters on object content.
-    #[clap(long = "textconv", hide = true)]
+    /// Run configured `diff.<driver>.textconv` filters on blob content
+    /// (stand-alone or combined with a batch mode).
+    #[clap(long = "textconv")]
     pub textconv: bool,
 
-    /// Unsupported Git option: run clean/smudge filters on object content.
-    #[clap(long = "filters", hide = true)]
+    /// Run configured smudge and line-ending filters on blob content
+    /// (stand-alone or combined with a batch mode).
+    #[clap(long = "filters")]
     pub filters: bool,
 
-    /// Unsupported Git option: override path used by `--filters` / `--textconv`.
-    #[clap(
-        long = "path",
-        value_name = "PATH",
-        hide = true,
-        overrides_with = "no_path"
-    )]
+    /// Override the repository path used for attribute lookup with `--filters`
+    /// or `--textconv`.
+    #[clap(long = "path", value_name = "PATH", overrides_with = "no_path")]
     pub path: Option<String>,
 
-    /// No-op negation for `--path` matching Git's default behavior.
+    /// Clear an earlier `--path` override.
     #[clap(long = "no-path", hide = true, overrides_with = "path")]
     pub no_path: bool,
 
-    /// Unsupported Git option: rewrite author/committer identities via mailmap.
+    /// Rewrite author, committer, and tagger identities using the mailmap file.
     #[clap(
         long = "use-mailmap",
-        hide = true,
         overrides_with_all = ["no_use_mailmap", "no_mailmap"]
     )]
     pub use_mailmap: bool,
 
-    /// No-op negation for `--use-mailmap` matching Git's default behavior.
+    /// Disable mailmap identity rewriting.
     #[clap(
         long = "no-use-mailmap",
         hide = true,
@@ -231,15 +240,14 @@ pub struct CatFileArgs {
     )]
     pub no_use_mailmap: bool,
 
-    /// Unsupported Git option: alias for `--use-mailmap`.
+    /// Alias for `--use-mailmap`.
     #[clap(
         long = "mailmap",
-        hide = true,
         overrides_with_all = ["no_use_mailmap", "no_mailmap"]
     )]
     pub mailmap: bool,
 
-    /// No-op negation for `--mailmap` matching Git's default behavior.
+    /// Alias for `--no-use-mailmap`.
     #[clap(
         long = "no-mailmap",
         hide = true,
@@ -247,28 +255,24 @@ pub struct CatFileArgs {
     )]
     pub no_mailmap: bool,
 
-    /// Unsupported Git option: filter objects in batch modes.
+    /// Omit objects matching the filter spec (`blob:none`, `blob:limit=<n>`,
+    /// `object:type=<type>`) in batch modes.
     #[clap(
         long = "filter",
         value_name = "FILTER_SPEC",
-        hide = true,
         overrides_with = "no_filter"
     )]
     pub filter: Option<String>,
 
-    /// No-op negation for `--filter` matching Git's default behavior.
+    /// Clear an earlier `--filter` specification.
     #[clap(long = "no-filter", hide = true, overrides_with = "filter")]
     pub no_filter: bool,
 
-    /// Unsupported Git option: allow `-t`/`-s` to query objects of unknown type.
-    #[clap(
-        long = "allow-unknown-type",
-        hide = true,
-        overrides_with = "no_allow_unknown_type"
-    )]
+    /// Allow `-t` and `-s` to inspect loose objects with an unknown type header.
+    #[clap(long = "allow-unknown-type", overrides_with = "no_allow_unknown_type")]
     pub allow_unknown_type: bool,
 
-    /// No-op negation for `--allow-unknown-type` matching Git's default behavior.
+    /// Reject objects with an unknown type header.
     #[clap(
         long = "no-allow-unknown-type",
         hide = true,
@@ -276,11 +280,12 @@ pub struct CatFileArgs {
     )]
     pub no_allow_unknown_type: bool,
 
-    /// Unsupported Git option: emit `--batch-all-objects` in pack order rather than OID order.
-    #[clap(long = "unordered", hide = true, overrides_with = "no_unordered")]
+    /// Emit `--batch-all-objects` entries in pack and loose discovery order
+    /// rather than sorted by object ID.
+    #[clap(long = "unordered", overrides_with = "no_unordered")]
     pub unordered: bool,
 
-    /// No-op negation for `--unordered` matching Git's default behavior.
+    /// Emit `--batch-all-objects` entries sorted by object ID.
     #[clap(long = "no-unordered", hide = true, overrides_with = "unordered")]
     pub no_unordered: bool,
 
@@ -314,7 +319,7 @@ impl CatFileArgs {
         self.buffer
     }
 
-    /// Effective `(input_delimiter, output_delimiter)` for batch modes (`CF-07`).
+    /// Effective `(input_delimiter, output_delimiter)` for batch modes.
     /// `-Z` takes precedence over `-z`.
     pub(crate) fn batch_delimiters(&self) -> (u8, u8) {
         if self.nul_io {
@@ -327,35 +332,33 @@ impl CatFileArgs {
     }
 
     /// Whether symlink following is enabled in batch modes (last of
-    /// `--follow-symlinks` / `--no-follow-symlinks` wins; `CF-09`).
+    /// `--follow-symlinks` / `--no-follow-symlinks` wins).
     pub(crate) fn follow_symlinks_enabled(&self) -> bool {
         self.follow_symlinks
     }
 
-    /// Return the first active unimplemented Git option classified for explicit
-    /// `LBR-UNSUPPORTED-001` rejection (`CF-10`, ADR-CF-09), or `None` when none
-    /// is active (including when only their no-op `--no-*` negations are given).
-    pub(crate) fn unsupported_git_option(&self) -> Option<&'static str> {
+    /// Whether mailmap rewriting is enabled via `--use-mailmap` or `--mailmap`.
+    pub(crate) fn use_mailmap_enabled(&self) -> bool {
+        self.use_mailmap || self.mailmap
+    }
+
+    /// Active content filter mode (`--textconv` or `--filters`).
+    pub(crate) fn content_filter_mode(&self) -> ContentFilterMode {
         if self.textconv {
-            Some("--textconv")
+            ContentFilterMode::Textconv
         } else if self.filters {
-            Some("--filters")
-        } else if self.path.is_some() {
-            Some("--path")
-        } else if self.use_mailmap {
-            Some("--use-mailmap")
-        } else if self.mailmap {
-            Some("--mailmap")
-        } else if self.filter.is_some() {
-            Some("--filter")
-        } else if self.allow_unknown_type {
-            Some("--allow-unknown-type")
-        } else if self.unordered {
-            Some("--unordered")
+            ContentFilterMode::Filters
         } else {
-            None
+            ContentFilterMode::None
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentFilterMode {
+    None,
+    Textconv,
+    Filters,
 }
 
 /// Known AI object type names stored under the `libra/intent` orphan branch.
@@ -497,13 +500,70 @@ async fn ensure_ai_listable_type(hm: &AiHistoryReader, type_name: &str) -> CliRe
     .with_stable_code(StableErrorCode::CliInvalidTarget))
 }
 
+fn is_invalid_object_type_error(error: &GitError) -> bool {
+    match error {
+        GitError::InvalidObjectType(_) => true,
+        GitError::InvalidObjectInfo(msg) => {
+            msg.contains("invalid type")
+                || msg.contains("Invalid object type")
+                || msg.contains("InvalidObjectType")
+                || msg.contains("unsupported pack object type")
+        }
+        _ => false,
+    }
+}
+
+fn map_object_type_error(target: &str, error: GitError) -> CliError {
+    match error {
+        GitError::ObjectNotFound(_) => invalid_object_name_error(target),
+        other if is_invalid_object_type_error(&other) => CliError::fatal("invalid object type")
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+            .with_exit_code(128),
+        other => CliError::fatal(format!(
+            "could not resolve object type for {target}: {other}"
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt),
+    }
+}
+
+fn resolve_object_type_with_lazy_fetch(
+    storage: &ClientStorage,
+    effective_hash: &ObjectHash,
+) -> Result<ObjectType, GitError> {
+    storage.get_object_type(effective_hash).or_else(|error| {
+        if matches!(error, GitError::ObjectNotFound(_))
+            && crate::command::try_lazy_fetch_object(effective_hash)
+        {
+            storage.get_object_type(effective_hash)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+/// Write raw object bytes to stdout, tolerating `BrokenPipe`.
+fn write_stdout_bytes(bytes: &[u8]) -> CliResult<()> {
+    let stdout = std::io::stdout();
+    let mut writer = stdout.lock();
+    if let Err(error) = writer.write_all(bytes).and_then(|()| writer.flush())
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(CliError::io(format!(
+            "failed to write object data: {error}"
+        )));
+    }
+    Ok(())
+}
+
 /// `cat-file <type> <object>` (ADR-CF-02): resolve `<object>` first, validate
-/// `<type>` (case-sensitive `blob`/`tree`/`commit`/`tag`, D-type exit 128 on
-/// invalid type), peel tags (and a commit to its tree when `tree` is
-/// requested), then write raw object bytes or emit the `--json` raw envelope.
+/// `<type>` (case-sensitive `blob`/`tree`/`commit`/`tag`, exit 128 on invalid
+/// type), peel tags (and a commit to its tree when `tree` is requested), apply
+/// mailmap when enabled, then write raw object bytes or emit the `--json` raw
+/// envelope.
 async fn execute_raw_typed_object(
     type_name: &str,
     target: &str,
+    use_mailmap: bool,
     output: &OutputConfig,
 ) -> CliResult<()> {
     use base64::Engine as _;
@@ -523,26 +583,10 @@ async fn execute_raw_typed_object(
     let mut resolved = None;
     for _ in 0..64 {
         let effective_hash = libra_core::internal::replace::resolve(hash);
-        let object_type = storage
-            .get_object_type(&effective_hash)
-            .or_else(|error| {
-                if matches!(error, GitError::ObjectNotFound(_))
-                    && crate::command::try_lazy_fetch_object(&effective_hash)
-                {
-                    storage.get_object_type(&effective_hash)
-                } else {
-                    Err(error)
-                }
-            })
-            .map_err(|error| match error {
-                GitError::ObjectNotFound(_) => invalid_object_name_error(target),
-                _ => CliError::fatal(format!(
-                    "could not resolve object type for {target}: {error}"
-                ))
-                .with_stable_code(StableErrorCode::RepoCorrupt),
-            })?;
+        let object_type = resolve_object_type_with_lazy_fetch(&storage, &effective_hash)
+            .map_err(|error| map_object_type_error(target, error))?;
         if object_type.to_string() == type_name {
-            resolved = Some((hash, effective_hash));
+            resolved = Some((hash, effective_hash, object_type));
             break;
         }
         match object_type {
@@ -569,18 +613,22 @@ async fn execute_raw_typed_object(
         }
     }
 
-    let Some((resolved_hash, effective_hash)) = resolved else {
+    let Some((resolved_hash, effective_hash, resolved_type)) = resolved else {
         return Err(
             CliError::fatal(format!("libra cat-file {target}: bad file"))
                 .with_stable_code(StableErrorCode::CliInvalidTarget),
         );
     };
 
-    let data = storage.get(&effective_hash).map_err(|error| match error {
+    let mut data = storage.get(&effective_hash).map_err(|error| match error {
         GitError::ObjectNotFound(_) => invalid_object_name_error(target),
         _ => CliError::fatal(format!("unable to read object {effective_hash}: {error}"))
             .with_stable_code(StableErrorCode::IoReadFailed),
     })?;
+    if use_mailmap && matches!(resolved_type, ObjectType::Commit | ObjectType::Tag) {
+        let entries = load_repo_mailmap(&storage).await?;
+        data = check_mailmap::apply_mailmap_to_object_bytes(&entries, resolved_type, &data);
+    }
 
     if output.is_json() {
         emit_json_data(
@@ -599,15 +647,93 @@ async fn execute_raw_typed_object(
     }
 
     if !output.quiet {
-        let stdout = std::io::stdout();
-        let mut writer = stdout.lock();
-        if let Err(error) = writer.write_all(&data).and_then(|()| writer.flush())
-            && error.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(CliError::io(format!(
-                "failed to write object data: {error}"
-            )));
+        write_stdout_bytes(&data)?;
+    }
+    Ok(())
+}
+
+/// Standalone `cat-file --textconv` / `cat-file --filters` execution.
+async fn execute_filtered_single_object(
+    args: &CatFileArgs,
+    target: &str,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    use base64::Engine as _;
+
+    let filter_mode = args.content_filter_mode();
+    let storage = ClientStorage::try_init(path::objects())?;
+    let hash = resolve_object_safe(target, &storage).await?;
+    let effective_hash = libra_core::internal::replace::resolve(hash);
+
+    let filter_path = match args.path.as_deref() {
+        Some(p) => p.to_string(),
+        None => extract_spec_path(target).ok_or_else(|| {
+            CliError::fatal(format!(
+                "<object>:<path> required, only <object> '{target}' given"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128)
+        })?,
+    };
+
+    let obj_type = resolve_object_type_with_lazy_fetch(&storage, &effective_hash)
+        .map_err(|error| map_object_type_error(target, error))?;
+
+    let rendered = match obj_type {
+        ObjectType::Blob => {
+            let data = storage.get(&effective_hash).map_err(|error| match error {
+                GitError::ObjectNotFound(_) => invalid_object_name_error(target),
+                _ => CliError::fatal(format!("unable to read object {effective_hash}: {error}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            })?;
+            apply_blob_filters(filter_mode, &filter_path, &data).await?
         }
+        ObjectType::Tree => {
+            if filter_mode == ContentFilterMode::Textconv {
+                format_tree_pretty_bytes(&effective_hash)?
+            } else {
+                storage.get(&effective_hash).map_err(|error| {
+                    CliError::fatal(format!("unable to read tree {effective_hash}: {error}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+            }
+        }
+        ObjectType::Commit | ObjectType::Tag => {
+            let mut data = storage.get(&effective_hash).map_err(|error| {
+                CliError::fatal(format!("unable to read object {effective_hash}: {error}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            if args.use_mailmap_enabled() {
+                let entries = load_repo_mailmap(&storage).await?;
+                data = check_mailmap::apply_mailmap_to_object_bytes(&entries, obj_type, &data);
+            }
+            data
+        }
+        _ => {
+            return Err(CliError::fatal("invalid object type")
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+                .with_exit_code(128));
+        }
+    };
+
+    if output.is_json() {
+        emit_json_data(
+            "cat-file",
+            &serde_json::json!({
+                "mode": if filter_mode == ContentFilterMode::Textconv { "textconv" } else { "filters" },
+                "object": target,
+                "object_type": obj_type.to_string(),
+                "hash": hash.to_string(),
+                "size": rendered.len(),
+                "content_base64": base64::engine::general_purpose::STANDARD.encode(&rendered),
+            }),
+            output,
+        )?;
+        return Ok(());
+    }
+
+    if !output.quiet {
+        write_stdout_bytes(&rendered)?;
     }
     Ok(())
 }
@@ -661,52 +787,96 @@ async fn execute_human_git_option(args: &CatFileArgs, object_ref: &str) -> CliRe
         return Ok(());
     }
 
-    let obj_type = storage
-        .get_object_type(&effective_hash)
-        .or_else(|error| {
-            if matches!(error, GitError::ObjectNotFound(_))
-                && crate::command::try_lazy_fetch_object(&effective_hash)
+    let obj_type_result = resolve_object_type_with_lazy_fetch(&storage, &effective_hash);
+    let obj_type = match obj_type_result {
+        Ok(obj_type) => obj_type,
+        Err(error)
+            if args.allow_unknown_type
+                && (args.show_type || args.show_size)
+                && is_invalid_object_type_error(&error) =>
+        {
+            if let Some((raw_type, raw_size)) =
+                LocalStorage::read_raw_loose_header(storage.base_path(), &effective_hash)
+                    .map_err(|e| map_object_type_error(object_ref, e))?
             {
-                storage.get_object_type(&effective_hash)
-            } else {
-                Err(error)
+                if args.show_type {
+                    println!("{raw_type}");
+                } else {
+                    println!("{raw_size}");
+                }
+                return Ok(());
             }
-        })
-        .map_err(|error| match error {
-            GitError::ObjectNotFound(_) => invalid_object_name_error(object_ref),
-            _ => CliError::fatal(format!(
-                "could not resolve object type for {object_ref}: {error}"
-            ))
-            .with_stable_code(StableErrorCode::RepoCorrupt),
-        })?;
+            return Err(map_object_type_error(object_ref, error));
+        }
+        Err(error) => return Err(map_object_type_error(object_ref, error)),
+    };
 
     if args.show_type {
         println!("{}", obj_type);
     } else if args.show_size {
-        print_object_size(&storage, &effective_hash);
+        if args.use_mailmap_enabled() && matches!(obj_type, ObjectType::Commit | ObjectType::Tag) {
+            let data = storage.get(&effective_hash).map_err(|e| {
+                CliError::fatal(format!("could not read object {effective_hash}: {e}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            let entries = load_repo_mailmap(&storage).await?;
+            let mapped = check_mailmap::apply_mailmap_to_object_bytes(&entries, obj_type, &data);
+            println!("{}", mapped.len());
+        } else {
+            print_object_size(&storage, &effective_hash);
+        }
     } else if args.pretty_print {
-        pretty_print_object(&effective_hash, obj_type);
+        if args.use_mailmap_enabled() && matches!(obj_type, ObjectType::Commit | ObjectType::Tag) {
+            let data = storage.get(&effective_hash).map_err(|e| {
+                CliError::fatal(format!("could not read object {effective_hash}: {e}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            let entries = load_repo_mailmap(&storage).await?;
+            let mapped = check_mailmap::apply_mailmap_to_object_bytes(&entries, obj_type, &data);
+            write_stdout_bytes(&mapped)?;
+        } else {
+            pretty_print_object(&effective_hash, obj_type);
+        }
     }
     Ok(())
 }
 
-/// Safe entry point for CLI dispatch (`CF-01` / `CF-02`).
+/// Safe entry point for CLI dispatch.
 pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult<()> {
-    // Reject explicitly classified unimplemented Git options before any other
-    // validation or stdin reading (`CF-10`, ADR-CF-09).
-    if let Some(flag) = args.unsupported_git_option() {
-        return Err(CliError::failure(format!(
-            "option '{flag}' is not supported by libra cat-file"
-        ))
-        .with_stable_code(StableErrorCode::Unsupported)
-        .with_exit_code(128)
-        .with_hint("see the cat-file row of COMPATIBILITY.md for the supported option set"));
+    util::require_repo().map_err(|_| CliError::repo_not_found())?;
+
+    if args.textconv && args.filters {
+        return Err(
+            CliError::fatal("'--textconv' and '--filters' cannot be used together")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
     }
 
-    util::require_repo().map_err(|_| CliError::repo_not_found())?;
+    if args.path.is_some() && !args.textconv && !args.filters {
+        return Err(
+            CliError::fatal("'--path=<path|tree-ish>' needs '--filters' or '--textconv'")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
 
     let is_batch_mode =
         args.batch.is_some() || args.batch_check.is_some() || args.batch_command.is_some();
+
+    if args.filter.is_some() && !is_batch_mode {
+        return Err(
+            CliError::fatal("objects filter only supported in batch mode")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+
+    if (args.textconv || args.filters)
+        && (selected_git_option_flag(&args).is_some() || has_ai_mode(&args))
+    {
+        return Err(CliError::fatal(
+            "'--textconv' / '--filters' cannot be combined with -t/-s/-p/-e or --ai* flags",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
 
     // `--buffer` / `--no-buffer` only make sense with a batch mode (they govern
     // batch output flushing), matching Git which rejects both with `'--buffer'`.
@@ -730,9 +900,16 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
             .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
+    let object_filter = match args.filter.as_deref() {
+        Some(raw) => Some(parse_cat_file_filter(raw)?),
+        None => None,
+    };
+
     let buffered = args.is_buffered();
     let (in_delim, out_delim) = args.batch_delimiters();
     let follow_symlinks = args.follow_symlinks_enabled();
+    let filter_mode = args.content_filter_mode();
+    let use_mailmap = args.use_mailmap_enabled();
 
     if args.batch_all_objects {
         if !is_batch_mode {
@@ -741,19 +918,13 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
                     .with_stable_code(StableErrorCode::CliInvalidArguments),
             );
         }
-        if args.batch_command.is_some() {
-            return Err(CliError::failure(
-                "option '--batch-all-objects' with '--batch-command' is not supported by libra cat-file",
-            )
-            .with_stable_code(StableErrorCode::Unsupported)
-            .with_exit_code(128)
-            .with_hint("see the cat-file row of COMPATIBILITY.md for the supported option set"));
-        }
-        // `--batch-all-objects` is a modifier for `--batch` / `--batch-check`;
-        // it replaces the stdin object list with every object in the store.
-        let (include_content, fmt) = match (&args.batch, &args.batch_check) {
-            (Some(fmt), _) => (true, fmt.as_str()),
-            (_, Some(fmt)) => (false, fmt.as_str()),
+        // `--batch-all-objects` replaces stdin with every object in the store
+        // (matching Git 2.56.0: `--batch` emits contents, `--batch-check` and
+        // `--batch-command` emit header info for every object).
+        let (include_content, fmt) = match (&args.batch, &args.batch_check, &args.batch_command) {
+            (Some(fmt), _, _) => (true, fmt.as_str()),
+            (_, Some(fmt), _) => (false, fmt.as_str()),
+            (_, _, Some(fmt)) => (false, fmt.as_str()),
             _ => {
                 return Err(
                     CliError::fatal("'--batch-all-objects' requires a batch mode")
@@ -766,7 +937,16 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
                 .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
         let parsed_format = parse_batch_format(fmt)?;
-        return run_batch_all_objects(include_content, &parsed_format, buffered, out_delim).await;
+        return run_batch_all_objects(
+            include_content,
+            &parsed_format,
+            buffered,
+            out_delim,
+            args.unordered,
+            object_filter.as_ref(),
+            use_mailmap,
+        )
+        .await;
     }
 
     if is_batch_mode && !args.objects.is_empty() {
@@ -783,6 +963,9 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
             in_delim,
             out_delim,
             follow_symlinks,
+            filter_mode,
+            object_filter.as_ref(),
+            use_mailmap,
         )
         .await;
     }
@@ -796,6 +979,9 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
             in_delim,
             out_delim,
             follow_symlinks,
+            filter_mode,
+            object_filter.as_ref(),
+            use_mailmap,
         )
         .await;
     }
@@ -808,8 +994,29 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
             in_delim,
             out_delim,
             follow_symlinks,
+            filter_mode,
+            object_filter.as_ref(),
+            use_mailmap,
         )
         .await;
+    }
+
+    // ── Standalone `--textconv` / `--filters` ───────────────────────────
+    if filter_mode != ContentFilterMode::None {
+        let flag = if filter_mode == ContentFilterMode::Textconv {
+            "--textconv"
+        } else {
+            "--filters"
+        };
+        if args.objects.is_empty() {
+            return Err(CliError::fatal(format!("<object> required with '{flag}'"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        if args.objects.len() > 1 {
+            return Err(CliError::fatal("too many arguments")
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        return execute_filtered_single_object(&args, &args.objects[0], output).await;
     }
 
     // ── AI modes (single optional positional ignored; >=2 conflicts with `<type> <object>`) ──
@@ -853,12 +1060,14 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
         return execute_with_output_contract(args, output).await;
     }
 
-    // ── No mode flag: `<type> <object>` raw mode (ADR-CF-02) ────────────
+    // ── No mode flag: `<type> <object>` raw mode ────────────────────────
     match args.objects.as_slice() {
         [] => Err(CliError::command_usage(
             "<object> is required for Git object modes",
         )),
-        [type_name, target] => execute_raw_typed_object(type_name, target, output).await,
+        [type_name, target] => {
+            execute_raw_typed_object(type_name, target, use_mailmap, output).await
+        }
         other => Err(CliError::fatal(format!(
             "only two arguments allowed in <type> <object> mode, not {}",
             other.len()
@@ -927,13 +1136,6 @@ async fn execute_with_output_contract(args: CatFileArgs, output: &OutputConfig) 
         .ok_or_else(|| CliError::command_usage("<object> is required for Git object modes"))?;
 
     if args.check_exist {
-        // `-e --json`/`--machine`: emit `{ exists: bool }` while preserving the
-        // exit-code contract — a present object exits 0, a well-formed but
-        // absent object exits 1, like plain `cat-file -e`. A malformed/
-        // unresolvable name stays a hard error (LBR-CLI-003 / exit 129, via
-        // `resolve_object_safe`, the same code as the non-JSON `-e` path; this
-        // is Libra's standard invalid-target code, intentionally different from
-        // Git's 128) and emits no `exists` envelope.
         let storage = ClientStorage::try_init(path::objects())?;
         let hash = resolve_object_safe(object_ref, &storage).await?;
         let effective_hash = libra_core::internal::replace::resolve(hash);
@@ -960,25 +1162,47 @@ async fn execute_with_output_contract(args: CatFileArgs, output: &OutputConfig) 
     let storage = ClientStorage::try_init(path::objects())?;
     let hash = resolve_object_safe(object_ref, &storage).await?;
     let effective_hash = libra_core::internal::replace::resolve(hash);
-    let obj_type = storage
-        .get_object_type(&effective_hash)
-        .or_else(|error| {
-            // A promisor clone fetches a missing object on demand.
-            if matches!(error, GitError::ObjectNotFound(_))
-                && crate::command::try_lazy_fetch_object(&effective_hash)
+    let obj_type_res = resolve_object_type_with_lazy_fetch(&storage, &effective_hash);
+    let obj_type = match obj_type_res {
+        Ok(obj_type) => obj_type,
+        Err(error)
+            if args.allow_unknown_type
+                && (args.show_type || args.show_size)
+                && is_invalid_object_type_error(&error) =>
+        {
+            if let Some((raw_type, raw_size)) =
+                LocalStorage::read_raw_loose_header(storage.base_path(), &effective_hash)
+                    .map_err(|e| map_object_type_error(object_ref, e))?
             {
-                storage.get_object_type(&effective_hash)
-            } else {
-                Err(error)
+                if output.is_json() {
+                    if args.show_type {
+                        emit_json_data(
+                            "cat-file",
+                            &serde_json::json!({
+                                "mode": "type",
+                                "object": object_ref,
+                                "hash": hash.to_string(),
+                                "object_type": raw_type}),
+                            output,
+                        )?;
+                    } else {
+                        emit_json_data(
+                            "cat-file",
+                            &serde_json::json!({
+                                "mode": "size",
+                                "object": object_ref,
+                                "hash": hash.to_string(),
+                                "size": raw_size}),
+                            output,
+                        )?;
+                    }
+                }
+                return Ok(());
             }
-        })
-        .map_err(|error| match error {
-            GitError::ObjectNotFound(_) => invalid_object_name_error(object_ref),
-            _ => CliError::fatal(format!(
-                "could not resolve object type for {object_ref}: {error}"
-            ))
-            .with_stable_code(StableErrorCode::RepoCorrupt),
-        })?;
+            return Err(map_object_type_error(object_ref, error));
+        }
+        Err(error) => return Err(map_object_type_error(object_ref, error)),
+    };
 
     if args.show_type {
         if output.is_json() {
@@ -996,10 +1220,14 @@ async fn execute_with_output_contract(args: CatFileArgs, output: &OutputConfig) 
     }
 
     if args.show_size {
-        let data = storage.get(&effective_hash).map_err(|e| {
+        let mut data = storage.get(&effective_hash).map_err(|e| {
             CliError::fatal(format!("unable to read object {effective_hash}: {e}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
+        if args.use_mailmap_enabled() && matches!(obj_type, ObjectType::Commit | ObjectType::Tag) {
+            let entries = load_repo_mailmap(&storage).await?;
+            data = check_mailmap::apply_mailmap_to_object_bytes(&entries, obj_type, &data);
+        }
         if output.is_json() {
             emit_json_data(
                 "cat-file",
@@ -1015,7 +1243,15 @@ async fn execute_with_output_contract(args: CatFileArgs, output: &OutputConfig) 
     }
 
     if args.pretty_print {
-        return emit_pretty_print_json(object_ref, &hash, &effective_hash, obj_type, output);
+        return emit_pretty_print_json(
+            object_ref,
+            &hash,
+            &effective_hash,
+            obj_type,
+            args.use_mailmap_enabled(),
+            output,
+        )
+        .await;
     }
 
     Err(CliError::command_usage(
@@ -1106,6 +1342,16 @@ enum BatchCommand<'a> {
     Contents(&'a [u8]),
     Info(&'a [u8]),
     Flush,
+    Mailmap(&'a [u8]),
+    RemoteObjectInfo(&'a [u8]),
+}
+
+#[derive(Debug)]
+enum QueuedBatchCommand {
+    Contents(Vec<u8>),
+    Info(Vec<u8>),
+    Mailmap(bool),
+    RemoteObjectInfo(Vec<u8>),
 }
 
 fn batch_command_fatal(message: impl Into<String>) -> CliError {
@@ -1118,13 +1364,40 @@ fn is_git_whitespace(byte: u8) -> bool {
     byte.is_ascii_whitespace() || byte == 0x0b
 }
 
+fn parse_git_bool_value(raw: &str) -> Option<bool> {
+    if raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+        || raw.eq_ignore_ascii_case("on")
+        || raw == "1"
+    {
+        Some(true)
+    } else if raw.is_empty()
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+        || raw.eq_ignore_ascii_case("off")
+        || raw == "0"
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn git_env_bool(name: &str) -> bool {
+    let Ok(val) = std::env::var(name) else {
+        return false;
+    };
+    parse_git_bool_value(val.trim()).unwrap_or(false)
+}
+
 /// Parse one `--batch-command` input record according to Git's
-/// `batch_objects_command` table (ADR-CF-06):
+/// `batch_objects_command` table:
 /// - empty input -> `empty command in input`
 /// - leading whitespace -> `whitespace before command: '<line>'`
 /// - command matched by exact prefix followed by EOF or a single `' '`
-/// - commands taking args (`contents`, `info`) pass everything after the single
-///   `' '` verbatim without trimming; missing or empty arg -> `<cmd> requires arguments`
+/// - commands taking args (`contents`, `info`, `mailmap`, `remote-object-info`)
+///   pass everything after the single `' '` verbatim without trimming;
+///   missing or empty arg -> `<cmd> requires arguments`
 /// - `flush` with anything after it -> `flush takes no arguments`
 /// - anything else -> `unknown command: '<line>'`
 fn parse_batch_command_line(raw: &[u8]) -> CliResult<BatchCommand<'_>> {
@@ -1143,12 +1416,21 @@ fn parse_batch_command_line(raw: &[u8]) -> CliResult<BatchCommand<'_>> {
         Contents,
         Info,
         Flush,
+        Mailmap,
+        RemoteObjectInfo,
     }
 
     const COMMANDS: &[(&[u8], &str, Kind, bool)] = &[
         (b"contents", "contents", Kind::Contents, true),
         (b"info", "info", Kind::Info, true),
         (b"flush", "flush", Kind::Flush, false),
+        (b"mailmap", "mailmap", Kind::Mailmap, true),
+        (
+            b"remote-object-info",
+            "remote-object-info",
+            Kind::RemoteObjectInfo,
+            true,
+        ),
     ];
 
     for &(prefix, name, kind, takes_args) in COMMANDS {
@@ -1167,6 +1449,8 @@ fn parse_batch_command_line(raw: &[u8]) -> CliResult<BatchCommand<'_>> {
                 Kind::Contents => BatchCommand::Contents(arg),
                 Kind::Info => BatchCommand::Info(arg),
                 Kind::Flush => BatchCommand::Flush,
+                Kind::Mailmap => BatchCommand::Mailmap(arg),
+                Kind::RemoteObjectInfo => BatchCommand::RemoteObjectInfo(arg),
             });
         }
         if !rest.is_empty() {
@@ -1181,12 +1465,108 @@ fn parse_batch_command_line(raw: &[u8]) -> CliResult<BatchCommand<'_>> {
     )))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CatFileFilterSpec {
+    BlobNone,
+    BlobLimit(u64),
+    ObjectType(ObjectType),
+}
+
+impl CatFileFilterSpec {
+    fn excludes(&self, obj_type: ObjectType, raw_size: usize) -> bool {
+        match self {
+            Self::BlobNone => obj_type == ObjectType::Blob,
+            Self::BlobLimit(limit) => obj_type == ObjectType::Blob && (raw_size as u64) >= *limit,
+            Self::ObjectType(allowed) => obj_type != *allowed,
+        }
+    }
+}
+
+fn parse_cat_file_filter(raw: &str) -> CliResult<CatFileFilterSpec> {
+    match parse_filter_spec(raw)? {
+        ObjectFilterSpec::BlobNone => Ok(CatFileFilterSpec::BlobNone),
+        ObjectFilterSpec::BlobLimit(limit) => Ok(CatFileFilterSpec::BlobLimit(limit)),
+        ObjectFilterSpec::ObjectType(kind) => Ok(CatFileFilterSpec::ObjectType(kind)),
+        ObjectFilterSpec::TreeDepth(_) => {
+            Err(CliError::fatal("objects filter not supported: 'tree'")
+                .with_stable_code(StableErrorCode::CliInvalidArguments))
+        }
+        ObjectFilterSpec::SparseOid(_) => Err(CliError::fatal(
+            "objects filter not supported: 'sparse:oid'",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)),
+        ObjectFilterSpec::Combine(_) => {
+            Err(CliError::fatal("objects filter not supported: 'combine'")
+                .with_stable_code(StableErrorCode::CliInvalidArguments))
+        }
+    }
+}
+
+struct BatchContext<'a> {
+    format: &'a ParsedBatchFormat,
+    out_delim: u8,
+    follow_symlinks: bool,
+    filter_mode: ContentFilterMode,
+    object_filter: Option<&'a CatFileFilterSpec>,
+    omit_excluded: bool,
+    use_mailmap: bool,
+    mailmap_entries: Option<Vec<MailmapEntry>>,
+    disk_reader: Option<DiskInfoReader>,
+}
+
+impl<'a> BatchContext<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        format: &'a ParsedBatchFormat,
+        out_delim: u8,
+        follow_symlinks: bool,
+        filter_mode: ContentFilterMode,
+        object_filter: Option<&'a CatFileFilterSpec>,
+        omit_excluded: bool,
+        use_mailmap: bool,
+        storage: &ClientStorage,
+    ) -> Self {
+        let disk_reader = format
+            .needs_disk_info
+            .then(|| DiskInfoReader::new(storage.base_path()));
+        Self {
+            format,
+            out_delim,
+            follow_symlinks,
+            filter_mode,
+            object_filter,
+            omit_excluded,
+            use_mailmap,
+            mailmap_entries: None,
+            disk_reader,
+        }
+    }
+
+    async fn mailmap_entries(&mut self, storage: &ClientStorage) -> CliResult<&[MailmapEntry]> {
+        if self.mailmap_entries.is_none() {
+            let loaded = load_repo_mailmap(storage).await?;
+            self.mailmap_entries = Some(loaded);
+        }
+        Ok(self.mailmap_entries.as_deref().unwrap_or(&[]))
+    }
+}
+
+async fn load_repo_mailmap(storage: &ClientStorage) -> CliResult<Vec<MailmapEntry>> {
+    let workdir = util::try_working_dir().unwrap_or_else(|_| {
+        storage
+            .base_path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    });
+    check_mailmap::load_mailmap_for_repo(&workdir, storage).await
+}
+
 /// Shared driver for `--batch-check` (`include_content = false`) and `--batch`
 /// (`include_content = true`). Reads object names from stdin one line at a
-/// time and, per line, emits a `<sha> <type> <size>` header — followed by the
-/// raw object contents and a trailing newline when `include_content` is set —
-/// or `<input> missing` when the name does not resolve. Each response is
-/// written before the next line is read, and flushed unless `buffer` is set.
+/// time and, per line, emits a header — optionally followed by raw or filtered
+/// object contents — or `<input> missing` / `<input> excluded`.
+#[allow(clippy::too_many_arguments)]
 async fn run_batch(
     include_content: bool,
     format: &ParsedBatchFormat,
@@ -1194,6 +1574,9 @@ async fn run_batch(
     in_delim: u8,
     out_delim: u8,
     follow_symlinks: bool,
+    filter_mode: ContentFilterMode,
+    object_filter: Option<&CatFileFilterSpec>,
+    use_mailmap: bool,
 ) -> CliResult<()> {
     let mode = if include_content {
         "--batch"
@@ -1201,37 +1584,39 @@ async fn run_batch(
         "--batch-check"
     };
     let storage = ClientStorage::try_init(path::objects())?;
+    let mut ctx = BatchContext::new(
+        format,
+        out_delim,
+        follow_symlinks,
+        filter_mode,
+        object_filter,
+        false,
+        use_mailmap,
+        &storage,
+    );
     let mut input = std::io::stdin().lock();
     let mut out = BatchOutput::new(std::io::stdout().lock(), buffer, mode);
     let mut line = Vec::new();
+    let split_rest = format.has_rest || filter_mode != ContentFilterMode::None;
 
     while read_batch_record(&mut input, &mut line, in_delim, mode)? {
         let raw = if in_delim == b'\0' {
             line.as_slice()
         } else {
-            // ADR-CF-05: strip only the `\r` preceding `\n`; do not trim other
-            // whitespace and do not skip empty lines (`\n` -> ` missing\n`).
+            // Strip only the `\r` preceding `\n`; do not trim other whitespace
+            // and do not skip empty lines (`\n` -> ` missing\n`).
             line.strip_suffix(b"\r").unwrap_or(line.as_slice())
         };
-        // ADR-CF-05/07: split on the first ASCII space or tab ONLY when the
-        // parsed format contains an active `%(rest)` atom; split happens on raw
-        // bytes before UTF-8 validation of the object name.
-        let (spec, rest) = if format.has_rest {
+        // Split on the first ASCII space or tab ONLY when the parsed format
+        // contains an active `%(rest)` atom OR `--textconv`/`--filters` is
+        // active; split happens on raw bytes before UTF-8 validation.
+        let (spec, rest) = if split_rest {
             split_batch_rest(raw)
         } else {
             (raw, &b""[..])
         };
-        let buf = build_batch_object(
-            spec,
-            rest,
-            include_content,
-            format,
-            out_delim,
-            follow_symlinks,
-            &storage,
-        )
-        .await?;
-        if !out.emit(&buf)? {
+        let buf = build_batch_object(spec, rest, include_content, &mut ctx, &storage).await?;
+        if !buf.is_empty() && !out.emit(&buf)? {
             return Ok(());
         }
     }
@@ -1244,6 +1629,15 @@ fn batch_missing_line(spec: &[u8], out_delim: u8) -> Vec<u8> {
     let mut buf = Vec::with_capacity(spec.len() + " missing\n".len());
     buf.extend_from_slice(spec);
     buf.extend_from_slice(b" missing");
+    buf.push(out_delim);
+    buf
+}
+
+/// The `<input> excluded` response for objects filtered out by `--filter`.
+fn batch_excluded_line(spec: &[u8], out_delim: u8) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(spec.len() + " excluded\n".len());
+    buf.extend_from_slice(spec);
+    buf.extend_from_slice(b" excluded");
     buf.push(out_delim);
     buf
 }
@@ -1265,8 +1659,7 @@ fn batch_special_line(kind: &str, payload: &[u8], out_delim: u8) -> Vec<u8> {
 const MAX_SYMLINK_FOLLOWS: usize = 40;
 
 /// Split the next `/`-delimited byte component from `remaining` without
-/// normalizing repeated or trailing slashes (ADR-CF-08): returns
-/// `(component, has_sep, remainder)`.
+/// normalizing repeated or trailing slashes: returns `(component, has_sep, remainder)`.
 fn split_next_path_component(remaining: &[u8]) -> (&[u8], bool, &[u8]) {
     match remaining.iter().position(|&b| b == b'/') {
         Some(pos) => (&remaining[..pos], true, &remaining[pos + 1..]),
@@ -1311,7 +1704,7 @@ fn read_storage_bytes_with_lazy_fetch(
 
 /// Follow symbolic links inside `<rev>:<path_part>` strictly against object
 /// trees (never touching the working-tree filesystem), matching Git's
-/// `get_tree_entry_follow_symlinks` (ADR-CF-08).
+/// `get_tree_entry_follow_symlinks`.
 async fn resolve_tree_entry_follow_symlinks(
     spec: &str,
     rev: &str,
@@ -1475,28 +1868,23 @@ async fn resolve_tree_entry_follow_symlinks(
     }
 }
 
-/// Build the batch output bytes for one object spec: the `<sha> <type> <size>`
-/// header (or `format`-expanded line), optionally followed by the raw contents
-/// and a trailing delimiter (`include_content`), or `<spec> missing` when the
-/// object does not exist. Resolver and storage failures are returned instead of
-/// being misreported as a missing object. Shared by `--batch`/`--batch-check`
-/// and the `--batch-command` `contents`/`info` commands.
+/// Build the batch output bytes for one object spec: the expanded header line,
+/// optionally followed by the raw or filtered contents and a trailing delimiter
+/// (`include_content`), or `<spec> missing` / `<spec> excluded`.
 async fn build_batch_object(
     spec: &[u8],
     rest: &[u8],
     include_content: bool,
-    format: &ParsedBatchFormat,
-    out_delim: u8,
-    follow_symlinks: bool,
+    ctx: &mut BatchContext<'_>,
     storage: &ClientStorage,
 ) -> CliResult<Vec<u8>> {
     // Refs, object ids and tree entry names are all UTF-8, so input that is not
     // valid UTF-8 cannot name an object; like Git, report it as missing.
     let Ok(spec) = std::str::from_utf8(spec) else {
-        return Ok(batch_missing_line(spec, out_delim));
+        return Ok(batch_missing_line(spec, ctx.out_delim));
     };
 
-    let resolved = if follow_symlinks
+    let resolved = if ctx.follow_symlinks
         && let Some((rev, path_part)) = util::split_tree_path_spec(spec)
         && !rev.is_empty()
     {
@@ -1505,19 +1893,23 @@ async fn build_batch_object(
                 Ok(util::ObjectSpecResolution { id: hash, mode })
             }
             SymlinkFollowOutcome::Missing => {
-                return Ok(batch_missing_line(spec.as_bytes(), out_delim));
+                return Ok(batch_missing_line(spec.as_bytes(), ctx.out_delim));
             }
             SymlinkFollowOutcome::Dangling => {
-                return Ok(batch_special_line("dangling", spec.as_bytes(), out_delim));
+                return Ok(batch_special_line(
+                    "dangling",
+                    spec.as_bytes(),
+                    ctx.out_delim,
+                ));
             }
             SymlinkFollowOutcome::Loop => {
-                return Ok(batch_special_line("loop", spec.as_bytes(), out_delim));
+                return Ok(batch_special_line("loop", spec.as_bytes(), ctx.out_delim));
             }
             SymlinkFollowOutcome::NotDir => {
-                return Ok(batch_special_line("notdir", spec.as_bytes(), out_delim));
+                return Ok(batch_special_line("notdir", spec.as_bytes(), ctx.out_delim));
             }
             SymlinkFollowOutcome::SymlinkOutside(path_bytes) => {
-                return Ok(batch_special_line("symlink", &path_bytes, out_delim));
+                return Ok(batch_special_line("symlink", &path_bytes, ctx.out_delim));
             }
         }
     } else {
@@ -1528,48 +1920,98 @@ async fn build_batch_object(
     match resolved {
         Ok(util::ObjectSpecResolution { id: hash, mode }) => {
             let effective_hash = libra_core::internal::replace::resolve(hash);
-            let obj_type_res = storage.get_object_type(&effective_hash).or_else(|error| {
-                if matches!(error, GitError::ObjectNotFound(_))
-                    && crate::command::try_lazy_fetch_object(&effective_hash)
-                {
-                    storage.get_object_type(&effective_hash)
-                } else {
-                    Err(error)
+            let obj_type_res = resolve_object_type_with_lazy_fetch(storage, &effective_hash);
+            let obj_type = match obj_type_res {
+                Ok(obj_type) => obj_type,
+                Err(GitError::ObjectNotFound(_)) => {
+                    return Ok(batch_missing_line(spec.as_bytes(), ctx.out_delim));
                 }
-            });
-            let data_res = storage.get(&effective_hash);
-            match (obj_type_res, data_res) {
-                (Ok(obj_type), Ok(data)) => {
-                    let header = format_batch_line_bytes(
-                        format,
-                        &hash,
-                        &obj_type.to_string(),
-                        data.len(),
-                        mode,
-                        rest,
-                    );
-                    buf.extend_from_slice(&header);
-                    buf.push(out_delim);
-                    if include_content {
-                        buf.extend_from_slice(&data);
-                        buf.push(out_delim);
-                    }
+                Err(error) if is_invalid_object_type_error(&error) => {
+                    return Err(CliError::fatal("invalid object type")
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                        .with_exit_code(128));
                 }
-                (Err(GitError::ObjectNotFound(_)), _) | (_, Err(GitError::ObjectNotFound(_))) => {
-                    buf = batch_missing_line(spec.as_bytes(), out_delim);
-                }
-                (Err(error), _) => {
+                Err(error) => {
                     return Err(CliError::fatal(format!(
                         "could not resolve object type for '{spec}' in cat-file batch mode: {error}"
                     ))
                     .with_stable_code(StableErrorCode::RepoCorrupt));
                 }
-                (_, Err(error)) => {
+            };
+
+            let data = match storage.get(&effective_hash) {
+                Ok(data) => data,
+                Err(GitError::ObjectNotFound(_)) => {
+                    return Ok(batch_missing_line(spec.as_bytes(), ctx.out_delim));
+                }
+                Err(error) => {
                     return Err(CliError::fatal(format!(
                         "could not read object '{spec}' ({effective_hash}) in cat-file batch mode: {error}"
                     ))
                     .with_stable_code(StableErrorCode::IoReadFailed));
                 }
+            };
+
+            if let Some(obj_filter) = ctx.object_filter
+                && obj_filter.excludes(obj_type, data.len())
+            {
+                if ctx.omit_excluded {
+                    return Ok(Vec::new());
+                }
+                return Ok(batch_excluded_line(spec.as_bytes(), ctx.out_delim));
+            }
+
+            let disk_info = if let Some(reader) = ctx.disk_reader.as_mut() {
+                reader.object_disk_info(&effective_hash).map_err(|error| {
+                    CliError::fatal(format!(
+                        "could not read on-disk metadata for '{spec}' ({effective_hash}): {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+            } else {
+                None
+            };
+
+            let mailmapped_data =
+                if ctx.use_mailmap && matches!(obj_type, ObjectType::Commit | ObjectType::Tag) {
+                    let entries = ctx.mailmap_entries(storage).await?;
+                    Some(check_mailmap::apply_mailmap_to_object_bytes(
+                        entries, obj_type, &data,
+                    ))
+                } else {
+                    None
+                };
+
+            let header_size = mailmapped_data.as_ref().map_or(data.len(), Vec::len);
+            let header = format_batch_line_bytes(
+                ctx.format,
+                &hash,
+                &obj_type.to_string(),
+                header_size,
+                mode,
+                rest,
+                disk_info,
+            );
+            buf.extend_from_slice(&header);
+            buf.push(ctx.out_delim);
+
+            if include_content {
+                if ctx.filter_mode != ContentFilterMode::None && obj_type == ObjectType::Blob {
+                    if rest.is_empty() {
+                        return Err(CliError::fatal(format!("missing path for '{hash}'"))
+                            .with_stable_code(StableErrorCode::CliInvalidArguments)
+                            .with_exit_code(128));
+                    }
+                    let filter_path = String::from_utf8_lossy(rest);
+                    let converted =
+                        apply_blob_filters(ctx.filter_mode, &filter_path, &data).await?;
+                    buf.extend_from_slice(&converted);
+                } else if let Some(mapped) = mailmapped_data {
+                    buf.extend_from_slice(&mapped);
+                } else {
+                    buf.extend_from_slice(&data);
+                }
+                buf.push(ctx.out_delim);
             }
         }
         Err(error)
@@ -1578,43 +2020,47 @@ async fn build_batch_object(
                 StableErrorCode::CliInvalidTarget | StableErrorCode::CliInvalidArguments
             ) =>
         {
-            buf = batch_missing_line(spec.as_bytes(), out_delim);
+            buf = batch_missing_line(spec.as_bytes(), ctx.out_delim);
         }
         Err(error) => return Err(error),
     }
     Ok(buf)
 }
 
-/// `cat-file --batch[-check] --batch-all-objects`: emit a batch line for every
-/// object in the store (loose and packed) instead of reading names from stdin.
-/// Objects are emitted in ascending object-id order, each flushed as it is
-/// produced unless `buffer` is set.
+/// `cat-file --batch[-check|-command] --batch-all-objects`: emit a batch line
+/// for every object in the store (loose and packed, plus alternates) instead of
+/// reading names from stdin. Sorted by OID unless `unordered` is true.
 async fn run_batch_all_objects(
     include_content: bool,
     format: &ParsedBatchFormat,
     buffer: bool,
     out_delim: u8,
+    unordered: bool,
+    object_filter: Option<&CatFileFilterSpec>,
+    use_mailmap: bool,
 ) -> CliResult<()> {
     // Git's `cat-file --batch-all-objects` inspects raw object-database entries
     // directly without applying `refs/replace/*` substitutions.
     libra_core::internal::replace::with_peel_suppressed(async {
         let storage = ClientStorage::try_init(path::objects())?;
-        let ids = collect_all_object_ids(&storage)?;
+        let ids = collect_all_object_ids(&storage, unordered)?;
+        let mut ctx = BatchContext::new(
+            format,
+            out_delim,
+            false,
+            ContentFilterMode::None,
+            object_filter,
+            true,
+            use_mailmap,
+            &storage,
+        );
 
         let mut out = BatchOutput::new(std::io::stdout().lock(), buffer, "--batch-all-objects");
         for id in ids {
             let spec = id.to_string();
-            let buf = build_batch_object(
-                spec.as_bytes(),
-                b"",
-                include_content,
-                format,
-                out_delim,
-                false,
-                &storage,
-            )
-            .await?;
-            if !out.emit(&buf)? {
+            let buf = build_batch_object(spec.as_bytes(), b"", include_content, &mut ctx, &storage)
+                .await?;
+            if !buf.is_empty() && !out.emit(&buf)? {
                 return Ok(());
             }
         }
@@ -1624,12 +2070,12 @@ async fn run_batch_all_objects(
     .await
 }
 
-/// Enumerate every object id in the local store: loose objects under
-/// `objects/AB/CDEF…` plus packed objects listed in each `objects/pack/*.idx`.
-/// Ids are de-duplicated (an object may be both loose and packed) and returned
-/// in ascending hex order to match Git's `--batch-all-objects` ordering. A pack
-/// index that fails to parse is skipped rather than aborting the whole listing.
-fn collect_all_object_ids(storage: &ClientStorage) -> CliResult<Vec<ObjectHash>> {
+/// Enumerate every object id in the local store and its transitive alternates:
+/// packed objects listed in each `objects/pack/*.idx` plus loose objects under
+/// `objects/AB/CDEF…`. Deduplicated; returned in ascending hex order when
+/// `unordered` is false, or in pack-offset then loose discovery order when
+/// `unordered` is true.
+fn collect_all_object_ids(storage: &ClientStorage, unordered: bool) -> CliResult<Vec<ObjectHash>> {
     use std::collections::HashSet;
 
     let io_err = |e: std::io::Error| {
@@ -1637,86 +2083,158 @@ fn collect_all_object_ids(storage: &ClientStorage) -> CliResult<Vec<ObjectHash>>
             .with_stable_code(StableErrorCode::IoReadFailed)
     };
 
-    let mut set: HashSet<ObjectHash> = HashSet::new();
+    let mut seen: HashSet<ObjectHash> = HashSet::new();
+    let mut ordered: Vec<ObjectHash> = Vec::new();
     let objects_dir = storage.base_path();
-    if !objects_dir.exists() {
-        return Ok(Vec::new());
+    match std::fs::metadata(objects_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(CliError::fatal(format!(
+                "object directory '{}' is not a directory",
+                objects_dir.display()
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_err(e)),
     }
 
-    for entry in std::fs::read_dir(objects_dir).map_err(io_err)? {
-        let entry = entry.map_err(io_err)?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if dir_name.len() != 2 || !dir_name.chars().all(|c| c.is_ascii_hexdigit()) {
-            continue;
-        }
-        for sub in std::fs::read_dir(&path).map_err(io_err)? {
-            let sub = sub.map_err(io_err)?;
-            let sub_path = sub.path();
-            if !sub_path.is_file() {
-                continue;
-            }
-            let Some(file_name) = sub_path.file_name().and_then(|n| n.to_str()) else {
-                continue;
+    let mut dirs = vec![objects_dir.to_path_buf()];
+    dirs.extend(
+        libra_core::internal::alternates::resolve_chain_result(objects_dir).map_err(io_err)?,
+    );
+
+    let collect_packed = |dirs: &[std::path::PathBuf],
+                          sort_by_offset: bool,
+                          seen: &mut HashSet<ObjectHash>,
+                          ordered: &mut Vec<ObjectHash>|
+     -> CliResult<()> {
+        for dir in dirs {
+            let pack_dir = dir.join("pack");
+            let entries = match std::fs::read_dir(&pack_dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_err(e)),
             };
-            if let Ok(bytes) = hex::decode(format!("{dir_name}{file_name}"))
-                && let Ok(hash) =
-                    ObjectHash::from_bytes_for_kind(git_internal::hash::get_hash_kind(), &bytes)
-            {
-                set.insert(hash);
+            let mut idx_paths = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(io_err)?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("idx") {
+                    idx_paths.push(path);
+                }
             }
-        }
-    }
-
-    let pack_dir = objects_dir.join("pack");
-    if pack_dir.exists() {
-        for entry in std::fs::read_dir(&pack_dir).map_err(io_err)? {
-            let entry = entry.map_err(io_err)?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("idx") {
-                continue;
-            }
-            let bytes = std::fs::read(&path).map_err(io_err)?;
-            if let Ok(parsed) = super::verify_pack_index::parse_index(&bytes) {
+            idx_paths.sort();
+            for idx_path in idx_paths {
+                let bytes = std::fs::read(&idx_path).map_err(io_err)?;
+                let mut parsed = super::verify_pack_index::parse_index(&bytes).map_err(|err| {
+                    CliError::fatal(format!(
+                        "corrupt pack index '{}': {err}",
+                        idx_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                if sort_by_offset {
+                    parsed.entries.sort_unstable_by_key(|entry| entry.offset);
+                }
                 for parsed_entry in parsed.entries {
-                    set.insert(parsed_entry.hash);
+                    if seen.insert(parsed_entry.hash) {
+                        ordered.push(parsed_entry.hash);
+                    }
                 }
             }
         }
+        Ok(())
+    };
+
+    let collect_loose = |dirs: &[std::path::PathBuf],
+                         seen: &mut HashSet<ObjectHash>,
+                         ordered: &mut Vec<ObjectHash>|
+     -> CliResult<()> {
+        let hash_kind = git_internal::hash::get_hash_kind();
+        for dir in dirs {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_err(e)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(io_err)?;
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if dir_name.len() != 2 || !dir_name.chars().all(|c| c.is_ascii_hexdigit()) {
+                    continue;
+                }
+                for sub in std::fs::read_dir(&path).map_err(io_err)? {
+                    let sub = sub.map_err(io_err)?;
+                    let sub_path = sub.path();
+                    if !sub_path.is_file() {
+                        continue;
+                    }
+                    let Some(file_name) = sub_path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if let Ok(bytes) = hex::decode(format!("{dir_name}{file_name}"))
+                        && let Ok(hash) = ObjectHash::from_bytes_for_kind(hash_kind, &bytes)
+                        && seen.insert(hash)
+                    {
+                        ordered.push(hash);
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if unordered {
+        collect_packed(&dirs, true, &mut seen, &mut ordered)?;
+        collect_loose(&dirs, &mut seen, &mut ordered)?;
+    } else {
+        collect_loose(&dirs, &mut seen, &mut ordered)?;
+        collect_packed(&dirs, false, &mut seen, &mut ordered)?;
+        ordered.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
     }
 
-    let mut ids: Vec<ObjectHash> = set.into_iter().collect();
-    ids.sort_by_key(|h| h.to_string());
-    Ok(ids)
+    Ok(ordered)
 }
 
 /// `cat-file --batch-command`: read one command per line from stdin and dispatch
-/// `info <object>` (header only, like `--batch-check`) or `contents <object>`
-/// (header + contents, like `--batch`). Without `--buffer` each command runs
-/// and its output is flushed before the next line is read, and the `flush`
-/// command is rejected (exactly as Git does outside buffered mode). With
-/// `--buffer`, commands are queued — as Git does — and run only on an explicit
-/// `flush` command (or at end of input), so memory grows with the queued
-/// command lines rather than with the object contents they will print.
+/// `info <object>`, `contents <object>`, `mailmap <bool>`,
+/// `remote-object-info <remote> <oid>...`, and `flush` (under `--buffer`).
+#[allow(clippy::too_many_arguments)]
 async fn run_batch_command(
     format: &ParsedBatchFormat,
     buffer: bool,
     in_delim: u8,
     out_delim: u8,
     follow_symlinks: bool,
+    filter_mode: ContentFilterMode,
+    object_filter: Option<&CatFileFilterSpec>,
+    use_mailmap: bool,
 ) -> CliResult<()> {
     const MODE: &str = "--batch-command";
 
     let storage = ClientStorage::try_init(path::objects())?;
+    let mut ctx = BatchContext::new(
+        format,
+        out_delim,
+        follow_symlinks,
+        filter_mode,
+        object_filter,
+        false,
+        use_mailmap,
+        &storage,
+    );
     let mut input = std::io::stdin().lock();
     let mut out = BatchOutput::new(std::io::stdout().lock(), buffer, MODE);
-    let mut queued: Vec<(bool, Vec<u8>)> = Vec::new();
+    let mut queued: Vec<QueuedBatchCommand> = Vec::new();
     let mut line = Vec::new();
+    let no_flush_on_exit = buffer && git_env_bool("GIT_TEST_CAT_FILE_NO_FLUSH_ON_EXIT");
 
     while read_batch_record(&mut input, &mut line, in_delim, MODE)? {
         let raw = if in_delim == b'\0' {
@@ -1724,22 +2242,24 @@ async fn run_batch_command(
         } else {
             line.strip_suffix(b"\r").unwrap_or(line.as_slice())
         };
-        let (include_content, arg) = match parse_batch_command_line(raw)? {
-            BatchCommand::Contents(arg) => (true, arg),
-            BatchCommand::Info(arg) => (false, arg),
+        let cmd = match parse_batch_command_line(raw)? {
+            BatchCommand::Contents(arg) => QueuedBatchCommand::Contents(arg.to_vec()),
+            BatchCommand::Info(arg) => QueuedBatchCommand::Info(arg.to_vec()),
+            BatchCommand::Mailmap(arg) => {
+                let raw_bool = String::from_utf8_lossy(arg);
+                let parsed = parse_git_bool_value(&raw_bool).ok_or_else(|| {
+                    batch_command_fatal(format!("mailmap: invalid boolean '{raw_bool}'"))
+                })?;
+                QueuedBatchCommand::Mailmap(parsed)
+            }
+            BatchCommand::RemoteObjectInfo(arg) => {
+                QueuedBatchCommand::RemoteObjectInfo(arg.to_vec())
+            }
             BatchCommand::Flush => {
                 if !buffer {
                     return Err(batch_command_fatal("flush is only for --buffer mode"));
                 }
-                if !run_queued_batch_commands(
-                    &mut queued,
-                    format,
-                    out_delim,
-                    follow_symlinks,
-                    &storage,
-                    &mut out,
-                )
-                .await?
+                if !run_queued_batch_commands(&mut queued, &mut ctx, &storage, &mut out).await?
                     || !out.flush()?
                 {
                     return Ok(());
@@ -1748,61 +2268,71 @@ async fn run_batch_command(
             }
         };
         if buffer {
-            queued.push((include_content, arg.to_vec()));
+            queued.push(cmd);
             continue;
         }
-        let buf = build_batch_object(
-            arg,
-            b"",
-            include_content,
-            format,
-            out_delim,
-            follow_symlinks,
-            &storage,
-        )
-        .await?;
-        if !out.emit(&buf)? {
+        if !execute_one_batch_command(cmd, &mut ctx, &storage, &mut out).await? {
             return Ok(());
         }
     }
-    // Run whatever was queued after the last explicit `flush`.
-    if run_queued_batch_commands(
-        &mut queued,
-        format,
-        out_delim,
-        follow_symlinks,
-        &storage,
-        &mut out,
-    )
-    .await?
+    // Run whatever was queued after the last explicit `flush`, unless the Git
+    // test hook `GIT_TEST_CAT_FILE_NO_FLUSH_ON_EXIT` suppresses exit flushing.
+    if !no_flush_on_exit
+        && run_queued_batch_commands(&mut queued, &mut ctx, &storage, &mut out).await?
     {
         out.flush()?;
     }
     Ok(())
 }
 
-/// Run the `--batch-command` commands queued under `--buffer`, in input order,
-/// draining the queue. Returns `Ok(false)` once stdout has been closed.
-async fn run_queued_batch_commands<W: Write>(
-    queued: &mut Vec<(bool, Vec<u8>)>,
-    format: &ParsedBatchFormat,
-    out_delim: u8,
-    follow_symlinks: bool,
+async fn execute_one_batch_command<W: Write>(
+    cmd: QueuedBatchCommand,
+    ctx: &mut BatchContext<'_>,
     storage: &ClientStorage,
     out: &mut BatchOutput<W>,
 ) -> CliResult<bool> {
-    for (include_content, arg) in queued.drain(..) {
-        let buf = build_batch_object(
-            &arg,
-            b"",
-            include_content,
-            format,
-            out_delim,
-            follow_symlinks,
-            storage,
-        )
-        .await?;
-        if !out.emit(&buf)? {
+    match cmd {
+        QueuedBatchCommand::Contents(arg) => {
+            let buf = build_batch_object(&arg, b"", true, ctx, storage).await?;
+            if buf.is_empty() {
+                Ok(true)
+            } else {
+                out.emit(&buf)
+            }
+        }
+        QueuedBatchCommand::Info(arg) => {
+            let buf = build_batch_object(&arg, b"", false, ctx, storage).await?;
+            if buf.is_empty() {
+                Ok(true)
+            } else {
+                out.emit(&buf)
+            }
+        }
+        QueuedBatchCommand::Mailmap(enabled) => {
+            ctx.use_mailmap = enabled;
+            Ok(true)
+        }
+        QueuedBatchCommand::RemoteObjectInfo(arg) => {
+            let buf = execute_remote_object_info(&arg, ctx.format, ctx.out_delim).await?;
+            if buf.is_empty() {
+                Ok(true)
+            } else {
+                out.emit(&buf)
+            }
+        }
+    }
+}
+
+/// Run the `--batch-command` commands queued under `--buffer`, in input order,
+/// draining the queue. Returns `Ok(false)` once stdout has been closed.
+async fn run_queued_batch_commands<W: Write>(
+    queued: &mut Vec<QueuedBatchCommand>,
+    ctx: &mut BatchContext<'_>,
+    storage: &ClientStorage,
+    out: &mut BatchOutput<W>,
+) -> CliResult<bool> {
+    for cmd in queued.drain(..) {
+        if !execute_one_batch_command(cmd, ctx, storage, out).await? {
             return Ok(false);
         }
     }
@@ -1815,7 +2345,9 @@ enum BatchFormatSegment {
     ObjectName,
     ObjectType,
     ObjectSize,
+    ObjectSizeDisk,
     ObjectMode,
+    DeltaBase,
     Rest,
 }
 
@@ -1823,27 +2355,22 @@ enum BatchFormatSegment {
 struct ParsedBatchFormat {
     segments: Vec<BatchFormatSegment>,
     has_rest: bool,
+    needs_disk_info: bool,
 }
 
 /// Parse a `--batch` / `--batch-check` / `--batch-command` format string once
-/// before reading stdin (ADR-CF-07 / CF-08).
+/// before reading stdin.
 ///
+/// An explicit empty format string (`--batch-check=`) parses to zero segments
+/// (emitting empty lines). Bare `--batch-check` passes [`DEFAULT_BATCH_FORMAT`].
 /// Supported atoms: `%(objectname)`, `%(objecttype)`, `%(objectsize)`,
-/// `%(objectmode)`, `%(rest)`, plus `%%` literal `%` escape.
-/// `%(deltabase)` and `%(objectsize:disk)` are explicitly rejected as
-/// unsupported (`LBR-UNSUPPORTED-001`, exit 128); unknown or unterminated
-/// atoms fail with Git's `bad cat-file format: ...` diagnostic (exit 128).
+/// `%(objectsize:disk)`, `%(objectmode)`, `%(deltabase)`, `%(rest)`, plus `%%`.
 fn parse_batch_format(format: &str) -> CliResult<ParsedBatchFormat> {
     if format.is_empty() {
         return Ok(ParsedBatchFormat {
-            segments: vec![
-                BatchFormatSegment::ObjectName,
-                BatchFormatSegment::Literal(" ".to_string()),
-                BatchFormatSegment::ObjectType,
-                BatchFormatSegment::Literal(" ".to_string()),
-                BatchFormatSegment::ObjectSize,
-            ],
+            segments: Vec::new(),
             has_rest: false,
+            needs_disk_info: false,
         });
     }
 
@@ -1851,6 +2378,7 @@ fn parse_batch_format(format: &str) -> CliResult<ParsedBatchFormat> {
     let mut segments = Vec::new();
     let mut literal = String::new();
     let mut has_rest = false;
+    let mut needs_disk_info = false;
     let mut i = 0;
 
     while i < bytes.len() {
@@ -1876,20 +2404,18 @@ fn parse_batch_format(format: &str) -> CliResult<ParsedBatchFormat> {
                         "objectname" => BatchFormatSegment::ObjectName,
                         "objecttype" => BatchFormatSegment::ObjectType,
                         "objectsize" => BatchFormatSegment::ObjectSize,
+                        "objectsize:disk" => {
+                            needs_disk_info = true;
+                            BatchFormatSegment::ObjectSizeDisk
+                        }
                         "objectmode" => BatchFormatSegment::ObjectMode,
+                        "deltabase" => {
+                            needs_disk_info = true;
+                            BatchFormatSegment::DeltaBase
+                        }
                         "rest" => {
                             has_rest = true;
                             BatchFormatSegment::Rest
-                        }
-                        "deltabase" | "objectsize:disk" => {
-                            return Err(CliError::failure(format!(
-                                "format atom '%({atom})' is not supported by libra cat-file"
-                            ))
-                            .with_stable_code(StableErrorCode::Unsupported)
-                            .with_exit_code(128)
-                            .with_hint(
-                                "see the cat-file row of COMPATIBILITY.md for the supported option set",
-                            ));
                         }
                         other => {
                             return Err(CliError::fatal(format!(
@@ -1924,13 +2450,17 @@ fn parse_batch_format(format: &str) -> CliResult<ParsedBatchFormat> {
         segments.push(BatchFormatSegment::Literal(literal));
     }
 
-    Ok(ParsedBatchFormat { segments, has_rest })
+    Ok(ParsedBatchFormat {
+        segments,
+        has_rest,
+        needs_disk_info,
+    })
 }
 
 /// Split a raw batch input record into `(object_name, rest)` at the first ASCII
 /// space (`0x20`) or horizontal tab (`0x09`), skipping any immediately
-/// following run of spaces and tabs (ADR-CF-05 / Git `builtin/cat-file.c`).
-/// Other whitespace (such as `\v`) is NOT a separator.
+/// following run of spaces and tabs. Other whitespace (such as `\v`) is NOT a
+/// separator.
 fn split_batch_rest(line: &[u8]) -> (&[u8], &[u8]) {
     let Some(pos) = line.iter().position(|&b| b == b' ' || b == b'\t') else {
         return (line, &b""[..]);
@@ -1952,6 +2482,7 @@ fn format_batch_line_bytes(
     size: usize,
     mode: Option<u32>,
     rest: &[u8],
+    disk_info: Option<ObjectDiskInfo>,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(64 + rest.len());
     for seg in &format.segments {
@@ -1962,15 +2493,1003 @@ fn format_batch_line_bytes(
             BatchFormatSegment::ObjectSize => {
                 let _ = write!(&mut out, "{size}");
             }
+            BatchFormatSegment::ObjectSizeDisk => {
+                if let Some(info) = disk_info {
+                    let _ = write!(&mut out, "{}", info.disk_size);
+                }
+            }
             BatchFormatSegment::ObjectMode => {
                 if let Some(m) = mode {
                     let _ = write!(&mut out, "{m:06o}");
                 }
             }
+            BatchFormatSegment::DeltaBase => {
+                let base_str = disk_info
+                    .and_then(|info| info.delta_base)
+                    .map(|base| base.to_string())
+                    .unwrap_or_else(|| {
+                        ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string()
+                    });
+                out.extend_from_slice(base_str.as_bytes());
+            }
             BatchFormatSegment::Rest => out.extend_from_slice(rest),
         }
     }
     out
+}
+
+/// Render one `remote-object-info` response header line. Per Git's `cat-file`
+/// contract, only `%(objectname)`, `%(objecttype)`, and `%(objectsize)` expand;
+/// all other placeholders emit empty string.
+fn format_remote_object_info_line(
+    format: &ParsedBatchFormat,
+    hash: &ObjectHash,
+    obj_type: Option<&str>,
+    size: Option<u64>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    for seg in &format.segments {
+        match seg {
+            BatchFormatSegment::Literal(lit) => out.extend_from_slice(lit.as_bytes()),
+            BatchFormatSegment::ObjectName => out.extend_from_slice(hash.to_string().as_bytes()),
+            BatchFormatSegment::ObjectType => {
+                if let Some(t) = obj_type {
+                    out.extend_from_slice(t.as_bytes());
+                }
+            }
+            BatchFormatSegment::ObjectSize => {
+                if let Some(s) = size {
+                    let _ = write!(&mut out, "{s}");
+                }
+            }
+            BatchFormatSegment::ObjectSizeDisk
+            | BatchFormatSegment::ObjectMode
+            | BatchFormatSegment::DeltaBase
+            | BatchFormatSegment::Rest => {}
+        }
+    }
+    out
+}
+
+/// Execute `--batch-command` `remote-object-info <remote> <oid>...`.
+async fn execute_remote_object_info(
+    raw_arg: &[u8],
+    format: &ParsedBatchFormat,
+    out_delim: u8,
+) -> CliResult<Vec<u8>> {
+    let arg_str = std::str::from_utf8(raw_arg).map_err(|_| {
+        batch_command_fatal(format!(
+            "invalid UTF-8 in remote-object-info arguments: '{}'",
+            String::from_utf8_lossy(raw_arg)
+        ))
+    })?;
+    let mut tokens = arg_str.split([' ', '\t']).filter(|t| !t.is_empty());
+    let Some(remote_spec) = tokens.next() else {
+        return Err(batch_command_fatal("remote-object-info requires arguments"));
+    };
+    let raw_oids: Vec<&str> = tokens.collect();
+    if raw_oids.is_empty() {
+        return Err(batch_command_fatal("remote-object-info requires objects"));
+    }
+
+    let mut oids = Vec::with_capacity(raw_oids.len());
+    for raw_oid in raw_oids {
+        let oid = crate::internal::object_format::parse_repo_oid(raw_oid)
+            .map_err(|_| batch_command_fatal(format!("not a valid object name '{raw_oid}'")))?;
+        oids.push(oid);
+    }
+
+    let remote_url = resolve_remote_url(remote_spec).await?;
+    if remote_url.starts_with("http://") || remote_url.starts_with("https://") {
+        return query_http_remote_object_info(&remote_url, &oids, format, out_delim).await;
+    }
+
+    let local_path = resolve_local_remote_path(&remote_url).ok_or_else(|| {
+        batch_command_fatal(format!(
+            "'{remote_spec}' does not appear to be a git repository"
+        ))
+    })?;
+
+    let (remote_objects_dir, advertised) = inspect_local_remote_for_object_info(&local_path)
+        .await?
+        .ok_or_else(|| {
+            batch_command_fatal(format!(
+                "'{remote_spec}' does not appear to be a git repository"
+            ))
+        })?;
+
+    if !advertised {
+        return Err(batch_command_fatal(
+            "object-info capability is not enabled on the server",
+        ));
+    }
+
+    let remote_storage = ClientStorage::try_init(remote_objects_dir)?;
+    let mut out = Vec::new();
+    for oid in oids {
+        match (
+            remote_storage.get_object_type(&oid),
+            remote_storage.get(&oid),
+        ) {
+            (Ok(obj_type), Ok(data)) => {
+                let type_str = obj_type.to_string();
+                let header = format_remote_object_info_line(
+                    format,
+                    &oid,
+                    Some(&type_str),
+                    Some(data.len() as u64),
+                );
+                out.extend_from_slice(&header);
+                out.push(out_delim);
+            }
+            (Err(GitError::ObjectNotFound(_)), _) | (_, Err(GitError::ObjectNotFound(_))) => {
+                out.extend_from_slice(&batch_missing_line(oid.to_string().as_bytes(), out_delim));
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                return Err(CliError::fatal(format!(
+                    "failed to query remote object {oid}: {error}"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn resolve_remote_url(remote_spec: &str) -> CliResult<String> {
+    let key = format!("remote.{remote_spec}.url");
+    if let Some(url) = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        &key,
+    )
+    .await
+    .map_err(|error| {
+        CliError::fatal(format!("failed to read config '{key}': {error}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?
+    .filter(|v| !v.trim().is_empty())
+    {
+        return Ok(url);
+    }
+    Ok(remote_spec.to_string())
+}
+
+fn resolve_local_remote_path(url: &str) -> Option<std::path::PathBuf> {
+    if let Some(stripped) = url.strip_prefix("file://") {
+        let parsed = url::Url::parse(url).ok()?;
+        return parsed
+            .to_file_path()
+            .ok()
+            .or_else(|| Some(std::path::PathBuf::from(stripped)));
+    }
+    let path = std::path::PathBuf::from(url);
+    path.exists().then_some(path)
+}
+
+/// Inspect a local remote repository (Libra or Git, bare or non-bare),
+/// returning `(objects_dir, transfer_advertise_object_info_enabled)`.
+async fn inspect_local_remote_for_object_info(
+    repo_path: &Path,
+) -> CliResult<Option<(std::path::PathBuf, bool)>> {
+    // 1. Libra repository (`.libra` subdir or bare Libra dir)
+    let libra_storage = if repo_path.join(util::ROOT_DIR).is_dir() {
+        Some(repo_path.join(util::ROOT_DIR))
+    } else if repo_path.join(util::DATABASE).is_file()
+        || repo_path.join("libra.redb").is_file()
+        || repo_path.join(crate::storage::REDB_SUBDIR).is_dir()
+        || repo_path.join("storage-format.json").is_file()
+    {
+        Some(repo_path.to_path_buf())
+    } else {
+        None
+    };
+
+    if let Some(storage_root) = libra_storage {
+        let objects_dir = storage_root.join("objects");
+        let advertised = read_libra_remote_advertise_object_info(&storage_root).await?;
+        return Ok(Some((objects_dir, advertised)));
+    }
+
+    // 2. Git repository (`.git` subdir or bare Git dir)
+    let git_dir = if repo_path.join(".git").is_dir() {
+        Some(repo_path.join(".git"))
+    } else if repo_path.join("objects").is_dir() && repo_path.join("HEAD").is_file() {
+        Some(repo_path.to_path_buf())
+    } else {
+        None
+    };
+
+    if let Some(git_dir) = git_dir {
+        let objects_dir = git_dir.join("objects");
+        let advertised = read_git_config_advertise_object_info(&git_dir.join("config"))?;
+        return Ok(Some((objects_dir, advertised)));
+    }
+
+    Ok(None)
+}
+
+async fn read_libra_remote_advertise_object_info(storage_root: &Path) -> CliResult<bool> {
+    let backend =
+        crate::storage::runtime::detect_repo_backend(storage_root).map_err(CliError::from)?;
+    let value = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_repo_config_store_read_only(storage_root)
+                .await
+                .map_err(CliError::from)?;
+            let entries = ConfigKv::list_all_with_store(&*store)
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to read remote transfer.advertiseObjectInfo: {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            if let Some(entry) = entries.into_iter().rev().find(|entry| {
+                entry
+                    .key
+                    .eq_ignore_ascii_case("transfer.advertiseobjectinfo")
+            }) {
+                Some(entry.value)
+            } else {
+                store
+                    .list_legacy_entries()
+                    .await
+                    .map_err(|error| {
+                        CliError::fatal(format!(
+                            "failed to read remote legacy transfer.advertiseObjectInfo: {error}"
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?
+                    .into_iter()
+                    .rev()
+                    .find(|entry| {
+                        entry.configuration.eq_ignore_ascii_case("transfer")
+                            && entry.name.is_none()
+                            && entry.key.eq_ignore_ascii_case("advertiseobjectinfo")
+                    })
+                    .map(|entry| entry.value)
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = storage_root.join(util::DATABASE);
+            let conn = db::get_db_conn_instance_for_path(&db_path)
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to open remote database '{}': {error}",
+                        db_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            ConfigKv::list_all_with_conn(&conn)
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to read remote transfer.advertiseObjectInfo: {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+                .into_iter()
+                .rev()
+                .find(|entry| {
+                    entry
+                        .key
+                        .eq_ignore_ascii_case("transfer.advertiseobjectinfo")
+                })
+                .map(|entry| entry.value)
+        }
+    };
+    Ok(value
+        .as_deref()
+        .and_then(|v| parse_git_bool_value(v.trim()))
+        .unwrap_or(false))
+}
+
+fn read_git_config_advertise_object_info(config_path: &Path) -> CliResult<bool> {
+    let meta = match std::fs::symlink_metadata(config_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(CliError::fatal(format!(
+                "failed to stat remote config '{}': {error}",
+                config_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let file = std::fs::File::open(config_path).map_err(|error| {
+        CliError::fatal(format!(
+            "failed to open remote config '{}': {error}",
+            config_path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let mut raw = Vec::new();
+    file.take(MAX_REMOTE_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to read remote config '{}': {error}",
+                config_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    if (raw.len() as u64) > MAX_REMOTE_CONFIG_BYTES {
+        return Ok(false);
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let mut in_transfer = false;
+    let mut enabled = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let section = trimmed[1..trimmed.len() - 1].trim();
+            in_transfer = section.eq_ignore_ascii_case("transfer");
+            continue;
+        }
+        if in_transfer
+            && let Some((key, val)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case("advertiseobjectinfo")
+        {
+            let clean_val = val
+                .split(['#', ';'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"');
+            if let Some(parsed) = parse_git_bool_value(clean_val) {
+                enabled = parsed;
+            }
+        }
+    }
+    Ok(enabled)
+}
+
+fn remote_object_info_protocol_err(detail: impl Into<String>) -> CliError {
+    CliError::fatal(format!(
+        "invalid remote object-info response: {}",
+        detail.into()
+    ))
+    .with_stable_code(StableErrorCode::NetworkProtocol)
+    .with_exit_code(128)
+}
+
+fn append_bounded_response_chunk(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+) -> CliResult<()> {
+    let next_len = buf.len().checked_add(chunk.len()).ok_or_else(|| {
+        remote_object_info_protocol_err(format!(
+            "response size exceeds maximum limit ({max_bytes} bytes)"
+        ))
+    })?;
+    if next_len > max_bytes {
+        return Err(remote_object_info_protocol_err(format!(
+            "response size ({next_len} bytes) exceeds maximum limit ({max_bytes} bytes)"
+        )));
+    }
+    buf.try_reserve(chunk.len()).map_err(|error| {
+        remote_object_info_protocol_err(format!("failed to allocate response buffer: {error}"))
+    })?;
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn read_bounded_http_response(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> CliResult<Vec<u8>> {
+    if let Some(content_len) = response.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err(remote_object_info_protocol_err(format!(
+            "response size ({content_len} bytes) exceeds maximum limit ({max_bytes} bytes)"
+        )));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        CliError::fatal(format!(
+            "failed to read remote object-info response: {error}"
+        ))
+        .with_stable_code(StableErrorCode::NetworkUnavailable)
+    })? {
+        append_bounded_response_chunk(&mut bytes, &chunk, max_bytes)?;
+    }
+    Ok(bytes)
+}
+
+fn parse_remote_object_info_response(
+    bytes: &[u8],
+) -> CliResult<std::collections::HashMap<ObjectHash, u64>> {
+    let mut sizes: std::collections::HashMap<ObjectHash, u64> = std::collections::HashMap::new();
+    let mut pos = 0usize;
+    let mut saw_flush = false;
+    let mut saw_size_header = false;
+
+    while pos < bytes.len() {
+        if bytes.len() - pos < 4 {
+            return Err(remote_object_info_protocol_err(
+                "truncated pkt-line length header",
+            ));
+        }
+        let len_bytes = &bytes[pos..pos + 4];
+        if !len_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err(remote_object_info_protocol_err(format!(
+                "malformed pkt-line length header '{}'",
+                String::from_utf8_lossy(len_bytes)
+            )));
+        }
+        let len_str = std::str::from_utf8(len_bytes)
+            .map_err(|_| remote_object_info_protocol_err("non-UTF-8 pkt-line length header"))?;
+        let pkt_len = usize::from_str_radix(len_str, 16).map_err(|_| {
+            remote_object_info_protocol_err(format!("invalid pkt-line length '{len_str}'"))
+        })?;
+        pos += 4;
+
+        match pkt_len {
+            0 => {
+                saw_flush = true;
+                if pos != bytes.len() {
+                    return Err(remote_object_info_protocol_err(
+                        "unexpected trailing data after flush packet",
+                    ));
+                }
+                break;
+            }
+            1 => {
+                // Protocol v2 delimiter packet (`0001`).
+                continue;
+            }
+            2 | 3 => {
+                return Err(remote_object_info_protocol_err(format!(
+                    "unexpected control pkt-line length {pkt_len:04x}"
+                )));
+            }
+            len if len > MAX_PKT_LINE_LEN => {
+                return Err(remote_object_info_protocol_err(format!(
+                    "pkt-line length {len} exceeds maximum ({MAX_PKT_LINE_LEN})"
+                )));
+            }
+            len => {
+                let payload_len = len - 4;
+                let payload_end = pos.checked_add(payload_len).ok_or_else(|| {
+                    remote_object_info_protocol_err("pkt-line payload length overflow")
+                })?;
+                if payload_end > bytes.len() {
+                    return Err(remote_object_info_protocol_err(format!(
+                        "truncated pkt-line frame (expected {payload_len} bytes, got {})",
+                        bytes.len() - pos
+                    )));
+                }
+                let payload = &bytes[pos..payload_end];
+                pos = payload_end;
+
+                let line = std::str::from_utf8(payload).map_err(|_| {
+                    remote_object_info_protocol_err("non-UTF-8 payload in object-info frame")
+                })?;
+                let line = line.strip_suffix('\n').unwrap_or(line);
+                if let Some(err_msg) = line.strip_prefix("ERR ") {
+                    return Err(remote_object_info_protocol_err(format!(
+                        "remote server error: {}",
+                        err_msg.trim()
+                    )));
+                }
+                if line == "size" && !saw_size_header && sizes.is_empty() {
+                    saw_size_header = true;
+                    continue;
+                }
+                let Some((oid_str, size_str)) = line.split_once(' ') else {
+                    return Err(remote_object_info_protocol_err(format!(
+                        "malformed object-info line '{line}'"
+                    )));
+                };
+                let oid =
+                    crate::internal::object_format::parse_repo_oid(oid_str).map_err(|_| {
+                        remote_object_info_protocol_err(format!(
+                            "invalid object id '{oid_str}' in object-info line"
+                        ))
+                    })?;
+                if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(remote_object_info_protocol_err(format!(
+                        "invalid object size '{size_str}' for {oid}"
+                    )));
+                }
+                let size = size_str.parse::<u64>().map_err(|_| {
+                    remote_object_info_protocol_err(format!(
+                        "invalid object size '{size_str}' for {oid}"
+                    ))
+                })?;
+                sizes.insert(oid, size);
+            }
+        }
+    }
+
+    if !saw_flush {
+        return Err(remote_object_info_protocol_err(
+            "unexpected EOF before terminating flush packet",
+        ));
+    }
+
+    Ok(sizes)
+}
+
+async fn query_http_remote_object_info(
+    remote_url: &str,
+    oids: &[ObjectHash],
+    format: &ParsedBatchFormat,
+    out_delim: u8,
+) -> CliResult<Vec<u8>> {
+    let base = remote_url.trim_end_matches('/');
+    let endpoint = format!("{base}/git-upload-pack");
+    let mut body = Vec::new();
+    let push_pkt = |buf: &mut Vec<u8>, payload: &str| {
+        let len = payload.len() + 4;
+        let _ = write!(buf, "{len:04x}{payload}");
+    };
+    push_pkt(&mut body, "command=object-info\n");
+    body.extend_from_slice(b"0001");
+    push_pkt(&mut body, "size\n");
+    for oid in oids {
+        push_pkt(&mut body, &format!("oid {oid}\n"));
+    }
+    body.extend_from_slice(b"0000");
+
+    let client = reqwest::Client::new();
+    let response = client
+        .post(&endpoint)
+        .header("Git-Protocol", "version=2")
+        .header("Content-Type", "application/x-git-upload-pack-request")
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| {
+            CliError::fatal(format!("failed to contact remote '{remote_url}': {error}"))
+                .with_stable_code(StableErrorCode::NetworkUnavailable)
+        })?;
+    if !response.status().is_success() {
+        return Err(batch_command_fatal(format!(
+            "object-info capability is not enabled on the server (HTTP {})",
+            response.status()
+        )));
+    }
+    let bytes = read_bounded_http_response(response, MAX_REMOTE_OBJECT_INFO_RESPONSE_BYTES).await?;
+    let sizes = parse_remote_object_info_response(&bytes)?;
+
+    let mut out = Vec::new();
+    for oid in oids {
+        if let Some(&size) = sizes.get(oid) {
+            let header = format_remote_object_info_line(format, oid, None, Some(size));
+            out.extend_from_slice(&header);
+            out.push(out_delim);
+        } else {
+            out.extend_from_slice(&batch_missing_line(oid.to_string().as_bytes(), out_delim));
+        }
+    }
+    Ok(out)
+}
+
+/// Extract a repository path from `<rev>:<path>`, `:<path>`, or `:<stage>:<path>`.
+fn extract_spec_path(spec: &str) -> Option<String> {
+    let raw_path = if let Some(after_colon) = spec.strip_prefix(':') {
+        if let Some((stage, rest)) = after_colon.split_once(':')
+            && matches!(stage, "0" | "1" | "2" | "3")
+        {
+            rest
+        } else {
+            after_colon
+        }
+    } else if let Some((_, path_part)) = util::split_tree_path_spec(spec) {
+        path_part
+    } else {
+        return None;
+    };
+    if raw_path.is_empty() {
+        return None;
+    }
+    if raw_path.starts_with("./") || raw_path.starts_with("../") {
+        util::repo_relative_spec_path(raw_path).ok()
+    } else {
+        Some(raw_path.to_string())
+    }
+}
+
+async fn read_attributes_for_filter_path(filter_path: &str) -> Vec<(String, AttributeState)> {
+    let rel = Path::new(filter_path);
+    if !util::global_bare_context_active()
+        && let Ok(workdir) = util::try_working_dir()
+    {
+        let resolver = WorktreeAttributeResolver::new(&workdir);
+        let states = resolver.all_states_for_path(rel);
+        if !states.is_empty() {
+            return states;
+        }
+    }
+    if let Ok(head_tree) = util::resolve_tree_ish_with_auto_merge_typed("HEAD").await {
+        return crate::utils::attributes::all_attribute_states_for_path_from(
+            rel,
+            AttributeSourceKind::Tree(&head_tree),
+        );
+    }
+    Vec::new()
+}
+
+fn find_attr_value<'a>(attrs: &'a [(String, AttributeState)], name: &str) -> Option<&'a str> {
+    attrs.iter().find_map(|(k, state)| {
+        if k == name {
+            match state {
+                AttributeState::Value(v) => Some(v.as_str()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+fn is_binary_bytes(bytes: &[u8]) -> bool {
+    let mut printable = 0u64;
+    let mut nonprintable = 0u64;
+    let mut pending_cr = false;
+    let mut final_sub = false;
+    for &byte in bytes {
+        if pending_cr && byte != b'\n' {
+            return true;
+        }
+        pending_cr = byte == b'\r';
+        final_sub = byte == 0x1a;
+        match byte {
+            b'\r' | b'\n' => {}
+            0 => return true,
+            8 | 9 | 12 | 27 => printable += 1,
+            1..=31 | 127 => nonprintable += 1,
+            _ => printable += 1,
+        }
+    }
+    pending_cr || (printable >> 7) < nonprintable.saturating_sub(u64::from(final_sub))
+}
+
+fn convert_lf_to_crlf(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev_cr = false;
+    for &byte in data {
+        if byte == b'\n' && !prev_cr {
+            out.push(b'\r');
+        }
+        out.push(byte);
+        prev_cr = byte == b'\r';
+    }
+    out
+}
+
+fn apply_eol_smudge(
+    data: &[u8],
+    attrs: &[(String, AttributeState)],
+    core_autocrlf: Option<&str>,
+    core_eol: Option<&str>,
+) -> Vec<u8> {
+    let find = |key: &str| attrs.iter().find(|(k, _)| k == key).map(|(_, state)| state);
+    let mut is_auto = false;
+    let is_text = match find("text") {
+        Some(AttributeState::Unset) => return data.to_vec(),
+        Some(AttributeState::Set) => true,
+        Some(AttributeState::Value(v)) if v == "auto" => {
+            is_auto = true;
+            true
+        }
+        _ => match find("crlf") {
+            Some(AttributeState::Unset) => return data.to_vec(),
+            Some(AttributeState::Set) => true,
+            Some(AttributeState::Value(v)) if v == "input" => return data.to_vec(),
+            _ => false,
+        },
+    };
+
+    let want_crlf = match find("eol") {
+        Some(AttributeState::Value(v)) if v == "crlf" => true,
+        Some(AttributeState::Value(v)) if v == "lf" => false,
+        _ => {
+            let auto_true = core_autocrlf.is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            let eol_crlf = core_eol.is_some_and(|v| v.eq_ignore_ascii_case("crlf"));
+            if is_text {
+                auto_true || eol_crlf
+            } else if auto_true {
+                is_auto = true;
+                true
+            } else {
+                false
+            }
+        }
+    };
+
+    if !want_crlf {
+        return data.to_vec();
+    }
+    if is_auto && is_binary_bytes(data) {
+        return data.to_vec();
+    }
+    convert_lf_to_crlf(data)
+}
+
+fn shell_single_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn run_smudge_filter(command: &str, filter_path: &str, content: &[u8]) -> CliResult<Vec<u8>> {
+    use std::process::{Command, Stdio};
+
+    let expanded = command.replace("%f", &shell_single_quote(filter_path));
+    let fail = |detail: String| {
+        CliError::fatal(format!("smudge filter '{command}' failed: {detail}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+            .with_exit_code(128)
+    };
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(&expanded)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| fail(format!("could not spawn command: {e}")))?;
+
+    let mut stdin_pipe = child
+        .stdin
+        .take()
+        .ok_or_else(|| fail("failed to capture filter stdin".to_string()))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| fail("failed to capture filter stdout".to_string()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| fail("failed to capture filter stderr".to_string()))?;
+
+    let write_res = std::thread::scope(|scope| {
+        let writer_handle = scope.spawn(move || -> std::io::Result<()> {
+            if let Err(err) = stdin_pipe.write_all(content)
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(err);
+            }
+            drop(stdin_pipe);
+            Ok(())
+        });
+        let stderr_handle = scope.spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut err_buf = Vec::new();
+            stderr_pipe.take(64 * 1024).read_to_end(&mut err_buf)?;
+            Ok(err_buf)
+        });
+
+        let mut out_buf = Vec::new();
+        let read_res = stdout_pipe
+            .take(MAX_FILTER_OUTPUT_BYTES.saturating_add(1))
+            .read_to_end(&mut out_buf);
+        let write_join = writer_handle.join();
+        let stderr_join = stderr_handle.join();
+        (read_res, out_buf, write_join, stderr_join)
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| fail(format!("failed waiting for command: {e}")))?;
+
+    let (read_res, out_buf, write_join, stderr_join) = write_res;
+    if let Ok(Err(err)) = write_join {
+        return Err(fail(format!("failed writing input to filter: {err}")));
+    }
+    read_res.map_err(|e| fail(format!("failed reading filter output: {e}")))?;
+    if (out_buf.len() as u64) > MAX_FILTER_OUTPUT_BYTES {
+        return Err(fail(format!(
+            "output exceeded maximum supported size ({MAX_FILTER_OUTPUT_BYTES} bytes)"
+        )));
+    }
+    if !status.success() {
+        let stderr_bytes = stderr_join.ok().and_then(Result::ok).unwrap_or_default();
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        return Err(fail(format!(
+            "command exited with {}{}",
+            status,
+            if stderr_text.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", stderr_text.trim())
+            }
+        )));
+    }
+    Ok(out_buf)
+}
+
+fn run_textconv_filter(command: &str, filter_path: &str, content: &[u8]) -> CliResult<Vec<u8>> {
+    use std::process::{Command, Stdio};
+
+    let fail = |detail: String| {
+        CliError::fatal(format!("textconv filter '{command}' failed: {detail}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+            .with_exit_code(128)
+    };
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("libra-blob-")
+        .tempdir()
+        .map_err(|e| fail(format!("could not create temp dir: {e}")))?;
+    let safe_basename = Path::new(filter_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| {
+            !n.is_empty() && !n.contains('/') && !n.contains('\\') && *n != "." && *n != ".."
+        })
+        .unwrap_or("blob");
+    let tmp_file_path = tmp_dir.path().join(safe_basename);
+    std::fs::write(&tmp_file_path, content)
+        .map_err(|e| fail(format!("could not write temp file: {e}")))?;
+    let tmp_path_str = tmp_file_path.to_string_lossy().into_owned();
+
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{command} \"$@\""))
+        .arg(command)
+        .arg(&tmp_path_str)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| fail(format!("could not run command: {e}")))?;
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| fail("failed to capture textconv stdout".to_string()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| fail("failed to capture textconv stderr".to_string()))?;
+
+    let (read_res, out_buf, stderr_join) = std::thread::scope(|scope| {
+        let stderr_handle = scope.spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut err_buf = Vec::new();
+            stderr_pipe.take(64 * 1024).read_to_end(&mut err_buf)?;
+            Ok(err_buf)
+        });
+        let mut out_buf = Vec::new();
+        let read_res = stdout_pipe
+            .take(MAX_FILTER_OUTPUT_BYTES.saturating_add(1))
+            .read_to_end(&mut out_buf);
+        let stderr_join = stderr_handle.join();
+        (read_res, out_buf, stderr_join)
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| fail(format!("failed waiting for command: {e}")))?;
+    read_res.map_err(|e| fail(format!("failed reading textconv output: {e}")))?;
+    if (out_buf.len() as u64) > MAX_FILTER_OUTPUT_BYTES {
+        return Err(fail(format!(
+            "output exceeded maximum supported size ({MAX_FILTER_OUTPUT_BYTES} bytes)"
+        )));
+    }
+    if !status.success() {
+        let stderr_bytes = stderr_join.ok().and_then(Result::ok).unwrap_or_default();
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        return Err(fail(format!(
+            "command exited with {}{}",
+            status,
+            if stderr_text.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", stderr_text.trim())
+            }
+        )));
+    }
+    Ok(out_buf)
+}
+
+async fn read_repo_config_optional(key: &str) -> CliResult<Option<String>> {
+    crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        key,
+    )
+    .await
+    .map_err(|error| {
+        CliError::fatal(format!("failed to read config '{key}': {error}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })
+}
+
+async fn apply_blob_filters(
+    mode: ContentFilterMode,
+    filter_path: &str,
+    data: &[u8],
+) -> CliResult<Vec<u8>> {
+    if mode == ContentFilterMode::None {
+        return Ok(data.to_vec());
+    }
+    let attrs = read_attributes_for_filter_path(filter_path).await;
+    let mut current = data.to_vec();
+
+    // Run `filter.<driver>.smudge` if configured on the path's `filter=<driver>`.
+    if let Some(driver) = find_attr_value(&attrs, "filter") {
+        let smudge_key = format!("filter.{driver}.smudge");
+        let smudge_cmd = read_repo_config_optional(&smudge_key)
+            .await?
+            .filter(|cmd| !cmd.trim().is_empty());
+        let required_key = format!("filter.{driver}.required");
+        let required = read_repo_config_optional(&required_key)
+            .await?
+            .as_deref()
+            .and_then(|v| parse_git_bool_value(v.trim()))
+            .unwrap_or(false);
+        if let Some(cmd) = smudge_cmd {
+            current = run_smudge_filter(&cmd, filter_path, &current)?;
+        } else if required && mode == ContentFilterMode::Filters {
+            return Err(CliError::fatal(format!(
+                "required filter '{driver}' has no configured smudge command"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+            .with_exit_code(128));
+        }
+    }
+
+    match mode {
+        ContentFilterMode::Filters => {
+            let core_autocrlf = read_repo_config_optional("core.autocrlf").await?;
+            let core_eol = read_repo_config_optional("core.eol").await?;
+            Ok(apply_eol_smudge(
+                &current,
+                &attrs,
+                core_autocrlf.as_deref(),
+                core_eol.as_deref(),
+            ))
+        }
+        ContentFilterMode::Textconv => {
+            if let Some(driver) = find_attr_value(&attrs, "diff") {
+                let textconv_key = format!("diff.{driver}.textconv");
+                if let Some(cmd) = read_repo_config_optional(&textconv_key)
+                    .await?
+                    .filter(|cmd| !cmd.trim().is_empty())
+                {
+                    return run_textconv_filter(&cmd, filter_path, &current);
+                }
+            }
+            Ok(current)
+        }
+        ContentFilterMode::None => Ok(current),
+    }
+}
+
+fn format_tree_pretty_bytes(hash: &ObjectHash) -> CliResult<Vec<u8>> {
+    let tree = load_object::<Tree>(hash).map_err(|e| {
+        CliError::fatal(format!("could not read tree {hash}: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let mut out = Vec::new();
+    for item in &tree.tree_items {
+        let _ = writeln!(
+            &mut out,
+            "{} {} {}\t{}",
+            mode_string(item.mode),
+            object_type_for_mode(item.mode),
+            item.id,
+            item.name
+        );
+    }
+    Ok(out)
 }
 
 async fn resolve_object_context_safe(
@@ -2017,11 +3536,12 @@ async fn resolve_object_safe(object_ref: &str, storage: &ClientStorage) -> CliRe
         .map(|resolved| resolved.id)
 }
 
-fn emit_pretty_print_json(
+async fn emit_pretty_print_json(
     object_ref: &str,
     hash: &ObjectHash,
     effective_hash: &ObjectHash,
     obj_type: ObjectType,
+    use_mailmap: bool,
     output: &OutputConfig,
 ) -> CliResult<()> {
     match obj_type {
@@ -2085,6 +3605,28 @@ fn emit_pretty_print_json(
                 CliError::fatal(format!("could not read commit {effective_hash}: {e}"))
                     .with_stable_code(StableErrorCode::IoReadFailed)
             })?;
+            let (author_name, author_email, committer_name, committer_email) = if use_mailmap {
+                let storage = ClientStorage::try_init(path::objects())?;
+                let entries = load_repo_mailmap(&storage).await?;
+                let (an, ae) = check_mailmap::map_identity(
+                    &entries,
+                    commit.author.name.trim(),
+                    commit.author.email.trim(),
+                );
+                let (cn, ce) = check_mailmap::map_identity(
+                    &entries,
+                    commit.committer.name.trim(),
+                    commit.committer.email.trim(),
+                );
+                (an, ae, cn, ce)
+            } else {
+                (
+                    commit.author.name.trim().to_string(),
+                    commit.author.email.trim().to_string(),
+                    commit.committer.name.trim().to_string(),
+                    commit.committer.email.trim().to_string(),
+                )
+            };
             if output.is_json() {
                 let message = commit_message_body(&commit.message);
                 emit_json_data(
@@ -2101,13 +3643,13 @@ fn emit_pretty_print_json(
                             .map(|parent| parent.to_string())
                             .collect::<Vec<_>>(),
                         "author": {
-                            "name": commit.author.name.trim(),
-                            "email": commit.author.email.trim(),
+                            "name": author_name,
+                            "email": author_email,
                             "timestamp": commit.author.timestamp,
                             "timezone": commit.author.timezone},
                         "committer": {
-                            "name": commit.committer.name.trim(),
-                            "email": commit.committer.email.trim(),
+                            "name": committer_name,
+                            "email": committer_email,
                             "timestamp": commit.committer.timestamp,
                             "timezone": commit.committer.timezone},
                         "message": message.trim()}),
@@ -2118,10 +3660,15 @@ fn emit_pretty_print_json(
         }
         ObjectType::Tag => {
             let storage = ClientStorage::try_init(path::objects())?;
-            let data = storage.get(effective_hash).map_err(|e| {
+            let mut data = storage.get(effective_hash).map_err(|e| {
                 CliError::fatal(format!("could not read tag {effective_hash}: {e}"))
                     .with_stable_code(StableErrorCode::IoReadFailed)
             })?;
+            if use_mailmap {
+                let entries = load_repo_mailmap(&storage).await?;
+                data =
+                    check_mailmap::apply_mailmap_to_object_bytes(&entries, ObjectType::Tag, &data);
+            }
             if output.is_json() {
                 let content = String::from_utf8(data).map_err(|_| {
                     CliError::command_usage(
@@ -3277,8 +4824,190 @@ mod tests {
     }
 
     #[test]
-    fn cf10_args_hidden_unsupported_parse() {
+    fn plm02_parse_deltabase_and_objectsize_disk() {
+        let parsed = parse_batch_format("%(objectname) %(objectsize:disk) %(deltabase)")
+            .expect("parse deltabase and objectsize:disk");
+        assert!(parsed.needs_disk_info);
+        assert_eq!(
+            parsed.segments,
+            vec![
+                BatchFormatSegment::ObjectName,
+                BatchFormatSegment::Literal(" ".to_string()),
+                BatchFormatSegment::ObjectSizeDisk,
+                BatchFormatSegment::Literal(" ".to_string()),
+                BatchFormatSegment::DeltaBase,
+            ]
+        );
+    }
+
+    #[test]
+    fn plm02_parse_empty_format_is_explicit_empty() {
+        let parsed = parse_batch_format("").expect("parse explicit empty format");
+        assert!(parsed.segments.is_empty());
+        assert!(!parsed.has_rest);
+        assert!(!parsed.needs_disk_info);
+    }
+
+    #[test]
+    fn plm02_args_batch_check_default_vs_empty() {
+        let bare = CatFileArgs::try_parse_from(["cat-file", "--batch-check"]).unwrap();
+        assert_eq!(bare.batch_check.as_deref(), Some(DEFAULT_BATCH_FORMAT));
+        let empty = CatFileArgs::try_parse_from(["cat-file", "--batch-check="]).unwrap();
+        assert_eq!(empty.batch_check.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn plm02_parse_batch_command_mailmap_and_remote_object_info() {
+        assert_eq!(
+            parse_batch_command_line(b"mailmap on").unwrap(),
+            BatchCommand::Mailmap(b"on")
+        );
+        assert_eq!(
+            parse_batch_command_line(b"remote-object-info origin deadbeef").unwrap(),
+            BatchCommand::RemoteObjectInfo(b"origin deadbeef")
+        );
+        assert_eq!(
+            parse_batch_command_line(b"mailmap").unwrap_err().message(),
+            "mailmap requires arguments"
+        );
+        assert_eq!(
+            parse_batch_command_line(b"remote-object-info")
+                .unwrap_err()
+                .message(),
+            "remote-object-info requires arguments"
+        );
+    }
+
+    #[test]
+    fn plm02_args_options_parse() {
         let args = CatFileArgs::try_parse_from(["cat-file", "--textconv", "HEAD:hello"]).unwrap();
-        assert_eq!(args.unsupported_git_option(), Some("--textconv"));
+        assert!(args.textconv);
+        assert_eq!(args.content_filter_mode(), ContentFilterMode::Textconv);
+
+        let mm = CatFileArgs::try_parse_from(["cat-file", "--mailmap", "-p", "HEAD"]).unwrap();
+        assert!(mm.use_mailmap_enabled());
+        let no_mm = CatFileArgs::try_parse_from([
+            "cat-file",
+            "--mailmap",
+            "--no-use-mailmap",
+            "-p",
+            "HEAD",
+        ])
+        .unwrap();
+        assert!(!no_mm.use_mailmap_enabled());
+    }
+
+    #[test]
+    fn plm02_remote_object_info_bounded_reader_rejects_oversized_response() {
+        let mut buf = Vec::new();
+        append_bounded_response_chunk(&mut buf, &[b'a'; 64], 100)
+            .expect("first chunk within limit must succeed");
+        append_bounded_response_chunk(&mut buf, &[b'b'; 36], 100)
+            .expect("chunk hitting exact limit must succeed");
+        assert_eq!(buf.len(), 100);
+
+        let err = append_bounded_response_chunk(&mut buf, &[b'c'; 1], 100)
+            .expect_err("chunk exceeding response limit must fail closed");
+        assert_eq!(err.stable_code(), StableErrorCode::NetworkProtocol);
+        assert_eq!(err.exit_code(), 128);
+        assert!(
+            err.message().contains("exceeds maximum limit"),
+            "unexpected error: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn plm02_remote_object_info_parser_accepts_valid_response_and_rejects_malformed_frames() {
+        let _hash_guard =
+            git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha1);
+        let oid_hex = "0123456789abcdef0123456789abcdef01234567";
+        let oid = crate::internal::object_format::parse_repo_oid(oid_hex).expect("valid sha1");
+
+        let pkt = |payload: &str| format!("{:04x}{payload}", payload.len() + 4);
+
+        // Valid response with `size` header, `<oid> <size>`, and terminating flush.
+        let valid = format!("{}{}0000", pkt("size\n"), pkt(&format!("{oid_hex} 42\n")));
+        let parsed =
+            parse_remote_object_info_response(valid.as_bytes()).expect("valid response parses");
+        assert_eq!(parsed.get(&oid), Some(&42));
+
+        // Valid empty (all requested OIDs absent on remote) response with flush.
+        let empty_ok = format!("{}0000", pkt("size\n"));
+        assert!(
+            parse_remote_object_info_response(empty_ok.as_bytes())
+                .expect("empty valid response with flush parses")
+                .is_empty()
+        );
+
+        // 1. Truncated frame (declares more bytes than present).
+        let truncated_frame = b"0030abc";
+        let err = parse_remote_object_info_response(truncated_frame)
+            .expect_err("truncated frame must fail closed");
+        assert_eq!(err.stable_code(), StableErrorCode::NetworkProtocol);
+        assert!(err.message().contains("truncated pkt-line frame"), "{err}");
+
+        // 2. Truncated length header (< 4 bytes remaining).
+        let err = parse_remote_object_info_response(b"00")
+            .expect_err("truncated length header must fail closed");
+        assert_eq!(err.stable_code(), StableErrorCode::NetworkProtocol);
+        assert!(
+            err.message().contains("truncated pkt-line length header"),
+            "{err}"
+        );
+
+        // 3. Invalid hex length header (including leading '+').
+        for bad_hdr in [b"zzzz".as_slice(), b"+004".as_slice()] {
+            let err = parse_remote_object_info_response(bad_hdr)
+                .expect_err("invalid hex length header must fail closed");
+            assert_eq!(err.stable_code(), StableErrorCode::NetworkProtocol);
+            assert!(
+                err.message().contains("malformed pkt-line length header"),
+                "{err}"
+            );
+        }
+
+        // 4. Unexpected non-flush/non-delim framing (`0002`, `0003`) and trailing bytes after flush.
+        for bad_ctrl in [b"00020000".as_slice(), b"00030000".as_slice()] {
+            let err = parse_remote_object_info_response(bad_ctrl)
+                .expect_err("unexpected control pkt-line must fail closed");
+            assert_eq!(err.stable_code(), StableErrorCode::NetworkProtocol);
+            assert!(
+                err.message().contains("unexpected control pkt-line"),
+                "{err}"
+            );
+        }
+        let err = parse_remote_object_info_response(b"0000extra")
+            .expect_err("trailing data after flush must fail closed");
+        assert_eq!(err.stable_code(), StableErrorCode::NetworkProtocol);
+
+        // 5. Unexpected EOF without terminating flush packet.
+        let no_flush = format!("{}{}", pkt("size\n"), pkt(&format!("{oid_hex} 42\n")));
+        let err = parse_remote_object_info_response(no_flush.as_bytes())
+            .expect_err("missing flush must fail closed");
+        assert_eq!(err.stable_code(), StableErrorCode::NetworkProtocol);
+        assert!(
+            err.message()
+                .contains("unexpected EOF before terminating flush packet"),
+            "{err}"
+        );
+        let err = parse_remote_object_info_response(b"")
+            .expect_err("empty body without flush must fail closed");
+        assert_eq!(err.stable_code(), StableErrorCode::NetworkProtocol);
+
+        // 6. Malformed object-info lines (bad OID, bad size, missing size, empty data pkt, ERR).
+        for bad_line in [
+            format!("{}0000", pkt("not-an-oid 42\n")),
+            format!("{}0000", pkt(&format!("{oid_hex} notanumber\n"))),
+            format!("{}0000", pkt(&format!("{oid_hex} +42\n"))),
+            format!("{}0000", pkt(&format!("{oid_hex} 42 extra\n"))),
+            format!("{}0000", pkt("garbage\n")),
+            "00040000".to_string(),
+            format!("{}0000", pkt("ERR object-info failed\n")),
+        ] {
+            let err = parse_remote_object_info_response(bad_line.as_bytes())
+                .expect_err(&format!("malformed line {bad_line:?} must fail closed"));
+            assert_eq!(err.stable_code(), StableErrorCode::NetworkProtocol);
+        }
     }
 }

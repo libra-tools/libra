@@ -1150,18 +1150,22 @@ async fn run_rebase_show_current_patch(output: &OutputConfig) -> CliResult<()> {
     crate::command::show::execute_safe(show_args, output).await
 }
 
-/// Non-interactive `-r`/`--rebase-merges` start: generates the merge-preserving
-/// instruction graph without opening a sequence editor and drives it through
-/// the unified sequencer.
-async fn run_rebase_merges_non_interactive(
+pub(crate) const DETACHED_HEAD_NAME: &str = "HEAD";
+
+fn is_detached_head_name(name: &str) -> bool {
+    name == DETACHED_HEAD_NAME
+}
+
+/// Non-interactive `-r`/`--rebase-merges` core returning [`RebaseOutput`]
+/// without rendering, shared by `libra rebase --rebase-merges` and
+/// `libra pull --rebase=merges`.
+async fn run_rebase_merges_core(
     spec: &RebaseStartSpec,
     args: &RebaseArgs,
     empty_mode: RebaseEmptyMode,
     output: &OutputConfig,
-) -> CliResult<()> {
-    let plan = collect_interactive_todo_plan(spec, args)
-        .await
-        .map_err(CliError::from)?;
+) -> Result<RebaseOutput, RebaseError> {
+    let plan = collect_interactive_todo_plan(spec, args).await?;
 
     // Fast-forward / already-up-to-date / empty-range cases delegate cleanly to
     // the standard start path so branch ref fast-forward and up-to-date status
@@ -1178,13 +1182,13 @@ async fn run_rebase_merges_non_interactive(
             .is_none_or(|lines| lines.is_empty());
     if should_shortcut {
         let hook_upstream = spec.upstream.as_deref().unwrap_or("--root");
-        run_pre_rebase_hook(hook_upstream, spec.branch.as_deref(), output)
-            .await
-            .map_err(CliError::from)?;
-        prepare_rebase_aux(args).await.map_err(CliError::from)?;
+        run_pre_rebase_hook(hook_upstream, spec.branch.as_deref(), output).await?;
+        prepare_rebase_aux(args).await?;
         let start_result = async {
             if let Some(branch) = spec.branch.as_deref() {
-                switch_to_rebase_branch(branch, output).await?;
+                switch_to_rebase_branch(branch, output)
+                    .await
+                    .map_err(|err| RebaseError::BranchSwitch(Box::new(err)))?;
             }
             run_rebase_start(
                 spec.upstream.as_deref(),
@@ -1198,33 +1202,26 @@ async fn run_rebase_merges_non_interactive(
                 output,
             )
             .await
-            .map_err(CliError::from)
         }
         .await;
         let in_progress = RebaseState::is_in_progress()
             .await
-            .map_err(|detail| CliError::from(RebaseError::StateCheck(detail)))?;
+            .map_err(RebaseError::StateCheck)?;
         if !in_progress {
-            resolve_rebase_autostash().await.map_err(CliError::from)?;
-            RebaseAuxState::cleanup().map_err(CliError::from)?;
+            resolve_rebase_autostash().await?;
+            RebaseAuxState::cleanup()?;
         }
-        let result = start_result?;
-        return render_rebase_output(&result, output);
+        return start_result;
     }
 
-    let text = generate_interactive_todo_text(&plan, args)
-        .await
-        .map_err(CliError::from)?;
-    let parsed = rebase_todo::parse_todo(&text)
-        .map_err(|error| CliError::from(RebaseError::InteractiveTodoParse(error)))?;
+    let text = generate_interactive_todo_text(&plan, args).await?;
+    let parsed = rebase_todo::parse_todo(&text).map_err(RebaseError::InteractiveTodoParse)?;
     if parsed.is_empty() {
-        return Err(CliError::from(RebaseError::InteractiveNothingToDo));
+        return Err(RebaseError::InteractiveNothingToDo);
     }
 
     let hook_upstream = spec.upstream.as_deref().unwrap_or("--root");
-    run_pre_rebase_hook(hook_upstream, spec.branch.as_deref(), output)
-        .await
-        .map_err(CliError::from)?;
+    run_pre_rebase_hook(hook_upstream, spec.branch.as_deref(), output).await?;
     preflight_rebase_gitlinks(
         spec.upstream.as_deref(),
         spec.onto.as_deref(),
@@ -1233,14 +1230,10 @@ async fn run_rebase_merges_non_interactive(
         args.no_keep_empty,
         spec.root,
     )
-    .await
-    .map_err(CliError::from)?;
+    .await?;
 
-    prepare_interactive_start_aux(args)
-        .await
-        .map_err(CliError::from)?;
-    persist_interactive_aux(parsed, None, None, Some(interactive_known_from_plan(&plan)))
-        .map_err(CliError::from)?;
+    prepare_interactive_start_aux(args).await?;
+    persist_interactive_aux(parsed, None, None, Some(interactive_known_from_plan(&plan)))?;
 
     let start_result = async {
         if let Some(branch) = spec.branch.as_deref() {
@@ -1254,12 +1247,26 @@ async fn run_rebase_merges_non_interactive(
 
     let in_progress = RebaseState::is_in_progress()
         .await
-        .map_err(|detail| CliError::from(RebaseError::StateCheck(detail)))?;
+        .map_err(RebaseError::StateCheck)?;
     if !in_progress {
-        resolve_rebase_autostash().await.map_err(CliError::from)?;
-        RebaseAuxState::cleanup().map_err(CliError::from)?;
+        resolve_rebase_autostash().await?;
+        RebaseAuxState::cleanup()?;
     }
-    let result = start_result.map_err(CliError::from)?;
+    start_result
+}
+
+/// Non-interactive `-r`/`--rebase-merges` start: generates the merge-preserving
+/// instruction graph without opening a sequence editor and drives it through
+/// the unified sequencer.
+async fn run_rebase_merges_non_interactive(
+    spec: &RebaseStartSpec,
+    args: &RebaseArgs,
+    empty_mode: RebaseEmptyMode,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    let result = run_rebase_merges_core(spec, args, empty_mode, output)
+        .await
+        .map_err(CliError::from)?;
     render_rebase_output(&result, output)
 }
 
@@ -2907,6 +2914,7 @@ async fn claim_interactive_onto(
 ) -> Result<RebaseState, RebaseError> {
     let current_branch_name = match Head::current().await {
         Head::Branch(name) if !name.is_empty() => name,
+        Head::Detached(_) => DETACHED_HEAD_NAME.to_string(),
         _ => return Err(RebaseError::NotOnBranch),
     };
     let head_to_rebase_id = plan.head_id;
@@ -3372,6 +3380,7 @@ async fn collect_interactive_todo_plan(
         None => {
             let current_branch_name = match Head::current().await {
                 Head::Branch(name) if !name.is_empty() => name,
+                Head::Detached(_) => DETACHED_HEAD_NAME.to_string(),
                 _ => return Err(RebaseError::NotOnBranch),
             };
             let head_id =
@@ -3655,7 +3664,11 @@ fn render_rebase_output(result: &RebaseOutput, output: &OutputConfig) -> CliResu
     }
 
     if result.action == "abort" {
-        println!("Rebase aborted. Restored branch '{}'.", result.branch);
+        if is_detached_head_name(&result.branch) {
+            println!("Rebase aborted. Restored detached HEAD.");
+        } else {
+            println!("Rebase aborted. Restored branch '{}'.", result.branch);
+        }
         return Ok(());
     }
 
@@ -3684,11 +3697,18 @@ fn render_rebase_output(result: &RebaseOutput, output: &OutputConfig) -> CliResu
 
     if matches!(result.action.as_str(), "continue" | "skip") && result.status == "completed" {
         let onto = result.onto.as_deref().unwrap_or(&result.commit);
-        println!(
-            "Successfully rebased branch '{}' onto '{}'.",
-            result.branch,
-            short_id(onto)
-        );
+        if is_detached_head_name(&result.branch) {
+            println!(
+                "Successfully rebased detached HEAD onto '{}'.",
+                short_id(onto)
+            );
+        } else {
+            println!(
+                "Successfully rebased branch '{}' onto '{}'.",
+                result.branch,
+                short_id(onto)
+            );
+        }
     }
     Ok(())
 }
@@ -3699,20 +3719,29 @@ fn render_rebase_start_output(result: &RebaseOutput) {
         .as_deref()
         .or(result.onto.as_deref())
         .unwrap_or(&result.commit);
+    let detached = is_detached_head_name(&result.branch);
 
     match result.status.as_str() {
         "fast-forwarded" => {
-            println!(
-                "Fast-forwarded branch '{}' to '{}'.",
-                result.branch, upstream
-            );
+            if detached {
+                println!("Fast-forwarded detached HEAD to '{upstream}'.");
+            } else {
+                println!(
+                    "Fast-forwarded branch '{}' to '{}'.",
+                    result.branch, upstream
+                );
+            }
         }
         "stopped-edit" | "stopped-break" => {}
         "already-up-to-date" => {
             println!("Current branch is ahead of upstream. No rebase needed.");
         }
         "no-commits" => {
-            println!("No commits to rebase on branch '{}'.", result.branch);
+            if detached {
+                println!("No commits to rebase on detached HEAD.");
+            } else {
+                println!("No commits to rebase on branch '{}'.", result.branch);
+            }
         }
         _ => {
             if let Some(common_ancestor) = result.common_ancestor.as_deref() {
@@ -3733,11 +3762,18 @@ fn render_rebase_start_output(result: &RebaseOutput) {
             for applied in &result.applied_commits {
                 println!("Applied: {} {}", short_id(&applied.commit), applied.subject);
             }
-            println!(
-                "Successfully rebased branch '{}' onto '{}'.",
-                result.branch,
-                short_id(&result.commit)
-            );
+            if detached {
+                println!(
+                    "Successfully rebased detached HEAD onto '{}'.",
+                    short_id(&result.commit)
+                );
+            } else {
+                println!(
+                    "Successfully rebased branch '{}' onto '{}'.",
+                    result.branch,
+                    short_id(&result.commit)
+                );
+            }
         }
     }
 }
@@ -4904,6 +4940,7 @@ async fn run_rebase_start(
 ) -> Result<RebaseOutput, RebaseError> {
     let current_branch_name = match Head::current().await {
         Head::Branch(name) if !name.is_empty() => name,
+        Head::Detached(_) => DETACHED_HEAD_NAME.to_string(),
         _ => return Err(RebaseError::NotOnBranch),
     };
 
@@ -5046,6 +5083,7 @@ async fn run_rebase_start(
         };
 
         let branch_name_cloned = current_branch_name.clone();
+        let detached_head = is_detached_head_name(&branch_name_cloned);
         let upstream_id_str = upstream_id.to_string();
         match crate::storage::runtime::detect_current_repo_backend()
             .map_err(|e| RebaseError::Finalize(format!("failed to fast-forward: {e}")))?
@@ -5062,13 +5100,6 @@ async fn run_rebase_start(
                         .map_err(|e| {
                             RebaseError::Finalize(format!("failed to fast-forward: {e}"))
                         })?;
-                let branch_key = RefKey::LocalBranch {
-                    name: branch_name_cloned.clone(),
-                };
-                let existing = git_store
-                    .get_ref(&branch_key)
-                    .await
-                    .map_err(|e| RebaseError::Finalize(format!("failed to fast-forward: {e}")))?;
                 let head_log = reflog::Reflog::build_reflog_write_with_store(
                     &*cfg_store,
                     &fast_forward_context,
@@ -5076,58 +5107,106 @@ async fn run_rebase_start(
                 )
                 .await
                 .map_err(|e| RebaseError::Finalize(format!("failed to fast-forward: {e}")))?;
-                let branch_log = reflog::Reflog::build_reflog_write_with_store(
-                    &*cfg_store,
-                    &fast_forward_context,
-                    &format!("refs/heads/{branch_name_cloned}"),
-                )
-                .await
-                .map_err(|e| RebaseError::Finalize(format!("failed to fast-forward: {e}")))?;
-                let new_target = RefTarget::Direct(upstream_id_str);
-                match git_store
-                    .update_ref_cas(
-                        &branch_key,
-                        existing.as_ref(),
-                        Some(&new_target),
-                        &[head_log, branch_log],
+                if detached_head {
+                    let wt_id = crate::utils::util::current_worktree_id();
+                    let head_key = RefKey::LocalHead { worktree_id: wt_id };
+                    let cur_head = git_store.get_ref(&head_key).await.map_err(|e| {
+                        RebaseError::Finalize(format!("failed to fast-forward: {e}"))
+                    })?;
+                    let new_target = RefTarget::Direct(upstream_id_str);
+                    match git_store
+                        .update_ref_cas(
+                            &head_key,
+                            cur_head.as_ref(),
+                            Some(&new_target),
+                            &[head_log],
+                        )
+                        .await
+                        .map_err(|e| {
+                            RebaseError::Finalize(format!("failed to fast-forward: {e}"))
+                        })? {
+                        RefCasOutcome::Applied { .. } => {}
+                        RefCasOutcome::CasConflict { .. } => {
+                            return Err(RebaseError::Finalize(
+                                "concurrent modification during rebase fast-forward".to_string(),
+                            ));
+                        }
+                    }
+                } else {
+                    let branch_key = RefKey::LocalBranch {
+                        name: branch_name_cloned.clone(),
+                    };
+                    let existing = git_store.get_ref(&branch_key).await.map_err(|e| {
+                        RebaseError::Finalize(format!("failed to fast-forward: {e}"))
+                    })?;
+                    let branch_log = reflog::Reflog::build_reflog_write_with_store(
+                        &*cfg_store,
+                        &fast_forward_context,
+                        &format!("refs/heads/{branch_name_cloned}"),
                     )
                     .await
-                    .map_err(|e| RebaseError::Finalize(format!("failed to fast-forward: {e}")))?
-                {
-                    RefCasOutcome::Applied { .. } => {}
-                    RefCasOutcome::CasConflict { .. } => {
-                        return Err(RebaseError::Finalize(
-                            "concurrent modification during rebase fast-forward".to_string(),
-                        ));
+                    .map_err(|e| RebaseError::Finalize(format!("failed to fast-forward: {e}")))?;
+                    let new_target = RefTarget::Direct(upstream_id_str);
+                    match git_store
+                        .update_ref_cas(
+                            &branch_key,
+                            existing.as_ref(),
+                            Some(&new_target),
+                            &[head_log, branch_log],
+                        )
+                        .await
+                        .map_err(|e| {
+                            RebaseError::Finalize(format!("failed to fast-forward: {e}"))
+                        })? {
+                        RefCasOutcome::Applied { .. } => {}
+                        RefCasOutcome::CasConflict { .. } => {
+                            return Err(RebaseError::Finalize(
+                                "concurrent modification during rebase fast-forward".to_string(),
+                            ));
+                        }
                     }
-                }
-                Head::update_result_with_store(&*git_store, Head::Branch(branch_name_cloned), None)
+                    Head::update_result_with_store(
+                        &*git_store,
+                        Head::Branch(branch_name_cloned),
+                        None,
+                    )
                     .await
                     .map_err(|e| RebaseError::Finalize(format!("failed to fast-forward: {e}")))?;
+                }
             }
             crate::storage::StorageBackendKind::Sqlite => {
                 with_reflog(
                     fast_forward_context,
                     move |txn: &sea_orm::DatabaseTransaction| {
                         Box::pin(async move {
-                            Branch::update_branch_with_conn(
-                                txn,
-                                &branch_name_cloned,
-                                &upstream_id_str,
-                                None,
-                            )
-                            .await?;
-                            Head::update_result_with_conn(
-                                txn,
-                                Head::Branch(branch_name_cloned),
-                                None,
-                            )
-                            .await
-                            .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            if detached_head {
+                                Head::update_result_with_conn(
+                                    txn,
+                                    Head::Detached(upstream_id),
+                                    None,
+                                )
+                                .await
+                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            } else {
+                                Branch::update_branch_with_conn(
+                                    txn,
+                                    &branch_name_cloned,
+                                    &upstream_id_str,
+                                    None,
+                                )
+                                .await?;
+                                Head::update_result_with_conn(
+                                    txn,
+                                    Head::Branch(branch_name_cloned),
+                                    None,
+                                )
+                                .await
+                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            }
                             Ok(())
                         })
                     },
-                    true,
+                    !detached_head,
                 )
                 .await
                 .map_err(|e| RebaseError::Finalize(format!("failed to fast-forward: {e}")))?;
@@ -5375,6 +5454,7 @@ pub(crate) struct PullRebaseSummary {
 /// variant so the `phase=rebase` detail can be attached.
 pub(crate) async fn run_rebase_for_pull(
     upstream: &str,
+    autostash: bool,
     output: &OutputConfig,
 ) -> Result<PullRebaseSummary, RebaseError> {
     run_pre_rebase_hook(upstream, None, output).await?;
@@ -5383,8 +5463,14 @@ pub(crate) async fn run_rebase_for_pull(
     // has already run by the time we get here; repeating it costs one cheap
     // history walk and keeps this entry correct on its own.
     preflight_rebase_gitlinks(Some(upstream), None, None, false, false, false).await?;
+    let aux_args = RebaseArgs {
+        upstream: Some(upstream.to_string()),
+        autostash,
+        ..Default::default()
+    };
+    prepare_rebase_aux(&aux_args).await?;
     // `pull --rebase` keeps Libra's default (keep become-empty commits).
-    let output = run_rebase_start(
+    let start_result = run_rebase_start(
         Some(upstream),
         None,
         false,
@@ -5395,7 +5481,15 @@ pub(crate) async fn run_rebase_for_pull(
         false,
         output,
     )
-    .await?;
+    .await;
+    let in_progress = RebaseState::is_in_progress()
+        .await
+        .map_err(RebaseError::StateCheck)?;
+    if !in_progress {
+        resolve_rebase_autostash().await?;
+        RebaseAuxState::cleanup()?;
+    }
+    let output = start_result?;
     let old_commit = output
         .previous_commit
         .clone()
@@ -5410,6 +5504,40 @@ pub(crate) async fn run_rebase_for_pull(
     })
 }
 
+/// Run merge-preserving rebase for `libra pull --rebase=merges|m` (`DEFER-PL-05`)
+/// and return the slim [`PullRebaseSummary`] without rendering output.
+pub(crate) async fn run_merges_rebase_for_pull(
+    upstream: &str,
+    autostash: bool,
+    output: &OutputConfig,
+) -> Result<PullRebaseSummary, RebaseError> {
+    let spec = RebaseStartSpec {
+        upstream: Some(upstream.to_string()),
+        onto: None,
+        branch: None,
+        root: false,
+    };
+    let args = RebaseArgs {
+        upstream: Some(upstream.to_string()),
+        rebase_merges: Some("no-rebase-cousins".to_string()),
+        autostash,
+        ..Default::default()
+    };
+    let result = run_rebase_merges_core(&spec, &args, RebaseEmptyMode::Keep, output).await?;
+    let old_commit = result
+        .previous_commit
+        .clone()
+        .unwrap_or_else(|| result.commit.clone());
+    Ok(PullRebaseSummary {
+        status: result.status,
+        branch: result.branch,
+        old_commit,
+        commit: result.commit,
+        onto: result.onto.unwrap_or_else(|| upstream.to_string()),
+        replay_count: result.replay_count.unwrap_or(0),
+    })
+}
+
 /// Run interactive rebase for `libra pull --rebase=interactive|i` (PL-13) and
 /// return the slim [`PullRebaseSummary`] without rendering output.
 ///
@@ -5418,6 +5546,7 @@ pub(crate) async fn run_rebase_for_pull(
 /// envelopes; human and `--quiet` modes let the editor inherit the terminal.
 pub(crate) async fn run_interactive_rebase_for_pull(
     upstream: &str,
+    autostash: bool,
     output: &OutputConfig,
 ) -> Result<PullRebaseSummary, RebaseError> {
     let spec = RebaseStartSpec {
@@ -5429,6 +5558,7 @@ pub(crate) async fn run_interactive_rebase_for_pull(
     let args = RebaseArgs {
         upstream: Some(upstream.to_string()),
         interactive: true,
+        autostash,
         ..Default::default()
     };
     let result = run_rebase_interactive_core(
@@ -5852,9 +5982,14 @@ async fn finalize_rebase(
         .map_err(|error| anyhow::anyhow!(error))
         .context("failed to save index after rebase")?;
 
+    let detached_head = is_detached_head_name(&state.head_name);
     let finish_action = ReflogAction::Rebase {
         state: "finish".to_string(),
-        details: format!("returning to refs/heads/{}", state.head_name),
+        details: if detached_head {
+            "returning to detached HEAD".to_string()
+        } else {
+            format!("returning to refs/heads/{}", state.head_name)
+        },
     };
     let finish_context = ReflogContext {
         old_oid: state.orig_head.to_string(),
@@ -5877,30 +6012,33 @@ async fn finalize_rebase(
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
 
-            let main_key = RefKey::LocalBranch {
-                name: branch_name_cloned.clone(),
-            };
-            let live_branch = Branch::find_branch_result_with_store(
-                &*git_store,
-                &branch_name_cloned,
-                None,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!(e))?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "rebased branch '{}' disappeared before finalization",
-                    branch_name_cloned
+            let live_branch_commit = if detached_head {
+                None
+            } else {
+                let live_branch = Branch::find_branch_result_with_store(
+                    &*git_store,
+                    &branch_name_cloned,
+                    None,
                 )
-            })?;
-            if live_branch.commit != expected_branch_tip && live_branch.commit != final_commit_id {
-                anyhow::bail!(
-                    "rebased branch '{}' moved from {} to {} while the rebase was running",
-                    branch_name_cloned,
-                    expected_branch_tip,
-                    live_branch.commit
-                );
-            }
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "rebased branch '{}' disappeared before finalization",
+                        branch_name_cloned
+                    )
+                })?;
+                if live_branch.commit != expected_branch_tip && live_branch.commit != final_commit_id
+                {
+                    anyhow::bail!(
+                        "rebased branch '{}' moved from {} to {} while the rebase was running",
+                        branch_name_cloned,
+                        expected_branch_tip,
+                        live_branch.commit
+                    );
+                }
+                Some(live_branch.commit)
+            };
 
             for (branch, old_oid, new_oid) in ref_updates {
                 let live = Branch::find_branch_result_with_store(&*git_store, &branch, None)
@@ -5952,7 +6090,12 @@ async fn finalize_rebase(
                 }
             }
 
-            if live_branch.commit != final_commit_id {
+            if let Some(live_commit) = live_branch_commit
+                && live_commit != final_commit_id
+            {
+                let main_key = RefKey::LocalBranch {
+                    name: branch_name_cloned.clone(),
+                };
                 let branch_log = reflog::Reflog::build_reflog_write_with_store(
                     &*cfg_store,
                     &finish_context,
@@ -5960,7 +6103,7 @@ async fn finalize_rebase(
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
-                let expected = RefTarget::Direct(live_branch.commit.to_string());
+                let expected = RefTarget::Direct(live_commit.to_string());
                 let next = RefTarget::Direct(final_commit_id.to_string());
                 match git_store
                     .update_ref_cas(&main_key, Some(&expected), Some(&next), &[branch_log])
@@ -5989,9 +6132,13 @@ async fn finalize_rebase(
             )
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
-            let sym = RefTarget::Symbolic(branch_name_cloned.clone());
+            let head_target = if detached_head {
+                RefTarget::Direct(final_commit_id.to_string())
+            } else {
+                RefTarget::Symbolic(branch_name_cloned.clone())
+            };
             match git_store
-                .update_ref_cas(&head_key, cur_head.as_ref(), Some(&sym), &[head_log])
+                .update_ref_cas(&head_key, cur_head.as_ref(), Some(&head_target), &[head_log])
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?
             {
@@ -6006,24 +6153,29 @@ async fn finalize_rebase(
             move |txn: &sea_orm::DatabaseTransaction| {
                 let ref_updates = ref_updates.clone();
                 Box::pin(async move {
-                    let live_branch =
-                        Branch::find_branch_result_with_conn(txn, &branch_name_cloned, None)
-                            .await
-                            .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?
-                            .ok_or_else(|| {
-                                sea_orm::DbErr::Custom(format!(
-                                    "rebased branch '{}' disappeared before finalization",
-                                    branch_name_cloned
-                                ))
-                            })?;
-                    if live_branch.commit != expected_branch_tip
-                        && live_branch.commit != final_commit_id
-                    {
-                        return Err(sea_orm::DbErr::Custom(format!(
-                            "rebased branch '{}' moved from {} to {} while the rebase was running",
-                            branch_name_cloned, expected_branch_tip, live_branch.commit
-                        )));
-                    }
+                    let live_branch_commit = if detached_head {
+                        None
+                    } else {
+                        let live_branch =
+                            Branch::find_branch_result_with_conn(txn, &branch_name_cloned, None)
+                                .await
+                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?
+                                .ok_or_else(|| {
+                                    sea_orm::DbErr::Custom(format!(
+                                        "rebased branch '{}' disappeared before finalization",
+                                        branch_name_cloned
+                                    ))
+                                })?;
+                        if live_branch.commit != expected_branch_tip
+                            && live_branch.commit != final_commit_id
+                        {
+                            return Err(sea_orm::DbErr::Custom(format!(
+                                "rebased branch '{}' moved from {} to {} while the rebase was running",
+                                branch_name_cloned, expected_branch_tip, live_branch.commit
+                            )));
+                        }
+                        Some(live_branch.commit)
+                    };
 
                     for (branch, old_oid, new_oid) in ref_updates {
                         let live = Branch::find_branch_result_with_conn(txn, &branch, None)
@@ -6066,30 +6218,40 @@ async fn finalize_rebase(
                         })?;
                     }
 
-                    // This is the crucial step: move the original branch from its old position
-                    // to the final replayed commit.
-                    if live_branch.commit != final_commit_id {
-                        Branch::update_branch_with_conn(
+                    if detached_head {
+                        Head::update_result_with_conn(
                             txn,
-                            &branch_name_cloned,
-                            &final_commit_id.to_string(),
+                            Head::Detached(final_commit_id),
                             None,
                         )
-                        .await?;
-                    }
+                        .await
+                        .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                    } else {
+                        // This is the crucial step: move the original branch from its old position
+                        // to the final replayed commit.
+                        if live_branch_commit.is_some_and(|commit| commit != final_commit_id) {
+                            Branch::update_branch_with_conn(
+                                txn,
+                                &branch_name_cloned,
+                                &final_commit_id.to_string(),
+                                None,
+                            )
+                            .await?;
+                        }
 
-                    // Also, re-attach HEAD to the newly moved branch.
-                    Head::update_result_with_conn(
-                        txn,
-                        Head::Branch(branch_name_cloned.clone()),
-                        None,
-                    )
-                    .await
-                    .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                        // Also, re-attach HEAD to the newly moved branch.
+                        Head::update_result_with_conn(
+                            txn,
+                            Head::Branch(branch_name_cloned.clone()),
+                            None,
+                        )
+                        .await
+                        .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                    }
                     Ok(())
                 })
             },
-            true,
+            !detached_head,
         )
         .await
         .map_err(anyhow::Error::from),
@@ -6127,11 +6289,18 @@ async fn finalize_rebase(
     RebaseAuxState::cleanup().context("failed to clean up rebase auxiliary state")?;
 
     if emit_human {
-        println!(
-            "Successfully rebased branch '{}' onto '{}'.",
-            state.head_name,
-            short_object_id(&state.onto)
-        );
+        if detached_head {
+            println!(
+                "Successfully rebased detached HEAD onto '{}'.",
+                short_object_id(&state.onto)
+            );
+        } else {
+            println!(
+                "Successfully rebased branch '{}' onto '{}'.",
+                state.head_name,
+                short_object_id(&state.onto)
+            );
+        }
     }
     Ok(())
 }
@@ -6668,10 +6837,15 @@ async fn run_rebase_abort() -> Result<RebaseOutput, RebaseError> {
     crate::utils::index_tx::publish(&index, &index_file)
         .map_err(|error| RebaseError::IndexSave(error.to_string()))?;
 
-    // Restore HEAD to original branch
+    // Restore HEAD to original branch (or detached HEAD commit)
+    let detached_head = is_detached_head_name(&state.head_name);
     let abort_action = ReflogAction::Rebase {
         state: "abort".to_string(),
-        details: format!("returning to refs/heads/{}", state.head_name),
+        details: if detached_head {
+            "returning to detached HEAD".to_string()
+        } else {
+            format!("returning to refs/heads/{}", state.head_name)
+        },
     };
     let abort_context = ReflogContext {
         old_oid: state.current_head.to_string(),
@@ -6702,66 +6876,74 @@ async fn run_rebase_abort() -> Result<RebaseOutput, RebaseError> {
                     branch: state.head_name.clone(),
                     detail: error.to_string(),
                 })?;
-            let live =
-                Branch::find_branch_result_with_store(&*git_store, &branch_name_cloned, None)
-                    .await
-                    .map_err(|error| RebaseError::BranchRestore {
-                        branch: state.head_name.clone(),
-                        detail: error.to_string(),
-                    })?
-                    .ok_or_else(|| RebaseError::BranchRestore {
+            if !detached_head {
+                let live =
+                    Branch::find_branch_result_with_store(&*git_store, &branch_name_cloned, None)
+                        .await
+                        .map_err(|error| RebaseError::BranchRestore {
+                            branch: state.head_name.clone(),
+                            detail: error.to_string(),
+                        })?
+                        .ok_or_else(|| RebaseError::BranchRestore {
+                            branch: state.head_name.clone(),
+                            detail: format!(
+                                "branch '{branch_name_cloned}' disappeared during rebase abort"
+                            ),
+                        })?;
+                if live.commit != orig_head && live.commit != replay_tip {
+                    return Err(RebaseError::BranchRestore {
                         branch: state.head_name.clone(),
                         detail: format!(
-                            "branch '{branch_name_cloned}' disappeared during rebase abort"
+                            "branch '{branch_name_cloned}' moved from {orig_head} to {} while the rebase was running",
+                            live.commit
                         ),
-                    })?;
-            if live.commit != orig_head && live.commit != replay_tip {
-                return Err(RebaseError::BranchRestore {
-                    branch: state.head_name.clone(),
-                    detail: format!(
-                        "branch '{branch_name_cloned}' moved from {orig_head} to {} while the rebase was running",
-                        live.commit
-                    ),
-                });
-            }
-            if live.commit == replay_tip && replay_tip != orig_head {
-                let context = ReflogContext {
-                    old_oid: replay_tip.to_string(),
-                    new_oid: orig_head.to_string(),
-                    action: ReflogAction::Rebase {
-                        state: "abort".to_string(),
-                        details: format!("returning to refs/heads/{branch_name_cloned}"),
-                    },
-                };
-                let branch_log = reflog::Reflog::build_reflog_write_with_store(
-                    &*cfg_store,
-                    &context,
-                    &format!("refs/heads/{branch_name_cloned}"),
-                )
-                .await
-                .map_err(|error| RebaseError::BranchRestore {
-                    branch: state.head_name.clone(),
-                    detail: error.to_string(),
-                })?;
-                let branch_key = RefKey::LocalBranch {
-                    name: branch_name_cloned.clone(),
-                };
-                let expected = RefTarget::Direct(replay_tip.to_string());
-                let restored = RefTarget::Direct(orig_head.to_string());
-                match git_store
-                    .update_ref_cas(&branch_key, Some(&expected), Some(&restored), &[branch_log])
+                    });
+                }
+                if live.commit == replay_tip && replay_tip != orig_head {
+                    let context = ReflogContext {
+                        old_oid: replay_tip.to_string(),
+                        new_oid: orig_head.to_string(),
+                        action: ReflogAction::Rebase {
+                            state: "abort".to_string(),
+                            details: format!("returning to refs/heads/{branch_name_cloned}"),
+                        },
+                    };
+                    let branch_log = reflog::Reflog::build_reflog_write_with_store(
+                        &*cfg_store,
+                        &context,
+                        &format!("refs/heads/{branch_name_cloned}"),
+                    )
                     .await
                     .map_err(|error| RebaseError::BranchRestore {
                         branch: state.head_name.clone(),
                         detail: error.to_string(),
-                    })? {
-                    RefCasOutcome::Applied { .. } => {}
-                    RefCasOutcome::CasConflict { .. } => {
-                        return Err(RebaseError::BranchRestore {
+                    })?;
+                    let branch_key = RefKey::LocalBranch {
+                        name: branch_name_cloned.clone(),
+                    };
+                    let expected = RefTarget::Direct(replay_tip.to_string());
+                    let restored = RefTarget::Direct(orig_head.to_string());
+                    match git_store
+                        .update_ref_cas(
+                            &branch_key,
+                            Some(&expected),
+                            Some(&restored),
+                            &[branch_log],
+                        )
+                        .await
+                        .map_err(|error| RebaseError::BranchRestore {
                             branch: state.head_name.clone(),
-                            detail: "concurrent modification restoring branch during rebase abort"
-                                .to_string(),
-                        });
+                            detail: error.to_string(),
+                        })? {
+                        RefCasOutcome::Applied { .. } => {}
+                        RefCasOutcome::CasConflict { .. } => {
+                            return Err(RebaseError::BranchRestore {
+                                branch: state.head_name.clone(),
+                                detail:
+                                    "concurrent modification restoring branch during rebase abort"
+                                        .to_string(),
+                            });
+                        }
                     }
                 }
             }
@@ -6782,9 +6964,18 @@ async fn run_rebase_abort() -> Result<RebaseOutput, RebaseError> {
                         branch: state.head_name.clone(),
                         detail: error.to_string(),
                     })?;
-            let sym = RefTarget::Symbolic(branch_name_cloned);
+            let head_target = if detached_head {
+                RefTarget::Direct(orig_head_str.clone())
+            } else {
+                RefTarget::Symbolic(branch_name_cloned)
+            };
             match git_store
-                .update_ref_cas(&head_key, cur_head.as_ref(), Some(&sym), &[head_log])
+                .update_ref_cas(
+                    &head_key,
+                    cur_head.as_ref(),
+                    Some(&head_target),
+                    &[head_log],
+                )
                 .await
                 .map_err(|error| RebaseError::BranchRestore {
                     branch: state.head_name.clone(),
@@ -6805,6 +6996,12 @@ async fn run_rebase_abort() -> Result<RebaseOutput, RebaseError> {
                 abort_context,
                 move |txn: &sea_orm::DatabaseTransaction| {
                     Box::pin(async move {
+                        if detached_head {
+                            Head::update_result_with_conn(txn, Head::Detached(orig_head), None)
+                                .await
+                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            return Ok(());
+                        }
                         let live =
                             Branch::find_branch_result_with_conn(txn, &branch_name_cloned, None)
                                 .await

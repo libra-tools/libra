@@ -374,3 +374,8 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 - 支持指向非 `refs/heads/*` 的符号 `HEAD` 及对应检出（`RBT-04` / `TC-0347`）。
 - `-b`、`-B` 与 `--orphan` 中即使上一个分支已被删除仍展开 `@{-1}`（`RBT-08`）。
 - 支持自定义 `remote.<name>.fetch` 的 DWIM refspec，以及 `checkout <branch> --` 显式分隔不回退为 pathspec（`CSR2-13`）。
+## Wave AF 补充说明（`CSR2-03`、`CSR2-06`、`CSR2-07`、`CSR2-08`）
+
+- **未出生 `--detach` 与 `--orphan` 修复（`CSR2-03` / `#676`）**：修复未出生 `checkout --detach` 的目录/文件冲突（`TC-0322`）并对齐未出生 `checkout --orphan` 分支列表（`TC-1787`）。
+- **长驻 `filter-process` 协议（`CSR2-06` / `#705`）**：支持 Git `filter.<driver>.process` 长驻 smudge/clean 过滤器协议。
+- **并行 checkout worker（`CSR2-07` / `CSR2-08`）**：支持 `checkout.workers` / `checkout.thresholdForParallelism` 并输出 `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 追踪事件。

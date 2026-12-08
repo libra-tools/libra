@@ -109,8 +109,8 @@ unsupported 子面。
 
 ### D1：`submodule` 子命令族
 
-- 状态：拒绝。Libra 产品边界是单仓库/trunk-based，不维护 submodule 子命令族。顶层 `libra submodule` 在 `Commands` 枚举之外显式拒绝（`LBR-UNSUPPORTED-001`，默认退出 `128` / `LIBRA_FINE_EXIT_CODES=1` 退出 `8`，零写入，附独立 `libra clone` 至不存在目录与 package manager/vendoring 两条有界替代提示，见 `docs/commands/submodule.md`、`issues/552.md` `SM-01`/`SM-05`）。
-- 重启条件：出现无法用 monorepo 或对象存储解决的多仓库依赖场景，并有明确 RFC。
+- 状态：**已于 2026-12-07（Wave AF `GAW-04` / `#552`）重开并交付**。顶层 `libra submodule` 现已纳入 `Commands` 枚举，支持 `status`/`add`/`init`/`update`/`deinit`/`foreach`/`sync`/`set-url`/`set-branch`/`summary`/`absorbgitdirs` 11 个子命令、`.gitmodules`、`0o160000` gitlink 与浅子模块推荐（`TC-0660`），同时支持 `clone --recurse-submodules`（见 D4）；仅 `grep --recurse-submodules` 子模块内容搜索保持延后（`DEFER-SM-03`）。
+- 历史记录：2026-11 曾以 D1 拒绝顶层 `submodule`（`issues/552.md` `SM-01`/`SM-05`）；Wave AF `GAW-04` 已以真实实现替代，见 `docs/commands/submodule.md`。
 
 ### D2：本地 Git 目标 push 的 `updateInstead` 与目标侧 hook
 
@@ -126,8 +126,8 @@ unsupported 子面。
 
 ### D4：`clone --recurse-submodules`
 
-- 状态：拒绝。该 flag 依赖 D1 submodule 能力。CLI 显式解析 `--recurse-submodules[=<pathspec>]` / `--recursive` 并在任何写操作或远端连接前以 `LBR-UNSUPPORTED-001`（退出 128）拒绝，同时接受 `--no-recurse-submodules` / `--no-recursive`（与开启项按末次生效决议，`CLN-08`）。
-- 重启条件：D1 重启时同步重启。
+- 状态：**已于 2026-12-07（Wave AF `GAW-04` / `#552`）随 D1 同步重开并交付**。`clone` 现已支持 `--recurse-submodules[=<pathspec>]` / `--recursive`、`--no-recurse-submodules` / `--no-recursive`（末次生效）、`--shallow-submodules`/`--no-shallow-submodules`、`--remote-submodules`、`--also-filter-submodules`/`--no-also-filter-submodules` 与 `-j`/`--jobs`。
+- 历史记录：此前 `CLN-08` 曾在 D1 拒绝期间以 `LBR-UNSUPPORTED-001`（退出 128）拒绝。
 
 ### D5：Git LFS `.gitattributes` filter / hooks bridge
 
@@ -273,16 +273,17 @@ D-empty-message 已由 HF-06 实现
 
 ### D25: `init` 的 Git 布局与引用存储选项（issue #473）
 
-- 拒绝项（仅 `init`）：`--separate-git-dir`、Libra 旧版 `--separate-libra-dir`、`--ref-format=files|reftable`、`--recurse-submodules`。`clone --separate-git-dir <DIR>` 不受 D25 限制（ADR-CL-05）：克隆完成后把 `.libra` 元数据迁移到 `<DIR>` 并在工作区写 `gitdir:` 指针文件；与 `--bare`/`--mirror` 互斥（`options '--bare' and '--separate-git-dir' cannot be used together`，`LBR-CLI-002`）。指针布局下的发现已由 `CL-23` 落地（`util::resolve_dot_libra_pointer`：仓库发现、`info/*` 候选与 `alternates` 的 objects 解析都跟随 `.libra` 的 `gitdir:` 指针，`status`/`log`/`cat-file`/无参 `branch` 可用）；写命令护栏由 `CL-28` 承接。
-- 行为：解析层返回 `LBR-CLI-002`（129）并给出可执行的迁移或替代 hint，零写入。
-- 原因：Libra 的仓库元数据在目标目录自身的 `.libra/libra.db`（SQLite），引用也存于 SQLite；`gitdir:` 指针布局需要仓库发现、worktree 共享与元数据分离的整体改造，`reftable` 则是另一种引用后端。`--ref-format` 在 Libra 只选择分支名校验规则（`strict`/`filesystem`）。
+- 状态：**已于 2026-12-07（Wave AF `GIC-01`/`CFP-07`/`CFP-13`）部分重开并交付**：
+  - `init --separate-git-dir <PATH>` 已交付（`CFP-07` / `#740`）：支持非裸仓库初始化 `gitdir:` 指针布局并持久化 `core.worktree`（`--bare --separate-git-dir` 仍拒绝）；`clone --separate-git-dir <DIR>` 同样支持，且 `pointer_layout_permits` 已移除，全部读写命令均可在指针布局下运行。
+  - `init` / `clone` `--ref-storage-format=files|reftable|sqlite|redb` 已交付（`CFP-13` / `#750`）：持久化 `extensions.refstorage` 与 `core.repositoryformatversion=1` 并由 `rev-parse --show-ref-storage-format` 回报，重初始化不匹配时 fail-closed；`--ref-format` 保持 Libra 分支名校验语义（`strict`/`filesystem`），并支持 `GIT_DEFAULT_REF_FORMAT` 与空值 `--ref-format=` 重置（`GIC-01` / `#550`）。
+  - 仍保留拒绝项（仅 `init`）：Libra 旧版 `--separate-libra-dir`、`--ref-format=files|reftable` 与 `init --recurse-submodules` 继续在解析层返回 `LBR-CLI-002`（129）并给出可执行的迁移或替代 hint（零写入）。
+- 原因：Libra 的仓库元数据与引用存于仓库数据库（SQLite/Redb），`--ref-storage-format` 记录 Git 兼容扩展元数据，而 `--ref-format` 选择分支名校验策略（`strict`/`filesystem`）。
 - 迁移：使用 Git `--separate-git-dir` 的仓库可直接转换——`libra init --from-git-repository <worktree>`（或 `<worktree>/.git` 指针文件路径）已支持 `gitdir:` 指针解析。
 - 测试证据：`cargo test --test command_test init_separate_libra_dir_test`、`cargo test --test command_test init_from_git_test::test_init_from_git_gitdir_file_matrix`。
-- 重启条件：产品决定支持分离布局或另一种引用后端时一并重启。
 
-### `clone --separate-git-dir` 指针布局：命令放行清单（CL-28，2026-11-20）
+### `clone --separate-git-dir` 指针布局：命令放行清单（CL-28 历史记录；Wave AF `CFP-07` 已全面解除写限制）
 
-当 `<worktree>/.libra` 是指向 `<G>` 的 `gitdir:` 指针文件时，`src/cli.rs::command_preflight` 在分发前拒绝未适配的命令（`LBR-UNSUPPORTED-001`，且不改索引、`HEAD` 或 ref）。放行名单与逐变体判定如下（与 `tests` 的 `cli::tests::pointer_layout_allowlist_matches_commands` 一一对应；新增变体而未进本表时该单元测试失败）：
+> **Wave AF `CFP-07`（2026-12-07）更新**：`src/cli.rs` 中的 `pointer_layout_permits` 护栏已整体移除。现支持 `init --separate-git-dir`、`clone --separate-git-dir`、`clone --reference` gitfile 解析、`core.worktree` 持久化与 `LocalClient::from_path` gitdir 指针解析，**全部公开读写命令均在 `gitdir:` 指针布局下放行**（下表仅保留为 2026-11-20 `CL-28` 历史快照）。
 
 | 子命令 | 指针布局下的判定 |
 |---|---|

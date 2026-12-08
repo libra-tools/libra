@@ -57,12 +57,12 @@ Command Groups:
   Repository Setup        init, clone, config, completions
   Working Tree            status, add, rm, mv, restore, clean, stash, dirty, layer, sparse-view, hydrate",
     media_group_entry!(),
-    ", lfs, ls-files, check-ignore, check-attr, check-mailmap, worktree
+    ", lfs, ls-files, check-ignore, check-attr, check-mailmap, worktree, submodule
   History Inspection      log, shortlog, show, show-ref, format-patch, ls-remote, ls-tree, diff, grep, blame, describe, notes, archive, revision
   Commit And Branching    commit, branch, switch, checkout, tag, merge, mergetool, rebase, reset, cherry-pick, revert, am, rerere, metadata
   Remote And Cloud        remote, fetch, pull, push, open, cloud, cache, credential, bundle, auth, login, logout, whoami, mega2
   AI And Automation       automation, memory, sandbox, agent, review, investigate, service
-  Maintenance And Plumbing fsck, gc, maintenance, repack, logfile, upgrade, cat-file, hash-object, write-tree, mktree, read-tree, update-index, update-ref, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
+  Maintenance And Plumbing fsck, gc, maintenance, repack, pack-refs, logfile, upgrade, cat-file, hash-object, write-tree, mktree, read-tree, update-index, update-ref, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
   Desktop                 ui
 
 Help Topics:
@@ -347,13 +347,7 @@ async fn validate_repository_format_for_storage(
                 }
             }
             "extensions.refstorage" => match value.as_str() {
-                "files" => {}
-                "reftable" => {
-                    return Err(CliError::fatal(
-                        "extensions.refstorage 'reftable' is not supported".to_string(),
-                    )
-                    .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
-                }
+                "files" | "reftable" => {}
                 other => {
                     return Err(CliError::fatal(format!(
                         "invalid value for 'extensions.refstorage': {other}"
@@ -1034,6 +1028,11 @@ enum Commands {
         after_help = command::worktree::WORKTREE_EXAMPLES
     )]
     Worktree(command::worktree::WorktreeArgs),
+    #[command(
+        about = "Initialize, update or inspect submodules",
+        after_help = command::submodule::SUBMODULE_EXAMPLES
+    )]
+    Submodule(command::submodule::SubmoduleArgs),
 
     #[command(about = "Show commit logs", alias = "hist", alias = "history")]
     Log(command::log::LogArgs),
@@ -1376,6 +1375,11 @@ enum Commands {
         after_help = command::repack::REPACK_EXAMPLES
     )]
     Repack(command::repack::RepackArgs),
+    #[command(
+        about = "Pack heads and tags for efficient repository access",
+        after_help = command::pack_refs::PACK_REFS_EXAMPLES
+    )]
+    PackRefs(command::pack_refs::PackRefsArgs),
     #[command(about = "Revert some existing commits")]
     Revert(command::revert::RevertArgs),
     #[command(
@@ -2149,7 +2153,7 @@ fn rewrite_rev_list_count_args(
 
     let mut idx = rev_list_index + 1;
     while idx < args.len() {
-        if args[idx] == "--" {
+        if args[idx] == "--" || args[idx] == "--end-of-options" {
             out.extend(args[idx..].iter().cloned());
             break;
         }
@@ -3652,68 +3656,6 @@ fn repair_invocation_refused_without_confirmation(
     !(*confirm || (*migrate_layout || *index_paths) && *dry_run)
 }
 
-/// Locate a `gitdir:` pointer layout rooted at (or above) the current
-/// directory: `libra clone --separate-git-dir` leaves `<worktree>/.libra` as a
-/// pointer file instead of a storage directory.
-fn pointer_layout_storage() -> Option<std::path::PathBuf> {
-    let mut dir = std::env::current_dir().ok()?;
-    let ceiling = crate::utils::util::DiscoveryCeiling::for_start(&dir);
-    loop {
-        if let Some(target) = crate::utils::util::resolve_dot_libra_pointer(&dir) {
-            return Some(target);
-        }
-        // A real `.libra` directory ends the climb: this is the normal layout.
-        if dir.join(crate::utils::util::ROOT_DIR).exists() {
-            return None;
-        }
-        if !dir.pop() || ceiling.is_reached(&dir) {
-            return None;
-        }
-    }
-}
-
-/// Whether `command` may run when the repository metadata lives behind a
-/// `gitdir:` pointer file. Only commands whose storage adaptation exists
-/// today are allowed; everything else would write into the wrong directory, so
-/// it is refused until its own pointer-layout card lands.
-fn pointer_layout_permits(command: &Commands) -> bool {
-    match command {
-        Commands::Clone(_)
-        | Commands::Status(_)
-        | Commands::Log(_)
-        | Commands::CatFile(_)
-        | Commands::Upgrade(_)
-        | Commands::Ui(_)
-        | Commands::Login(_)
-        | Commands::Whoami(_)
-        | Commands::Logout(_)
-        | Commands::Completions(_) => true,
-        Commands::Alternates(args) => {
-            matches!(args.command, command::alternates::AlternatesCommand::List)
-        }
-        // Only the bare listing form; every ref-writing form is refused.
-        Commands::Branch(args) => {
-            args.subcommand.is_none()
-                && args.new_branch.is_none()
-                && args.commit_hash.is_none()
-                && !args.force
-                && !args.create_reflog
-                && args.delete.is_none()
-                && args.delete_safe.is_none()
-                && args.delete_merged.is_empty()
-                && args.set_upstream_to.is_none()
-                && !args.no_track
-                && args.unset_upstream.is_none()
-                && args.edit_description.is_none()
-                && args.rename.is_empty()
-                && args.rename_force.is_empty()
-                && args.copy.is_empty()
-                && args.copy_force.is_empty()
-        }
-        _ => false,
-    }
-}
-
 /// The checkout-family commands materialise the whole tree, so a sparse
 /// checkout (`core.sparseCheckout=true`) is not implemented for them yet: they
 /// fail closed instead of silently writing files outside the sparse view.
@@ -3763,19 +3705,6 @@ async fn enforce_sparse_checkout_guard(command: &Commands) -> CliResult<()> {
 }
 
 fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<CommandPreflight> {
-    if pointer_layout_storage().is_some() && !pointer_layout_permits(command) {
-        return Err(CliError::command_usage(
-            "this command is not available when the repository metadata lives in a \
-             `--separate-git-dir` directory (`.libra` is a `gitdir:` pointer file)",
-        )
-        .with_stable_code(crate::utils::error::StableErrorCode::Unsupported)
-        .with_hint(
-            "only `status`, `log`, `cat-file`, the no-argument `branch` listing, `alternates list`, \
-             `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and `completions` are available \
-             in this layout today",
-        ));
-    }
-
     match command {
         // Hook frames are untrusted input. All installed `libra hooks` and
         // legacy hidden `libra agent hooks` entries resolve storage lazily,
@@ -4222,6 +4151,20 @@ fn command_scope(command: &Commands) -> CommandScope {
             }
             _ => Repository,
         },
+        Commands::Submodule(args) => match &args.command {
+            None
+            | Some(
+                command::submodule::SubmoduleSubcommand::Status(_)
+                | command::submodule::SubmoduleSubcommand::Summary(_),
+            ) => ReadOnly,
+            Some(
+                command::submodule::SubmoduleSubcommand::Init(_)
+                | command::submodule::SubmoduleSubcommand::Sync(_)
+                | command::submodule::SubmoduleSubcommand::SetUrl(_)
+                | command::submodule::SubmoduleSubcommand::SetBranch(_),
+            ) => Repository,
+            _ => Composite,
+        },
 
         // ── Repository: refs, config, object store, registries ────────────
         Commands::Init(_)
@@ -4236,6 +4179,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Remote(_)
         | Commands::Push(_)
         | Commands::Repack(_)
+        | Commands::PackRefs(_)
         | Commands::Maintenance(_)
         | Commands::Gc(_)
         | Commands::Fsck(_)
@@ -4481,6 +4425,10 @@ async fn operation_class_for_command(
         Commands::Agent(_) | Commands::Review(_) | Commands::Investigate(_) => {
             MutationClass::LibraStateMutation
         }
+        Commands::Submodule(command::submodule::SubmoduleArgs {
+            command: Some(command::submodule::SubmoduleSubcommand::Foreach(_)),
+            ..
+        }) => MutationClass::ExternalOrUnknown,
         _ => match command_scope(command) {
             CommandScope::ReadOnly => MutationClass::ReadOnly,
             CommandScope::Worktree => MutationClass::WorkspaceMutation,
@@ -4499,6 +4447,7 @@ fn command_has_existing_operation_boundary(command: &Commands) -> bool {
         Commands::Op(_)
             | Commands::Config(_)
             | Commands::Repack(_)
+            | Commands::PackRefs(_)
             | Commands::Maintenance(_)
             | Commands::Gc(_)
             | Commands::File(_)
@@ -4671,11 +4620,19 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
             #[cfg(unix)]
             command::worktree::WorktreeSubcommand::Umount { .. } => true,
         },
+        Commands::Submodule(args) => !matches!(
+            &args.command,
+            None | Some(
+                command::submodule::SubmoduleSubcommand::Status(_)
+                    | command::submodule::SubmoduleSubcommand::Summary(_)
+            )
+        ),
         Commands::Config(args) => !config_command_is_read_only(args),
         Commands::HashObject(args) => args.write,
         Commands::IndexPack(_)
         | Commands::Gc(_)
         | Commands::Repack(_)
+        | Commands::PackRefs(_)
         | Commands::Maintenance(_)
         | Commands::File(_) => true,
         Commands::Cloud(args) => {
@@ -4852,6 +4809,40 @@ async fn operation_metadata_for_command(
             }
         }
         Commands::Stash(Stash::Pop { .. }) => "stash pop mutation".to_string(),
+        Commands::Submodule(args) => match &args.command {
+            Some(command::submodule::SubmoduleSubcommand::Add(_)) => {
+                "submodule add mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Init(_)) => {
+                "submodule init mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Update(_)) => {
+                "submodule update mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Deinit(_)) => {
+                "submodule deinit mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Foreach(_)) => {
+                "submodule foreach".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Sync(_)) => {
+                "submodule sync mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::SetUrl(_)) => {
+                "submodule set-url mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::SetBranch(_)) => {
+                "submodule set-branch mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Absorbgitdirs(_)) => {
+                "submodule absorbgitdirs mutation".to_string()
+            }
+            None
+            | Some(
+                command::submodule::SubmoduleSubcommand::Status(_)
+                | command::submodule::SubmoduleSubcommand::Summary(_),
+            ) => "submodule mutation".to_string(),
+        },
         _ => format!("{command_name} mutation"),
     };
     // A successful import must verify this exact digest again before writing.
@@ -4956,6 +4947,7 @@ fn command_holds_shared_maintenance_lock(command: &Commands) -> bool {
         command,
         Commands::Maintenance(_)
             | Commands::Repack(_)
+            | Commands::PackRefs(_)
             | Commands::Gc(_)
             | Commands::Cache(_)
             | Commands::File(_)
@@ -5468,27 +5460,16 @@ pub struct DeclinedTopLevelCommand {
 }
 
 /// Centralized exact-match table for intentionally declined top-level commands
-/// (ADR-SC-01, ADR-SM-01).
-pub const DECLINED_TOP_LEVEL_COMMANDS: &[DeclinedTopLevelCommand] = &[
-    DeclinedTopLevelCommand {
-        command: "sparse-checkout",
-        message: "sparse-checkout is intentionally unsupported in Libra (D10): Libra does not materialize sparse working trees or evaluate core.sparseCheckout patterns",
-        hints: &[
-            "to filter display output only (saves view config, does not materialize the working tree), run: libra sparse-view set 'src/**' 'docs/**' (see docs/commands/sparse-checkout.md)",
-            "to mark an already-tracked index entry with skip-worktree and stage explicit updates (index-only; untracked paths fail), run: libra update-index --skip-worktree <tracked-path> and libra add --sparse <tracked-path>",
-        ],
-        docs_anchor: "D10",
-    },
-    DeclinedTopLevelCommand {
-        command: "submodule",
-        message: "submodule is intentionally unsupported in Libra (D1): Libra does not execute any submodule operation or manage .gitmodules",
-        hints: &[
-            "for an independent clone into a non-existent directory (does not run parent submodule init/update or pin the parent gitlink), run: libra clone <submodule-url> <independent-dir> (see docs/commands/submodule.md)",
-            "for composed dependencies, use a package manager or vendoring (existing 160000 gitlink entries are preserved and are not checked out)",
-        ],
-        docs_anchor: "D1",
-    },
-];
+/// (ADR-SC-01).
+pub const DECLINED_TOP_LEVEL_COMMANDS: &[DeclinedTopLevelCommand] = &[DeclinedTopLevelCommand {
+    command: "sparse-checkout",
+    message: "sparse-checkout is intentionally unsupported in Libra (D10): Libra does not materialize sparse working trees or evaluate core.sparseCheckout patterns",
+    hints: &[
+        "to filter display output only (saves view config, does not materialize the working tree), run: libra sparse-view set 'src/**' 'docs/**' (see docs/commands/sparse-checkout.md)",
+        "to mark an already-tracked index entry with skip-worktree and stage explicit updates (index-only; untracked paths fail), run: libra update-index --skip-worktree <tracked-path> and libra add --sparse <tracked-path>",
+    ],
+    docs_anchor: "D10",
+}];
 
 fn lookup_declined_top_level_command(name: &str) -> Option<&'static DeclinedTopLevelCommand> {
     DECLINED_TOP_LEVEL_COMMANDS
@@ -7678,6 +7659,9 @@ async fn parse_async_scoped_inner(
                 Commands::Repack(cmd_args) => {
                     command::repack::execute_safe(cmd_args, &output).await?
                 }
+                Commands::PackRefs(cmd_args) => {
+                    command::pack_refs::execute_safe(cmd_args, &output).await?
+                }
                 Commands::Diff(cmd_args) => command::diff::execute_safe(cmd_args, &output).await?,
                 Commands::Grep(cmd_args) => {
                     command::grep::execute_safe_with_resolution(
@@ -7712,6 +7696,9 @@ async fn parse_async_scoped_inner(
                 Commands::Op(cmd_args) => command::op::execute_safe(cmd_args, &output).await?,
                 Commands::Worktree(cmd_args) => {
                     command::worktree::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Submodule(cmd_args) => {
+                    command::submodule::execute_safe(cmd_args, &output).await?
                 }
                 Commands::Cloud(cmd_args) => {
                     command::cloud::execute_safe(cmd_args, &output).await?
@@ -8725,6 +8712,74 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn operation_boundary_for_submodule_subcommands() {
+        use crate::internal::operation::MutationClass;
+
+        let cases: &[(&[&str], MutationClass)] = &[
+            (&["libra", "submodule"], MutationClass::ReadOnly),
+            (&["libra", "submodule", "status"], MutationClass::ReadOnly),
+            (&["libra", "submodule", "summary"], MutationClass::ReadOnly),
+            (
+                &[
+                    "libra",
+                    "submodule",
+                    "add",
+                    "https://example.com/sub.git",
+                    "sub",
+                ],
+                MutationClass::RepoMutation,
+            ),
+            (&["libra", "submodule", "init"], MutationClass::RepoMutation),
+            (
+                &["libra", "submodule", "update", "--init"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "submodule", "deinit", "sub"],
+                MutationClass::RepoMutation,
+            ),
+            (&["libra", "submodule", "sync"], MutationClass::RepoMutation),
+            (
+                &[
+                    "libra",
+                    "submodule",
+                    "set-url",
+                    "sub",
+                    "https://example.com/new.git",
+                ],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "submodule", "set-branch", "-b", "main", "sub"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "submodule", "absorbgitdirs"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "submodule", "foreach", "echo ok"],
+                MutationClass::ExternalOrUnknown,
+            ),
+        ];
+
+        for (argv, expected) in cases {
+            let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| {
+                panic!("parse {argv:?}: {e}");
+            });
+            assert_eq!(
+                operation_class_for_command(&cli.command).await,
+                *expected,
+                "operation class for {argv:?}"
+            );
+            assert!(
+                !command_has_existing_operation_boundary(&cli.command),
+                "{argv:?} must use the central operation boundary"
+            );
+        }
+    }
+
     /// WT-08 (ADR-WT-06): an omitted `stash` subcommand is rewritten to
     /// `stash push`; known subcommands and other commands are untouched.
     #[test]
@@ -9614,158 +9669,6 @@ mod tests {
         );
     }
 
-    /// Collect one parseable sample per top-level subcommand. Required
-    /// arguments are synthesized from clap metadata so the table keeps covering
-    /// every `Commands` variant as the CLI grows (CL-28 AC5/AC6).
-    fn pointer_layout_samples() -> Vec<(String, Vec<String>, Option<String>)> {
-        fn required_argv(cmd: &clap::Command, argv: &mut Vec<String>) {
-            for arg in cmd.get_arguments() {
-                if !arg.is_required_set() {
-                    continue;
-                }
-                if let Some(long) = arg.get_long() {
-                    argv.push(format!("--{long}"));
-                    if arg.get_action().takes_values() {
-                        argv.push("x".to_string());
-                    }
-                } else if let Some(short) = arg.get_short() {
-                    argv.push(format!("-{short}"));
-                    if arg.get_action().takes_values() {
-                        argv.push("x".to_string());
-                    }
-                } else {
-                    argv.push("x".to_string());
-                }
-            }
-        }
-
-        let root = <Cli as clap::CommandFactory>::command();
-        let mut samples = Vec::new();
-        for sub in root
-            .get_subcommands()
-            .filter(|cmd| cmd.get_name() != "help")
-        {
-            let name = sub.get_name().to_string();
-            let mut argv = vec![name.clone()];
-            // Commands with subcommands get their first verb (except `branch`,
-            // whose bare listing is the allowlisted form).
-            let mut chosen_sub = None;
-            if name != "branch"
-                && let Some(child) = sub.get_subcommands().next()
-            {
-                argv.push(child.get_name().to_string());
-                required_argv(child, &mut argv);
-                if let Some(grand) = child.get_subcommands().next() {
-                    argv.push(grand.get_name().to_string());
-                    required_argv(grand, &mut argv);
-                }
-                chosen_sub = Some(child.get_name().to_string());
-            } else {
-                required_argv(sub, &mut argv);
-            }
-            // Commands whose required shape is an argument group or a fixed
-            // value namespace rather than a plain required argument.
-            match name.as_str() {
-                "metadata" => {
-                    argv.clear();
-                    argv.extend([
-                        "metadata".to_string(),
-                        "get".to_string(),
-                        "--repo".to_string(),
-                        "x".to_string(),
-                    ]);
-                }
-                "completions" => {
-                    argv.clear();
-                    argv.extend(["completions".to_string(), "bash".to_string()]);
-                }
-                _ => {}
-            }
-            samples.push((name, argv, chosen_sub));
-        }
-        samples
-    }
-
-    #[test]
-    fn pointer_layout_allowlist_matches_commands() {
-        use std::collections::BTreeSet;
-
-        let samples = pointer_layout_samples();
-
-        // AC6: the sample table covers every top-level `Commands` variant.
-        let all: BTreeSet<String> = <Cli as clap::CommandFactory>::command()
-            .get_subcommands()
-            .filter(|cmd| cmd.get_name() != "help")
-            .map(|cmd| cmd.get_name().to_string())
-            .collect();
-        let covered: BTreeSet<String> = samples.iter().map(|(name, _, _)| name.clone()).collect();
-        assert_eq!(all, covered);
-
-        let mut unparseable: Vec<String> = Vec::new();
-        // AC5: every sample's verdict matches the allowlist. Samples whose
-        // required positionals clap does not expose through `is_required_set`
-        // get dummy positionals appended until they parse.
-        for (name, argv, chosen_sub) in &samples {
-            let mut argv = argv.clone();
-            let mut parsed = Cli::try_parse_from(
-                std::iter::once("libra").chain(argv.iter().map(String::as_str)),
-            );
-            while parsed.is_err() && argv.len() < 8 {
-                argv.push("x".to_string());
-                parsed = Cli::try_parse_from(
-                    std::iter::once("libra").chain(argv.iter().map(String::as_str)),
-                );
-            }
-            let parsed = match parsed {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    unparseable.push(format!("{name}: {error}"));
-                    continue;
-                }
-            };
-            let expected = match name.as_str() {
-                "clone" | "status" | "log" | "cat-file" | "upgrade" | "ui" | "login" | "whoami"
-                | "logout" | "completions" | "branch" => true,
-                "alternates" => chosen_sub.as_deref() == Some("list"),
-                _ => false,
-            };
-            assert_eq!(
-                pointer_layout_permits(&parsed.command),
-                expected,
-                "sample `{}` verdict",
-                argv.join(" ")
-            );
-        }
-
-        assert!(
-            unparseable.is_empty(),
-            "unparseable pointer-layout samples:\n{}",
-            unparseable.join("\n")
-        );
-
-        // AC5 (explicit forms): `branch` only as the bare listing, `alternates`
-        // only as `list`.
-        for (argv, expected) in [
-            (vec!["branch"], true),
-            (vec!["branch", "newbranch"], false),
-            (vec!["branch", "-D", "x"], false),
-            (vec!["branch", "-m", "a", "b"], false),
-            (vec!["alternates", "list"], true),
-            (vec!["alternates", "add", "p"], false),
-            (vec!["alternates", "remove", "p"], false),
-            (vec!["alternates", "prune"], false),
-        ] {
-            let parsed = Cli::try_parse_from(std::iter::once("libra").chain(argv.iter().copied()))
-                .unwrap_or_else(|error| panic!("`{}` must parse: {error}", argv.join(" ")));
-            assert_eq!(
-                pointer_layout_permits(&parsed.command),
-                expected,
-                "`{}` verdict",
-                argv.join(" ")
-            );
-        }
-    }
-
     #[test]
     fn clone_progress_rewrite_keeps_url_positional() {
         let rewritten = rewrite_clone_progress_args(vec![
@@ -10408,15 +10311,18 @@ mod tests {
 
     #[test]
     fn declined_interactive_table_covers_every_docs_anchor() {
+        assert!(!DECLINED_INTERACTIVE_FLAGS.is_empty());
         assert!(
             DECLINED_INTERACTIVE_FLAGS
                 .iter()
                 .all(|entry| entry.docs_anchor == "D15" || entry.docs_anchor == "D16")
         );
+        // D16 (`rebase -r`) has graduated into a real implementation; remaining
+        // entries are D15 interactive-mode refusals.
         assert!(
             DECLINED_INTERACTIVE_FLAGS
                 .iter()
-                .any(|entry| entry.docs_anchor == "D16")
+                .any(|entry| entry.docs_anchor == "D15")
         );
     }
 
@@ -10874,6 +10780,14 @@ mod tests {
             ("index-pack", vec!["libra", "index-pack", "a.pack"], true),
             ("gc", vec!["libra", "gc"], true),
             ("repack", vec!["libra", "repack"], true),
+            ("pack-refs", vec!["libra", "pack-refs"], true),
+            ("submodule", vec!["libra", "submodule", "status"], false),
+            ("submodule", vec!["libra", "submodule", "summary"], false),
+            (
+                "submodule",
+                vec!["libra", "submodule", "update", "--init"],
+                true,
+            ),
             ("maintenance", vec!["libra", "maintenance", "run"], true),
             (
                 "file",

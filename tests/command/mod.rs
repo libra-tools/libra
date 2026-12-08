@@ -1168,6 +1168,7 @@ mod notes_test;
 mod op_test;
 mod open_test;
 mod output_flags_test;
+mod pack_refs_test;
 mod plumbing_exit_contract_test;
 mod pull_json_test;
 mod pull_test;
@@ -1212,6 +1213,7 @@ mod status_json_test;
 mod status_test;
 #[path = "status_wave0_test.rs"]
 mod status_wave0;
+mod submodule_test;
 mod switch_error_test;
 mod switch_json_test;
 mod switch_test;

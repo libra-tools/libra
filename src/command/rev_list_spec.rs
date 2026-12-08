@@ -20,8 +20,9 @@ use serde::Serialize;
 use super::rev_list_objects::{
     HASH_SET_ENTRY_BYTES, MAX_OBJECT_WALK_DEPTH, MAX_TAG_PEEL_DEPTH, ObjectWalkBudget,
     ObjectWalkSource, PendingObject, PendingObjectKind, UninterestingObject, commit_memory_bytes,
-    is_missing_object_error, object_load_cli_error, pending_object_memory_bytes,
-    string_set_entry_bytes, tree_items_memory_bytes, uninteresting_object_memory_bytes,
+    expected_type_mismatch_error, is_missing_object_error, object_load_cli_error,
+    pending_object_memory_bytes, string_set_entry_bytes, tree_items_memory_bytes,
+    uninteresting_object_memory_bytes,
 };
 use crate::{
     command::rev_list_input::RevListInputItem,
@@ -535,6 +536,7 @@ pub(super) fn peel_object_endpoint_with_budget<S: ObjectWalkSource>(
     budget: &mut ObjectWalkBudget,
 ) -> CliResult<ResolvedEndpoint> {
     let mut current = initial_oid;
+    let mut expected_from_tag: Option<ObjectType> = None;
     let mut tags = Vec::new();
     let mut tags_frame_bytes = 0usize;
     let mut visited_tags = HashSet::new();
@@ -544,6 +546,12 @@ pub(super) fn peel_object_endpoint_with_budget<S: ObjectWalkSource>(
         let obj_type = source
             .probe_object_type_local(&current, tag_limit)
             .map_err(|error| object_load_cli_error("object", &current, Some(spec), error))?;
+        if let Some(expected) = expected_from_tag
+            && obj_type != expected
+        {
+            budget.release_frame(tags_frame_bytes);
+            return Err(expected_type_mismatch_error(&current, expected, obj_type));
+        }
         match obj_type {
             ObjectType::Tag => {
                 if !visited_tags.insert(current) {
@@ -567,6 +575,7 @@ pub(super) fn peel_object_endpoint_with_budget<S: ObjectWalkSource>(
                     return Err(err);
                 }
                 let next = loaded_tag.tag.object_hash;
+                expected_from_tag = Some(loaded_tag.tag.object_type);
                 let tag_bytes = std::mem::size_of::<(ObjectHash, String)>()
                     .saturating_add(loaded_tag.tag.tag_name.len());
                 if let Err(err) = budget.charge_frame(tag_bytes, REV_LIST_COMMIT_CONTEXT) {

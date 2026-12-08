@@ -13,6 +13,8 @@ pub mod config_ownership;
 pub mod db;
 pub mod deps;
 pub mod dirty;
+pub mod filter_process;
+pub mod gitmodules;
 pub mod head;
 #[doc(hidden)]
 pub mod index_pack;

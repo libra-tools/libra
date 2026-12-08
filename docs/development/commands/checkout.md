@@ -154,3 +154,7 @@ same-name unborn orphan without -f clears the index.
 - `RBT-04`（`#556`）：支持非 `refs/heads/*` 符号 `HEAD` 与检出（`TC-0347`）。
 - `RBT-08`（`#685`）：`-b`/`-B`/`--orphan` 即使上一个分支已删除仍展开 `@{-1}`。
 - `CSR2-13`（`#724`）：支持自定义 `remote.<name>.fetch` DWIM refspec 与 `checkout <branch> --` 显式分隔（新增隐藏标记 `has_double_dash`）。
+## Wave AF（2026-12-07，`CSR2-03` / `CSR2-06` / `CSR2-07` / `CSR2-08`）
+
+- 修复未出生 `checkout --detach` D/F 冲突（`TC-0322`）与 `checkout --orphan` 分支列表（`TC-1787`）。
+- 接入 `crates/libra-core/src/internal/filter_process.rs` 长驻 `filter-process` 协议，并落地并行 checkout worker 与 `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 事件追踪。

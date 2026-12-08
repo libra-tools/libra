@@ -126,3 +126,6 @@ flowchart TD
 - RL-16（`--ancestry-path[=<commit>]`，ADR-RL-11）：`rev_list_spec.rs` 新增有界 `resolve_ancestry_path_anchor`（经 `resolve_object_spec_bounded_with_limits_typed` + `peel_object_endpoint_with_budget` + `ObjectWalkBudget`）与 `filter_commits_by_ancestry_path`（仅用 `ShallowSet::parents_for_walk` 对遍历结果做双向前向传播：锚点后代、锚点本身与锚点遍历内祖先，取并集）；裸 `--ancestry-path` 使用内部哨兵 `"\0"` 区分 `--ancestry-path=` 空串；被剪除提交计入 `selection.excluded` 并在存在 pathspec 时自动复用 RL-15 `filter_commits_full_history`。
 - RL-17（`--use-bitmap-index`，ADR-RL-11）：`RevListArgs::use_bitmap_index` 作为无操作接受（不入日期优先 walker `disallowed`），并加入 `validate_nul_terminated_combinations` 在 `-z` 下以 U 型 `-z option used with unsupported option` 拒绝。
 - RL-20（`--unpacked` 显式不支持，ADR-RL-11）：`RevListArgs::unpacked` 在 `execute_safe` 入口经 `classify_unsupported_options` 以 X 型 `option '--unpacked' is not supported by libra rev-list`（`LBR-UNSUPPORTED-001`）拒绝，并在命令页新增「Unsupported Git Options」/「不支持的 Git 选项」汇总节。
+## Wave AF（2026-12-07，`PLM-03` / `#538` 收口）
+
+- 关闭 `DEFER-RL-01..06/08` 与 `RL-18`：交付 `--missing=print-info`、`--unpacked`、`--filter=sparse:oid=<blob>`、`--filter-print-omitted`、`t6102` 类型诊断、`--disk-usage[=human]`、`--use-bitmap-index`、`--stdin`、`--topo-order`、`--graph`、`--pretty`/`--format`/`--oneline`、`--no-commit-header`、`--end-of-options`、默认 TREESAME pathspec 简化及双后端 `--exclude-hidden`/`refs/hidden/*`/`refs/namespaces/*`。

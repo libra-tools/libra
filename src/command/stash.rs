@@ -1078,62 +1078,8 @@ async fn run_pop(stash: Option<String>, restore_index: bool) -> Result<StashOutp
     })
 }
 
-/// Stash the tracked working-tree changes for `pull --autostash`. Returns
-/// the created entry's `(commit id, raw reflog line)`, or `None` when there
-/// was nothing to stash (clean tree). Untracked/ignored files are left in
-/// place, matching Git's autostash. The caller must pop via
-/// [`autostash_pop_by_entry`] with BOTH values — the raw line captured at
-/// push time names exactly this entry even if another worktree later pushes
-/// the same commit id onto the shared stack.
-pub(crate) async fn autostash_push() -> Result<Option<(String, String)>, String> {
-    let options = StashPushOptions {
-        message: Some("autostash before pull".to_string()),
-        include_untracked: false,
-        include_ignored: false,
-        keep_index: false,
-        pathspec: Vec::new(),
-    };
-    match run_push(options).await.map_err(|e| e.to_string())? {
-        StashOutput::Noop { .. } => Ok(None),
-        StashOutput::Push {
-            stash_id, raw_line, ..
-        } => Ok(Some((stash_id, raw_line))),
-        other => Err(format!(
-            "internal error: expected stash push output, got {other:?}"
-        )),
-    }
-}
-
-/// Re-apply and drop EXACTLY the autostash created by [`autostash_push`]
-/// (W2 §C.4.3): the push-time RAW REFLOG LINE names the entry (immune to a
-/// duplicate commit id pushed by another worktree), the apply is pinned BY
-/// HASH, and the delete goes through the raw-line CAS `do_drop`.
-pub(crate) async fn autostash_pop_by_entry(
-    expected_id: &str,
-    expected_line: &str,
-) -> Result<(), String> {
-    let entries = stack_entries().map_err(|e| e.to_string())?;
-    if !entries.iter().any(|entry| entry.raw_line == expected_line) {
-        return Err(format!(
-            "the autostash entry {expected_id} is no longer on the stash stack (a concurrent \
-             pop/drop consumed it) — your stashed changes may have been applied elsewhere; \
-             inspect `libra stash list`"
-        ));
-    }
-    let hash =
-        crate::internal::object_format::parse_repo_oid(expected_id).map_err(|e| e.to_string())?;
-    apply_stash_commit(&hash).await.map_err(|e| e.to_string())?;
-    match do_drop(None, Some(expected_line)) {
-        Ok(_) => Ok(()),
-        Err(StashError::StackChanged) => Err(format!(
-            "the autostash was re-applied, but the stash stack changed concurrently so entry \
-             {expected_id} was kept — `libra stash drop` it explicitly if desired"
-        )),
-        Err(other) => Err(other.to_string()),
-    }
-}
-
 /// One consistent read of the shared stack's entries (empty when absent).
+#[cfg(test)]
 fn stack_entries() -> Result<Vec<StashLogEntry>, StashError> {
     // §C.10: repair a tip left stale by a crash before reporting the stack, so
     // a reader and a later mutation cannot disagree about what the top entry
@@ -1867,16 +1813,6 @@ async fn do_apply(stash: Option<String>, restore_index: bool) -> Result<StashOut
         branch,
         index_restored: restore_index,
     })
-}
-
-/// Apply a stash COMMIT by OID — the three-way apply shared by
-/// `stash apply/pop` and the merge autostash finalizer (which holds a stash
-/// commit reachable only from its sidecar, never from refs/stash). All-or-
-/// nothing: any conflict or collision fails BEFORE files are rewritten.
-/// Default apply re-stages only paths the stash index added; `--index` and
-/// held autostash three-way-merge the stash index onto the current index.
-pub(crate) async fn apply_stash_commit(hash: &ObjectHash) -> Result<(), StashError> {
-    apply_stash_commit_inner(hash, false).await
 }
 
 /// Apply a held autostash and restore its staged index layer as well as its

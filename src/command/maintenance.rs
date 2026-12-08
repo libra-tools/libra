@@ -1889,14 +1889,136 @@ async fn run_loose_objects(
 // Pack-refs task
 // ---------------------------------------------------------------------------
 
+/// Options controlling `pack-refs` execution (`CSR2-03` / `#676`).
+#[derive(Debug, Clone)]
+pub(crate) struct PackRefsOptions {
+    pub all: bool,
+    pub prune: bool,
+    pub auto: bool,
+    pub dry_run: bool,
+    pub includes: Vec<String>,
+    pub excludes: Vec<String>,
+}
+
+impl Default for PackRefsOptions {
+    fn default() -> Self {
+        Self {
+            all: true,
+            prune: true,
+            auto: false,
+            dry_run: false,
+            includes: Vec::new(),
+            excludes: Vec::new(),
+        }
+    }
+}
+
 pub(crate) async fn run_pack_refs(
     repo_path: &Path,
     dry_run: bool,
+    quiet: bool,
+    output: &OutputConfig,
+) -> CliResult<TaskResult> {
+    let options = PackRefsOptions {
+        all: true,
+        prune: true,
+        auto: false,
+        dry_run,
+        includes: Vec::new(),
+        excludes: Vec::new(),
+    };
+    run_pack_refs_with_options(repo_path, &options, quiet, output).await
+}
+
+pub(crate) async fn run_pack_refs_with_options(
+    repo_path: &Path,
+    options: &PackRefsOptions,
+    quiet: bool,
+    output: &OutputConfig,
+) -> CliResult<TaskResult> {
+    run_pack_refs_with_options_hook(repo_path, options, quiet, output, || {}).await
+}
+
+async fn run_pack_refs_with_options_hook<F>(
+    repo_path: &Path,
+    options: &PackRefsOptions,
     _quiet: bool,
     _output: &OutputConfig,
-) -> CliResult<TaskResult> {
-    let refs_dir = repo_path.join("refs").join("heads");
-    if !refs_dir.exists() {
+    before_prune: F,
+) -> CliResult<TaskResult>
+where
+    F: FnOnce(),
+{
+    use std::collections::BTreeMap;
+
+    // 1. Collect loose ref files under `.libra/refs/` (without following symlinks).
+    let refs_root = repo_path.join("refs");
+    let mut loose_refs: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
+    if fs::symlink_metadata(&refs_root).is_ok_and(|meta| meta.is_dir()) {
+        collect_loose_refs_nofollow(&refs_root, &refs_root, &mut loose_refs)
+            .map_err(|e| CliError::fatal(format!("failed to collect loose refs: {e}")))?;
+    }
+
+    // 2. Collect DB-backed refs when operating on the active repository,
+    //    explicitly supporting both SQLite and pure-Redb backends.
+    let mut db_refs: BTreeMap<String, String> = BTreeMap::new();
+    let active_repo_matches = try_get_storage_path(None)
+        .ok()
+        .is_some_and(|active| active == repo_path);
+    if active_repo_matches {
+        let records = list_repo_refs_dual_backend().await?;
+        for rec in records {
+            let crate::storage::RefTarget::Direct(raw_oid) = rec.target else {
+                continue;
+            };
+            let Ok(oid) = crate::internal::object_format::parse_repo_oid(&raw_oid) else {
+                continue;
+            };
+            let full_name = match rec.key {
+                crate::storage::RefKey::LocalBranch { name } => {
+                    if name.starts_with("refs/") {
+                        name
+                    } else {
+                        format!("refs/heads/{name}")
+                    }
+                }
+                crate::storage::RefKey::RemoteBranch { remote, name } => {
+                    if name.starts_with("refs/") {
+                        name
+                    } else {
+                        format!("refs/remotes/{remote}/{name}")
+                    }
+                }
+                crate::storage::RefKey::Tag { name } => {
+                    if name.starts_with("refs/") {
+                        name
+                    } else {
+                        format!("refs/tags/{name}")
+                    }
+                }
+                crate::storage::RefKey::LocalHead { .. }
+                | crate::storage::RefKey::RemoteHead { .. } => continue,
+            };
+            db_refs.insert(full_name, oid.to_string());
+        }
+    }
+
+    // 3. Apply `--all`, `--include`, and `--exclude` selection rules.
+    let mut selected_loose: Vec<(String, String, PathBuf)> = Vec::new();
+    for (name, (oid, abs_path)) in loose_refs {
+        if matches_pack_refs_filter(&name, options) {
+            selected_loose.push((name, oid, abs_path));
+        }
+    }
+    let mut selected_db: Vec<(String, String)> = Vec::new();
+    for (name, oid) in db_refs {
+        if matches_pack_refs_filter(&name, options) {
+            selected_db.push((name, oid));
+        }
+    }
+
+    // `--auto`: skip rewriting when there are no loose refs needing packing.
+    if options.auto && selected_loose.is_empty() {
         return Ok(TaskResult {
             task: "pack-refs".to_string(),
             success: true,
@@ -1905,15 +2027,22 @@ pub(crate) async fn run_pack_refs(
             refs_packed: 0,
             packs_repacked: 0,
             object_index_rows_removed: 0,
-            message: "no refs/heads directory".to_string(),
+            message: "no loose refs require automatic packing".to_string(),
         });
     }
 
-    let mut refs: HashMap<String, String> = HashMap::new();
-    collect_refs(&refs_dir, &refs_dir, &mut refs)
-        .map_err(|e| CliError::fatal(format!("failed to collect refs: {e}")))?;
+    let total_selected = {
+        let mut names: HashSet<&str> = HashSet::new();
+        for (name, _, _) in &selected_loose {
+            names.insert(name.as_str());
+        }
+        for (name, _) in &selected_db {
+            names.insert(name.as_str());
+        }
+        names.len()
+    };
 
-    if refs.is_empty() {
+    if total_selected == 0 {
         return Ok(TaskResult {
             task: "pack-refs".to_string(),
             success: true,
@@ -1922,73 +2051,710 @@ pub(crate) async fn run_pack_refs(
             refs_packed: 0,
             packs_repacked: 0,
             object_index_rows_removed: 0,
-            message: "no loose refs to pack".to_string(),
+            message: "no refs to pack".to_string(),
         });
     }
 
+    if options.dry_run {
+        return Ok(TaskResult {
+            task: "pack-refs".to_string(),
+            success: true,
+            objects_removed: 0,
+            objects_packed: 0,
+            refs_packed: total_selected,
+            packs_repacked: 0,
+            object_index_rows_removed: 0,
+            message: format!("would pack {total_selected} refs into packed-refs"),
+        });
+    }
+
+    // 4. Load existing `packed-refs` (preserving previously packed refs and
+    //    their peeled tag lines) and merge newly packed entries.
     let packed_refs_path = repo_path.join("packed-refs");
-
-    if dry_run {
-        return Ok(TaskResult {
-            task: "pack-refs".to_string(),
-            success: true,
-            objects_removed: 0,
-            objects_packed: 0,
-            refs_packed: refs.len(),
-            packs_repacked: 0,
-            object_index_rows_removed: 0,
-            message: format!("would pack {} refs into packed-refs", refs.len()),
-        });
-    }
-
-    // Append to existing packed-refs if present
-    let mut existing: HashMap<String, String> = HashMap::new();
+    let mut packed: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
     if packed_refs_path.exists() {
         let content = fs::read_to_string(&packed_refs_path)
             .map_err(|e| CliError::fatal(format!("failed to read packed-refs: {e}")))?;
-        for line in content.lines() {
-            let line = line.trim();
+        let mut last_ref: Option<String> = None;
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            if let Some(peeled) = line.strip_prefix('^') {
+                if let Some(ref prev_name) = last_ref
+                    && let Some(entry) = packed.get_mut(prev_name)
+                {
+                    entry.1 = Some(peeled.to_string());
+                }
+                continue;
+            }
             if let Some((hash, name)) = line.split_once(' ') {
-                existing.insert(name.to_string(), hash.to_string());
+                packed.insert(name.to_string(), (hash.to_string(), None));
+                last_ref = Some(name.to_string());
             }
         }
     }
 
-    // Merge new refs, overwriting existing ones
-    for (name, hash) in refs {
-        existing.insert(name, hash);
+    for (name, oid) in selected_db {
+        let peeled = if name.starts_with("refs/tags/") {
+            peel_tag_oid_for_packed_refs(&oid)
+        } else {
+            None
+        };
+        packed.insert(name, (oid, peeled));
+    }
+    for (name, oid, _) in &selected_loose {
+        let peeled = if name.starts_with("refs/tags/") {
+            peel_tag_oid_for_packed_refs(oid)
+        } else {
+            None
+        };
+        packed.insert(name.clone(), (oid.clone(), peeled));
     }
 
-    // Write packed-refs
-    let mut file = fs::File::create(&packed_refs_path)
-        .map_err(|e| CliError::fatal(format!("failed to create packed-refs: {e}")))?;
-    if let Err(e) = writeln!(file, "# packed-refs with peeled tags") {
-        return Err(CliError::fatal(format!("failed to write packed-refs: {e}")));
+    // 5. Write `packed-refs` atomically via `packed-refs.lock` + rename.
+    let lock_path = repo_path.join("packed-refs.lock");
+    let mut lock_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            CliError::fatal(format!("unable to create '{}': {e}", lock_path.display()))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    let write_res = (|| -> io::Result<()> {
+        writeln!(lock_file, "# pack-refs with: peeled fully-peeled sorted")?;
+        for (name, (hash, peeled)) in &packed {
+            writeln!(lock_file, "{hash} {name}")?;
+            if let Some(peeled_oid) = peeled {
+                writeln!(lock_file, "^{peeled_oid}")?;
+            }
+        }
+        lock_file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&lock_path);
+        return Err(CliError::fatal(format!("failed to write packed-refs: {e}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
     }
-    for (name, hash) in &existing {
-        if let Err(e) = writeln!(file, "{hash} {name}") {
-            return Err(CliError::fatal(format!("failed to write packed-refs: {e}")));
+    drop(lock_file);
+    if let Err(e) = fs::rename(&lock_path, &packed_refs_path) {
+        let _ = fs::remove_file(&lock_path);
+        return Err(
+            CliError::fatal(format!("failed to publish packed-refs: {e}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        );
+    }
+
+    before_prune();
+
+    // 6. Prune packed loose ref files when `--prune` is active (default).
+    //    Acquire `<ref>.lock` and re-verify the loose ref under the lock before
+    //    unlinking so concurrent ref updates are never lost.
+    let mut pruned_count = 0usize;
+    if options.prune && !selected_loose.is_empty() {
+        for (_, expected_oid, abs_path) in &selected_loose {
+            let pruned =
+                prune_loose_ref_if_unchanged(&refs_root, abs_path, expected_oid).map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to prune loose ref '{}': {e}",
+                        abs_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+                })?;
+            if pruned {
+                pruned_count += 1;
+                prune_empty_loose_ref_parents(abs_path, &refs_root);
+            }
         }
     }
-
-    // Remove packed loose ref files
-    let mut removed_count = 0;
-    remove_packed_refs(&refs_dir, &refs_dir, &mut removed_count)
-        .map_err(|e| CliError::fatal(format!("failed to remove packed refs: {e}")))?;
 
     Ok(TaskResult {
         task: "pack-refs".to_string(),
         success: true,
-        objects_removed: 0,
+        objects_removed: pruned_count,
         objects_packed: 0,
-        refs_packed: removed_count,
+        refs_packed: total_selected,
         packs_repacked: 0,
         object_index_rows_removed: 0,
-        message: format!("packed {removed_count} refs"),
+        message: format!("packed {total_selected} refs (pruned {pruned_count} loose)"),
     })
+}
+
+async fn list_repo_refs_dual_backend() -> CliResult<Vec<crate::storage::RefRecord>> {
+    let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+        CliError::fatal(format!("failed to detect repository backend: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    match backend {
+        crate::storage::StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::storage::GitStore;
+                let db = db::get_db_conn_instance().await;
+                let store = crate::storage::SqliteGitStore::from_connection(db, true);
+                store.list_refs(None).await.map_err(|e| {
+                    CliError::fatal(format!("failed to list repository references: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                Err(
+                    CliError::fatal("sqlite storage backend is not enabled in this build")
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            }
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!("failed to open repository git store: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            store.list_refs(None).await.map_err(|e| {
+                CliError::fatal(format!("failed to list repository references: {e}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })
+        }
+    }
+}
+
+fn peel_tag_oid_for_packed_refs(raw_oid: &str) -> Option<String> {
+    let mut current = crate::internal::object_format::parse_repo_oid(raw_oid).ok()?;
+    let mut peeled = None;
+    for _ in 0..64 {
+        let Ok(tag) = crate::command::load_object::<GitTag>(&current) else {
+            break;
+        };
+        current = tag.object_hash;
+        peeled = Some(current.to_string());
+    }
+    peeled
+}
+
+fn matches_pack_refs_filter(ref_name: &str, options: &PackRefsOptions) -> bool {
+    let included = if options.all {
+        true
+    } else if !options.includes.is_empty() {
+        options
+            .includes
+            .iter()
+            .any(|pat| pack_refs_pattern_matches(pat, ref_name))
+    } else {
+        ref_name.starts_with("refs/tags/")
+    };
+    if !included {
+        return false;
+    }
+    !options
+        .excludes
+        .iter()
+        .any(|pat| pack_refs_pattern_matches(pat, ref_name))
+}
+
+fn pack_refs_pattern_matches(pattern: &str, ref_name: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern == ref_name {
+        return true;
+    }
+    if pattern.ends_with('/') {
+        return ref_name.starts_with(pattern);
+    }
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return ref_name
+            .strip_prefix(pattern)
+            .is_some_and(|rest| rest.starts_with('/'));
+    }
+    glob_wildcard_match(pattern.as_bytes(), ref_name.as_bytes())
+}
+
+fn glob_wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+const MAX_LOOSE_REF_BYTES: u64 = 4096;
+
+fn parse_direct_loose_ref_oid(bytes: &[u8]) -> Option<String> {
+    if bytes.len() as u64 > MAX_LOOSE_REF_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.starts_with("ref:") {
+        return None;
+    }
+    let oid = crate::internal::object_format::parse_repo_oid(trimmed).ok()?;
+    Some(oid.to_string())
+}
+
+fn collect_loose_refs_nofollow(
+    refs_root: &Path,
+    current: &Path,
+    out: &mut std::collections::BTreeMap<String, (String, PathBuf)>,
+) -> io::Result<()> {
+    use std::io::Read;
+
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().ends_with(".lock") {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_loose_refs_nofollow(refs_root, &path, out)?;
+        } else if meta.is_file() {
+            let file = fs::File::open(&path)?;
+            let mut buf = Vec::new();
+            file.take(MAX_LOOSE_REF_BYTES + 1).read_to_end(&mut buf)?;
+            let Some(oid) = parse_direct_loose_ref_oid(&buf) else {
+                continue;
+            };
+            let rel = path.strip_prefix(refs_root).unwrap_or(&path);
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            out.insert(format!("refs/{rel_posix}"), (oid, path));
+        }
+    }
+    Ok(())
+}
+
+/// Prune a single packed loose ref file only if we can exclusively lock
+/// `<loose_ref>.lock` and verify under that lock that the loose ref is still
+/// a regular non-symbolic ref with the exact OID written into `packed-refs`.
+///
+/// Returns `Ok(true)` if the loose ref was unlinked, or `Ok(false)` if pruning
+/// was skipped safely (e.g., locked by a concurrent writer, modified to a new
+/// OID, replaced with a symref/symlink, or already removed).
+#[doc(hidden)]
+pub fn prune_loose_ref_if_unchanged(
+    refs_root: &Path,
+    abs_path: &Path,
+    expected_oid: &str,
+) -> io::Result<bool> {
+    let expected_normalized = crate::internal::object_format::parse_repo_oid(expected_oid.trim())
+        .map(|oid| oid.to_string())
+        .unwrap_or_else(|_| expected_oid.trim().to_string());
+
+    #[cfg(unix)]
+    {
+        prune_loose_ref_if_unchanged_unix(refs_root, abs_path, &expected_normalized)
+    }
+
+    #[cfg(not(unix))]
+    {
+        prune_loose_ref_if_unchanged_non_unix(refs_root, abs_path, &expected_normalized)
+    }
+}
+
+#[cfg(unix)]
+fn prune_loose_ref_if_unchanged_unix(
+    refs_root: &Path,
+    abs_path: &Path,
+    expected_oid: &str,
+) -> io::Result<bool> {
+    use std::{
+        ffi::{CString, OsStr},
+        io::Read,
+        os::{
+            fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+        path::Component,
+    };
+
+    struct PinnedLockGuard<'a> {
+        parent_fd: BorrowedFd<'a>,
+        lock_name: CString,
+        _lock_fd: OwnedFd,
+    }
+
+    impl Drop for PinnedLockGuard<'_> {
+        fn drop(&mut self) {
+            // SAFETY: `parent_fd` is borrowed live for `'a` and `lock_name` is NUL-terminated.
+            unsafe {
+                libc::unlinkat(self.parent_fd.as_raw_fd(), self.lock_name.as_ptr(), 0);
+            }
+        }
+    }
+
+    let Ok(rel) = abs_path.strip_prefix(refs_root) else {
+        return Ok(false);
+    };
+    let mut components: Vec<&OsStr> = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(seg) => components.push(seg),
+            _ => return Ok(false),
+        }
+    }
+    let Some((leaf, parents)) = components.split_last() else {
+        return Ok(false);
+    };
+
+    let refs_root_cstr = CString::new(refs_root.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in refs root path"))?;
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `refs_root_cstr` is a valid NUL-terminated path string.
+    let root_raw = unsafe { libc::open(refs_root_cstr.as_ptr(), dir_flags) };
+    if root_raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound
+            || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+        {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    // SAFETY: `root_raw >= 0` is a newly opened directory descriptor owned exclusively here.
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    for seg in parents {
+        let seg_cstr = CString::new(seg.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "NUL byte in ref path component",
+            )
+        })?;
+        // SAFETY: `dir_fd` is a valid pinned directory descriptor and `seg_cstr` is NUL-terminated.
+        let next_raw = unsafe { libc::openat(dir_fd.as_raw_fd(), seg_cstr.as_ptr(), dir_flags) };
+        if next_raw < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound
+                || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+            {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        // SAFETY: `next_raw >= 0` is a newly opened directory descriptor owned exclusively here.
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+
+    let leaf_cstr = CString::new(leaf.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in ref leaf name"))?;
+    let mut lock_bytes = Vec::with_capacity(leaf.as_bytes().len() + b".lock".len());
+    lock_bytes.extend_from_slice(leaf.as_bytes());
+    lock_bytes.extend_from_slice(b".lock");
+    let lock_cstr = CString::new(lock_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in ref lock name"))?;
+
+    let lock_flags =
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `dir_fd` is a valid pinned directory descriptor and `lock_cstr` is NUL-terminated.
+    let lock_raw =
+        unsafe { libc::openat(dir_fd.as_raw_fd(), lock_cstr.as_ptr(), lock_flags, 0o600) };
+    if lock_raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists
+            || err.kind() == io::ErrorKind::NotFound
+            || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+        {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    // SAFETY: `lock_raw >= 0` is exclusively owned here; `dir_fd` outlives `_lock_guard`.
+    let lock_guard = PinnedLockGuard {
+        parent_fd: unsafe { BorrowedFd::borrow_raw(dir_fd.as_raw_fd()) },
+        lock_name: lock_cstr,
+        _lock_fd: unsafe { OwnedFd::from_raw_fd(lock_raw) },
+    };
+
+    let ref_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    // SAFETY: `dir_fd` is a valid pinned directory descriptor and `leaf_cstr` is NUL-terminated.
+    let ref_raw = unsafe { libc::openat(dir_fd.as_raw_fd(), leaf_cstr.as_ptr(), ref_flags) };
+    if ref_raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound
+            || matches!(
+                err.raw_os_error(),
+                Some(libc::ELOOP | libc::EISDIR | libc::ENOTDIR)
+            )
+        {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    // SAFETY: `ref_raw >= 0` is exclusively owned here.
+    let file = fs::File::from(unsafe { OwnedFd::from_raw_fd(ref_raw) });
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_LOOSE_REF_BYTES + 1).read_to_end(&mut buf)?;
+
+    let Some(current_oid) = parse_direct_loose_ref_oid(&buf) else {
+        return Ok(false);
+    };
+    if current_oid != expected_oid {
+        return Ok(false);
+    }
+
+    // SAFETY: `dir_fd` is a valid pinned directory descriptor and `leaf_cstr` is NUL-terminated.
+    if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), leaf_cstr.as_ptr(), 0) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+
+    // Fsync the pinned parent directory before releasing `<ref>.lock` so the
+    // unlink is durable before another ref writer can acquire the lock.
+    // SAFETY: `dir_fd` is a valid open directory descriptor.
+    if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::EROFS | libc::EOPNOTSUPP)
+        ) {
+            return Err(err);
+        }
+    }
+
+    drop(lock_guard);
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn prune_loose_ref_if_unchanged_non_unix(
+    refs_root: &Path,
+    abs_path: &Path,
+    expected_oid: &str,
+) -> io::Result<bool> {
+    use std::{io::Read, path::Component};
+
+    struct PathLockGuard {
+        path: PathBuf,
+        file: Option<fs::File>,
+    }
+
+    impl Drop for PathLockGuard {
+        fn drop(&mut self) {
+            self.file.take();
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    let Ok(rel) = abs_path.strip_prefix(refs_root) else {
+        return Ok(false);
+    };
+    if rel
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+        || rel.as_os_str().is_empty()
+    {
+        return Ok(false);
+    }
+    let mut cur = refs_root.to_path_buf();
+    if let Some(parent_rel) = rel.parent() {
+        for component in parent_rel.components() {
+            cur.push(component.as_os_str());
+            let meta = match fs::symlink_metadata(&cur) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Ok(false);
+            }
+        }
+    }
+
+    let mut lock_os = abs_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let lock_file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    let lock_guard = PathLockGuard {
+        path: lock_path,
+        file: Some(lock_file),
+    };
+
+    let meta = match fs::symlink_metadata(abs_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(false);
+    }
+
+    let file = match fs::File::open(abs_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_LOOSE_REF_BYTES + 1).read_to_end(&mut buf)?;
+
+    let Some(current_oid) = parse_direct_loose_ref_oid(&buf) else {
+        return Ok(false);
+    };
+    if current_oid != expected_oid {
+        return Ok(false);
+    }
+
+    match fs::remove_file(abs_path) {
+        Ok(()) => {
+            drop(lock_guard);
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn prune_empty_loose_ref_parents(file_path: &Path, refs_root: &Path) {
+    let Ok(rel) = file_path.strip_prefix(refs_root) else {
+        return;
+    };
+    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => components.push(part),
+            _ => return,
+        }
+    }
+    if components.len() < 2 {
+        return;
+    }
+    let parent_segments = &components[..components.len() - 1];
+
+    #[cfg(unix)]
+    prune_empty_loose_ref_parents_unix(refs_root, parent_segments);
+
+    #[cfg(not(unix))]
+    prune_empty_loose_ref_parents_non_unix(refs_root, parent_segments);
+}
+
+#[cfg(unix)]
+fn prune_empty_loose_ref_parents_unix(refs_root: &Path, parent_segments: &[&std::ffi::OsStr]) {
+    use std::{
+        ffi::CString,
+        os::unix::{
+            ffi::OsStrExt,
+            io::{AsRawFd, FromRawFd, OwnedFd},
+        },
+    };
+
+    let Ok(refs_root_cstr) = CString::new(refs_root.as_os_str().as_bytes()) else {
+        return;
+    };
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `refs_root_cstr` is a valid NUL-terminated path string.
+    let root_raw = unsafe { libc::open(refs_root_cstr.as_ptr(), dir_flags) };
+    if root_raw < 0 {
+        return;
+    }
+    // SAFETY: `root_raw >= 0` is a newly opened directory descriptor owned exclusively here.
+    let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    // Walk every ancestor segment from `refs_root` with `O_DIRECTORY | O_NOFOLLOW`
+    // so any symlinked ancestor halts traversal immediately without touching
+    // anything outside the repository.
+    let mut pinned_chain: Vec<(OwnedFd, CString)> = Vec::with_capacity(parent_segments.len());
+    for seg in parent_segments {
+        let Ok(seg_cstr) = CString::new(seg.as_bytes()) else {
+            return;
+        };
+        // SAFETY: `cur_fd` is a valid pinned directory fd and `seg_cstr` is NUL-terminated.
+        let next_raw = unsafe { libc::openat(cur_fd.as_raw_fd(), seg_cstr.as_ptr(), dir_flags) };
+        if next_raw < 0 {
+            return;
+        }
+        // SAFETY: `next_raw >= 0` is a newly opened directory descriptor owned exclusively here.
+        let next_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        pinned_chain.push((cur_fd, seg_cstr));
+        cur_fd = next_fd;
+    }
+    // Drop the deepest child fd before unlinking it via its pinned parent.
+    drop(cur_fd);
+
+    while let Some((parent_fd, leaf_cstr)) = pinned_chain.pop() {
+        // SAFETY: `parent_fd` is a valid pinned directory fd and `leaf_cstr` is NUL-terminated.
+        if unsafe {
+            libc::unlinkat(
+                parent_fd.as_raw_fd(),
+                leaf_cstr.as_ptr(),
+                libc::AT_REMOVEDIR,
+            )
+        } != 0
+        {
+            break;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn prune_empty_loose_ref_parents_non_unix(refs_root: &Path, parent_segments: &[&std::ffi::OsStr]) {
+    for depth in (1..=parent_segments.len()).rev() {
+        let mut cursor = refs_root.to_path_buf();
+        let Ok(root_meta) = fs::symlink_metadata(&cursor) else {
+            return;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return;
+        }
+        for seg in &parent_segments[..depth] {
+            cursor.push(seg);
+            let Ok(meta) = fs::symlink_metadata(&cursor) else {
+                return;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return;
+            }
+        }
+        if fs::remove_dir(&cursor).is_err() {
+            break;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5793,47 +6559,6 @@ pub(crate) fn cleanup_empty_dirs(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Collect all refs under `refs_dir`, storing them as (ref_name, hash) pairs.
-fn collect_refs(base: &Path, current: &Path, refs: &mut HashMap<String, String>) -> io::Result<()> {
-    for entry in fs::read_dir(current)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_refs(base, &path, refs)?;
-        } else if path.is_file() {
-            let hash = fs::read_to_string(&path)?.trim().to_string();
-            let relative = path.strip_prefix(base).unwrap_or(&path);
-            let name = relative.to_string_lossy().replace('\\', "/");
-            if !hash.is_empty() {
-                refs.insert(name, hash);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Remove loose ref files that have been packed.
-#[allow(clippy::only_used_in_recursion)]
-fn remove_packed_refs(base: &Path, current: &Path, count: &mut usize) -> io::Result<()> {
-    for entry in fs::read_dir(current)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            remove_packed_refs(base, &path, count)?;
-            // Remove empty directory
-            if let Ok(mut iter) = fs::read_dir(&path)
-                && iter.next().is_none()
-            {
-                let _ = fs::remove_dir(&path);
-            }
-        } else if path.is_file() {
-            fs::remove_file(&path)?;
-            *count += 1;
-        }
-    }
-    Ok(())
-}
-
 /// Print an informational message unless output is quiet or JSON mode.
 fn info_println(output: &OutputConfig, message: &str) {
     if !output.quiet && !output.is_json() {
@@ -6925,6 +7650,18 @@ mod tests {
                 "store.redb",
                 "MCP write-session Redb database under `mcp/store.redb`; tracks MCP sessions/intents/quotas, not on-disk Git object files",
             ),
+            (
+                "modules",
+                "absorbed submodule repository container under `.libra/modules/<name>`; each submodule owns an independent object store rather than superproject GC roots",
+            ),
+            (
+                "replace",
+                "chained path component of `storage.join(\"refs\").join(\"replace\")`; the replace-ref directory itself is inventoried as TracedRoot at `<storage>/refs/replace`",
+            ),
+            (
+                "replace-ref.lock",
+                "advisory lockfile guarding `refs/replace` mutations (`replace` / `update-ref`); contains no Git object roots",
+            ),
         ];
 
         // Names the inventory classifies, normalized to storage-relative
@@ -7865,6 +8602,166 @@ mod tests {
                 "--quiet",
                 "--no-detach",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pack_refs_prune_preserves_concurrently_modified_symref_symlink_and_locked_loose_refs()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_path = dir.path().join(".libra");
+        let heads = repo_path.join("refs/heads");
+        fs::create_dir_all(&heads).expect("create refs/heads");
+
+        let old_oid = "1111111111111111111111111111111111111111";
+        let new_oid = "2222222222222222222222222222222222222222";
+
+        let unchanged = heads.join("unchanged");
+        let raced_oid = heads.join("raced-oid");
+        let raced_symref = heads.join("raced-symref");
+        let raced_locked = heads.join("raced-locked");
+        #[cfg(unix)]
+        let raced_symlink = heads.join("raced-symlink");
+        #[cfg(unix)]
+        let outside_target = dir.path().join("outside-secret");
+
+        for p in [&unchanged, &raced_oid, &raced_symref, &raced_locked] {
+            fs::write(p, format!("{old_oid}\n")).expect("write loose ref");
+        }
+        #[cfg(unix)]
+        {
+            fs::write(&raced_symlink, format!("{old_oid}\n")).expect("write symlink candidate");
+            fs::write(&outside_target, format!("{old_oid}\n")).expect("write outside target");
+        }
+
+        let options = PackRefsOptions {
+            all: true,
+            prune: true,
+            auto: false,
+            dry_run: false,
+            includes: Vec::new(),
+            excludes: Vec::new(),
+        };
+
+        let raced_oid_clone = raced_oid.clone();
+        let raced_symref_clone = raced_symref.clone();
+        let raced_locked_lock = heads.join("raced-locked.lock");
+        let raced_locked_lock_clone = raced_locked_lock.clone();
+        #[cfg(unix)]
+        let raced_symlink_clone = raced_symlink.clone();
+        #[cfg(unix)]
+        let outside_target_clone = outside_target.clone();
+
+        let task = run_pack_refs_with_options_hook(
+            &repo_path,
+            &options,
+            true,
+            &OutputConfig::default(),
+            move || {
+                // Simulate concurrent ref mutations occurring after `packed-refs`
+                // is published and before loose-ref pruning runs.
+                fs::write(&raced_oid_clone, format!("{new_oid}\n")).expect("update raced-oid");
+                fs::write(&raced_symref_clone, "ref: refs/heads/unchanged\n")
+                    .expect("convert raced-symref");
+                fs::write(&raced_locked_lock_clone, b"").expect("create concurrent lockfile");
+                #[cfg(unix)]
+                {
+                    fs::remove_file(&raced_symlink_clone).expect("remove original ref");
+                    std::os::unix::fs::symlink(&outside_target_clone, &raced_symlink_clone)
+                        .expect("swap loose ref to symlink");
+                }
+            },
+        )
+        .await
+        .expect("run_pack_refs_with_options_hook");
+
+        // Only `unchanged` may be pruned; all concurrently modified/locked refs survive.
+        assert_eq!(task.objects_removed, 1);
+        assert!(
+            !unchanged.exists(),
+            "unchanged packed loose ref must be pruned"
+        );
+        assert!(
+            !heads.join("unchanged.lock").exists(),
+            "prune lockfile for unchanged ref must be cleaned up"
+        );
+        assert_eq!(
+            fs::read_to_string(&raced_oid)
+                .expect("raced-oid must survive")
+                .trim(),
+            new_oid,
+            "concurrently updated loose ref must NOT be deleted"
+        );
+        assert_eq!(
+            fs::read_to_string(&raced_symref)
+                .expect("raced-symref must survive")
+                .trim(),
+            "ref: refs/heads/unchanged",
+            "loose ref converted to symref must NOT be deleted"
+        );
+        assert_eq!(
+            fs::read_to_string(&raced_locked)
+                .expect("raced-locked must survive")
+                .trim(),
+            old_oid,
+            "locked loose ref must NOT be deleted"
+        );
+        assert!(
+            raced_locked_lock.exists(),
+            "concurrent writer's .lock file must NOT be deleted by pack-refs"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                fs::symlink_metadata(&raced_symlink)
+                    .expect("raced-symlink must survive")
+                    .file_type()
+                    .is_symlink(),
+                "loose ref swapped to symlink must NOT be unlinked"
+            );
+            assert!(
+                outside_target.exists(),
+                "symlink target outside refs must remain intact"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_empty_loose_ref_parents_does_not_follow_symlink_ancestor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let refs_root = dir.path().join("refs");
+        let real_nested = refs_root.join("heads/topic/sub");
+        fs::create_dir_all(&real_nested).expect("create real nested dir");
+
+        // Normal empty ancestor chain under `refs_root` is pruned up to `refs_root`.
+        prune_empty_loose_ref_parents(&real_nested.join("leaf"), &refs_root);
+        assert!(refs_root.is_dir(), "refs_root itself must remain");
+        assert!(
+            !refs_root.join("heads").exists(),
+            "empty real parents under refs_root must be pruned"
+        );
+
+        // Symlinked ancestor pointing to an external directory with an empty child
+        // must NEVER traverse through the symlink or remove the external child.
+        let outside_root = dir.path().join("outside");
+        let outside_empty_child = outside_root.join("empty-child");
+        fs::create_dir_all(&outside_empty_child).expect("create external empty dir");
+        fs::create_dir_all(refs_root.join("heads")).expect("create refs/heads");
+        let symlink_ancestor = refs_root.join("heads/escaped");
+        std::os::unix::fs::symlink(&outside_root, &symlink_ancestor)
+            .expect("create symlink ancestor");
+
+        prune_empty_loose_ref_parents(&symlink_ancestor.join("empty-child/leaf"), &refs_root);
+        assert!(
+            outside_empty_child.is_dir(),
+            "external empty directory behind symlinked ancestor must NEVER be removed"
+        );
+        assert!(
+            fs::symlink_metadata(&symlink_ancestor)
+                .expect("symlink ancestor must remain untouched")
+                .file_type()
+                .is_symlink()
         );
     }
 }

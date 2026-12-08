@@ -70,3 +70,7 @@ chmod +x .libra/hooks/pre-commit
 # 绕过前先评估仓库策略影响。
 LIBRA_NO_HOOKS=1 libra rebase main
 ```
+
+## Wave AF 补充说明（`CSN-09`）
+
+- `commit-msg` 钩子解析（`core.hooksPath` -> `.libra/hooks` -> `.git/hooks`）支持原子消息改写与 `--no-verify`；不可读全局配置容错跳过，损坏本地配置在 SQLite 与 Redb 双后端上均 fail-closed。

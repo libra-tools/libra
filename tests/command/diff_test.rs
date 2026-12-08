@@ -15520,3 +15520,276 @@ fn issue_834_t4030_status_verbose_and_diffstat_skips_textconv() {
     let stat_tc_ok = run_libra_command(&["diff", "--stat", "--textconv", "HEAD^", "HEAD"], lp);
     assert_cli_success(&stat_tc_ok, "diff --stat --textconv with diff=foo");
 }
+
+#[test]
+fn diff_output_indicators_and_line_prefix() {
+    let work = tempfile::tempdir().expect("work dir");
+    let lp = work.path().join("libra");
+    let gp = work.path().join("git");
+    fs::create_dir_all(&lp).expect("mkdir lp");
+    fs::create_dir_all(&gp).expect("mkdir gp");
+
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&gp)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .expect("run git")
+    };
+
+    assert_cli_success(&run_libra_command(&["init"], &lp), "libra init");
+    run_libra_command(&["config", "set", "user.name", "Tester"], &lp);
+    run_libra_command(&["config", "set", "user.email", "tester@example.com"], &lp);
+    assert!(run_git(&["init", "-q", "-b", "main"]).status.success());
+
+    for dir in [&lp, &gp] {
+        fs::write(dir.join("f.txt"), "ctx1\nold line\nctx2\n").expect("write v1");
+    }
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &lp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], &lp),
+        "commit v1",
+    );
+    assert!(run_git(&["add", "f.txt"]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "v1"]).status.success());
+
+    for dir in [&lp, &gp] {
+        fs::write(dir.join("f.txt"), "ctx1\nnew line\nctx2\n").expect("write v2");
+    }
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &lp), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v2", "--no-verify"], &lp),
+        "commit v2",
+    );
+    assert!(run_git(&["add", "f.txt"]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "v2"]).status.success());
+
+    // Plain output indicators + line prefix match Git byte-for-byte.
+    let flags = [
+        "diff",
+        "HEAD~1",
+        "HEAD",
+        "--line-prefix=> ",
+        "--output-indicator-new=>",
+        "--output-indicator-old=<",
+        "--output-indicator-context=.",
+    ];
+    let l_plain = run_libra_command(&flags, &lp);
+    let g_plain = run_git(&flags);
+    assert_cli_success(&l_plain, "libra diff indicators + line-prefix");
+    assert!(g_plain.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_plain.stdout),
+        String::from_utf8_lossy(&g_plain.stdout),
+        "diff --line-prefix + --output-indicator-* must match Git"
+    );
+
+    // Colored output puts `--line-prefix` before ANSI codes and colors the custom indicator.
+    let color_flags = [
+        "diff",
+        "HEAD~1",
+        "HEAD",
+        "--color=always",
+        "--line-prefix=> ",
+        "--output-indicator-new=>",
+        "--output-indicator-old=<",
+        "--output-indicator-context=.",
+    ];
+    let l_color = run_libra_command(&color_flags, &lp);
+    let g_color = run_git(&color_flags);
+    assert_cli_success(&l_color, "libra diff colored indicators + line-prefix");
+    assert!(g_color.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_color.stdout),
+        String::from_utf8_lossy(&g_color.stdout),
+        "colored diff --line-prefix + --output-indicator-* must match Git"
+    );
+
+    // Invalid (multi-char / empty) indicator fails with exit 129 and LBR-CLI-002.
+    for bad_arg in ["--output-indicator-new=++", "--output-indicator-old="] {
+        let bad = run_libra_command(&["diff", "HEAD~1", "HEAD", bad_arg], &lp);
+        assert_eq!(bad.status.code(), Some(129), "{bad_arg} must exit 129");
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(stderr.contains("LBR-CLI-002"), "{bad_arg}: {stderr}");
+        assert!(
+            stderr.contains("expects a character"),
+            "{bad_arg}: {stderr}"
+        );
+    }
+
+    // `--diff-filter` exact Git diagnostic & hyphen-value handling (LSD-26 AC1).
+    let bogus = run_libra_command(&["diff", "--diff-filter=bogus", "HEAD~1", "HEAD"], &lp);
+    assert_eq!(bogus.status.code(), Some(129));
+    let bogus_err = String::from_utf8_lossy(&bogus.stderr);
+    assert!(bogus_err.contains("LBR-CLI-002"), "{bogus_err}");
+    assert!(
+        bogus_err.contains("unknown change class 'o' in --diff-filter=bogus"),
+        "expected Git diagnostic, got: {bogus_err}"
+    );
+
+    let hyphen = run_libra_command(&["diff", "--diff-filter", "--stat", "HEAD~1", "HEAD"], &lp);
+    assert_eq!(hyphen.status.code(), Some(129));
+    let hyphen_err = String::from_utf8_lossy(&hyphen.stderr);
+    assert!(
+        hyphen_err.contains("unknown change class '-' in --diff-filter=--stat"),
+        "expected Git hyphen diagnostic, got: {hyphen_err}"
+    );
+}
+
+#[test]
+fn diff_no_color_moved_ws_and_blocks_dimmed_zebra() {
+    let work = tempfile::tempdir().expect("work dir");
+    let lp = work.path().join("libra");
+    let gp = work.path().join("git");
+    fs::create_dir_all(&lp).expect("mkdir lp");
+    fs::create_dir_all(&gp).expect("mkdir gp");
+
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&gp)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .expect("run git")
+    };
+
+    assert_cli_success(&run_libra_command(&["init"], &lp), "libra init");
+    run_libra_command(&["config", "set", "user.name", "Tester"], &lp);
+    run_libra_command(&["config", "set", "user.email", "tester@example.com"], &lp);
+    assert!(run_git(&["init", "-q", "-b", "main"]).status.success());
+
+    // Two adjacent >=20-alnum blocks swapped and re-indented so `blocks`,
+    // `zebra`, `dimmed-zebra`, and `--[no-]color-moved-ws` all produce distinct output.
+    let v1 = concat!(
+        "alpha_block_first_line_0123456789\n",
+        "alpha_block_second_line_0123456789\n",
+        "bravo_block_first_line_9876543210\n",
+        "bravo_block_second_line_9876543210\n",
+        "middle_anchor_one\n",
+        "middle_anchor_two\n",
+        "middle_anchor_three\n",
+        "middle_anchor_four\n",
+    );
+    let v2 = concat!(
+        "middle_anchor_one\n",
+        "middle_anchor_two\n",
+        "middle_anchor_three\n",
+        "middle_anchor_four\n",
+        "bravo_block_first_line_9876543210\n",
+        "bravo_block_second_line_9876543210\n",
+        "alpha_block_first_line_0123456789\n",
+        "alpha_block_second_line_0123456789\n",
+    );
+    for dir in [&lp, &gp] {
+        fs::write(dir.join("blocks.txt"), v1).expect("write v1");
+        fs::write(
+            dir.join("ws.txt"),
+            "    ws_moved_line_with_enough_alnum_0123456789\nkeep1\nkeep2\nkeep3\nkeep4\n",
+        )
+        .expect("write ws v1");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], &lp),
+        "commit v1",
+    );
+    assert!(run_git(&["add", "."]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "v1"]).status.success());
+
+    for dir in [&lp, &gp] {
+        fs::write(dir.join("blocks.txt"), v2).expect("write v2");
+        fs::write(
+            dir.join("ws.txt"),
+            "keep1\nkeep2\nkeep3\nkeep4\nws_moved_line_with_enough_alnum_0123456789\n",
+        )
+        .expect("write ws v2");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v2", "--no-verify"], &lp),
+        "commit v2",
+    );
+    assert!(run_git(&["add", "."]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "v2"]).status.success());
+
+    // Distinct `blocks`, `zebra`, and `dimmed-zebra` rendering matching Git byte-for-byte.
+    for mode in ["blocks", "zebra", "dimmed-zebra"] {
+        let flag = format!("--color-moved={mode}");
+        let args = [
+            "diff",
+            "--color=always",
+            &flag,
+            "HEAD~1",
+            "HEAD",
+            "--",
+            "blocks.txt",
+        ];
+        let l = run_libra_command(&args, &lp);
+        let g = run_git(&args);
+        assert_cli_success(&l, &format!("libra diff {flag}"));
+        assert!(g.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout),
+            "diff {flag} must match Git byte-for-byte"
+        );
+    }
+
+    // `--no-color-moved-ws` cancels earlier `--color-moved-ws=ignore-all-space`
+    // and a later `--color-moved-ws=ignore-all-space` re-enables it.
+    let ws_cancelled = run_libra_command(
+        &[
+            "diff",
+            "--color=always",
+            "--color-moved=zebra",
+            "--color-moved-ws=ignore-all-space",
+            "--no-color-moved-ws",
+            "HEAD~1",
+            "HEAD",
+            "--",
+            "ws.txt",
+        ],
+        &lp,
+    );
+    assert_cli_success(&ws_cancelled, "diff --no-color-moved-ws");
+    let ws_cancelled_str = String::from_utf8_lossy(&ws_cancelled.stdout);
+    assert!(
+        !ws_cancelled_str.contains("\x1b[1;35m") && !ws_cancelled_str.contains("\x1b[1;36m"),
+        "--no-color-moved-ws must cancel ignore-all-space:\n{ws_cancelled_str:?}"
+    );
+
+    let ws_reenabled = run_libra_command(
+        &[
+            "diff",
+            "--color=always",
+            "--color-moved=zebra",
+            "--no-color-moved-ws",
+            "--color-moved-ws=ignore-all-space",
+            "HEAD~1",
+            "HEAD",
+            "--",
+            "ws.txt",
+        ],
+        &lp,
+    );
+    assert_cli_success(
+        &ws_reenabled,
+        "diff --no-color-moved-ws then --color-moved-ws",
+    );
+    let ws_reenabled_str = String::from_utf8_lossy(&ws_reenabled.stdout);
+    assert!(
+        ws_reenabled_str.contains("\x1b[1;35m") && ws_reenabled_str.contains("\x1b[1;36m"),
+        "later --color-moved-ws must override earlier --no-color-moved-ws:\n{ws_reenabled_str:?}"
+    );
+}

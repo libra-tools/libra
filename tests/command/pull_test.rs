@@ -378,7 +378,7 @@ async fn test_pull_diverged_remote_creates_three_way_merge() {
     );
     assert_cli_success(&commit, "commit local change");
 
-    let output = run_libra_command(&["pull"], local_repo.path());
+    let output = run_libra_command(&["pull", "--no-rebase"], local_repo.path());
     assert_cli_success(&output, "pull three-way merge");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -454,7 +454,7 @@ fn test_pull_inherits_merge_renormalize_config() {
         "configure merge.renormalize",
     );
 
-    let output = run_libra_command(&["pull"], local_repo.path());
+    let output = run_libra_command(&["pull", "--no-rebase"], local_repo.path());
     assert_cli_success(&output, "pull with merge.renormalize");
     assert_eq!(
         fs::read(local_repo.path().join("shared.txt")).expect("read pulled text"),
@@ -502,7 +502,7 @@ fn test_pull_df_conflict_json_keeps_stdout_clean() {
         "commit local edit",
     );
 
-    let output = run_libra_command(&["--json", "pull"], local_repo.path());
+    let output = run_libra_command(&["--json", "pull", "--no-rebase"], local_repo.path());
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -568,7 +568,7 @@ async fn test_pull_squash_stages_merge_without_committing() {
             .expect("local commit should leave HEAD")
     };
 
-    let output = run_libra_command(&["pull", "--squash"], local_repo.path());
+    let output = run_libra_command(&["pull", "--no-rebase", "--squash"], local_repo.path());
     assert_cli_success(&output, "pull --squash");
 
     {
@@ -654,7 +654,7 @@ async fn test_pull_no_commit_stops_before_commit_and_records_merge_state() {
             .expect("local commit should leave HEAD")
     };
 
-    let output = run_libra_command(&["pull", "--no-commit"], local_repo.path());
+    let output = run_libra_command(&["pull", "--no-rebase", "--no-commit"], local_repo.path());
     assert_cli_success(&output, "pull --no-commit");
 
     {
@@ -904,7 +904,7 @@ fn test_pull_json_diverged_remote_reports_three_way_merge() {
     );
     assert_cli_success(&commit, "commit local change");
 
-    let output = run_libra_command(&["--json", "pull"], local_repo.path());
+    let output = run_libra_command(&["--json", "pull", "--no-rebase"], local_repo.path());
     assert_cli_success(&output, "json pull three-way merge");
     assert!(output.stderr.is_empty());
     let report = parse_json_stdout(&output);
@@ -951,7 +951,7 @@ fn test_pull_conflict_error_includes_merge_phase_and_hints() {
     );
     assert_cli_success(&commit, "commit local change");
 
-    let output = run_libra_command(&["--json", "pull"], local_repo.path());
+    let output = run_libra_command(&["--json", "pull", "--no-rebase"], local_repo.path());
     let report = parse_json_stderr(&output.stderr);
 
     assert_eq!(output.status.code(), Some(1));
@@ -1958,6 +1958,7 @@ async fn test_pull_repository_path_merges() {
     let ok = run_libra_command(
         &[
             "pull",
+            "--no-rebase",
             "--allow-unrelated-histories",
             remote_dir.to_str().unwrap(),
             "main",
@@ -2479,7 +2480,15 @@ fn tag_refspec_conflict_keeps_existing_error_code() {
         &run_libra_command(&["commit", "-m", "local", "--no-verify"], &dest),
         "local commit",
     );
-    let out = run_libra_command(&["pull", "origin", "refs/tags/v1:refs/heads/tmp"], &dest);
+    let out = run_libra_command(
+        &[
+            "pull",
+            "--no-rebase",
+            "origin",
+            "refs/tags/v1:refs/heads/tmp",
+        ],
+        &dest,
+    );
     assert!(!out.status.success(), "conflicting pull must fail");
     let (_human, report) = parse_cli_error_stderr(&out.stderr);
     assert!(
@@ -4635,30 +4644,19 @@ pull_refusal_gates!(
     msg = "invalid value for '--rebase': 'invalid'"
 );
 
-pull_refusal_gates!(
-    x,
-    names = [
-        pl04_merges__msg,
-        pl04_merges__code,
-        pl04_merges__exit,
-        pl04_merges__stdout,
-        pl04_merges__state,
-        pl04_merges__state_sentinel,
-        pl04_merges__json,
-        pl04_merges__machine_lines,
-        pl04_merges__machine_json,
-        pl04_merges__hint
-    ],
-    setup = || {
+#[test]
+fn pl04_merges_and_short_m_rebase_succeed() {
+    for flag in ["--rebase=merges", "--rebase=m"] {
         let f1 = PlFixtureF1::new();
-        (f1.env, f1.repo)
-    },
-    setup_sentinel = pl04_setup_f1_c2_sentinel,
-    sentinel_ref = Some("refs/remotes/local/side"),
-    argv = &["pull", "--rebase=merges", ".", "side"],
-    msg = "--rebase=merges (rebase-merges) is not supported by libra pull",
-    hint = "use --rebase for a linear replay, or --no-rebase to merge"
-);
+        let out = f1.env.run(&f1.repo, &["pull", flag, ".", "side"]);
+        assert!(
+            out.status.success(),
+            "{flag} must succeed (DEFER-PL-05); stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+    }
+}
 
 #[test]
 #[allow(non_snake_case)]
@@ -4691,19 +4689,6 @@ pull_refusal_gates!(
     code = "LBR-CLI-002",
     exit = 129
 );
-
-#[test]
-#[allow(non_snake_case)]
-fn pl04_m__msg() {
-    let f1 = PlFixtureF1::new();
-    let out = f1.env.run(&f1.repo, &["pull", "--rebase=m", ".", "side"]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        stderr.lines().next().unwrap_or(""),
-        "error: --rebase=m (rebase-merges) is not supported by libra pull",
-        "stderr:\n{stderr}"
-    );
-}
 
 #[test]
 #[allow(non_snake_case)]
@@ -5004,7 +4989,11 @@ fn pl06_ff_stderr_ref_update_line() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         stderr.lines().nth(1).unwrap_or(""),
-        format!("   {}..{}  origin/main", &f2.m2[..7], &m3[..7]),
+        format!(
+            "   {:<17} {:<10} -> origin/main",
+            format!("{}..{}", &f2.m2[..7], &m3[..7]),
+            "main"
+        ),
         "stderr:\n{stderr}"
     );
 }
@@ -5061,15 +5050,12 @@ fn pl06_rebase_stderr_summary_last_line() {
         "stderr:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let new_head = f2.env.ok(&f2.d, &["rev-parse", "HEAD"]);
+    let _new_head = f2.env.ok(&f2.d, &["rev-parse", "HEAD"]);
+    let _local = local;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         stderr.lines().last().unwrap_or(""),
-        format!(
-            "Successfully rebased 1 commit onto 'origin/main' ({}..{}).",
-            &local[..7],
-            &new_head[..7]
-        ),
+        "Successfully rebased and updated refs/heads/main.",
         "stderr:\n{stderr}"
     );
 }
@@ -6167,6 +6153,8 @@ fn pl10_rebase_onto_remote_head() {
 #[test]
 fn pl10_configured_remote_unchanged() {
     let f2 = pl10_setup_downstream_on_feat_m1();
+    f2.env
+        .ok(&f2.d, &["branch", "--set-upstream-to=origin/feat", "feat"]);
     f2.env.ok(&f2.d, &["pull", "--ff-only", "origin"]);
     assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), f2.f1);
 }
@@ -6190,22 +6178,27 @@ pull_refusal_gates!(
     exit = 129
 );
 
-pull_refusal_gates!(
-    r,
-    names = [
-        pl10_fetch_head_refspec__code,
-        pl10_fetch_head_refspec__exit,
-        pl10_fetch_head_refspec__stdout,
-        pl10_fetch_head_refspec__state
-    ],
-    setup = || {
-        let f2 = PlFixtureF2::new();
-        (f2.env, f2.d)
-    },
-    argv = &["fetch", "../up", "HEAD"],
-    code = "LBR-CLI-002",
-    exit = 129
-);
+#[test]
+fn pl10_fetch_head_refspec_writes_fetch_head_without_tracking_refs() {
+    let f2 = PlFixtureF2::new();
+    let before = pl10_remote_tracking_lines(&f2.env, &f2.d);
+    let out = f2.env.run(&f2.d, &["fetch", "../up", "HEAD"]);
+    assert!(
+        out.status.success(),
+        "fetch ../up HEAD must succeed after CFP-24; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("-> FETCH_HEAD"),
+        "expected FETCH_HEAD report line; stderr:\n{stderr}"
+    );
+    assert_eq!(
+        pl10_remote_tracking_lines(&f2.env, &f2.d),
+        before,
+        "fetch ../up HEAD must not write tracking refs"
+    );
+}
 
 // ---------------------------------------------------------------------------
 // PL-11: Detached HEAD pull
@@ -6404,39 +6397,30 @@ pull_refusal_gates!(
     msg = PL11_DETACHED_MERGE_BLOCK
 );
 
-pull_refusal_gates!(
-    x,
-    names = [
-        pl11_rebase_target__msg,
-        pl11_rebase_target__code,
-        pl11_rebase_target__exit,
-        pl11_rebase_target__stdout,
-        pl11_rebase_target__state,
-        pl11_rebase_target__state_sentinel,
-        pl11_rebase_target__json,
-        pl11_rebase_target__machine_lines,
-        pl11_rebase_target__machine_json,
-        pl11_rebase_target__hint
-    ],
-    setup = || {
-        let f2 = pl11_setup_detached();
-        (f2.env, f2.d)
-    },
-    setup_sentinel = || {
-        let f2 = pl11_setup_detached();
-        f2.env.ok(
-            &f2.d,
-            &["fetch", "../up", "refs/heads/feat:refs/remotes/up/feat"],
-        );
-        f2.env
-            .ok(&f2.d, &["rev-parse", "--verify", "refs/remotes/up/feat"]);
-        (f2.env, f2.d)
-    },
-    sentinel_ref = Some("refs/remotes/up/feat"),
-    argv = &["pull", "--rebase", "../up", "feat"],
-    msg = "pull --rebase is not supported on a detached HEAD",
-    hint = "check out a branch first, or pull without --rebase"
-);
+#[test]
+fn pl11_detached_rebase_target_succeeds() {
+    let f2 = pl11_setup_detached();
+    let local = f2
+        .env
+        .commit(&f2.d, "detached_local.txt", "d\n", "detached local");
+    let out = f2.env.run(&f2.d, &["pull", "--rebase", "../up", "feat"]);
+    assert!(
+        out.status.success(),
+        "detached pull --rebase with explicit target must succeed (DEFER-PL-06); stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD~1"]), f2.f1);
+    assert_ne!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), local);
+    assert!(
+        f2.env.ok(&f2.d, &["branch", "--show-current"]).is_empty(),
+        "detached rebase must keep HEAD detached"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Successfully rebased and updated detached HEAD."),
+        "detached rebase completion message must match Git:\n{stderr}"
+    );
+}
 
 // ---------------------------------------------------------------------------
 // PL-12: Suppress restore report on fast-forward merge / pull
@@ -7664,4 +7648,492 @@ fn pull_rebase_tag_and_ff_config_matrix_t7601_mp208() {
     );
     env.ok(&rs, &["rebase", "--skip"]);
     assert_eq!(env.ok(&rs, &["rev-parse", "HEAD"]), c1);
+}
+
+// ---------------------------------------------------------------------------
+// MP2-01 (#532): Remaining pull parity gaps (`pull.verifySignatures`,
+// `DEFER-PL-02..12`, and PL-14 verification)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mp201_ac1_pull_verify_signatures_config_and_cli_override() {
+    let f2 = PlFixtureF2::new();
+    let m3 = f2
+        .env
+        .commit(&f2.up, "unsigned.txt", "u\n", "unsigned commit");
+
+    // `pull.verifySignatures=true` enforces signature verification on pull (TC-2138).
+    let blocked = f2.env.run(
+        &f2.d,
+        &["-c", "pull.verifySignatures=true", "pull", "--ff-only"],
+    );
+    assert!(
+        !blocked.status.success(),
+        "pull.verifySignatures=true must refuse unsigned tip"
+    );
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        stderr.contains("does not have a") && stderr.contains("signature"),
+        "expected unsigned signature diagnostic:\n{stderr}"
+    );
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), f2.m2);
+
+    // `pull.verifySignatures=false` overrides `merge.verifySignatures=true`.
+    let pull_false = f2.env.run(
+        &f2.d,
+        &[
+            "-c",
+            "merge.verifySignatures=true",
+            "-c",
+            "pull.verifySignatures=false",
+            "pull",
+            "--ff-only",
+        ],
+    );
+    assert!(
+        pull_false.status.success(),
+        "pull.verifySignatures=false must override merge.verifySignatures=true; stderr:\n{}",
+        String::from_utf8_lossy(&pull_false.stderr)
+    );
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), m3);
+
+    // CLI `--no-verify-signatures` overrides both `pull.verifySignatures=true` and `merge.verifySignatures=true`.
+    let m4 = f2.env.commit(&f2.up, "unsigned2.txt", "u2\n", "unsigned 2");
+    let cli_override = f2.env.run(
+        &f2.d,
+        &[
+            "-c",
+            "merge.verifySignatures=true",
+            "-c",
+            "pull.verifySignatures=true",
+            "pull",
+            "--no-verify-signatures",
+            "--ff-only",
+        ],
+    );
+    assert!(
+        cli_override.status.success(),
+        "--no-verify-signatures must override both configs; stderr:\n{}",
+        String::from_utf8_lossy(&cli_override.stderr)
+    );
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), m4);
+}
+
+#[test]
+fn mp201_ac2_depth_with_rebase_accepted_and_executes() {
+    let f2 = PlFixtureF2::new();
+    let _local = f2
+        .env
+        .commit(&f2.d, "local_depth.txt", "l\n", "local depth");
+    let m3 = f2.env.commit(&f2.up, "up_depth.txt", "u\n", "up depth");
+    // `--depth` + `--rebase` must not fail with clap exit 129 (`DEFER-PL-04`).
+    // Against a local Git remote, shallow fetch + rebase succeeds end-to-end.
+    let git_up = f2.env.root.join("git_up.git");
+    let git_work = f2.env.root.join("git_work");
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(
+        &f2.env.root,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            git_up.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &f2.env.root,
+        &[
+            "clone",
+            "-q",
+            git_up.to_str().unwrap(),
+            git_work.to_str().unwrap(),
+        ],
+    );
+    run_git(&git_work, &["config", "user.name", "Git"]);
+    run_git(&git_work, &["config", "user.email", "git@example.com"]);
+    fs::write(git_work.join("g1.txt"), "g1\n").unwrap();
+    run_git(&git_work, &["add", "g1.txt"]);
+    run_git(&git_work, &["commit", "-q", "-m", "g1"]);
+    fs::write(git_work.join("g2.txt"), "g2\n").unwrap();
+    run_git(&git_work, &["add", "g2.txt"]);
+    run_git(&git_work, &["commit", "-q", "-m", "g2"]);
+    run_git(&git_work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+    let shallow_clone = f2.env.root.join("shallow_clone");
+    f2.env.ok(
+        &f2.env.root,
+        &[
+            "clone",
+            "--depth",
+            "1",
+            git_up.to_str().unwrap(),
+            shallow_clone.to_str().unwrap(),
+        ],
+    );
+    f2.env
+        .ok(&shallow_clone, &["config", "user.name", "Tester"]);
+    f2.env.ok(
+        &shallow_clone,
+        &["config", "user.email", "tester@example.com"],
+    );
+    let _loc = f2
+        .env
+        .commit(&shallow_clone, "loc.txt", "loc\n", "local on shallow");
+    fs::write(git_work.join("g3.txt"), "g3\n").unwrap();
+    run_git(&git_work, &["add", "g3.txt"]);
+    run_git(&git_work, &["commit", "-q", "-m", "g3"]);
+    run_git(&git_work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+    let out = f2.env.run(
+        &shallow_clone,
+        &["pull", "--depth", "2", "--rebase", "origin", "main"],
+    );
+    assert_ne!(
+        out.status.code(),
+        Some(129),
+        "--depth --rebase must not be rejected as CLI conflict; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "--depth --rebase against Git remote should succeed; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(shallow_clone.join("g3.txt").exists());
+    assert!(shallow_clone.join("loc.txt").exists());
+    let _ = m3;
+}
+
+#[test]
+fn mp201_ac3_pull_and_rebase_autostash_config_and_no_autostash_override() {
+    // 1. `rebase.autostash=true` allows dirty `pull --rebase` and restores edits.
+    let f2 = PlFixtureF2::new();
+    let _m3 = f2.env.commit(&f2.up, "up3.txt", "up3\n", "up3");
+    let _loc = f2.env.commit(&f2.d, "loc.txt", "loc\n", "loc");
+    fs::write(f2.d.join("m1.txt"), "dirty-tracked\n").unwrap();
+
+    // `--no-autostash` overrides `rebase.autostash=true` and refuses dirty tree before fetch.
+    let refused = f2.env.run(
+        &f2.d,
+        &[
+            "-c",
+            "rebase.autostash=true",
+            "pull",
+            "--rebase",
+            "--no-autostash",
+        ],
+    );
+    assert!(
+        !refused.status.success(),
+        "--no-autostash must override rebase.autostash=true"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("unstaged changes"),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    // With `rebase.autostash=true` (no `--no-autostash`), dirty pull --rebase succeeds & preserves edit.
+    let ok = f2
+        .env
+        .run(&f2.d, &["-c", "rebase.autostash=true", "pull", "--rebase"]);
+    assert!(
+        ok.status.success(),
+        "rebase.autostash=true must stash and restore on pull --rebase; stderr:\n{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(f2.d.join("up3.txt").exists());
+    assert!(f2.d.join("loc.txt").exists());
+    assert_eq!(
+        fs::read_to_string(f2.d.join("m1.txt")).unwrap(),
+        "dirty-tracked\n"
+    );
+
+    // 2. `pull.autostash=true` overrides `rebase.autostash=false`.
+    let _m4 = f2.env.commit(&f2.up, "up4.txt", "up4\n", "up4");
+    let _loc2 = f2.env.commit(&f2.d, "loc2.txt", "loc2\n", "loc2");
+    fs::write(f2.d.join("m1.txt"), "dirty-pull-autostash\n").unwrap();
+    let ok2 = f2.env.run(
+        &f2.d,
+        &[
+            "-c",
+            "rebase.autostash=false",
+            "-c",
+            "pull.autostash=true",
+            "pull",
+            "--rebase",
+        ],
+    );
+    assert!(
+        ok2.status.success(),
+        "pull.autostash=true must override rebase.autostash=false; stderr:\n{}",
+        String::from_utf8_lossy(&ok2.stderr)
+    );
+    assert!(f2.d.join("up4.txt").exists());
+    assert_eq!(
+        fs::read_to_string(f2.d.join("m1.txt")).unwrap(),
+        "dirty-pull-autostash\n"
+    );
+}
+
+#[test]
+fn mp201_ac4_rebase_merges_preserves_merge_topology_and_detached_abort() {
+    // 1. `pull --rebase=merges` and `pull.rebase=merges` preserve local merge commit (2 parents).
+    for use_config in [false, true] {
+        let f2 = PlFixtureF2::new();
+        let m3 = f2.env.commit(&f2.up, "up_m3.txt", "u3\n", "up m3");
+
+        // Create a local side branch + merge commit on `main` in downstream.
+        f2.env.ok(&f2.d, &["switch", "-c", "local-side"]);
+        let _s1 = f2.env.commit(&f2.d, "side_a.txt", "sa\n", "side a");
+        f2.env.ok(&f2.d, &["switch", "main"]);
+        let _m_loc = f2.env.commit(&f2.d, "main_a.txt", "ma\n", "main a");
+        f2.env.ok(
+            &f2.d,
+            &["merge", "--no-ff", "-m", "merge local-side", "local-side"],
+        );
+
+        let out = if use_config {
+            f2.env.run(&f2.d, &["-c", "pull.rebase=merges", "pull"])
+        } else {
+            f2.env.run(&f2.d, &["pull", "--rebase=merges"])
+        };
+        assert!(
+            out.status.success(),
+            "use_config={use_config} pull rebase=merges failed; stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parents = f2.env.ok(&f2.d, &["log", "-1", "--format=%P"]);
+        assert_eq!(
+            parents.split_whitespace().count(),
+            2,
+            "use_config={use_config}: rebased merge commit must keep 2 parents, got: {parents}"
+        );
+        assert!(f2.d.join("up_m3.txt").exists());
+        assert!(f2.d.join("side_a.txt").exists());
+        assert!(f2.d.join("main_a.txt").exists());
+        let ancestors = f2.env.ok(&f2.d, &["log", "--format=%H"]);
+        assert!(
+            ancestors.contains(&m3),
+            "rebased history must include upstream commit {m3}"
+        );
+    }
+
+    // 2. Detached HEAD `pull --rebase` conflict -> `rebase --abort` restores detached HEAD cleanly.
+    let f2 = PlFixtureF2::new();
+    let _up_conflict = f2
+        .env
+        .commit(&f2.up, "shared.txt", "upstream-side\n", "up shared");
+    f2.env.ok(&f2.d, &["switch", "--detach", "HEAD"]);
+    let orig_detached = f2
+        .env
+        .commit(&f2.d, "shared.txt", "detached-side\n", "detached shared");
+    let conflict = f2.env.run(&f2.d, &["pull", "--rebase", "../up", "main"]);
+    assert!(
+        !conflict.status.success(),
+        "conflicting detached pull --rebase must stop on conflict"
+    );
+    f2.env.ok(&f2.d, &["rebase", "--abort"]);
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), orig_detached);
+    assert!(
+        f2.env.ok(&f2.d, &["branch", "--show-current"]).is_empty(),
+        "rebase --abort must restore detached HEAD state"
+    );
+}
+
+#[test]
+fn mp201_ac5_configured_remote_without_refspec_resolution_and_guidance() {
+    let f2 = PlFixtureF2::new();
+    let m3 = f2.env.commit(&f2.up, "remote_m3.txt", "m3\n", "m3");
+
+    // Create local branch `topic` with NO tracking remote.
+    f2.env.ok(&f2.d, &["switch", "-c", "topic"]);
+    let head_before = f2.env.ok(&f2.d, &["rev-parse", "HEAD"]);
+
+    // `libra pull origin` on untracked branch fetches `origin` refs AND emits Git guidance.
+    let out = f2.env.run(&f2.d, &["pull", "origin"]);
+    assert!(
+        !out.status.success(),
+        "pull <remote> on branch not tracking <remote> must refuse after fetch"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("You asked to pull from the remote 'origin', but did not specify"),
+        "expected Git non-default-remote guidance:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Because this is not the default configured remote"),
+        "stderr:\n{stderr}"
+    );
+    assert_eq!(
+        f2.env.ok(&f2.d, &["rev-parse", "HEAD"]),
+        head_before,
+        "HEAD must not move when branch does not track remote"
+    );
+    assert_eq!(
+        f2.env.ok(&f2.d, &["rev-parse", "refs/remotes/origin/main"]),
+        m3,
+        "remote.<name>.fetch must still have fetched origin/main"
+    );
+
+    // Now configure `topic` to track `origin/main` (different remote branch name!) and pull `origin`.
+    f2.env
+        .ok(&f2.d, &["branch", "--set-upstream-to=origin/main", "topic"]);
+    let ok = f2.env.run(&f2.d, &["pull", "--ff-only", "origin"]);
+    assert!(
+        ok.status.success(),
+        "pull origin must integrate branch.topic.merge (origin/main); stderr:\n{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), m3);
+}
+
+#[test]
+fn mp201_ac6_unborn_merge_preserves_staged_entries_while_rebase_refuses() {
+    let f3 = PlFixtureF3::new();
+    // Stage a non-overlapping file in the unborn child repo.
+    fs::write(f3.child.join("staged_local.txt"), "staged\n").unwrap();
+    f3.env.ok(&f3.child, &["add", "staged_local.txt"]);
+
+    // `pull --rebase` on unborn branch with staged entries MUST keep refusing before fetch.
+    let rebase_refused = f3
+        .env
+        .run(&f3.child, &["pull", "--rebase", "../parent", "main"]);
+    assert!(!rebase_refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&rebase_refused.stderr)
+            .contains("Updating an unborn branch with changes added to the index."),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&rebase_refused.stderr)
+    );
+
+    // `pull --no-rebase` on unborn branch with non-overlapping staged entries succeeds & preserves them.
+    let merge_ok = f3
+        .env
+        .run(&f3.child, &["pull", "--no-rebase", "../parent", "main"]);
+    assert!(
+        merge_ok.status.success(),
+        "unborn pull --no-rebase with non-overlapping staged file must succeed (DEFER-PL-09); stderr:\n{}",
+        String::from_utf8_lossy(&merge_ok.stderr)
+    );
+    assert_eq!(f3.env.ok(&f3.child, &["rev-parse", "HEAD"]), f3.p1);
+    assert_eq!(
+        fs::read_to_string(f3.child.join("staged_local.txt")).unwrap(),
+        "staged\n"
+    );
+    let status_out = f3.env.ok(&f3.child, &["status", "--porcelain"]);
+    assert!(
+        status_out.contains("A  staged_local.txt"),
+        "staged_local.txt must stay staged in index after unborn pull:\n{status_out}"
+    );
+}
+
+#[test]
+fn mp201_ac7_unmerged_index_reflog_verbose_and_fetch_head_format() {
+    let f2 = PlFixtureF2::new();
+    let m3 = f2.env.commit(&f2.up, "v1.txt", "v1\n", "v1");
+
+    // 1. Fast-forward pull records Git-compatible `pull:` reflog entry (TC-2123).
+    f2.env.ok(&f2.d, &["pull"]);
+    let reflog = f2.env.ok(&f2.d, &["reflog", "-n", "1"]);
+    assert!(
+        reflog.contains("pull: fast-forward"),
+        "expected pull reflog entry (TC-2123), got:\n{reflog}"
+    );
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), m3);
+
+    // 2. `pull -v` when already up to date prints `From ...` and `= [up to date]` (`DEFER-PL-10`).
+    let verbose_up_to_date = f2.env.run(&f2.d, &["pull", "-v"]);
+    assert!(
+        verbose_up_to_date.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&verbose_up_to_date.stderr)
+    );
+    let v_stderr = String::from_utf8_lossy(&verbose_up_to_date.stderr);
+    assert!(
+        v_stderr.contains("From ")
+            && v_stderr.contains(" = [up to date]")
+            && v_stderr.contains("-> origin/main"),
+        "pull -v must emit `= [up to date]` for unchanged tracked ref:\n{v_stderr}"
+    );
+
+    // 3. Anonymous pull prints ` * branch            HEAD       -> FETCH_HEAD` (`DEFER-PL-08`).
+    let anon = f2.env.run(&f2.d, &["pull", "../up"]);
+    assert!(anon.status.success());
+    let anon_stderr = String::from_utf8_lossy(&anon.stderr);
+    assert!(
+        anon_stderr.contains("From ../up") && anon_stderr.contains("-> FETCH_HEAD"),
+        "anonymous pull must emit FETCH_HEAD line:\n{anon_stderr}"
+    );
+
+    // 4. Unmerged index refuses with `Pulling is not possible because you have unmerged files.` (TC-2124).
+    let _up_c = f2.env.commit(&f2.up, "conf.txt", "up-conf\n", "up conf");
+    let _loc_c = f2.env.commit(&f2.d, "conf.txt", "loc-conf\n", "loc conf");
+    let sq = f2.env.run(&f2.d, &["pull", "--no-rebase", "--squash"]);
+    assert!(
+        !sq.status.success(),
+        "squash conflict must leave unmerged index"
+    );
+    let unmerged = f2.env.run(&f2.d, &["pull"]);
+    assert!(!unmerged.status.success());
+    let u_stderr = String::from_utf8_lossy(&unmerged.stderr);
+    assert!(
+        u_stderr.contains("Pulling is not possible because you have unmerged files."),
+        "expected TC-2124 unmerged-files message:\n{u_stderr}"
+    );
+}
+
+#[test]
+fn mp201_ac8_divergent_branches_without_config_refuses_with_guidance() {
+    let f2 = PlFixtureF2::new();
+    let _up = f2.env.commit(&f2.up, "div_up.txt", "up\n", "div up");
+    let loc = f2.env.commit(&f2.d, "div_loc.txt", "loc\n", "div loc");
+
+    // Unconfigured divergent pull refuses with exit 128 and Git's guidance (`DEFER-PL-02`).
+    let refused = f2.env.run(&f2.d, &["pull"]);
+    assert_eq!(
+        refused.status.code(),
+        Some(128),
+        "divergent unconfigured pull must exit 128; stderr:\n{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("Need to specify how to reconcile divergent branches."),
+        "missing divergent reconciliation error:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("pull.rebase") && stderr.contains("pull.ff"),
+        "missing reconciliation hints:\n{stderr}"
+    );
+    assert_eq!(
+        f2.env.ok(&f2.d, &["rev-parse", "HEAD"]),
+        loc,
+        "HEAD must stay untouched on divergent refusal"
+    );
+
+    // Passing `--no-rebase` or configuring `pull.rebase=false` reconciles via merge.
+    let merged = f2.env.run(&f2.d, &["pull", "--no-rebase"]);
+    assert!(
+        merged.status.success(),
+        "pull --no-rebase must reconcile divergent branches; stderr:\n{}",
+        String::from_utf8_lossy(&merged.stderr)
+    );
+    let parents = f2.env.ok(&f2.d, &["log", "-1", "--format=%P"]);
+    assert_eq!(parents.split_whitespace().count(), 2);
 }

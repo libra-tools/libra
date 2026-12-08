@@ -272,3 +272,7 @@ When **no** explicit positive revision is given and `<file>` is absent from `HEA
 
 - Adds `--indent-heuristic` and `--no-indent-heuristic` (last-wins; overrides `diff.indentHeuristic`) for hunk/line attribution parity (`t4061`).
 - Supports `old..new` commit range specifications in `libra blame old..new <file>`.
+## Wave AF Notes (`LSD-01` — closes `#548`)
+
+- **Full ignore-rev & reverse parity (`DEFER-548-02/04`)**: `--ignore-rev` and `--ignore-revs-file` support annotated tag peeling, repeated/mixed cascading, and merge-commit ignoring; `--reverse` supports non-`--first-parent` merge DAGs and lifts previously forbidden modifier combinations.
+- **Additional blame options (`DEFER-548-01/03/05`)**: supports `-L :<funcname>`, `-n` / `--show-number`, `--contents <FILE>`, `--color-lines`, `--color-by-age`, `--score-debug`, `--progress` / `--no-progress`, `--show-stats`, full porcelain `previous` headers, and Windows staged-worktree blame.

@@ -205,3 +205,6 @@ log --graph keeps topological order across interleaved dates
 - `LSD-14`（`#959`）：新增 `color.decorate.stash`、`color.decorate.grafted`、规范 SGR 顺序与 `refs/stash`/grafted 装饰。
 - `LSD-16`（`#961`）：`-L` `+count`/`-count`、基于树的 EOF/cannot-be-traced 校验及新增 `--full-diff`（`-L --full-diff` 路径前 exit-128 守卫）。
 - 2026-12-06（Wave AE `DFP-28` / `#913`）：`log -p` 接入按驱动 `diff.<driver>.xfuncname`/`funcname` 块头函数名规则。
+## Wave AF（2026-12-07，`CSR2-03` / `LSD-03` / `LSD-19` / `LSD-21`..`LSD-26`）
+
+- 交付 `--cc -p --stat --color-moved`、`--summary`、`--word-diff*` + `-L`、`--line-prefix`/`--binary`/`--inter-hunk-context`/`--output-indicator-{new,old,context}`/`--full-diff`、`--find-object`、`log -R` / `-L -R`、`--no-color-moved-ws` 与全模式 `--diff-filter`。

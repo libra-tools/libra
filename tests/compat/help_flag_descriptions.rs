@@ -89,6 +89,7 @@ const COMMANDS: &[&str] = &[
     "fetch",
     "pull",
     "fsck",
+    "pack-refs",
     "revert",
     "reflog",
     "open",

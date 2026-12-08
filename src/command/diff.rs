@@ -293,7 +293,11 @@ pub struct DiffArgs {
     /// Select change kinds by Git status letters. Uppercase letters include;
     /// lowercase letters exclude. Supported letters are A,C,D,M,R,T,U,X,B; `*`
     /// retains the whole set when any record matches the other criteria.
-    #[clap(long = "diff-filter", value_name = "FILTER")]
+    #[clap(
+        long = "diff-filter",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
     pub diff_filter: Option<String>,
 
     /// Show only file pairs where the number of non-overlapping occurrences of
@@ -561,8 +565,21 @@ pub struct DiffArgs {
     /// Whitespace rules for moved-line detection (`--color-moved-ws=<modes>`):
     /// `no`, `ignore-space-at-eol`, `ignore-space-change`, `ignore-all-space`,
     /// comma-separated; `no` clears every earlier mode.
-    #[clap(long = "color-moved-ws", value_name = "modes", value_delimiter = ',')]
+    #[clap(
+        long = "color-moved-ws",
+        value_name = "modes",
+        value_delimiter = ',',
+        overrides_with = "no_color_moved_ws"
+    )]
     pub color_moved_ws: Vec<String>,
+
+    /// Do not ignore whitespace when performing move detection (last of
+    /// `--color-moved-ws`/`--no-color-moved-ws` wins).
+    #[clap(
+        long = "no-color-moved-ws",
+        overrides_with_all = ["color_moved_ws", "no_color_moved_ws"]
+    )]
+    pub no_color_moved_ws: bool,
 
     /// Do not color moved lines differently from added/removed lines (the default;
     /// countermands an earlier `--color-moved`).
@@ -700,6 +717,38 @@ pub struct DiffArgs {
     /// `--no-ext-diff` is given. Has no effect when `diff.external` is unset.
     #[clap(long = "ext-diff", overrides_with = "no_ext_diff")]
     pub ext_diff: bool,
+
+    /// Prepend an additional prefix to every line of output (`--line-prefix=<PREFIX>`).
+    #[clap(
+        long = "line-prefix",
+        value_name = "PREFIX",
+        allow_hyphen_values = true
+    )]
+    pub line_prefix: Option<String>,
+
+    /// Specify the character used to indicate new lines in generated patches.
+    #[clap(
+        long = "output-indicator-new",
+        value_name = "CHAR",
+        allow_hyphen_values = true
+    )]
+    pub output_indicator_new: Option<String>,
+
+    /// Specify the character used to indicate old lines in generated patches.
+    #[clap(
+        long = "output-indicator-old",
+        value_name = "CHAR",
+        allow_hyphen_values = true
+    )]
+    pub output_indicator_old: Option<String>,
+
+    /// Specify the character used to indicate context lines in generated patches.
+    #[clap(
+        long = "output-indicator-context",
+        value_name = "CHAR",
+        allow_hyphen_values = true
+    )]
+    pub output_indicator_context: Option<String>,
 
     /// Populated by `resolve_positional_revisions` when 3+ positional revisions
     /// are given (`<result> <parent1> <parent2>...`).
@@ -995,6 +1044,9 @@ pub enum DiffError {
     #[error("invalid argument to diff-filter: '{0}'")]
     InvalidDiffFilter(String),
 
+    #[error("unknown change class '{ch}' in --diff-filter={raw}")]
+    UnknownDiffFilterClass { ch: char, raw: String },
+
     #[error("invalid {flag} regex '{pattern}': {detail}")]
     InvalidPickaxeRegex {
         flag: &'static str,
@@ -1110,9 +1162,11 @@ impl From<DiffError> for CliError {
             DiffError::InvalidColorMoved(_) => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("expected no, default, plain, blocks, zebra, or dimmed-zebra"),
-            DiffError::InvalidDiffFilter(_) => CliError::command_usage(message)
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-                .with_hint("use status letters A,C,D,M,R,T,U,X,B; lowercase excludes, and '*' selects all when any requested kind matches"),
+            DiffError::InvalidDiffFilter(_) | DiffError::UnknownDiffFilterClass { .. } => {
+                CliError::command_usage(message)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_hint("use status letters A,C,D,M,R,T,U,X,B; lowercase excludes, and '*' selects all when any requested kind matches")
+            }
             DiffError::InvalidPickaxeRegex { .. } => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("use a valid regular expression with -G or -S --pickaxe-regex, for example: libra diff -G'handler_[0-9]+'"),
@@ -1156,12 +1210,67 @@ pub async fn execute(args: DiffArgs) {
     }
 }
 
+/// Resolved `--output-indicator-{new,old,context}` characters (Git `diff.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OutputIndicators {
+    pub(crate) new: char,
+    pub(crate) old: char,
+    pub(crate) context: char,
+}
+
+impl Default for OutputIndicators {
+    fn default() -> Self {
+        Self {
+            new: '+',
+            old: '-',
+            context: ' ',
+        }
+    }
+}
+
+impl OutputIndicators {
+    pub(crate) fn is_default(self) -> bool {
+        self.new == '+' && self.old == '-' && self.context == ' '
+    }
+}
+
+fn parse_single_indicator(flag_name: &str, raw: Option<&str>, default: char) -> CliResult<char> {
+    let Some(value) = raw else {
+        return Ok(default);
+    };
+    let mut chars = value.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Ok(ch),
+        _ => Err(CliError::command_usage(format!(
+            "{flag_name} expects a character, got '{value}'"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)),
+    }
+}
+
+pub(crate) fn parse_output_indicators(
+    new: Option<&str>,
+    old: Option<&str>,
+    context: Option<&str>,
+) -> CliResult<OutputIndicators> {
+    Ok(OutputIndicators {
+        new: parse_single_indicator("output-indicator-new", new, '+')?,
+        old: parse_single_indicator("output-indicator-old", old, '-')?,
+        context: parse_single_indicator("output-indicator-context", context, ' ')?,
+    })
+}
+
 pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()> {
-    // Validate `-B[<n>][/<m>]` syntax up front so invalid thresholds fail with
-    // usage error 129 even before repo/no-index branching.
+    // Validate `-B[<n>][/<m>]` and `--output-indicator-*` syntax up front so
+    // invalid arguments fail with usage error 129 even before repo/no-index branching.
     if let Some(raw) = args.break_rewrites.as_deref() {
         options::parse_break_rewrites_option(raw).map_err(CliError::from)?;
     }
+    let _ = parse_output_indicators(
+        args.output_indicator_new.as_deref(),
+        args.output_indicator_old.as_deref(),
+        args.output_indicator_context.as_deref(),
+    )?;
     if args.combined_all_paths && !args.combined_diff {
         return Err(
             CliError::fatal("--combined-all-paths makes no sense without -c or --cc")
@@ -4140,6 +4249,75 @@ fn resolve_word_diff_mode(value: &str) -> CliResult<Option<WordDiffMode>> {
     }
 }
 
+/// Validate `--word-diff` / `--word-diff-regex` / `--color-words` arguments
+/// without requiring a full `DiffArgs` struct (shared by `log`).
+pub(crate) fn validate_word_diff_args(
+    word_diff: Option<&str>,
+    word_diff_regex: Option<&str>,
+    color_words: Option<&str>,
+) -> CliResult<()> {
+    let _ = resolve_word_diff_parts(word_diff, word_diff_regex, color_words)?;
+    Ok(())
+}
+
+/// Transform a unified patch string (such as a `-L`-sliced patch in `log`)
+/// using the shared `--word-diff` / `--word-diff-regex` / `--color-words`
+/// pipeline.
+pub(crate) fn word_diff_transform_patch(
+    patch: &str,
+    word_diff: Option<&str>,
+    word_diff_regex: Option<&str>,
+    color_words: Option<&str>,
+    color_enabled: bool,
+) -> CliResult<String> {
+    let resolved = resolve_word_diff_parts(word_diff, word_diff_regex, color_words)?;
+    let Some(mode) = resolved.mode else {
+        return Ok(patch.to_string());
+    };
+    let color = mode == WordDiffMode::Color && color_enabled;
+    Ok(word_diff_transform(
+        patch,
+        mode,
+        color,
+        resolved.regex.as_ref(),
+    ))
+}
+
+fn resolve_word_diff_parts(
+    word_diff: Option<&str>,
+    word_diff_regex: Option<&str>,
+    color_words: Option<&str>,
+) -> CliResult<ResolvedWordDiff> {
+    let explicit_mode = match word_diff {
+        Some(value) => Some(resolve_word_diff_mode(value)?),
+        None => None,
+    };
+    let mode = if color_words.is_some() {
+        Some(WordDiffMode::Color)
+    } else {
+        match explicit_mode {
+            Some(mode) => mode,
+            None if word_diff_regex.is_some() => Some(WordDiffMode::Plain),
+            None => None,
+        }
+    };
+    let regex_source = word_diff_regex.or_else(|| color_words.filter(|s| !s.is_empty()));
+    let regex = regex_source
+        .map(|pattern| {
+            regex::Regex::new(pattern).map_err(|error| {
+                CliError::command_usage(format!("invalid --word-diff-regex '{pattern}': {error}"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_hint("use a valid Rust regular expression for word matching")
+            })
+        })
+        .transpose()?;
+    Ok(ResolvedWordDiff {
+        mode,
+        regex,
+        force_auto_color: color_words.is_some(),
+    })
+}
+
 fn resolve_word_diff_options(args: &DiffArgs) -> CliResult<ResolvedWordDiff> {
     // Preserve the distinction between an absent mode and explicit `none`:
     // --word-diff-regex alone implies plain, while explicit none disables it.
@@ -4356,6 +4534,7 @@ fn normalize_word_changes(changes: Vec<(ChangeTag, &str)>) -> Vec<(ChangeTag, &s
             i += 1;
         }
         let run = &changes[start..i];
+        let continued_from_newline = start > 0 && changes[start - 1] == (run_tag, "\n");
         let first_word = run.iter().position(|(_, t)| !is_delimiter_whitespace(t));
         let keep_boundary = run_tag == ChangeTag::Insert;
         match first_word {
@@ -4375,10 +4554,19 @@ fn normalize_word_changes(changes: Vec<(ChangeTag, &str)>) -> Vec<(ChangeTag, &s
                     .iter()
                     .rposition(|(_, t)| !is_delimiter_whitespace(t))
                     .expect("INVARIANT: run contains a non-whitespace token (first_word matched)");
+                let effective_first = if keep_boundary && continued_from_newline {
+                    0
+                } else {
+                    first
+                };
                 if keep_boundary {
-                    out.extend(run[..first].iter().map(|&(_, t)| (ChangeTag::Equal, t)));
+                    out.extend(
+                        run[..effective_first]
+                            .iter()
+                            .map(|&(_, t)| (ChangeTag::Equal, t)),
+                    );
                 }
-                out.extend_from_slice(&run[first..=last]);
+                out.extend_from_slice(&run[effective_first..=last]);
                 if keep_boundary {
                     out.extend(run[last + 1..].iter().map(|&(_, t)| (ChangeTag::Equal, t)));
                 }
@@ -4528,9 +4716,18 @@ fn regex_word_changes(old: &str, new: &str, regex: &regex::Regex) -> Vec<(Change
     // an all-delete input would otherwise turn delimiter placement into O(n²).
     let mut next_new_indices = vec![None; indexed.len()];
     let mut next_new_index = None;
+    // Also track whether any non-newline inserted word follows each position:
+    // trailing non-word punctuation/lines after the final inserted word stay
+    // `Equal` (matching Git's `diff_words_flush`, e.g. `{+return a + b+};\n}\n`).
+    let mut has_later_inserted_word = vec![false; indexed.len()];
+    let mut seen_inserted_word = false;
     for position in (0..indexed.len()).rev() {
-        if indexed[position].new_index.is_some() {
-            next_new_index = indexed[position].new_index;
+        has_later_inserted_word[position] = seen_inserted_word;
+        if let Some(new_idx) = indexed[position].new_index {
+            next_new_index = Some(new_idx);
+            if indexed[position].tag == ChangeTag::Insert && !new_tokens[new_idx].newline {
+                seen_inserted_word = true;
+            }
         }
         next_new_indices[position] = next_new_index;
     }
@@ -4589,7 +4786,9 @@ fn regex_word_changes(old: &str, new: &str, regex: &regex::Regex) -> Vec<(Change
                 let new_token = new_tokens[change
                     .new_index
                     .expect("INVARIANT: insert word change has a new index")];
-                let gap_tag = if new_full_change[new_token.line] {
+                let gap_tag = if new_full_change[new_token.line]
+                    && (!new_token.newline || has_later_inserted_word[position])
+                {
                     ChangeTag::Insert
                 } else {
                     ChangeTag::Equal
@@ -5445,14 +5644,20 @@ pub(crate) fn parse_diff_filter(raw: Option<&str>) -> Result<Option<DiffFilter>,
             normalized,
             'A' | 'C' | 'D' | 'M' | 'R' | 'T' | 'U' | 'X' | 'B'
         ) {
-            return Err(DiffError::InvalidDiffFilter(raw.to_string()));
+            return Err(DiffError::UnknownDiffFilterClass {
+                ch: value,
+                raw: raw.to_string(),
+            });
         }
         if value.is_ascii_lowercase() {
             exclude.insert(normalized);
         } else if value.is_ascii_uppercase() {
             include.insert(normalized);
         } else {
-            return Err(DiffError::InvalidDiffFilter(raw.to_string()));
+            return Err(DiffError::UnknownDiffFilterClass {
+                ch: value,
+                raw: raw.to_string(),
+            });
         }
     }
     Ok(Some(DiffFilter {
@@ -5468,6 +5673,11 @@ impl DiffFilter {
     pub(crate) fn allows(&self, status: char) -> bool {
         !self.exclude.contains(&status)
             && (self.include.is_empty() || self.include.contains(&status))
+    }
+
+    /// Whether `*` all-or-none selection is enabled on this filter.
+    pub(crate) fn is_all_or_none(&self) -> bool {
+        self.all_or_none
     }
 }
 
@@ -10846,6 +11056,7 @@ async fn diff_text(
         rotate_to: None,
         skip_to: None,
         color_moved_ws: Vec::new(),
+        no_color_moved_ws: false,
         no_relative: false,
         relative: None,
         indent_heuristic: false,
@@ -10853,6 +11064,10 @@ async fn diff_text(
         textconv: false,
         no_textconv: false,
         ext_diff: false,
+        line_prefix: None,
+        output_indicator_new: None,
+        output_indicator_old: None,
+        output_indicator_context: None,
         plumbing_stat_only: false,
         combined_revisions: Vec::new(),
     };
@@ -11478,8 +11693,18 @@ mod test {
         assert!(files.is_empty(), "no T means the all-or-none set is empty");
         assert!(matches!(
             parse_diff_filter(Some("Q")),
-            Err(DiffError::InvalidDiffFilter(value)) if value == "Q"
+            Err(DiffError::UnknownDiffFilterClass { ch: 'Q', ref raw }) if raw == "Q"
         ));
+        let bogus_err = parse_diff_filter(Some("bogus")).expect_err("bogus must fail");
+        assert_eq!(
+            bogus_err.to_string(),
+            "unknown change class 'o' in --diff-filter=bogus"
+        );
+        let hyphen_err = parse_diff_filter(Some("--format=%s")).expect_err("hyphen must fail");
+        assert_eq!(
+            hyphen_err.to_string(),
+            "unknown change class '-' in --diff-filter=--format=%s"
+        );
         assert!(matches!(
             parse_diff_filter(Some("")),
             Err(DiffError::InvalidDiffFilter(value)) if value.is_empty()

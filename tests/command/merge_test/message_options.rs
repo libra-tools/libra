@@ -1176,3 +1176,147 @@ fn commit_subject_sha256_format() {
     );
     assert_eq!(head_subject(path), format!("Merge commit '{sha256_oid}'"));
 }
+
+/// CSN-13 (#982 / TC-1843 / t7604#7): column-0 scissors truncation, indented
+/// cut-line preservation, explicit `--cleanup=scissors -F` without `-e`,
+/// `core.commentChar`, `commit.cleanup` config fallback, trailing `\n`, and
+/// conflicted `MERGE_MSG` scissors block.
+#[test]
+fn csn13_merge_column0_scissors_comment_char_and_trailing_newline() {
+    // 1. Explicit `merge --cleanup=scissors -F <msg>` without `-e` truncates
+    //    at column-0 cut-line, preserves indented cut-line, honors
+    //    `core.commentChar=;`, and preserves a trailing `\n`.
+    let repo = divergent_merge_repo();
+    let path = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "core.commentChar", ";"], path),
+        "set core.commentChar=;",
+    );
+    let msg_file = path.join("tc1843.txt");
+    fs::write(
+        &msg_file,
+        "custom merge\n\n  ; ------------------------ >8 ------------------------\nkeep indented\n; keep comment\n; ------------------------ >8 ------------------------\ndropped tail\n",
+    )
+    .expect("write tc1843 message file");
+    let msg_file_s = msg_file.to_string_lossy().into_owned();
+    assert_cli_success(
+        &run_libra_command(
+            &["merge", "--cleanup=scissors", "-F", &msg_file_s, "feature"],
+            path,
+        ),
+        "merge --cleanup=scissors -F without -e",
+    );
+    let raw_out = run_libra_command(&["cat-file", "commit", "HEAD"], path);
+    assert_cli_success(&raw_out, "cat-file commit HEAD");
+    let raw = String::from_utf8(raw_out.stdout).expect("utf8 commit");
+    let (_, body) = raw.split_once("\n\n").expect("commit body");
+    assert_eq!(
+        body,
+        "custom merge\n\n  ; ------------------------ >8 ------------------------\nkeep indented\n; keep comment\n",
+        "explicit merge --cleanup=scissors -F must truncate at column-0 cut-line, keep indented cut-line and comments above it, and preserve trailing newline"
+    );
+
+    // 2. Same with `-e` (`--edit`) + no-op editor + `core.commentChar=;`.
+    #[cfg(unix)]
+    {
+        let repo = divergent_merge_repo();
+        let path = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "core.commentChar", ";"], path),
+            "set core.commentChar=;",
+        );
+        let msg_file = path.join("tc1843-edit.txt");
+        fs::write(
+            &msg_file,
+            "edited merge\n  ; ------------------------ >8 ------------------------\nkept\n; ------------------------ >8 ------------------------\ndropped\n",
+        )
+        .expect("write tc1843 edit message");
+        let msg_file_s = msg_file.to_string_lossy().into_owned();
+        let editor = path.join("noop-ed.sh");
+        fs::write(&editor, "#!/bin/sh\nexit 0\n").expect("write noop editor");
+        fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).expect("chmod editor");
+        let editor_s = editor.to_string_lossy().into_owned();
+        assert_cli_success(
+            &run_libra_command_with_stdin_and_env(
+                &[
+                    "merge",
+                    "--cleanup=scissors",
+                    "-e",
+                    "-F",
+                    &msg_file_s,
+                    "feature",
+                ],
+                path,
+                "",
+                &[("GIT_EDITOR", editor_s.as_str())],
+            ),
+            "merge --cleanup=scissors -e -F",
+        );
+        let raw_out = run_libra_command(&["cat-file", "commit", "HEAD"], path);
+        assert_cli_success(&raw_out, "cat-file commit HEAD");
+        let raw = String::from_utf8(raw_out.stdout).expect("utf8 commit");
+        let (_, body) = raw.split_once("\n\n").expect("commit body");
+        assert_eq!(
+            body,
+            "edited merge\n  ; ------------------------ >8 ------------------------\nkept\n"
+        );
+    }
+
+    // 3. `merge --edit` with default cleanup honors `core.commentChar=;` (never hardcoding '#')
+    //    and preserves trailing `\n`.
+    #[cfg(unix)]
+    {
+        let repo = divergent_merge_repo();
+        let path = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "core.commentChar", ";"], path),
+            "set core.commentChar=;",
+        );
+        let editor = write_editor(
+            path,
+            "semi-editor.sh",
+            "title\n# keep hash line\n; strip semi line\nbody\n",
+        );
+        assert_cli_success(
+            &run_libra_command_with_stdin_and_env(
+                &["merge", "--edit", "feature"],
+                path,
+                "",
+                &[("GIT_EDITOR", editor.as_str())],
+            ),
+            "merge --edit with core.commentChar=;",
+        );
+        let raw_out = run_libra_command(&["cat-file", "commit", "HEAD"], path);
+        assert_cli_success(&raw_out, "cat-file commit HEAD");
+        let raw = String::from_utf8(raw_out.stdout).expect("utf8 commit");
+        let (_, body) = raw.split_once("\n\n").expect("commit body");
+        assert_eq!(body, "title\n# keep hash line\nbody\n");
+    }
+
+    // 4. Conflicted regular `merge` with `commit.cleanup=scissors` writes the
+    //    4-line scissors block directly above `<cc> Conflicts:\n<cc>\t<path>` in `MERGE_MSG`.
+    let repo = conflicted_merge_repo();
+    let path = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "commit.cleanup", "scissors"], path),
+        "set commit.cleanup=scissors",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "core.commentChar", ";"], path),
+        "set core.commentChar=;",
+    );
+    let conflict = run_libra_command(&["merge", "feature"], path);
+    assert_eq!(conflict.status.code(), Some(1), "expected merge conflict");
+    let merge_msg = fs::read_to_string(path.join(".libra/MERGE_MSG")).expect("read MERGE_MSG");
+    assert!(
+        merge_msg.contains(
+            "; ------------------------ >8 ------------------------\n\
+             ; Do not modify or remove the line above.\n\
+             ; Everything below it will be ignored.\n\
+             ;\n\
+             ; Conflicts:\n\
+             ;\tshared.txt\n"
+        ),
+        "conflicted MERGE_MSG missing scissors cut-line block:\n{merge_msg}"
+    );
+}

@@ -515,3 +515,8 @@ pull 冲突退出码为 **1**；可快进脏工作区/未跟踪冲突拒绝为 *
 ## Wave AE 补充说明（`CFP-24`、`MP2-08`）
 
 - 支持无目标标签 refspec DWIM（`libra pull origin v1.0`），并在未设置 `pull.ff` 时继承 `merge.ff`（关闭 `DEFER-I997-01`）。
+## Wave AF 补充说明（`MP2-01` — 收口 `#532` 并 100% 闭环 `MP2` 21/21）
+
+- **签名校验（`pull.verifySignatures`）**：按 `pull.verifySignatures` > `merge.verifySignatures` 级联，并支持 `--verify-signatures` / `--no-verify-signatures` 末次生效覆盖。
+- **Rebase 与 Autostash 全量对齐（`DEFER-PL-04/05/06/12`）**：支持 `--depth --rebase`、`--rebase=merges`/`m` 与 `pull.rebase=merges`、分离 HEAD `pull --rebase`（含 `--abort`）、`--no-autostash` 与 `pull.autostash`/`rebase.autostash`（`rebase-aux.json` 持有 autostash）。
+- **目标解析、未出生/未合并与报告对齐（`DEFER-PL-02/03/07/08/09/10`）**：`pull <configured-remote>` 遵循 `remote.<name>.fetch` 与跟踪引导；未出生分支非 rebase 合并保留非重叠暂存条目；未合并索引退出 `1` 拒绝；记录 pull reflog；`-v` 输出 `= [up to date]` 与对齐的 `FETCH_HEAD`/rebase 摘要；未配置分叉分支退出 `128` 并给出调和引导。

@@ -1829,6 +1829,391 @@ impl LocalStorage {
             }
         }
     }
+
+    /// Read the raw `"<type> <size>\0"` header of a loose object without
+    /// rejecting unknown object type names (used by `cat-file --allow-unknown-type`).
+    /// Consults `objects_dir` and any transitive alternates, refusing symlinks
+    /// and enforcing bounded header reads.
+    pub fn read_raw_loose_header(
+        objects_dir: &Path,
+        hash: &ObjectHash,
+    ) -> Result<Option<(String, u64)>, GitError> {
+        let hex = hash.to_string();
+        if hex.len() < 4 {
+            return Ok(None);
+        }
+        let mut dirs = Vec::with_capacity(1);
+        dirs.push(objects_dir.to_path_buf());
+        dirs.extend(crate::internal::alternates::resolve_chain(objects_dir));
+
+        for dir in dirs {
+            let loose = dir.join(&hex[..2]).join(&hex[2..]);
+            match fs::symlink_metadata(&loose) {
+                Ok(meta) if meta.is_file() => {
+                    return Self::parse_raw_loose_header_file(&loose).map(Some);
+                }
+                Ok(_) => {
+                    return Err(GitError::InvalidObjectInfo(format!(
+                        "object path '{}' is not a regular file",
+                        loose.display()
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(GitError::IOError(error)),
+            }
+        }
+        Ok(None)
+    }
+
+    fn parse_raw_loose_header_file(path: &Path) -> Result<(String, u64), GitError> {
+        let file = fs::File::open(path).map_err(GitError::IOError)?;
+        let mut decoder =
+            flate2::read::ZlibDecoder::new(file.take(MAX_TYPE_PROBE_COMPRESSED_HEADER));
+        let mut header = Vec::with_capacity(MAX_TYPE_PROBE_LOOSE_HEADER);
+        loop {
+            if header.len() == MAX_TYPE_PROBE_LOOSE_HEADER {
+                return Err(GitError::InvalidObjectInfo(format!(
+                    "loose object header at '{}' exceeds {MAX_TYPE_PROBE_LOOSE_HEADER} bytes",
+                    path.display()
+                )));
+            }
+            let mut byte = [0u8; 1];
+            decoder.read_exact(&mut byte).map_err(|error| {
+                GitError::InvalidObjectInfo(format!(
+                    "cannot read loose object header at '{}': {error}",
+                    path.display()
+                ))
+            })?;
+            if byte[0] == 0 {
+                break;
+            }
+            header.push(byte[0]);
+        }
+        let text = std::str::from_utf8(&header).map_err(|error| {
+            GitError::InvalidObjectInfo(format!(
+                "loose object header at '{}' is not UTF-8: {error}",
+                path.display()
+            ))
+        })?;
+        let (kind, size_str) = text.split_once(' ').ok_or_else(|| {
+            GitError::InvalidObjectInfo(format!(
+                "loose object at '{}' has an invalid header",
+                path.display()
+            ))
+        })?;
+        if kind.is_empty() || size_str.is_empty() || size_str.contains(' ') {
+            return Err(GitError::InvalidObjectInfo(format!(
+                "loose object at '{}' has an invalid header",
+                path.display()
+            )));
+        }
+        let size = size_str.parse::<u64>().map_err(|_| {
+            GitError::InvalidObjectInfo(format!(
+                "loose object at '{}' has an invalid header",
+                path.display()
+            ))
+        })?;
+        Ok((kind.to_string(), size))
+    }
+
+    fn read_idx_entries_with_offsets(
+        idx_file: &Path,
+        hash_kind: HashKind,
+    ) -> Result<Vec<(ObjectHash, u64)>, io::Error> {
+        let mut file = fs::File::open(idx_file)?;
+        let file_len = file.seek(io::SeekFrom::End(0))?;
+        file.seek(io::SeekFrom::Start(0))?;
+        let (version, fanout) = Self::read_idx_fanout_from_open(&mut file)?;
+        let object_count = u64::from(fanout[255]);
+        let hash_size = hash_kind.size() as u64;
+        let minimum_len = match version {
+            IdxVersion::V1 => FANOUT + object_count.saturating_mul(24),
+            IdxVersion::V2 => FANOUT + 8 + object_count.saturating_mul(hash_size + 8),
+        };
+        if file_len < minimum_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "pack index object tables are truncated",
+            ));
+        }
+        let count_usize = usize::try_from(object_count).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pack index object count overflow",
+            )
+        })?;
+        let mut entries = Vec::with_capacity(count_usize);
+        match version {
+            IdxVersion::V1 => {
+                if hash_size != 20 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "pack index v1 only supports sha1",
+                    ));
+                }
+                file.seek(io::SeekFrom::Start(FANOUT))?;
+                for _ in 0..object_count {
+                    let offset = u64::from(file.read_u32::<BigEndian>()?);
+                    let hash = ObjectHash::from_stream_for_kind(hash_kind, &mut file)?;
+                    entries.push((hash, offset));
+                }
+            }
+            IdxVersion::V2 => {
+                let names_offset = FANOUT + 8;
+                file.seek(io::SeekFrom::Start(names_offset))?;
+                let mut hashes = Vec::with_capacity(count_usize);
+                for _ in 0..object_count {
+                    hashes.push(ObjectHash::from_stream_for_kind(hash_kind, &mut file)?);
+                }
+                let offsets_pos = names_offset + object_count * hash_size + object_count * 4;
+                file.seek(io::SeekFrom::Start(offsets_pos))?;
+                let mut raw_offsets = Vec::with_capacity(count_usize);
+                for _ in 0..object_count {
+                    raw_offsets.push(file.read_u32::<BigEndian>()?);
+                }
+                let large_offsets_pos = offsets_pos + object_count * 4;
+                for (hash, raw_offset) in hashes.into_iter().zip(raw_offsets) {
+                    let offset = if raw_offset & 0x8000_0000 != 0 {
+                        let large_index = u64::from(raw_offset & 0x7fff_ffff);
+                        let pos = large_offsets_pos.saturating_add(large_index.saturating_mul(8));
+                        if large_index >= object_count
+                            || pos.saturating_add(8).saturating_add(hash_size * 2) > file_len
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "pack index large offset points outside its table",
+                            ));
+                        }
+                        file.seek(io::SeekFrom::Start(pos))?;
+                        file.read_u64::<BigEndian>()?
+                    } else {
+                        u64::from(raw_offset)
+                    };
+                    entries.push((hash, offset));
+                }
+            }
+        }
+        Ok(entries)
+    }
+}
+
+/// On-disk storage metadata for one Git object (loose or packed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectDiskInfo {
+    /// Compressed bytes occupied on disk (loose file length or pack entry span).
+    pub disk_size: u64,
+    /// Immediate delta base OID if stored as OFS_DELTA or REF_DELTA in a pack;
+    /// `None` for loose objects and non-delta packed objects.
+    pub delta_base: Option<ObjectHash>,
+}
+
+struct IndexedPackMeta {
+    pack_path: PathBuf,
+    trailer_start: u64,
+    /// `(offset, hash)` sorted ascending by `offset` for span & OFS_DELTA lookup.
+    by_offset: Vec<(u64, ObjectHash)>,
+    /// `hash -> index into by_offset`.
+    by_hash: HashMap<ObjectHash, usize>,
+}
+
+/// Cached reader for on-disk object size, delta base, and pack membership
+/// across an object store and its transitive alternates.
+pub struct DiskInfoReader {
+    object_dirs: Vec<PathBuf>,
+    hash_kind: HashKind,
+    packs_loaded: bool,
+    packs: Vec<IndexedPackMeta>,
+}
+
+impl DiskInfoReader {
+    /// Create a cached disk-info reader rooted at `objects_dir` (including
+    /// any transitive `objects/info/alternates` stores).
+    pub fn new(objects_dir: &Path) -> Self {
+        let mut object_dirs = vec![objects_dir.to_path_buf()];
+        object_dirs.extend(crate::internal::alternates::resolve_chain(objects_dir));
+        Self {
+            object_dirs,
+            hash_kind: git_internal::hash::get_hash_kind(),
+            packs_loaded: false,
+            packs: Vec::new(),
+        }
+    }
+
+    fn ensure_packs_loaded(&mut self) -> Result<(), GitError> {
+        if self.packs_loaded {
+            return Ok(());
+        }
+        self.packs_loaded = true;
+        let hash_size = self.hash_kind.size() as u64;
+        for dir in &self.object_dirs {
+            let pack_dir = dir.join("pack");
+            let snapshot = LocalStorage::pack_snapshot(&pack_dir)?;
+            for idx_path in snapshot.ready_indexes {
+                let pack_path = idx_path.with_extension("pack");
+                let Ok(pack_meta) = fs::metadata(&pack_path) else {
+                    continue;
+                };
+                if !pack_meta.is_file() {
+                    continue;
+                }
+                let Some(trailer_start) = pack_meta.len().checked_sub(hash_size) else {
+                    continue;
+                };
+                let Ok(entries) =
+                    LocalStorage::read_idx_entries_with_offsets(&idx_path, self.hash_kind)
+                else {
+                    continue;
+                };
+                let mut by_offset: Vec<(u64, ObjectHash)> =
+                    entries.into_iter().map(|(h, off)| (off, h)).collect();
+                by_offset.sort_unstable_by_key(|&(off, _)| off);
+                let mut by_hash = HashMap::with_capacity(by_offset.len());
+                for (idx, &(_, hash)) in by_offset.iter().enumerate() {
+                    by_hash.entry(hash).or_insert(idx);
+                }
+                self.packs.push(IndexedPackMeta {
+                    pack_path,
+                    trailer_start,
+                    by_offset,
+                    by_hash,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Return whether `hash` is stored in any indexed packfile (primary or alternate).
+    pub fn is_packed(&mut self, hash: &ObjectHash) -> Result<bool, GitError> {
+        self.ensure_packs_loaded()?;
+        Ok(self
+            .packs
+            .iter()
+            .any(|pack| pack.by_hash.contains_key(hash)))
+    }
+
+    /// Return the full set of object IDs present in all indexed packs.
+    pub fn packed_object_set(&mut self) -> Result<HashSet<ObjectHash>, GitError> {
+        self.ensure_packs_loaded()?;
+        let mut set = HashSet::new();
+        for pack in &self.packs {
+            set.extend(pack.by_hash.keys().copied());
+        }
+        Ok(set)
+    }
+
+    /// List every packed object ID in pack-offset order across all ready packs
+    /// (deduplication left to callers such as `cat-file --unordered`).
+    pub fn list_packed_objects_in_offset_order(&mut self) -> Result<Vec<ObjectHash>, GitError> {
+        self.ensure_packs_loaded()?;
+        let total: usize = self.packs.iter().map(|p| p.by_offset.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for pack in &self.packs {
+            for &(_, hash) in &pack.by_offset {
+                out.push(hash);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Inspect on-disk size and immediate delta base for `hash`.
+    /// Checks loose objects first (primary then alternates), then indexed packs.
+    pub fn object_disk_info(
+        &mut self,
+        hash: &ObjectHash,
+    ) -> Result<Option<ObjectDiskInfo>, GitError> {
+        let hex = hash.to_string();
+        if hex.len() >= 4 {
+            for dir in &self.object_dirs {
+                let loose = dir.join(&hex[..2]).join(&hex[2..]);
+                match fs::symlink_metadata(&loose) {
+                    Ok(meta) if meta.is_file() => {
+                        return Ok(Some(ObjectDiskInfo {
+                            disk_size: meta.len(),
+                            delta_base: None,
+                        }));
+                    }
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(GitError::IOError(error)),
+                }
+            }
+        }
+
+        self.ensure_packs_loaded()?;
+        for pack in &self.packs {
+            let Some(&pos) = pack.by_hash.get(hash) else {
+                continue;
+            };
+            let entry_offset = pack.by_offset[pos].0;
+            let next_offset = pack
+                .by_offset
+                .get(pos + 1)
+                .map(|&(off, _)| off)
+                .unwrap_or(pack.trailer_start);
+            let disk_size = next_offset.saturating_sub(entry_offset);
+            let delta_base = Self::read_pack_entry_delta_base(
+                &pack.pack_path,
+                entry_offset,
+                &pack.by_offset,
+                self.hash_kind,
+            )?;
+            return Ok(Some(ObjectDiskInfo {
+                disk_size,
+                delta_base,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn read_pack_entry_delta_base(
+        pack_path: &Path,
+        offset: u64,
+        by_offset: &[(u64, ObjectHash)],
+        hash_kind: HashKind,
+    ) -> Result<Option<ObjectHash>, GitError> {
+        let mut file = fs::File::open(pack_path).map_err(GitError::IOError)?;
+        file.seek(io::SeekFrom::Start(offset))
+            .map_err(GitError::IOError)?;
+        let (kind, _) = LocalStorage::read_type_probe_pack_header(&mut file, pack_path, offset)?;
+        match kind {
+            1..=4 => Ok(None),
+            6 => {
+                let distance =
+                    LocalStorage::read_type_probe_ofs_distance(&mut file, pack_path, offset)?;
+                let base_offset = offset
+                    .checked_sub(distance)
+                    .filter(|base| *base >= 12)
+                    .ok_or_else(|| {
+                        GitError::InvalidObjectInfo(format!(
+                            "OFS_DELTA at offset {offset} in '{}' points before its pack",
+                            pack_path.display()
+                        ))
+                    })?;
+                let idx = by_offset
+                    .binary_search_by_key(&base_offset, |&(off, _)| off)
+                    .map_err(|_| {
+                        GitError::InvalidObjectInfo(format!(
+                            "OFS_DELTA base offset {base_offset} not found in pack index for '{}'",
+                            pack_path.display()
+                        ))
+                    })?;
+                Ok(Some(by_offset[idx].1))
+            }
+            7 => {
+                let base = ObjectHash::from_stream_for_kind(hash_kind, &mut file).map_err(|e| {
+                    GitError::InvalidObjectInfo(format!(
+                        "cannot read REF_DELTA base at offset {offset} in '{}': {e}",
+                        pack_path.display()
+                    ))
+                })?;
+                Ok(Some(base))
+            }
+            _ => Err(GitError::InvalidObjectInfo(format!(
+                "unsupported pack object type {kind} at offset {offset} in '{}'",
+                pack_path.display()
+            ))),
+        }
+    }
 }
 
 #[async_trait]

@@ -1,83 +1,175 @@
-# `submodule` policy
+# `libra submodule`
 
-## Status
+Initialize, update, and inspect nested repositories tracked as `0o160000` gitlinks and `.gitmodules` entries.
 
-`libra submodule` is intentionally unsupported under compatibility decision
-**D1**. Libra does not register a `Commands::Submodule` variant, does not
-execute any submodule operation (`add`, `status`, `init`, `update`, `deinit`,
-`absorbgitdirs`, `foreach`, `sync`, `set-url`, `set-branch`, `summary`), does
-not parse or create `.gitmodules`, and does not check out `160000` gitlinks.
+## Synopsis
 
-Any top-level `libra submodule ...` invocation (including `libra submodule
---help`, both inside and outside a repository, and with leading global options
-or `--`) is explicitly recognized outside the `Commands` enum and fails
-immediately with:
+```bash
+libra submodule [--quiet] [--cached]
+libra submodule status [--cached] [--recursive] [<PATH>...]
+libra submodule add [-b <BRANCH>] [-f] [--name <NAME>] [--reference <REPO>] [--depth <DEPTH>] [--dissociate] [-q] <REPOSITORY> [<PATH>]
+libra submodule init [-q] [<PATH>...]
+libra submodule update [--init] [--recursive] [--remote] [-N|--no-fetch] [--[no-]recommend-shallow] [-f] [--checkout|--rebase|--merge] [--reference <REPO>] [--dissociate] [--depth <DEPTH>] [-j <N>] [-q] [<PATH>...]
+libra submodule deinit [-f] [--all] [-q] [<PATH>...]
+libra submodule foreach [--recursive] [-q] <COMMAND>...
+libra submodule sync [--recursive] [-q] [<PATH>...]
+libra submodule set-url [-q] <PATH> <NEWURL>
+libra submodule set-branch [-b <BRANCH> | -d] [-q] <PATH>
+libra submodule summary [--cached] [--files] [-n <N>] [<COMMIT_OR_PATH>...]
+libra submodule absorbgitdirs [<PATH>...]
+```
 
-- Stable error code: `LBR-UNSUPPORTED-001`
-- Default exit code: `128` (changed from the generic unknown-command exit `129`
-  / `LBR-CLI-001`)
-- Fine exit code (`LIBRA_FINE_EXIT_CODES=1`): `8` (changed from `2`)
-- Machine output (`--json` and `--machine`): structured JSON error envelope on
-  stderr with `error_code: "LBR-UNSUPPORTED-001"` and `exit_code` equal to the
-  active process exit code (`128` or `8`)
-- Zero writes: fails before touching the working tree, index, objects, SQLite
-  database/WAL/SHM, global/repository configuration, or `.gitmodules`
-- No misleading similar-subcommand suggestion (does not emit unknown-command
-  wording or fuzzy similarity hints)
-- Bounded alternative hints (at most two `Hint:` lines):
-  1. Standalone clone into a non-existent directory:
-     `libra clone <submodule-url> <independent-dir>` (does not run parent
-     `submodule init`/`update` or pin the parent gitlink; links to
-     `docs/commands/submodule.md`)
-  2. Composed dependencies: use a package manager or vendoring (existing
-     `160000` gitlink entries are preserved and are not checked out)
+## Description
 
-Unlisted unknown commands (such as `libra name-rev`) keep `LBR-CLI-001`
-(default exit `129`, fine exit `2`), and removed commands (`code`, `usage`,
-`publish`) keep their removal hints. Passing `submodule` as a flag value (such
-as `--progress submodule` or `--max-connections submodule`) or as a
-non-top-level argument does not trigger this refusal.
+`libra submodule` manages Git-compatible submodules inside a Libra superproject on both SQLite and Redb storage backends:
 
-## Limited alternatives
+- Reads and writes `.gitmodules` entries (`submodule.<name>.path`, `url`, `branch`, `shallow`, `update`) and mirrors active registrations into local repository config.
+- Records submodule commits in the superproject index as `0o160000` gitlink entries and stores absorbed submodule metadata under `<superproject-gitdir>/modules/<name>/` linked via a `gitdir:` pointer file.
+- Honors shallow recommendations (`submodule.<name>.shallow = true` with `--recommend-shallow` / `--no-recommend-shallow`) and works together with [`libra clone`](clone.md) (`--recurse-submodules`, `--shallow-submodules`, `--remote-submodules`, `--also-filter-submodules`, `-j`).
+- When invoked with no subcommand, defaults to `libra submodule status`.
 
-Libra preserves existing `160000` gitlink entries in trees and the index
-without checking them out. Neither alternative below is a drop-in equivalent
-to Git's `submodule` command family:
+Related commands: [`libra clone`](clone.md), [`libra status`](status.md), and [`libra update-index`](update-index.md).
 
-- **Independent clone:** `libra clone <submodule-url> <independent-dir>` creates
-  a separate Libra repository (`.libra`) in a **non-existent** directory. It
-  does **not** run parent `submodule init`/`update`/`status`, does **not** pin
-  the parent repository's gitlink entry, and does **not** assume an existing
-  stock-Git `.git` submodule directory can be opened directly by Libra.
-- **Package manager or vendoring:** for composed dependencies that must be
-  versioned alongside a project, prefer a language package manager, vendoring,
-  or a monorepo layout.
-- **Searching inside an independent clone:** `libra grep` only searches inside
-  that independent repository; it is not a general replacement for
-  `git submodule` or recursive submodule search.
+## Subcommands & Options
+
+### Top-Level Options
+
+| Flag | Short | Description | Default |
+|------|-------|-------------|---------|
+| `--quiet` | `-q` | Suppress informational progress messages | Off |
+| `--cached` | | Show commits recorded in the superproject index rather than submodule `HEAD` (when defaulting to `status`) | Off |
+| `--json` | `-J` | Emit structured JSON output | Off |
+| `--machine` | | Emit compact single-line NDJSON output | Off |
+
+### `status`
+
+Show the status of registered submodules (`-` uninitialized, `+` checked-out commit differs from superproject index, ` ` clean, `U` merge conflict).
+
+| Flag | Description |
+|------|-------------|
+| `--cached` | Display index gitlink commit instead of submodule `HEAD` |
+| `--recursive` | Traverse nested submodules recursively |
+| `<PATH>...` | Restrict inspection to matching submodule paths |
+
+### `add`
+
+Clone `<REPOSITORY>` into `<PATH>` (defaulting to the repository basename), register it in `.gitmodules` and local config, and stage `.gitmodules` plus the `0o160000` gitlink entry.
+
+| Flag | Short | Description |
+|------|-------|-------------|
+| `--branch <BRANCH>` | `-b` | Record `submodule.<name>.branch` and check out `<BRANCH>` |
+| `--force` | `-f` | Allow adding an ignored or already-present submodule path |
+| `--name <NAME>` | | Set the logical submodule name instead of defaulting to `<PATH>` |
+| `--reference <REPO>` | | Borrow objects from a reference repository during clone |
+| `--depth <DEPTH>` | | Create a shallow submodule clone truncated to `<DEPTH>` commits |
+| `--dissociate` | | Dissociate from `--reference` after cloning |
+| `--quiet` | `-q` | Suppress informational output |
+
+### `init`
+
+Copy missing `submodule.<name>.url` / `active` settings from `.gitmodules` into local repository config for `[<PATH>...]`.
+
+### `update`
+
+Update registered submodules to match the superproject gitlink commit (or remote branch tip with `--remote`).
+
+| Flag | Short | Description |
+|------|-------|-------------|
+| `--init` | | Initialize uninitialized submodules before updating |
+| `--recursive` | | Update nested submodules recursively |
+| `--remote` | | Fetch and integrate each submodule's configured remote tracking branch |
+| `--no-fetch` | `-N` | Do not fetch new objects from the remote |
+| `--recommend-shallow` / `--no-recommend-shallow` | | Honor or ignore `submodule.<name>.shallow` recommendations |
+| `--force` | `-f` | Discard local submodule worktree changes when updating |
+| `--checkout` / `--rebase` / `--merge` | | Select integration strategy |
+| `--reference <REPO>` / `--dissociate` | | Borrow objects from `<REPO>` (and optionally dissociate) |
+| `--depth <DEPTH>` | | Limit submodule clone/fetch depth |
+| `--jobs <N>` | `-j` | Maximum concurrent submodule updates |
+| `--quiet` | `-q` | Suppress informational output |
+
+### `deinit`
+
+Unregister submodules from local config and remove their working trees (`-f`/`--force` for modified trees, `--all` for all submodules).
+
+### `foreach`
+
+Run `<COMMAND>...` in each populated submodule (optionally `--recursive`), exporting `$name`, `$sm_path`, `$displaypath`, `$sha1`, and `$toplevel`.
+
+### `sync`
+
+Synchronize each submodule's `remote.<origin>.url` and local config from `.gitmodules` (optionally `--recursive`).
+
+### `set-url`
+
+Update the URL of `<PATH>` in `.gitmodules` and synchronize local config (`libra submodule set-url <PATH> <NEWURL>`).
+
+### `set-branch`
+
+Set (`-b`/`--branch <BRANCH>`) or clear (`-d`/`--default`) `submodule.<name>.branch` in `.gitmodules`.
+
+### `summary`
+
+Summarize gitlink commit changes between a commit (default `HEAD`) and the index (`--cached`) or working tree (`--files`), optionally bounded by `-n`/`--summary-limit <N>`.
+
+### `absorbgitdirs`
+
+Move embedded submodule `.libra` directories into the superproject's `modules/` directory and replace them with `gitdir:` pointer files.
 
 ## Examples
 
-Clone a dependency into a separate non-existent directory and inspect or search
-that independent Libra repository:
-
-```sh
-libra clone https://example.org/project/dependency.git dependency-copy
-cd dependency-copy
-libra status
-# Only when searching inside the independent clone
-libra grep 'needle'
+```bash
+libra submodule add https://example.com/lib.git libs/lib     # Add and stage a submodule
+libra submodule status --recursive                           # Inspect nested submodule states
+libra submodule update --init --recursive                    # Initialize and populate submodules
+libra submodule update --remote --merge                      # Advance submodules to tracked remote tips
+libra submodule foreach --recursive 'echo $name $sm_path'    # Run a command in every submodule
+libra submodule set-url libs/lib https://example.com/new.git # Update submodule URL and sync
+libra submodule absorbgitdirs                                # Move embedded .libra dirs into modules/
+libra submodule deinit -f libs/lib                           # Unregister and clear a submodule worktree
+libra --json submodule status                                # Emit structured JSON status
 ```
+
+## Structured Output
+
+With `--json` or `--machine`, `submodule status` emits:
+
+```json
+{
+  "ok": true,
+  "command": "submodule",
+  "data": {
+    "subcommand": "status",
+    "submodules": [
+      {
+        "state": " ",
+        "oid": "0123456789abcdef0123456789abcdef01234567",
+        "path": "libs/lib",
+        "describe": "heads/main"
+      }
+    ]
+  }
+}
+```
+
+Other subcommands emit `{ "ok": true, "command": "submodule", "data": { "subcommand": "<name>", ... } }`.
 
 ## Compatibility
 
-| Surface | Libra | Stock Git |
-|---------|-------|-----------|
-| `submodule` top-level command | Unsupported (D1, `LBR-UNSUPPORTED-001`, exit 128 / fine 8) | `git submodule` |
-| `.gitmodules` parsing & gitlink checkout | Unsupported (DEFER-SM-01) | Supported |
-| `clone --recurse-submodules` | Unsupported (D4 / DEFER-SM-02) | Supported |
-| `grep --recurse-submodules` content search | Unsupported (DEFER-SM-03) | Supported |
-| Existing `160000` gitlink index/tree entries | Preserved safely without checkout | Checked out via submodule workflow |
+| Feature | Libra | Git | jj |
+|---------|-------|-----|----|
+| Core subcommands (`status`, `add`, `init`, `update`, `deinit`, `foreach`, `sync`, `set-url`, `set-branch`, `summary`, `absorbgitdirs`) | Supported | Supported | N/A |
+| `.gitmodules` & `0o160000` gitlinks | Supported | Supported | N/A |
+| Shallow recommendations (`--[no-]recommend-shallow`) | Supported | Supported | N/A |
+| `clone --recurse-submodules` / `--shallow-submodules` / `--remote-submodules` / `--also-filter-submodules` / `-j` | Supported | Supported | N/A |
+| `grep --recurse-submodules` content search | Deferred (`DEFER-SM-03`) | Supported | N/A |
+| Structured JSON output | `--json` / `--machine` | N/A | N/A |
 
-See [`clone.md`](clone.md), [`grep.md`](grep.md), and
-[`COMPATIBILITY.md`](../../COMPATIBILITY.md) for the command-level matrix.
+## Exit Codes & Error Handling
+
+| Scenario | StableErrorCode | Exit |
+|----------|-----------------|------|
+| Operation succeeded | — | `0` |
+| Outside a Libra repository | `LBR-REPO-001` | `128` |
+| Invalid arguments or unknown submodule path | `LBR-CLI-002` / `LBR-CLI-003` | `129` / `128` |
+| Dirty submodule without `--force` or merge conflict | `LBR-CONFLICT-001` / `LBR-CONFLICT-002` | `128` |
+| Network, transport, or filesystem I/O error | `LBR-NET-001` / `LBR-IO-001` / `LBR-IO-002` | `128` |

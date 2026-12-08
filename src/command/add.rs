@@ -966,11 +966,16 @@ fn stage_resolved_path(
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(StagedAction::Unchanged),
         Ok(_) => {
             let pre_read = file_abs.symlink_metadata().ok();
-            let blob = gen_blob_from_file(&file_abs, index, worktree_conversion::CleanMode::Normal)
-                .map_err(|source| AddError::CreateIndexEntry {
-                    path: rel.to_path_buf(),
-                    source,
-                })?;
+            let blob = gen_blob_from_file(
+                &file_abs,
+                workdir,
+                index,
+                worktree_conversion::CleanMode::Normal,
+            )
+            .map_err(|source| AddError::CreateIndexEntry {
+                path: rel.to_path_buf(),
+                source,
+            })?;
             blob.try_save().map_err(|source| AddError::ObjectSave {
                 path: rel.to_path_buf(),
                 source,
@@ -1258,7 +1263,7 @@ async fn run_patch_staging_in_memory(
             files.push(tracked);
         }
     }
-    filter_out_current_executable(&mut files);
+    filter_out_current_executable(&mut files, workdir);
     files.sort();
     files.dedup();
 
@@ -2816,6 +2821,11 @@ async fn run_add_with_invocation(
     let _request_scope_guard = crate::internal::worktree_scope::WorktreeScope::pin_request_scope(
         invocation.workdir.clone(),
     );
+    // Open a single per-command ignore-walk epoch and prewarm DB-backed ignore
+    // config once so status scanning and pathspec validation reuse parsed
+    // `.gitignore`/`.libraignore` matchers across the entire `add` invocation.
+    let _ignore_walk_guard = util::begin_secure_ignore_walk();
+    util::prewarm_ignore_config(&invocation.workdir);
     let AddInvocation {
         current_dir,
         storage: storage_path,
@@ -3137,7 +3147,7 @@ async fn run_add_with_invocation(
             }
         }
     }
-    filter_out_current_executable(&mut files);
+    filter_out_current_executable(&mut files, &workdir);
     files.sort();
     files.dedup();
 
@@ -3325,40 +3335,67 @@ async fn run_add_with_invocation(
         })
         .to_string();
     let mut resolve_undo_records: Vec<crate::utils::index_tx::PendingResolveUndo> = Vec::new();
+    let batch_storage = util::objects_storage()?;
+    let normalized_workdir = util::normalize_abs_path(&workdir);
+    let mut parent_symlink_cache: std::collections::HashMap<PathBuf, bool> =
+        std::collections::HashMap::new();
 
     // Stage each file (`--renormalize` force-rewrites instead of diffing).
-    for file in &files {
-        let staged = if args.renormalize {
-            renormalize_entry(file, &mut index, &workdir, file_mode)
-        } else {
-            stage_a_file(
-                file,
-                &mut index,
-                &workdir,
-                file_mode,
-                &head_oid_for_resolve_undo,
-                &mut resolve_undo_records,
-            )
-            .await
-        };
-        match staged {
-            Ok(action) => {
-                let path_str = file.display().to_string();
-                match action {
-                    StagedAction::Added => add_output.added.push(path_str),
-                    StagedAction::Modified => add_output.modified.push(path_str),
-                    StagedAction::Removed => add_output.removed.push(path_str),
-                    StagedAction::Unchanged => {}
+    // For large batches of untracked regular/symlink files (`add .`), fan out
+    // read+clean+hash+loose-object writes across Tokio's reused blocking worker
+    // pool in bounded chunks, then apply index mutations in deterministic order.
+    if !args.renormalize && files.len() >= 16 {
+        stage_files_batch(
+            &files,
+            &mut index,
+            &workdir,
+            &normalized_workdir,
+            &batch_storage,
+            file_mode,
+            args.ignore_errors,
+            &head_oid_for_resolve_undo,
+            &mut parent_symlink_cache,
+            &mut resolve_undo_records,
+            &mut add_output,
+        )
+        .await?;
+    } else {
+        for file in &files {
+            let staged = if args.renormalize {
+                renormalize_entry(file, &mut index, &workdir, file_mode)
+            } else {
+                stage_a_file_with_context(
+                    file,
+                    &mut index,
+                    &workdir,
+                    &normalized_workdir,
+                    &batch_storage,
+                    file_mode,
+                    &head_oid_for_resolve_undo,
+                    &mut parent_symlink_cache,
+                    &mut resolve_undo_records,
+                )
+                .await
+            };
+            match staged {
+                Ok(action) => {
+                    let path_str = file.display().to_string();
+                    match action {
+                        StagedAction::Added => add_output.added.push(path_str),
+                        StagedAction::Modified => add_output.modified.push(path_str),
+                        StagedAction::Removed => add_output.removed.push(path_str),
+                        StagedAction::Unchanged => {}
+                    }
                 }
-            }
-            Err(err) => {
-                if !args.ignore_errors {
-                    return Err(CliError::from(err));
+                Err(err) => {
+                    if !args.ignore_errors {
+                        return Err(CliError::from(err));
+                    }
+                    add_output.failed.push(AddFailure {
+                        path: file.display().to_string(),
+                        message: err.to_string(),
+                    });
                 }
-                add_output.failed.push(AddFailure {
-                    path: file.display().to_string(),
-                    message: err.to_string(),
-                });
             }
         }
     }
@@ -3412,15 +3449,18 @@ async fn run_add_with_invocation(
         )?;
     }
 
-    let batch_storage = util::objects_storage()?;
     let stored_objects = batch_storage.pending_object_index_batch_count();
-    batch_storage
+    let replayed_objects = batch_storage
         .flush_object_index_batch_replayed()
         .await
         .map_err(|source| AddError::ObjectIndexBatchFlush {
             stored_objects,
             source,
         })?;
+    #[cfg(debug_assertions)]
+    record_test_object_index_replay_stats(replayed_objects);
+    #[cfg(not(debug_assertions))]
+    let _ = replayed_objects;
     save_index_with_resolve_undo(&index, &index_path, &resolve_undo_records)?;
 
     check_ignored_only_error(add_output)
@@ -3712,6 +3752,7 @@ fn renormalize_entry(
     let pre_read = file_abs.symlink_metadata().ok();
     let blob = gen_blob_from_file(
         &file_abs,
+        workdir,
         index,
         worktree_conversion::CleanMode::Renormalize,
     )
@@ -4172,18 +4213,288 @@ fn filter_candidates(files: &[PathBuf], pathspecs: &PathspecSet) -> Vec<PathBuf>
 /// - Important when running `libra add .` from inside a Libra checkout that
 ///   has compiled the binary into a tracked location (`target/`), which would
 ///   otherwise stage the freshly produced executable.
-fn filter_out_current_executable(files: &mut Vec<PathBuf>) {
-    if let Some(exe_path) = std::env::current_exe()
+fn filter_out_current_executable(files: &mut Vec<PathBuf>, workdir: &Path) {
+    let Some(exe_path) = std::env::current_exe()
         .ok()
         .and_then(|path| path.canonicalize().ok())
-    {
-        files.retain(|file| {
-            util::try_workdir_to_absolute(file)
-                .ok()
-                .and_then(|path| path.canonicalize().ok())
-                .is_none_or(|abs| abs != exe_path)
-        });
+    else {
+        return;
+    };
+    let canonical_workdir = workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf());
+    // Fast path: when the running binary does not live inside this worktree,
+    // no candidate can resolve to it — skip O(N) per-file canonicalize syscalls.
+    if !exe_path.starts_with(&canonical_workdir) {
+        return;
     }
+    let exe_file_name = exe_path.file_name();
+    files.retain(|file| {
+        if let Some(target_name) = exe_file_name
+            && file.file_name() != Some(target_name)
+        {
+            return true;
+        }
+        workdir
+            .join(file)
+            .canonicalize()
+            .ok()
+            .is_none_or(|abs| abs != exe_path)
+    });
+}
+
+#[cfg(debug_assertions)]
+fn record_test_object_index_replay_stats(replayed: usize) {
+    // Matches `INDEX_REPAIR_BATCH_SIZE` in `crates/libra-core/src/utils/client_storage.rs`.
+    const REPLAY_BATCH_SIZE: usize = if cfg!(test) { 2 } else { 100 };
+    let Some(path) = std::env::var_os("LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH") else {
+        return;
+    };
+    let replay_tx = if replayed == 0 {
+        0
+    } else {
+        replayed.div_ceil(REPLAY_BATCH_SIZE)
+    };
+    let _ = std::fs::write(path, format!("enqueued=0 replay_tx={replay_tx}"));
+}
+
+fn is_sub_path_normalized(file_abs: &Path, normalized_workdir: &Path) -> bool {
+    let normalized = util::normalize_abs_path(file_abs);
+    normalized.starts_with(normalized_workdir)
+}
+
+fn cached_has_symlink_leading_component(
+    workdir: &Path,
+    file: &Path,
+    cache: &mut std::collections::HashMap<PathBuf, bool>,
+) -> bool {
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    if parent.as_os_str().is_empty() {
+        return false;
+    }
+    if let Some(&cached) = cache.get(parent) {
+        return cached;
+    }
+    let result =
+        crate::command::status_untracked::tracked_path_has_symlink_leading_component(workdir, file);
+    cache.insert(parent.to_path_buf(), result);
+    result
+}
+
+fn save_blob_with_storage(
+    storage: &crate::utils::client_storage::ClientStorage,
+    blob: &Blob,
+) -> io::Result<ObjectHash> {
+    crate::utils::object::save_blob_to_storage(storage, blob)
+}
+
+struct HashKindRestoreGuard(git_internal::hash::HashKind);
+
+impl Drop for HashKindRestoreGuard {
+    fn drop(&mut self) {
+        git_internal::hash::set_hash_kind(self.0);
+    }
+}
+
+enum BatchWorkItem {
+    ParallelNew { index: usize, file: PathBuf },
+    Sequential { file: PathBuf },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stage_files_batch(
+    files: &[PathBuf],
+    index: &mut Index,
+    workdir: &Path,
+    normalized_workdir: &Path,
+    storage: &crate::utils::client_storage::ClientStorage,
+    file_mode: bool,
+    ignore_errors: bool,
+    head_oid: &str,
+    parent_symlink_cache: &mut std::collections::HashMap<PathBuf, bool>,
+    resolve_undo_records: &mut Vec<crate::utils::index_tx::PendingResolveUndo>,
+    add_output: &mut AddOutput,
+) -> CliResult<()> {
+    let mut parallel_items = Vec::new();
+    let mut work_plan = Vec::with_capacity(files.len());
+    for (idx, file) in files.iter().enumerate() {
+        let file_abs = workdir.join(file);
+        if is_sub_path_normalized(&file_abs, normalized_workdir)
+            && !crate::utils::worktree_layout::is_worktree_metadata(&file_abs, workdir)
+            && let Some(file_key) = crate::utils::index_path::key_from_path(file)
+            && !index.tracked(file_key.as_str(), 0)
+            && !path_has_conflict_stages(index, file_key.as_str())
+            && !cached_has_symlink_leading_component(workdir, file, parent_symlink_cache)
+            && let Ok(meta) = file_abs.symlink_metadata()
+            && (!meta.is_dir() || meta.file_type().is_symlink())
+        {
+            parallel_items.push((idx, file.clone(), file_abs, meta));
+            work_plan.push(BatchWorkItem::ParallelNew {
+                index: idx,
+                file: file.clone(),
+            });
+            continue;
+        }
+        work_plan.push(BatchWorkItem::Sequential { file: file.clone() });
+    }
+
+    // Fan out pure `New` blob read+clean+hash+save+index-entry across Tokio's
+    // reused blocking pool in bounded chunks so large `add .` runs saturate CPU
+    // without spawning per-file OS threads.
+    let mut prepared: std::collections::HashMap<usize, Result<IndexEntry, AddError>> =
+        std::collections::HashMap::with_capacity(parallel_items.len());
+    if !parallel_items.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        let chunk_size = parallel_items.len().div_ceil(workers).max(16);
+        let hash_kind = git_internal::hash::get_hash_kind();
+        let request_scope = crate::internal::worktree_scope::WorktreeScope::request_scope();
+        let override_lease = crate::internal::config::capture_cli_config_override_lease();
+        let mut handles = Vec::new();
+        let mut iter = parallel_items.into_iter();
+        loop {
+            let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let workdir_owned = workdir.to_path_buf();
+            let storage_cloned = storage.clone();
+            let scope_cloned = request_scope.clone();
+            let lease_cloned = override_lease.clone();
+            handles.push(tokio::task::spawn_blocking(move || {
+                let prev_hash = git_internal::hash::get_hash_kind();
+                git_internal::hash::set_hash_kind(hash_kind);
+                let _hash_guard = HashKindRestoreGuard(prev_hash);
+                let run_chunk = || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (idx, file, file_abs, pre_read) in chunk {
+                        let res = (|| -> Result<IndexEntry, AddError> {
+                            let bytes = worktree_conversion::read_clean_blob_bytes(
+                                &file_abs,
+                                worktree_conversion::CleanMode::Normal,
+                                || Ok(false),
+                            )
+                            .map_err(|source| {
+                                AddError::CreateIndexEntry {
+                                    path: file.clone(),
+                                    source,
+                                }
+                            })?;
+                            let blob = Blob::from_content_bytes(bytes);
+                            save_blob_with_storage(&storage_cloned, &blob).map_err(|source| {
+                                AddError::ObjectSave {
+                                    path: file.clone(),
+                                    source,
+                                }
+                            })?;
+                            crate::command::verified_index_entry(
+                                &file,
+                                blob.id,
+                                &workdir_owned,
+                                Some(&pre_read),
+                            )
+                            .map_err(|source| {
+                                AddError::CreateIndexEntry {
+                                    path: file.clone(),
+                                    source,
+                                }
+                            })
+                        })();
+                        out.push((idx, res));
+                    }
+                    out
+                };
+                crate::internal::config::with_cli_config_override_lease_sync(lease_cloned, || {
+                    match scope_cloned {
+                        Some(scope) => crate::internal::worktree_scope::with_request_scope_sync(
+                            Some(scope),
+                            run_chunk,
+                        ),
+                        None => run_chunk(),
+                    }
+                })
+            }));
+        }
+        for handle in handles {
+            let chunk_results = handle.await.map_err(|error| {
+                CliError::fatal(format!("add worker task failed: {error}"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+            for (idx, res) in chunk_results {
+                prepared.insert(idx, res);
+            }
+        }
+    }
+
+    // Apply staged entries in deterministic sorted order.
+    for item in work_plan {
+        match item {
+            BatchWorkItem::ParallelNew { index: idx, file } => {
+                let res = prepared.remove(&idx).unwrap_or_else(|| {
+                    Err(AddError::Storage(format!(
+                        "missing staged result for '{}'",
+                        file.display()
+                    )))
+                });
+                match res {
+                    Ok(entry) => {
+                        crate::utils::index_ext::update_preserving_file_mode_except_intent(
+                            index, entry, file_mode,
+                        );
+                        add_output.added.push(file.display().to_string());
+                    }
+                    Err(err) => {
+                        if !ignore_errors {
+                            return Err(CliError::from(err));
+                        }
+                        add_output.failed.push(AddFailure {
+                            path: file.display().to_string(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+            BatchWorkItem::Sequential { file } => {
+                match stage_a_file_with_context(
+                    &file,
+                    index,
+                    workdir,
+                    normalized_workdir,
+                    storage,
+                    file_mode,
+                    head_oid,
+                    parent_symlink_cache,
+                    resolve_undo_records,
+                )
+                .await
+                {
+                    Ok(action) => {
+                        let path_str = file.display().to_string();
+                        match action {
+                            StagedAction::Added => add_output.added.push(path_str),
+                            StagedAction::Modified => add_output.modified.push(path_str),
+                            StagedAction::Removed => add_output.removed.push(path_str),
+                            StagedAction::Unchanged => {}
+                        }
+                    }
+                    Err(err) => {
+                        if !ignore_errors {
+                            return Err(CliError::from(err));
+                        }
+                        add_output.failed.push(AddFailure {
+                            path: file.display().to_string(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Stage a single file and return the action taken.
@@ -4202,16 +4513,20 @@ fn filter_out_current_executable(files: &mut Vec<PathBuf>) {
 /// - Non-UTF-8 paths return [`AddError::InvalidPathEncoding`].
 /// - LFS-tracked files are written as pointer blobs through
 ///   [`gen_blob_from_file`].
-async fn stage_a_file(
+#[allow(clippy::too_many_arguments)]
+async fn stage_a_file_with_context(
     file: &Path,
     index: &mut Index,
     workdir: &Path,
+    normalized_workdir: &Path,
+    storage: &crate::utils::client_storage::ClientStorage,
     file_mode: bool,
     head_oid: &str,
+    parent_symlink_cache: &mut std::collections::HashMap<PathBuf, bool>,
     resolve_undo_records: &mut Vec<crate::utils::index_tx::PendingResolveUndo>,
 ) -> Result<StagedAction, AddError> {
     let file_abs = workdir.join(file);
-    if !util::is_sub_path(&file_abs, workdir) {
+    if !is_sub_path_normalized(&file_abs, normalized_workdir) {
         return Err(AddError::PathOutsideRepo {
             path: file.display().to_string(),
             repo_root: workdir.to_path_buf(),
@@ -4228,29 +4543,46 @@ async fn stage_a_file(
     })?;
     let file_str = file_key.as_str();
 
+    let has_symlink_parent =
+        cached_has_symlink_leading_component(workdir, file, parent_symlink_cache);
+    let pre_read = if has_symlink_parent {
+        None
+    } else {
+        file_abs.symlink_metadata().ok()
+    };
+
     // Skip real directories - symlinks to directories are staged as link blobs.
-    if !crate::command::status_untracked::tracked_path_has_symlink_leading_component(workdir, file)
-        && file_abs
-            .symlink_metadata()
-            .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-            .unwrap_or(false)
+    if let Some(metadata) = pre_read.as_ref()
+        && metadata.is_dir()
+        && !metadata.file_type().is_symlink()
     {
         return Ok(StagedAction::Unchanged);
     }
 
-    let mode_dirty = mode_only_worktree_change(index, file_str, &file_abs, file_mode);
-    let file_status = check_file_status(file, index, workdir, file_mode)?;
+    let mode_dirty = pre_read
+        .as_ref()
+        .is_some_and(|meta| mode_only_worktree_change_with_meta(index, file_str, meta, file_mode));
+    let file_status = check_file_status_with_meta(
+        file,
+        index,
+        workdir,
+        file_mode,
+        has_symlink_parent,
+        pre_read.as_ref(),
+    )?;
     match file_status {
         FileStatus::New => {
-            // Stat BEFORE reading: the entry's stat must describe the
-            // hashed content, or it is smudged (2026-08-06 R0-8 review).
-            let pre_read = file_abs.symlink_metadata().ok();
-            let blob = gen_blob_from_file(&file_abs, index, worktree_conversion::CleanMode::Normal)
-                .map_err(|source| AddError::CreateIndexEntry {
-                    path: file.to_path_buf(),
-                    source,
-                })?;
-            blob.try_save().map_err(|source| AddError::ObjectSave {
+            let blob = gen_blob_from_file(
+                &file_abs,
+                workdir,
+                index,
+                worktree_conversion::CleanMode::Normal,
+            )
+            .map_err(|source| AddError::CreateIndexEntry {
+                path: file.to_path_buf(),
+                source,
+            })?;
+            save_blob_with_storage(storage, &blob).map_err(|source| AddError::ObjectSave {
                 path: file.to_path_buf(),
                 source,
             })?;
@@ -4280,12 +4612,16 @@ async fn stage_a_file(
         }
         FileStatus::Modified => {
             let unmerged = path_has_conflict_stages(index, file_str);
-            let pre_read = file_abs.symlink_metadata().ok();
-            let blob = gen_blob_from_file(&file_abs, index, worktree_conversion::CleanMode::Normal)
-                .map_err(|source| AddError::CreateIndexEntry {
-                    path: file.to_path_buf(),
-                    source,
-                })?;
+            let blob = gen_blob_from_file(
+                &file_abs,
+                workdir,
+                index,
+                worktree_conversion::CleanMode::Normal,
+            )
+            .map_err(|source| AddError::CreateIndexEntry {
+                path: file.to_path_buf(),
+                source,
+            })?;
             let needs_entry = index.get(file_str, 0).is_none_or(|entry| {
                 entry.flags.intent_to_add
                     || entry.hash != blob.id
@@ -4295,7 +4631,7 @@ async fn stage_a_file(
                     })
             });
             if needs_entry {
-                blob.try_save().map_err(|source| AddError::ObjectSave {
+                save_blob_with_storage(storage, &blob).map_err(|source| AddError::ObjectSave {
                     path: file.to_path_buf(),
                     source,
                 })?;
@@ -4357,25 +4693,22 @@ enum FileStatus {
 /// Whether a tracked regular file differs from the index only in its
 /// owner-execute bit (ADR-FM-05). Only meaningful when `core.fileMode` is
 /// enabled.
-fn mode_only_worktree_change(
+fn mode_only_worktree_change_with_meta(
     index: &Index,
     file_str: &str,
-    file_abs: &Path,
+    metadata: &std::fs::Metadata,
     file_mode: bool,
 ) -> bool {
     if !file_mode {
         return false;
     }
-    let Ok(metadata) = file_abs.symlink_metadata() else {
-        return false;
-    };
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return false;
     }
     let key = crate::utils::index_path::normalize(file_str);
     index.get(key.as_ref(), 0).is_some_and(|entry| {
         entry.mode & 0o100000 == 0o100000
-            && (entry.mode & 0o111 != 0) != worktree_exec_bit(&metadata)
+            && (entry.mode & 0o111 != 0) != worktree_exec_bit(metadata)
     })
 }
 
@@ -4410,20 +4743,44 @@ fn check_file_status(
     workdir: &Path,
     file_mode: bool,
 ) -> Result<FileStatus, AddError> {
+    let has_symlink_parent =
+        crate::command::status_untracked::tracked_path_has_symlink_leading_component(workdir, file);
+    let metadata = if has_symlink_parent {
+        None
+    } else {
+        workdir.join(file).symlink_metadata().ok()
+    };
+    check_file_status_with_meta(
+        file,
+        index,
+        workdir,
+        file_mode,
+        has_symlink_parent,
+        metadata.as_ref(),
+    )
+}
+
+fn check_file_status_with_meta(
+    file: &Path,
+    index: &Index,
+    workdir: &Path,
+    file_mode: bool,
+    has_symlink_parent: bool,
+    metadata: Option<&std::fs::Metadata>,
+) -> Result<FileStatus, AddError> {
     let file_str = file.to_str().ok_or_else(|| AddError::InvalidPathEncoding {
         path: file.to_path_buf(),
     })?;
     let file_abs = workdir.join(file);
     let unmerged = path_has_conflict_stages(index, file_str);
-    if crate::command::status_untracked::tracked_path_has_symlink_leading_component(workdir, file)
-        || file_abs.symlink_metadata().is_err()
-    {
+    let Some(metadata) = metadata.filter(|_| !has_symlink_parent) else {
         if index.tracked(file_str, 0) || unmerged {
-            Ok(FileStatus::Deleted)
+            return Ok(FileStatus::Deleted);
         } else {
-            Ok(FileStatus::NotFound)
+            return Ok(FileStatus::NotFound);
         }
-    } else if !index.tracked(file_str, 0) {
+    };
+    if !index.tracked(file_str, 0) {
         if unmerged {
             Ok(FileStatus::Modified)
         } else {
@@ -4433,18 +4790,10 @@ fn check_file_status(
         || index
             .get(file_str, 0)
             .is_some_and(|entry| entry.flags.intent_to_add)
-        || mode_only_worktree_change(index, file_str, &file_abs, file_mode)
+        || mode_only_worktree_change_with_meta(index, file_str, metadata, file_mode)
     {
         Ok(FileStatus::Modified)
     } else {
-        let metadata = file_abs
-            .symlink_metadata()
-            .map_err(|source| AddError::Status {
-                source: status::StatusError::FileHash {
-                    path: file_abs.clone(),
-                    source,
-                },
-            })?;
         let type_change = index.get(file_str, 0).is_some_and(|entry| {
             (entry.mode & 0o170000 == 0o120000) != metadata.file_type().is_symlink()
                 || (!metadata.is_file() && !metadata.file_type().is_symlink())
@@ -4477,12 +4826,12 @@ fn check_file_status(
 ///   files, generated LFS pointer content, or unconverted symlink target bytes.
 fn gen_blob_from_file(
     path: impl AsRef<Path>,
+    workdir: &Path,
     index: &Index,
     mode: worktree_conversion::CleanMode,
 ) -> io::Result<Blob> {
     let path = path.as_ref();
-    let workdir = util::try_working_dir()?;
-    let relative = path.strip_prefix(&workdir).unwrap_or(path);
+    let relative = path.strip_prefix(workdir).unwrap_or(path);
     let oid = crate::command::status_io_worker::selected_index_oid(index, relative);
     worktree_conversion::read_clean_blob_bytes(path, mode, || {
         crate::command::status_io_worker::index_has_text_crlf(oid)

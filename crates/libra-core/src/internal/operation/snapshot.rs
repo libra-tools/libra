@@ -192,6 +192,12 @@ pub struct WorkspaceSnapshotter {
     before_facet_capture_hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
+type PersistedSnapshotFiles = (
+    BTreeMap<String, ObjectHash>,
+    BTreeMap<String, TreeItemMode>,
+    bool,
+);
+
 impl WorkspaceSnapshotter {
     pub fn new(scope: PinnedRequestScope, pointer: super::WorkspaceStatePointer) -> Self {
         Self {
@@ -676,10 +682,14 @@ impl WorkspaceSnapshotter {
         if !registry.is_fully_restorable(&captures) {
             completeness = Completeness::Partial;
         }
-        let (tracked, tracked_complete) =
-            self.persist_files(&storage, &scan.tracked, &scan.reused_index_oid, deadline)?;
-        let (untracked, untracked_complete) =
-            self.persist_files(&storage, &scan.untracked, &BTreeSet::new(), deadline)?;
+        let (tracked, tracked_modes, tracked_complete) = self.persist_files_with_modes(
+            &storage,
+            &scan.tracked,
+            &scan.reused_index_oid,
+            deadline,
+        )?;
+        let (untracked, untracked_modes, untracked_complete) =
+            self.persist_files_with_modes(&storage, &scan.untracked, &BTreeSet::new(), deadline)?;
         if !tracked_complete || !untracked_complete {
             completeness = Completeness::Partial;
         }
@@ -688,7 +698,9 @@ impl WorkspaceSnapshotter {
             &storage,
             &index,
             &tracked,
+            &tracked_modes,
             &untracked,
+            &untracked_modes,
             &self.scope.worktree_root,
         )?;
         let untracked_manifest = UntrackedManifest {
@@ -731,6 +743,7 @@ impl WorkspaceSnapshotter {
         })
     }
 
+    #[cfg(test)]
     fn persist_files(
         &self,
         storage: &ClientStorage,
@@ -738,8 +751,29 @@ impl WorkspaceSnapshotter {
         reused_index_oid: &BTreeSet<String>,
         deadline: Instant,
     ) -> Result<(BTreeMap<String, ObjectHash>, bool), SnapshotError> {
+        let (persisted, _modes, complete) =
+            self.persist_files_with_modes(storage, files, reused_index_oid, deadline)?;
+        Ok((persisted, complete))
+    }
+
+    fn persist_files_with_modes(
+        &self,
+        storage: &ClientStorage,
+        files: &BTreeMap<String, ObjectHash>,
+        reused_index_oid: &BTreeSet<String>,
+        deadline: Instant,
+    ) -> Result<PersistedSnapshotFiles, SnapshotError> {
         let mut persisted = BTreeMap::new();
+        let mut observed_modes = BTreeMap::new();
         let mut complete = true;
+        let root_dir = if files.keys().any(|path| !reused_index_oid.contains(path)) {
+            Some(
+                crate::utils::beneath::open_root(&self.scope.worktree_root)
+                    .map_err(|error| SnapshotError::Scan(ScanError::Io(error)))?,
+            )
+        } else {
+            None
+        };
         for (path, expected_oid) in files {
             if Instant::now() > deadline {
                 complete = false;
@@ -751,69 +785,117 @@ impl WorkspaceSnapshotter {
                 persisted.insert(path.clone(), *expected_oid);
                 continue;
             }
+            let Some(root_dir) = root_dir.as_ref() else {
+                complete = false;
+                continue;
+            };
             self.persist_reads.fetch_add(1, Ordering::Relaxed);
-            match self.read_stable_file(Path::new(path), deadline) {
-                Ok((oid, bytes)) if &oid == expected_oid => {
+            match self.read_stable_file(root_dir, Path::new(path), deadline) {
+                Ok((oid, bytes, mode)) if &oid == expected_oid => {
                     self.persist_put_blobs.fetch_add(1, Ordering::Relaxed);
                     put_blob(storage, &bytes)?;
                     persisted.insert(path.clone(), oid);
+                    observed_modes.insert(path.clone(), mode);
                 }
                 Ok(_) | Err(ScanError::Unstable(_)) | Err(ScanError::Budget(_)) => {
                     complete = false;
                 }
-                Err(ScanError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                Err(ScanError::Io(error)) if is_raced_or_symlink_rejection(&error) => {
                     complete = false;
                 }
                 Err(error) => return Err(SnapshotError::Scan(error)),
             }
         }
-        Ok((persisted, complete))
+        Ok((persisted, observed_modes, complete))
     }
 
     fn read_stable_file(
         &self,
+        root_dir: &fs::File,
         relative: &Path,
         deadline: Instant,
-    ) -> Result<(ObjectHash, Vec<u8>), ScanError> {
-        let path = self.scope.worktree_root.join(relative);
-        let before = fs::symlink_metadata(&path)?;
-        if before.len() > self.max_bytes {
+    ) -> Result<(ObjectHash, Vec<u8>, TreeItemMode), ScanError> {
+        use std::io::Read as _;
+
+        // DEFER-IN-01 (issue #550): pin every parent directory via no-follow
+        // `beneath` descriptors so symlink-to-file / file-to-symlink / parent
+        // directory replacement races cannot follow outside the worktree, and
+        // bind entry kind, mode, content, and OID from one consistent observation.
+        let before = crate::utils::beneath::lstat_beneath(root_dir, relative)?;
+        if before.len > self.max_bytes {
             return Err(ScanError::Budget("file-size limit".to_string()));
         }
-        let bytes = if before.file_type().is_symlink() {
-            fs::read_link(&path).map(|target| {
-                target
-                    .as_os_str()
-                    .to_string_lossy()
-                    .into_owned()
-                    .into_bytes()
-            })?
+        let (bytes, mode) = if before.is_symlink {
+            let bytes = crate::utils::beneath::read_symlink_beneath(root_dir, relative)?;
+            if bytes.len() as u64 > self.max_bytes {
+                return Err(ScanError::Budget("file-size limit".to_string()));
+            }
+            if Instant::now() > deadline {
+                return Err(ScanError::Budget(
+                    "snapshot persistence timeout".to_string(),
+                ));
+            }
+            let after = crate::utils::beneath::lstat_beneath(root_dir, relative)?;
+            if !after.is_symlink
+                || before.len != after.len
+                || before.mtime_sec != after.mtime_sec
+                || before.mtime_nsec != after.mtime_nsec
+            {
+                return Err(ScanError::Unstable(relative.to_path_buf()));
+            }
+            (bytes, TreeItemMode::Link)
+        } else if before.is_file {
+            let mut file = crate::utils::beneath::open_file_beneath_blocking(root_dir, relative)?;
+            let opened_meta = file.metadata()?;
+            let opened_stat = crate::utils::beneath::RawLstat::from_metadata(&opened_meta)?;
+            if opened_stat.len > self.max_bytes {
+                return Err(ScanError::Budget("file-size limit".to_string()));
+            }
+            let opened_id = crate::utils::beneath::identity_for_file(&file)?;
+            let cap = usize::try_from(opened_stat.len)
+                .unwrap_or(0)
+                .min(1024 * 1024);
+            let mut bytes = Vec::with_capacity(cap);
+            let limit = self.max_bytes.saturating_add(1);
+            (&mut file).take(limit).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > self.max_bytes {
+                return Err(ScanError::Budget("file-size limit".to_string()));
+            }
+            if Instant::now() > deadline {
+                return Err(ScanError::Budget(
+                    "snapshot persistence timeout".to_string(),
+                ));
+            }
+            let after_id = crate::utils::beneath::entry_identity_beneath(root_dir, relative)?;
+            let after = crate::utils::beneath::lstat_beneath(root_dir, relative)?;
+            if after_id != opened_id
+                || !after.is_file
+                || after.is_symlink
+                || opened_stat.len != after.len
+                || opened_stat.mtime_sec != after.mtime_sec
+                || opened_stat.mtime_nsec != after.mtime_nsec
+                || before.len != after.len
+                || before.mtime_sec != after.mtime_sec
+                || before.mtime_nsec != after.mtime_nsec
+            {
+                return Err(ScanError::Unstable(relative.to_path_buf()));
+            }
+            (bytes, regular_worktree_file_mode(&opened_meta))
         } else {
-            fs::read(&path)?
-        };
-        if Instant::now() > deadline {
-            return Err(ScanError::Budget(
-                "snapshot persistence timeout".to_string(),
-            ));
-        }
-        let after = fs::symlink_metadata(&path)?;
-        if before.len() != after.len()
-            || before.modified().ok() != after.modified().ok()
-            || before.file_type().is_symlink() != after.file_type().is_symlink()
-        {
             return Err(ScanError::Unstable(relative.to_path_buf()));
-        }
+        };
         let oid = ObjectHash::from_type_and_data(ObjectType::Blob, &bytes);
-        Ok((oid, bytes))
+        Ok((oid, bytes, mode))
     }
 
     fn hash_file(&self, relative: &Path, deadline: Instant) -> Result<ObjectHash, ScanError> {
-        let absolute = self.scope.worktree_root.join(relative);
-        // ADR-IN-01 (issue #550): inspect final-component metadata without
-        // following symlinks so static mutual loops, self-loops, and dangling
-        // links do not fail with ELOOP, while keeping worker hashing and
+        // ADR-IN-01 / DEFER-IN-01 (issue #550): inspect metadata through a
+        // pinned worktree root descriptor without following any symlink
+        // component so static mutual loops, self-loops, dangling links, and
+        // parent-component swaps fail safely while keeping worker hashing and
         // deadline enforcement intact.
-        let before = fs::symlink_metadata(&absolute)?;
+        let root_dir = crate::utils::beneath::open_root(&self.scope.worktree_root)?;
+        let before = crate::utils::beneath::lstat_beneath(&root_dir, relative)?;
         let request = || IoRequest::FileBlobHash {
             path: path_to_bytes(relative),
             root: path_to_bytes(&self.scope.worktree_root),
@@ -845,10 +927,11 @@ impl WorkspaceSnapshotter {
                 _ => None,
             })
             .ok_or_else(|| ScanError::Worker("hash worker returned no result".to_string()))??;
-        let after = fs::symlink_metadata(&absolute)?;
-        if before.file_type().is_symlink() != after.file_type().is_symlink()
-            || before.len() != after.len()
-            || before.modified().ok() != after.modified().ok()
+        let after = crate::utils::beneath::lstat_beneath(&root_dir, relative)?;
+        if before.is_symlink != after.is_symlink
+            || before.len != after.len
+            || before.mtime_sec != after.mtime_sec
+            || before.mtime_nsec != after.mtime_nsec
         {
             return Err(ScanError::Unstable(relative.to_path_buf()));
         }
@@ -1468,33 +1551,93 @@ fn tree_from_index(storage: &ClientStorage, index: &Index) -> Result<ObjectHash,
     write_tree_node(storage, root)
 }
 
+fn is_raced_or_symlink_rejection(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::NotFound
+        || error.kind() == io::ErrorKind::NotADirectory
+        || crate::utils::beneath::is_beneath_reparse_or_escape_error(error)
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    if is_nofollow_symlink_error(error)
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EXDEV) | Some(libc::ENOTDIR) | Some(libc::EISDIR)
+        )
+    {
+        return true;
+    }
+    false
+}
+
+fn tree_item_mode_from_raw_lstat(stat: &crate::utils::beneath::RawLstat) -> TreeItemMode {
+    if stat.is_symlink {
+        TreeItemMode::Link
+    } else {
+        #[cfg(unix)]
+        {
+            if stat.mode & 0o111 != 0 {
+                TreeItemMode::BlobExecutable
+            } else {
+                TreeItemMode::Blob
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            TreeItemMode::Blob
+        }
+    }
+}
+
 fn tree_from_working_copy(
     storage: &ClientStorage,
     index: &Index,
     tracked: &BTreeMap<String, ObjectHash>,
+    tracked_modes: &BTreeMap<String, TreeItemMode>,
     untracked: &BTreeMap<String, ObjectHash>,
+    untracked_modes: &BTreeMap<String, TreeItemMode>,
     root_path: &Path,
 ) -> Result<ObjectHash, SnapshotError> {
     let mut root = TreeNode::default();
+    let pinned_root = if untracked
+        .keys()
+        .any(|name| !untracked_modes.contains_key(name))
+    {
+        crate::utils::beneath::open_root(root_path).ok()
+    } else {
+        None
+    };
     for (name, oid) in tracked {
-        let mode = index
-            .tracked_entries(0)
-            .into_iter()
-            .find(|entry| entry.name == *name)
-            .map(|entry| index_mode(entry.mode))
+        let mode = tracked_modes
+            .get(name)
+            .copied()
+            .or_else(|| {
+                index
+                    .tracked_entries(0)
+                    .into_iter()
+                    .find(|entry| entry.name == *name)
+                    .map(|entry| index_mode(entry.mode))
+            })
             .unwrap_or(TreeItemMode::Blob);
         insert_tree_path(&mut root, name, mode, *oid)?;
     }
     for (name, oid) in untracked {
-        let mode = fs::symlink_metadata(root_path.join(name))
-            .ok()
-            .map(|metadata| untracked_tree_item_mode(&metadata))
+        let mode = untracked_modes
+            .get(name)
+            .copied()
+            .or_else(|| {
+                pinned_root
+                    .as_ref()
+                    .and_then(|dir| crate::utils::beneath::lstat_beneath(dir, Path::new(name)).ok())
+                    .map(|stat| tree_item_mode_from_raw_lstat(&stat))
+            })
             .unwrap_or(TreeItemMode::Blob);
         insert_tree_path(&mut root, name, mode, *oid)?;
     }
     write_tree_node(storage, root)
 }
 
+#[cfg(test)]
 fn untracked_tree_item_mode(metadata: &fs::Metadata) -> TreeItemMode {
     if metadata.file_type().is_symlink() {
         TreeItemMode::Link
@@ -2041,6 +2184,149 @@ mod tests {
         );
         println!(
             "IN01_BODY_REACHED=internal::operation::snapshot::tests::in01_changed_link_excluded"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn defer_in01_read_stable_file_rejects_parent_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, snapshotter, _storage) = in01_snapshot_fixture().await;
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).expect("create outside directory");
+        fs::write(outside.join("secret.txt"), b"outside secret").expect("write outside secret");
+        symlink(&outside, snapshotter.scope.worktree_root.join("escape"))
+            .expect("create parent symlink to outside");
+
+        let root_dir = crate::utils::beneath::open_root(&snapshotter.scope.worktree_root)
+            .expect("open pinned root");
+        let deadline = Instant::now() + snapshotter.timeout;
+        let err = snapshotter
+            .read_stable_file(&root_dir, Path::new("escape/secret.txt"), deadline)
+            .expect_err("parent symlink component must be rejected without following outside");
+        assert!(
+            matches!(err, ScanError::Io(_)),
+            "expected no-follow I/O rejection for parent symlink, got: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn defer_in01_persist_files_rejects_parent_dir_swapped_for_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, snapshotter, storage) = in01_snapshot_fixture().await;
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).expect("create outside directory");
+        let payload = b"same-or-outside-content";
+        fs::write(outside.join("file.txt"), payload).expect("write outside file");
+
+        let sub = snapshotter.scope.worktree_root.join("sub");
+        fs::create_dir_all(&sub).expect("create worktree sub dir");
+        fs::write(sub.join("file.txt"), payload).expect("write initial worktree file");
+
+        let scan = snapshotter
+            .scan_working_copy()
+            .await
+            .expect("scan worktree before swap");
+        assert!(scan.untracked.contains_key("sub/file.txt"));
+
+        // Swap `sub` directory for a symlink pointing outside the worktree.
+        fs::remove_dir_all(&sub).expect("remove real sub dir");
+        symlink(&outside, &sub).expect("swap sub dir for outside symlink");
+
+        let deadline = Instant::now() + snapshotter.timeout;
+        let (persisted, modes, complete) = snapshotter
+            .persist_files_with_modes(&storage, &scan.untracked, &BTreeSet::new(), deadline)
+            .expect("persist_files_with_modes must not crash on raced parent swap");
+        assert!(
+            !complete,
+            "swapping parent dir for symlink between scan and persist must mark snapshot partial"
+        );
+        assert!(
+            !persisted.contains_key("sub/file.txt"),
+            "file behind swapped parent symlink must not be persisted"
+        );
+        assert!(!modes.contains_key("sub/file.txt"));
+        let oid = ObjectHash::from_type_and_data(ObjectType::Blob, payload);
+        assert!(
+            !storage.exist(&oid),
+            "outside file content must never be written into object storage"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn defer_in01_tree_from_working_copy_binds_observed_mode_across_replacement() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        use git_internal::internal::object::ObjectTrait as _;
+
+        let (_dir, snapshotter, storage) = in01_snapshot_fixture().await;
+        let exec_path = snapshotter.scope.worktree_root.join("run.sh");
+        fs::write(&exec_path, b"#!/bin/sh\necho hi\n").expect("write script");
+        let mut perms = fs::metadata(&exec_path).expect("stat script").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&exec_path, perms).expect("chmod +x");
+
+        let link_path = snapshotter.scope.worktree_root.join("alias");
+        symlink("run.sh", &link_path).expect("create symlink");
+
+        let scan = snapshotter
+            .scan_working_copy()
+            .await
+            .expect("scan initial files");
+        let deadline = Instant::now() + snapshotter.timeout;
+        let (untracked, untracked_modes, complete) = snapshotter
+            .persist_files_with_modes(&storage, &scan.untracked, &BTreeSet::new(), deadline)
+            .expect("persist_files_with_modes");
+        assert!(complete);
+        assert_eq!(
+            untracked_modes.get("run.sh"),
+            Some(&TreeItemMode::BlobExecutable)
+        );
+        assert_eq!(untracked_modes.get("alias"), Some(&TreeItemMode::Link));
+
+        // Mutate entry types on disk AFTER persist and BEFORE tree construction:
+        // `tree_from_working_copy` must preserve the observed mode bound to each OID.
+        fs::remove_file(&exec_path).expect("remove script");
+        symlink("mutated", &exec_path).expect("replace script with symlink");
+        fs::remove_file(&link_path).expect("remove symlink");
+        fs::write(&link_path, b"now a plain file").expect("replace symlink with plain file");
+
+        let tree_oid = tree_from_working_copy(
+            &storage,
+            &Index::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &untracked,
+            &untracked_modes,
+            &snapshotter.scope.worktree_root,
+        )
+        .expect("build working copy tree");
+        let raw_tree = storage.get(&tree_oid).expect("read working copy tree");
+        let tree = git_internal::internal::object::tree::Tree::from_bytes(&raw_tree, tree_oid)
+            .expect("decode working copy tree");
+        let run_item = tree
+            .tree_items
+            .iter()
+            .find(|item| item.name == "run.sh")
+            .expect("run.sh tree item");
+        assert_eq!(
+            run_item.mode,
+            TreeItemMode::BlobExecutable,
+            "observed executable mode must stay bound to persisted blob OID"
+        );
+        let alias_item = tree
+            .tree_items
+            .iter()
+            .find(|item| item.name == "alias")
+            .expect("alias tree item");
+        assert_eq!(
+            alias_item.mode,
+            TreeItemMode::Link,
+            "observed symlink mode must stay bound to persisted link OID"
         );
     }
 

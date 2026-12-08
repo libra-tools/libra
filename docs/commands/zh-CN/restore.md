@@ -290,3 +290,7 @@ reset and restore accept the main branch.
 - `--pathspec-file-nul` 必须配合 `--pathspec-from-file` 使用，单独给出时零写入拒绝。
 - `--pathspec-from-file` 与位置 pathspec 及 `-p` / `--patch` 互斥。
 - 空文件/空 stdin 以及空条目/纯 NUL 条目均按 Git 语义零写入拒绝。
+## Wave AF 补充说明（`CSR2-06`、`CSR2-07`、`CSR2-08`）
+
+- **长驻 `filter-process` 协议（`CSR2-06` / `#705`）**：恢复工作区文件时遵循 `filter.<driver>.process` 长驻 smudge/clean 过滤器。
+- **并行 checkout worker（`CSR2-07` / `CSR2-08`）**：并行恢复工作区文件时支持 `checkout.workers` 并输出 `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 事件。

@@ -695,3 +695,6 @@ The squash conflict comment block uses `core.commentChar` (single-character valu
 - Skips rewriting unchanged working-tree files during conflicted merges (preserving file mtimes) and emits `Auto-merging <path>` on subset merges (`TC-1976`; `MP2-19`).
 - Protects untracked directories from accidental overwrite (`UntrackedDirectoryOverwrite`; `CSR2-14`).
 - Aligns `--quit` autostash preservation stderr and wraps failed multi-head merges with autostash cleanup (`TC-1824`, `TC-1825`, `TC-1991`; `MP2-06`).
+## Wave AF Notes (`CSN-13`)
+
+- **Scissors cut-line blocks & `core.commentChar` (`CSN-13` / `#982`)**: generated `MERGE_MSG` and `SQUASH_MSG` files emit Git-aligned 4-line scissors cut-line blocks and honor `core.commentChar`.

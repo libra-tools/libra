@@ -250,11 +250,20 @@ pub(crate) fn clear_squash_message() -> Result<(), String> {
         .map_err(|error| format!("failed to remove {}: {error}", path.display()))
 }
 
+pub(crate) fn remove_merge_message_file() {
+    if let Ok(path) = merge_message_path()
+        && path.exists()
+    {
+        let _ = crate::utils::atomic_write::remove_durably(&path);
+    }
+}
+
 pub(crate) fn record_squash_message_for_targets(
     current: ObjectHash,
     targets: &[ObjectHash],
     conflict_paths: &[PathBuf],
     comment_char: char,
+    use_scissors: bool,
 ) -> Result<(), PullMergeError> {
     use std::collections::HashSet;
 
@@ -294,7 +303,12 @@ pub(crate) fn record_squash_message_for_targets(
         body.push('\n');
     }
     if !conflict_paths.is_empty() {
-        body = append_conflict_comments_with_char(&body, conflict_paths, comment_char);
+        body = append_conflict_comments_with_options(
+            &body,
+            conflict_paths,
+            comment_char,
+            use_scissors,
+        );
     }
     write_merge_message(&squash_message_path(), &body)
 }
@@ -311,19 +325,39 @@ pub(crate) fn record_squash_message(message: &str) -> Result<(), PullMergeError>
 
 #[allow(dead_code)]
 pub(crate) fn append_conflict_comments(message: &str, paths: &[PathBuf]) -> String {
-    append_conflict_comments_with_char(message, paths, '#')
+    append_conflict_comments_with_options(message, paths, '#', false)
 }
 
+#[allow(dead_code)]
 pub(crate) fn append_conflict_comments_with_char(
     message: &str,
     paths: &[PathBuf],
     comment_char: char,
 ) -> String {
+    append_conflict_comments_with_options(message, paths, comment_char, false)
+}
+
+pub(crate) fn append_conflict_comments_with_options(
+    message: &str,
+    paths: &[PathBuf],
+    comment_char: char,
+    use_scissors: bool,
+) -> String {
     if paths.is_empty() {
         return message.to_string();
     }
     let mut out = message.trim_end().to_string();
-    out.push_str(&format!("\n\n{comment_char} Conflicts:\n"));
+    if use_scissors {
+        out.push_str(&format!(
+            "\n\n{comment_char} ------------------------ >8 ------------------------\n\
+             {comment_char} Do not modify or remove the line above.\n\
+             {comment_char} Everything below it will be ignored.\n\
+             {comment_char}\n\
+             {comment_char} Conflicts:\n"
+        ));
+    } else {
+        out.push_str(&format!("\n\n{comment_char} Conflicts:\n"));
+    }
     for path in paths {
         out.push(comment_char);
         out.push('\t');

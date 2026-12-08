@@ -62,8 +62,8 @@ EXAMPLES:
 #[derive(Parser, Debug)]
 #[command(after_help = REV_PARSE_EXAMPLES)]
 pub struct RevParseArgs {
-    /// Print the repository's ref storage format (`sqlite` or `redb`, matching
-    /// the active repository backend).
+    /// Print the repository's ref storage format (`files`, `reftable`, `sqlite`,
+    /// or `redb`, reflecting `extensions.refStorage` or the active backend).
     #[clap(long = "show-ref-storage-format", alias = "show-ref-format")]
     pub show_ref_storage_format: bool,
 
@@ -330,15 +330,7 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
     }
 
     if args.show_ref_storage_format {
-        let format =
-            match crate::storage::runtime::detect_current_repo_backend().map_err(|source| {
-                CliError::fatal(format!("failed to detect repository backend: {source}"))
-                    .with_exit_code(128)
-                    .with_stable_code(StableErrorCode::IoReadFailed)
-            })? {
-                crate::storage::StorageBackendKind::Sqlite => "sqlite",
-                crate::storage::StorageBackendKind::Redb => "redb",
-            };
+        let format = resolve_ref_storage_format().await?;
         if output.is_json() {
             crate::utils::output::emit_json_data(
                 "rev-parse",
@@ -1263,6 +1255,41 @@ async fn resolve_short_commit(
     }
 
     Ok(full)
+}
+
+async fn resolve_ref_storage_format() -> CliResult<&'static str> {
+    let key = crate::internal::ref_storage_format::CONFIG_KEY_REF_STORAGE;
+    match ConfigKv::get(key).await {
+        Ok(Some(entry)) => {
+            let parsed = crate::internal::ref_storage_format::RefStorageFormat::parse_config_value(
+                &entry.value,
+            )
+            .ok_or_else(|| {
+                CliError::fatal(format!(
+                    "invalid {key} value '{}'; expected one of: files, reftable, sqlite, redb",
+                    entry.value
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            Ok(parsed.as_str())
+        }
+        Ok(None) => {
+            match crate::storage::runtime::detect_current_repo_backend().map_err(|source| {
+                CliError::fatal(format!("failed to detect repository backend: {source}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })? {
+                crate::storage::StorageBackendKind::Sqlite => Ok("sqlite"),
+                crate::storage::StorageBackendKind::Redb => Ok("redb"),
+            }
+        }
+        Err(error) => Err(
+            CliError::fatal(format!("failed to read {key} config: {error}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        ),
+    }
 }
 
 async fn is_bare_repository() -> CliResult<bool> {

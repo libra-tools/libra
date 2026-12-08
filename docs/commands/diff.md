@@ -561,3 +561,7 @@ Allowing `--new` without `--old` would create an ambiguous comparison (new compa
 - Exposes `-p` / `--patch` explicitly alongside existing patch output modes (`DFP-02`).
 - Skips `textconv` filters during `--stat`-only diffs where patch text is not rendered (`t4030#18` / `TC-1173`; `GIC-11`).
 - Applies per-driver `diff.<driver>.xfuncname` and `diff.<driver>.funcname` hunk-header patterns (`DFP-28`).
+## Wave AF Notes (`LSD-22`, `LSD-25`, `LSD-26`)
+
+- Adds `--line-prefix=<prefix>`, `--output-indicator-new`, `--output-indicator-old`, `--output-indicator-context`, and `--no-color-moved-ws` (`DEFER-DIFF-14`).
+- Aligns per-file `--diff-filter` across all diff modes (including root commits, hyphen values, and exit-`129` `unknown change class` diagnostics).

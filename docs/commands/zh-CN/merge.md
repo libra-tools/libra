@@ -542,3 +542,6 @@ rename/rename 的目标与另一侧目录冲突时，落盘为 `one~HEAD` / `two
 - 冲突合并跳过重写未变化文件以保留 mtime，并在子集合并时输出 `Auto-merging <path>`（`TC-1976`；`MP2-19`）。
 - 防止意外覆盖未跟踪目录（`UntrackedDirectoryOverwrite`；`CSR2-14`）。
 - 对齐 `--quit` autostash 保留 stderr 提示，并在失败的多头合并上包裹 autostash 清理（`TC-1824`、`TC-1825`、`TC-1991`；`MP2-06`）。
+## Wave AF 补充说明（`CSN-13`）
+
+- **Scissors 截断块与 `core.commentChar`（`CSN-13` / `#982`）**：生成的 `MERGE_MSG` 与 `SQUASH_MSG` 输出 4 行 Git 风格 scissors 截断块并遵循 `core.commentChar`。

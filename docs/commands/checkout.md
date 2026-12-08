@@ -390,3 +390,8 @@ same-name unborn orphan without -f clears the index. `checkout --orphan <same>` 
 - Supports non-`refs/heads/*` symbolic `HEAD` targets and checkout (`RBT-04` / `TC-0347`).
 - `@{-1}` expands even when the previously checked-out branch has been deleted in `-b`, `-B`, and `--orphan` (`RBT-08`).
 - Supports custom `remote.<name>.fetch` DWIM refspecs and explicit `checkout <branch> --` disambiguation without falling back to pathspec matching (`CSR2-13`).
+## Wave AF Notes (`CSR2-03`, `CSR2-06`, `CSR2-07`, `CSR2-08`)
+
+- **Unborn `--detach` & `--orphan` fixes (`CSR2-03` / `#676`)**: fixes D/F conflicts on unborn `checkout --detach` (`TC-0322`) and aligns unborn `checkout --orphan` branch listing (`TC-1787`).
+- **Long-running `filter-process` (`CSR2-06` / `#705`)**: supports Git long-running `filter.<driver>.process` smudge/clean protocol during worktree materialization.
+- **Parallel checkout workers (`CSR2-07` / `CSR2-08`)**: honors `checkout.workers` / `checkout.thresholdForParallelism` and emits Git-compatible `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` events.

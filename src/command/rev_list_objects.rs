@@ -360,6 +360,19 @@ pub(super) fn is_missing_object_error(err: &GitError) -> bool {
     ClientStorage::classify_read_failure(err) == ObjectReadFailure::Missing
 }
 
+/// Format Git's `t6102` expected-vs-actual object type mismatch diagnostic.
+pub(super) fn expected_type_mismatch_error(
+    oid: &ObjectHash,
+    expected: ObjectType,
+    actual: ObjectType,
+) -> CliError {
+    CliError::failure(format!(
+        "{oid} is not a {expected} (object {oid} is a {actual}, not a {expected})"
+    ))
+    .with_stable_code(StableErrorCode::RepoCorrupt)
+    .with_exit_code(128)
+}
+
 /// Map a non-missing object read/parse failure into a fail-closed `CliError`.
 pub(super) fn object_load_cli_error(
     kind: &str,
@@ -367,6 +380,13 @@ pub(super) fn object_load_cli_error(
     context: Option<&str>,
     error: GitError,
 ) -> CliError {
+    if let GitError::InvalidObjectInfo(ref msg) = error
+        && let Some(detail) = msg.strip_prefix("unexpected object type: ")
+    {
+        return CliError::failure(detail.to_string())
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+            .with_exit_code(128);
+    }
     let stable_code = match ClientStorage::classify_read_failure(&error) {
         ObjectReadFailure::Unavailable => StableErrorCode::IoReadFailed,
         ObjectReadFailure::Corrupt
@@ -427,7 +447,7 @@ fn load_local_typed_object_bounded<T: ObjectTrait>(
     let (data, actual_type) = storage.get_typed_with_limit(&resolved, max_bytes)?;
     if actual_type != expected_type {
         return Err(GitError::InvalidObjectInfo(format!(
-            "object {hash} is {actual_type}, expected {expected_type}"
+            "unexpected object type: {hash} is not a {expected_type} (object {hash} is a {actual_type}, not a {expected_type})"
         )));
     }
     let raw_bytes = data.len();
@@ -476,7 +496,7 @@ pub(super) fn load_local_blob_bounded(
     let (data, actual_type) = storage.get_typed_with_limit(&resolved, max_bytes)?;
     if actual_type != ObjectType::Blob {
         return Err(GitError::InvalidObjectInfo(format!(
-            "object {hash} is {actual_type}, expected blob"
+            "unexpected object type: {hash} is not a blob (object {hash} is a {actual_type}, not a blob)"
         )));
     }
     Ok(data)
@@ -493,7 +513,7 @@ pub(super) fn load_local_raw_commit_bounded(
     let (data, actual_type) = storage.get_typed_with_limit(&resolved, max_bytes)?;
     if actual_type != ObjectType::Commit {
         return Err(GitError::InvalidObjectInfo(format!(
-            "object {hash} is {actual_type}, expected commit"
+            "unexpected object type: {hash} is not a commit (object {hash} is a {actual_type}, not a commit)"
         )));
     }
     Ok(data)
@@ -723,14 +743,19 @@ pub(super) struct ObjectWalkOptions<'a> {
     pub(super) in_commit_order: bool,
     pub(super) filter: &'a ObjectFilter,
     pub(super) filter_provided_objects: bool,
+    pub(super) filter_print_omitted: bool,
 }
 
 /// Result of one object traversal: the ordered event stream (for human output),
 /// the flat list of emitted non-commit objects (for JSON output & `--missing`),
-/// and the indices of commits that survived `--filter` (e.g. `object:type=`).
+/// the expected object type parallel to `objects` (for `--missing=print-info`),
+/// the omitted OIDs (for `--filter-print-omitted`), and the indices of commits
+/// that survived `--filter` (e.g. `object:type=`).
 pub(super) struct ObjectWalkOutcome {
     pub(super) events: Vec<RevListEvent>,
     pub(super) objects: Vec<RevListObject>,
+    pub(super) object_types: Vec<Option<ObjectType>>,
+    pub(super) omitted_objects: Vec<String>,
     pub(super) kept_commit_indices: Vec<usize>,
 }
 
@@ -744,9 +769,13 @@ struct ObjectWalkState<'a> {
     user_provided_pending: HashSet<ObjectHash>,
     tree_min_depth: HashMap<ObjectHash, usize>,
     blob_size_cache: HashMap<ObjectHash, Option<u64>>,
+    record_omitted: bool,
+    omitted_set: HashSet<ObjectHash>,
+    omitted: Vec<ObjectHash>,
     budget: &'a mut ObjectWalkBudget,
     events: Vec<RevListEvent>,
     objects: Vec<RevListObject>,
+    object_types: Vec<Option<ObjectType>>,
 }
 
 impl<'a> ObjectWalkState<'a> {
@@ -754,6 +783,7 @@ impl<'a> ObjectWalkState<'a> {
         budget: &'a mut ObjectWalkBudget,
         pending_objects: &[PendingObject],
         uninteresting_objects: &[UninterestingObject],
+        record_omitted: bool,
     ) -> CliResult<Self> {
         let mut user_provided_pending = HashSet::new();
         for pending in pending_objects {
@@ -776,9 +806,13 @@ impl<'a> ObjectWalkState<'a> {
             user_provided_pending,
             tree_min_depth: HashMap::new(),
             blob_size_cache: HashMap::new(),
+            record_omitted,
+            omitted_set: HashSet::new(),
+            omitted: Vec::new(),
             budget,
             events: Vec::new(),
             objects: Vec::new(),
+            object_types: Vec::new(),
         })
     }
 
@@ -844,15 +878,37 @@ impl<'a> ObjectWalkState<'a> {
         Ok(())
     }
 
-    fn push_object(&mut self, oid: ObjectHash, path: String) -> CliResult<()> {
+    fn record_omitted_oid(&mut self, oid: ObjectHash) -> CliResult<()> {
+        if self.record_omitted
+            && !self.uninteresting.contains(&oid)
+            && !self.emitted.contains(&oid)
+            && self.omitted_set.insert(oid)
+        {
+            self.budget.charge_retained(
+                HASH_SET_ENTRY_BYTES.saturating_add(std::mem::size_of::<ObjectHash>()),
+                OBJECT_WALK_CONTEXT,
+            )?;
+            self.omitted.push(oid);
+        }
+        Ok(())
+    }
+
+    fn push_object(
+        &mut self,
+        oid: ObjectHash,
+        path: String,
+        expected_type: ObjectType,
+    ) -> CliResult<()> {
         let oid_str = oid.to_string();
         let retained = std::mem::size_of::<RevListObject>()
             .saturating_add(oid_str.len())
             .saturating_add(path.len())
+            .saturating_add(std::mem::size_of::<Option<ObjectType>>())
             .saturating_add(std::mem::size_of::<RevListEvent>());
         self.budget.charge_retained(retained, OBJECT_WALK_CONTEXT)?;
         let idx = self.objects.len();
         self.objects.push(RevListObject { oid: oid_str, path });
+        self.object_types.push(Some(expected_type));
         self.events.push(RevListEvent::Object(idx));
         Ok(())
     }
@@ -881,7 +937,12 @@ pub(super) fn collect_rev_list_events_with_budget<S: ObjectWalkSource>(
     opts: &ObjectWalkOptions<'_>,
     budget: &mut ObjectWalkBudget,
 ) -> CliResult<ObjectWalkOutcome> {
-    let mut walk = ObjectWalkState::new(budget, opts.pending_objects, opts.uninteresting_objects)?;
+    let mut walk = ObjectWalkState::new(
+        budget,
+        opts.pending_objects,
+        opts.uninteresting_objects,
+        opts.filter_print_omitted && opts.filter.is_active(),
+    )?;
 
     // 1. Seed uninteresting closure from explicitly excluded commits (`^spec`,
     //    range starts, symmetric merge bases) and negative non-commit endpoints
@@ -934,6 +995,8 @@ pub(super) fn collect_rev_list_events_with_budget<S: ObjectWalkSource>(
             if commit_exempt || opts.filter.allows_commit() {
                 walk.push_commit_event(idx)?;
                 kept_commit_indices.push(idx);
+            } else {
+                walk.record_omitted_oid(selected.commit.id)?;
             }
 
             if !pending_drained {
@@ -968,6 +1031,8 @@ pub(super) fn collect_rev_list_events_with_budget<S: ObjectWalkSource>(
             if commit_exempt || opts.filter.allows_commit() {
                 walk.push_commit_event(idx)?;
                 kept_commit_indices.push(idx);
+            } else {
+                walk.record_omitted_oid(selected.commit.id)?;
             }
         }
 
@@ -986,9 +1051,22 @@ pub(super) fn collect_rev_list_events_with_budget<S: ObjectWalkSource>(
         }
     }
 
+    let kept_commit_ids: HashSet<ObjectHash> = kept_commit_indices
+        .iter()
+        .map(|&idx| commits[idx].commit.id)
+        .collect();
+    let omitted_objects = walk
+        .omitted
+        .into_iter()
+        .filter(|oid| !walk.emitted.contains(oid) && !kept_commit_ids.contains(oid))
+        .map(|oid| oid.to_string())
+        .collect();
+
     Ok(ObjectWalkOutcome {
         events: walk.events,
         objects: walk.objects,
+        object_types: walk.object_types,
+        omitted_objects,
         kept_commit_indices,
     })
 }
@@ -1009,8 +1087,12 @@ fn drain_pending_objects<S: ObjectWalkSource>(
 
         match pending.kind {
             PendingObjectKind::Tag => {
-                if (is_exempt || opts.filter.allows_tag()) && walk.insert_emitted(pending.oid)? {
-                    walk.push_object(pending.oid, pending.name.clone())?;
+                if is_exempt || opts.filter.allows_tag() {
+                    if walk.insert_emitted(pending.oid)? {
+                        walk.push_object(pending.oid, pending.name.clone(), ObjectType::Tag)?;
+                    }
+                } else {
+                    walk.record_omitted_oid(pending.oid)?;
                 }
             }
             PendingObjectKind::Blob => {
@@ -1023,10 +1105,21 @@ fn drain_pending_objects<S: ObjectWalkSource>(
                 let keep = if is_exempt {
                     true
                 } else {
-                    allows_blob_with_source(source, opts.filter, &pending.oid, 0, walk)?
+                    allows_blob_with_source(
+                        source,
+                        opts.filter,
+                        &pending.oid,
+                        &pending.name,
+                        0,
+                        walk,
+                    )?
                 };
-                if keep && walk.insert_emitted(pending.oid)? {
-                    walk.push_object(pending.oid, pending.name.clone())?;
+                if keep {
+                    if walk.insert_emitted(pending.oid)? {
+                        walk.push_object(pending.oid, pending.name.clone(), ObjectType::Blob)?;
+                    }
+                } else {
+                    walk.record_omitted_oid(pending.oid)?;
                 }
             }
             PendingObjectKind::Tree => {
@@ -1211,10 +1304,12 @@ fn collect_tree_objects_iter<S: ObjectWalkSource>(
         if walk.fully_walked.contains(&root_tree_id) {
             return Ok(());
         }
-        if (is_exempt || opts.filter.allows_tree_at_depth(0))
-            && walk.insert_emitted(root_tree_id)?
-        {
-            walk.push_object(root_tree_id, root_prefix.clone())?;
+        if is_exempt || opts.filter.allows_tree_at_depth(0) {
+            if walk.insert_emitted(root_tree_id)? {
+                walk.push_object(root_tree_id, root_prefix.clone(), ObjectType::Tree)?;
+            }
+        } else {
+            walk.record_omitted_oid(root_tree_id)?;
         }
         (true, 1usize)
     } else if is_exempt {
@@ -1223,13 +1318,14 @@ fn collect_tree_objects_iter<S: ObjectWalkSource>(
         // (Git `list-objects-filter.c:218-241` / ADR-RL-08).
         walk.insert_tree_min_depth(root_tree_id, 0)?;
         if walk.insert_emitted(root_tree_id)? {
-            walk.push_object(root_tree_id, root_prefix.clone())?;
+            walk.push_object(root_tree_id, root_prefix.clone(), ObjectType::Tree)?;
         }
         (opts.filter.should_descend_to_child_depth(0), 0usize)
     } else {
         let emit_root = opts.filter.allows_tree_at_depth(0);
         let descend_root = opts.filter.should_descend_to_child_depth(1);
         if !emit_root && !descend_root {
+            walk.record_omitted_oid(root_tree_id)?;
             return Ok(());
         }
         if walk
@@ -1242,7 +1338,9 @@ fn collect_tree_objects_iter<S: ObjectWalkSource>(
         walk.insert_tree_min_depth(root_tree_id, 0)?;
         if emit_root {
             walk.insert_emitted(root_tree_id)?;
-            walk.push_object(root_tree_id, root_prefix.clone())?;
+            walk.push_object(root_tree_id, root_prefix.clone(), ObjectType::Tree)?;
+        } else {
+            walk.record_omitted_oid(root_tree_id)?;
         }
         (descend_root, 1usize)
     };
@@ -1347,8 +1445,12 @@ fn collect_tree_objects_iter<S: ObjectWalkSource>(
                     if walk.fully_walked.contains(&item_id) {
                         continue;
                     }
-                    if opts.filter.allows_tree_at_depth(depth) && walk.insert_emitted(item_id)? {
-                        walk.push_object(item_id, child_path.clone())?;
+                    if opts.filter.allows_tree_at_depth(depth) {
+                        if walk.insert_emitted(item_id)? {
+                            walk.push_object(item_id, child_path.clone(), ObjectType::Tree)?;
+                        }
+                    } else {
+                        walk.record_omitted_oid(item_id)?;
                     }
                     if stack.len() > MAX_OBJECT_WALK_DEPTH {
                         return Err(CliError::fatal(format!(
@@ -1391,6 +1493,7 @@ fn collect_tree_objects_iter<S: ObjectWalkSource>(
                     let emit_tree = opts.filter.allows_tree_at_depth(depth);
                     let descend_tree = opts.filter.should_descend_to_child_depth(depth + 1);
                     if !emit_tree && !descend_tree {
+                        walk.record_omitted_oid(item_id)?;
                         continue;
                     }
                     if active_ancestors.contains(&item_id) {
@@ -1413,7 +1516,9 @@ fn collect_tree_objects_iter<S: ObjectWalkSource>(
                         // strictly shallower depth re-emits and re-expands it
                         // (Git `list-objects-filter.c:161-241`, probe #45b).
                         walk.insert_emitted(item_id)?;
-                        walk.push_object(item_id, child_path.clone())?;
+                        walk.push_object(item_id, child_path.clone(), ObjectType::Tree)?;
+                    } else {
+                        walk.record_omitted_oid(item_id)?;
                     }
                     if descend_tree {
                         if stack.len() > MAX_OBJECT_WALK_DEPTH {
@@ -1465,10 +1570,36 @@ fn collect_tree_objects_iter<S: ObjectWalkSource>(
                 if walk.emitted.contains(&item_id) {
                     continue;
                 }
-                if allows_blob_with_source(source, opts.filter, &item_id, depth, walk)?
-                    && walk.insert_emitted(item_id)?
+                // t6102 expected-type check: verify blob tree entries actually
+                // reference blob objects when present in the object store
+                // (missing objects pass through to `--missing=<action>`).
+                let tag_limit = walk.budget.tag_read_limit(OBJECT_WALK_CONTEXT)?;
+                match source.probe_object_type_local(&item_id, tag_limit) {
+                    Ok(ObjectType::Blob) => {}
+                    Ok(actual) => {
+                        return Err(expected_type_mismatch_error(
+                            &item_id,
+                            ObjectType::Blob,
+                            actual,
+                        ));
+                    }
+                    Err(err) if is_missing_object_error(&err) => {}
+                    Err(err) => {
+                        return Err(object_load_cli_error(
+                            "blob",
+                            &item_id,
+                            Some(child_path.as_str()),
+                            err,
+                        ));
+                    }
+                }
+                if allows_blob_with_source(source, opts.filter, &item_id, &child_path, depth, walk)?
                 {
-                    walk.push_object(item_id, child_path)?;
+                    if walk.insert_emitted(item_id)? {
+                        walk.push_object(item_id, child_path, ObjectType::Blob)?;
+                    }
+                } else {
+                    walk.record_omitted_oid(item_id)?;
                 }
             }
         }
@@ -1481,11 +1612,15 @@ fn allows_blob_with_source<S: ObjectWalkSource>(
     source: &S,
     filter: &ObjectFilter,
     oid: &ObjectHash,
+    path: &str,
     depth: usize,
     walk: &mut ObjectWalkState<'_>,
 ) -> CliResult<bool> {
     if !filter.is_active() {
         return Ok(true);
+    }
+    if filter.has_sparse_filter() && !filter.allows_blob_sparse_path(path) {
+        return Ok(false);
     }
     // Check cheap non-size predicates via a lightweight path first; only query
     // decoded blob size when `blob:limit` is actually active.

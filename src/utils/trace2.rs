@@ -1,16 +1,25 @@
-//! Minimal Git-compatible `GIT_TRACE2_EVENT` JSONL event subsystem (`CS-24`).
+//! Minimal Git-compatible `GIT_TRACE2_EVENT` (JSONL) and `GIT_TRACE2_PERF`
+//! (pipe-delimited perf) telemetry subsystem (`CS-24`, `GAW-06`, `CSR2-07`).
 //!
 //! When `GIT_TRACE2_EVENT` is set to an absolute filesystem path, Libra appends
 //! newline-delimited JSON objects matching Git's `trace2` event format:
 //! - Command lifecycle: `version`, `start`, `cmd_name`, `exit`
-//! - Controlled subprocesses: `child_start` (with caller-specified argv, e.g.
-//!   leading `"git"` for compatibility with Git's `test_subcommand`) and
-//!   `child_exit` (recording the matched `child_id`, `pid`, and waited `code`).
+//! - Structured data: `data` (`category`, `key`, `value`)
+//! - Controlled subprocesses and parallel checkout workers: `child_start` (with
+//!   caller-specified argv, e.g. leading `"git"` for compatibility with Git's
+//!   `test_subcommand` and `test_checkout_workers`) and `child_exit` (recording
+//!   the matched `child_id`, `pid`, and waited `code`).
 //!
-//! When `GIT_TRACE2_EVENT` is unset, empty, `"0"`, `"false"`, or not an
-//! absolute path, this subsystem performs zero I/O and zero heap allocation.
-//! If the target file cannot be opened or written, tracing silently disables
-//! itself without altering the command's exit code or output.
+//! When `GIT_TRACE2_PERF` is set to an absolute filesystem path, Libra appends
+//! pipe-delimited Git `trace2` perf lines (`version`, `start`, `cmd_name`,
+//! `data`, `child_start`, `child_exit`, `exit`), including
+//! `read_directory` / `..directories-visited:<N>` telemetry for `libra clean`.
+//!
+//! When both environment variables are unset, empty, `"0"`, `"false"`, or not
+//! absolute paths, this subsystem performs zero I/O and zero heap allocation.
+//! If a target file cannot be opened or written (or is a FIFO/non-regular
+//! file), that sink silently disables itself without altering the command's
+//! exit code or output.
 
 use std::{
     ffi::OsStr,
@@ -26,10 +35,13 @@ use std::{
 };
 
 use chrono::{SecondsFormat, Utc};
-use serde_json::{Value, json};
+use serde::Serialize;
 
 /// Environment variable selecting the `trace2` JSONL event target file.
 pub const GIT_TRACE2_EVENT_ENV: &str = "GIT_TRACE2_EVENT";
+
+/// Environment variable selecting the `trace2` pipe-delimited perf target file.
+pub const GIT_TRACE2_PERF_ENV: &str = "GIT_TRACE2_PERF";
 
 /// Git trace2 event schema version string.
 pub const TRACE2_EVENT_VERSION: &str = "4";
@@ -45,6 +57,18 @@ tokio::task_local! {
 /// Returns `None` when the variable is unset, empty, explicitly disabled
 /// (`"0"` or case-insensitive `"false"`), or not an absolute path.
 pub fn parse_trace2_event_target(raw: Option<&OsStr>) -> Option<PathBuf> {
+    parse_trace2_target(raw)
+}
+
+/// Resolve an environment value for `GIT_TRACE2_PERF` into an output path.
+///
+/// Returns `None` when the variable is unset, empty, explicitly disabled
+/// (`"0"` or case-insensitive `"false"`), or not an absolute path.
+pub fn parse_trace2_perf_target(raw: Option<&OsStr>) -> Option<PathBuf> {
+    parse_trace2_target(raw)
+}
+
+fn parse_trace2_target(raw: Option<&OsStr>) -> Option<PathBuf> {
     let raw = raw?;
     if raw.is_empty() {
         return None;
@@ -62,37 +86,27 @@ pub fn parse_trace2_event_target(raw: Option<&OsStr>) -> Option<PathBuf> {
     }
 }
 
-struct Trace2State {
+struct Trace2Sink {
     path: PathBuf,
-    sid: String,
-    started_at: Instant,
-    next_child_id: AtomicU64,
     disabled: AtomicBool,
 }
 
-impl Trace2State {
+impl Trace2Sink {
     fn new(path: PathBuf) -> Self {
-        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ts = Utc::now().format("%Y%m%dT%H%M%S%.6fZ");
-        let pid = std::process::id();
         Self {
             path,
-            sid: format!("{ts}-P{pid:08x}-{seq}"),
-            started_at: Instant::now(),
-            next_child_id: AtomicU64::new(0),
             disabled: AtomicBool::new(false),
         }
     }
 
-    fn emit(&self, event: Value) {
+    fn is_enabled(&self) -> bool {
+        !self.disabled.load(Ordering::Relaxed)
+    }
+
+    fn write_line(&self, line: &str) {
         if self.disabled.load(Ordering::Relaxed) {
             return;
         }
-        let Ok(mut line) = serde_json::to_string(&event) else {
-            self.disabled.store(true, Ordering::Relaxed);
-            return;
-        };
-        line.push('\n');
         let result = open_trace2_file(&self.path).and_then(|mut file| {
             file.write_all(line.as_bytes())?;
             file.flush()
@@ -101,13 +115,175 @@ impl Trace2State {
             self.disabled.store(true, Ordering::Relaxed);
         }
     }
+}
+
+struct Trace2State {
+    event: Option<Trace2Sink>,
+    perf: Option<Trace2Sink>,
+    sid: String,
+    started_at: Instant,
+    next_child_id: AtomicU64,
+}
+
+impl Trace2State {
+    fn new(event_path: Option<PathBuf>, perf_path: Option<PathBuf>) -> Option<Self> {
+        if event_path.is_none() && perf_path.is_none() {
+            return None;
+        }
+        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = Utc::now().format("%Y%m%dT%H%M%S%.6fZ");
+        let pid = std::process::id();
+        Some(Self {
+            event: event_path.map(Trace2Sink::new),
+            perf: perf_path.map(Trace2Sink::new),
+            sid: format!("{ts}-P{pid:08x}-{seq}"),
+            started_at: Instant::now(),
+            next_child_id: AtomicU64::new(0),
+        })
+    }
+
+    fn emit_event<T: Serialize>(&self, payload: &T) {
+        let Some(sink) = &self.event else {
+            return;
+        };
+        if !sink.is_enabled() {
+            return;
+        }
+        let Ok(mut line) = serde_json::to_string(payload) else {
+            sink.disabled.store(true, Ordering::Relaxed);
+            return;
+        };
+        line.push('\n');
+        sink.write_line(&line);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_perf(
+        &self,
+        line_no: u32,
+        event: &str,
+        repo: &str,
+        t_abs: Option<f64>,
+        t_rel: Option<f64>,
+        category: &str,
+        msg: &str,
+    ) {
+        let Some(sink) = &self.perf else {
+            return;
+        };
+        if !sink.is_enabled() {
+            return;
+        }
+        let time = Utc::now().format("%H:%M:%S%.6f");
+        let loc = format!("src/utils/trace2.rs:{line_no}");
+        let t_abs_str = t_abs.map(|v| format!("{v:.6}")).unwrap_or_default();
+        let t_rel_str = t_rel.map(|v| format!("{v:.6}")).unwrap_or_default();
+        let formatted = format!(
+            "{time} {loc:<28} | d0 | {thread:<24} | {event:<12} | {repo:<3} | {t_abs_str:>9} | {t_rel_str:>9} | {category:<12} | {msg}\n",
+            thread = "main",
+        );
+        sink.write_line(&formatted);
+    }
 
     fn now_rfc3339() -> String {
         Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
     }
 }
 
-/// Open the `GIT_TRACE2_EVENT` target without blocking on FIFOs and verify the
+#[derive(Serialize)]
+struct VersionEvent<'a> {
+    event: &'static str,
+    sid: &'a str,
+    thread: &'static str,
+    time: String,
+    file: &'static str,
+    line: u32,
+    evt: &'static str,
+    exe: &'static str,
+}
+
+#[derive(Serialize)]
+struct StartEvent<'a> {
+    event: &'static str,
+    sid: &'a str,
+    thread: &'static str,
+    time: String,
+    file: &'static str,
+    line: u32,
+    t_abs: f64,
+    argv: &'a [String],
+}
+
+#[derive(Serialize)]
+struct CmdNameEvent<'a> {
+    event: &'static str,
+    sid: &'a str,
+    thread: &'static str,
+    time: String,
+    file: &'static str,
+    line: u32,
+    name: &'a str,
+    hierarchy: &'a str,
+}
+
+#[derive(Serialize)]
+struct ExitEvent<'a> {
+    event: &'static str,
+    sid: &'a str,
+    thread: &'static str,
+    time: String,
+    file: &'static str,
+    line: u32,
+    t_abs: f64,
+    code: i32,
+}
+
+#[derive(Serialize)]
+struct DataEvent<'a> {
+    event: &'static str,
+    sid: &'a str,
+    thread: &'static str,
+    time: String,
+    file: &'static str,
+    line: u32,
+    repo: u32,
+    t_abs: f64,
+    t_rel: f64,
+    nesting: u32,
+    category: &'a str,
+    key: &'a str,
+    value: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChildStartEvent<'a> {
+    event: &'static str,
+    sid: &'a str,
+    thread: &'static str,
+    time: String,
+    file: &'static str,
+    line: u32,
+    child_id: u64,
+    child_class: &'static str,
+    use_shell: bool,
+    argv: &'a [&'a str],
+}
+
+#[derive(Serialize)]
+struct ChildExitEvent<'a> {
+    event: &'static str,
+    sid: &'a str,
+    thread: &'static str,
+    time: String,
+    file: &'static str,
+    line: u32,
+    child_id: u64,
+    pid: u32,
+    code: i32,
+    t_rel: f64,
+}
+
+/// Open a `GIT_TRACE2_*` target without blocking on FIFOs and verify the
 /// opened descriptor refers to a regular file before writing.
 #[cfg(unix)]
 fn open_trace2_file(path: &Path) -> std::io::Result<std::fs::File> {
@@ -121,7 +297,7 @@ fn open_trace2_file(path: &Path) -> std::io::Result<std::fs::File> {
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "trace2 event target must be a regular file",
+            "trace2 target must be a regular file",
         ));
     }
     let fd = file.as_raw_fd();
@@ -137,36 +313,72 @@ fn open_trace2_file(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// Open the `GIT_TRACE2_EVENT` target and verify it refers to a regular file.
+/// Open a `GIT_TRACE2_*` target and verify it refers to a regular file.
 #[cfg(not(unix))]
 fn open_trace2_file(path: &Path) -> std::io::Result<std::fs::File> {
     let file = OpenOptions::new().create(true).append(true).open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "trace2 event target must be a regular file",
+            "trace2 target must be a regular file",
         ));
     }
     Ok(file)
 }
 
-/// Active or no-op `GIT_TRACE2_EVENT` session.
+/// Handle representing an in-flight virtual child (e.g. an in-process parallel
+/// checkout worker thread) that emits a paired `child_exit` when finished.
+pub struct VirtualChildHandle {
+    session: Arc<Trace2Session>,
+    child_id: u64,
+    started_at: Instant,
+    finished: bool,
+}
+
+impl VirtualChildHandle {
+    /// Emit `child_exit` with the specified exit `code`.
+    pub fn finish(mut self, code: i32) {
+        self.finished = true;
+        self.session.emit_virtual_child_exit(
+            self.child_id,
+            code,
+            self.started_at.elapsed().as_secs_f64(),
+        );
+    }
+}
+
+impl Drop for VirtualChildHandle {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.session.emit_virtual_child_exit(
+                self.child_id,
+                -1,
+                self.started_at.elapsed().as_secs_f64(),
+            );
+        }
+    }
+}
+
+/// Active or no-op `GIT_TRACE2_EVENT` / `GIT_TRACE2_PERF` session.
 pub struct Trace2Session {
     state: Option<Trace2State>,
 }
 
 impl Trace2Session {
-    /// Construct a session from the `GIT_TRACE2_EVENT` environment variable.
+    /// Construct a session from `GIT_TRACE2_EVENT` and `GIT_TRACE2_PERF`.
     ///
-    /// Performs zero I/O and zero heap allocation when disabled.
+    /// Performs zero I/O and zero heap allocation when both are disabled.
     pub fn from_env() -> Self {
-        let target = parse_trace2_event_target(std::env::var_os(GIT_TRACE2_EVENT_ENV).as_deref());
+        let event_target =
+            parse_trace2_event_target(std::env::var_os(GIT_TRACE2_EVENT_ENV).as_deref());
+        let perf_target =
+            parse_trace2_perf_target(std::env::var_os(GIT_TRACE2_PERF_ENV).as_deref());
         Self {
-            state: target.map(Trace2State::new),
+            state: Trace2State::new(event_target, perf_target),
         }
     }
 
-    /// Construct a session writing directly to `path`.
+    /// Construct a session writing `GIT_TRACE2_EVENT` JSONL directly to `path`.
     ///
     /// Primarily useful for deterministic isolated tests or explicit tracing
     /// without mutating process-wide environment variables.
@@ -174,10 +386,31 @@ impl Trace2Session {
         let path = path.into();
         if path.is_absolute() {
             Self {
-                state: Some(Trace2State::new(path)),
+                state: Trace2State::new(Some(path), None),
             }
         } else {
             Self::disabled()
+        }
+    }
+
+    /// Construct a session writing `GIT_TRACE2_PERF` directly to `path`.
+    pub fn for_perf_path(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        if path.is_absolute() {
+            Self {
+                state: Trace2State::new(None, Some(path)),
+            }
+        } else {
+            Self::disabled()
+        }
+    }
+
+    /// Construct a session writing to optional event and perf paths.
+    pub fn for_paths(event_path: Option<PathBuf>, perf_path: Option<PathBuf>) -> Self {
+        let event_path = event_path.filter(|p| p.is_absolute());
+        let perf_path = perf_path.filter(|p| p.is_absolute());
+        Self {
+            state: Trace2State::new(event_path, perf_path),
         }
     }
 
@@ -186,12 +419,26 @@ impl Trace2Session {
         Self { state: None }
     }
 
-    /// Returns `true` if this session is configured to emit events and has not
+    /// Returns `true` if either event or perf tracing is active and has not
     /// been disabled by an I/O failure.
     pub fn is_enabled(&self) -> bool {
+        self.is_event_enabled() || self.is_perf_enabled()
+    }
+
+    /// Returns `true` if the `GIT_TRACE2_EVENT` sink is active.
+    pub fn is_event_enabled(&self) -> bool {
         self.state
             .as_ref()
-            .is_some_and(|s| !s.disabled.load(Ordering::Relaxed))
+            .and_then(|s| s.event.as_ref())
+            .is_some_and(Trace2Sink::is_enabled)
+    }
+
+    /// Returns `true` if the `GIT_TRACE2_PERF` sink is active.
+    pub fn is_perf_enabled(&self) -> bool {
+        self.state
+            .as_ref()
+            .and_then(|s| s.perf.as_ref())
+            .is_some_and(Trace2Sink::is_enabled)
     }
 
     /// Emit the `version` lifecycle event.
@@ -199,16 +446,26 @@ impl Trace2Session {
         let Some(state) = &self.state else {
             return;
         };
-        state.emit(json!({
-            "event": "version",
-            "sid": state.sid,
-            "thread": "main",
-            "time": Trace2State::now_rfc3339(),
-            "file": "src/utils/trace2.rs",
-            "line": line!(),
-            "evt": TRACE2_EVENT_VERSION,
-            "exe": env!("CARGO_PKG_VERSION"),
-        }));
+        let line_no = line!();
+        state.emit_event(&VersionEvent {
+            event: "version",
+            sid: &state.sid,
+            thread: "main",
+            time: Trace2State::now_rfc3339(),
+            file: "src/utils/trace2.rs",
+            line: line_no,
+            evt: TRACE2_EVENT_VERSION,
+            exe: env!("CARGO_PKG_VERSION"),
+        });
+        state.emit_perf(
+            line_no,
+            "version",
+            "",
+            None,
+            None,
+            "",
+            env!("CARGO_PKG_VERSION"),
+        );
     }
 
     /// Emit the `start` lifecycle event with the invocation `argv`.
@@ -220,16 +477,20 @@ impl Trace2Session {
             .iter()
             .map(|arg| arg.as_ref().to_string_lossy().into_owned())
             .collect();
-        state.emit(json!({
-            "event": "start",
-            "sid": state.sid,
-            "thread": "main",
-            "time": Trace2State::now_rfc3339(),
-            "file": "src/utils/trace2.rs",
-            "line": line!(),
-            "t_abs": state.started_at.elapsed().as_secs_f64(),
-            "argv": argv_strings,
-        }));
+        let t_abs = state.started_at.elapsed().as_secs_f64();
+        let line_no = line!();
+        state.emit_event(&StartEvent {
+            event: "start",
+            sid: &state.sid,
+            thread: "main",
+            time: Trace2State::now_rfc3339(),
+            file: "src/utils/trace2.rs",
+            line: line_no,
+            t_abs,
+            argv: &argv_strings,
+        });
+        let joined = argv_strings.join(" ");
+        state.emit_perf(line_no, "start", "", Some(t_abs), None, "", &joined);
     }
 
     /// Emit the `cmd_name` lifecycle event for canonical command `name`.
@@ -237,16 +498,19 @@ impl Trace2Session {
         let Some(state) = &self.state else {
             return;
         };
-        state.emit(json!({
-            "event": "cmd_name",
-            "sid": state.sid,
-            "thread": "main",
-            "time": Trace2State::now_rfc3339(),
-            "file": "src/utils/trace2.rs",
-            "line": line!(),
-            "name": name,
-            "hierarchy": name,
-        }));
+        let line_no = line!();
+        state.emit_event(&CmdNameEvent {
+            event: "cmd_name",
+            sid: &state.sid,
+            thread: "main",
+            time: Trace2State::now_rfc3339(),
+            file: "src/utils/trace2.rs",
+            line: line_no,
+            name,
+            hierarchy: name,
+        });
+        let perf_msg = format!("{name} ({name})");
+        state.emit_perf(line_no, "cmd_name", "", None, None, "", &perf_msg);
     }
 
     /// Emit the `exit` lifecycle event with process exit status `code`.
@@ -254,16 +518,135 @@ impl Trace2Session {
         let Some(state) = &self.state else {
             return;
         };
-        state.emit(json!({
-            "event": "exit",
-            "sid": state.sid,
-            "thread": "main",
-            "time": Trace2State::now_rfc3339(),
-            "file": "src/utils/trace2.rs",
-            "line": line!(),
-            "t_abs": state.started_at.elapsed().as_secs_f64(),
-            "code": code,
-        }));
+        let t_abs = state.started_at.elapsed().as_secs_f64();
+        let line_no = line!();
+        state.emit_event(&ExitEvent {
+            event: "exit",
+            sid: &state.sid,
+            thread: "main",
+            time: Trace2State::now_rfc3339(),
+            file: "src/utils/trace2.rs",
+            line: line_no,
+            t_abs,
+            code,
+        });
+        let perf_msg = format!("code:{code}");
+        state.emit_perf(line_no, "exit", "", Some(t_abs), None, "", &perf_msg);
+    }
+
+    /// Emit a structured integer `data` record (`data_intmax`) to active trace2
+    /// sinks. In `GIT_TRACE2_PERF`, formats as `..{key}:{value}`.
+    pub fn emit_data_intmax(&self, category: &str, key: &str, value: u64) {
+        let value_str = value.to_string();
+        self.emit_data_str(category, key, &value_str);
+    }
+
+    /// Emit a structured string `data` record to active trace2 sinks.
+    /// In `GIT_TRACE2_PERF`, formats as `..{key}:{value}`.
+    pub fn emit_data_str(&self, category: &str, key: &str, value: &str) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        let t_abs = state.started_at.elapsed().as_secs_f64();
+        let line_no = line!();
+        state.emit_event(&DataEvent {
+            event: "data",
+            sid: &state.sid,
+            thread: "main",
+            time: Trace2State::now_rfc3339(),
+            file: "src/utils/trace2.rs",
+            line: line_no,
+            repo: 1,
+            t_abs,
+            t_rel: t_abs,
+            nesting: 2,
+            category,
+            key,
+            value,
+        });
+        let perf_msg = format!("..{key}:{value}");
+        state.emit_perf(
+            line_no,
+            "data",
+            "r1",
+            Some(t_abs),
+            Some(t_abs),
+            category,
+            &perf_msg,
+        );
+    }
+
+    /// Emit a `child_start` event for an in-process worker and return a
+    /// [`VirtualChildHandle`] that emits the paired `child_exit` when finished.
+    pub fn start_virtual_child(
+        self: &Arc<Self>,
+        trace_argv: &[&str],
+    ) -> Option<VirtualChildHandle> {
+        let state = self.state.as_ref()?;
+        if !self.is_enabled() {
+            return None;
+        }
+        let child_id = state.next_child_id.fetch_add(1, Ordering::Relaxed);
+        let started_at = Instant::now();
+        let line_no = line!();
+        state.emit_event(&ChildStartEvent {
+            event: "child_start",
+            sid: &state.sid,
+            thread: "main",
+            time: Trace2State::now_rfc3339(),
+            file: "src/utils/trace2.rs",
+            line: line_no,
+            child_id,
+            child_class: "?",
+            use_shell: false,
+            argv: trace_argv,
+        });
+        let perf_msg = format!("[ch{child_id}] class:? argv:[{}]", trace_argv.join(" "));
+        state.emit_perf(
+            line_no,
+            "child_start",
+            "",
+            Some(state.started_at.elapsed().as_secs_f64()),
+            None,
+            "",
+            &perf_msg,
+        );
+        Some(VirtualChildHandle {
+            session: Arc::clone(self),
+            child_id,
+            started_at,
+            finished: false,
+        })
+    }
+
+    fn emit_virtual_child_exit(&self, child_id: u64, code: i32, t_rel: f64) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        let pid = std::process::id();
+        let line_no = line!();
+        state.emit_event(&ChildExitEvent {
+            event: "child_exit",
+            sid: &state.sid,
+            thread: "main",
+            time: Trace2State::now_rfc3339(),
+            file: "src/utils/trace2.rs",
+            line: line_no,
+            child_id,
+            pid,
+            code,
+            t_rel,
+        });
+        let perf_msg = format!("[ch{child_id}] pid:{pid} code:{code}");
+        state.emit_perf(
+            line_no,
+            "child_exit",
+            "",
+            Some(state.started_at.elapsed().as_secs_f64()),
+            Some(t_rel),
+            "",
+            &perf_msg,
+        );
     }
 
     /// Spawn `command` and wait for it to finish, emitting paired `child_start`
@@ -284,34 +667,57 @@ impl Trace2Session {
 
         let child_id = state.next_child_id.fetch_add(1, Ordering::Relaxed);
         let child_started = Instant::now();
-        state.emit(json!({
-            "event": "child_start",
-            "sid": state.sid,
-            "thread": "main",
-            "time": Trace2State::now_rfc3339(),
-            "file": "src/utils/trace2.rs",
-            "line": line!(),
-            "child_id": child_id,
-            "child_class": "?",
-            "use_shell": false,
-            "argv": trace_argv,
-        }));
+        let start_line = line!();
+        state.emit_event(&ChildStartEvent {
+            event: "child_start",
+            sid: &state.sid,
+            thread: "main",
+            time: Trace2State::now_rfc3339(),
+            file: "src/utils/trace2.rs",
+            line: start_line,
+            child_id,
+            child_class: "?",
+            use_shell: false,
+            argv: trace_argv,
+        });
+        let start_perf_msg = format!("[ch{child_id}] class:? argv:[{}]", trace_argv.join(" "));
+        state.emit_perf(
+            start_line,
+            "child_start",
+            "",
+            Some(state.started_at.elapsed().as_secs_f64()),
+            None,
+            "",
+            &start_perf_msg,
+        );
 
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
-                state.emit(json!({
-                    "event": "child_exit",
-                    "sid": state.sid,
-                    "thread": "main",
-                    "time": Trace2State::now_rfc3339(),
-                    "file": "src/utils/trace2.rs",
-                    "line": line!(),
-                    "child_id": child_id,
-                    "pid": 0,
-                    "code": -1,
-                    "t_rel": child_started.elapsed().as_secs_f64(),
-                }));
+                let t_rel = child_started.elapsed().as_secs_f64();
+                let exit_line = line!();
+                state.emit_event(&ChildExitEvent {
+                    event: "child_exit",
+                    sid: &state.sid,
+                    thread: "main",
+                    time: Trace2State::now_rfc3339(),
+                    file: "src/utils/trace2.rs",
+                    line: exit_line,
+                    child_id,
+                    pid: 0,
+                    code: -1,
+                    t_rel,
+                });
+                let perf_msg = format!("[ch{child_id}] pid:0 code:-1");
+                state.emit_perf(
+                    exit_line,
+                    "child_exit",
+                    "",
+                    Some(state.started_at.elapsed().as_secs_f64()),
+                    Some(t_rel),
+                    "",
+                    &perf_msg,
+                );
                 return Err(err);
             }
         };
@@ -320,33 +726,57 @@ impl Trace2Session {
         match child.wait() {
             Ok(status) => {
                 let code = exit_status_code(&status);
-                state.emit(json!({
-                    "event": "child_exit",
-                    "sid": state.sid,
-                    "thread": "main",
-                    "time": Trace2State::now_rfc3339(),
-                    "file": "src/utils/trace2.rs",
-                    "line": line!(),
-                    "child_id": child_id,
-                    "pid": pid,
-                    "code": code,
-                    "t_rel": child_started.elapsed().as_secs_f64(),
-                }));
+                let t_rel = child_started.elapsed().as_secs_f64();
+                let exit_line = line!();
+                state.emit_event(&ChildExitEvent {
+                    event: "child_exit",
+                    sid: &state.sid,
+                    thread: "main",
+                    time: Trace2State::now_rfc3339(),
+                    file: "src/utils/trace2.rs",
+                    line: exit_line,
+                    child_id,
+                    pid,
+                    code,
+                    t_rel,
+                });
+                let perf_msg = format!("[ch{child_id}] pid:{pid} code:{code}");
+                state.emit_perf(
+                    exit_line,
+                    "child_exit",
+                    "",
+                    Some(state.started_at.elapsed().as_secs_f64()),
+                    Some(t_rel),
+                    "",
+                    &perf_msg,
+                );
                 Ok(status)
             }
             Err(err) => {
-                state.emit(json!({
-                    "event": "child_exit",
-                    "sid": state.sid,
-                    "thread": "main",
-                    "time": Trace2State::now_rfc3339(),
-                    "file": "src/utils/trace2.rs",
-                    "line": line!(),
-                    "child_id": child_id,
-                    "pid": pid,
-                    "code": -1,
-                    "t_rel": child_started.elapsed().as_secs_f64(),
-                }));
+                let t_rel = child_started.elapsed().as_secs_f64();
+                let exit_line = line!();
+                state.emit_event(&ChildExitEvent {
+                    event: "child_exit",
+                    sid: &state.sid,
+                    thread: "main",
+                    time: Trace2State::now_rfc3339(),
+                    file: "src/utils/trace2.rs",
+                    line: exit_line,
+                    child_id,
+                    pid,
+                    code: -1,
+                    t_rel,
+                });
+                let perf_msg = format!("[ch{child_id}] pid:{pid} code:-1");
+                state.emit_perf(
+                    exit_line,
+                    "child_exit",
+                    "",
+                    Some(state.started_at.elapsed().as_secs_f64()),
+                    Some(t_rel),
+                    "",
+                    &perf_msg,
+                );
                 Err(err)
             }
         }
@@ -393,6 +823,40 @@ pub fn current_session() -> Option<Arc<Trace2Session>> {
     ACTIVE_SESSION.try_with(Arc::clone).ok()
 }
 
+/// Record an integer telemetry datum (`data_intmax`) on the active task-local
+/// trace2 session (or `Trace2Session::from_env()` when called outside CLI scope).
+pub fn record_perf_data(category: &str, key: &str, value: u64) {
+    if let Some(session) = current_session() {
+        session.emit_data_intmax(category, key, value);
+    } else {
+        Trace2Session::from_env().emit_data_intmax(category, key, value);
+    }
+}
+
+/// Record a string telemetry datum on the active task-local trace2 session
+/// (or `Trace2Session::from_env()` when called outside CLI scope).
+pub fn record_data_str(category: &str, key: &str, value: &str) {
+    if let Some(session) = current_session() {
+        session.emit_data_str(category, key, value);
+    } else {
+        Trace2Session::from_env().emit_data_str(category, key, value);
+    }
+}
+
+/// Start a virtual child whose `child_start` argv begins with `"git"` followed
+/// by `git_args` (used by parallel checkout workers to match Git's
+/// `["git", "checkout--worker"]` telemetry).
+pub fn start_virtual_git_child(git_args: &[&str]) -> Option<VirtualChildHandle> {
+    let session = current_session().unwrap_or_else(|| Arc::new(Trace2Session::from_env()));
+    if !session.is_enabled() {
+        return None;
+    }
+    let mut trace_argv = Vec::with_capacity(git_args.len() + 1);
+    trace_argv.push("git");
+    trace_argv.extend_from_slice(git_args);
+    session.start_virtual_child(&trace_argv)
+}
+
 /// Run a traced subprocess using the active task-local session if present,
 /// otherwise falling back to `GIT_TRACE2_EVENT` from the process environment.
 pub fn run_traced_child(command: &mut Command, trace_argv: &[&str]) -> std::io::Result<ExitStatus> {
@@ -418,6 +882,7 @@ pub fn run_traced_git_child(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
     use tempfile::tempdir;
 
     use super::*;
@@ -438,15 +903,32 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let abs = dir.path().join("events.jsonl");
         assert_eq!(parse_trace2_event_target(Some(abs.as_os_str())), Some(abs));
+
+        assert_eq!(parse_trace2_perf_target(None), None);
+        assert_eq!(parse_trace2_perf_target(Some(OsStr::new(""))), None);
+        assert_eq!(parse_trace2_perf_target(Some(OsStr::new("0"))), None);
+        assert_eq!(parse_trace2_perf_target(Some(OsStr::new("false"))), None);
+        assert_eq!(
+            parse_trace2_perf_target(Some(OsStr::new("relative.perf"))),
+            None
+        );
+        let perf_abs = dir.path().join("trace.perf");
+        assert_eq!(
+            parse_trace2_perf_target(Some(perf_abs.as_os_str())),
+            Some(perf_abs)
+        );
     }
 
     #[test]
     fn disabled_session_performs_no_io() {
         let session = Trace2Session::disabled();
         assert!(!session.is_enabled());
+        assert!(!session.is_event_enabled());
+        assert!(!session.is_perf_enabled());
         session.emit_version();
         session.emit_start(&["libra", "status"]);
         session.emit_cmd_name("status");
+        session.emit_data_intmax("read_directory", "directories-visited", 1);
         session.emit_exit(0);
     }
 
@@ -460,6 +942,75 @@ mod tests {
         assert!(!session.is_enabled());
         // Subsequent emits remain silent no-ops.
         session.emit_exit(0);
+
+        let perf_session = Trace2Session::for_perf_path(dir.path());
+        assert!(perf_session.is_perf_enabled());
+        perf_session.emit_version();
+        assert!(!perf_session.is_perf_enabled());
+        perf_session.emit_exit(0);
+    }
+
+    #[test]
+    fn perf_session_emits_pipe_delimited_lifecycle_and_data() {
+        let dir = tempdir().expect("tempdir");
+        let perf_path = dir.path().join("trace.perf");
+        let session = Trace2Session::for_perf_path(&perf_path);
+        assert!(session.is_perf_enabled());
+        assert!(!session.is_event_enabled());
+
+        session.emit_version();
+        session.emit_start(&["libra", "clean", "-ffdxn", "-e", "untracked"]);
+        session.emit_cmd_name("clean");
+        session.emit_data_intmax("read_directory", "directories-visited", 1);
+        session.emit_exit(0);
+
+        let content = std::fs::read_to_string(&perf_path).expect("read perf trace");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 5, "perf lines: {content}");
+        assert!(lines[0].contains("| version"));
+        assert!(lines[1].contains("| start"));
+        assert!(lines[1].contains("libra clean -ffdxn -e untracked"));
+        assert!(lines[2].contains("| cmd_name"));
+        assert!(lines[2].contains("clean (clean)"));
+        assert!(lines[3].contains("| data"));
+        assert!(lines[3].contains("read_directory"));
+        assert!(lines[3].contains("..directories-visited:1"));
+        assert!(lines[4].contains("| exit"));
+        assert!(lines[4].contains("code:0"));
+    }
+
+    #[test]
+    fn virtual_child_emits_git_ordered_event_fields() {
+        let dir = tempdir().expect("tempdir");
+        let event_path = dir.path().join("workers.jsonl");
+        let session = Arc::new(Trace2Session::for_path(&event_path));
+
+        let guard = session
+            .start_virtual_child(&["git", "checkout--worker"])
+            .expect("virtual child handle");
+        guard.finish(0);
+
+        let content = std::fs::read_to_string(&event_path).expect("read event file");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        // Verify Git-compatible key ordering ("event" precedes "argv").
+        assert!(
+            lines[0].starts_with("{\"event\":\"child_start\","),
+            "unexpected line order: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("\"argv\":[\"git\",\"checkout--worker\"]"),
+            "missing worker argv: {}",
+            lines[0]
+        );
+        let start_val: Value = serde_json::from_str(lines[0]).expect("valid json");
+        let exit_val: Value = serde_json::from_str(lines[1]).expect("valid json");
+        assert_eq!(start_val["event"], "child_start");
+        assert_eq!(start_val["argv"], json!(["git", "checkout--worker"]));
+        assert_eq!(exit_val["event"], "child_exit");
+        assert_eq!(exit_val["child_id"], start_val["child_id"]);
+        assert_eq!(exit_val["code"], 0);
     }
 
     #[test]
@@ -514,6 +1065,14 @@ mod tests {
         assert!(
             !session_no_reader.is_enabled(),
             "FIFO without reader must disable trace2 session"
+        );
+
+        let perf_no_reader = Trace2Session::for_perf_path(&fifo_path);
+        assert!(perf_no_reader.is_perf_enabled());
+        perf_no_reader.emit_version();
+        assert!(
+            !perf_no_reader.is_perf_enabled(),
+            "FIFO without reader must disable trace2 perf session"
         );
 
         // 2. FIFO with an open reader must still be rejected as a non-regular file.

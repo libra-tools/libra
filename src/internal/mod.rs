@@ -8,14 +8,16 @@
 pub use libra_ai as ai;
 pub use libra_core::internal::{
     account, alternates, auth, branch, change, config, config_file, config_ownership, db, deps,
-    dirty, head, layer, log, maintenance_lock, merge_base, metadata, model,
+    dirty, filter_process, head, layer, log, maintenance_lock, merge_base, metadata, model,
     mutable_state_ownership, notes, object_format, obliteration, operation, pack_writer,
     patch_mode, process_terminate, pseudo_ref, reflog, revision_ordinal, sequencer, shallow,
     sparse, tag, tree_plumbing, upgrade, vault, workspace, worktree_io, worktree_scope,
 };
 
 pub mod completion;
+pub mod gitmodules;
 pub mod protocol;
+pub mod ref_storage_format;
 pub mod repo_hooks;
 pub mod symbolic_ref;
 

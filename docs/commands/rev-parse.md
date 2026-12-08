@@ -234,3 +234,6 @@ Symmetric-difference `A...B` (an omitted side resolves as `HEAD`) prints `<B_oid
 ## Wave AE Notes (`PLM-04`)
 
 - Supports repeatable `--short[=<n>]` (last-wins) honoring `core.abbrev`, raw OID handling under `--abbrev-ref`, and `--sq` shell-quoted output formatting.
+## Wave AF Notes (`CFP-13`)
+
+- **`--show-ref-storage-format` (`CFP-13` / `#750`)**: reports the repository's configured `extensions.refstorage` format (`files` / `reftable`) when set, or the active storage backend (`sqlite` / `redb`) otherwise.

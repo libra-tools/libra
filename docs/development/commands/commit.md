@@ -218,3 +218,7 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
 
 - 2026-12-06（Wave AD `DFP-04` / `SAA-05`）：① `DFP-04`（`#785`）在 `commit` 提交后摘要中排除 `rewrite` 行以对齐 `t7524`；② `SAA-05`（`#728`）在冲突 `revert` 后执行 `commit -a` 时使用 `MERGE_MSG` 默认 revert 消息。
 - 2026-12-06（Wave AE `CSN-05`/`07`/`08`/`11`/`12`）：对齐 `template_untouched` + `Signed-off-by`（`rest_is_empty`，`TC-0993`）、`--date` `@<unix> <+HHMM>` 与 approxidate（`TC-2288`，关闭 `DEFER-CS-06`）、`--dry-run -p`/交互预览（`TC-0917`，关闭 `REL-CS-02`）、空正文 `amend!` 拒止（`TC-0966`/`0967`）以及 `-t` + `prepare-commit-msg` 钩子与默认 cleanup 未改编辑器检查（`TC-1001`）。
+## Wave AF（2026-12-07，`CSN-09` / `CSN-13`）
+
+- `CSN-09`（`#778`）：打通 `commit-msg` 钩子（含 `core.hooksPath`、消息改写、`--no-verify` 及双后端配置容错/fail-closed 边界）。
+- `CSN-13`（`#982`）：对齐 0 列 scissors、无 `-e` 显式 `-F --cleanup=scissors` 与 `MERGE_MSG`/`SQUASH_MSG` 4 行 scissors 截断块。

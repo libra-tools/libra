@@ -319,6 +319,8 @@ async fn test_show_non_quiet_uses_forced_pager() {
         color_moved: None,
         no_color_moved: false,
         color_moved_ws: Vec::new(),
+        no_color_moved_ws: false,
+        full_diff: false,
         word_diff: None,
         word_diff_regex: None,
         color_words: None,
@@ -397,6 +399,8 @@ async fn test_show_quiet_still_validates_patch_generation() {
         color_moved: None,
         no_color_moved: false,
         color_moved_ws: Vec::new(),
+        no_color_moved_ws: false,
+        full_diff: false,
         word_diff: None,
         word_diff_regex: None,
         color_words: None,
@@ -476,6 +480,8 @@ async fn test_show_quiet_stat_succeeds_with_missing_blob_like_human_path() {
         color_moved: None,
         no_color_moved: false,
         color_moved_ws: Vec::new(),
+        no_color_moved_ws: false,
+        full_diff: false,
         word_diff: None,
         word_diff_regex: None,
         color_words: None,
@@ -968,6 +974,8 @@ async fn test_show_execute_safe_bad_ref_returns_cli_error() {
         color_moved: None,
         no_color_moved: false,
         color_moved_ws: Vec::new(),
+        no_color_moved_ws: false,
+        full_diff: false,
         word_diff: None,
         word_diff_regex: None,
         color_words: None,
@@ -1037,6 +1045,8 @@ async fn test_show_execute_safe_bad_rev_path_returns_cli_error() {
         color_moved: None,
         no_color_moved: false,
         color_moved_ws: Vec::new(),
+        no_color_moved_ws: false,
+        full_diff: false,
         word_diff: None,
         word_diff_regex: None,
         color_words: None,
@@ -1592,9 +1602,9 @@ fn test_show_stat_matches_git() {
     let out = run_libra_command(&["show", "--stat", "HEAD"], p);
     assert_cli_success(&out, "show --stat");
     let text = String::from_utf8_lossy(&out.stdout);
-    // Git-style bar lines: ` path | N +++-`.
-    assert!(text.contains("tracked.txt |"), "{text}");
-    assert!(text.contains("extra.txt |"), "{text}");
+    // Git-style bar lines: ` path | N +++-` (path column padded to widest entry).
+    assert!(text.contains("tracked.txt | 1 +"), "{text}");
+    assert!(text.contains("extra.txt   | 2 ++"), "{text}");
     assert!(text.contains('+'), "{text}");
     // Shared summary line.
     assert!(
@@ -2685,7 +2695,11 @@ fn color_moved_with_word_diff() {
     super::configure_identity_via_cli(p);
 
     // Root commit with two files.
-    fs::write(p.join("moved.txt"), "keepA\nkeepB\nmid\n").expect("write moved v1");
+    fs::write(
+        p.join("moved.txt"),
+        "alpha_moved_block_0123456789\nbravo_moved_block_9876543210\nkeepA\nkeepB\nkeepC\n",
+    )
+    .expect("write moved v1");
     fs::write(p.join("other.txt"), "one\ntwo\n").expect("write other v1");
     assert_cli_success(
         &run_libra_command(&["add", "moved.txt", "other.txt"], p),
@@ -2696,9 +2710,14 @@ fn color_moved_with_word_diff() {
         "commit v1",
     );
 
-    // Second commit moves `keepA` / `keepB` below `mid` so `--color-moved`
-    // visibly recolors lines when `--word-diff` is NOT active.
-    fs::write(p.join("moved.txt"), "mid\nkeepA\nkeepB\n").expect("write moved v2");
+    // Second commit swaps two >=20-alnum moved blocks below `keep*` so every
+    // `--color-moved` mode (`default`, `plain`, `blocks`, `zebra`, `dimmed-zebra`)
+    // visibly recolors moved lines when `--word-diff` is NOT active.
+    fs::write(
+        p.join("moved.txt"),
+        "keepA\nkeepB\nkeepC\nbravo_moved_block_9876543210\nalpha_moved_block_0123456789\n",
+    )
+    .expect("write moved v2");
     fs::write(p.join("other.txt"), "two\none\n").expect("write other v2");
     assert_cli_success(
         &run_libra_command(&["add", "moved.txt", "other.txt"], p),
@@ -3571,4 +3590,169 @@ fn dfp28_show_custom_driver_xfuncname_and_funcname() {
         "show must honor -c xfuncname:\n{}",
         String::from_utf8_lossy(&show_cli.stdout)
     );
+}
+
+#[test]
+fn show_full_diff_ignores_pathspec_for_patch() {
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    run_libra_command(&["config", "set", "user.name", "t"], &repo);
+    run_libra_command(&["config", "set", "user.email", "t@t"], &repo);
+
+    std::fs::write(repo.join("a.txt"), "a1\n").expect("write a1");
+    std::fs::write(repo.join("b.txt"), "b1\n").expect("write b1");
+    std::fs::write(repo.join("untouched.txt"), "u1\n").expect("write u1");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+
+    std::fs::write(repo.join("a.txt"), "a2\n").expect("write a2");
+    std::fs::write(repo.join("b.txt"), "b2\n").expect("write b2");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "b.txt"], &repo),
+        "add c2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
+        "commit c2",
+    );
+
+    // Without `--full-diff`, pathspec limits patch to `a.txt`.
+    let scoped = run_libra_command(&["show", "--format=%s", "HEAD", "--", "a.txt"], &repo);
+    assert_cli_success(&scoped, "show scoped");
+    let scoped_out = String::from_utf8_lossy(&scoped.stdout);
+    assert!(scoped_out.contains("diff --git a/a.txt b/a.txt"));
+    assert!(!scoped_out.contains("diff --git a/b.txt b/b.txt"));
+
+    // With `--full-diff`, pathspec matches HEAD and renders ALL changed files.
+    let full = run_libra_command(
+        &["show", "--full-diff", "--format=%s", "HEAD", "--", "a.txt"],
+        &repo,
+    );
+    assert_cli_success(&full, "show --full-diff matching pathspec");
+    let full_out = String::from_utf8_lossy(&full.stdout);
+    assert!(
+        full_out.contains("diff --git a/a.txt b/a.txt")
+            && full_out.contains("diff --git a/b.txt b/b.txt"),
+        "--full-diff must include all commit files:\n{full_out}"
+    );
+
+    // With `--full-diff` and a non-matching pathspec, show emits nothing.
+    let miss = run_libra_command(
+        &[
+            "show",
+            "--full-diff",
+            "--format=%s",
+            "HEAD",
+            "--",
+            "untouched.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&miss, "show --full-diff non-matching pathspec");
+    assert!(
+        miss.stdout.is_empty(),
+        "expected empty output when pathspec does not match commit, got:\n{}",
+        String::from_utf8_lossy(&miss.stdout)
+    );
+}
+
+#[test]
+fn show_diff_filter_root_commit_and_hyphen_value() {
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    run_libra_command(&["config", "set", "user.name", "t"], &repo);
+    run_libra_command(&["config", "set", "user.email", "t@t"], &repo);
+
+    std::fs::write(repo.join("a.txt"), "a1\n").expect("write a1");
+    std::fs::write(repo.join("b.txt"), "b1\n").expect("write b1");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add root");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], &repo),
+        "commit root",
+    );
+    let root = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+        .trim()
+        .to_string();
+
+    // Root commit only adds files (`A`): `--diff-filter=M` exits 0 with empty output.
+    let root_m = run_libra_command(&["show", "--diff-filter=M", &root], &repo);
+    assert_cli_success(&root_m, "show --diff-filter=M root");
+    assert!(
+        root_m.stdout.is_empty(),
+        "show --diff-filter=M on root must emit empty stdout, got:\n{}",
+        String::from_utf8_lossy(&root_m.stdout)
+    );
+
+    // Root commit matches `--diff-filter=A`.
+    let root_a = run_libra_command(&["show", "--diff-filter=A", &root], &repo);
+    assert_cli_success(&root_a, "show --diff-filter=A root");
+    let root_a_out = String::from_utf8_lossy(&root_a.stdout);
+    assert!(
+        root_a_out.contains("root") && root_a_out.contains("a.txt"),
+        "show --diff-filter=A on root must show root commit:\n{root_a_out}"
+    );
+
+    // Second commit modifies `a.txt` and deletes `b.txt`: per-file filtering
+    // applies across `--name-only`, `--name-status`, `--stat`, `--raw`, and `-p`.
+    std::fs::write(repo.join("a.txt"), "a2\n").expect("write a2");
+    assert_cli_success(&run_libra_command(&["rm", "b.txt"], &repo), "rm b");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add a2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "mixed", "--no-verify"], &repo),
+        "commit mixed",
+    );
+
+    for format_flag in ["--name-only", "--name-status", "--stat", "--raw"] {
+        let out = run_libra_command(&["show", "--diff-filter=M", format_flag, "HEAD"], &repo);
+        assert_cli_success(&out, &format!("show --diff-filter=M {format_flag}"));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("a.txt"),
+            "{format_flag} missing a.txt:\n{text}"
+        );
+        assert!(
+            !text.contains("b.txt"),
+            "{format_flag} leaked deleted b.txt:\n{text}"
+        );
+    }
+
+    // Invalid `--diff-filter=bogus` and separate-token hyphen value `--diff-filter --format=%s`.
+    let bogus = run_libra_command(&["show", "--diff-filter=bogus", "HEAD"], &repo);
+    assert_eq!(bogus.status.code(), Some(129));
+    let bogus_err = String::from_utf8_lossy(&bogus.stderr);
+    assert!(bogus_err.contains("LBR-CLI-002"), "{bogus_err}");
+    assert!(
+        bogus_err.contains("unknown change class 'o' in --diff-filter=bogus"),
+        "expected Git diagnostic, got: {bogus_err}"
+    );
+
+    let hyphen = run_libra_command(&["show", "--diff-filter", "--format=%s", "HEAD"], &repo);
+    assert_eq!(hyphen.status.code(), Some(129));
+    let hyphen_err = String::from_utf8_lossy(&hyphen.stderr);
+    assert!(hyphen_err.contains("LBR-CLI-002"), "{hyphen_err}");
+    assert!(
+        hyphen_err.contains("unknown change class '-' in --diff-filter=--format=%s"),
+        "expected Git hyphen diagnostic, got: {hyphen_err}"
+    );
+
+    // `--no-color-moved-ws` is accepted with last-one-wins semantics on `show` (LSD-25).
+    let no_ws = run_libra_command(
+        &[
+            "show",
+            "--color=always",
+            "--color-moved=zebra",
+            "--color-moved-ws=ignore-all-space",
+            "--no-color-moved-ws",
+            "HEAD",
+        ],
+        &repo,
+    );
+    assert_cli_success(&no_ws, "show --no-color-moved-ws");
 }

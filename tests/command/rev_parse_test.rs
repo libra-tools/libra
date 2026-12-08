@@ -5848,3 +5848,152 @@ fn plm04_corrupt_pack_index_propagates_through_rev_parse_short_prefix() {
         "corrupt pack-index error must propagate as IO/RepoCorrupt, got: {stderr}"
     );
 }
+
+#[test]
+fn cfp13_rev_parse_show_ref_storage_format_reports_configured_extension() {
+    let root = tempdir().expect("tempdir");
+    let files_repo = root.path().join("files-repo");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "init",
+                "--ref-storage-format=files",
+                files_repo.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "init --ref-storage-format=files",
+    );
+
+    for flag in ["--show-ref-storage-format", "--show-ref-format"] {
+        let out = run_libra_command(&["rev-parse", flag], &files_repo);
+        assert_cli_success(&out, flag);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "files");
+
+        let json_out = run_libra_command(&["--json", "rev-parse", flag], &files_repo);
+        assert_cli_success(&json_out, "--json rev-parse");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&json_out.stdout).expect("valid json");
+        assert_eq!(parsed["data"]["ref_storage_format"], "files");
+        assert_eq!(parsed["data"]["ref_format"], "files");
+    }
+
+    // Without `extensions.refstorage`, `--show-ref-storage-format` reports the
+    // actual repository storage backend (`sqlite` or `redb`).
+    let default_repo = root.path().join("default-repo");
+    init_repo_via_cli(&default_repo);
+    let expected_backend = if default_repo.join(".libra/libra.db").exists() {
+        "sqlite"
+    } else {
+        "redb"
+    };
+    let default_out = run_libra_command(&["rev-parse", "--show-ref-storage-format"], &default_repo);
+    assert_cli_success(&default_out, "rev-parse --show-ref-storage-format default");
+    assert_eq!(
+        String::from_utf8_lossy(&default_out.stdout).trim(),
+        expected_backend
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn cfp13_rev_parse_show_ref_storage_format_fails_closed_on_invalid_value_and_corrupt_db() {
+    use clap::Parser;
+    use libra::{
+        command::rev_parse::{self, RevParseArgs},
+        internal::config::ConfigKv,
+        utils::{error::StableErrorCode, output::OutputConfig, test},
+    };
+
+    let root = tempdir().expect("tempdir");
+
+    // (a) Invalid `extensions.refstorage` config value must fail closed with RepoCorrupt
+    // instead of silently falling back to the backend default.
+    let invalid_repo = root.path().join("invalid-refstorage");
+    init_repo_via_cli(&invalid_repo);
+    {
+        let _guard = test::ChangeDirGuard::new(&invalid_repo);
+        ConfigKv::set("extensions.refstorage", "bogus-format", false)
+            .await
+            .expect("seed invalid extensions.refstorage");
+
+        let args = RevParseArgs::try_parse_from(["rev-parse", "--show-ref-storage-format"])
+            .expect("parse args");
+        let err = rev_parse::execute_safe(args, &OutputConfig::default())
+            .await
+            .expect_err("invalid extensions.refstorage must fail closed");
+        assert_eq!(
+            err.stable_code(),
+            StableErrorCode::RepoCorrupt,
+            "expected RepoCorrupt for invalid extensions.refstorage, got {err:?}"
+        );
+        assert!(
+            err.message().contains("bogus-format"),
+            "error should mention invalid value, got: {}",
+            err.message()
+        );
+    }
+    let invalid_cli = run_libra_command(&["rev-parse", "--show-ref-storage-format"], &invalid_repo);
+    assert!(
+        !invalid_cli.status.success(),
+        "CLI rev-parse --show-ref-storage-format must fail on invalid extensions.refstorage"
+    );
+    assert!(
+        String::from_utf8_lossy(&invalid_cli.stdout)
+            .trim()
+            .is_empty(),
+        "must not print fallback format on stdout, got: {}",
+        String::from_utf8_lossy(&invalid_cli.stdout)
+    );
+
+    // (b) Corrupt local repository DB must fail closed instead of silently reporting
+    // the default storage backend.
+    let corrupt_repo = root.path().join("corrupt-db-repo");
+    init_repo_via_cli(&corrupt_repo);
+    let sqlite_db = corrupt_repo.join(".libra/libra.db");
+    let redb_dir = corrupt_repo.join(".libra/redb");
+    if sqlite_db.exists() {
+        std::fs::write(&sqlite_db, b"not a valid sqlite database file").unwrap();
+    } else if redb_dir.is_dir() {
+        let mut corrupted_any = false;
+        for entry in std::fs::read_dir(&redb_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "redb") {
+                std::fs::write(&path, b"not a valid redb database file").unwrap();
+                corrupted_any = true;
+            }
+        }
+        assert!(corrupted_any, "expected at least one .redb file to corrupt");
+    } else {
+        panic!("unexpected repository layout without sqlite or redb db");
+    }
+
+    {
+        let _guard = test::ChangeDirGuard::new(&corrupt_repo);
+        let args = RevParseArgs::try_parse_from(["rev-parse", "--show-ref-storage-format"])
+            .expect("parse args");
+        let err = rev_parse::execute_safe(args, &OutputConfig::default())
+            .await
+            .expect_err("corrupt local repo DB must fail closed");
+        assert!(
+            matches!(
+                err.stable_code(),
+                StableErrorCode::IoReadFailed | StableErrorCode::RepoCorrupt
+            ),
+            "expected IoReadFailed or RepoCorrupt on corrupt DB, got {err:?}"
+        );
+    }
+
+    let corrupt_cli = run_libra_command(&["rev-parse", "--show-ref-storage-format"], &corrupt_repo);
+    assert!(
+        !corrupt_cli.status.success(),
+        "CLI rev-parse --show-ref-storage-format must fail on corrupt local DB"
+    );
+    assert!(
+        String::from_utf8_lossy(&corrupt_cli.stdout)
+            .trim()
+            .is_empty(),
+        "must not print fallback backend on stdout when DB is corrupt, got: {}",
+        String::from_utf8_lossy(&corrupt_cli.stdout)
+    );
+}

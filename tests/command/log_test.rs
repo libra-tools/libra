@@ -13789,3 +13789,1394 @@ fn dfp28_log_patch_custom_driver_xfuncname_and_funcname() {
         String::from_utf8_lossy(&log_cli.stdout)
     );
 }
+
+fn lsd_run_git_at(dir: &std::path::Path, args: &[&str], ts: i64) -> std::process::Output {
+    let date = format!("{ts} +0000");
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .output()
+        .expect("run host git")
+}
+
+fn lsd_run_git(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    lsd_run_git_at(dir, args, 1700000000)
+}
+
+fn lsd_init_pair() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    use super::{assert_cli_success, run_libra_command};
+
+    let work = tempfile::tempdir().expect("work dir");
+    let lp = work.path().join("libra");
+    let gp = work.path().join("git");
+    std::fs::create_dir_all(&lp).expect("mkdir lp");
+    std::fs::create_dir_all(&gp).expect("mkdir gp");
+
+    assert_cli_success(&run_libra_command(&["init"], &lp), "libra init");
+    run_libra_command(&["config", "set", "user.name", "Tester"], &lp);
+    run_libra_command(&["config", "set", "user.email", "tester@example.com"], &lp);
+    assert!(
+        lsd_run_git(&gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    (work, lp, gp)
+}
+
+#[test]
+fn log_diff_format_options_and_summary_with_line_log_tc1749_tc1794() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let v1 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 1;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    let v2 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 10;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v1).expect("write file.c v1");
+        std::fs::write(dir.join("other.txt"), "other1\n").expect("write other v1");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], &lp),
+        "commit v1",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "root"])
+            .status
+            .success()
+    );
+
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v2).expect("write file.c v2");
+        std::fs::write(dir.join("other.txt"), "other2\n").expect("write other v2");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "mod func2", "--no-verify"], &lp),
+        "commit v2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "mod func2"])
+            .status
+            .success()
+    );
+
+    // AC1 (TC-1752..TC-1755): `-L` combined with unsupported diff formats fails
+    // BEFORE path resolution with exit 128 and Git's exact diagnostic.
+    for bad_flag in [
+        "--stat",
+        "--numstat",
+        "--shortstat",
+        "--dirstat",
+        "--dirstat-by-file",
+        "--patch-with-stat",
+    ] {
+        let res = run_libra_command(&["log", "-L1,2:nonexistent.c", bad_flag], &lp);
+        assert_eq!(res.status.code(), Some(128), "{bad_flag} must exit 128");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(stderr.contains("LBR-CLI-002"), "{bad_flag}: {stderr}");
+        assert!(
+            stderr.contains("-L does not yet support the requested diff format"),
+            "{bad_flag} wording: {stderr}"
+        );
+    }
+    // `-s` clears an earlier `--stat` so `-L --stat -s` succeeds.
+    let cancelled = run_libra_command(
+        &["log", "-L:func2:file.c", "--stat", "-s", "--format=%s"],
+        &lp,
+    );
+    assert_cli_success(&cancelled, "-L --stat -s");
+    assert_eq!(
+        String::from_utf8_lossy(&cancelled.stdout),
+        "mod func2\nroot\n"
+    );
+
+    // AC2 (TC-1749..TC-1751): `-L` scopes `--raw`, `--raw --no-abbrev`,
+    // `--name-only`, `--name-status`, and `--summary` to `file.c` (including root
+    // commit, with no spurious leading blank line and no `diff --git`/`@@` lines).
+    for (label, args) in [
+        (
+            "TC-1749 -L --raw --format=",
+            vec!["log", "-L:func2:file.c", "--raw", "--format="],
+        ),
+        (
+            "TC-1749 -L --raw --no-abbrev --format=",
+            vec![
+                "log",
+                "-L:func2:file.c",
+                "--raw",
+                "--no-abbrev",
+                "--format=",
+            ],
+        ),
+        (
+            "TC-1750 -L --name-only --format=",
+            vec!["log", "-L:func2:file.c", "--name-only", "--format="],
+        ),
+        (
+            "TC-1751 -L --name-status --format=",
+            vec!["log", "-L:func2:file.c", "--name-status", "--format="],
+        ),
+        (
+            "TC-1794 -L --summary --format=",
+            vec!["log", "-L:func2:file.c", "--summary", "--format="],
+        ),
+    ] {
+        let l = run_libra_command(&args, &lp);
+        let g = lsd_run_git(&gp, &args);
+        assert_cli_success(&l, label);
+        assert!(g.status.success(), "git {label}");
+        let l_out = String::from_utf8_lossy(&l.stdout);
+        let g_out = String::from_utf8_lossy(&g.stdout);
+        assert_eq!(l_out, g_out, "{label} must match Git byte-for-byte");
+        assert!(
+            !l_out.contains("other.txt"),
+            "{label} leaked other.txt:\n{l_out}"
+        );
+        assert!(
+            !l_out.contains("diff --git"),
+            "{label} must not emit patch:\n{l_out}"
+        );
+    }
+
+    // AC3: `log -1 --summary` on modify-only commit emits no summary lines,
+    // while `log --summary --format=` emits ` create mode 100644 ...` for root.
+    let mod_sum = run_libra_command(&["log", "-1", "--summary", "--format="], &lp);
+    assert_cli_success(&mod_sum, "modify-only --summary");
+    assert!(
+        mod_sum.stdout.is_empty(),
+        "modify-only commit summary must be empty, got:\n{}",
+        String::from_utf8_lossy(&mod_sum.stdout)
+    );
+    let root_sum = run_libra_command(&["log", "--summary", "--format="], &lp);
+    assert_cli_success(&root_sum, "root --summary");
+    let g_root_sum = lsd_run_git(&gp, &["log", "--summary", "--format="]);
+    assert_eq!(
+        String::from_utf8_lossy(&root_sum.stdout),
+        String::from_utf8_lossy(&g_root_sum.stdout),
+        "log --summary must match Git byte-for-byte"
+    );
+}
+
+#[test]
+fn log_word_diff_with_line_log_no_prefix_and_root_tc1765_tc1776() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let v1 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 1;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    let v2 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 10;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v1).expect("write v1");
+        std::fs::write(dir.join("other.txt"), "old_word\n").expect("write other v1");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], &lp),
+        "commit v1",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "root"])
+            .status
+            .success()
+    );
+
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v2).expect("write v2");
+        std::fs::write(dir.join("other.txt"), "new_word\n").expect("write other v2");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "edit func2", "--no-verify"], &lp),
+        "commit v2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "edit func2"])
+            .status
+            .success()
+    );
+
+    // TC-1765 & TC-1776: `-L` composes with `--word-diff`, `--word-diff-regex`,
+    // and root commits, matching Git byte-for-byte with `{+`/`+}` markers and
+    // zero line-level `+`/`-` lines.
+    for (label, args) in [
+        (
+            "TC-1765 -L --word-diff",
+            vec!["log", "-L:func2:file.c", "--word-diff", "--format="],
+        ),
+        (
+            "TC-1776 -L --word-diff --word-diff-regex",
+            vec![
+                "log",
+                "-L:func2:file.c",
+                "--word-diff",
+                "--word-diff-regex=[a-zA-Z0-9_]+",
+                "--format=",
+            ],
+        ),
+        (
+            "-L --word-diff --no-prefix",
+            vec![
+                "log",
+                "-L:func2:file.c",
+                "--word-diff",
+                "--no-prefix",
+                "--format=",
+            ],
+        ),
+    ] {
+        let l = run_libra_command(&args, &lp);
+        let g = lsd_run_git(&gp, &args);
+        assert_cli_success(&l, label);
+        assert!(g.status.success(), "git {label}");
+        let l_out = String::from_utf8_lossy(&l.stdout);
+        let g_out = String::from_utf8_lossy(&g.stdout);
+        assert_eq!(l_out, g_out, "{label} must match Git byte-for-byte");
+        assert!(
+            l_out.contains("{+") && l_out.contains("+}"),
+            "{label} markers:\n{l_out}"
+        );
+        assert!(
+            !l_out.contains("other.txt"),
+            "{label} leaked other.txt:\n{l_out}"
+        );
+        for line in l_out.lines() {
+            if line.starts_with("+++ ") || line.starts_with("--- ") {
+                continue;
+            }
+            assert!(
+                !line.starts_with('+') && !line.starts_with('-'),
+                "{label} must not emit line-level +/- line: {line:?}\nfull:\n{l_out}"
+            );
+        }
+    }
+
+    // Root commit `--word-diff` and `--no-prefix` without `-L`.
+    let root_wd = run_libra_command(
+        &[
+            "log",
+            "-p",
+            "--word-diff",
+            "--no-prefix",
+            "--format=",
+            "HEAD~1",
+        ],
+        &lp,
+    );
+    assert_cli_success(&root_wd, "root --word-diff --no-prefix");
+    let root_wd_out = String::from_utf8_lossy(&root_wd.stdout);
+    assert!(
+        root_wd_out.contains("diff --git file.c file.c"),
+        "{root_wd_out}"
+    );
+    assert!(root_wd_out.contains("{+old_word+}"), "{root_wd_out}");
+
+    // `--color-words` with `-L` and `--color=always` emits ANSI word colors.
+    let cw = run_libra_command(
+        &[
+            "log",
+            "-L:func2:file.c",
+            "--color-words",
+            "--color=always",
+            "--format=",
+            "-1",
+        ],
+        &lp,
+    );
+    assert_cli_success(&cw, "-L --color-words");
+    let cw_out = String::from_utf8_lossy(&cw.stdout);
+    assert!(
+        cw_out.contains("\x1b[31m") && cw_out.contains("\x1b[32m"),
+        "expected ANSI word colors:\n{cw_out:?}"
+    );
+}
+
+#[test]
+fn log_diff_output_options_indicators_full_diff_and_line_log_tc1766_tc3475() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let v1 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 1;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    let v2 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 10;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    let v3_ws = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int   a  =  10;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v1).expect("write v1");
+        std::fs::write(dir.join("extra.txt"), "e1\n").expect("write extra1");
+        std::fs::write(dir.join("multi.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n")
+            .expect("write multi1");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &lp),
+        "commit c1",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c1"])
+            .status
+            .success()
+    );
+
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v2).expect("write v2");
+        std::fs::write(dir.join("extra.txt"), "e2\n").expect("write extra2");
+        std::fs::write(dir.join("multi.txt"), "1x\n2\n3\n4\n5\n6\n7\n8\n9\n10x\n")
+            .expect("write multi2");
+        std::fs::write(dir.join("bin.dat"), b"\x00\x01\x02hello\x00").expect("write bin");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &lp),
+        "commit c2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c2"])
+            .status
+            .success()
+    );
+
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v3_ws).expect("write v3_ws");
+    }
+    assert_cli_success(&run_libra_command(&["add", "file.c"], &lp), "add v3_ws");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3-ws", "--no-verify"], &lp),
+        "commit c3",
+    );
+    assert!(lsd_run_git(&gp, &["add", "file.c"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c3-ws"])
+            .status
+            .success()
+    );
+
+    // TC-1766 (`-L --no-prefix`), TC-1767 (`-L --full-index`), TC-1768 (`-L -w`),
+    // TC-1780 (`-L --output-indicator-*`), and `--line-prefix` all match Git.
+    for (label, args) in [
+        (
+            "TC-1766 -L --no-prefix",
+            vec!["log", "-L:func2:file.c", "--no-prefix", "--format="],
+        ),
+        (
+            "TC-1767 -L --full-index",
+            vec!["log", "-L:func2:file.c", "--full-index", "--format="],
+        ),
+        (
+            "TC-1780 -L --output-indicator-*",
+            vec![
+                "log",
+                "-L:func2:file.c",
+                "--output-indicator-new=>",
+                "--output-indicator-old=<",
+                "--output-indicator-context=.",
+                "--format=",
+            ],
+        ),
+    ] {
+        let l = run_libra_command(&args, &lp);
+        let g = lsd_run_git(&gp, &args);
+        assert_cli_success(&l, label);
+        assert!(g.status.success(), "git {label}");
+        assert_eq!(
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout),
+            "{label} must match Git byte-for-byte"
+        );
+    }
+
+    // `--line-prefix` prepends the prefix to every output line (both `-L` and `-p --oneline`).
+    let l_lp = run_libra_command(
+        &["log", "-L:func2:file.c", "--line-prefix=> ", "--format="],
+        &lp,
+    );
+    assert_cli_success(&l_lp, "-L --line-prefix");
+    let g_base = lsd_run_git(&gp, &["log", "-L:func2:file.c", "--format="]);
+    assert!(g_base.status.success());
+    let expected_lp: String = String::from_utf8_lossy(&g_base.stdout)
+        .split_inclusive('\n')
+        .map(|line| format!("> {line}"))
+        .collect();
+    assert_eq!(
+        String::from_utf8_lossy(&l_lp.stdout),
+        expected_lp,
+        "-L --line-prefix must prepend '> ' to every line of the -L patch"
+    );
+    let l_oneline_lp =
+        run_libra_command(&["log", "-1", "--oneline", "-p", "--line-prefix=> "], &lp);
+    assert_cli_success(&l_oneline_lp, "log --oneline -p --line-prefix");
+    let l_oneline_str = String::from_utf8_lossy(&l_oneline_lp.stdout);
+    assert!(
+        !l_oneline_str.is_empty() && l_oneline_str.lines().all(|line| line.starts_with("> ")),
+        "every line of log --oneline -p --line-prefix must start with '> ':\n{l_oneline_str}"
+    );
+
+    // TC-1768: `-L -w` suppresses the whitespace-only hunk from `c3-ws`.
+    let l_w = run_libra_command(&["log", "-L:func2:file.c", "-w", "--format=", "-1"], &lp);
+    assert_cli_success(&l_w, "TC-1768 -L -w");
+    assert!(
+        l_w.stdout.is_empty(),
+        "TC-1768 -w must suppress whitespace-only hunk, got:\n{}",
+        String::from_utf8_lossy(&l_w.stdout)
+    );
+
+    // `--binary` emits `GIT binary patch` for `bin.dat`.
+    let l_bin = run_libra_command(&["log", "-p", "--binary", "-1", "HEAD~1"], &lp);
+    assert_cli_success(&l_bin, "log --binary");
+    let l_bin_out = String::from_utf8_lossy(&l_bin.stdout);
+    assert!(
+        l_bin_out.contains("GIT binary patch\n"),
+        "log --binary must emit GIT binary patch:\n{l_bin_out}"
+    );
+
+    // `--inter-hunk-context=5` fuses the two hunks of `multi.txt` into one.
+    let l_ihc = run_libra_command(
+        &[
+            "log",
+            "-p",
+            "-U1",
+            "--inter-hunk-context=8",
+            "--format=",
+            "-1",
+            "HEAD~1",
+            "--",
+            "multi.txt",
+        ],
+        &lp,
+    );
+    let g_ihc = lsd_run_git(
+        &gp,
+        &[
+            "log",
+            "-p",
+            "-U1",
+            "--inter-hunk-context=8",
+            "--format=",
+            "-1",
+            "HEAD~1",
+            "--",
+            "multi.txt",
+        ],
+    );
+    assert_cli_success(&l_ihc, "log --inter-hunk-context");
+    assert!(g_ihc.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_ihc.stdout),
+        String::from_utf8_lossy(&g_ihc.stdout),
+        "log --inter-hunk-context must match Git byte-for-byte"
+    );
+
+    // TC-3475 (`t6012#28`): `--full-diff` selects commits touching `extra.txt`
+    // (skipping `c3-ws`) while printing the full commit diff (including `file.c`).
+    let l_fd = run_libra_command(
+        &["log", "-p", "--format=%s", "--full-diff", "--", "extra.txt"],
+        &lp,
+    );
+    assert_cli_success(&l_fd, "TC-3475 log --full-diff");
+    let l_fd_out = String::from_utf8_lossy(&l_fd.stdout);
+    assert!(
+        !l_fd_out.contains("c3-ws"),
+        "c3-ws must be excluded:\n{l_fd_out}"
+    );
+    assert!(
+        l_fd_out.contains("diff --git a/extra.txt b/extra.txt")
+            && l_fd_out.contains("diff --git a/file.c b/file.c"),
+        "--full-diff must render all files in selected commits:\n{l_fd_out}"
+    );
+
+    // TC-1792: `-L --full-diff` stays rejected pre-path with exit 128.
+    let fd_err = run_libra_command(&["log", "-L1,1:nonexistent.c", "--full-diff"], &lp);
+    assert_eq!(fd_err.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&fd_err.stderr)
+            .contains("-L does not yet support the requested diff format")
+    );
+}
+
+#[test]
+fn log_find_object_abbrev_existence_type_and_line_log_tc1772() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("a.txt"), "line1\nline2\n").expect("write a");
+    }
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &lp), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1-add", "--no-verify"], &lp),
+        "commit c1",
+    );
+    assert!(lsd_run_git(&gp, &["add", "a.txt"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c1-add"])
+            .status
+            .success()
+    );
+
+    let c1_commit = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &lp).stdout)
+        .trim()
+        .to_string();
+    let blob1 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:a.txt"], &lp).stdout)
+            .trim()
+            .to_string();
+    let tree1 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], &lp).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1", "-m", "annotated tag"], &lp),
+        "create annotated tag",
+    );
+    let tag_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "v1"], &lp).stdout)
+        .trim()
+        .to_string();
+
+    // Rename a.txt -> b.txt (exact rename), then edit on side branch and merge.
+    assert_cli_success(&run_libra_command(&["mv", "a.txt", "b.txt"], &lp), "mv");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2-rename", "--no-verify"], &lp),
+        "commit c2",
+    );
+    assert!(lsd_run_git(&gp, &["mv", "a.txt", "b.txt"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c2-rename"])
+            .status
+            .success()
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], &lp),
+        "switch side",
+    );
+    assert!(
+        lsd_run_git(&gp, &["checkout", "-q", "-b", "side"])
+            .status
+            .success()
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("b.txt"), "line1-side\nline2\n").expect("write b side");
+    }
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], &lp), "add b side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3-side", "--no-verify"], &lp),
+        "commit c3",
+    );
+    assert!(lsd_run_git(&gp, &["add", "b.txt"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c3-side"])
+            .status
+            .success()
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], &lp), "switch main");
+    assert!(
+        lsd_run_git(&gp, &["checkout", "-q", "main"])
+            .status
+            .success()
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("other.txt"), "main-only\n").expect("write other");
+    }
+    assert_cli_success(&run_libra_command(&["add", "other.txt"], &lp), "add other");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3-main", "--no-verify"], &lp),
+        "commit c3-main",
+    );
+    assert!(lsd_run_git(&gp, &["add", "other.txt"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c3-main"])
+            .status
+            .success()
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["merge", "side", "-m", "merge-side", "--no-verify"], &lp),
+        "merge side",
+    );
+    assert!(
+        lsd_run_git(&gp, &["merge", "-q", "--no-ff", "side", "-m", "merge-side"])
+            .status
+            .success()
+    );
+
+    // AC1: abbreviated blob OID, abbreviated tree OID, and `HEAD:b.txt` spec work.
+    let abbrev_blob = &blob1[..7];
+    let abbrev_out = run_libra_command(
+        &[
+            "log",
+            "--format=%s",
+            &format!("--find-object={abbrev_blob}"),
+        ],
+        &lp,
+    );
+    assert_cli_success(&abbrev_out, "abbreviated blob --find-object");
+    let abbrev_str = String::from_utf8_lossy(&abbrev_out.stdout);
+    assert!(
+        abbrev_str.contains("c1-add")
+            && abbrev_str.contains("c2-rename")
+            && abbrev_str.contains("c3-side"),
+        "abbreviated blob hits:\n{abbrev_str}"
+    );
+    assert!(
+        !abbrev_str.contains("merge-side"),
+        "clean merge must not match unchanged side blob:\n{abbrev_str}"
+    );
+
+    let abbrev_tree = &tree1[..7];
+    let tree_out = run_libra_command(
+        &[
+            "log",
+            "--format=%s",
+            &format!("--find-object={abbrev_tree}"),
+        ],
+        &lp,
+    );
+    assert_cli_success(&tree_out, "abbreviated tree --find-object");
+    assert!(
+        String::from_utf8_lossy(&tree_out.stdout).contains("c1-add"),
+        "tree hit: {}",
+        String::from_utf8_lossy(&tree_out.stdout)
+    );
+
+    let spec_out = run_libra_command(&["log", "--format=%s", "--find-object=HEAD:b.txt"], &lp);
+    assert_cli_success(&spec_out, "HEAD:b.txt --find-object");
+    assert_eq!(String::from_utf8_lossy(&spec_out.stdout), "c3-side\n");
+
+    // AC2: nonexistent full OID, nonexistent spec, commit OID, and tag OID all fail
+    // with exit 128, LBR-CLI-003, and `unable to resolve`.
+    let missing_oid = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    for bad_spec in [missing_oid, "HEAD:missing.txt", &c1_commit, &tag_oid] {
+        let res = run_libra_command(
+            &["log", "--format=%s", &format!("--find-object={bad_spec}")],
+            &lp,
+        );
+        assert_eq!(res.status.code(), Some(128), "{bad_spec} must exit 128");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(stderr.contains("LBR-CLI-003"), "{bad_spec}: {stderr}");
+        assert!(
+            stderr.contains(&format!("unable to resolve '{bad_spec}'")),
+            "{bad_spec} wording: {stderr}"
+        );
+    }
+
+    // AC3 (TC-1772 / t4211#70,#73): `-L 1,1:b.txt --find-object=<oid>` across
+    // merges and renames matches host Git byte-for-byte.
+    let g_blob1 = String::from_utf8_lossy(&lsd_run_git(&gp, &["rev-parse", "HEAD~3:a.txt"]).stdout)
+        .trim()
+        .to_string();
+    let l_line_obj = run_libra_command(
+        &[
+            "log",
+            "--format=%s",
+            "--no-patch",
+            "-L",
+            "1,1:b.txt",
+            &format!("--find-object={blob1}"),
+        ],
+        &lp,
+    );
+    let g_line_obj = lsd_run_git(
+        &gp,
+        &[
+            "log",
+            "--format=%s",
+            "--no-patch",
+            "-L",
+            "1,1:b.txt",
+            &format!("--find-object={g_blob1}"),
+        ],
+    );
+    assert_cli_success(&l_line_obj, "TC-1772 -L --find-object");
+    assert!(g_line_obj.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_line_obj.stdout),
+        String::from_utf8_lossy(&g_line_obj.stdout),
+        "TC-1772 -L --find-object across rename & merge must match Git"
+    );
+}
+
+#[test]
+fn log_diff_reverse_modified_add_delete_and_line_log_tc1781() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let v1 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 1;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    let v2 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 10;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v1).expect("write file.c v1");
+        std::fs::write(dir.join("del.txt"), "gone\n").expect("write del.txt");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], &lp),
+        "commit root",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "root"])
+            .status
+            .success()
+    );
+
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v2).expect("write file.c v2");
+        std::fs::write(dir.join("added.txt"), "fresh\n").expect("write added.txt");
+    }
+    assert_cli_success(&run_libra_command(&["rm", "del.txt"], &lp), "rm del");
+    assert_cli_success(
+        &run_libra_command(&["add", "file.c", "added.txt"], &lp),
+        "add v2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "mod-add-del", "--no-verify"], &lp),
+        "commit v2",
+    );
+    assert!(lsd_run_git(&gp, &["rm", "-q", "del.txt"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["add", "file.c", "added.txt"])
+            .status
+            .success()
+    );
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "mod-add-del"])
+            .status
+            .success()
+    );
+
+    // AC1: `-R -p` swaps diff inputs so modified hunks emit `-new` BEFORE `+old`,
+    // added files become `deleted file mode` (`+++ /dev/null`), and deleted files
+    // become `new file mode` (`--- /dev/null`) — matching Git byte-for-byte.
+    let l_rev = run_libra_command(&["log", "-R", "-p", "-1", "--format="], &lp);
+    let g_rev = lsd_run_git(&gp, &["log", "-R", "-p", "-1", "--format="]);
+    assert_cli_success(&l_rev, "log -R -p -1");
+    assert!(g_rev.status.success());
+    let l_rev_out = String::from_utf8_lossy(&l_rev.stdout);
+    let g_rev_out = String::from_utf8_lossy(&g_rev.stdout);
+    assert_eq!(
+        l_rev_out, g_rev_out,
+        "log -R -p -1 must match Git byte-for-byte"
+    );
+    assert!(
+        l_rev_out.contains("-    int a = 10;\n+    int a = 1;\n"),
+        "modified hunk must emit -new before +old:\n{l_rev_out}"
+    );
+    assert!(
+        l_rev_out.contains("diff --git b/added.txt a/added.txt\ndeleted file mode 100644")
+            && l_rev_out.contains("+++ /dev/null"),
+        "added file reversed must be deleted file mode:\n{l_rev_out}"
+    );
+    assert!(
+        l_rev_out.contains("diff --git b/del.txt a/del.txt\nnew file mode 100644")
+            && l_rev_out.contains("--- /dev/null"),
+        "deleted file reversed must be new file mode:\n{l_rev_out}"
+    );
+
+    // Root commit with `-R -p` reverses additions into deletions matching Git.
+    let l_root_rev = run_libra_command(&["log", "-R", "-p", "-1", "--format=", "HEAD~1"], &lp);
+    let g_root_rev = lsd_run_git(&gp, &["log", "-R", "-p", "-1", "--format=", "HEAD~1"]);
+    assert_cli_success(&l_root_rev, "log -R -p root");
+    assert!(g_root_rev.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_root_rev.stdout),
+        String::from_utf8_lossy(&g_root_rev.stdout),
+        "log -R -p root must match Git byte-for-byte"
+    );
+
+    // AC2 (TC-1781 / t4211#79): `-L:func2:file.c -R --format= -1` matches Git byte-for-byte.
+    let l_lr = run_libra_command(&["log", "-L:func2:file.c", "-R", "--format=", "-1"], &lp);
+    let g_lr = lsd_run_git(&gp, &["log", "-L:func2:file.c", "-R", "--format=", "-1"]);
+    assert_cli_success(&l_lr, "TC-1781 -L -R");
+    assert!(g_lr.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_lr.stdout),
+        String::from_utf8_lossy(&g_lr.stdout),
+        "TC-1781 -L -R must match Git byte-for-byte"
+    );
+}
+
+#[test]
+fn log_color_moved_zebra_blocks_dimmed_and_no_ws_tc1782() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let v1 = concat!(
+        "int bigfunc(void) {\n",
+        "    int alpha_moved_statement_0123456789 = 1;\n",
+        "    int alpha_moved_second_0123456789 = 2;\n",
+        "    int bravo_moved_statement_9876543210 = 3;\n",
+        "    int bravo_moved_second_9876543210 = 4;\n",
+        "    int keep_one = 10;\n",
+        "    int keep_two = 20;\n",
+        "    return keep_one + keep_two;\n",
+        "}\n",
+    );
+    // Move alpha & bravo blocks below keep lines with altered spacing.
+    let v2 = concat!(
+        "int bigfunc(void) {\n",
+        "    int keep_one = 10;\n",
+        "    int keep_two = 20;\n",
+        "        int bravo_moved_statement_9876543210 = 3;\n",
+        "        int bravo_moved_second_9876543210 = 4;\n",
+        "        int alpha_moved_statement_0123456789 = 1;\n",
+        "        int alpha_moved_second_0123456789 = 2;\n",
+        "    return keep_one + keep_two;\n",
+        "}\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("big.c"), v1).expect("write big.c v1");
+    }
+    assert_cli_success(&run_libra_command(&["add", "big.c"], &lp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], &lp),
+        "commit v1",
+    );
+    assert!(lsd_run_git(&gp, &["add", "big.c"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "v1"])
+            .status
+            .success()
+    );
+
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("big.c"), v2).expect("write big.c v2");
+    }
+    assert_cli_success(&run_libra_command(&["add", "big.c"], &lp), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v2", "--no-verify"], &lp),
+        "commit v2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "big.c"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "v2"])
+            .status
+            .success()
+    );
+
+    // TC-1782 (t4211#81): `-L:bigfunc:big.c --color-moved=zebra
+    // --color-moved-ws=ignore-all-space --color=always --format= -1` emits
+    // BOLD;MAGENTA (`\x1b[1;35m`) and BOLD;CYAN (`\x1b[1;36m`) matching Git.
+    let tc1782_args = [
+        "log",
+        "-L:bigfunc:big.c",
+        "--color-moved=zebra",
+        "--color-moved-ws=ignore-all-space",
+        "--color=always",
+        "--format=",
+        "-1",
+    ];
+    let l_zebra = run_libra_command(&tc1782_args, &lp);
+    let g_zebra = lsd_run_git(&gp, &tc1782_args);
+    assert_cli_success(&l_zebra, "TC-1782 -L --color-moved=zebra");
+    assert!(g_zebra.status.success());
+    let l_zebra_out = String::from_utf8_lossy(&l_zebra.stdout);
+    let g_zebra_out = String::from_utf8_lossy(&g_zebra.stdout);
+    assert!(
+        l_zebra_out.contains("\x1b[1;35m") && l_zebra_out.contains("\x1b[1;36m"),
+        "expected BOLD;MAGENTA and BOLD;CYAN:\n{l_zebra_out:?}"
+    );
+    assert_eq!(
+        l_zebra_out, g_zebra_out,
+        "TC-1782 -L --color-moved=zebra must match Git byte-for-byte"
+    );
+
+    // `blocks` vs `dimmed-zebra` produce distinct ANSI colors matching Git.
+    for mode in ["blocks", "dimmed-zebra"] {
+        let flag = format!("--color-moved={mode}");
+        let args = [
+            "log",
+            "-L:bigfunc:big.c",
+            &flag,
+            "--color-moved-ws=ignore-all-space",
+            "--color=always",
+            "--format=",
+            "-1",
+        ];
+        let l = run_libra_command(&args, &lp);
+        let g = lsd_run_git(&gp, &args);
+        assert_cli_success(&l, &format!("-L {flag}"));
+        assert!(g.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout),
+            "log -L {flag} must match Git byte-for-byte"
+        );
+    }
+
+    // `--no-color-moved-ws` cancels earlier `--color-moved-ws=ignore-all-space`,
+    // and a later `--color-moved-ws=ignore-all-space` re-enables it.
+    let no_ws = run_libra_command(
+        &[
+            "log",
+            "-L:bigfunc:big.c",
+            "--color-moved=zebra",
+            "--color-moved-ws=ignore-all-space",
+            "--no-color-moved-ws",
+            "--color=always",
+            "--format=",
+            "-1",
+        ],
+        &lp,
+    );
+    assert_cli_success(&no_ws, "log --no-color-moved-ws");
+    let no_ws_out = String::from_utf8_lossy(&no_ws.stdout);
+    assert!(
+        !no_ws_out.contains("\x1b[1;35m") && !no_ws_out.contains("\x1b[1;36m"),
+        "--no-color-moved-ws must disable ignore-all-space:\n{no_ws_out:?}"
+    );
+    let reenabled = run_libra_command(
+        &[
+            "log",
+            "-L:bigfunc:big.c",
+            "--color-moved=zebra",
+            "--no-color-moved-ws",
+            "--color-moved-ws=ignore-all-space",
+            "--color=always",
+            "--format=",
+            "-1",
+        ],
+        &lp,
+    );
+    assert_cli_success(&reenabled, "log --no-color-moved-ws then --color-moved-ws");
+    assert_eq!(
+        String::from_utf8_lossy(&reenabled.stdout),
+        l_zebra_out,
+        "later --color-moved-ws must override earlier --no-color-moved-ws"
+    );
+}
+
+#[test]
+fn log_diff_filter_per_file_line_log_and_diagnostics_tc1789_tc1790() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let v1 = concat!(
+        "int func2(void) {\n",
+        "    int a = 1;\n",
+        "    return a;\n",
+        "}\n",
+    );
+    let v2 = concat!(
+        "int func2(void) {\n",
+        "    int a = 2;\n",
+        "    return a;\n",
+        "}\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("other.txt"), "o1\n").expect("write other1");
+        std::fs::write(dir.join("b.txt"), "b1\n").expect("write b1");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1-base", "--no-verify"], &lp),
+        "commit c1",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c1-base"])
+            .status
+            .success()
+    );
+
+    // c2 adds `file.c` AND modifies `other.txt`: `-L:func2:file.c --diff-filter=M`
+    // MUST exclude c2 because `file.c` itself was Added (`A`), NOT Modified!
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v1).expect("write file.c v1");
+        std::fs::write(dir.join("other.txt"), "o2\n").expect("write other2");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2-add-filec", "--no-verify"], &lp),
+        "commit c2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c2-add-filec"])
+            .status
+            .success()
+    );
+
+    // c3 modifies `file.c` AND deletes `b.txt`: per-file filtering with
+    // `--diff-filter=M` must show ONLY `file.c` and omit `b.txt` across ALL formats.
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v2).expect("write file.c v2");
+    }
+    assert_cli_success(&run_libra_command(&["rm", "b.txt"], &lp), "rm b");
+    assert_cli_success(&run_libra_command(&["add", "file.c"], &lp), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3-mod-filec-del-b", "--no-verify"], &lp),
+        "commit c3",
+    );
+    assert!(lsd_run_git(&gp, &["rm", "-q", "b.txt"]).status.success());
+    assert!(lsd_run_git(&gp, &["add", "file.c"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c3-mod-filec-del-b"])
+            .status
+            .success()
+    );
+
+    // AC2: per-file filtering across `--name-status`, `--name-only`, `-p`,
+    // `--stat`, `--shortstat`, `--raw`, `--numstat`, and `--summary`.
+    for flag in [
+        "--name-status",
+        "--name-only",
+        "-p",
+        "--stat",
+        "--raw",
+        "--numstat",
+    ] {
+        let out = run_libra_command(&["log", "-1", "--diff-filter=M", flag], &lp);
+        assert_cli_success(&out, &format!("log --diff-filter=M {flag}"));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("file.c"), "{flag} missing file.c:\n{text}");
+        assert!(
+            !text.contains("b.txt"),
+            "{flag} leaked deleted b.txt:\n{text}"
+        );
+    }
+    let ns_m = run_libra_command(
+        &["log", "-1", "--diff-filter=M", "--name-status", "--format="],
+        &lp,
+    );
+    assert_cli_success(&ns_m, "log --diff-filter=M --name-status");
+    assert_eq!(String::from_utf8_lossy(&ns_m.stdout), "M\tfile.c\n");
+
+    let sum_m = run_libra_command(
+        &["log", "-1", "--diff-filter=M", "--summary", "--format="],
+        &lp,
+    );
+    assert_cli_success(&sum_m, "log --diff-filter=M --summary");
+    assert!(
+        sum_m.stdout.is_empty(),
+        "deleted b.txt must be filtered out of --summary:\n{}",
+        String::from_utf8_lossy(&sum_m.stdout)
+    );
+
+    // AC3 (TC-1789 / TC-1790 / t4211#90,#91): `-L` + `--diff-filter=M` / `=A`
+    // filters against the `-L`-traced file (NOT the full commit diff), matching Git.
+    for filter_flag in ["--diff-filter=M", "--diff-filter=A"] {
+        let args = [
+            "log",
+            "-L:func2:file.c",
+            filter_flag,
+            "--format=%s",
+            "--no-patch",
+        ];
+        let l = run_libra_command(&args, &lp);
+        let g = lsd_run_git(&gp, &args);
+        assert_cli_success(&l, &format!("-L {filter_flag}"));
+        assert!(g.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout),
+            "TC-1789/1790 -L {filter_flag} must match Git byte-for-byte"
+        );
+    }
+
+    // AC1: exact Git diagnostics for unknown change classes and hyphen values.
+    let bogus = run_libra_command(&["log", "--diff-filter=bogus"], &lp);
+    assert_eq!(bogus.status.code(), Some(129));
+    let bogus_err = String::from_utf8_lossy(&bogus.stderr);
+    assert!(bogus_err.contains("LBR-CLI-002"), "{bogus_err}");
+    assert!(
+        bogus_err.contains("unknown change class 'o' in --diff-filter=bogus"),
+        "expected Git diagnostic, got: {bogus_err}"
+    );
+
+    let hyphen = run_libra_command(&["log", "--diff-filter", "--format=%s"], &lp);
+    assert_eq!(hyphen.status.code(), Some(129));
+    let hyphen_err = String::from_utf8_lossy(&hyphen.stderr);
+    assert!(hyphen_err.contains("LBR-CLI-002"), "{hyphen_err}");
+    assert!(
+        hyphen_err.contains("unknown change class '-' in --diff-filter=--format=%s"),
+        "expected Git hyphen diagnostic, got: {hyphen_err}"
+    );
+}
+
+#[test]
+fn log_cc_patch_stat_color_moved_matches_git_tc1169() {
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let tick = std::cell::Cell::new(1700000000i64);
+    let commit_both = |msg: &str| {
+        let ts = tick.get() + 60;
+        tick.set(ts);
+        let date = format!("{ts} +0000");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", msg, "--no-verify"],
+                &lp,
+                &[
+                    ("GIT_AUTHOR_DATE", date.as_str()),
+                    ("GIT_COMMITTER_DATE", date.as_str()),
+                ],
+            ),
+            &format!("libra commit {msg}"),
+        );
+        assert!(
+            lsd_run_git_at(&gp, &["commit", "-q", "-m", msg], ts)
+                .status
+                .success(),
+            "git commit {msg}"
+        );
+    };
+
+    let base_content = concat!(
+        "alpha_moved_line_for_t4066_0123456789\n",
+        "beta_moved_line_for_t4066_0123456789\n",
+        "gamma_anchor_line_one\n",
+        "delta_anchor_line_two\n",
+        "epsilon_anchor_line_three\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file"), base_content).expect("write base");
+    }
+    assert_cli_success(&run_libra_command(&["add", "file"], &lp), "add base");
+    assert!(lsd_run_git(&gp, &["add", "file"]).status.success());
+    commit_both("base");
+
+    // Side branch moves lines inside `file` and adds `side.txt`.
+    assert_cli_success(&run_libra_command(&["switch", "-c", "side"], &lp), "side");
+    assert!(
+        lsd_run_git(&gp, &["checkout", "-q", "-b", "side"])
+            .status
+            .success()
+    );
+    let moved_content = concat!(
+        "gamma_anchor_line_one\n",
+        "delta_anchor_line_two\n",
+        "epsilon_anchor_line_three\n",
+        "alpha_moved_line_for_t4066_0123456789\n",
+        "beta_moved_line_for_t4066_0123456789\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file"), moved_content).expect("write moved");
+        std::fs::write(dir.join("side.txt"), "side\n").expect("write side.txt");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add side");
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    commit_both("side-move");
+
+    // Main branch adds `main.txt` and merges `side` cleanly (no combined hunks).
+    assert_cli_success(&run_libra_command(&["switch", "main"], &lp), "main");
+    assert!(
+        lsd_run_git(&gp, &["checkout", "-q", "main"])
+            .status
+            .success()
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("main.txt"), "main\n").expect("write main.txt");
+    }
+    assert_cli_success(&run_libra_command(&["add", "main.txt"], &lp), "add main");
+    assert!(lsd_run_git(&gp, &["add", "main.txt"]).status.success());
+    commit_both("main-add");
+
+    let clean_ts = tick.get() + 60;
+    tick.set(clean_ts);
+    let clean_merge_date = format!("{clean_ts} +0000");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "side", "-m", "clean-merge", "--no-verify"],
+            &lp,
+            &[
+                ("GIT_AUTHOR_DATE", clean_merge_date.as_str()),
+                ("GIT_COMMITTER_DATE", clean_merge_date.as_str()),
+            ],
+        ),
+        "clean merge",
+    );
+    assert!(
+        lsd_run_git_at(
+            &gp,
+            &["merge", "-q", "--no-ff", "side", "-m", "clean-merge"],
+            clean_ts
+        )
+        .status
+        .success()
+    );
+
+    // Non-trivial conflicting merge producing a `diff --cc` hunk on `conflict.txt`.
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("conflict.txt"), "orig\n").expect("write orig");
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], &lp),
+        "add orig",
+    );
+    assert!(lsd_run_git(&gp, &["add", "conflict.txt"]).status.success());
+    commit_both("pre-conflict");
+
+    assert_cli_success(&run_libra_command(&["switch", "-c", "side2"], &lp), "side2");
+    assert!(
+        lsd_run_git(&gp, &["checkout", "-q", "-b", "side2"])
+            .status
+            .success()
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("conflict.txt"), "side2-val\n").expect("write side2");
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], &lp),
+        "add side2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "conflict.txt"]).status.success());
+    commit_both("side2-edit");
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], &lp), "main2");
+    assert!(
+        lsd_run_git(&gp, &["checkout", "-q", "main"])
+            .status
+            .success()
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("conflict.txt"), "main2-val\n").expect("write main2");
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], &lp),
+        "add main2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "conflict.txt"]).status.success());
+    commit_both("main2-edit");
+
+    let _ = run_libra_command(&["merge", "side2", "-m", "evil-merge", "--no-verify"], &lp);
+    let _ = lsd_run_git(&gp, &["merge", "-q", "--no-commit", "side2"]);
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("conflict.txt"), "resolved-val\n").expect("write resolved");
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], &lp),
+        "add resolved",
+    );
+    assert!(lsd_run_git(&gp, &["add", "conflict.txt"]).status.success());
+    commit_both("evil-merge");
+
+    // TC-1169 (`t/t4066-diff-emit-delay.sh#2`): compare both `--color=never` and
+    // `--color=always` against host Git 2.56.0 byte-for-byte.
+    for color_arg in ["--color=never", "--color=always"] {
+        let args = [
+            "log",
+            "--format=commit %s",
+            "--cc",
+            "-p",
+            "--stat",
+            "--color-moved",
+            color_arg,
+        ];
+        let l = run_libra_command(&args, &lp);
+        let g = lsd_run_git(&gp, &args);
+        assert_cli_success(&l, &format!("TC-1169 {color_arg}"));
+        assert!(g.status.success(), "git TC-1169 {color_arg}");
+        let l_out = String::from_utf8_lossy(&l.stdout);
+        let g_out = String::from_utf8_lossy(&g.stdout);
+        assert_eq!(
+            l_out, g_out,
+            "TC-1169 log --format=\"commit %s\" --cc -p --stat --color-moved {color_arg} must match Git byte-for-byte"
+        );
+        // Clean merge must not emit a dangling blank line after its diffstat.
+        assert!(
+            !l_out.contains("1 deletion(-)\n\ncommit "),
+            "clean merge must not emit dangling blank line:\n{l_out}"
+        );
+    }
+}

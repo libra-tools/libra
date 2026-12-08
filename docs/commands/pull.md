@@ -618,3 +618,8 @@ A pull conflict exits **1**. A fast-forward dirty/untracked refusal exits **1**;
 ## Wave AE Notes (`CFP-24`, `MP2-08`)
 
 - Supports destination-less tag refspec DWIM (`libra pull origin v1.0`) and inherits `merge.ff` when `pull.ff` is unset (`DEFER-I997-01`).
+## Wave AF Notes (`MP2-01` — closes `#532` & `MP2` 21/21)
+
+- **Signature verification (`pull.verifySignatures`)**: reads `pull.verifySignatures` before falling back to `merge.verifySignatures`, with last-wins `--verify-signatures` / `--no-verify-signatures` overrides.
+- **Rebase & autostash parity (`DEFER-PL-04/05/06/12`)**: allows `--depth` with `--rebase`, supports `--rebase=merges` / `m` and `pull.rebase=merges`, supports detached-HEAD `pull --rebase` (including `--abort`), adds `--no-autostash`, and honors `pull.autostash` / `rebase.autostash` via held `rebase-aux.json` autostash.
+- **Target resolution, unborn/unmerged & reporting (`DEFER-PL-02/03/07/08/09/10`)**: `pull <configured-remote>` without a refspec honors `remote.<name>.fetch` and emits Git tracking guidance when untracked; unborn non-rebase merges preserve non-overlapping staged entries; unmerged index refuses with exit `1`; records pull reflog entries; emits `-v` `= [up to date]` lines and aligned `FETCH_HEAD` / rebase summaries; and refuses unconfigured divergent branches with exit `128` guidance.

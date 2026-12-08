@@ -10851,3 +10851,110 @@ fn plm07_dash_x_and_signoff_footer_formatting_t3511() {
         format!("msg\n\nbody\n\n(cherry picked from commit {c4})")
     );
 }
+
+/// CSR2-03 AC4 (`TC-0515` / `t/t3501-revert-cherry-pick.sh#9`):
+/// `switch --orphan unborn` -> `cherry-pick --ff initial` -> `checkout --detach`
+/// -> `branch -D unborn` -> `switch --orphan unborn` ->
+/// `cherry-pick initial --allow-empty` creates a new root commit on `unborn`
+/// whose tree matches `initial` (`diff --exit-code initial`) and whose OID
+/// differs from `initial`; also verifies an originally-empty root commit on an
+/// unborn branch is blocked without `--allow-empty` and succeeds with
+/// `--allow-empty`.
+#[test]
+fn cherry_pick_unborn_allow_empty_t3501_tc0515() {
+    let repo = tempdir().expect("t3501 tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("foo"), "initial content\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "foo"], p), "add foo");
+    let c1_out = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(p)
+        .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+        .args(["commit", "-m", "initial", "--no-verify"])
+        .output()
+        .expect("commit initial");
+    assert_cli_success(&c1_out, "commit initial");
+    let initial = cp_rev_parse(p, "HEAD");
+
+    // 1. Sequence mirroring t3501#8 -> #9:
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "unborn"], p),
+        "switch --orphan unborn (1)",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--ff", &initial], p),
+        "cherry-pick --ff initial",
+    );
+    assert_eq!(cp_rev_parse(p, "HEAD"), initial);
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach"], p),
+        "checkout --detach",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "unborn"], p),
+        "branch -D unborn",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "unborn"], p),
+        "switch --orphan unborn (2)",
+    );
+
+    let pick_allow_empty = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(p)
+        .env("GIT_COMMITTER_DATE", "2020-01-02T00:00:00Z")
+        .args(["cherry-pick", &initial, "--allow-empty"])
+        .output()
+        .expect("cherry-pick initial --allow-empty");
+    assert_cli_success(&pick_allow_empty, "cherry-pick initial --allow-empty");
+
+    let new_head = cp_rev_parse(p, "HEAD");
+    assert_ne!(
+        new_head, initial,
+        "non-ff cherry-pick --allow-empty must create a new root commit"
+    );
+    assert_cli_success(
+        &run_libra_command(&["diff", "--exit-code", &initial], p),
+        "diff --exit-code initial",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], p).stdout).trim(),
+        "unborn"
+    );
+
+    // 2. Originally-empty root commit on an unborn branch:
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "empty-src"], p),
+        "switch --orphan empty-src",
+    );
+    let empty_root_out = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(p)
+        .env("GIT_AUTHOR_DATE", "2020-01-03T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2020-01-03T00:00:00Z")
+        .args(["commit", "--allow-empty", "-m", "empty root", "--no-verify"])
+        .output()
+        .expect("commit empty root");
+    assert_cli_success(&empty_root_out, "commit empty root");
+    let empty_root = cp_rev_parse(p, "HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "unborn-empty"], p),
+        "switch --orphan unborn-empty",
+    );
+    let blocked = run_libra_command(&["cherry-pick", &empty_root], p);
+    assert!(
+        !blocked.status.success(),
+        "empty root cherry-pick without --allow-empty must fail"
+    );
+    let allowed = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(p)
+        .env("GIT_COMMITTER_DATE", "2020-01-04T00:00:00Z")
+        .args(["cherry-pick", &empty_root, "--allow-empty"])
+        .output()
+        .expect("cherry-pick empty root --allow-empty");
+    assert_cli_success(&allowed, "cherry-pick empty root --allow-empty");
+    assert_ne!(cp_rev_parse(p, "HEAD"), empty_root);
+}

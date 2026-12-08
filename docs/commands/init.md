@@ -592,8 +592,13 @@ reinit warns with git's ignored initial-branch line.
 
 Repository commands validate `core.repositoryformatversion` and `extensions.*` before running: a version above 1, a version-0 repository carrying `extensions.objectformat`, or a version-1 repository carrying an unsupported extension fails with `LBR-REPO-002`. `config` is exempt so the offending keys can be repaired.
 
-Version 1 also validates `extensions.objectformat` against `core.objectformat` (invalid or mismatched values are `LBR-REPO-002`) and `extensions.refstorage` (`files` accepted, `reftable` unsupported, other values invalid).
+Version 1 also validates `extensions.objectformat` against `core.objectformat` (invalid or mismatched values are `LBR-REPO-002`) and `extensions.refstorage` (`files` and `reftable` accepted, other values invalid).
 ## Wave AE Notes (`GIC-16`)
 
 - Repositories initialized with non-SHA-1 object formats (`sha256` / `blake3`) now record `core.repositoryformatversion=1` together with `extensions.objectformat=<format>` (`TC-1706`).
 - Recognizes and accepts Git's `extensions.noop` (and `extensions.noop-no-arg`) no-op repository extensions alongside `extensions.objectformat` and `extensions.refstorage`.
+## Wave AF Notes (`GIC-01`, `CFP-07`, `CFP-13`)
+
+- **`--ref-format` & `GIT_DEFAULT_REF_FORMAT` (`GIC-01` / `#550`)**: `--ref-format` honors `GIT_DEFAULT_REF_FORMAT`, accepts an empty `--ref-format=` value to reset back to the default strategy, aligns SQLite/Redb diagnostic wording, and pairs with `DEFER-IN-01` snapshot `beneath` path hardening.
+- **`--separate-git-dir` pointer layout (`CFP-07` / `#740`)**: non-bare `init --separate-git-dir <PATH>` creates repository metadata at `<PATH>`, writes a `gitdir:` pointer file at `<worktree>/.libra`, and persists `core.worktree` (`--bare --separate-git-dir` remains refused); full read and write commands now operate on pointer layouts (`pointer_layout_permits` removed).
+- **`--ref-storage-format` (`CFP-13` / `#750`)**: accepts `files`, `reftable`, `sqlite`, or `redb` (and `GIT_DEFAULT_REF_STORAGE_FORMAT` / `GIT_REF_STORAGE_FORMAT`), persisting `extensions.refstorage` and `core.repositoryformatversion=1` for Git compatibility formats (`files`/`reftable`) with fail-closed re-initialization mismatch checks.

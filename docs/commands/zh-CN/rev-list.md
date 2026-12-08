@@ -214,3 +214,8 @@ def5678901234567890abcdef12345678abc1234
 | `--exclude-hidden` 读取损坏或较新 schema 的配置库失败（`failed to read hideRefs configuration from <local\|global\|system> config`） | `LBR-IO-001` | 128 |
 | 无法读取仓库元数据 | `LBR-IO-001` | 128 |
 | 存储的引用/对象损坏 | `LBR-REPO-002` | 128 |
+## Wave AF 补充说明（`PLM-03` — 收口 `#538`）
+
+- **对象过滤、位图与磁盘占用（`DEFER-RL-01/02/04/05/06`）**：支持 `--missing=print-info`、`--unpacked`、`--filter=sparse:oid=<blob>`、`--filter-print-omitted`、`t6102` 对象类型诊断、`--disk-usage[=human]` 与 `--use-bitmap-index`。
+- **遍历、输入与格式化（`DEFER-RL-03/06`）**：新增 `--stdin`、`--topo-order`、`--graph`、`--pretty`/`--format`/`--oneline`、`--commit-header`/`--no-commit-header`、`--end-of-options` 与默认 TREESAME pathspec 历史简化。
+- **隐藏与命名空间引用（`DEFER-RL-08`）**：SQLite 与 Redb 双后端均支持 `--exclude-hidden`、`refs/hidden/*` 与 `refs/namespaces/*`。

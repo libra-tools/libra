@@ -363,3 +363,7 @@ switch --orphan 拒绝当前已检出的 unborn 分支，返回 `LBR-CONFLICT-00
 
 - 远端跟踪分支 DWIM 歧义遵循 `advice.checkoutAmbiguousRemoteBranchName`（默认输出 `hint:` 提示；`CFP-05`）。
 - 同提交 `switch`、`switch -c`/`-C` 与 `switch --detach` 保留暂存与未暂存的本地改动（`CSR2-11`）。
+## Wave AF 补充说明（`CSR2-06`、`CSR2-07`、`CSR2-08`）
+
+- **长驻 `filter-process` 协议（`CSR2-06` / `#705`）**：切换工作树时遵循 `filter.<driver>.process` 长驻 smudge/clean 过滤器。
+- **并行 checkout worker（`CSR2-07` / `CSR2-08`）**：支持并行检出 worker 并输出 `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 事件。

@@ -352,9 +352,8 @@ pub struct RestoreArgs {
     /// Pathspecs read via --pathspec-from-file are separated by NUL, not newlines.
     #[clap(long = "pathspec-file-nul")]
     pub pathspec_file_nul: bool,
-    /// Do not show a progress meter. Accepted for Git parity and is a no-op:
-    /// Libra's restore never renders a progress meter, so there is nothing to
-    /// suppress.
+    /// Do not show a progress meter (suppresses `Filtering content` progress
+    /// output during delayed `filter.<driver>.process` checkout).
     #[clap(long = "no-progress")]
     pub no_progress: bool,
     /// Restore in overlay mode: only create or update the paths present in the
@@ -438,10 +437,111 @@ pub async fn execute_cli_safe(cli_args: RestoreCliArgs, output: &OutputConfig) -
     execute_safe(cli_args.inner, output).await
 }
 
+/// Progress rendering policy for checkout/restore operations (`CSR2-06` / `#705`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreProgressMode {
+    /// Show progress automatically when stderr is a TTY.
+    Auto,
+    /// Force progress output even when stderr is not a TTY or `--quiet` is set.
+    Force,
+    /// Suppress all progress output (`--no-progress`, `--quiet` without
+    /// `--progress`, or `--json`).
+    Suppress,
+}
+
+impl RestoreProgressMode {
+    pub(crate) fn should_emit_stderr(self) -> bool {
+        match self {
+            Self::Force => true,
+            Self::Suppress => false,
+            Self::Auto => std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        }
+    }
+
+    pub(crate) fn from_output_and_flags(no_progress: bool, output: &OutputConfig) -> Self {
+        if output.is_json() || no_progress {
+            return Self::Suppress;
+        }
+        match output.progress_preference {
+            crate::utils::output::ProgressPreference::None => Self::Suppress,
+            crate::utils::output::ProgressPreference::Text
+            | crate::utils::output::ProgressPreference::Json => Self::Force,
+            crate::utils::output::ProgressPreference::Auto => {
+                if output.quiet {
+                    Self::Suppress
+                } else {
+                    Self::Auto
+                }
+            }
+        }
+    }
+}
+
+/// Parallel checkout configuration (`checkout.workers` and
+/// `checkout.thresholdForParallelism`, `CSR2-07` / `CSR2-08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParallelCheckoutConfig {
+    workers: usize,
+    threshold_for_parallelism: usize,
+}
+
+impl Default for ParallelCheckoutConfig {
+    fn default() -> Self {
+        Self {
+            workers: 1,
+            threshold_for_parallelism: 100,
+        }
+    }
+}
+
+async fn load_parallel_checkout_config() -> Result<ParallelCheckoutConfig, RestoreError> {
+    use crate::internal::config::{LocalIdentityTarget, read_cascaded_config_value_strict};
+
+    const MAX_WORKERS: usize = 128;
+    let mut cfg = ParallelCheckoutConfig::default();
+
+    if let Some(raw) =
+        read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "checkout.workers")
+            .await
+            .map_err(|err| {
+                RestoreError::Storage(format!("failed to read checkout.workers: {err}"))
+            })?
+        && let Ok(parsed) = raw.trim().parse::<i64>()
+    {
+        cfg.workers = if parsed < 1 {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+                .clamp(1, MAX_WORKERS)
+        } else {
+            (parsed as usize).clamp(1, MAX_WORKERS)
+        };
+    }
+
+    if let Some(raw) = read_cascaded_config_value_strict(
+        LocalIdentityTarget::CurrentRepo,
+        "checkout.thresholdForParallelism",
+    )
+    .await
+    .map_err(|err| {
+        RestoreError::Storage(format!(
+            "failed to read checkout.thresholdForParallelism: {err}"
+        ))
+    })? && let Ok(parsed) = raw.trim().parse::<i64>()
+    {
+        cfg.threshold_for_parallelism = if parsed <= 0 { 0 } else { parsed as usize };
+    }
+
+    Ok(cfg)
+}
+
 pub async fn execute_safe(args: RestoreArgs, output: &OutputConfig) -> CliResult<()> {
     validate_restore_pathspec_from_file_args(&args)?;
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
-    let result = run_restore(args).await.map_err(CliError::from)?;
+    let progress_mode = RestoreProgressMode::from_output_and_flags(args.no_progress, output);
+    let result = run_restore_with_progress(args, progress_mode)
+        .await
+        .map_err(CliError::from)?;
     render_restore_output(&result, output)
 }
 
@@ -927,9 +1027,23 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
 }
 
 pub(crate) async fn execute_to_output(args: RestoreArgs) -> CliResult<RestoreOutput> {
+    let progress_mode = if args.no_progress {
+        RestoreProgressMode::Suppress
+    } else {
+        RestoreProgressMode::Auto
+    };
+    execute_to_output_with_progress(args, progress_mode).await
+}
+
+pub(crate) async fn execute_to_output_with_progress(
+    args: RestoreArgs,
+    progress_mode: RestoreProgressMode,
+) -> CliResult<RestoreOutput> {
     validate_restore_pathspec_from_file_args(&args)?;
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
-    run_restore(args).await.map_err(CliError::from)
+    run_restore_with_progress(args, progress_mode)
+        .await
+        .map_err(CliError::from)
 }
 
 // ── Core execution ───────────────────────────────────────────────────
@@ -1124,7 +1238,10 @@ fn run_restore_race_hook(phase: &str, path: &Path) {
     }
 }
 
-async fn run_restore(mut args: RestoreArgs) -> Result<RestoreOutput, RestoreError> {
+async fn run_restore_with_progress(
+    mut args: RestoreArgs,
+    progress_mode: RestoreProgressMode,
+) -> Result<RestoreOutput, RestoreError> {
     // `--pathspec-from-file` populates the pathspec list from a file (or stdin
     // for `-`) before the normal restore logic runs.
     if let Some(file) = args.pathspec_from_file.take() {
@@ -1233,6 +1350,7 @@ async fn run_restore(mut args: RestoreArgs) -> Result<RestoreOutput, RestoreErro
             None,
             false,
             &empty_preserve,
+            progress_mode,
         )
         .await?;
         restored_files.extend(restored);
@@ -1384,10 +1502,11 @@ async fn resolve_target_blobs(
 /// Paths in `preserve_paths` (unchanged between `HEAD` and `commit_id` with
 /// mergeable local modifications) are left untouched in both the working tree
 /// and the index (`CSR-18`, `CSR-20`).
-pub(crate) async fn restore_to_commit_with_options(
+pub(crate) async fn restore_to_commit_with_options_and_progress(
     commit_id: ObjectHash,
     force: bool,
     preserve_paths: &HashSet<PathBuf>,
+    progress_mode: RestoreProgressMode,
 ) -> Result<RestoreOutput, RestoreError> {
     util::require_repo().map_err(|_| RestoreError::ReadWorktree)?;
     reject_restore_on_ai_managed_current_branch().await?;
@@ -1420,6 +1539,7 @@ pub(crate) async fn restore_to_commit_with_options(
         None,
         force,
         preserve_paths,
+        progress_mode,
     )
     .await?;
     let (idx_restored, idx_deleted) = restore_index_tracked(
@@ -1458,6 +1578,110 @@ pub(crate) async fn restore_to_commit_with_options(
 
 // ── Worktree restore (unified typed path) ────────────────────────────
 
+struct PreparedParallelBlob {
+    path_wd: PathBuf,
+    path_abs: PathBuf,
+    target_hash: ObjectHash,
+    executable: bool,
+    data: Vec<u8>,
+    pinned: PinnedRestoreParent,
+}
+
+enum SerialRestoreWork {
+    Standard {
+        path_wd: PathBuf,
+        target: RestoreTarget,
+    },
+    Filtered {
+        path_wd: PathBuf,
+        posix_path: String,
+        target: RestoreTarget,
+        driver: String,
+        blob_data: Vec<u8>,
+        executable: bool,
+    },
+}
+
+fn write_regular_blob_prepared(
+    item: PreparedParallelBlob,
+) -> Result<(PathBuf, String, Option<fs::Metadata>), RestoreError> {
+    #[cfg(unix)]
+    {
+        #[cfg(not(test))]
+        let _ = &item.path_abs;
+        let mut writer = PinnedWorktreeFileWriter::create(&item.pinned, item.executable)
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        writer
+            .write_all(&item.data)
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
+        let snapshot = writer.metadata().ok();
+        writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+        #[cfg(test)]
+        run_restore_race_hook("published", &item.path_abs);
+        let stable = snapshot.and_then(|before| {
+            stable_published_snapshot_pinned(&before, &item.pinned, item.target_hash)
+        });
+        let display = item.path_wd.display().to_string();
+        Ok((item.path_wd, display, stable))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = item.pinned;
+        let mut writer = WorktreeFileWriter::create(&item.path_abs, item.executable)
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        writer
+            .write_all(&item.data)
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
+        let snapshot = fs::symlink_metadata(writer.temp_path()).ok();
+        writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+        #[cfg(test)]
+        run_restore_race_hook("published", &item.path_abs);
+        let stable = snapshot.and_then(|before| {
+            stable_published_snapshot(&before, &item.path_abs, item.target_hash)
+        });
+        let display = item.path_wd.display().to_string();
+        Ok((item.path_wd, display, stable))
+    }
+}
+
+fn write_filtered_bytes_to_worktree(
+    workdir: &Path,
+    path_wd: &Path,
+    data: &[u8],
+    executable: bool,
+    force: bool,
+) -> Result<(), RestoreError> {
+    let pinned = prepare_worktree_ancestors_for_write(workdir, path_wd, force)?;
+    #[cfg(unix)]
+    {
+        remove_existing_directory_for_restore_pinned(&pinned, force)?;
+        let mut writer = PinnedWorktreeFileWriter::create(&pinned, executable)
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        writer
+            .write_all(data)
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
+        writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pinned;
+        let path_abs = workdir.join(path_wd);
+        remove_existing_directory_for_restore(workdir, path_wd, force)?;
+        let mut writer = WorktreeFileWriter::create(&path_abs, executable)
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        writer
+            .write_all(data)
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
+        writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn restore_worktree_tracked(
     pathspecs: &PathspecSet,
@@ -1467,6 +1691,7 @@ async fn restore_worktree_tracked(
     destination_root: Option<&Path>,
     force: bool,
     preserve_paths: &HashSet<PathBuf>,
+    progress_mode: RestoreProgressMode,
 ) -> Result<(Vec<String>, Vec<String>, HashMap<PathBuf, fs::Metadata>), RestoreError> {
     let target_map = preprocess_blobs(target_blobs);
     let index = Index::load(path::index()).map_err(|_| RestoreError::ReadIndex)?;
@@ -1539,7 +1764,32 @@ async fn restore_worktree_tracked(
         }
     }
 
-    // Phase 2: materialize creations and updates from `target_map`.
+    // Phase 2: classify and materialize creations and updates from `target_map`.
+    // - Eligible independent regular leaf blobs can run through the parallel
+    //   checkout worker pool (`CSR2-07` / `CSR2-08`) after a serialized
+    //   ancestor-preparation pre-pass unlinks any blocking file/symlink and
+    //   pins each parent directory descriptor with `O_NOFOLLOW`.
+    // - Symlinks, gitlinks, LFS pointers, existing-directory replacements, and
+    //   `filter.<driver>.process` entries (`CSR2-06`) execute in the serialized
+    //   pass (followed by delayed checkout drain + `Filtering content` progress).
+    let parallel_cfg = if destination_root.is_none() {
+        load_parallel_checkout_config().await?
+    } else {
+        ParallelCheckoutConfig::default()
+    };
+    let mut filter_pool = crate::internal::filter_process::FilterCheckoutPool::new(workdir.clone());
+
+    struct RawParallelCandidate {
+        path_wd: PathBuf,
+        path_abs: PathBuf,
+        target_hash: ObjectHash,
+        executable: bool,
+        data: Vec<u8>,
+    }
+
+    let mut parallel_candidates: Vec<RawParallelCandidate> = Vec::new();
+    let mut serial_work: Vec<SerialRestoreWork> = Vec::new();
+
     for path_wd in &file_paths {
         if preserve_paths.contains(path_wd) {
             continue;
@@ -1548,21 +1798,15 @@ async fn restore_worktree_tracked(
             continue;
         };
         if let Some(root) = destination_root {
-            // Earlier entries may have materialized a symlink that is a
-            // parent of this path, even if the initial preflight was safe.
             validate_explicit_destination_path(root, path_wd)?;
         }
         let path_abs = workdir.join(path_wd);
         let ancestor_state = inspect_worktree_ancestors(&workdir, path_wd)?;
         let exists_under_real_dirs =
             matches!(ancestor_state, AncestorCheck::AllDirs) && worktree_path_exists(&path_abs);
-        if !exists_under_real_dirs {
-            if let Some(snapshot) =
-                restore_target_to_file_typed(*target, path_wd, Some(&workdir), force).await?
-            {
-                stat_snapshots.insert(path_wd.clone(), snapshot);
-            }
-            restored.push(path_wd.display().to_string());
+
+        let needs_write = if !exists_under_real_dirs {
+            true
         } else {
             let mode_matches = worktree_mode_matches(&path_abs, target.mode)?;
             let content_matches = if matches!(target.mode, Some(TreeItemMode::Commit)) {
@@ -1584,15 +1828,307 @@ async fn restore_worktree_tracked(
                 }
                 matches
             };
-            if !content_matches || !mode_matches {
+            !content_matches || !mode_matches
+        };
+
+        if !needs_write {
+            continue;
+        }
+
+        // Gitlinks and symlinks always materialize serially.
+        if matches!(
+            target.mode,
+            Some(TreeItemMode::Commit) | Some(TreeItemMode::Link)
+        ) {
+            serial_work.push(SerialRestoreWork::Standard {
+                path_wd: path_wd.clone(),
+                target: *target,
+            });
+            continue;
+        }
+
+        let blob = load_object::<Blob>(&target.hash).map_err(|_| RestoreError::ReadObject)?;
+        if lfs::parse_pointer_data(&blob.data).is_some() {
+            serial_work.push(SerialRestoreWork::Standard {
+                path_wd: path_wd.clone(),
+                target: *target,
+            });
+            continue;
+        }
+
+        let executable = matches!(target.mode, Some(TreeItemMode::BlobExecutable));
+
+        // Check `.gitattributes` `filter=<driver>` -> `filter.<driver>.process` (`CSR2-06`).
+        if destination_root.is_none()
+            && let Some(crate::utils::attributes::AttributeState::Value(driver)) =
+                crate::utils::attributes::attribute_state_for_path("filter", path_wd)
+            && filter_pool
+                .driver_config(&driver)
+                .await
+                .map_err(|err| RestoreError::Storage(err.to_string()))?
+                .is_some()
+        {
+            let posix_path = util::path_to_string(path_wd);
+            serial_work.push(SerialRestoreWork::Filtered {
+                path_wd: path_wd.clone(),
+                posix_path,
+                target: *target,
+                driver,
+                blob_data: blob.data,
+                executable,
+            });
+            continue;
+        }
+
+        // If an existing directory occupies the exact leaf path under real dirs,
+        // keep replacement on the serial path.
+        let leaf_is_existing_dir = exists_under_real_dirs
+            && fs::symlink_metadata(&path_abs)
+                .ok()
+                .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+        if leaf_is_existing_dir {
+            serial_work.push(SerialRestoreWork::Standard {
+                path_wd: path_wd.clone(),
+                target: *target,
+            });
+            continue;
+        }
+
+        parallel_candidates.push(RawParallelCandidate {
+            path_wd: path_wd.clone(),
+            path_abs,
+            target_hash: target.hash,
+            executable,
+            data: blob.data,
+        });
+    }
+
+    // Serialized ancestor-preparation pre-pass (`CSR2-07`, `CSR2-08`):
+    // Unlink any blocking leading file or leading-directory symlink ONCE
+    // without touching symlink targets, create real parent directories, and
+    // pin each leaf's parent directory descriptor before parallel writes start.
+    let mut prepared_parallel: Vec<PreparedParallelBlob> =
+        Vec::with_capacity(parallel_candidates.len());
+    for cand in parallel_candidates {
+        let pinned = prepare_worktree_ancestors_for_write(&workdir, &cand.path_wd, force)?;
+        prepared_parallel.push(PreparedParallelBlob {
+            path_wd: cand.path_wd,
+            path_abs: cand.path_abs,
+            target_hash: cand.target_hash,
+            executable: cand.executable,
+            data: cand.data,
+            pinned,
+        });
+    }
+
+    // Parallel checkout worker pool dispatch (`CSR2-07` / `CSR2-08`):
+    let eligible_count = prepared_parallel.len();
+    let worker_count = if parallel_cfg.workers > 1
+        && eligible_count >= 2
+        && eligible_count >= parallel_cfg.threshold_for_parallelism
+    {
+        parallel_cfg.workers.min(eligible_count)
+    } else {
+        0
+    };
+
+    if worker_count > 0 {
+        // Partition prepared leaf writes evenly across `worker_count` workers.
+        let mut buckets: Vec<Vec<PreparedParallelBlob>> =
+            (0..worker_count).map(|_| Vec::new()).collect();
+        for (idx, item) in prepared_parallel.into_iter().enumerate() {
+            buckets[idx % worker_count].push(item);
+        }
+
+        // Emit `GIT_TRACE2_EVENT` `child_start` on the main task before spawning
+        // worker threads so each worker matches Git's `["git", "checkout--worker"]`.
+        let mut trace_handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            trace_handles.push(crate::utils::trace2::start_virtual_git_child(&[
+                "checkout--worker",
+            ]));
+        }
+
+        type ParallelWorkerResult =
+            Result<(Vec<String>, HashMap<PathBuf, fs::Metadata>), RestoreError>;
+        let worker_results: Vec<ParallelWorkerResult> = std::thread::scope(|scope| {
+            let mut join_handles = Vec::with_capacity(worker_count);
+            for bucket in buckets {
+                join_handles.push(scope.spawn(move || {
+                    let mut local_restored = Vec::with_capacity(bucket.len());
+                    let mut local_snapshots = HashMap::new();
+                    for item in bucket {
+                        let (path_wd, display, stable) = write_regular_blob_prepared(item)?;
+                        if let Some(meta) = stable {
+                            local_snapshots.insert(path_wd, meta);
+                        }
+                        local_restored.push(display);
+                    }
+                    Ok((local_restored, local_snapshots))
+                }));
+            }
+            join_handles
+                .into_iter()
+                .map(|jh| match jh.join() {
+                    Ok(res) => res,
+                    Err(_) => Err(RestoreError::WriteWorktree),
+                })
+                .collect()
+        });
+
+        let mut first_err: Option<RestoreError> = None;
+        for (res, handle) in worker_results.into_iter().zip(trace_handles) {
+            match res {
+                Ok((local_restored, local_snapshots)) => {
+                    if let Some(h) = handle {
+                        h.finish(0);
+                    }
+                    restored.extend(local_restored);
+                    stat_snapshots.extend(local_snapshots);
+                }
+                Err(err) => {
+                    if let Some(h) = handle {
+                        h.finish(1);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            let _ = filter_pool.shutdown_all();
+            return Err(err);
+        }
+    } else {
+        for item in prepared_parallel {
+            let (path_wd, display, stable) = write_regular_blob_prepared(item)?;
+            if let Some(meta) = stable {
+                stat_snapshots.insert(path_wd, meta);
+            }
+            restored.push(display);
+        }
+    }
+
+    // Process serial items and submit `filter.<driver>.process` smudge requests.
+    let mut delayed_meta: HashMap<String, (PathBuf, bool)> = HashMap::new();
+    for work in serial_work {
+        match work {
+            SerialRestoreWork::Standard { path_wd, target } => {
+                if let Some(root) = destination_root {
+                    validate_explicit_destination_path(root, &path_wd)?;
+                }
                 if let Some(snapshot) =
-                    restore_target_to_file_typed(*target, path_wd, Some(&workdir), force).await?
+                    restore_target_to_file_typed(target, &path_wd, Some(&workdir), force).await?
                 {
                     stat_snapshots.insert(path_wd.clone(), snapshot);
                 }
                 restored.push(path_wd.display().to_string());
             }
+            SerialRestoreWork::Filtered {
+                path_wd,
+                posix_path,
+                target,
+                driver,
+                blob_data,
+                executable,
+            } => {
+                let oid_hex = target.hash.to_string();
+                let smudge_res = filter_pool
+                    .smudge_for_checkout(&driver, &posix_path, Some(&oid_hex), &blob_data, true)
+                    .await;
+                match smudge_res {
+                    Ok(Some(crate::internal::filter_process::SmudgeOutcome::Immediate(bytes))) => {
+                        write_filtered_bytes_to_worktree(
+                            &workdir, &path_wd, &bytes, executable, force,
+                        )?;
+                        restored.push(path_wd.display().to_string());
+                    }
+                    Ok(Some(crate::internal::filter_process::SmudgeOutcome::Delayed)) => {
+                        delayed_meta.insert(posix_path, (path_wd, executable));
+                    }
+                    Ok(Some(crate::internal::filter_process::SmudgeOutcome::Rejected(_)))
+                    | Ok(None) => {
+                        // Non-required filter rejected or driver does not advertise smudge:
+                        // fall back to unfiltered blob content.
+                        write_filtered_bytes_to_worktree(
+                            &workdir, &path_wd, &blob_data, executable, force,
+                        )?;
+                        restored.push(path_wd.display().to_string());
+                    }
+                    Err(err) => {
+                        let _ = filter_pool.shutdown_all();
+                        return Err(RestoreError::Storage(format!(
+                            "external filter '{driver}' failed: {err}"
+                        )));
+                    }
+                }
+            }
         }
+    }
+
+    // Drain delayed checkout blobs and emit Git-compatible `Filtering content`
+    // progress when enabled (`CSR2-06` / `TC-0314`).
+    let delayed_total = filter_pool.delayed_count();
+    if delayed_total > 0 {
+        let emit_progress = progress_mode.should_emit_stderr();
+        let mut delayed_done = 0usize;
+        let mut delayed_bytes = 0usize;
+        let mut delayed_write_err: Option<RestoreError> = None;
+
+        let drain_res = filter_pool.drain_delayed(|_driver, pathname, filtered_bytes| {
+            let Some((path_wd, executable)) = delayed_meta.remove(pathname) else {
+                return Err(crate::internal::filter_process::FilterProcessError::Protocol(
+                    format!("unexpected delayed checkout pathname '{pathname}'"),
+                ));
+            };
+            if let Err(err) = write_filtered_bytes_to_worktree(
+                &workdir,
+                &path_wd,
+                &filtered_bytes,
+                executable,
+                force,
+            ) {
+                delayed_write_err = Some(err);
+                return Err(crate::internal::filter_process::FilterProcessError::Io(
+                    io::Error::other("failed to write delayed filtered file"),
+                ));
+            }
+            delayed_done += 1;
+            delayed_bytes += filtered_bytes.len();
+            restored.push(path_wd.display().to_string());
+            if emit_progress {
+                let pct = (delayed_done * 100) / delayed_total;
+                if delayed_done < delayed_total {
+                    eprint!("\rFiltering content: {pct:>3}% ({delayed_done}/{delayed_total})");
+                    let _ = io::stderr().flush();
+                } else {
+                    eprintln!(
+                        "Filtering content: 100% ({delayed_done}/{delayed_total}), {delayed_bytes} bytes, done."
+                    );
+                }
+            }
+            Ok(())
+        });
+
+        let shutdown_res = filter_pool.shutdown_all();
+        if let Some(write_err) = delayed_write_err {
+            return Err(write_err);
+        }
+        if let Err(err) = drain_res {
+            return Err(RestoreError::Storage(format!(
+                "delayed checkout filter failed: {err}"
+            )));
+        }
+        if let Err(err) = shutdown_res {
+            return Err(RestoreError::Storage(format!(
+                "external filter process exited with error: {err}"
+            )));
+        }
+    } else if let Err(err) = filter_pool.shutdown_all() {
+        return Err(RestoreError::Storage(format!(
+            "external filter process exited with error: {err}"
+        )));
     }
 
     Ok((restored, deleted, stat_snapshots))
@@ -1943,6 +2479,11 @@ pub async fn execute_checked(args: RestoreArgs) -> io::Result<()> {
 
     let empty_preserve = HashSet::new();
     let stat_snapshots = if worktree {
+        let progress_mode = if args.no_progress {
+            RestoreProgressMode::Suppress
+        } else {
+            RestoreProgressMode::Auto
+        };
         let (_, _, snapshots) = restore_worktree_tracked(
             &pathspecs,
             &target_blobs,
@@ -1951,6 +2492,7 @@ pub async fn execute_checked(args: RestoreArgs) -> io::Result<()> {
             None,
             false,
             &empty_preserve,
+            progress_mode,
         )
         .await
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -2063,6 +2605,11 @@ async fn execute_checked_typed_at(
     };
     let empty_preserve = HashSet::new();
     let stat_snapshots = if worktree {
+        let progress_mode = if args.no_progress {
+            RestoreProgressMode::Suppress
+        } else {
+            RestoreProgressMode::Auto
+        };
         let (_, _, snapshots) = restore_worktree_tracked(
             &pathspecs,
             &target_blobs,
@@ -2071,6 +2618,7 @@ async fn execute_checked_typed_at(
             destination_root,
             false,
             &empty_preserve,
+            progress_mode,
         )
         .await?;
         snapshots
@@ -2682,6 +3230,7 @@ async fn restore_conflict_merge(
             None,
             false,
             &empty_preserve,
+            RestoreProgressMode::Suppress,
         )
         .await?;
         return Ok(restored);

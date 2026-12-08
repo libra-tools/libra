@@ -347,3 +347,8 @@ The following Git `rev-list` options and option combinations are recognized so L
 | Conflicting parent/child output flags | `LBR-CLI-002` | 129 |
 | Failed to read repository metadata | `LBR-IO-001` | 128 |
 | Corrupt stored refs/objects | `LBR-REPO-002` | 128 |
+## Wave AF Notes (`PLM-03` — closes `#538`)
+
+- **Object filtering, bitmaps & disk usage (`DEFER-RL-01/02/04/05/06`)**: supports `--missing=print-info`, `--unpacked`, `--filter=sparse:oid=<blob>`, `--filter-print-omitted`, `t6102` object-type mismatch diagnostics, `--disk-usage[=human]`, and `--use-bitmap-index`.
+- **Traversal, input & formatting (`DEFER-RL-03/06`)**: adds `--stdin`, `--topo-order`, `--graph`, `--pretty` / `--format` / `--oneline`, `--commit-header` / `--no-commit-header`, `--end-of-options`, and default TREESAME pathspec history simplification.
+- **Hidden & namespaced refs (`DEFER-RL-08`)**: honors `--exclude-hidden`, `refs/hidden/*`, and `refs/namespaces/*` across both SQLite and Redb storage backends.

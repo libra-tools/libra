@@ -374,3 +374,8 @@ reinit warns with git's ignored initial-branch line.
 
 - 使用非 SHA-1 对象格式（`sha256` / `blake3`）初始化仓库时，写入 `core.repositoryformatversion=1` 与 `extensions.objectformat=<format>`（`TC-1706`）。
 - 识别并接受 Git 的 `extensions.noop`（及 `extensions.noop-no-arg`）无操作扩展。
+## Wave AF 补充说明（`GIC-01`、`CFP-07`、`CFP-13`）
+
+- **`--ref-format` 与 `GIT_DEFAULT_REF_FORMAT`（`GIC-01` / `#550`）**：`--ref-format` 遵循 `GIT_DEFAULT_REF_FORMAT` 级联并支持空值 `--ref-format=` 重置，统一 SQLite/Redb 诊断文案，并同步闭环 `DEFER-IN-01` 工作区快照 `beneath` 路径加固。
+- **`--separate-git-dir` 指针布局（`CFP-07` / `#740`）**：非裸 `init --separate-git-dir <PATH>` 将仓库元数据建于 `<PATH>`、在工作区写入 `gitdir:` 指针文件并持久化 `core.worktree`（`--bare --separate-git-dir` 继续拒绝）；全量读写命令均已放行指针布局。
+- **`--ref-storage-format`（`CFP-13` / `#750`）**：支持 `files`/`reftable`/`sqlite`/`redb`（及 `GIT_DEFAULT_REF_STORAGE_FORMAT` / `GIT_REF_STORAGE_FORMAT`），对 `files`/`reftable` 写入 `extensions.refstorage` 与 `core.repositoryformatversion=1`，重初始化格式不匹配时 fail-closed。

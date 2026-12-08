@@ -1,19 +1,31 @@
-//! `libra check-mailmap` — resolve `Name <email>` contacts through the
-//! repository `.mailmap`, a focused subset of `git check-mailmap`.
+//! `libra check-mailmap` — resolve `Name <email>` contacts through repository
+//! mailmap sources (`.mailmap`, `mailmap.blob`, and `mailmap.file`), a focused
+//! subset of `git check-mailmap`.
 //!
-//! This first version only parses `.mailmap` and answers queries; wiring the
-//! same resolver into `log` / `blame` author display is a documented follow-up.
+//! Shares the repository mailmap loader with `cat-file --use-mailmap`; wiring
+//! the same resolver into `log` / `blame` author display is a documented
+//! follow-up.
 
-use std::{fs, io::Read};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use clap::Parser;
+use git_internal::{errors::GitError, internal::object::types::ObjectType};
 use serde::Serialize;
 
 use crate::utils::{
+    client_storage::ClientStorage,
     error::{CliError, CliResult, StableErrorCode},
     output::{OutputConfig, emit_json_data},
-    util,
+    path, util,
 };
+
+/// Maximum mailmap file/blob size accepted (4 MiB) to bound memory on
+/// adversarial or oversized files.
+const MAX_MAILMAP_BYTES: u64 = 4 * 1024 * 1024;
 
 pub const CHECK_MAILMAP_EXAMPLES: &str = "\
 EXAMPLES:
@@ -66,7 +78,15 @@ pub async fn execute_safe(args: CheckMailmapArgs, output: &OutputConfig) -> CliR
             .with_exit_code(128)
     };
 
-    let mailmap = load_mailmap()?;
+    let storage = ClientStorage::try_init(path::objects())?;
+    let workdir = util::try_working_dir().unwrap_or_else(|_| {
+        storage
+            .base_path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    });
+    let mailmap = load_mailmap_for_repo(&workdir, &storage).await?;
 
     let mut inputs = args.contacts.clone();
     if args.stdin {
@@ -108,16 +128,8 @@ pub async fn execute_safe(args: CheckMailmapArgs, output: &OutputConfig) -> CliR
     }
 }
 
-/// Load and parse mailmap sources from the working tree: `.mailmap` first, then
-/// `mailmap.file` (whose entries override the worktree file). Absent → empty.
-fn load_mailmap() -> CliResult<Vec<MailmapEntry>> {
-    let workdir = util::working_dir();
-    load_mailmap_from(&workdir)
-}
-
-/// Crate-wide mailmap loader (single source of truth for `check-mailmap` and
-/// `shortlog`).
-pub(crate) fn load_mailmap_from(workdir: &std::path::Path) -> CliResult<Vec<MailmapEntry>> {
+/// Crate-wide synchronous mailmap loader (used by `shortlog`).
+pub(crate) fn load_mailmap_from(workdir: &Path) -> CliResult<Vec<MailmapEntry>> {
     let mut entries = Vec::new();
     append_mailmap_file(&mut entries, &workdir.join(".mailmap"))?;
     if let Some(configured) = util::optional_cascaded_config_path("mailmap.file", workdir) {
@@ -126,9 +138,190 @@ pub(crate) fn load_mailmap_from(workdir: &std::path::Path) -> CliResult<Vec<Mail
     Ok(entries)
 }
 
+/// Load and parse mailmap sources for a repository in Git precedence order:
+/// worktree `.mailmap` (when not bare and present), `mailmap.blob` (defaulting
+/// to `HEAD:.mailmap` in bare repos when unset), and `mailmap.file` (whose
+/// entries override earlier sources).
+///
+/// Propagates config read errors for `mailmap.blob` and `mailmap.file`, and
+/// fails closed when an explicitly configured `mailmap.blob` cannot be
+/// resolved, is not a blob, exceeds `MAX_MAILMAP_BYTES`, or fails to read.
+pub(crate) async fn load_mailmap_for_repo(
+    workdir: &Path,
+    storage: &ClientStorage,
+) -> CliResult<Vec<MailmapEntry>> {
+    let mut entries = Vec::new();
+    if !util::global_bare_context_active() {
+        append_mailmap_file(&mut entries, &workdir.join(".mailmap"))?;
+    }
+
+    let configured_blob = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "mailmap.blob",
+    )
+    .await
+    .map_err(|error| {
+        CliError::fatal(format!("failed to read config 'mailmap.blob': {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?
+    .filter(|value| !value.trim().is_empty());
+
+    if let Some(spec) = configured_blob {
+        append_mailmap_blob(&mut entries, storage, &spec, true).await?;
+    } else if util::global_bare_context_active() {
+        append_mailmap_blob(&mut entries, storage, "HEAD:.mailmap", false).await?;
+    }
+
+    let configured_file = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "mailmap.file",
+    )
+    .await
+    .map_err(|error| {
+        CliError::fatal(format!("failed to read config 'mailmap.file': {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?
+    .filter(|value| !value.trim().is_empty());
+
+    if let Some(raw_path) = configured_file {
+        let configured_path = expand_mailmap_path(&raw_path, workdir);
+        append_mailmap_file(&mut entries, &configured_path)?;
+    }
+    Ok(entries)
+}
+
+fn expand_mailmap_path(raw: &str, workdir: &Path) -> PathBuf {
+    let expanded = if raw == "~" {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        dirs::home_dir()
+            .map(|home| home.join(rest))
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else {
+        PathBuf::from(raw)
+    };
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        workdir.join(expanded)
+    }
+}
+
+async fn append_mailmap_blob(
+    entries: &mut Vec<MailmapEntry>,
+    storage: &ClientStorage,
+    spec: &str,
+    required: bool,
+) -> CliResult<()> {
+    let oid = match util::resolve_object_spec_typed(spec).await {
+        Ok(oid) => oid,
+        Err(util::CommitBaseError::HeadUnborn | util::CommitBaseError::InvalidReference(_))
+            if !required =>
+        {
+            return Ok(());
+        }
+        Err(util::CommitBaseError::ReadFailure(detail)) => {
+            return Err(CliError::fatal(format!(
+                "failed to resolve mailmap.blob '{spec}': {detail}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        Err(util::CommitBaseError::CorruptReference(detail)) => {
+            return Err(CliError::fatal(format!(
+                "failed to resolve mailmap.blob '{spec}': {detail}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        }
+        Err(error) => {
+            return Err(CliError::fatal(format!(
+                "unable to resolve mailmap.blob '{spec}': {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+    };
+
+    let obj_type = match storage.get_object_type_bounded(&oid) {
+        Ok(obj_type) => obj_type,
+        Err(GitError::ObjectNotFound(_)) if !required => return Ok(()),
+        Err(GitError::ObjectNotFound(detail)) => {
+            return Err(CliError::fatal(format!(
+                "mailmap.blob '{spec}' ({oid}) not found: {detail}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        Err(GitError::IOError(error)) => {
+            return Err(CliError::fatal(format!(
+                "failed to read mailmap.blob '{spec}' ({oid}): {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        Err(error) => {
+            return Err(CliError::fatal(format!(
+                "failed to inspect mailmap.blob '{spec}' ({oid}): {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        }
+    };
+
+    if obj_type != ObjectType::Blob {
+        if !required {
+            return Ok(());
+        }
+        return Err(CliError::fatal(format!(
+            "mailmap.blob '{spec}' ({oid}) is a {obj_type}, expected a blob"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::CliInvalidTarget));
+    }
+
+    let (bytes, _) = match storage.get_typed_with_limit(&oid, MAX_MAILMAP_BYTES) {
+        Ok(loaded) => loaded,
+        Err(GitError::ObjectNotFound(_)) if !required => return Ok(()),
+        Err(GitError::ObjectNotFound(detail)) => {
+            return Err(CliError::fatal(format!(
+                "mailmap.blob '{spec}' ({oid}) not found: {detail}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        Err(GitError::IOError(error)) => {
+            return Err(CliError::fatal(format!(
+                "failed to read mailmap.blob '{spec}' ({oid}): {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        Err(error) => {
+            return Err(CliError::fatal(format!(
+                "failed to read mailmap.blob '{spec}' ({oid}): {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        }
+    };
+    if (bytes.len() as u64) > MAX_MAILMAP_BYTES {
+        return Err(CliError::fatal(format!(
+            "mailmap.blob '{spec}' exceeds maximum supported size ({MAX_MAILMAP_BYTES} bytes)"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    entries.extend(text.lines().filter_map(parse_mailmap_line));
+    Ok(())
+}
+
 fn append_mailmap_file(entries: &mut Vec<MailmapEntry>, path: &std::path::Path) -> CliResult<()> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(CliError::fatal(format!(
@@ -139,6 +332,41 @@ fn append_mailmap_file(entries: &mut Vec<MailmapEntry>, path: &std::path::Path) 
             .with_stable_code(StableErrorCode::IoReadFailed));
         }
     };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(CliError::fatal(format!(
+                "failed to read mailmap '{}': {error}",
+                path.display()
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+    let mut raw = Vec::new();
+    file.take(MAX_MAILMAP_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to read mailmap '{}': {error}",
+                path.display()
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    if (raw.len() as u64) > MAX_MAILMAP_BYTES {
+        return Err(CliError::fatal(format!(
+            "mailmap '{}' exceeds maximum supported size ({MAX_MAILMAP_BYTES} bytes)",
+            path.display()
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    let text = String::from_utf8_lossy(&raw);
     entries.extend(text.lines().filter_map(parse_mailmap_line));
     Ok(())
 }
@@ -216,6 +444,82 @@ fn resolve(mailmap: &[MailmapEntry], name: &str, email: &str) -> (String, String
 /// an identity function.
 pub(crate) fn map_identity(entries: &[MailmapEntry], name: &str, email: &str) -> (String, String) {
     resolve(entries, name, email)
+}
+
+/// Rewrite `author`/`committer` headers on commits and `tagger` headers on
+/// annotated tags using `entries`, preserving all other headers (including
+/// `gpgsig`) and the message body byte-for-byte.
+pub(crate) fn apply_mailmap_to_object_bytes(
+    entries: &[MailmapEntry],
+    obj_type: ObjectType,
+    data: &[u8],
+) -> Vec<u8> {
+    if entries.is_empty() || !matches!(obj_type, ObjectType::Commit | ObjectType::Tag) {
+        return data.to_vec();
+    }
+    let prefixes: &[&[u8]] = match obj_type {
+        ObjectType::Commit => &[b"author ", b"committer "],
+        ObjectType::Tag => &[b"tagger "],
+        _ => return data.to_vec(),
+    };
+
+    let mut out = Vec::with_capacity(data.len());
+    let mut pos = 0usize;
+    let mut in_header = true;
+
+    while pos < data.len() {
+        let line_end = data[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| pos + rel + 1)
+            .unwrap_or(data.len());
+        let line = &data[pos..line_end];
+        if !in_header {
+            out.extend_from_slice(&data[pos..]);
+            break;
+        }
+        let content = line.strip_suffix(b"\n").unwrap_or(line);
+        if content.is_empty() {
+            in_header = false;
+            out.extend_from_slice(line);
+            pos = line_end;
+            continue;
+        }
+        let mut rewritten = false;
+        for &prefix in prefixes {
+            if let Some(rest) = content.strip_prefix(prefix)
+                && let Ok(rest_str) = std::str::from_utf8(rest)
+                && let Some(open) = rest_str.find('<')
+                && let Some(rel_close) = rest_str[open + 1..].find('>')
+            {
+                let close = open + 1 + rel_close;
+                let raw_name = &rest_str[..open];
+                let name = raw_name.strip_suffix(' ').unwrap_or(raw_name.trim_end());
+                let email = &rest_str[open + 1..close];
+                let tail = &rest_str[close + 1..];
+                let (new_name, new_email) = resolve(entries, name, email);
+                out.extend_from_slice(prefix);
+                if !new_name.is_empty() {
+                    out.extend_from_slice(new_name.as_bytes());
+                    out.push(b' ');
+                }
+                out.push(b'<');
+                out.extend_from_slice(new_email.as_bytes());
+                out.push(b'>');
+                out.extend_from_slice(tail.as_bytes());
+                if line.ends_with(b"\n") {
+                    out.push(b'\n');
+                }
+                rewritten = true;
+                break;
+            }
+        }
+        if !rewritten {
+            out.extend_from_slice(line);
+        }
+        pos = line_end;
+    }
+    out
 }
 
 /// Parse a contact following Git's `check-mailmap` rules (ADR-I1042-02):

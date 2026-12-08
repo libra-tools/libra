@@ -332,3 +332,7 @@ reset and restore accept the main branch.
 - `--pathspec-file-nul` requires `--pathspec-from-file` (rejected otherwise before any write).
 - `--pathspec-from-file` is mutually exclusive with positional pathspecs and `-p` / `--patch`.
 - Empty pathspec files/stdin and empty or NUL-only pathspec entries are rejected with Git-aligned diagnostics and zero writes.
+## Wave AF Notes (`CSR2-06`, `CSR2-07`, `CSR2-08`)
+
+- **Long-running `filter-process` (`CSR2-06` / `#705`)**: supports Git long-running `filter.<driver>.process` smudge/clean filters during working-tree restoration.
+- **Parallel checkout workers (`CSR2-07` / `CSR2-08`)**: honors `checkout.workers` / `checkout.thresholdForParallelism` and emits `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` events when restoring working-tree files in parallel.

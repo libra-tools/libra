@@ -5993,13 +5993,16 @@ fn ps01_bare_name_tracking_row_like_dot_slash() {
         &fx.run_libra(&["push", "dst", "main"], &fx.src, &[]),
         "push dst main",
     );
+    // `DEFER-PS-10`: pushing to an anonymous target (bare name or `./dst`)
+    // writes no synthetic `refs/remotes/<arg>/*` tracking rows, matching Git.
     let rows: Vec<Ps01RefRow> = ps01_read_reference_rows(&fx.src)
         .into_iter()
         .filter(|row| row.kind == "Branch" && row.remote.is_some())
         .collect();
-    assert_eq!(rows.len(), 1, "expected 1 remote tracking row: {rows:?}");
-    assert_eq!(rows[0].name.as_deref(), Some("main"));
-    assert_eq!(rows[0].remote.as_deref(), Some("dst"));
+    assert!(
+        rows.is_empty(),
+        "anonymous bare-name push must not create remote tracking rows: {rows:?}"
+    );
 }
 
 #[test]
@@ -6750,7 +6753,7 @@ fn ps02_non_ff_json() -> serde_json::Value {
 fn ps02_all_non_ff__msg() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     let lines = ps01_stderr_lines(&out);
     assert_eq!(
         lines.first().map(String::as_str),
@@ -6764,7 +6767,7 @@ fn ps02_all_non_ff__msg() {
 fn ps02_all_non_ff__code() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     let lines = ps01_stderr_lines(&out);
     assert_eq!(
         lines.get(1).map(String::as_str),
@@ -6778,7 +6781,7 @@ fn ps02_all_non_ff__code() {
 fn ps02_all_non_ff__exit() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     assert_eq!(
         out.status.code(),
         Some(128),
@@ -6792,7 +6795,7 @@ fn ps02_all_non_ff__exit() {
 fn ps02_all_non_ff__stdout() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     assert!(out.stdout.is_empty(), "stdout={:?}", out.stdout);
 }
 
@@ -6802,11 +6805,11 @@ fn ps02_all_non_ff__state() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
     let before = fx.snapshot(&[fx.clean2.as_path()]);
-    let _out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let _out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     let after = fx.snapshot(&[fx.clean2.as_path()]);
     assert_eq!(
         before, after,
-        "non-ff refusal must not write b1 or mutate state"
+        "atomic non-ff refusal must not write b1 or mutate state"
     );
 }
 
@@ -6815,7 +6818,11 @@ fn ps02_all_non_ff__state() {
 fn ps02_all_non_ff__json() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["--json", "push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(
+        &["--json", "push", "--atomic", "--all", "../clean2"],
+        &fx.src,
+        &[],
+    );
     let val: serde_json::Value = serde_json::from_slice(&out.stderr).expect("valid json");
     assert_eq!(val, ps02_non_ff_json());
 }
@@ -6825,7 +6832,11 @@ fn ps02_all_non_ff__json() {
 fn ps02_all_non_ff__machine_lines() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["--machine", "push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(
+        &["--machine", "push", "--atomic", "--all", "../clean2"],
+        &fx.src,
+        &[],
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(stderr.lines().count(), 1, "stderr={stderr:?}");
 }
@@ -6835,7 +6846,11 @@ fn ps02_all_non_ff__machine_lines() {
 fn ps02_all_non_ff__machine_json() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["--machine", "push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(
+        &["--machine", "push", "--atomic", "--all", "../clean2"],
+        &fx.src,
+        &[],
+    );
     let val: serde_json::Value = serde_json::from_slice(&out.stderr).expect("valid json");
     assert_eq!(val, ps02_non_ff_json());
 }
@@ -6845,7 +6860,7 @@ fn ps02_all_non_ff__machine_json() {
 fn ps02_all_non_ff__hint() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     let hints: Vec<String> = ps01_stderr_lines(&out)
         .into_iter()
         .filter(|l| l.starts_with("Hint: "))
@@ -7385,35 +7400,9 @@ fn ps02_git_partial_retry_converges() {
 // Issue #531 PS-03: `-u` / `--set-upstream` with `--all`/`--branches`
 // ===========================================================================
 
-ps02_refusal_gates!(U {
-    msg_fn: ps03_set_upstream_no_repo__msg,
-    code_fn: ps03_set_upstream_no_repo__code,
-    exit_fn: ps03_set_upstream_no_repo__exit,
-    stdout_fn: ps03_set_upstream_no_repo__stdout,
-    state_fn: ps03_set_upstream_no_repo__state,
-    json_fn: ps03_set_upstream_no_repo__json,
-    machine_lines_fn: ps03_set_upstream_no_repo__machine_lines,
-    machine_json_fn: ps03_set_upstream_no_repo__machine_json,
-    argv: &["push", "-u"],
-    severity: "error",
-    prefix: "error: ",
-    msg: "--set-upstream requires a repository unless --all/--branches is given",
-});
-
-ps02_refusal_gates!(U {
-    msg_fn: ps03_all_anonymous__msg,
-    code_fn: ps03_all_anonymous__code,
-    exit_fn: ps03_all_anonymous__exit,
-    stdout_fn: ps03_all_anonymous__stdout,
-    state_fn: ps03_all_anonymous__state,
-    json_fn: ps03_all_anonymous__json,
-    machine_lines_fn: ps03_all_anonymous__machine_lines,
-    machine_json_fn: ps03_all_anonymous__machine_json,
-    argv: &["push", "-u", "--all", "../dst"],
-    severity: "error",
-    prefix: "error: ",
-    msg: "--set-upstream with --all/--branches requires a configured remote",
-});
+// `DEFER-PS-06` and `DEFER-PS-09` lifted the old refusals on `push -u` without
+// repository and `push -u --all <anonymous-target>` — verified in the
+// `cfp02_ac3_*` integration tests below.
 
 const PS03_UPSTREAM_TXN_FAIL_MSG: &str = "failed to update local tracking ref: LIBRA_TEST_BRANCH_FAIL_UPSTREAM_WRITE failpoint (branch b2)";
 
@@ -7567,7 +7556,7 @@ fn ps03_upstream_txn_fails__machine_json() {
 }
 
 #[test]
-fn ps03_all_bare_anonymous_msg() {
+fn ps03_all_bare_anonymous_sets_upstreams_atomically() {
     let fx = Ps02Fixture::new();
     let bare_dst = fx.src.join("dst");
     assert!(
@@ -7576,11 +7565,25 @@ fn ps03_all_bare_anonymous_msg() {
             .success()
     );
     let out = fx.run_libra(&["push", "-u", "--all", "dst"], &fx.src, &[]);
-    let lines = ps01_stderr_lines(&out);
-    assert_eq!(
-        lines.first().map(String::as_str),
-        Some("error: --set-upstream with --all/--branches requires a configured remote"),
-        "stderr={lines:?}"
+    assert_cli_success(&out, "push -u --all dst (anonymous bare name)");
+    let cfg = ps03_branch_config_lines(&fx);
+    for branch in ["b1", "b2", "main"] {
+        assert!(
+            cfg.contains(&format!("branch.{branch}.remote=dst")),
+            "missing branch.{branch}.remote=dst in {cfg:?}"
+        );
+        assert!(
+            cfg.contains(&format!("branch.{branch}.merge=refs/heads/{branch}")),
+            "missing branch.{branch}.merge in {cfg:?}"
+        );
+    }
+    let tracking_rows: Vec<Ps01RefRow> = ps01_read_reference_rows(&fx.src)
+        .into_iter()
+        .filter(|row| row.kind == "Branch" && row.remote.is_some())
+        .collect();
+    assert!(
+        tracking_rows.is_empty(),
+        "anonymous push -u --all must not create synthetic refs/remotes rows: {tracking_rows:?}"
     );
 }
 
@@ -9915,5 +9918,252 @@ fn push_gpg_sign_config_fails_closed_on_invalid_or_corrupt_config_without_unsign
     assert!(
         show_bare_main().is_some(),
         "clean push must update bare target refs/heads/main"
+    );
+}
+
+// ===========================================================================
+// CFP-02 (#531): Partial push exit 1, --all on detached/empty repo,
+// push -u fallback & anonymous targets, and TTY/full progress lines
+// ===========================================================================
+
+#[test]
+fn cfp02_ac1_non_atomic_partial_push_updates_ff_rejects_non_ff_exits_1() {
+    let fx = Ps02Fixture::new();
+    fx.setup_non_ff();
+    let local_b1 = String::from_utf8_lossy(
+        &fx.run_libra(&["rev-parse", "refs/heads/b1"], &fx.src, &[])
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let remote_b2_before = fx
+        .git_refs_map(&fx.clean2)
+        .get("refs/heads/b2")
+        .cloned()
+        .expect("b2 on clean2");
+
+    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "non-atomic partial push must exit 1 (DEFER-PS-03); stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("b1 -> b1")
+            && stdout.contains("! [rejected]")
+            && stdout.contains("b2 -> b2 (non-fast-forward)"),
+        "stdout must show accepted b1 and rejected b2:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("failed to push some refs"),
+        "stderr must report partial push failure:\n{stderr}"
+    );
+
+    let after_refs = fx.git_refs_map(&fx.clean2);
+    assert_eq!(
+        after_refs.get("refs/heads/b1").map(String::as_str),
+        Some(local_b1.as_str()),
+        "fast-forwardable ref b1 must be updated on remote during non-atomic partial push"
+    );
+    assert_eq!(
+        after_refs.get("refs/heads/b2").map(String::as_str),
+        Some(remote_b2_before.as_str()),
+        "non-fast-forward ref b2 must stay untouched on remote"
+    );
+
+    // Explicit multi-refspec non-atomic partial push behaves identically.
+    let fx2 = Ps02Fixture::new();
+    fx2.setup_non_ff();
+    let local_b1_2 = String::from_utf8_lossy(
+        &fx2.run_libra(&["rev-parse", "refs/heads/b1"], &fx2.src, &[])
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let out2 = fx2.run_libra(&["push", "../clean2", "b1", "b2"], &fx2.src, &[]);
+    assert_eq!(out2.status.code(), Some(1));
+    assert_eq!(
+        fx2.git_refs_map(&fx2.clean2)
+            .get("refs/heads/b1")
+            .map(String::as_str),
+        Some(local_b1_2.as_str())
+    );
+}
+
+#[test]
+fn cfp02_ac2_all_and_branches_on_detached_head_empty_repo_and_push_default() {
+    // 1. Detached HEAD with `remote.pushDefault` pushes all local branches via `--all` / `--branches`.
+    for flag in ["--all", "--branches"] {
+        let fx = Ps02Fixture::new();
+        let expected = fx.src_heads_map();
+        let target = if flag == "--all" {
+            &fx.clean
+        } else {
+            &fx.clean2
+        };
+        assert_cli_success(
+            &fx.run_libra(
+                &["remote", "add", "pushdest", target.to_str().unwrap()],
+                &fx.src,
+                &[],
+            ),
+            "remote add pushdest",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["config", "remote.pushDefault", "pushdest"], &fx.src, &[]),
+            "set remote.pushDefault",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["switch", "--detach", "HEAD"], &fx.src, &[]),
+            "detach HEAD",
+        );
+        let out = fx.run_libra(&["push", flag], &fx.src, &[]);
+        assert_cli_success(
+            &out,
+            &format!("detached push {flag} via remote.pushDefault"),
+        );
+        assert_eq!(fx.git_refs_map(target), expected);
+    }
+
+    // 2. Empty repo (unborn HEAD, zero local branches) with `origin` configured:
+    //    `libra push --all` / `--branches` succeeds cleanly (`Everything up-to-date`), no DetachedHead.
+    let tmp = TempDir::new().expect("tempdir");
+    let bare = tmp.path().join("bare.git");
+    let empty_repo = tmp.path().join("empty");
+    let git_init = std::process::Command::new("/usr/bin/git")
+        .args(["init", "-q", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init bare");
+    assert!(git_init.status.success());
+    fs::create_dir_all(&empty_repo).unwrap();
+    assert_cli_success(&run_libra_command(&["init"], &empty_repo), "init empty");
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+            &empty_repo,
+        ),
+        "remote add origin",
+    );
+    for flag in ["--all", "--branches"] {
+        let out = run_libra_command(&["push", flag], &empty_repo);
+        assert_cli_success(&out, &format!("empty repo push {flag}"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("Everything up-to-date"),
+            "empty repo push {flag} should print Everything up-to-date; stdout:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn cfp02_ac3_push_u_without_repo_and_anonymous_targets_tracking_parity() {
+    // 1. `libra push -u` without repository or `--all` uses `push.default=current` + default remote (`DEFER-PS-06`).
+    let fx = Ps02Fixture::new();
+    assert_cli_success(
+        &fx.run_libra(
+            &["remote", "add", "origin", fx.clean.to_str().unwrap()],
+            &fx.src,
+            &[],
+        ),
+        "remote add origin",
+    );
+    assert_cli_success(&fx.run_libra(&["switch", "b1"], &fx.src, &[]), "switch b1");
+    let out = fx.run_libra(&["-c", "push.default=current", "push", "-u"], &fx.src, &[]);
+    assert_cli_success(&out, "bare push -u with push.default=current");
+    let cfg = ps03_branch_config_lines(&fx);
+    assert!(cfg.contains("branch.b1.remote=origin"), "cfg={cfg:?}");
+    assert!(cfg.contains("branch.b1.merge=refs/heads/b1"), "cfg={cfg:?}");
+    // Configured remote DOES update local `refs/remotes/origin/b1` tracking row.
+    let origin_b1 = fx.run_libra(
+        &["rev-parse", "--verify", "refs/remotes/origin/b1"],
+        &fx.src,
+        &[],
+    );
+    assert_cli_success(&origin_b1, "configured remote tracking ref must exist");
+
+    // 2. `libra push -u --all ../clean2` (anonymous path) writes config atomically with zero bogus tracking rows (`DEFER-PS-09`/`10`).
+    let fx2 = Ps02Fixture::new();
+    let out2 = fx2.run_libra(&["push", "-u", "--all", "../clean2"], &fx2.src, &[]);
+    assert_cli_success(&out2, "push -u --all ../clean2");
+    let cfg2 = ps03_branch_config_lines(&fx2);
+    for branch in ["b1", "b2", "main"] {
+        assert!(
+            cfg2.contains(&format!("branch.{branch}.remote=../clean2")),
+            "cfg2={cfg2:?}"
+        );
+        assert!(
+            cfg2.contains(&format!("branch.{branch}.merge=refs/heads/{branch}")),
+            "cfg2={cfg2:?}"
+        );
+    }
+    let tracking_rows: Vec<Ps01RefRow> = ps01_read_reference_rows(&fx2.src)
+        .into_iter()
+        .filter(|row| row.kind == "Branch" && row.remote.is_some())
+        .collect();
+    assert!(
+        tracking_rows.is_empty(),
+        "anonymous path push -u --all must write config only (no refs/remotes rows): {tracking_rows:?}"
+    );
+}
+
+#[test]
+fn cfp02_ac4_push_progress_full_lines_tty_and_suppression() {
+    let fx = Ps04Fixture::new();
+    // 1. Explicit `--progress` on non-TTY emits all 5 Git progress phases (`DEFER-PS-07`).
+    let forced = fx.run_libra(&["push", "--progress", "../d", "main"], &fx.src);
+    assert_cli_success(&forced, "push --progress");
+    let stderr = String::from_utf8_lossy(&forced.stderr);
+    for expected in [
+        "Enumerating objects: 3, done.",
+        "Counting objects: 100% (3/3), done.",
+        "Compressing objects: 100% (3/3), done.",
+        "Writing objects: 100% (3/3), done.",
+        "Total 3 (delta 0), reused 0 (delta 0), pack-reused 0",
+    ] {
+        assert!(
+            stderr.lines().any(|line| line == expected),
+            "missing `{expected}` in stderr:\n{stderr}"
+        );
+    }
+
+    // 2. `--progress=text` (the same ProgressMode::Text used automatically on a TTY)
+    //    emits the progress lines without needing `--progress`, while `-q` and `--no-progress` suppress them.
+    let fx2 = Ps04Fixture::new();
+    let text_mode = fx2.run_libra(&["--progress=text", "push", "../d", "main"], &fx2.src);
+    assert_cli_success(&text_mode, "--progress=text push");
+    let text_stderr = String::from_utf8_lossy(&text_mode.stderr);
+    assert!(
+        text_stderr.contains("Enumerating objects:")
+            && text_stderr.contains("Counting objects:")
+            && text_stderr.contains("Compressing objects:")
+            && text_stderr.contains("Writing objects:")
+            && text_stderr.contains("Total "),
+        "ProgressMode::Text must emit full progress lines:\n{text_stderr}"
+    );
+
+    let fx3 = Ps04Fixture::new();
+    let quiet_text = fx3.run_libra(&["--progress=text", "push", "-q", "../d", "main"], &fx3.src);
+    assert_cli_success(&quiet_text, "--progress=text push -q");
+    let quiet_stderr = String::from_utf8_lossy(&quiet_text.stderr);
+    assert!(
+        !quiet_stderr.contains("Enumerating objects") && !quiet_stderr.contains("Writing objects"),
+        "-q must suppress automatic progress lines:\n{quiet_stderr}"
+    );
+
+    let fx4 = Ps04Fixture::new();
+    let no_prog = fx4.run_libra(
+        &["--progress=text", "push", "--no-progress", "../d", "main"],
+        &fx4.src,
+    );
+    assert_cli_success(&no_prog, "--progress=text push --no-progress");
+    let no_prog_stderr = String::from_utf8_lossy(&no_prog.stderr);
+    assert!(
+        !no_prog_stderr.contains("Enumerating objects")
+            && !no_prog_stderr.contains("Writing objects"),
+        "--no-progress must suppress automatic progress lines:\n{no_prog_stderr}"
     );
 }

@@ -48,12 +48,24 @@ agent_session_show_extract_transcript_rejects_corrupt_identity_without_output	la
 agent_skill_search	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 agent_trailer_opt_in_links_scoped_codex_session_and_flag_omits_only_trailer	lane:cwd	local-only ignored commit association test changes the process working directory (ChangeDirGuard)
 agent_workspace_list_paginates_and_shows	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
+am_three_way_full_oid_propagates_dangling_pack_idx_as_error_not_conflict	lane:cwd	classifier-derived cwd lane for am_test direct execute_safe dangling pack idx test
+am_unborn_abort_refuses_user_commit_after_first_pause	lane:cwd	classifier-derived cwd lane for serial test
+am_unborn_abort_refuses_when_branch_moved_before_delete	lane:cwd	classifier-derived cwd lane for serial test
+am_unborn_abort_txn_rollback_then_retry	lane:cwd	classifier-derived cwd lane for serial test
+am_unborn_first_patch_abort_restores_unborn	lane:cwd	classifier-derived cwd lane for serial test
+am_unborn_second_patch_abort_restores_unborn	lane:cwd	classifier-derived cwd lane for serial test
+am_unborn_series_matches_git_history	lane:cwd	classifier-derived cwd lane for serial test
+am_unborn_single_patch_creates_root_commit	lane:cwd	classifier-derived cwd lane for serial test
 an_interrupted_mutation_reaches_a_terminal_outcome	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 an_operation_id_cannot_be_reused_for_another_method	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 api_status_envelope_honors_status_config_defaults	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 api_warning_concurrent_isolated	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 api_warning_no_global_exit_pollution	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 api_warning_survives_await	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+apply_binary_flag_and_creation_roundtrip	lane:cwd	classifier-derived cwd lane for serial test
+apply_full_index_binary_without_payload	lane:cwd	classifier-derived cwd lane for serial test
+apply_numstat_t4012	lane:cwd	classifier-derived cwd lane for serial test
+apply_stat_summary_binary_stdin	lane:cwd	classifier-derived cwd lane for serial test
 blake3_clone_round_trip	lane:cwd	B3-07 Libra↔Libra blake3 clone round-trip; serial(cwd) while spawning CLI subprocesses
 blake3_fetch_round_trip	lane:cwd	B3-07 Libra↔Libra blake3 fetch round-trip; serial(cwd) while spawning CLI subprocesses
 blake3_push_round_trip	lane:cwd	B3-07 Libra↔Libra blake3 push round-trip; serial(cwd) while spawning CLI subprocesses
@@ -61,12 +73,24 @@ blame_rejects_sha1_length_on_sha256_repo	lane:cwd+env+hash_kind	fail-closed body
 blame_root_flag_is_accepted_noop	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 blame_runs_with_sha1	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 blame_runs_with_sha256	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
+bounded_caps_real_io_blocked	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
+bounded_caps_real_renames	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
+bounded_incomplete_scan_never_reports_is_clean	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
+bounded_scan_caps_clean_and_ignored_directory_traversal	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
+bounded_scan_caps_clean_tracked_tree	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
 branch_already_exists_with_track_returns_conflict	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 branch_vv_counts_upstream_shapes	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 bridge_publication_refuses_a_head_changed_after_admission	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 bridge_publication_refuses_head_advanced_by_another_process	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 bridge_publication_refuses_overlapping_external_ref_transaction	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 catalog_insert_is_idempotent_across_crash_retries	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
+cfp13_rev_parse_show_ref_storage_format_fails_closed_on_invalid_value_and_corrupt_db	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+ch06b_beta_to_stable_surfaces_migration_guidance_and_json_channel_fields	lane:env	classifier-derived env lane for serial test
+ch06b_cross_channel_downgrade_blocked_by_default_preserves_settings	lane:env	classifier-derived env lane for serial test
+ch06b_cross_channel_downgrade_with_flag_warns_installs_and_enforces_floors	lane:env	classifier-derived env lane for serial test
+ch06b_cross_channel_forged_manifest_fails_closed	lane:env	classifier-derived env lane for serial test
+ch06b_rollback_on_probe_or_verify_failure_preserves_settings_channel	lane:env	classifier-derived env lane for serial test
+ch06b_stable_to_beta_same_version_switch_persists_channel_after_probe	lane:env	classifier-derived env lane for serial test
 check_dirty_modified_row_content_hash_failure_is_blocked_and_kept	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 checkout_b_resolves_bare_remote_start_point_and_sets_tracking	lane:cwd+env	uses an isolated repository, process working directory, and config environment while checking bare remote start-point tracking
 checkout_restore_rejects_sha1_hash_in_sha256_repo	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -77,6 +101,12 @@ checkpoint_restore_honours_the_fence_and_restores_the_worktree	lane:cwd+env+hash
 checkpoint_restore_refuses_a_cross_process_publisher	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 checkpoint_without_a_commit_cannot_be_restored	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 cherry_pick_state_roundtrip_persists_and_clears	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+clean_does_not_descend_untracked_dirs_without_d	lane:cwd	classifier-derived cwd lane for serial test
+clean_double_force_nested_repo	lane:cwd	classifier-derived cwd lane for serial test
+clean_exclude_dir_prefix	lane:cwd	classifier-derived cwd lane for serial test
+clean_relative_pathspec_prefix	lane:cwd	classifier-derived cwd lane for serial test
+clean_require_force_config	lane:cwd	classifier-derived cwd lane for serial test
+clean_respects_core_excludesfile	lane:cwd+env	classifier-derived cwd/env lane for serial test
 clone_rejects_sha256_git_source	lane:cwd	B3-12 local Git sha256 clone reject; serial(cwd) while spawning CLI subprocesses
 clone_rejects_unknown_git_source_format	lane:cwd	B3-12 local Git unknown/unreadable objectformat reject; serial(cwd) while spawning CLI subprocesses
 clone_sha256_libra_local_remote_succeeds	lane:cwd	B3-07 sha256 Libra local clone positive control; serial(cwd) while spawning CLI subprocesses
@@ -84,6 +114,13 @@ cloud_agent_capture_roundtrip	lane:cloud_live	shares live D1/R2 catalog and obje
 cloud_full_workflow_end_to_end	lane:cloud_live	shares a live cloud account/bucket with the other cloud tests
 cloud_sync_name_conflict	lane:cloud_live	shares a live cloud account/bucket with the other cloud tests
 cloud_tombstone_propagates_for_agent_capture	lane:cloud_live	shares a live cloud account/bucket with the other cloud tests
+codex_r1_p1_3_deinit_refuses_non_repo_dir_without_force_and_preserves_files	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+codex_r1_p1_4_deinit_rejects_symlink_path_components_and_never_follows_symlinks	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+codex_r1_p1_6_update_remote_fails_closed_on_missing_branch_and_resolves_remote_head	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+codex_r1_p1_7_corrupt_config_store_fails_closed_instead_of_bypassing_update_none	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+codex_r1_p2_13_summary_validates_limit_and_bounds_output	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+codex_r1_p2_14_summary_fails_closed_on_missing_or_corrupt_commit_object	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+codex_r1_p2_1_status_and_summary_reject_traversal_and_symlink_gitlinks	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 commit_create_commits_the_index_and_replays_idempotently	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 commit_create_concurrent_replay_stops_a_paused_execution	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 commit_create_keeps_the_commit_id_when_association_fails	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
@@ -100,6 +137,8 @@ commit_create_replay_rejects_corrupt_recorded_oid	lane:cwd+env+hash_kind	bridge 
 commit_create_replay_restores_a_deleted_association	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 commit_create_replay_uses_the_publication_not_a_lookalike	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 commit_create_upgrades_a_publication_table_without_phase	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
+commit_fixup_message_and_prefix_errors	lane:cwd	classifier-derived cwd lane for serial test
+commit_partial_head_update_failure_rolls_back_live_index	lane:cwd+env	classifier-derived cwd/env lane for CS-15a partial commit fenced HEAD-update rollback test
 commit_replay_refuses_reconciliation_during_a_cross_process_claim	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 commit_replay_routes_a_newly_recorded_intent_to_publication	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 config_bare_read_encrypted_is_redacted	lane:env	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper)
@@ -133,11 +172,21 @@ every_tool_error_example_is_error	lane:env	sets LIBRA_TEST so the in-process MCP
 every_tool_error_matches_error_schema	lane:env	sets LIBRA_TEST so the in-process MCP registry includes the debug echo tool while the error schema runs
 every_tool_success_example_is_success	lane:env	sets LIBRA_TEST so the in-process MCP registry includes the debug echo tool while the success example runs
 every_tool_success_matches_success_branch	lane:env	sets LIBRA_TEST so the in-process MCP registry includes the debug echo tool while the success schema runs
+fenced_commit_loses_race_with_error	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
+fenced_commit_race_keeps_other_ref	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
+fenced_commit_race_single_reflog_entry	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
 fenced_write_refuses_a_cross_process_publisher	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 fetch_rejects_sha256_git_source	lane:cwd	B3-12 local Git sha256 fetch reject; serial(cwd) while spawning CLI subprocesses
 fsck_heal_restores_object_from_durable_tier	lane:cloud_live	shares a live cloud account/bucket with the other cloud tests
+fts_top_up_is_repository_role_only	lane:env	uses the shared config database fixture to prove DM-08 FTS5 virtual table top-up is Repository role only
+fuse_repair_audit_accepts_completed_external_snapshot_with_metadata	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for serial test
+fuse_repair_audit_rejects_null_snapshot_metadata	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for serial test
 fuse_repair_failure_closes_the_shared_audit_row_failed	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 fuse_repair_shares_one_audit_boundary_with_core_repair	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
+gaw04_lib_submodule_add_status_and_gitlink_staging	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+gaw04_lib_submodule_foreach_sync_set_url_branch_summary_deinit_absorb	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+gaw04_lib_submodule_rejects_traversal_and_unsafe_urls	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+gaw04_lib_tc0660_shallow_recommended_and_clone_recurse_submodules	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 gc_ten_thousand_objects_within_budget	lane:hash_kind+cwd	sets the process-wide hash kind and changes the process working directory (mixed resources keep both lanes)
 generate_pgp_key_propagates_config_write_error	lane:cwd	runs in an isolated temp repository via ChangeDirGuard and per-command cwd (plan-20260921 VG-14 config write failure propagation)
 get_best_effort_reads_value_inside_repository	lane:cwd+env	reads repository config while init also consults process-global config paths; isolates both cwd and environment
@@ -145,6 +194,12 @@ get_best_effort_returns_err_outside_repository	lane:cwd	changes the process work
 global_and_system_bootstrap_create_no_repository_shape	lane:env	uses the shared config database fixture to isolate process configuration paths
 global_config_create_uses_global_role	lane:env+cwd	fixture temporarily points global config at a future-schema database while in-process init may read it
 got_remote_branch_suggests_track	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+harness_checkpoint_diff_cannot_see_mcp	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+harness_checkpoint_list_excludes_mcp	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+harness_checkpoint_show_cannot_see_mcp	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+harness_digest_unaffected_harness_first	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+harness_digest_unaffected_mcp_first	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+harness_status_unaffected_by_mcp_rows	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
 i1062_conversion_failure_preserves_index_and_names_attribute_source	lane:cwd	changes the process working directory (ChangeDirGuard)
 import_keeps_signing_disabled_in_vault_false_repo	lane:cwd	runs in an isolated temp repository via ChangeDirGuard and per-command cwd (plan-20260921 ADR-VG-12 vault=false branch)
 import_partial_failure_rolls_back	lane:cwd	runs in an isolated temp repository via ChangeDirGuard and per-command cwd (plan-20260921 VG-02/03 partial import failure atomically rolls back)
@@ -178,10 +233,11 @@ maintenance_parse_object_hash_blake3	lane:hash_kind	sets the process-wide hash k
 manifest_roles_oids_and_lengths_match_actual_blobs	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 memory_core_is_repository_role_only	lane:env	uses the shared config database fixture to prove DM-01 registers to Repository role only
 memory_path_search_is_repository_role_only	lane:env	uses the shared config database fixture to prove DM-10 registers to Repository role only
-fts_top_up_is_repository_role_only	lane:env	uses the shared config database fixture to prove DM-08 FTS5 virtual table top-up is Repository role only
 metadata_model_field_drops_untrusted_event_model	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 monoengine_fastcdc_http_interop	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 mutation_digest_conflict_fails_closed	lane:cwd	uses a temporary Libra repository as the working directory for the bridge write claim
+mv_rename_directory_to_new_path	lane:cwd	classifier-derived cwd lane for serial test
+no_omission_matches_cli_shape	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
 opencode_export_binary_trust_revalidates	lane:opencode_export_bridge	shares environment and repository state with OpenCode export bridge integration tests
 opencode_export_durable_snapshot_uses_repository_keyed_hmac	lane:opencode_export_bridge	shares environment and repository state with OpenCode export bridge integration tests
 opencode_export_macos_requires_trust_before_spawn	lane:opencode_export_bridge	shares environment and repository state with OpenCode export bridge integration tests
@@ -191,6 +247,11 @@ opencode_export_rejects_wrong_native_session_without_export_claim	lane:opencode_
 opencode_export_whole_session_idempotent	lane:opencode_export_bridge	shares environment and repository state with OpenCode export bridge integration tests
 opencode_historical_import_e2e_uses_trusted_export_bytes	lane:opencode_export_bridge	shares environment and repository state with OpenCode export bridge integration tests
 opencode_registered_failure_releases_dirty_job_claim_and_marker	lane:opencode_export_bridge	shares environment and repository state with OpenCode export bridge integration tests
+outside_scope_runs_pre_commit	lane:cwd	classifier-derived cwd lane for MC-23 MCP repo hook policy test
+pack_refs_all_prune_packs_db_and_loose_refs_with_peeled_tags	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+pack_refs_all_prune_then_checkout_detach_from_df_unborn_head_tc0322	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+pack_refs_no_prune_and_include_exclude_filters	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+pack_refs_prune_preserves_modified_and_locked_loose_refs	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 paged_upload_finalize_and_download_round_trip	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 passphrase_and_plaintext_buffers_are_zeroized	global	shares the process-global scanning allocator needle with the leak-calibration test
 pi_attribution_default_layout_keeps_only_repo_sessions	lane:env	PI-15 AC2: sets LIBRA_TEST_HOME in-process (ScopedEnvVar) so the Pi provider root is an isolated temporary home
@@ -217,7 +278,16 @@ pull_rejects_sha256_git_source	lane:cwd	B3-12 local Git sha256 pull reject; seri
 r2_connection_basic	lane:cloud_live	shares a live cloud account/bucket with the other cloud tests
 racily_clean_entry_is_content_compared_not_trusted	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 reasoning_artifact_mirrors_and_erases_with_checkpoint	lane:cloud_live	RG-05 real D1/R2 artifact lifecycle fixture shares the cloud account/bucket; mandatory when selected, owned UUID cleanup
+reconcile_unmerged_dir_bounded_budget_retains_marker_and_records_io_blocked	lane:cwd	classifier-derived cwd lane for MP2-13 bounded status unmerged-dir reconciliation test
+reflog_limit_no_trailing_blank_line	lane:cwd	classifier-derived cwd lane for serial test
+refuse_scope_does_not_spawn_hook	lane:cwd	classifier-derived cwd lane for MC-23 MCP repo hook policy test
+refuse_scope_rejects_custom_pre_commit	lane:cwd	classifier-derived cwd lane for MC-23 MCP repo hook policy test
+refuse_scope_skips_advisory_post_commit	lane:cwd	classifier-derived cwd lane for MC-23 MCP repo hook policy test
+reinit_ignored_initial_branch_warning	lane:cwd	classifier-derived cwd lane for serial test
 remote_update_prune_removes_stale_tracking_branches	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+remove_dry_run_short_flag	lane:cwd	classifier-derived cwd lane for serial test
+remove_dry_run_sigpipe_keeps_index	lane:cwd	classifier-derived cwd lane for serial test
+remove_pathspec_from_file_stdin_and_validation	lane:cwd	classifier-derived cwd lane for serial test
 repository_only_upgrade_preserves_config_receipt_and_values	lane:env	uses isolated global/system paths to prove repository upgrades preserve ambient configuration
 resolve_env_for_target_process_env_overrides_global_vault	lane:env+cwd	changes LIBRA_CONFIG_GLOBAL_DB; shares cwd with in-process init fixtures that read global defaults
 resolve_env_for_target_process_env_overrides_local_vault	lane:env+cwd	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper); changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
@@ -229,6 +299,14 @@ restore_fence_hides_the_host_path_behind_a_symlink_directory	lane:cwd+env+hash_k
 review_run_refuses_unlaunchable_reviewers_without_residue	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 role_schema_up_fault_rolls_back_ledger	lane:env	injects schema failures only in databases owned by the shared config fixture
 role_scoped_schema_writer_keeps_ledgers_disjoint	lane:env	uses the shared config database fixture for the absent/old/current/future role matrix
+same_oid_branch_switch_is_fenced	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
+same_oid_switch_keeps_original_branch	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
+same_oid_switch_keeps_other_branch	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
+same_oid_switch_no_fenced_reflog	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
+same_operation_id_harness_first	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+same_operation_id_mcp_first	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+scan_budget_bounds_retained_paths	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
+scan_budget_marks_incomplete	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
 scan_lock_stolen_warning	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 scan_stale_lock_broken_pipe_stays_silent	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 scanning_allocator_detects_a_deliberate_leak	global	shares the process-global scanning allocator needle with the passphrase test
@@ -240,7 +318,9 @@ service_marks_survive_an_externally_held_registry_lock	lane:service	holds a long
 service_reports_identity_read_failure_as_server_error	lane:service	holds a long-lived service child under the process-local CLI spawn limiter while issuing follow-up CLI calls
 service_restarts_over_its_own_legacy_record_in_a_linked_repository	lane:service	holds a long-lived service child under the process-local CLI spawn limiter while issuing follow-up CLI calls
 service_startup_refuses_a_foreign_stale_control_file	lane:service	holds a long-lived service child under the process-local CLI spawn limiter while issuing follow-up CLI calls
+signoff_identity_failures	lane:cwd+env	classifier-derived cwd/env lane for serial test
 spawn_clears_parent_env_and_injects_allowlist	lane:env	mutates process-wide HOME and probe variables via set_var/remove_var (composable env lane)
+stash_show_merge_autostash	lane:cwd	classifier-derived cwd lane for serial test
 status_corrupt_head_reference_returns_repo_corrupt	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 status_storage_scope_unpinned_fallback_reads_cwd	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 status_sync_wrappers_honor_core_ignorecase_override	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -252,6 +332,7 @@ storage_config_unresolved_fetch_stays_local_fetch	lane:cwd+env	points fetch at a
 storage_config_unresolved_fetch_stays_local_pull	lane:cwd+env	points pull at a missing global config database from a temporary repository
 subagent_scope_row_persists_linkage_and_is_idempotent	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 successful_ingest_clears_its_inflight_marker	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
+symbolic_ref_migration_upgrade_contract	lane:env	PM-01 uses ConfigDbFixture, which sets and restores five process environment variables
 system_config_create_uses_system_role	lane:env+cwd	fixture temporarily points system config at a future-schema database while in-process init may read it
 takeover_reports_its_own_fence_even_if_another_lands_immediately_after	lane:workspace_failpoints	installs process-wide failpoints
 test_add_all_flag	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -326,6 +407,7 @@ test_blame_json_three_commit_chain_attributes_each_line	lane:cwd+env+hash_kind	f
 test_blame_line_range_and_boundary_matrix	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_blame_move_copy_detection_matrix	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_blame_regex_line_range	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
+test_bool_or_str_and_bool_or_int_matrix	lane:cwd+env	classifier-derived cwd/env lane for serial test
 test_branch	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_branch_all_shows_unborn_head_even_with_remote_refs	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_branch_contains_commit_filter	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -339,6 +421,72 @@ test_branch_rename	lane:cwd	changes the process working directory (ChangeDirGuar
 test_branch_set_upstream_to_with_branch_arg_and_local_upstream_matrix	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_branch_show_current_surfaces_corrupt_head_storage	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_cache_evict_dry_run_writes_no_objects	lane:cwd	retains the classifier-required cwd lane for upstream issue 483 preview and operation-recording checks in isolated repositories
+test_cf_04_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_100_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_101_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_102_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_103_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_104_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_105_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_106_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_107_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_26_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_27_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_28_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_29_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_30_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_31_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_32_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_33_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_36_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_37_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_42_predicates	lane:env	classifier-derived env lane for serial test
+test_cf_46_predicates	lane:env	classifier-derived env lane for serial test
+test_cf_47_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_48_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_49_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_50_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_51_predicates	lane:env	classifier-derived env lane for serial test
+test_cf_52_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_53_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_54_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_55_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_56_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_57_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_58_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_59_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_60_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_61_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_70_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_71_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_72_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_73_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_74_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_75_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_76_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_77_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_78_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_79_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_80_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_81_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_82_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_83_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_84_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_85_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_86_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_87_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_88_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_89_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_90_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_91_predicates	lane:cwd	classifier-derived cwd lane for serial test
+test_cf_92_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_93_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_94_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_95_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_96_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_97_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_98_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_cf_99_predicates	lane:cwd	classifier-derived cwd lane for serial test
 test_changes_to_be_staged	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_checkout_current_branch_with_dirty_worktree_succeeds	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_checkout_existing_branch_with_unstaged_dirty_worktree_returns_error	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -421,9 +569,12 @@ test_commit_with_all_flag_stages_tracked_changes	lane:cwd	changes the process wo
 test_commit_with_custom_author	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_commit_without_identity_fails_by_default	lane:cwd+env	mutates process-wide environment and changes the process working directory (mixed resources keep both lanes)
 test_config_add_rejects_implicit_encryption_mixed_with_existing_plaintext	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_config_already_compatible_surface	lane:cwd	classifier-derived cwd lane for serial test
 test_config_cascade_system_is_lowest_precedence	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_config_cross_platform_paths	lane:env+cwd+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 test_config_dotless_key_is_cli_failure	lane:cwd	declares the cwd lane for an isolated config CLI fixture (#[serial(cwd)])
+test_config_edit_roundtrip_matrix	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_config_edit_tempfile_mode	lane:cwd+env	classifier-derived cwd/env lane for serial test
 test_config_file_read_only	lane:cwd	declares the cwd lane for an isolated config CLI fixture (#[serial(cwd)])
 test_config_generate_global_gpg_key_is_rejected_without_local_side_effects	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_config_generate_global_ssh_key_is_rejected_without_local_side_effects	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -442,11 +593,13 @@ test_config_get_reveal_decrypt_failure_returns_error	lane:env+cwd	mutates or dep
 test_config_get_with_default	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_config_import_global_from_git	lane:env+cwd	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper); changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
 test_config_import_local_from_git_repository	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_config_key_without_section_spellings	lane:cwd	classifier-derived cwd lane for serial test
 test_config_list	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_config_list_defaults_to_all_scopes_and_local_restricts	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_config_list_gpg_keys_outputs_configured_key_namespaces	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_config_list_name_only	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_config_list_ssh_keys_outputs_configured_public_keys	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_config_missing_key_unset_and_reserved_regexp_scope	lane:cwd	classifier-derived cwd lane for serial test
 test_config_null_terminated_output	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_config_path_json_reports_source_and_legacy_fields	lane:cwd+env+hash_kind	spawns the CLI with HOME/XDG_CONFIG_HOME overrides and reads/writes config paths under a temp cwd (env+cwd+hash_kind lanes)
 test_config_remove_and_rename_section	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -472,8 +625,12 @@ test_config_system_set_rejected_when_existing_row_is_encrypted	lane:env+cwd	muta
 test_config_type_bool_or_variants	lane:cwd	declares the cwd lane for an isolated config CLI fixture (#[serial(cwd)])
 test_config_typed_get	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_config_typed_set	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_config_upgrade_channel_config_crud	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for serial test
+test_config_upgrade_channel_config_list_regexp	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for serial test
 test_config_upgrade_mode_isolated_by_global_db_override	lane:env+cwd	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper); changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
 test_config_upgrade_mode_list_uses_file_and_suppresses_sqlite	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
+test_config_validation_exit_codes_matrix	lane:cwd	classifier-derived cwd lane for serial test
+test_config_validation_json_envelope	lane:cwd	classifier-derived cwd lane for serial test
 test_config_value_pattern_and_replace_all	lane:cwd	declares the cwd lane for an isolated config CLI fixture (#[serial(cwd)])
 test_configkv_rename_refuses_existing_target_vault_ssh_namespace_without_partial_mutation	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_create_branch_from_remote	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -500,7 +657,9 @@ test_execute_log	lane:cwd	changes the process working directory (ChangeDirGuard/
 test_explicit_scope_missing_or_unreadable_store	lane:cwd+env	changes the process working directory and mutates process-wide environment variables
 test_fetch_all_with_depth_runs_across_remotes	lane:env+cwd	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper); changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
 test_fetch_atomic_all_or_nothing_on_non_fast_forward	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
+test_fetch_atomic_success_and_metadata	lane:cwd	classifier-derived cwd lane for serial test
 test_fetch_default_auto_follows_reachable_tags	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
+test_fetch_depth_and_unshallow_local_libra	lane:cwd	classifier-derived cwd lane for serial test
 test_fetch_dot_reads_local_refs	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_fetch_dry_run_previews_without_writing	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_fetch_full_then_shallow_is_idempotent	lane:env+cwd	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper); changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
@@ -510,6 +669,7 @@ test_fetch_local_repository	lane:cwd	changes the process working directory (Chan
 test_fetch_machine_output_is_single_line_json	lane:env+cwd	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper); changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
 test_fetch_missing_remote_ref_diagnostic	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_fetch_negotiation_tip_accepts_commit_and_rejects_missing	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
+test_fetch_negotiation_tip_have_glob_abbrev_and_missing_ref	lane:cwd	classifier-derived cwd lane for serial test
 test_fetch_no_tags_skips_even_reachable_tags	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_fetch_porcelain_prints_per_ref_lines	lane:env+cwd	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper); changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
 test_fetch_porcelain_rejects_combination_with_json	lane:env+cwd	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper); changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
@@ -519,6 +679,7 @@ test_fetch_prune_tags_matrix	lane:cwd	changes the process working directory (Cha
 test_fetch_refmap_requires_refspec	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_fetch_refmap_with_cli_refspec	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_fetch_repository_path_and_url_matrix	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
+test_fetch_set_upstream_invalid_url_and_url_remote	lane:cwd	classifier-derived cwd lane for serial test
 test_fetch_set_upstream_no_branch_and_colon_forms	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_fetch_set_upstream_writes_branch_config	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_fetch_shallow_then_shallow_is_idempotent	lane:env+cwd	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper); changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
@@ -535,12 +696,15 @@ test_fetch_tags_does_not_clobber_existing_local_tag	lane:cwd+env+hash_kind	fail-
 test_fetch_tags_dry_run_previews_without_writing	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 test_fetch_tags_force_clobbers_conflicting_local_tag	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 test_fetch_tags_from_libra_native_remote_serves_annotated	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_fetch_unshallow_combined_with_depth	lane:cwd	classifier-derived cwd lane for serial test
 test_fetch_unshallow_from_local_git_source	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_fetch_unshallow_non_shallow_errors	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_fetch_update_head_ok_allows_fetch_into_checked_out_branch	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_fetch_verbose_announces_remote_on_stderr	lane:env+cwd	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper); changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
 test_fetch_with_depth_one_against_local_remote	lane:env+cwd	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper); changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
 test_fetch_writes_and_appends_fetch_head	lane:env+cwd	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper); changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
+test_file_include_not_followed	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_file_read_matrix	lane:cwd	classifier-derived cwd lane for serial test
 test_file_write_bytes_match_git_matrix	lane:cwd+env	changes the process working directory and mutates process-wide environment variables
 test_file_write_roundtrip_through_reader	lane:cwd+env	changes the process working directory and mutates process-wide environment variables
 test_filter_branches_propagates_error_for_corrupt_commit	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -584,6 +748,7 @@ test_fuse_worktree_list_json_includes_fuse_entry	lane:cwd	changes the process wo
 test_fuse_worktree_metadata_management	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_fuse_worktree_parallel_add_remove	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_get_reachable_commits	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_get_regexp_reserved_rule_scoped	lane:cwd	classifier-derived cwd lane for serial test
 test_global_config_migrates_legacy_on_first_use	lane:cwd+env+hash_kind	spawns the CLI with HOME/XDG_CONFIG_HOME overrides to migrate a legacy global config DB under a temp cwd (env+cwd+hash_kind lanes)
 test_global_config_migration_failure_keeps_legacy_and_warns	lane:cwd+env+hash_kind	spawns the CLI with HOME/XDG_CONFIG_HOME overrides against an unwritable config directory under a temp cwd (env+cwd+hash_kind lanes)
 test_global_config_migration_is_idempotent	lane:cwd+env+hash_kind	spawns the CLI with HOME/XDG_CONFIG_HOME overrides and re-reads the migrated global config DB under a temp cwd (env+cwd+hash_kind lanes)
@@ -720,8 +885,11 @@ test_open_no_remote	lane:cwd	changes the process working directory (ChangeDirGua
 test_open_remote_origin	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_parts_of_switch_module_function	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_prefetch_releases_pack_keep_pins	lane:env	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper)
+test_pull_allow_unrelated_with_rebase_and_ff_only	lane:cwd	classifier-derived cwd lane for serial test
 test_pull_conflict_error_includes_merge_phase_and_hints	lane:env	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper)
+test_pull_deleted_upstream_branch_diagnostic	lane:cwd	classifier-derived cwd lane for serial test
 test_pull_diverged_remote_creates_three_way_merge	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_pull_existing_branch_still_merges	lane:cwd	classifier-derived cwd lane for serial test
 test_pull_fast_forward_materializes_executable_bit	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_pull_fast_forward_skips_untracked_artifacts_during_restore	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_pull_fast_forward_updates_head_from_tracking_remote	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -737,6 +905,7 @@ test_pull_rebase_already_up_to_date_reports_noop	lane:env	mutates or depends on 
 test_pull_rebase_autostash_in_linked_worktree_pops_only_its_own_entry	lane:env	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper)
 test_pull_rebase_replays_local_commit_onto_diverged_upstream	lane:env	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper)
 test_pull_rebase_runs_pre_rebase_before_moving_local_history	lane:env	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper)
+test_pull_rebase_unrelated_histories_conflict_abort_and_continue	lane:cwd	classifier-derived cwd lane for serial test
 test_pull_repository_dot_merges	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_pull_repository_path_merges	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_pull_squash_stages_merge_without_committing	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -755,7 +924,13 @@ test_push_force_if_includes_matrix_real_git	lane:env	mutates or depends on the p
 test_push_force_with_local_changes	lane:env	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper)
 test_push_invalid_remote	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_push_json_with_set_upstream_keeps_structured_output_clean	lane:env	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper)
+test_push_local_atomic_follow_tags_and_mirror	lane:cwd	classifier-derived cwd lane for serial test
+test_push_local_delete_flag_and_missing_ref	lane:cwd	classifier-derived cwd lane for serial test
+test_push_local_git_reject_and_reread	lane:cwd	classifier-derived cwd lane for serial test
 test_push_local_git_target_updates_pack_and_ref	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
+test_push_local_libra_force_with_lease	lane:cwd	classifier-derived cwd lane for serial test
+test_push_local_libra_hash_mismatch_leaves_refs_unchanged	lane:cwd	classifier-derived cwd lane for serial test
+test_push_local_libra_non_ff_force_upstream_and_other_branch	lane:cwd	classifier-derived cwd lane for serial test
 test_push_local_libra_nonbare_checked_out_branch_rejected	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_push_local_libra_target_updates_ref	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
 test_push_local_tags_and_delete	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
@@ -850,6 +1025,7 @@ test_remove_single_file	lane:cwd	changes the process working directory (ChangeDi
 test_remove_untracked_file	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_rename_current_branch	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_rename_to_existing_branch	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_replace_encrypted_and_reserved	lane:env	classifier-derived env lane for serial test
 test_reset_corrupt_head_reference_returns_repo_corrupt	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_reset_corrupt_target_branch_returns_repo_corrupt	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_reset_hard	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -906,6 +1082,8 @@ test_show_header_blank_line	lane:cwd	changes the process working directory (Chan
 test_show_json_blob_output_includes_content	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_show_json_commit_refs_are_best_effort_on_corrupt_branch_metadata	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_show_non_quiet_uses_forced_pager	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_show_origin_json_and_upgrade_mode	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_show_origin_matrix	lane:cwd+env	classifier-derived cwd/env lane for serial test
 test_show_patch_fails_when_commit_blob_is_missing	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_show_quiet_stat_succeeds_with_missing_blob_like_human_path	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_show_quiet_still_validates_patch_generation	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -929,6 +1107,7 @@ test_show_ref_surfaces_corrupt_tag_storage	lane:cwd+env+hash_kind	fail-closed bo
 test_show_ref_verify_exact_ref_outputs_matching_ref	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 test_show_ref_verify_head_accepts_head_refname	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 test_show_ref_verify_short_name_is_not_exact_ref	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
+test_show_scope_matrix	lane:cwd+env	classifier-derived cwd/env lane for serial test
 test_show_stat_matches_git	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_show_tree_objects_matrix	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_show_tree_output_uses_git_modes_and_types	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -997,8 +1176,12 @@ test_switch_json_track_output_stays_clean	lane:cwd	changes the process working d
 test_switch_no_guess_rejects_remote_only_branch	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_switch_track_human_output_keeps_tracking_message	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_switch_track_sets_upstream	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_t1300_edit	lane:cwd+env	classifier-derived cwd/env lane for serial test
 test_t1300_expiry_date	lane:cwd+env	changes the process working directory and mutates process-wide environment variables
+test_t1300_file_origin	lane:cwd+env	classifier-derived cwd/env lane for serial test
 test_t1300_get_regexp_name_only	lane:cwd+env	changes the process working directory and mutates process-wide environment variables
+test_t1300_show_origin	lane:cwd+env	classifier-derived cwd/env lane for serial test
+test_t1300_show_scope	lane:cwd+env	classifier-derived cwd/env lane for serial test
 test_t1300_type_color	lane:cwd+env	changes the process working directory and mutates process-wide environment variables
 test_t3301_notes_display_ports	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_t5505_add_another_remote	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir) and spawns CLI subprocesses
@@ -1060,8 +1243,14 @@ test_worktree_remove_with_delete_dir_dirty_path_is_rejected	lane:cwd	changes the
 test_worktree_repair_deduplicates_entries	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_worktree_repair_json_reports_changed_state	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_worktree_repair_persists_main_flag_fix_without_duplicates	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+tg15_concurrent_force_updates_preserve_reflog_chain_redb	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for TG-15 concurrent Redb tag reflog test
+tg15_concurrent_force_updates_preserve_reflog_chain_sqlite	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for TG-15 concurrent SQLite tag reflog test
 tools_call_span_has_tool_name	lane:env	sets LIBRA_TEST so the MCP request span can name the debug echo tool
 trusted_dirs_env_allowlist_extra	lane:env	mutates process-wide environment variables via set_var/remove_var (composable env lane)
+unborn_first_commit_race_is_fenced	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
+unborn_pull_reflog_initial_pull	lane:cwd	classifier-derived cwd lane for serial test
+unborn_race_keeps_other_ref	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
+unborn_race_single_reflog_entry	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
 undo_restores_current_symbolic_branch_tip_and_preserves_other_refs	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 unmerged_path_never_pairs_as_a_staged_rename_source	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 unmerged_stage_presence_to_xy_mapping	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -1205,181 +1394,8 @@ worktree_doctor_mutations_require_confirmation_and_emit_audit	lane:cwd+env+hash_
 worktree_doctor_prefers_catalog_session_id_over_provider_id_collision	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 worktree_doctor_refuses_capture_adoption_to_an_expired_lease	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 worktree_doctor_reports_scope_diagnostics	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
+worktree_remove_interrupt_after_dir_recovers_via_prune	lane:cwd	classifier-derived cwd lane for serial test
 worktree_remove_keep_dir_preserves_or_tombstones_scope	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+worktree_remove_locked_requires_double_force	lane:cwd	classifier-derived cwd lane for serial test
 worktree_remove_purges_layer_scope_rows	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 writer_emits_all_six_e4_libra_entries	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
-symbolic_ref_migration_upgrade_contract	lane:env	PM-01 uses ConfigDbFixture, which sets and restores five process environment variables
-am_unborn_abort_refuses_user_commit_after_first_pause	lane:cwd	classifier-derived cwd lane for serial test
-am_unborn_first_patch_abort_restores_unborn	lane:cwd	classifier-derived cwd lane for serial test
-am_unborn_abort_refuses_when_branch_moved_before_delete	lane:cwd	classifier-derived cwd lane for serial test
-am_unborn_abort_txn_rollback_then_retry	lane:cwd	classifier-derived cwd lane for serial test
-am_unborn_second_patch_abort_restores_unborn	lane:cwd	classifier-derived cwd lane for serial test
-am_unborn_series_matches_git_history	lane:cwd	classifier-derived cwd lane for serial test
-am_unborn_single_patch_creates_root_commit	lane:cwd	classifier-derived cwd lane for serial test
-apply_binary_flag_and_creation_roundtrip	lane:cwd	classifier-derived cwd lane for serial test
-apply_full_index_binary_without_payload	lane:cwd	classifier-derived cwd lane for serial test
-apply_numstat_t4012	lane:cwd	classifier-derived cwd lane for serial test
-apply_stat_summary_binary_stdin	lane:cwd	classifier-derived cwd lane for serial test
-ch06b_beta_to_stable_surfaces_migration_guidance_and_json_channel_fields	lane:env	classifier-derived env lane for serial test
-ch06b_cross_channel_downgrade_blocked_by_default_preserves_settings	lane:env	classifier-derived env lane for serial test
-ch06b_cross_channel_downgrade_with_flag_warns_installs_and_enforces_floors	lane:env	classifier-derived env lane for serial test
-ch06b_cross_channel_forged_manifest_fails_closed	lane:env	classifier-derived env lane for serial test
-ch06b_rollback_on_probe_or_verify_failure_preserves_settings_channel	lane:env	classifier-derived env lane for serial test
-ch06b_stable_to_beta_same_version_switch_persists_channel_after_probe	lane:env	classifier-derived env lane for serial test
-clean_does_not_descend_untracked_dirs_without_d	lane:cwd	classifier-derived cwd lane for serial test
-clean_double_force_nested_repo	lane:cwd	classifier-derived cwd lane for serial test
-clean_exclude_dir_prefix	lane:cwd	classifier-derived cwd lane for serial test
-clean_relative_pathspec_prefix	lane:cwd	classifier-derived cwd lane for serial test
-clean_require_force_config	lane:cwd	classifier-derived cwd lane for serial test
-clean_respects_core_excludesfile	lane:cwd+env	classifier-derived cwd/env lane for serial test
-commit_fixup_message_and_prefix_errors	lane:cwd	classifier-derived cwd lane for serial test
-mv_rename_directory_to_new_path	lane:cwd	classifier-derived cwd lane for serial test
-reflog_limit_no_trailing_blank_line	lane:cwd	classifier-derived cwd lane for serial test
-reinit_ignored_initial_branch_warning	lane:cwd	classifier-derived cwd lane for serial test
-remove_dry_run_short_flag	lane:cwd	classifier-derived cwd lane for serial test
-remove_dry_run_sigpipe_keeps_index	lane:cwd	classifier-derived cwd lane for serial test
-remove_pathspec_from_file_stdin_and_validation	lane:cwd	classifier-derived cwd lane for serial test
-signoff_identity_failures	lane:cwd+env	classifier-derived cwd/env lane for serial test
-stash_show_merge_autostash	lane:cwd	classifier-derived cwd lane for serial test
-test_bool_or_str_and_bool_or_int_matrix	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_04_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_100_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_101_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_102_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_103_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_104_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_105_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_106_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_107_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_26_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_27_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_28_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_29_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_30_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_31_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_32_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_33_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_36_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_37_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_42_predicates	lane:env	classifier-derived env lane for serial test
-test_cf_46_predicates	lane:env	classifier-derived env lane for serial test
-test_cf_47_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_48_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_49_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_50_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_51_predicates	lane:env	classifier-derived env lane for serial test
-test_cf_52_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_53_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_54_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_55_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_56_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_57_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_58_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_59_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_60_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_61_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_70_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_71_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_72_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_73_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_74_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_75_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_76_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_77_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_78_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_79_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_80_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_81_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_82_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_83_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_84_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_85_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_86_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_87_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_88_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_89_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_90_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_91_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_cf_92_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_93_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_94_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_95_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_96_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_97_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_98_predicates	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_cf_99_predicates	lane:cwd	classifier-derived cwd lane for serial test
-test_config_already_compatible_surface	lane:cwd	classifier-derived cwd lane for serial test
-test_config_edit_roundtrip_matrix	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_config_edit_tempfile_mode	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_config_key_without_section_spellings	lane:cwd	classifier-derived cwd lane for serial test
-test_config_missing_key_unset_and_reserved_regexp_scope	lane:cwd	classifier-derived cwd lane for serial test
-test_config_upgrade_channel_config_crud	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for serial test
-test_config_upgrade_channel_config_list_regexp	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for serial test
-test_config_validation_exit_codes_matrix	lane:cwd	classifier-derived cwd lane for serial test
-test_config_validation_json_envelope	lane:cwd	classifier-derived cwd lane for serial test
-test_fetch_atomic_success_and_metadata	lane:cwd	classifier-derived cwd lane for serial test
-test_fetch_depth_and_unshallow_local_libra	lane:cwd	classifier-derived cwd lane for serial test
-test_fetch_negotiation_tip_have_glob_abbrev_and_missing_ref	lane:cwd	classifier-derived cwd lane for serial test
-test_fetch_set_upstream_invalid_url_and_url_remote	lane:cwd	classifier-derived cwd lane for serial test
-test_fetch_unshallow_combined_with_depth	lane:cwd	classifier-derived cwd lane for serial test
-test_file_include_not_followed	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_file_read_matrix	lane:cwd	classifier-derived cwd lane for serial test
-test_get_regexp_reserved_rule_scoped	lane:cwd	classifier-derived cwd lane for serial test
-test_pull_allow_unrelated_with_rebase_and_ff_only	lane:cwd	classifier-derived cwd lane for serial test
-test_pull_deleted_upstream_branch_diagnostic	lane:cwd	classifier-derived cwd lane for serial test
-test_pull_existing_branch_still_merges	lane:cwd	classifier-derived cwd lane for serial test
-test_pull_rebase_unrelated_histories_conflict_abort_and_continue	lane:cwd	classifier-derived cwd lane for serial test
-test_push_local_atomic_follow_tags_and_mirror	lane:cwd	classifier-derived cwd lane for serial test
-test_push_local_delete_flag_and_missing_ref	lane:cwd	classifier-derived cwd lane for serial test
-test_push_local_git_reject_and_reread	lane:cwd	classifier-derived cwd lane for serial test
-test_push_local_libra_force_with_lease	lane:cwd	classifier-derived cwd lane for serial test
-test_push_local_libra_hash_mismatch_leaves_refs_unchanged	lane:cwd	classifier-derived cwd lane for serial test
-test_push_local_libra_non_ff_force_upstream_and_other_branch	lane:cwd	classifier-derived cwd lane for serial test
-test_replace_encrypted_and_reserved	lane:env	classifier-derived env lane for serial test
-test_show_origin_json_and_upgrade_mode	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_show_origin_matrix	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_show_scope_matrix	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_t1300_edit	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_t1300_file_origin	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_t1300_show_origin	lane:cwd+env	classifier-derived cwd/env lane for serial test
-test_t1300_show_scope	lane:cwd+env	classifier-derived cwd/env lane for serial test
-unborn_pull_reflog_initial_pull	lane:cwd	classifier-derived cwd lane for serial test
-worktree_remove_interrupt_after_dir_recovers_via_prune	lane:cwd	classifier-derived cwd lane for serial test
-worktree_remove_locked_requires_double_force	lane:cwd	classifier-derived cwd lane for serial test
-fuse_repair_audit_accepts_completed_external_snapshot_with_metadata	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for serial test
-fuse_repair_audit_rejects_null_snapshot_metadata	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for serial test
-bounded_caps_real_io_blocked	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
-bounded_caps_real_renames	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
-bounded_incomplete_scan_never_reports_is_clean	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
-bounded_scan_caps_clean_and_ignored_directory_traversal	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
-bounded_scan_caps_clean_tracked_tree	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
-no_omission_matches_cli_shape	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
-scan_budget_bounds_retained_paths	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
-scan_budget_marks_incomplete	lane:cwd	classifier-derived cwd lane for MC-33 bounded MCP status test
-tg15_concurrent_force_updates_preserve_reflog_chain_redb	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for TG-15 concurrent Redb tag reflog test
-tg15_concurrent_force_updates_preserve_reflog_chain_sqlite	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for TG-15 concurrent SQLite tag reflog test
-am_three_way_full_oid_propagates_dangling_pack_idx_as_error_not_conflict	lane:cwd	classifier-derived cwd lane for am_test direct execute_safe dangling pack idx test
-harness_checkpoint_list_excludes_mcp	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
-harness_status_unaffected_by_mcp_rows	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
-harness_checkpoint_show_cannot_see_mcp	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
-harness_checkpoint_diff_cannot_see_mcp	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
-same_operation_id_harness_first	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
-same_operation_id_mcp_first	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
-harness_digest_unaffected_harness_first	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
-harness_digest_unaffected_mcp_first	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
-fenced_commit_loses_race_with_error	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
-fenced_commit_race_keeps_other_ref	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
-fenced_commit_race_single_reflog_entry	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
-same_oid_branch_switch_is_fenced	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
-same_oid_switch_keeps_original_branch	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
-same_oid_switch_keeps_other_branch	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
-same_oid_switch_no_fenced_reflog	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
-unborn_first_commit_race_is_fenced	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
-unborn_race_keeps_other_ref	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
-unborn_race_single_reflog_entry	lane:cwd+env	classifier-derived cwd/env lane for MC-18/24/28/43 fenced commit publication race test
-outside_scope_runs_pre_commit	lane:cwd	classifier-derived cwd lane for MC-23 MCP repo hook policy test
-refuse_scope_does_not_spawn_hook	lane:cwd	classifier-derived cwd lane for MC-23 MCP repo hook policy test
-refuse_scope_rejects_custom_pre_commit	lane:cwd	classifier-derived cwd lane for MC-23 MCP repo hook policy test
-refuse_scope_skips_advisory_post_commit	lane:cwd	classifier-derived cwd lane for MC-23 MCP repo hook policy test
-commit_partial_head_update_failure_rolls_back_live_index	lane:cwd+env	classifier-derived cwd/env lane for CS-15a partial commit fenced HEAD-update rollback test
-reconcile_unmerged_dir_bounded_budget_retains_marker_and_records_io_blocked	lane:cwd	classifier-derived cwd lane for MP2-13 bounded status unmerged-dir reconciliation test

@@ -332,6 +332,130 @@ pub fn resolve_dot_libra_pointer(worktree: &Path) -> Option<PathBuf> {
     Some(target)
 }
 
+fn canonicalize_or_normalize_gitdir(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path))
+}
+
+/// Resolve any repository reference path to its canonical storage (gitdir)
+/// directory (`CFP-07` / #740).
+///
+/// Accepts:
+/// - A `gitdir:` pointer file itself (e.g. `M/.libra` or `M/.git`),
+/// - A working tree containing `.libra` or `.git` (directory or `gitdir:` pointer),
+/// - A bare Libra or Git repository directory.
+///
+/// Returns the resolved storage directory if it contains a valid Libra or Git
+/// repository store, or `None` otherwise.
+pub fn resolve_repo_gitdir(path: &Path) -> Option<PathBuf> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.is_file() {
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        let target = read_gitdir_file(path, base)?;
+        if is_valid_storage_dir(&target) || is_valid_git_storage_dir(&target) {
+            return Some(canonicalize_or_normalize_gitdir(&target));
+        }
+        return None;
+    }
+    if !meta.is_dir() {
+        return None;
+    }
+
+    // 1. Worktree `.libra` (directory or `gitdir:` pointer file).
+    let dot_libra = path.join(ROOT_DIR);
+    if let Ok(libra_meta) = fs::metadata(&dot_libra) {
+        if libra_meta.is_dir() && is_valid_storage_dir(&dot_libra) {
+            return Some(canonicalize_or_normalize_gitdir(&dot_libra));
+        }
+        if libra_meta.is_file()
+            && let Some(target) = read_gitdir_file(&dot_libra, path)
+            && (is_valid_storage_dir(&target) || is_valid_git_storage_dir(&target))
+        {
+            return Some(canonicalize_or_normalize_gitdir(&target));
+        }
+    }
+
+    // 2. Worktree `.git` (directory or `gitdir:` pointer file).
+    let dot_git = path.join(GIT_DIR);
+    if let Ok(git_meta) = fs::metadata(&dot_git) {
+        if git_meta.is_dir() && is_valid_git_storage_dir(&dot_git) {
+            return Some(canonicalize_or_normalize_gitdir(&dot_git));
+        }
+        if git_meta.is_file()
+            && let Some(target) = read_gitdir_file(&dot_git, path)
+            && (is_valid_storage_dir(&target) || is_valid_git_storage_dir(&target))
+        {
+            return Some(canonicalize_or_normalize_gitdir(&target));
+        }
+    }
+
+    // 3. Bare Libra or Git repository directory.
+    if is_valid_storage_dir(path) || is_valid_git_storage_dir(path) {
+        return Some(canonicalize_or_normalize_gitdir(path));
+    }
+    None
+}
+
+fn read_repo_config_value_for_storage_sync(storage_dir: &Path, key: &str) -> Option<String> {
+    let storage_dir = storage_dir.to_path_buf();
+    let key = key.to_string();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        runtime.block_on(async move {
+            let backend = crate::storage::runtime::detect_repo_backend(&storage_dir).ok()?;
+            match backend {
+                crate::storage::StorageBackendKind::Sqlite => {
+                    let db_path = storage_dir.join(DATABASE);
+                    let conn =
+                        crate::internal::db::open_database_readonly_without_migrations(&db_path)
+                            .await
+                            .ok()?;
+                    let value = crate::internal::config::ConfigKv::get_with_conn(&conn, &key)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|entry| entry.value);
+                    let _ = conn.close().await;
+                    value
+                }
+                crate::storage::StorageBackendKind::Redb => {
+                    let store =
+                        crate::storage::runtime::open_repo_config_store_read_only(&storage_dir)
+                            .await
+                            .ok()?;
+                    crate::internal::config::ConfigKv::get_with_store(store.as_ref(), &key)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|entry| entry.value)
+                }
+            }
+        })
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+/// Resolve `core.worktree` configured on a repository storage directory.
+/// Relative values resolve against `git_dir`, matching Git's `core.worktree` contract.
+pub fn resolve_configured_worktree(git_dir: &Path) -> Option<PathBuf> {
+    let raw = read_repo_config_value_for_storage_sync(git_dir, "core.worktree")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        git_dir.join(candidate)
+    };
+    Some(normalize_lexical_path(&resolved))
+}
+
 fn resolve_dot_git_dir(worktree: &Path) -> Option<PathBuf> {
     let dot_git = worktree.join(".git");
     let metadata = fs::metadata(&dot_git).ok()?;
@@ -866,9 +990,16 @@ fn try_get_paths_full_with_storage_lookup(
     explicit_storage_lookup: bool,
 ) -> Result<(PathBuf, PathBuf, PathBuf), io::Error> {
     if let Some(git_dir) = GLOBAL_GIT_DIR_OVERRIDE.get() {
+        if !is_valid_storage_dir(git_dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "not a libra repository",
+            ));
+        }
         let work_tree = GLOBAL_WORK_TREE_OVERRIDE
             .get()
             .cloned()
+            .or_else(|| resolve_configured_worktree(git_dir))
             .or_else(|| git_dir.parent().map(std::path::Path::to_path_buf))
             .ok_or_else(|| io::Error::other("git-dir has no parent for a work tree"))?;
         return Ok((git_dir.clone(), work_tree, git_dir.clone()));
@@ -913,7 +1044,8 @@ fn try_get_paths_full_with_storage_lookup(
                 // legitimate command cwd values. A normal `.libra` metadata
                 // child still cannot climb to the enclosing main worktree.
                 resolve_managed_workspace_common(&path, &path, &path)?;
-                return Ok((path.clone(), path.clone(), path.clone()));
+                let workdir = resolve_configured_worktree(&path).unwrap_or_else(|| path.clone());
+                return Ok((path.clone(), workdir, path.clone()));
             }
             // The exact metadata root is a legitimate storage cwd (including
             // a bare repository named `.libra` and a linked gitdir). Never
@@ -992,7 +1124,8 @@ fn try_get_paths_full_with_storage_lookup(
             && !is_global_libra_home(&path)
         {
             resolve_managed_workspace_common(&path, &path, &path)?;
-            return Ok((path.clone(), path.clone(), path.clone()));
+            let workdir = resolve_configured_worktree(&path).unwrap_or_else(|| path.clone());
+            return Ok((path.clone(), workdir, path.clone()));
         }
 
         if !path.pop() || ceiling.is_reached(&path) {
@@ -9766,6 +9899,76 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cfp07_resolve_repo_gitdir_covers_pointers_worktrees_and_bare() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Bare Libra repository directory.
+        let bare_libra = tmp.path().join("bare.libra");
+        fs::create_dir_all(bare_libra.join("objects")).expect("mkdir objects");
+        fs::write(bare_libra.join(DATABASE), b"").expect("write libra.db");
+        assert_eq!(
+            resolve_repo_gitdir(&bare_libra),
+            Some(bare_libra.clone()),
+            "bare Libra directory should resolve directly"
+        );
+
+        // 2. Worktree with `.libra` `gitdir:` pointer (relative path).
+        let wt_libra = tmp.path().join("wt-libra");
+        fs::create_dir_all(&wt_libra).expect("mkdir wt-libra");
+        fs::write(wt_libra.join(".libra"), "gitdir: ../bare.libra\n").expect("write .libra");
+        assert_eq!(
+            resolve_repo_gitdir(&wt_libra).and_then(|p| fs::canonicalize(&p).ok()),
+            fs::canonicalize(&bare_libra).ok(),
+            "worktree with relative .libra pointer should resolve target"
+        );
+        // Direct pointer file path (`M/.libra`) must also resolve.
+        assert_eq!(
+            resolve_repo_gitdir(&wt_libra.join(".libra")).and_then(|p| fs::canonicalize(&p).ok()),
+            fs::canonicalize(&bare_libra).ok(),
+            "direct .libra pointer file must resolve target"
+        );
+
+        // 3. Bare Git repository directory and worktree `.git` pointer file.
+        let bare_git = tmp.path().join("bare.git");
+        fs::create_dir_all(bare_git.join("objects")).expect("mkdir git objects");
+        fs::create_dir_all(bare_git.join("refs")).expect("mkdir git refs");
+        fs::write(bare_git.join("HEAD"), b"ref: refs/heads/main\n").expect("write HEAD");
+        fs::write(
+            bare_git.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+        )
+        .expect("write config");
+        assert_eq!(
+            resolve_repo_gitdir(&bare_git),
+            Some(bare_git.clone()),
+            "bare Git directory should resolve directly"
+        );
+
+        let wt_git = tmp.path().join("wt-git");
+        fs::create_dir_all(&wt_git).expect("mkdir wt-git");
+        fs::write(
+            wt_git.join(".git"),
+            format!("gitdir: {}\n", bare_git.display()),
+        )
+        .expect("write .git");
+        assert_eq!(
+            resolve_repo_gitdir(&wt_git),
+            Some(bare_git.clone()),
+            "worktree with .git pointer should resolve target"
+        );
+        assert_eq!(
+            resolve_repo_gitdir(&wt_git.join(".git")),
+            Some(bare_git.clone()),
+            "direct .git pointer file must resolve target"
+        );
+
+        // 4. Plain non-repo directory returns None.
+        let plain = tmp.path().join("plain");
+        fs::create_dir_all(&plain).expect("mkdir plain");
+        assert_eq!(resolve_repo_gitdir(&plain), None);
     }
 }
 

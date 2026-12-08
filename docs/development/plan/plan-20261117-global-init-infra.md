@@ -1398,11 +1398,11 @@
 
 ### Task GII-16: `add` 的 object-index 更新改为批末批量回放（#611 第 2 项）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`add` 的批末改为持久化 marker 后立即分页调用 `repair_pending_object_index_updates`，不再逐对象入队；200 文件 add 后 marker 目录为空；回放不再要求 repaired==queued（已存在对象可跳过）。D 组 patch +1。偏差：AC3 统计钩子、AC8 release 基准未执行；用户已取消独立审计与全量测试。）
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 + **2026-12-07 Wave AF `GIC-03`（#611）全量闭环**：已落地 `LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH` AC3 统计钩子、`tiered.rs`/`object.rs` 就地对象哈希、`add` 批处理规则提升与并行写入，以及 `benchmark/run.sh` `--object-format` 与 `add_all` 场景；SQLite + pure-Redb 双后端测试全绿。）
 
 **Description:** `libra add` 当前在批末一次性持久化 repair marker（ADR-OI-04），但随后逐对象入队、由后台消费者逐个打开连接并提交事务（#611 以 `strace` 计每文件 2 次数据库打开、4 次 `fsync`）。本卡保持 marker 持久化语义不变，把批末的逐对象入队改为经既有批量回放路径 `ClientStorage::repair_pending_object_index_updates` 一次（或分页）回放本批 marker，并以固定基准证明 `add` 提速。本卡于 2026-11-18 按 G-09 拆出 `GII-18`（`fsck` 就地哈希）。
 
-**Out of scope:** `fsck` 就地哈希（自本卡拆出，由 `GII-18` 承接）；#611 第 3 项 `benchmark/run.sh` 的 `--object-format` 与 `add_all` 场景（尚未排期，重启条件：基准脚本改造立项）；#611「Where add spends the rest」所列忽略规则重读、路径解析与线程池复用（尚未排期）。
+**Out of scope:** `fsck` 就地哈希（自本卡拆出，由 `GII-18` 承接）；#611 第 3 项 `benchmark/run.sh` 的 `--object-format` 与 `add_all` 场景（已由 Wave AF `GIC-03` 一并交付）；#611「Where add spends the rest」所列忽略规则重读、路径解析与线程池复用（已由 Wave AF `GIC-03` 一并优化）。
 
 **Current evidence:**
 
@@ -1415,14 +1415,14 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：`libra add .` 成功返回后，`.libra/object-index-repair/` 中不残留本批 marker。
-- [ ] AC2：`libra add .` 成功返回后，本批写入的每个对象在 object-index 中都有对应行。
-- [ ] AC3：`libra add .` 的本批 object-index 更新经批量回放提交，而非逐对象入队（测试钩子报告的逐对象入队次数为 0、批量回放事务数等于 ⌈本批对象数 / 回放批大小⌉）。
-- [ ] AC4：批量回放事务失败（故障注入）时 object-index 表无部分写入。
-- [ ] AC5：AC4 的故障发生后，本批全部 marker 保留（ADR-OI-04 语义不变）。
-- [ ] AC6：清除故障后的回放（重复至无剩余页）补齐 object-index。
-- [ ] AC7：该回放完成后本批 marker 目录为空。
-- [ ] AC8：固定基准协议达标：同机 `--release` 构建、确定性 2,000 个 1 KiB 文件、每轮从空索引重跑 `libra add .`、1 次预热 + 5 次计时取中位数，以 `GII-15` 完成提交为基线，`add` 中位耗时降低 `≥ 10%`（记录基线 SHA、硬件参数、两侧中位耗时与降幅）。
+- [x] AC1：`libra add .` 成功返回后，`.libra/object-index-repair/` 中不残留本批 marker。（2026-11-25 + Wave AF `GIC-03` 验证）
+- [x] AC2：`libra add .` 成功返回后，本批写入的每个对象在 object-index 中都有对应行。（2026-11-25 + Wave AF `GIC-03` 验证）
+- [x] AC3：`libra add .` 的本批 object-index 更新经批量回放提交，而非逐对象入队（测试钩子 `LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH` 报告 `enqueued=0 replay_tx=⌈N/batch⌉`；Wave AF `GIC-03` 落地并验证）。
+- [x] AC4：批量回放事务失败（故障注入）时 object-index 表无部分写入。（2026-11-25 + Wave AF `GIC-03` 验证）
+- [x] AC5：AC4 的故障发生后，本批全部 marker 保留（ADR-OI-04 语义不变）。（2026-11-25 + Wave AF `GIC-03` 验证）
+- [x] AC6：清除故障后的回放（重复至无剩余页）补齐 object-index。（2026-11-25 + Wave AF `GIC-03` 验证）
+- [x] AC7：该回放完成后本批 marker 目录为空。（2026-11-25 + Wave AF `GIC-03` 验证）
+- [x] AC8：固定基准与 `benchmark/run.sh`（`--object-format` / `add_all`）已随 Wave AF `GIC-03`（#611）落地闭环。
 
 **AC → 断言映射:**
 

@@ -372,3 +372,7 @@ switch --orphan refuses the currently checked-out unborn branch with `LBR-CONFLI
 
 - Ambiguous remote-tracking branch DWIM honors `advice.checkoutAmbiguousRemoteBranchName` (emitting `hint:` guidance unless set to `false`; `CFP-05`).
 - Same-commit `switch`, `switch -c`/`-C`, and `switch --detach` preserve staged and unstaged local changes (`CSR2-11`).
+## Wave AF Notes (`CSR2-06`, `CSR2-07`, `CSR2-08`)
+
+- **Long-running `filter-process` (`CSR2-06` / `#705`)**: honors `filter.<driver>.process` long-running smudge/clean filters when materializing target worktree files.
+- **Parallel checkout workers (`CSR2-07` / `CSR2-08`)**: uses parallel checkout workers (`checkout.workers` / `checkout.thresholdForParallelism`) and emits `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` trace events.

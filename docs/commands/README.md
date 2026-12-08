@@ -194,7 +194,6 @@ Every Libra command accepts the following global flags:
 |-------------|--------------|---------------|-----|
 | `git send-email` | No `libra send-email`; Libra performs no SMTP delivery | Generate with `libra format-patch`, then validate/send with stock Git or another mailer | [send-email.md](send-email.md) |
 | `git sparse-checkout` | Refused outside `Commands` under D10 (`LBR-UNSUPPORTED-001`, exit 128 / fine 8, zero writes) | See D10 policy guide (`sparse-view` read-only filter / `update-index --skip-worktree`) | [sparse-checkout.md](sparse-checkout.md) |
-| `git submodule` | Refused outside `Commands` under D1 (`LBR-UNSUPPORTED-001`, exit 128 / fine 8, zero writes) | See D1 policy guide (standalone `libra clone` into a new directory / package manager or vendoring; `160000` gitlinks preserved) | [submodule.md](submodule.md) |
 
 ### Additional registered commands
 
@@ -219,10 +218,12 @@ These entries complete the current CLI index. `media` requires a build with the 
 | `libra notes` | public | Manage commit notes | [notes.md](notes.md) |
 | `libra op` | public | Inspect and restore command-level operation history | [op.md](op.md) |
 | `libra pack-objects` | hidden plumbing | Create a pack from object IDs on stdin | [pack-objects.md](pack-objects.md) |
+| `libra pack-refs` | public | Pack loose references atomically into `.libra/packed-refs` | [pack-refs.md](pack-refs.md) |
 | `libra multi-pack-index` | hidden plumbing | Write a multi-pack index (`objects/pack/multi-pack-index`) | [multi-pack-index.md](multi-pack-index.md) |
 | `libra repack` | public | Combine repository objects into a pack | [repack.md](repack.md) |
 | `libra review` | public | Run read-only external-agent code reviews | [review.md](review.md) |
 | `libra sparse-view` | public | Manage read-only sparse view filters | [sparse-view.md](sparse-view.md) |
+| `libra submodule` | public | Initialize, update, and inspect nested submodule repositories | [submodule.md](submodule.md) |
 | `libra ui` | public command; the desktop window is always built | Open the desktop window | [ui.md](ui.md) |
 | `libra upgrade` | public | Check the signed stable channel and upgrade the installation | [upgrade.md](upgrade.md) |
 

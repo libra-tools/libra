@@ -393,3 +393,6 @@ merge and pull ff-only print git's diverging advice.
 
 - 2026-12-06（Wave AD `MP2-12` / `#1004`）：`pull --verify-signatures` 区分 `UntrustedMergeSignature` 与 `BadMergeSignature`。
 - 2026-12-06（Wave AE `CFP-24` / `#997`、`MP2-08` / `#998`）：支持无目标 tag refspec DWIM（关闭 `DEFER-I997-01`）、未设 `pull.ff` 时继承 `merge.ff` 并对齐 rebase 冲突诊断（关闭 `DEFER-PL-11`）。
+## Wave AF（2026-12-07，`MP2-01` / `#532` — `MP2` 21/21 闭环）
+
+- 闭环 `DEFER-PL-02..10,12` 与 `PL-14` 33-TC 矩阵：`pull.verifySignatures`、`--depth --rebase`、`--no-autostash`/`pull.autostash`/`rebase.autostash`（`rebase-aux.json`）、`--rebase=merges`/`m`、分离 HEAD `--rebase` + `--abort`、`pull <configured-remote>`、未出生暂存合并、未合并索引 exit-1、pull reflog、`-v` `= [up to date]`、`FETCH_HEAD`/rebase 摘要文案与未配置分叉分支 exit-128 拒绝。

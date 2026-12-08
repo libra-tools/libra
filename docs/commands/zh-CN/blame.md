@@ -266,3 +266,7 @@ Libra 的 `-L` 支持数字范围（`N`、`N,M`、`N,+C`、`N,-M` 相对 `N` 向
 
 - 新增 `--indent-heuristic` 与 `--no-indent-heuristic`（后出现优先，覆写 `diff.indentHeuristic`）以对齐 hunk/行归属启发式（`t4061`）。
 - 支持 `old..new` 提交范围语法（`libra blame old..new <file>`）。
+## Wave AF 补充说明（`LSD-01` — 收口 `#548`）
+
+- **完整 ignore-rev 与 reverse 对齐（`DEFER-548-02/04`）**：`--ignore-rev` / `--ignore-revs-file` 支持附注标签剥离、重复/混合级联与合并提交忽略；`--reverse` 支持非 `--first-parent` 合并 DAG 并解除先前修饰符限制。
+- **完整选项与归因增强（`DEFER-548-01/03/05`）**：支持 `-L :<funcname>`、`-n`/`--show-number`、`--contents <FILE>`、`--color-lines`、`--color-by-age`、`--score-debug`、`--progress`/`--no-progress`、`--show-stats`、完整 porcelain `previous` 头以及 Windows 仅工作树 staged blame。

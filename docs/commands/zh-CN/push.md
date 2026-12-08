@@ -588,3 +588,8 @@ ext:: with --namespace pushes and lists refs inside that namespace
 - 支持 `push.default` 回退（`nothing`/`current`/`upstream`/`tracking`/`simple`/`matching`）、`push.autoSetupRemote`、`HEAD` refspec、`tag <name>` 简写与 `-u :<branch>` 删除（`CFP-03`）。
 - 支持 `+` 强制 refspec、`--signed[=<true|false|if-asked>]` / `--no-signed`、`--receive-pack` / `--exec` push-cert 投递与服务端钩子，以及对齐的多远端 DWIM 跟踪提示（`CFP-04`）。
 - 支持展开 `remotes.<group>` 远端组，并在与 `--atomic` 组合时拒绝执行（`TC-2158`、`TC-2266`；`CFP-20`）。
+## Wave AF 补充说明（`CFP-02` — 收口 `#531`）
+
+- **非原子部分推送（`DEFER-PS-03`）**：未启用 `--atomic` 时快进引用正常更新，被拒引用输出 `! [rejected]` 并以退出码 `1` 结束。
+- **默认推送远端优先级（`DEFER-PS-04/06`）**：按 `branch.<name>.pushRemote` > `remote.pushDefault` > `branch.<name>.remote` 解析，并对齐分离 HEAD / 空仓库 `--all`/`--branches` 行为。
+- **匿名 `-u` 与进度输出（`DEFER-PS-07/09/10`）**：裸名/匿名目标 `-u` 仅原子写入配置上游而不污染 `refs/remotes/*`；TTY 环境下自动输出 5 行 Git 风格进度。

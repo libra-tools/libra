@@ -95,3 +95,7 @@ chmod +x .libra/hooks/pre-commit
 # Review the impact before bypassing repository policy.
 LIBRA_NO_HOOKS=1 libra rebase main
 ```
+
+## Wave AF Notes (`CSN-09`)
+
+- `commit-msg` hook resolution (`core.hooksPath` -> `.libra/hooks` -> `.git/hooks`) supports atomic message rewrites and `--no-verify`, gracefully skipping unreadable global config while failing closed on corrupt local config across both SQLite and Redb backends.

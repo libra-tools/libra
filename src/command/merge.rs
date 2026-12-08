@@ -31,7 +31,7 @@ use super::{
 };
 use crate::{
     command::{
-        commit::{CleanupMode, cleanup_commit_message, parse_cleanup_mode},
+        commit::{CleanupMode, cleanup_commit_message_with_comment_char, parse_cleanup_mode},
         editor,
         merge_message::{MergeTarget, MergeTargetKind, decorated_label, format_default_subject},
     },
@@ -39,7 +39,7 @@ use crate::{
     info_println,
     internal::{
         branch::{Branch, BranchStoreError},
-        config::ConfigKv,
+        config::{ConfigKv, LocalIdentityTarget, read_cascaded_config_value_strict},
         db::get_db_conn_instance,
         head::Head,
         merge_base,
@@ -833,6 +833,9 @@ pub(crate) struct PullMergeOptions {
     /// Read-only sink used only while comparing repeated public `merge -s`
     /// strategies. Pull and ordinary one-strategy merges leave it absent.
     pub strategy_evaluation: Option<StrategyEvaluationSink>,
+    /// True when invoked from `libra pull`, so fast-forward reflog entries use
+    /// `ReflogAction::Pull` (`pull: fast-forward`) instead of `merge ...`.
+    pub from_pull: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1699,6 +1702,7 @@ async fn run_merge(
                 },
                 preserve_held_autostash: false,
                 strategy_evaluation: None,
+                from_pull: false,
             };
             let summary = if let [branch] = branches {
                 if requested_strategies.len() > 1 {
@@ -2015,7 +2019,13 @@ async fn attempt_external_merge_strategy(
                 prepare_merge_autostash(options, output).await?;
             }
             if !options.dry_run {
-                apply_fast_forward_merge(target_commit.clone(), &branches[0], output).await?;
+                apply_fast_forward_merge(
+                    target_commit.clone(),
+                    &branches[0],
+                    options.from_pull,
+                    output,
+                )
+                .await?;
             }
             let autostash = if manage_autostash && !options.dry_run {
                 resolve_pending_autostash(output, false).await
@@ -2126,11 +2136,21 @@ async fn attempt_external_merge_strategy(
                 return Ok(ExternalAttemptOutcome::Conflict { score });
             }
             let conflict_message =
-                finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
+                finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
             let conflicted_paths = Index::load(path::index())
                 .map(|index| unresolved_conflicted_paths(&index, &[]))
                 .unwrap_or_default();
-            MergeState {
+            let conflict_path_bufs: Vec<PathBuf> =
+                conflicted_paths.iter().map(PathBuf::from).collect();
+            let comment_char = merge_comment_char().await?;
+            let use_scissors = merge_uses_scissors_for_conflicts(message_settings.cleanup).await?;
+            let conflict_message = append_conflict_comments_with_options(
+                &conflict_message,
+                &conflict_path_bufs,
+                comment_char,
+                use_scissors,
+            );
+            let merge_state = MergeState {
                 head_name,
                 orig_head: current_id.to_string(),
                 target: primary_target_id.to_string(),
@@ -2147,10 +2167,13 @@ async fn attempt_external_merge_strategy(
                 show_stat: options.show_stat,
                 rerere_autoupdate: options.rerere_autoupdate,
                 conflicted_paths,
-                message: Some(conflict_message),
+                message: Some(conflict_message.clone()),
                 auto_merge: None,
+            };
+            merge_state.save()?;
+            if let Ok(msg_path) = merge_message_path() {
+                write_merge_message(&msg_path, &conflict_message)?;
             }
-            .save()?;
             if manage_autostash && !options.dry_run {
                 let _ = resolve_pending_autostash(output, false).await;
             }
@@ -2187,7 +2210,7 @@ async fn attempt_external_merge_strategy(
             .map(|(_, commit)| commit.id)
             .collect();
         let comment_char = merge_comment_char().await?;
-        record_squash_message_for_targets(current_id, &target_ids, &[], comment_char)?;
+        record_squash_message_for_targets(current_id, &target_ids, &[], comment_char, false)?;
         let autostash = if manage_autostash && !options.dry_run {
             resolve_pending_autostash(output, false).await
         } else {
@@ -2213,7 +2236,7 @@ async fn attempt_external_merge_strategy(
 
     if options.no_commit {
         let resolved_message =
-            finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
+            finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         MergeState {
             head_name,
             orig_head: current_id.to_string(),
@@ -2325,20 +2348,56 @@ fn external_strategy_option_name(option: MergeStrategyOption) -> &'static str {
 }
 
 async fn merge_comment_char() -> Result<char, MergeError> {
-    let value = crate::internal::config::ConfigKv::get("core.commentChar")
-        .await
-        .map_err(|error| {
-            MergeError::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
-                key: "core.commentChar".to_string(),
-                detail: format!("{error:#}"),
-            })
-        })?
-        .map(|entry| entry.value);
-    Ok(value
-        .as_deref()
-        .filter(|value| value.chars().count() == 1)
-        .and_then(|value| value.chars().next())
-        .unwrap_or('#'))
+    let value =
+        read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "core.commentChar")
+            .await
+            .map_err(|error| {
+                MergeError::HistoryConfig(
+                    crate::command::history_config::HistoryConfigError::Read {
+                        key: "core.commentChar".to_string(),
+                        detail: format!("{error:#}"),
+                    },
+                )
+            })?;
+    Ok(match value.as_deref() {
+        None | Some("auto") => '#',
+        Some(raw) => {
+            let mut chars = raw.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) if ch != '\n' => ch,
+                _ => '#',
+            }
+        }
+    })
+}
+
+async fn merge_configured_cleanup() -> Result<Option<CleanupMode>, MergeError> {
+    let value =
+        read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "commit.cleanup")
+            .await
+            .map_err(|error| {
+                MergeError::HistoryConfig(
+                    crate::command::history_config::HistoryConfigError::Read {
+                        key: "commit.cleanup".to_string(),
+                        detail: format!("{error:#}"),
+                    },
+                )
+            })?;
+    match value {
+        Some(raw) => parse_cleanup_mode(&raw)
+            .map(Some)
+            .ok_or(MergeError::InvalidCleanup(raw)),
+        None => Ok(None),
+    }
+}
+
+async fn merge_uses_scissors_for_conflicts(cli_cleanup: Option<&str>) -> Result<bool, MergeError> {
+    if let Some(raw) = cli_cleanup {
+        let mode =
+            parse_cleanup_mode(raw).ok_or_else(|| MergeError::InvalidCleanup(raw.to_string()))?;
+        return Ok(mode == CleanupMode::Scissors);
+    }
+    Ok(merge_configured_cleanup().await? == Some(CleanupMode::Scissors))
 }
 
 fn validate_effective_merge_args(args: &MergeArgs) -> Result<(), MergeError> {
@@ -3132,7 +3191,7 @@ async fn run_merge_message_lifecycle(
     } else {
         prepared
     };
-    let cleaned = finalize_merge_message(&edited, cleanup, edit)?;
+    let cleaned = finalize_merge_message(&edited, cleanup, edit).await?;
     write_merge_message(&message_path, &cleaned)?;
     if !skip_commit_msg_hook {
         run_blocking_merge_hook(
@@ -3488,7 +3547,7 @@ async fn run_octopus_merge_with_autostash(
 
         if options.squash {
             let resolved_message =
-                finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
+                finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
             reset_index_and_workdir_to_tree(&tree_id)?;
             record_squash_message(&resolved_message)?;
             let summary = PullMergeSummary {
@@ -3519,7 +3578,7 @@ async fn run_octopus_merge_with_autostash(
         parent_ids.extend(target_ids.iter().copied());
         if options.no_commit {
             let resolved_message =
-                finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
+                finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
             reset_index_and_workdir_to_tree(&tree_id)?;
             MergeState {
                 head_name: head_name.clone(),
@@ -4411,7 +4470,8 @@ async fn run_merge_for_pull_inner(
         // `--dry-run`: report the fast-forward preview without applying it
         // (count_changed_files is read-only).
         if !options.dry_run {
-            apply_fast_forward_merge(target_commit.clone(), upstream, output).await?;
+            apply_fast_forward_merge(target_commit.clone(), upstream, options.from_pull, output)
+                .await?;
         }
         return Ok(PullMergeSummary {
             strategy: "fast-forward".to_string(),
@@ -4465,7 +4525,8 @@ async fn run_merge_for_pull_inner(
         let files_changed = count_changed_files(Some(&current_commit), &target_commit)?;
         // `--dry-run`: report the fast-forward preview without applying it.
         if !options.dry_run {
-            apply_fast_forward_merge(target_commit.clone(), upstream, output).await?;
+            apply_fast_forward_merge(target_commit.clone(), upstream, options.from_pull, output)
+                .await?;
         }
         return Ok(PullMergeSummary {
             strategy: "fast-forward".to_string(),
@@ -4798,7 +4859,8 @@ pub(crate) async fn merge_rebase_trees(
             upstream: replay_label.clone(),
             marker_labels: GitConflictLabels::for_rebase_replay(&replay_label),
             rename_labels: HashMap::new(),
-            comment_char: '#',
+            comment_char: merge_comment_char().await?,
+            use_scissors: false,
             base: recorded_merge_base(base_commits),
             allow_unrelated_histories: false,
             skip_hooks: false,
@@ -4857,38 +4919,55 @@ impl<'a> MergeMessageSettings<'a> {
     }
 }
 
-/// Apply an explicitly requested cleanup mode, or the normal edited-message
-/// comment removal. The result is validated before merge state is written so a
-/// later `--continue` never inherits an empty message.
-fn finalize_merge_message(
+/// Apply an explicitly requested cleanup mode (or `commit.cleanup` config
+/// fallback) honoring `core.commentChar`. The result is validated before merge
+/// state is written so a later `--continue` never inherits an empty message.
+fn finalize_merge_message_with_config(
+    message: &str,
+    cleanup: Option<&str>,
+    configured_cleanup: Option<CleanupMode>,
+    comment_char: char,
+    edited: bool,
+) -> Result<String, MergeError> {
+    let (mode, cleanup_is_explicit) = match cleanup {
+        Some(raw) => (
+            parse_cleanup_mode(raw).ok_or_else(|| MergeError::InvalidCleanup(raw.to_string()))?,
+            true,
+        ),
+        None => (configured_cleanup.unwrap_or(CleanupMode::Default), false),
+    };
+    let effective_mode = if !edited {
+        match mode {
+            CleanupMode::Default => CleanupMode::Whitespace,
+            CleanupMode::Scissors if !cleanup_is_explicit => CleanupMode::Whitespace,
+            other => other,
+        }
+    } else {
+        mode
+    };
+    let mut cleaned =
+        cleanup_commit_message_with_comment_char(message, effective_mode, comment_char);
+    if cleaned.trim().is_empty() {
+        return Err(MergeError::EmptyMessage);
+    }
+    if effective_mode != CleanupMode::Verbatim && !cleaned.ends_with('\n') {
+        cleaned.push('\n');
+    }
+    Ok(cleaned)
+}
+
+async fn finalize_merge_message(
     message: &str,
     cleanup: Option<&str>,
     edited: bool,
 ) -> Result<String, MergeError> {
-    let cleaned = match cleanup {
-        Some(raw) => {
-            let mode = parse_cleanup_mode(raw)
-                .ok_or_else(|| MergeError::InvalidCleanup(raw.to_string()))?;
-            let mode = if !edited && matches!(mode, CleanupMode::Default | CleanupMode::Scissors) {
-                CleanupMode::Whitespace
-            } else {
-                mode
-            };
-            cleanup_commit_message(message, mode)
-        }
-        None if edited => message
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string(),
-        None => message.to_string(),
+    let comment_char = merge_comment_char().await?;
+    let configured_cleanup = if cleanup.is_none() {
+        merge_configured_cleanup().await?
+    } else {
+        None
     };
-    if cleaned.trim().is_empty() {
-        return Err(MergeError::EmptyMessage);
-    }
-    Ok(cleaned)
+    finalize_merge_message_with_config(message, cleanup, configured_cleanup, comment_char, edited)
 }
 
 async fn build_initial_merge_message(
@@ -4981,7 +5060,8 @@ async fn perform_ours_merge(
 
     if options.dry_run {
         if !message_settings.edit {
-            let _ = finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
+            let _ =
+                finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         }
         return Ok(PullMergeSummary {
             strategy: "ours".to_string(),
@@ -5002,7 +5082,13 @@ async fn perform_ours_merge(
     }
 
     if options.squash {
-        record_squash_message_for_targets(current_commit.id, &[target_commit.id], &[], '#')?;
+        record_squash_message_for_targets(
+            current_commit.id,
+            &[target_commit.id],
+            &[],
+            merge_comment_char().await?,
+            false,
+        )?;
         return Ok(PullMergeSummary {
             strategy: "squash".to_string(),
             selected_strategy: None,
@@ -5023,7 +5109,7 @@ async fn perform_ours_merge(
 
     if options.no_commit {
         let resolved_message =
-            finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
+            finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         MergeState {
             head_name: head_name.clone(),
             orig_head: current_commit.id.to_string(),
@@ -5410,7 +5496,7 @@ async fn perform_three_way_merge(
 
     if !merge_result.conflicts.is_empty() {
         let resolved_message =
-            finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
+            finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         if let Some(error) = deferred_conflict_style_error.take() {
             return Err(pull_conflict_style_error(error));
         }
@@ -5430,6 +5516,7 @@ async fn perform_three_way_merge(
             marker_labels,
             rename_labels,
             comment_char: merge_comment_char().await?,
+            use_scissors: merge_uses_scissors_for_conflicts(message_settings.cleanup).await?,
             base: recorded_merge_base(&base_commits),
             allow_unrelated_histories: options.allow_unrelated_histories,
             skip_hooks: options.skip_hooks,
@@ -5541,7 +5628,13 @@ async fn perform_three_way_merge(
         // create a commit or move HEAD, leaving the result staged for a normal
         // `commit`. No MERGE_HEAD/merge info is recorded (matches Git).
         reset_index_and_workdir_to_tree(&tree_id)?;
-        record_squash_message_for_targets(current_commit.id, &[target_commit.id], &[], '#')?;
+        record_squash_message_for_targets(
+            current_commit.id,
+            &[target_commit.id],
+            &[],
+            merge_comment_char().await?,
+            false,
+        )?;
         return Ok(PullMergeSummary {
             strategy: "squash".to_string(),
             selected_strategy: None,
@@ -5562,7 +5655,7 @@ async fn perform_three_way_merge(
 
     if options.no_commit {
         let resolved_message =
-            finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
+            finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         // `--no-commit`: stage the (conflict-free) merged tree but stop before
         // committing, recording a MergeState with no conflicted paths so
         // `libra merge --continue` finalizes the two-parent commit. (Unlike Git,
@@ -5650,7 +5743,7 @@ async fn perform_three_way_merge(
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or_else(|| initial_message.clone());
             let fallback =
-                finalize_merge_message(&prepared_fallback, message_settings.cleanup, false)?;
+                finalize_merge_message(&prepared_fallback, message_settings.cleanup, false).await?;
             reset_index_and_workdir_to_tree(&tree_id)?;
             MergeState {
                 head_name: head_name.clone(),
@@ -5858,8 +5951,11 @@ struct MergeConflictInput {
     marker_labels: GitConflictLabels,
     /// Per-path extended labels for rename destinations whose input paths differ.
     rename_labels: HashMap<PathBuf, GitConflictLabels>,
-    /// `core.commentChar` used for the squash conflict comment block.
+    /// `core.commentChar` used for conflict comment blocks.
     comment_char: char,
+    /// Whether `commit.cleanup=scissors` (or `--cleanup=scissors`) is active so
+    /// conflicted `MERGE_MSG`/`SQUASH_MSG` includes the Git scissors header.
+    use_scissors: bool,
     /// Real common ancestor, or `None` for the virtual empty base used by an
     /// unrelated-history merge.
     base: Option<ObjectHash>,
@@ -6157,10 +6253,11 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
             .iter()
             .map(|path| path.display().to_string())
             .collect(),
-        message: Some(append_conflict_comments_with_char(
+        message: Some(append_conflict_comments_with_options(
             &input.message,
             &conflict_paths,
             input.comment_char,
+            input.use_scissors,
         )),
         external_strategy: None,
         auto_merge: auto_merge.map(|tree| tree.to_string()),
@@ -6169,11 +6266,17 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
     // A squash's staged resolution must be committed with one parent.
     if !input.squash {
         state.save()?;
+        if let Some(msg) = state.message.as_deref()
+            && let Ok(msg_path) = merge_message_path()
+        {
+            write_merge_message(&msg_path, msg)?;
+        }
     }
 
     if let Err(error) = crate::utils::index_tx::publish(&index, &path::index()) {
         if !input.squash {
             let _ = MergeState::cleanup();
+            remove_merge_message_file();
         }
         return Err(PullMergeError::IndexSave(error.to_string()));
     }
@@ -6250,7 +6353,13 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
             .map_err(PullMergeError::WorkdirReset)?;
     }
     if let Some((ours, theirs)) = squash_pair {
-        record_squash_message_for_targets(ours, &[theirs], &conflict_paths, input.comment_char)?;
+        record_squash_message_for_targets(
+            ours,
+            &[theirs],
+            &conflict_paths,
+            input.comment_char,
+            input.use_scissors,
+        )?;
     }
 
     Ok(())
@@ -6493,6 +6602,7 @@ async fn run_merge_continue(
     .await?;
     reset_index_and_workdir_to_tree(&tree_id)?;
     MergeState::cleanup()?;
+    remove_merge_message_file();
     // Merge concluded: re-apply the held autostash onto the finalized tree
     // (clean → dropped; conflict → promoted to the stash list with a notice).
     // The control's pre-mutation snapshot is what is consumed (W2 r6 #4).
@@ -6575,6 +6685,7 @@ async fn restore_pre_merge_state(
         }
     }
     MergeState::cleanup()?;
+    remove_merge_message_file();
     Ok(orig_head)
 }
 
@@ -6739,6 +6850,7 @@ async fn run_merge_quit(output: &OutputConfig) -> Result<MergeOutput, MergeError
         .transpose()?;
 
     MergeState::cleanup()?;
+    remove_merge_message_file();
     let autostash = match held_autostash {
         Some((snapshot, oid)) => {
             store_pending_autostash(output, &snapshot, &oid, StoreAutostashReason::Quit).await
@@ -7000,16 +7112,46 @@ fn select_strategy_bases<T>(mut bases: Vec<T>, strategy: Option<MergeStrategy>) 
 async fn apply_fast_forward_merge(
     target_commit: Commit,
     target_branch_name: &str,
+    from_pull: bool,
     output: &OutputConfig,
 ) -> Result<(), PullMergeError> {
-    ensure_no_staged_changes_before_merge(None)
-        .await
-        .map_err(|error| match error {
-            PullMergeError::DirtyStaged { .. } => {
-                PullMergeError::FastForwardRefusal(error.to_string())
-            }
-            other => other,
-        })?;
+    let backend = crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
+    let (old_oid_opt, current_head_state) = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
+            let old_oid_opt = Head::current_commit_result_with_store(&*store)
+                .await
+                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
+            let current_head_state = Head::current_result_with_store(&*store)
+                .await
+                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
+            (old_oid_opt, current_head_state)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = get_db_conn_instance().await;
+            let old_oid_opt = Head::current_commit_result_with_conn(&db)
+                .await
+                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
+            let current_head_state = Head::current_result_with_conn(&db)
+                .await
+                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
+            (old_oid_opt, current_head_state)
+        }
+    };
+
+    if old_oid_opt.is_some() {
+        ensure_no_staged_changes_before_merge(None)
+            .await
+            .map_err(|error| match error {
+                PullMergeError::DirtyStaged { .. } => {
+                    PullMergeError::FastForwardRefusal(error.to_string())
+                }
+                other => other,
+            })?;
+    }
     let (target_items, target_gitlinks) = commit_tree_split(&target_commit)?;
     let current_index =
         Index::load(path::index()).map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
@@ -7023,11 +7165,50 @@ async fn apply_fast_forward_merge(
             },
         );
     }
-    let removals: Vec<PathBuf> = current_index
-        .tracked_files()
-        .into_iter()
-        .filter(|path| !target_all.contains_key(path))
-        .collect();
+
+    // `DEFER-PL-09`: on an unborn branch (`old_oid_opt.is_none()`), Git allows
+    // a fast-forward merge / pull when staged entries do not collide with the
+    // incoming tree, preserving those staged entries in the resulting index.
+    let unborn_staged_entries = if old_oid_opt.is_none() {
+        let mut staged = Vec::new();
+        for entry in current_index.tracked_entries(0) {
+            let entry_path = PathBuf::from(&entry.name);
+            let mut collides = false;
+            if let Some(target_entry) = target_all.get(&entry_path) {
+                let target_mode = tree_item_mode_to_index_mode(target_entry.mode)?;
+                if entry.hash != target_entry.hash || entry.mode != target_mode {
+                    collides = true;
+                }
+            } else {
+                for target_path in target_all.keys() {
+                    if target_path.starts_with(&entry_path) || entry_path.starts_with(target_path) {
+                        collides = true;
+                        break;
+                    }
+                }
+            }
+            if collides {
+                return Err(PullMergeError::FastForwardRefusal(format!(
+                    "Your local changes to the following files would be overwritten by merge:\n\t{}\nPlease commit your changes or stash them before you merge.",
+                    entry.name
+                )));
+            }
+            staged.push(clone_index_entry(entry));
+        }
+        staged
+    } else {
+        Vec::new()
+    };
+
+    let removals: Vec<PathBuf> = if old_oid_opt.is_none() {
+        Vec::new()
+    } else {
+        current_index
+            .tracked_files()
+            .into_iter()
+            .filter(|path| !target_all.contains_key(path))
+            .collect()
+    };
     ensure_no_overlapping_unstaged(&current_index, &target_all, &removals, &[], None).map_err(
         |error| match error {
             PullMergeError::DirtyOverlap { .. } => {
@@ -7063,35 +7244,10 @@ async fn apply_fast_forward_merge(
         },
     )?;
 
-    let backend = crate::storage::runtime::detect_current_repo_backend()
-        .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
-    let (old_oid_opt, current_head_state) = match backend {
-        crate::storage::StorageBackendKind::Redb => {
-            let store = crate::storage::runtime::open_current_git_store_read_only()
-                .await
-                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
-            let old_oid_opt = Head::current_commit_result_with_store(&*store)
-                .await
-                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
-            let current_head_state = Head::current_result_with_store(&*store)
-                .await
-                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
-            (old_oid_opt, current_head_state)
-        }
-        crate::storage::StorageBackendKind::Sqlite => {
-            let db = get_db_conn_instance().await;
-            let old_oid_opt = Head::current_commit_result_with_conn(&db)
-                .await
-                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
-            let current_head_state = Head::current_result_with_conn(&db)
-                .await
-                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
-            (old_oid_opt, current_head_state)
-        }
-    };
-
     let action = if old_oid_opt.is_none() {
         ReflogAction::InitialPull
+    } else if from_pull {
+        ReflogAction::Pull
     } else {
         ReflogAction::Merge {
             branch: target_branch_name.to_string(),
@@ -7213,6 +7369,40 @@ async fn apply_fast_forward_merge(
     }
 
     // Only restore the working directory *after* the pointers have been updated.
+    // When HEAD was unborn and carried non-overlapping staged entries
+    // (`DEFER-PL-09`), materialize the incoming tree without removing staged
+    // files and merge the preserved staged entries into the resulting index.
+    if old_oid_opt.is_none() && !unborn_staged_entries.is_empty() {
+        let target_tree: Tree =
+            load_object(&target_commit.tree_id).map_err(|error| PullMergeError::TreeLoad {
+                tree_id: target_commit.tree_id.to_string(),
+                detail: error.to_string(),
+            })?;
+        let mut rebuilt_index = Index::new();
+        reset::rebuild_index_from_tree(&target_tree, &mut rebuilt_index, "")
+            .map_err(PullMergeError::TreeCreate)?;
+        let empty_index = Index::new();
+        reset_workdir_tracked_only(&empty_index, &rebuilt_index)?;
+        let mut merged_index = Index::new();
+        for entry in rebuilt_index.tracked_entries(0) {
+            if let Some(existing) = current_index.get(&entry.name, 0)
+                && existing.hash == entry.hash
+                && existing.mode == entry.mode
+            {
+                merged_index.add(clone_index_entry(existing));
+            } else {
+                merged_index.add(clone_index_entry(entry));
+            }
+        }
+        for staged_entry in unborn_staged_entries {
+            if merged_index.get(&staged_entry.name, 0).is_none() {
+                merged_index.add(staged_entry);
+            }
+        }
+        crate::utils::index_tx::publish(&merged_index, &path::index())
+            .map_err(|error| PullMergeError::IndexSave(error.to_string()))?;
+        return Ok(());
+    }
     // When HEAD was already born and no submodule pointer changed (or when the
     // worktree carries unrelated dirty edits that must survive the fast-forward),
     // update only changed/removed paths so unrelated local edits and unchanged
@@ -12318,7 +12508,7 @@ async fn perform_incremental_three_way_merge(
 
     if !conflicts.is_empty() {
         let resolved_message =
-            finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
+            finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         // The conflict path writes per-file index entries and worktree files,
         // so EVERY carried subtree is expanded here — the conflicted index
         // lists every file. Reads here are O(tree), as the flattening path's
@@ -12400,6 +12590,7 @@ async fn perform_incremental_three_way_merge(
             marker_labels,
             rename_labels,
             comment_char: merge_comment_char().await?,
+            use_scissors: merge_uses_scissors_for_conflicts(message_settings.cleanup).await?,
             base: recorded_base,
             allow_unrelated_histories: options.allow_unrelated_histories,
             skip_hooks: options.skip_hooks,
@@ -12501,7 +12692,13 @@ async fn perform_incremental_three_way_merge(
     if options.squash {
         report_incremental_walk_stats();
         reset_index_and_workdir_to_tree(&tree_id)?;
-        record_squash_message_for_targets(current_commit.id, &[target_commit.id], &[], '#')?;
+        record_squash_message_for_targets(
+            current_commit.id,
+            &[target_commit.id],
+            &[],
+            merge_comment_char().await?,
+            false,
+        )?;
         return Ok(Some(PullMergeSummary {
             strategy: "squash".to_string(),
             selected_strategy: None,
@@ -12522,7 +12719,7 @@ async fn perform_incremental_three_way_merge(
 
     if options.no_commit {
         let resolved_message =
-            finalize_merge_message(&initial_message, message_settings.cleanup, false)?;
+            finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         report_incremental_walk_stats();
         reset_index_and_workdir_to_tree(&tree_id)?;
         MergeState {
@@ -12601,7 +12798,7 @@ async fn perform_incremental_three_way_merge(
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or_else(|| initial_message.clone());
             let fallback =
-                finalize_merge_message(&prepared_fallback, message_settings.cleanup, false)?;
+                finalize_merge_message(&prepared_fallback, message_settings.cleanup, false).await?;
             reset_index_and_workdir_to_tree(&tree_id)?;
             MergeState {
                 head_name: head_name.clone(),
@@ -12974,6 +13171,15 @@ fn is_gitlink_index_path(index: &Index, path: &Path) -> Result<bool, PullMergeEr
     Ok(index
         .get(path_to_index_key(path)?, 0)
         .is_some_and(|entry| entry.mode & 0o170000 == 0o160000))
+}
+
+pub(crate) fn has_unmerged_index_entries() -> Result<bool, String> {
+    let index_path = path::index();
+    if !index_path.exists() {
+        return Ok(false);
+    }
+    let index = Index::load(&index_path).map_err(|error| error.to_string())?;
+    Ok(has_unmerged_entries(&index))
 }
 
 fn has_unmerged_entries(index: &Index) -> bool {

@@ -200,9 +200,10 @@ pub struct CheckoutArgs {
     #[clap(long = "ignore-other-worktrees")]
     ignore_other_worktrees: bool,
 
-    /// Show progress status (accepted for Git parity; no-op because Libra's
-    /// checkout never renders a progress meter). Toggle pair with
-    /// `--no-progress`; the last one wins.
+    /// Show progress status (including `Filtering content` updates during
+    /// delayed `filter.<driver>.process` checkout) even when stderr is not a
+    /// TTY or `--quiet` is active. Toggle pair with `--no-progress`; the last
+    /// one wins.
     #[clap(
         long = "progress",
         num_args = 0..=1,
@@ -214,9 +215,8 @@ pub struct CheckoutArgs {
     )]
     progress: Option<String>,
 
-    /// Do not show a progress meter. Accepted for Git parity and is a no-op:
-    /// Libra's checkout never renders a progress meter, so there is nothing to
-    /// suppress. Toggle pair with `--progress`; the last one wins.
+    /// Do not show a progress meter (suppresses `Filtering content` progress
+    /// output). Toggle pair with `--progress`; the last one wins.
     #[clap(long = "no-progress", overrides_with = "progress")]
     no_progress: bool,
 
@@ -546,11 +546,45 @@ pub async fn execute_safe(args: CheckoutArgs, output: &OutputConfig) -> CliResul
     render_checkout_output(&result, output)
 }
 
+fn resolve_checkout_progress_mode(
+    args_progress: Option<&str>,
+    args_no_progress: bool,
+    output: &OutputConfig,
+) -> restore::RestoreProgressMode {
+    if output.is_json() || args_no_progress {
+        return restore::RestoreProgressMode::Suppress;
+    }
+    if let Some(mode) = args_progress {
+        return match mode {
+            "none" => restore::RestoreProgressMode::Suppress,
+            "auto" => {
+                if output.quiet {
+                    restore::RestoreProgressMode::Suppress
+                } else {
+                    restore::RestoreProgressMode::Auto
+                }
+            }
+            // Explicit `--progress` forces progress rendering even under
+            // `--quiet` and non-TTY stderr (`CSR2-06` / `TC-0314`).
+            _ => restore::RestoreProgressMode::Force,
+        };
+    }
+    restore::RestoreProgressMode::from_output_and_flags(false, output)
+}
+
 async fn run_checkout(
     mut args: CheckoutArgs,
     output: &OutputConfig,
 ) -> Result<CheckoutOutput, CheckoutError> {
-    let _ = &args.progress;
+    let mut checkout_output = output.clone();
+    if !checkout_output.is_json() {
+        if args.no_progress || args.progress.as_deref() == Some("none") {
+            checkout_output.progress_preference = crate::utils::output::ProgressPreference::None;
+        } else if matches!(args.progress.as_deref(), Some("text" | "json")) {
+            checkout_output.progress_preference = crate::utils::output::ProgressPreference::Text;
+        }
+    }
+    let output = &checkout_output;
     if args.force && args.merge {
         return Err(CheckoutError::DelegatedCli(
             CliError::command_usage("options '-f' and '-m' cannot be used together")
@@ -659,7 +693,7 @@ async fn run_checkout(
     }
 
     if args.patch || !args.pathspec.is_empty() || args.pathspec_from_file.is_some() {
-        return restore_checkout_paths(args).await;
+        return restore_checkout_paths(args, output).await;
     }
 
     if args.overlay || args.no_overlay {
@@ -1317,27 +1351,10 @@ async fn run_checkout(
         };
         map_switch_preflight(res)?;
         switch::SwitchTransitionPlan::default()
-    } else if previous_commit.is_none() && !args.detach && is_existing_local_branch {
-        // ADR-I676-01: on an unborn orphan branch returning to an existing attached
-        // local branch, reject any untracked overwrite first (`LBR-CONFLICT-002`),
-        // then skip the shared dirty check only when the index and tracked
-        // worktree already match the target commit identically.
-        let res = match target_commit {
-            Some(target_commit) => match switch::ensure_no_untracked_overwrite(target_commit) {
-                Err(err) => Err(err),
-                Ok(()) => match unborn_index_and_worktree_match_commit(target_commit) {
-                    Ok(true) => Ok(()),
-                    Ok(false) => {
-                        switch::ensure_clean_status_for_commit(target_commit, output).await
-                    }
-                    Err(err) => Err(err),
-                },
-            },
-            None => switch::ensure_clean_status(output).await,
-        };
-        map_switch_preflight(res)?;
-        switch::SwitchTransitionPlan::default()
     } else {
+        // CSR2-03 (#676): route committed AND unborn/D/F HEAD transitions
+        // (`checkout <branch>`, `checkout --detach <target>`, raw OID, tag)
+        // through the unified 2-way merge planner in `switch`.
         match target_commit {
             Some(target_commit) => map_switch_preflight_plan(
                 switch::ensure_switch_clean_or_force_with_plan(false, target_commit, output).await,
@@ -1387,130 +1404,20 @@ async fn run_checkout(
 
 /// Preflight guard for `checkout -b/-B <new> <start-point>`.
 ///
-/// When `HEAD` is unborn and `--force` is not set (`CFP-05`, #719 / TC-0389 /
-/// `t2015#4`), allow the checkout when no untracked file would be overwritten
-/// and every staged/tracked entry already matches `target_commit` identically.
-/// Differing staged entries or dirty tracked files fail closed with
-/// `LBR-CONFLICT-002` without creating `<new>` or mutating `HEAD`/worktree.
+/// Delegates to the unified 2-way merge planner (`CSR2-03`, #676 / #719 /
+/// TC-0389 / `t2015#4`) for both committed and unborn `HEAD`, allowing
+/// matching index entries and non-conflicting staged-only paths to carry over
+/// while failing closed (`LBR-CONFLICT-002`) on target-tree conflicts or
+/// untracked overwrites without creating `<new>` or mutating `HEAD`/worktree.
 async fn ensure_checkout_create_clean_or_force_with_plan(
-    previous_commit: Option<&str>,
+    _previous_commit: Option<&str>,
     force: bool,
     target_commit: ObjectHash,
     output: &OutputConfig,
 ) -> Result<switch::SwitchTransitionPlan, CheckoutError> {
-    if previous_commit.is_none() && !force {
-        map_switch_preflight(switch::ensure_no_untracked_overwrite(target_commit))?;
-
-        let index_path = crate::utils::path::try_index()
-            .map_err(|err| map_switch_error(switch::SwitchError::StatusCheck(err.to_string())))?;
-        let index = git_internal::internal::index::Index::load(&index_path)
-            .map_err(|err| map_switch_error(switch::SwitchError::StatusCheck(err.to_string())))?;
-
-        let has_unmerged = !index.tracked_entries(1).is_empty()
-            || !index.tracked_entries(2).is_empty()
-            || !index.tracked_entries(3).is_empty();
-        if has_unmerged {
-            return map_switch_preflight_plan(
-                switch::ensure_switch_clean_or_force_with_plan(false, target_commit, output).await,
-            );
-        }
-
-        if !index.tracked_entries(0).is_empty() {
-            let target_tree = crate::command::status::load_head_tree_snapshot(&target_commit)
-                .map_err(|err| {
-                    map_switch_error(switch::SwitchError::StatusCheck(err.to_string()))
-                })?;
-            let staged_diff = crate::command::status::changes_to_be_committed_with_head(
-                &index,
-                Some(&target_tree),
-            );
-            let unstaged = crate::command::status::changes_to_be_staged().map_err(|err| {
-                map_switch_error(switch::SwitchError::StatusCheck(err.to_string()))
-            })?;
-
-            let mut conflicting: Vec<PathBuf> = Vec::new();
-            for entry in index.tracked_entries(0) {
-                if entry.flags.intent_to_add {
-                    conflicting.push(PathBuf::from(&entry.name));
-                }
-            }
-            conflicting.extend(staged_diff.new);
-            conflicting.extend(staged_diff.modified);
-            conflicting.extend(unstaged.modified);
-            conflicting.extend(unstaged.deleted);
-
-            if !conflicting.is_empty() {
-                conflicting.sort();
-                conflicting.dedup();
-                let list = conflicting
-                    .iter()
-                    .map(|p| format!("\t{}", crate::utils::util::path_to_string(p)))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                return Err(CheckoutError::DelegatedCli(
-                    CliError::fatal(format!(
-                        "Your local changes to the following files would be overwritten by checkout:\n{list}"
-                    ))
-                    .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-                    .with_hint(
-                        "Please commit your changes or stash them before you switch branches.",
-                    ),
-                ));
-            }
-
-            let empty_preserve = HashSet::new();
-            restore::preflight_worktree_restore_to_commit_with_options(
-                &target_commit,
-                false,
-                &empty_preserve,
-            )
-            .await
-            .map_err(|err| CheckoutError::DelegatedCli(CliError::from(err)))?;
-            return Ok(switch::SwitchTransitionPlan::default());
-        }
-    }
-
     map_switch_preflight_plan(
         switch::ensure_switch_clean_or_force_with_plan(force, target_commit, output).await,
     )
-}
-
-/// Returns `true` when the repository's index and tracked working tree already
-/// match `target_commit` identically (no staged diff vs `target_commit`, no
-/// unmerged or intent-to-add index entries, and no tracked worktree changes or
-/// deletions).
-///
-/// Used exclusively by `checkout` when returning from an unborn orphan branch
-/// to an existing attached local branch (issues/676, ADR-I676-01).
-fn unborn_index_and_worktree_match_commit(
-    target_commit: ObjectHash,
-) -> Result<bool, switch::SwitchError> {
-    let index_path = crate::utils::path::try_index()
-        .map_err(|err| switch::SwitchError::StatusCheck(err.to_string()))?;
-    let index = git_internal::internal::index::Index::load(&index_path)
-        .map_err(|err| switch::SwitchError::StatusCheck(err.to_string()))?;
-    if !index.tracked_entries(1).is_empty()
-        || !index.tracked_entries(2).is_empty()
-        || !index.tracked_entries(3).is_empty()
-        || index
-            .tracked_entries(0)
-            .iter()
-            .any(|entry| entry.flags.intent_to_add)
-    {
-        return Ok(false);
-    }
-
-    let target_tree = crate::command::status::load_head_tree_snapshot(&target_commit)
-        .map_err(|err| switch::SwitchError::StatusCheck(err.to_string()))?;
-    if !crate::command::status::changes_to_be_committed_with_head(&index, Some(&target_tree))
-        .is_empty()
-    {
-        return Ok(false);
-    }
-
-    let unstaged = crate::command::status::changes_to_be_staged()
-        .map_err(|err| switch::SwitchError::StatusCheck(err.to_string()))?;
-    Ok(unstaged.deleted.is_empty() && unstaged.modified.is_empty())
 }
 
 /// Git's `checkout <token>` disambiguation (issues/522): a token that resolves
@@ -1663,7 +1570,10 @@ async fn index_matches_path(token: &str) -> Result<bool, CheckoutError> {
     }))
 }
 
-async fn restore_checkout_paths(args: CheckoutArgs) -> Result<CheckoutOutput, CheckoutError> {
+async fn restore_checkout_paths(
+    args: CheckoutArgs,
+    output: &OutputConfig,
+) -> Result<CheckoutOutput, CheckoutError> {
     if args.new_branch.is_some() {
         return Err(CheckoutError::InvalidPathMode("-b".to_string()));
     }
@@ -1784,7 +1694,9 @@ async fn restore_checkout_paths(args: CheckoutArgs) -> Result<CheckoutOutput, Ch
         pathspec_file_nul: false,
         no_progress: args.no_progress,
     };
-    let restore = restore::execute_to_output(restore_args)
+    let progress_mode =
+        resolve_checkout_progress_mode(args.progress.as_deref(), args.no_progress, output);
+    let restore = restore::execute_to_output_with_progress(restore_args, progress_mode)
         .await
         .map_err(CheckoutError::DelegatedCli)?;
     let was_detached = previous_branch.is_none();
@@ -8203,6 +8115,15 @@ fn short_oid(oid: &str) -> String {
 fn silent_child_output(output: &OutputConfig) -> OutputConfig {
     let mut child = output.child_output_config();
     child.quiet = true;
+    if !output.is_json()
+        && matches!(
+            output.progress_preference,
+            crate::utils::output::ProgressPreference::Text
+                | crate::utils::output::ProgressPreference::Json
+        )
+    {
+        child.progress_preference = output.progress_preference;
+    }
     child
 }
 

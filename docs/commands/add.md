@@ -633,3 +633,7 @@ remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`
 > `completions` run in that layout.
 
 Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+## Wave AF Notes (`GIC-03`)
+
+- **In-place hashing & parallel batching (`GIC-03` / `#611`)**: uses in-place object hashing (`tiered.rs` / `object.rs`) and hoisted ignore/pathspec evaluation with parallel staging batches for large `add` workloads.
+- **Object-index batch replay hook (`GII-16` AC3)**: debug builds support `LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH` to verify zero per-object enqueues and batched replay transactions.

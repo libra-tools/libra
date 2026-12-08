@@ -473,3 +473,7 @@ Git 或双布局树还包括 `.git/info/exclude`——和 `core.excludesFile`）
 > `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
 
 operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。
+## Wave AF 补充说明（`GIC-03`）
+
+- **就地哈希与并行批处理（`GIC-03` / `#611`）**：引入 `tiered.rs` / `object.rs` 就地对象哈希、规则提升与并行批写优化大规模 `add` 吞吐。
+- **批量回放统计钩子（`GII-16` AC3）**：debug 构建支持 `LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH` 验证逐对象入队为 0 与批量回放事务计数。

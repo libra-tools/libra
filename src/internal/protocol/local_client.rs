@@ -471,6 +471,23 @@ impl LocalClient {
                 repo_path: absolute.join(".libra"),
                 source_type: RepoType::LibraRepo,
             })
+        } else if let Some(resolved_gitdir) = crate::utils::util::resolve_repo_gitdir(&absolute) {
+            if is_libra_storage_dir(&resolved_gitdir) {
+                Ok(Self {
+                    repo_path: resolved_gitdir,
+                    source_type: RepoType::LibraRepo,
+                })
+            } else if resolved_gitdir.join("HEAD").try_exists().unwrap_or(false) {
+                Ok(Self {
+                    repo_path: resolved_gitdir,
+                    source_type: RepoType::GitRepo,
+                })
+            } else {
+                Err(IoError::other(format!(
+                    "No valid Git directory structure found at: {}",
+                    absolute.display()
+                )))
+            }
         } else {
             Err(IoError::other(format!(
                 "No valid Git directory structure found at: {}",

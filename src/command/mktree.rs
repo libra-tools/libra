@@ -160,10 +160,7 @@ fn run_mktree_reader<R: BufRead, W: Write>(
     let mut saw_any_record_for_batch = false;
     let mut stored_empty_tree: Option<ObjectHash> = None;
 
-    loop {
-        let Some(record) = read_record_bounded(reader, delim, &mut total_bytes)? else {
-            break;
-        };
+    while let Some(record) = read_record_bounded(reader, delim, &mut total_bytes)? {
         if record.is_empty() {
             if args.batch {
                 check_mktree_batch_limit(&mut batch_count)?;

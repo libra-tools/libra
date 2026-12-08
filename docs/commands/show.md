@@ -408,3 +408,7 @@ but I expected it" bugs in agent tooling.
 ## Wave AE Notes (`DFP-28`)
 
 - Applies per-driver `diff.<driver>.xfuncname` and `diff.<driver>.funcname` hunk-header patterns when rendering commit patches.
+## Wave AF Notes (`LSD-22`, `LSD-25`, `LSD-26`)
+
+- Adds `--full-diff` and `--no-color-moved-ws` (with `blocks`/`zebra`/`dimmed-zebra` moved-line rendering, `DEFER-DIFF-14`).
+- Applies `--diff-filter` per-file across all `show` modes (including root commits, hyphenated filter values, and exit-`129` `unknown change class` diagnostics).

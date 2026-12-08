@@ -1784,6 +1784,7 @@ fn first_message_line(message: &str) -> String {
 struct CommitMessageSettings {
     needs_editor: bool,
     mode: CleanupMode,
+    cleanup_is_explicit: bool,
     comment_char: char,
     verbose: bool,
     editor_cmd: Option<String>,
@@ -1861,6 +1862,7 @@ async fn resolve_commit_message_settings(
         || args.reedit_message.is_some()
         || (!has_noninteractive_message_source && !args.no_edit);
 
+    let cleanup_is_explicit = args.cleanup.is_some();
     let mode = match args.cleanup {
         Some(mode) => mode,
         None => match read_cascaded_config_value(LocalIdentityTarget::CurrentRepo, "commit.cleanup")
@@ -1912,6 +1914,7 @@ async fn resolve_commit_message_settings(
     Ok(CommitMessageSettings {
         needs_editor,
         mode,
+        cleanup_is_explicit,
         comment_char,
         verbose,
         editor_cmd,
@@ -3825,6 +3828,7 @@ async fn resolve_final_message(
     let CommitMessageSettings {
         needs_editor,
         mut mode,
+        cleanup_is_explicit,
         comment_char,
         verbose,
         editor_cmd,
@@ -4069,13 +4073,15 @@ async fn resolve_final_message(
                 eprintln!("{diff}");
             }
         }
-        // Git's `default` and `scissors` cleanup both carry an "if the message is
-        // edited" clause: `default` is strip-when-edited / whitespace-otherwise, and
-        // `scissors` truncates at the scissors marker only when edited. No editor
-        // opened here, so both resolve to whitespace (comment/scissors lines kept);
-        // every other mode is applied as-is.
+        // Git's `default` cleanup degrades to `whitespace` when no editor
+        // opens. Explicit CLI `--cleanup=scissors` always applies `scissors`
+        // (truncating at the column-0 cut line even on `-F` without `-e`,
+        // CSN-13 / #982), whereas config-only `commit.cleanup=scissors` with
+        // no editor degrades to `whitespace` so `commit --no-edit` preserves
+        // prepared `MERGE_MSG`/`SQUASH_MSG` cut-line blocks (`t7600#17`).
         let effective_mode = match mode {
-            CleanupMode::Default | CleanupMode::Scissors => CleanupMode::Whitespace,
+            CleanupMode::Default => CleanupMode::Whitespace,
+            CleanupMode::Scissors if !cleanup_is_explicit => CleanupMode::Whitespace,
             other => other,
         };
         cleanup_commit_message_with_comment_char(&prepared_buffer, effective_mode, comment_char)
@@ -4118,7 +4124,8 @@ async fn resolve_final_message(
             template_is_untouched(&resolved, &cleaned_template, mode)
         } else if needs_editor {
             let effective_mode = match mode {
-                CleanupMode::Default | CleanupMode::Scissors => CleanupMode::Whitespace,
+                CleanupMode::Default => CleanupMode::Whitespace,
+                CleanupMode::Scissors if !cleanup_is_explicit => CleanupMode::Whitespace,
                 other => other,
             };
             let cleaned_template =
@@ -4540,14 +4547,13 @@ fn truncate_at_scissors_with_comment_char(message: &str, comment_char: char) -> 
     for chunk in message.split_inclusive('\n') {
         let line = chunk.strip_suffix('\n').unwrap_or(chunk);
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if line
-            .trim_start()
-            .strip_prefix(comment_char)
-            .is_some_and(|rest| {
-                rest.trim_start()
-                    .starts_with("------------------------ >8 ")
-            })
-        {
+        // Match Git's `wt_status_locate_end`: only column-0 scissors markers
+        // (`<comment_char> ------------------------ >8 ------------------------`)
+        // trigger truncation; indented markers are preserved as ordinary content.
+        if line.strip_prefix(comment_char).is_some_and(|rest| {
+            rest.trim_start()
+                .starts_with("------------------------ >8 ")
+        }) {
             return message[..offset].to_string();
         }
         offset += chunk.len();

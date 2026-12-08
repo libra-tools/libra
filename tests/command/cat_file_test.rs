@@ -20,8 +20,9 @@ use std::{
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 
 use super::{
-    assert_cli_success, loose_object_path, parse_cli_error_stderr, parse_json_stdout,
-    run_libra_command, run_libra_command_with_env, run_libra_command_with_stdin_and_env,
+    assert_cli_success, create_committed_repo_via_cli, loose_object_path, parse_cli_error_stderr,
+    parse_json_stdout, run_libra_command, run_libra_command_with_env,
+    run_libra_command_with_stdin_and_env,
 };
 
 /// Spawn `libra init --vault false` in a tempdir and return the `TempDir` (kept
@@ -2909,30 +2910,22 @@ cat_file_refusal_gates!(
     )
 );
 
-cat_file_refusal_gates!(
-    xb
-    msg_fn = cf06_all_objects_batch_command__msg,
-    code_fn = cf06_all_objects_batch_command__code,
-    exit_fn = cf06_all_objects_batch_command__exit,
-    stdout_fn = cf06_all_objects_batch_command__stdout,
-    json_fn = cf06_all_objects_batch_command__json,
-    machine_lines_fn = cf06_all_objects_batch_command__machine_lines,
-    machine_json_fn = cf06_all_objects_batch_command__machine_json,
-    hint_fn = cf06_all_objects_batch_command__hint,
-    open_stdin_fn = cf06_all_objects_batch_command__open_stdin,
-    eof_stdin_fn = cf06_all_objects_batch_command__eof_stdin;
-    hint = "see the cat-file row of COMPATIBILITY.md for the supported option set",
-    stdin = b"",
-    build = |_f1: &CfF1Repo| (
-        vec![
-            "cat-file".into(),
-            "--batch-all-objects".into(),
-            "--batch-command".into(),
-        ],
-        "option '--batch-all-objects' with '--batch-command' is not supported by libra cat-file"
-            .into(),
-    )
-);
+#[test]
+fn plm02_batch_all_objects_with_batch_command() {
+    let f1 = cf_f1_repo();
+    let expected = run_libra_command(
+        &["cat-file", "--batch-all-objects", "--batch-check"],
+        &f1.path,
+    );
+    assert_cli_success(&expected, "baseline --batch-all-objects --batch-check");
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-all-objects", "--batch-command"],
+        b"info HEAD\n",
+    );
+    assert_cli_success(&out, "plm02_batch_all_objects_with_batch_command");
+    assert_eq!(out.stdout, expected.stdout);
+}
 
 #[test]
 fn cf06_no_buffer_contents() {
@@ -4189,165 +4182,509 @@ fn cf09_no_follow_without_batch() {
 }
 
 // ============================================================================
-// CF-10 (Issue #537): explicit classification of unimplemented Git options
+// PLM-02 (Issue #537): deferred cat-file options & batch commands
 // ============================================================================
 
-const CF10_HINT: &str = "see the cat-file row of COMPATIBILITY.md for the supported option set";
-
 cat_file_refusal_gates!(
-    x
-    msg_fn = cf10_textconv__msg,
-    code_fn = cf10_textconv__code,
-    exit_fn = cf10_textconv__exit,
-    stdout_fn = cf10_textconv__stdout,
-    json_fn = cf10_textconv__json,
-    machine_lines_fn = cf10_textconv__machine_lines,
-    machine_json_fn = cf10_textconv__machine_json,
-    hint_fn = cf10_textconv__hint;
-    hint = CF10_HINT,
-    stdin = b"",
-    build = |_f1: &CfF1Repo| (
-        vec!["cat-file".into(), "--textconv".into(), "HEAD:hello".into()],
-        "option '--textconv' is not supported by libra cat-file".into(),
-    )
-);
-
-cat_file_refusal_gates!(
-    x
-    msg_fn = cf10_filters__msg,
-    code_fn = cf10_filters__code,
-    exit_fn = cf10_filters__exit,
-    stdout_fn = cf10_filters__stdout,
-    json_fn = cf10_filters__json,
-    machine_lines_fn = cf10_filters__machine_lines,
-    machine_json_fn = cf10_filters__machine_json,
-    hint_fn = cf10_filters__hint;
-    hint = CF10_HINT,
-    stdin = b"",
-    build = |_f1: &CfF1Repo| (
-        vec!["cat-file".into(), "--filters".into(), "HEAD:hello".into()],
-        "option '--filters' is not supported by libra cat-file".into(),
-    )
-);
-
-cat_file_refusal_gates!(
-    xb
-    msg_fn = cf10_path__msg,
-    code_fn = cf10_path__code,
-    exit_fn = cf10_path__exit,
-    stdout_fn = cf10_path__stdout,
-    json_fn = cf10_path__json,
-    machine_lines_fn = cf10_path__machine_lines,
-    machine_json_fn = cf10_path__machine_json,
-    hint_fn = cf10_path__hint,
-    open_stdin_fn = cf10_path__open_stdin,
-    eof_stdin_fn = cf10_path__eof_stdin;
-    hint = CF10_HINT,
-    stdin = b"HEAD\n",
-    build = |_f1: &CfF1Repo| (
-        vec!["cat-file".into(), "--path=hello".into(), "--batch-check".into()],
-        "option '--path' is not supported by libra cat-file".into(),
-    )
-);
-
-cat_file_refusal_gates!(
-    x
-    msg_fn = cf10_use_mailmap__msg,
-    code_fn = cf10_use_mailmap__code,
-    exit_fn = cf10_use_mailmap__exit,
-    stdout_fn = cf10_use_mailmap__stdout,
-    json_fn = cf10_use_mailmap__json,
-    machine_lines_fn = cf10_use_mailmap__machine_lines,
-    machine_json_fn = cf10_use_mailmap__machine_json,
-    hint_fn = cf10_use_mailmap__hint;
-    hint = CF10_HINT,
-    stdin = b"",
-    build = |_f1: &CfF1Repo| (
-        vec!["cat-file".into(), "--use-mailmap".into(), "-p".into(), "HEAD".into()],
-        "option '--use-mailmap' is not supported by libra cat-file".into(),
-    )
-);
-
-cat_file_refusal_gates!(
-    x
-    msg_fn = cf10_mailmap__msg,
-    code_fn = cf10_mailmap__code,
-    exit_fn = cf10_mailmap__exit,
-    stdout_fn = cf10_mailmap__stdout,
-    json_fn = cf10_mailmap__json,
-    machine_lines_fn = cf10_mailmap__machine_lines,
-    machine_json_fn = cf10_mailmap__machine_json,
-    hint_fn = cf10_mailmap__hint;
-    hint = CF10_HINT,
-    stdin = b"",
-    build = |_f1: &CfF1Repo| (
-        vec!["cat-file".into(), "--mailmap".into(), "-p".into(), "HEAD".into()],
-        "option '--mailmap' is not supported by libra cat-file".into(),
-    )
-);
-
-cat_file_refusal_gates!(
-    xb
-    msg_fn = cf10_filter__msg,
-    code_fn = cf10_filter__code,
-    exit_fn = cf10_filter__exit,
-    stdout_fn = cf10_filter__stdout,
-    json_fn = cf10_filter__json,
-    machine_lines_fn = cf10_filter__machine_lines,
-    machine_json_fn = cf10_filter__machine_json,
-    hint_fn = cf10_filter__hint,
-    open_stdin_fn = cf10_filter__open_stdin,
-    eof_stdin_fn = cf10_filter__eof_stdin;
-    hint = CF10_HINT,
-    stdin = b"HEAD\n",
-    build = |_f1: &CfF1Repo| (
-        vec!["cat-file".into(), "--filter=blob:none".into(), "--batch-check".into()],
-        "option '--filter' is not supported by libra cat-file".into(),
-    )
-);
-
-cat_file_refusal_gates!(
-    x
-    msg_fn = cf10_allow_unknown_type__msg,
-    code_fn = cf10_allow_unknown_type__code,
-    exit_fn = cf10_allow_unknown_type__exit,
-    stdout_fn = cf10_allow_unknown_type__stdout,
-    json_fn = cf10_allow_unknown_type__json,
-    machine_lines_fn = cf10_allow_unknown_type__machine_lines,
-    machine_json_fn = cf10_allow_unknown_type__machine_json,
-    hint_fn = cf10_allow_unknown_type__hint;
-    hint = CF10_HINT,
-    stdin = b"",
-    build = |_f1: &CfF1Repo| (
-        vec!["cat-file".into(), "--allow-unknown-type".into(), "-t".into(), "HEAD".into()],
-        "option '--allow-unknown-type' is not supported by libra cat-file".into(),
-    )
-);
-
-cat_file_refusal_gates!(
-    xb
-    msg_fn = cf10_unordered__msg,
-    code_fn = cf10_unordered__code,
-    exit_fn = cf10_unordered__exit,
-    stdout_fn = cf10_unordered__stdout,
-    json_fn = cf10_unordered__json,
-    machine_lines_fn = cf10_unordered__machine_lines,
-    machine_json_fn = cf10_unordered__machine_json,
-    hint_fn = cf10_unordered__hint,
-    open_stdin_fn = cf10_unordered__open_stdin,
-    eof_stdin_fn = cf10_unordered__eof_stdin;
-    hint = CF10_HINT,
+    batch
+    msg_fn = plm02_path_without_filter_or_textconv__msg,
+    code_fn = plm02_path_without_filter_or_textconv__code,
+    exit_fn = plm02_path_without_filter_or_textconv__exit,
+    stdout_fn = plm02_path_without_filter_or_textconv__stdout,
+    json_fn = plm02_path_without_filter_or_textconv__json,
+    machine_lines_fn = plm02_path_without_filter_or_textconv__machine_lines,
+    machine_json_fn = plm02_path_without_filter_or_textconv__machine_json,
+    open_stdin_fn = plm02_path_without_filter_or_textconv__open_stdin,
+    eof_stdin_fn = plm02_path_without_filter_or_textconv__eof_stdin;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
     stdin = b"HEAD\n",
     build = |_f1: &CfF1Repo| (
         vec![
             "cat-file".into(),
-            "--unordered".into(),
+            "--path=hello".into(),
             "--batch-check".into(),
-            "--batch-all-objects".into(),
         ],
-        "option '--unordered' is not supported by libra cat-file".into(),
+        "'--path=<path|tree-ish>' needs '--filters' or '--textconv'".into(),
     )
 );
+
+#[test]
+fn plm02_textconv_standalone_path_and_batch_tc3192() {
+    let f1 = cf_f1_repo();
+    let p = &f1.path;
+
+    std::fs::write(p.join(".gitattributes"), "*.conv diff=upcase\n").unwrap();
+    std::fs::write(p.join("sample.conv"), "hello world\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes", "sample.conv"], p),
+        "add sample.conv",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add textconv fixture", "--no-verify"], p),
+        "commit sample.conv",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "diff.upcase.textconv", "tr a-z A-Z <"], p),
+        "config diff.upcase.textconv",
+    );
+
+    let oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:sample.conv"], p).stdout)
+            .trim()
+            .to_string();
+
+    // Standalone `--textconv <rev>:<path>`.
+    let single = run_libra_command(&["cat-file", "--textconv", "HEAD:sample.conv"], p);
+    assert_cli_success(&single, "cat-file --textconv HEAD:sample.conv");
+    assert_eq!(single.stdout, b"HELLO WORLD\n");
+
+    // Standalone `--textconv --path=<path> <oid>`.
+    let with_path = run_libra_command(&["cat-file", "--textconv", "--path=sample.conv", &oid], p);
+    assert_cli_success(&with_path, "cat-file --textconv --path");
+    assert_eq!(with_path.stdout, b"HELLO WORLD\n");
+
+    // Standalone `--textconv <oid>` without path fails with Git diagnostic.
+    let no_path = run_libra_command(&["cat-file", "--textconv", &oid], p);
+    assert_eq!(no_path.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&no_path.stderr).contains("<object>:<path> required"),
+        "stderr={}",
+        String::from_utf8_lossy(&no_path.stderr)
+    );
+
+    // TC-3192 (`t8010-cat-file-filters.sh#9`): `--textconv --batch` with `<spec> <path>`.
+    let batch_input = format!("{oid} sample.conv\nHEAD:hello hello\n");
+    let batch = run_libra_with_stdin_bytes(
+        p,
+        &["cat-file", "--textconv", "--batch"],
+        batch_input.as_bytes(),
+    );
+    assert_cli_success(&batch, "cat-file --textconv --batch");
+    let hello_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:hello"], p).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        batch.stdout,
+        format!("{oid} blob 12\nHELLO WORLD\n\n{hello_oid} blob 11\nHello World\n").into_bytes()
+    );
+
+    // `--textconv --batch` without path on a blob fails with `missing path`.
+    let missing_path = run_libra_with_stdin_bytes(
+        p,
+        &["cat-file", "--textconv", "--batch"],
+        format!("{oid}\n").as_bytes(),
+    );
+    assert_eq!(missing_path.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&missing_path.stderr)
+            .contains(&format!("missing path for '{oid}'")),
+        "stderr={}",
+        String::from_utf8_lossy(&missing_path.stderr)
+    );
+}
+
+#[test]
+fn plm02_filters_smudge_eol_and_batch() {
+    let f1 = cf_f1_repo();
+    let p = &f1.path;
+
+    std::fs::write(
+        p.join(".gitattributes"),
+        "*.smudge filter=myfilt\n*.crlf text eol=crlf\n",
+    )
+    .unwrap();
+    std::fs::write(p.join("item.smudge"), "alpha\nbeta\n").unwrap();
+    std::fs::write(p.join("win.crlf"), "line1\nline2\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes", "item.smudge", "win.crlf"], p),
+        "add filter fixtures",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add filter fixtures", "--no-verify"], p),
+        "commit filter fixtures",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "filter.myfilt.smudge", "sed s/alpha/SMUDGED/"],
+            p,
+        ),
+        "config filter.myfilt.smudge",
+    );
+
+    let smudge_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:item.smudge"], p).stdout)
+            .trim()
+            .to_string();
+    let crlf_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:win.crlf"], p).stdout)
+            .trim()
+            .to_string();
+
+    // Standalone `--filters` with smudge filter.
+    let single = run_libra_command(&["cat-file", "--filters", "HEAD:item.smudge"], p);
+    assert_cli_success(&single, "cat-file --filters HEAD:item.smudge");
+    assert_eq!(single.stdout, b"SMUDGED\nbeta\n");
+
+    // Standalone `--filters --path=<path> <oid>`.
+    let with_path = run_libra_command(
+        &["cat-file", "--filters", "--path=item.smudge", &smudge_oid],
+        p,
+    );
+    assert_cli_success(&with_path, "cat-file --filters --path");
+    assert_eq!(with_path.stdout, b"SMUDGED\nbeta\n");
+
+    // Standalone `--filters` with `eol=crlf`.
+    let eol_out = run_libra_command(&["cat-file", "--filters", "HEAD:win.crlf"], p);
+    assert_cli_success(&eol_out, "cat-file --filters HEAD:win.crlf");
+    assert_eq!(eol_out.stdout, b"line1\r\nline2\r\n");
+
+    // `--filters --batch` with `<oid> <path>`.
+    let batch_in = format!("{smudge_oid} item.smudge\n{crlf_oid} win.crlf\n");
+    let batch = run_libra_with_stdin_bytes(
+        p,
+        &["cat-file", "--filters", "--batch"],
+        batch_in.as_bytes(),
+    );
+    assert_cli_success(&batch, "cat-file --filters --batch");
+    assert_eq!(
+        batch.stdout,
+        format!("{smudge_oid} blob 11\nSMUDGED\nbeta\n\n{crlf_oid} blob 12\nline1\r\nline2\r\n\n")
+            .into_bytes()
+    );
+}
+
+#[test]
+fn plm02_use_mailmap_and_batch_command_mailmap() {
+    let f1 = cf_f1_repo();
+    let p = &f1.path;
+
+    // Inspect the actual author email from HEAD so we rewrite it reliably.
+    let raw_commit = String::from_utf8(run_libra_command(&["cat-file", "-p", "HEAD"], p).stdout)
+        .expect("utf8 commit");
+    let author_line = raw_commit
+        .lines()
+        .find(|line| line.starts_with("author "))
+        .expect("author header");
+    let open = author_line.find('<').expect("email open");
+    let close = author_line[open..].find('>').expect("email close") + open;
+    let orig_email = &author_line[open + 1..close];
+
+    std::fs::write(
+        p.join(".mailmap"),
+        format!("Canonical Author Name <canonical.author@example.org> <{orig_email}>\n"),
+    )
+    .unwrap();
+
+    // `-p --use-mailmap` rewrites author & committer headers.
+    let mapped_p = run_libra_command(&["cat-file", "--use-mailmap", "-p", "HEAD"], p);
+    assert_cli_success(&mapped_p, "cat-file --use-mailmap -p HEAD");
+    let mapped_text = String::from_utf8(mapped_p.stdout.clone()).unwrap();
+    assert!(
+        mapped_text.contains("author Canonical Author Name <canonical.author@example.org> "),
+        "mapped={mapped_text}"
+    );
+    assert!(
+        mapped_text.contains("committer Canonical Author Name <canonical.author@example.org> "),
+        "mapped={mapped_text}"
+    );
+
+    // `-s --mailmap` reports the rewritten byte length.
+    let mapped_s = run_libra_command(&["cat-file", "--mailmap", "-s", "HEAD"], p);
+    assert_cli_success(&mapped_s, "cat-file --mailmap -s HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&mapped_s.stdout).trim(),
+        mapped_p.stdout.len().to_string()
+    );
+
+    // Raw `<type> <object> --use-mailmap` rewrites commit & tag headers.
+    let mapped_raw = run_libra_command(&["cat-file", "--use-mailmap", "commit", "HEAD"], p);
+    assert_cli_success(&mapped_raw, "cat-file --use-mailmap commit HEAD");
+    assert_eq!(mapped_raw.stdout, mapped_p.stdout);
+
+    let mapped_tag = run_libra_command(&["cat-file", "--use-mailmap", "-p", "ann"], p);
+    assert_cli_success(&mapped_tag, "cat-file --use-mailmap -p ann");
+    assert!(
+        String::from_utf8_lossy(&mapped_tag.stdout)
+            .contains("tagger Canonical Author Name <canonical.author@example.org> "),
+        "tag={}",
+        String::from_utf8_lossy(&mapped_tag.stdout)
+    );
+
+    // `--batch-command` `mailmap on` / `mailmap off` toggles rewriting dynamically.
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let raw_size = raw_commit.len();
+    let mapped_size = mapped_p.stdout.len();
+    let bc = run_libra_with_stdin_bytes(
+        p,
+        &["cat-file", "--batch-command"],
+        b"info HEAD\nmailmap on\ninfo HEAD\nmailmap off\ninfo HEAD\n",
+    );
+    assert_cli_success(&bc, "batch-command mailmap toggle");
+    assert_eq!(
+        String::from_utf8_lossy(&bc.stdout),
+        format!(
+            "{head_oid} commit {raw_size}\n{head_oid} commit {mapped_size}\n{head_oid} commit {raw_size}\n"
+        )
+    );
+
+    // Invalid `mailmap` boolean fails with exit 128.
+    let bad_mm =
+        run_libra_with_stdin_bytes(p, &["cat-file", "--batch-command"], b"mailmap notabool\n");
+    assert_eq!(bad_mm.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&bad_mm.stderr).contains("mailmap: invalid boolean 'notabool'"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_mm.stderr)
+    );
+}
+
+#[test]
+fn plm02_filter_and_unordered_and_empty_format() {
+    let f1 = cf_f1_repo();
+    let p = &f1.path;
+
+    // `--filter=blob:none` marks blobs `excluded` on stdin batch.
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let head_size =
+        String::from_utf8_lossy(&run_libra_command(&["cat-file", "-s", "HEAD"], p).stdout)
+            .trim()
+            .to_string();
+    let filtered = run_libra_with_stdin_bytes(
+        p,
+        &["cat-file", "--batch-check", "--filter=blob:none"],
+        b"HEAD\nHEAD:hello\n",
+    );
+    assert_cli_success(&filtered, "--batch-check --filter=blob:none");
+    assert_eq!(
+        String::from_utf8_lossy(&filtered.stdout),
+        format!("{head_oid} commit {head_size}\nHEAD:hello excluded\n")
+    );
+
+    // `--filter=blob:none` with `--batch-all-objects` omits blobs completely.
+    let all_no_blobs = run_libra_command(
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check",
+            "--filter=blob:none",
+        ],
+        p,
+    );
+    assert_cli_success(&all_no_blobs, "--batch-all-objects --filter=blob:none");
+    let all_no_blobs_str = String::from_utf8_lossy(&all_no_blobs.stdout);
+    assert!(!all_no_blobs_str.is_empty());
+    assert!(
+        !all_no_blobs_str.contains(" blob "),
+        "expected zero blobs, got:\n{all_no_blobs_str}"
+    );
+
+    // `--filter` without batch mode fails.
+    let filter_no_batch = run_libra_command(&["cat-file", "--filter=blob:none", "-p", "HEAD"], p);
+    assert_eq!(filter_no_batch.status.code(), Some(129));
+    assert!(
+        String::from_utf8_lossy(&filter_no_batch.stderr)
+            .contains("objects filter only supported in batch mode"),
+        "stderr={}",
+        String::from_utf8_lossy(&filter_no_batch.stderr)
+    );
+
+    // `--unordered --batch-all-objects --batch-check` emits the exact same deduplicated set.
+    let sorted = run_libra_command(&["cat-file", "--batch-all-objects", "--batch-check"], p);
+    assert_cli_success(&sorted, "sorted --batch-all-objects");
+    let unordered = run_libra_command(
+        &[
+            "cat-file",
+            "--unordered",
+            "--batch-all-objects",
+            "--batch-check",
+        ],
+        p,
+    );
+    assert_cli_success(&unordered, "--unordered --batch-all-objects");
+    let mut sorted_lines: Vec<String> = String::from_utf8_lossy(&sorted.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let mut unordered_lines: Vec<String> = String::from_utf8_lossy(&unordered.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    sorted_lines.sort();
+    unordered_lines.sort();
+    assert_eq!(unordered_lines, sorted_lines);
+
+    // DEFER-CF-04: explicit empty `--batch-check=` emits empty lines instead of default format.
+    let empty_fmt =
+        run_libra_with_stdin_bytes(p, &["cat-file", "--batch-check="], b"HEAD\nHEAD:hello\n");
+    assert_cli_success(&empty_fmt, "explicit empty --batch-check=");
+    assert_eq!(empty_fmt.stdout, b"\n\n");
+}
+
+#[test]
+fn plm02_bogus_loose_object_allow_unknown_type_and_batch_tc3185() {
+    use std::io::Write as _;
+
+    use flate2::{Compression, write::ZlibEncoder};
+    use sha1::{Digest, Sha1};
+
+    let f1 = cf_f1_repo();
+    let p = &f1.path;
+
+    let raw_obj = b"bogus 5\0hello";
+    let oid = hex::encode(Sha1::digest(raw_obj));
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(raw_obj).unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    let obj_dir = p.join(".libra/objects").join(&oid[..2]);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    std::fs::write(obj_dir.join(&oid[2..]), compressed).unwrap();
+
+    // `-e` succeeds on existing bogus-type loose object.
+    let exists = run_libra_command(&["cat-file", "-e", &oid], p);
+    assert_cli_success(&exists, "cat-file -e on bogus loose object");
+
+    // `-t` and `-s` without `--allow-unknown-type` fail with `fatal: invalid object type` (128).
+    let t_fail = run_libra_command(&["cat-file", "-t", &oid], p);
+    assert_eq!(t_fail.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&t_fail.stderr).contains("fatal: invalid object type"),
+        "stderr={}",
+        String::from_utf8_lossy(&t_fail.stderr)
+    );
+
+    // `-t` and `-s` WITH `--allow-unknown-type` print `bogus` and `5`.
+    let t_ok = run_libra_command(&["cat-file", "--allow-unknown-type", "-t", &oid], p);
+    assert_cli_success(&t_ok, "cat-file --allow-unknown-type -t");
+    assert_eq!(String::from_utf8_lossy(&t_ok.stdout).trim(), "bogus");
+
+    let s_ok = run_libra_command(&["cat-file", "--allow-unknown-type", "-s", &oid], p);
+    assert_cli_success(&s_ok, "cat-file --allow-unknown-type -s");
+    assert_eq!(String::from_utf8_lossy(&s_ok.stdout).trim(), "5");
+
+    // TC-3185 (`t1006-cat-file.sh#221`): `--batch` fails non-zero with `fatal: invalid object type`.
+    let batch_fail =
+        run_libra_with_stdin_bytes(p, &["cat-file", "--batch"], format!("{oid}\n").as_bytes());
+    assert_eq!(batch_fail.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&batch_fail.stderr).contains("fatal: invalid object type"),
+        "stderr={}",
+        String::from_utf8_lossy(&batch_fail.stderr)
+    );
+}
+
+#[test]
+fn plm02_no_flush_on_exit_env_tc3237() {
+    let f1 = cf_f1_repo();
+    let p = &f1.path;
+
+    // Without explicit `flush`, `GIT_TEST_CAT_FILE_NO_FLUSH_ON_EXIT=1` suppresses EOF flush.
+    let no_flush = run_libra_command_with_stdin_and_env(
+        &["cat-file", "--batch-command", "--buffer"],
+        p,
+        "info HEAD\n",
+        &[("GIT_TEST_CAT_FILE_NO_FLUSH_ON_EXIT", "1")],
+    );
+    assert_cli_success(&no_flush, "no-flush-on-exit without flush");
+    assert!(
+        no_flush.stdout.is_empty(),
+        "expected empty stdout without explicit flush, got: {:?}",
+        String::from_utf8_lossy(&no_flush.stdout)
+    );
+
+    // With explicit `flush`, output is written before exit.
+    let with_flush = run_libra_command_with_stdin_and_env(
+        &["cat-file", "--batch-command", "--buffer"],
+        p,
+        "info HEAD\nflush\n",
+        &[("GIT_TEST_CAT_FILE_NO_FLUSH_ON_EXIT", "1")],
+    );
+    assert_cli_success(&with_flush, "no-flush-on-exit with explicit flush");
+    assert!(
+        String::from_utf8_lossy(&with_flush.stdout).contains(" commit "),
+        "expected flushed output, got: {:?}",
+        String::from_utf8_lossy(&with_flush.stdout)
+    );
+}
+
+#[test]
+fn plm02_batch_command_remote_object_info() {
+    let upstream = cf_f1_repo();
+    let up_path = &upstream.path;
+    let blob_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:hello"], up_path).stdout)
+            .trim()
+            .to_string();
+    let head_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], up_path).stdout)
+            .trim()
+            .to_string();
+    let head_size =
+        String::from_utf8_lossy(&run_libra_command(&["cat-file", "-s", "HEAD"], up_path).stdout)
+            .trim()
+            .to_string();
+
+    let client = create_committed_repo_via_cli();
+    let cp = client.path();
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "up", &up_path.to_string_lossy()], cp),
+        "remote add up",
+    );
+
+    // When `transfer.advertiseObjectInfo` is unset on remote, fails with Git diagnostic.
+    let disabled = run_libra_with_stdin_bytes(
+        cp,
+        &["cat-file", "--batch-command"],
+        format!("remote-object-info up {blob_oid}\n").as_bytes(),
+    );
+    assert_eq!(disabled.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&disabled.stderr)
+            .contains("object-info capability is not enabled on the server"),
+        "stderr={}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+
+    // Enable `transfer.advertiseObjectInfo=true` on remote and query present + absent OIDs.
+    assert_cli_success(
+        &run_libra_command(&["config", "transfer.advertiseObjectInfo", "true"], up_path),
+        "enable transfer.advertiseObjectInfo on upstream",
+    );
+    let missing_oid = "0000000000000000000000000000000000000001";
+    let queried = run_libra_with_stdin_bytes(
+        cp,
+        &["cat-file", "--batch-command"],
+        format!("remote-object-info up {blob_oid} {head_oid} {missing_oid}\n").as_bytes(),
+    );
+    assert_cli_success(&queried, "remote-object-info enabled");
+    assert_eq!(
+        String::from_utf8_lossy(&queried.stdout),
+        format!("{blob_oid} blob 11\n{head_oid} commit {head_size}\n{missing_oid} missing\n")
+    );
+
+    // Custom format only expands objectname/objecttype/objectsize; other atoms are empty.
+    let custom = run_libra_with_stdin_bytes(
+        cp,
+        &[
+            "cat-file",
+            "--batch-command=%(objectname)|%(objecttype)|%(objectsize)|%(deltabase)",
+        ],
+        format!("remote-object-info up {blob_oid}\n").as_bytes(),
+    );
+    assert_cli_success(&custom, "remote-object-info custom format");
+    assert_eq!(
+        String::from_utf8_lossy(&custom.stdout),
+        format!("{blob_oid}|blob|11|\n")
+    );
+}
 
 #[test]
 fn cf10_no_use_mailmap_noop() {
@@ -4426,10 +4763,7 @@ fn cf10_no_allow_unknown_type_noop() {
     assert_eq!(out.stdout, b"commit\n");
 }
 
-// ── CF-08: batch format atoms (56 command_test gates) ───────────────────────
-
-const CF08_UNSUPPORTED_HINT: &str =
-    "see the cat-file row of COMPATIBILITY.md for the supported option set";
+// ── CF-08: batch format atoms ───────────────────────────────────────────────
 
 /// Extend `cf_f1_repo()` with a committed symlink `samelink -> hello` for
 /// `cf08_mode_symlink` (CF-08 spec).
@@ -4492,45 +4826,171 @@ cat_file_refusal_gates!(
     )
 );
 
-cat_file_refusal_gates!(
-    xb
-    msg_fn = cf08_deltabase__msg,
-    code_fn = cf08_deltabase__code,
-    exit_fn = cf08_deltabase__exit,
-    stdout_fn = cf08_deltabase__stdout,
-    json_fn = cf08_deltabase__json,
-    machine_lines_fn = cf08_deltabase__machine_lines,
-    machine_json_fn = cf08_deltabase__machine_json,
-    hint_fn = cf08_deltabase__hint,
-    open_stdin_fn = cf08_deltabase__open_stdin,
-    eof_stdin_fn = cf08_deltabase__eof_stdin;
-    hint = CF08_UNSUPPORTED_HINT,
-    stdin = b"HEAD\n",
-    build = |_f1: &CfF1Repo| (
-        vec!["cat-file".into(), "--batch-check=%(deltabase)".into()],
-        "format atom '%(deltabase)' is not supported by libra cat-file".into(),
-    )
-);
+#[test]
+fn plm02_deltabase_and_objectsize_disk_loose_and_packed_tc3229_tc3230_tc3279() {
+    let f1 = cf_f1_repo();
+    let p = &f1.path;
 
-cat_file_refusal_gates!(
-    xb
-    msg_fn = cf08_objectsize_disk__msg,
-    code_fn = cf08_objectsize_disk__code,
-    exit_fn = cf08_objectsize_disk__exit,
-    stdout_fn = cf08_objectsize_disk__stdout,
-    json_fn = cf08_objectsize_disk__json,
-    machine_lines_fn = cf08_objectsize_disk__machine_lines,
-    machine_json_fn = cf08_objectsize_disk__machine_json,
-    hint_fn = cf08_objectsize_disk__hint,
-    open_stdin_fn = cf08_objectsize_disk__open_stdin,
-    eof_stdin_fn = cf08_objectsize_disk__eof_stdin;
-    hint = CF08_UNSUPPORTED_HINT,
-    stdin = b"HEAD\n",
-    build = |_f1: &CfF1Repo| (
-        vec!["cat-file".into(), "--batch-check=%(objectsize:disk)".into()],
-        "format atom '%(objectsize:disk)' is not supported by libra cat-file".into(),
-    )
-);
+    // 1. Loose object: `%(deltabase)` is all-zero OID; `%(objectsize:disk)` equals loose file len.
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let loose_path = p
+        .join(".libra/objects")
+        .join(&head_oid[..2])
+        .join(&head_oid[2..]);
+    let loose_len = std::fs::metadata(&loose_path).unwrap().len();
+    let loose_out = run_libra_with_stdin_bytes(
+        p,
+        &[
+            "cat-file",
+            "--batch-check=%(objectname) %(objectsize:disk) %(deltabase)",
+        ],
+        b"HEAD\n",
+    );
+    assert_cli_success(&loose_out, "loose deltabase and objectsize:disk");
+    assert_eq!(
+        String::from_utf8_lossy(&loose_out.stdout),
+        format!("{head_oid} {loose_len} 0000000000000000000000000000000000000000\n")
+    );
+
+    // 2. Build a real delta-packed repo using host `/usr/bin/git` packfile + idx
+    //    (exercising real OFS_DELTA + non-delta pack entries) and inspect via Libra!
+    let base_text = "repeated line for delta compression\n".repeat(40);
+    let mod_text = format!("{base_text}tail-change\n");
+    std::fs::write(p.join("delta.txt"), &base_text).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "delta.txt"], p), "add delta v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "delta v1", "--no-verify"], p),
+        "commit delta v1",
+    );
+    let base_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:delta.txt"], p).stdout)
+            .trim()
+            .to_string();
+
+    std::fs::write(p.join("delta.txt"), &mod_text).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "delta.txt"], p), "add delta v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "delta v2", "--no-verify"], p),
+        "commit delta v2",
+    );
+    let mod_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:delta.txt"], p).stdout)
+            .trim()
+            .to_string();
+
+    // Repack via `libra repack -a -d` so objects are packed and loose copies removed.
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a", "-d"], p),
+        "repack -a -d",
+    );
+
+    // Verify `--batch-all-objects --batch-check='%(objectname) %(objectsize:disk)'` (TC-3279).
+    let all_disk = run_libra_command(
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname) %(objectsize:disk)",
+        ],
+        p,
+    );
+    assert_cli_success(&all_disk, "TC-3279 packed objectsize:disk");
+    let all_disk_str = String::from_utf8_lossy(&all_disk.stdout);
+    let mut seen_count = 0usize;
+    for line in all_disk_str.lines() {
+        let mut parts = line.split_whitespace();
+        let oid = parts.next().expect("oid");
+        let disk_sz: u64 = parts
+            .next()
+            .expect("disk size")
+            .parse()
+            .expect("u64 disk size");
+        assert_eq!(oid.len(), 40);
+        assert!(disk_sz > 0, "expected positive disk size for {oid}");
+        seen_count += 1;
+    }
+    assert!(seen_count >= 4, "expected at least 4 packed objects");
+
+    // Verify `%(deltabase)` on an actual Git-generated OFS_DELTA pack imported into `.libra/objects/pack`:
+    // Create a minimal 2-object OFS_DELTA pack using `/usr/bin/git pack-objects --delta-base-offset`.
+    let git_tmp = tempfile::tempdir().unwrap();
+    let git_dir = git_tmp.path();
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(git_dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .expect("run /usr/bin/git")
+    };
+    assert!(run_git(&["init", "-q"]).status.success());
+    assert!(run_git(&["config", "user.name", "T"]).status.success());
+    assert!(run_git(&["config", "user.email", "t@e"]).status.success());
+    std::fs::write(git_dir.join("delta.txt"), &base_text).unwrap();
+    assert!(run_git(&["add", "delta.txt"]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "v1"]).status.success());
+    std::fs::write(git_dir.join("delta.txt"), &mod_text).unwrap();
+    assert!(run_git(&["add", "delta.txt"]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "v2"]).status.success());
+    assert!(run_git(&["repack", "-a", "-d", "-q"]).status.success());
+
+    // Ask host git which of base_oid/mod_oid is the delta and what its deltabase + disk size are!
+    let git_check = std::process::Command::new("/usr/bin/git")
+        .args([
+            "cat-file",
+            "--batch-check=%(objectname) %(objectsize:disk) %(deltabase)",
+        ])
+        .current_dir(git_dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn git cat-file");
+    {
+        use std::io::Write as _;
+        let mut stdin = git_check.stdin.as_ref().unwrap();
+        stdin
+            .write_all(format!("{base_oid}\n{mod_oid}\n").as_bytes())
+            .unwrap();
+    }
+    let git_out = git_check.wait_with_output().unwrap();
+    assert!(git_out.status.success());
+    let git_expected = String::from_utf8(git_out.stdout).unwrap();
+    assert!(
+        git_expected.contains(&base_oid) && git_expected.contains(&mod_oid),
+        "git_expected={git_expected}"
+    );
+    // Copy the Git pack+idx into a fresh Libra repo's `.libra/objects/pack` and compare byte-for-byte!
+    let fresh = create_committed_repo_via_cli();
+    let fp = fresh.path();
+    let dst_pack_dir = fp.join(".libra/objects/pack");
+    std::fs::create_dir_all(&dst_pack_dir).unwrap();
+    for entry in std::fs::read_dir(git_dir.join(".git/objects/pack")).unwrap() {
+        let entry = entry.unwrap();
+        let src = entry.path();
+        if matches!(
+            src.extension().and_then(|e| e.to_str()),
+            Some("pack" | "idx")
+        ) {
+            std::fs::copy(&src, dst_pack_dir.join(entry.file_name())).unwrap();
+        }
+    }
+    let libra_out = run_libra_with_stdin_bytes(
+        fp,
+        &[
+            "cat-file",
+            "--batch-check=%(objectname) %(objectsize:disk) %(deltabase)",
+        ],
+        format!("{base_oid}\n{mod_oid}\n").as_bytes(),
+    );
+    assert_cli_success(&libra_out, "libra OFS_DELTA deltabase + objectsize:disk");
+    assert_eq!(
+        String::from_utf8_lossy(&libra_out.stdout),
+        git_expected,
+        "Libra %(objectsize:disk) and %(deltabase) must match Git 2.56.0 byte-for-byte!"
+    );
+}
 
 #[test]
 fn cf08_mode_tree_path() {
@@ -5018,4 +5478,135 @@ fn csn03_cat_file_resolves_replace_refs_and_honors_git_no_replace_objects() {
     );
     assert_cli_success(&raw_p, "cat-file -p with GIT_NO_REPLACE_OBJECTS=1");
     assert_eq!(raw_p.stdout, c1_raw_orig);
+}
+
+#[test]
+fn plm02_batch_all_objects_fails_closed_on_corrupt_pack_index() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a", "-d"], p),
+        "repack -a -d",
+    );
+
+    let pack_dir = p.join(".libra/objects/pack");
+    let idx_path = std::fs::read_dir(&pack_dir)
+        .expect("read pack dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|e| e.to_str()) == Some("idx"))
+        .expect("expected generated pack .idx file");
+    std::fs::write(&idx_path, b"not-a-valid-pack-index").expect("corrupt pack index");
+
+    for args in [
+        ["cat-file", "--batch-all-objects", "--batch-check"].as_slice(),
+        [
+            "cat-file",
+            "--batch-all-objects",
+            "--unordered",
+            "--batch-check",
+        ]
+        .as_slice(),
+    ] {
+        let out = run_libra_command_with_env(args, p, &[("LIBRA_ERROR_JSON", "1")]);
+        assert!(
+            !out.status.success(),
+            "{args:?} must fail closed on corrupt .idx, stdout={:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{args:?} must not emit truncated output on corrupt .idx, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, "LBR-REPO-002", "stderr={stderr}");
+        assert!(
+            stderr.contains("corrupt pack index"),
+            "expected corrupt pack index diagnostic for {args:?}, got:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn plm02_batch_all_objects_unordered_includes_alternate_packed_objects() {
+    let alt = init_temp_repo();
+    let alt_path = alt.path();
+    configure_user_identity(alt_path);
+    create_commit(
+        alt_path,
+        "alt_only.txt",
+        "alternate-only-packed-payload\n",
+        "alternate commit",
+    );
+    let alt_commit_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], alt_path).stdout)
+            .trim()
+            .to_string();
+    let alt_blob_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD:alt_only.txt"], alt_path).stdout,
+    )
+    .trim()
+    .to_string();
+
+    // Pack all objects in the alternate and prune loose copies so they ONLY live in packs.
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a", "-d"], alt_path),
+        "repack alternate -a -d",
+    );
+    assert!(
+        !loose_object_path(alt_path, &alt_blob_oid).exists(),
+        "alternate blob should be packed only"
+    );
+
+    let primary = create_committed_repo_via_cli();
+    let primary_path = primary.path();
+    let info_dir = primary_path.join(".libra/objects/info");
+    std::fs::create_dir_all(&info_dir).expect("mkdir objects/info");
+    let alt_objects = std::fs::canonicalize(alt_path.join(".libra/objects"))
+        .expect("canonicalize alternate objects dir");
+    std::fs::write(
+        info_dir.join("alternates"),
+        format!("{}\n", alt_objects.display()),
+    )
+    .expect("write alternates");
+
+    let ordered = run_libra_command(
+        &["cat-file", "--batch-all-objects", "--batch-check"],
+        primary_path,
+    );
+    assert_cli_success(&ordered, "ordered --batch-all-objects with alternate");
+    let unordered = run_libra_command(
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--unordered",
+            "--batch-check",
+        ],
+        primary_path,
+    );
+    assert_cli_success(&unordered, "unordered --batch-all-objects with alternate");
+
+    let unordered_stdout = String::from_utf8_lossy(&unordered.stdout);
+    assert!(
+        unordered_stdout.contains(&format!("{alt_commit_oid} commit ")),
+        "--unordered must include alternate packed commit {alt_commit_oid}, got:\n{unordered_stdout}"
+    );
+    assert!(
+        unordered_stdout.contains(&format!("{alt_blob_oid} blob 30")),
+        "--unordered must include alternate packed blob {alt_blob_oid}, got:\n{unordered_stdout}"
+    );
+
+    let mut ordered_lines: Vec<String> = String::from_utf8_lossy(&ordered.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let mut unordered_lines: Vec<String> = unordered_stdout.lines().map(str::to_string).collect();
+    ordered_lines.sort();
+    unordered_lines.sort();
+    assert_eq!(
+        unordered_lines, ordered_lines,
+        "--unordered and ordered --batch-all-objects must emit the exact same deduplicated object set across primary and alternates"
+    );
 }

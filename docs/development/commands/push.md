@@ -403,3 +403,6 @@ ext:: with --namespace pushes and lists refs inside that namespace
 
 `RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `push` 经 `PushError::InvalidRemoteUrl` 映射为 `LBR-CLI-002` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略允许时，`ext::` 子进程接收 `GIT_EXT_SERVICE`、`GIT_EXT_SERVICE_NOPREFIX`、`GIT_NAMESPACE` 以及当前工作目录。`I1048-14`/`I1048-11` 通过 `src/internal/protocol/namespace.rs` 提供统一 namespace 解析与 `namespace_reference` 单引用原子 CAS、本地 `ls-remote` 完整 `refs/namespaces/...` 列举、`maintenance` GC 根、`fsck` 缺失目标报告以及 `cloud` 元数据投影/恢复；配合隐藏 stdio 服务端 `receive-pack`（`I1048-06`）与 `upload-pack`（`I1048-08`），`I1048-07` 已完成 `ext::` + `--namespace` 端到端推送/列表与 TC-2198 往返。
 - 2026-12-06（Wave AE `CFP-03`/`04`/`20`）：支持 `push.default`/`push.autoSetupRemote`/`HEAD` refspec/`tag <name>`/`-u :<branch>`、`+` 强制 refspec、`--signed[=<val>]`/`--no-signed`、`--receive-pack`/`--exec` push-cert + 服务端钩子、多远端 DWIM 跟踪提示，以及 `remotes.<group>` 展开与 `--atomic` 组拒止（`TC-2158`/`2266`）。
+## Wave AF（2026-12-07，`CFP-02` / `#531` 收口）
+
+- 关闭 `DEFER-PS-03/04/06/07/09/10` 与 `issues/531.md` `PS-05`：非 `--atomic` 部分推送（exit 1 & `! [rejected]`）、`pushRemote` > `pushDefault` > `remote` 级联、分离 HEAD/空仓 `--all`/`--branches`、匿名 `-u` config-only 原子上游及 TTY 自动 5 行进度。

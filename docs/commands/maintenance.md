@@ -129,3 +129,6 @@ libra --json maintenance status
 
 - [`libra gc`](./gc.md)
 - [`libra fsck`](./fsck.md)
+## Wave AF Notes (`CSR2-03`)
+
+- The `pack-refs` maintenance task shares loose-ref packing and `MaintenanceLock::shared` semantics with the new top-level [`libra pack-refs`](./pack-refs.md) command.

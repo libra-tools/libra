@@ -143,11 +143,30 @@ pub(crate) fn scan_rev_list_inputs(
 ) -> Vec<RevListInputItem> {
     let mut items = Vec::new();
     let mut idx = 0usize;
+    let mut end_of_options = false;
 
     while idx < args.len() {
         if args[idx] == "--" {
             items.push(RevListInputItem::DashDash);
             break;
+        }
+
+        if end_of_options {
+            items.push(RevListInputItem::Spec(
+                args[idx].to_string_lossy().into_owned(),
+            ));
+            idx += 1;
+            continue;
+        }
+
+        if args[idx] == "--end-of-options" {
+            items.push(RevListInputItem::Opt {
+                raw: "--end-of-options".to_string(),
+                is_global: false,
+            });
+            end_of_options = true;
+            idx += 1;
+            continue;
         }
 
         let span = option_value_span(args, idx, cmd);
@@ -445,17 +464,40 @@ fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)>
     None
 }
 
+/// Build Git's canonical namespace prefix (`refs/namespaces/<ns>/...`) from
+/// `GIT_NAMESPACE` (e.g. `foo/bar` -> `refs/namespaces/foo/refs/namespaces/bar/`).
+pub(crate) fn git_namespace_prefix(raw_ns: &str) -> Option<String> {
+    let mut prefix = String::new();
+    for segment in raw_ns.split('/') {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        prefix.push_str("refs/namespaces/");
+        prefix.push_str(trimmed);
+        prefix.push('/');
+    }
+    (!prefix.is_empty()).then_some(prefix)
+}
+
 /// Evaluate Git's `transfer.hideRefs` / `<section>.hideRefs` rules against a
 /// full ref name (ADR-RL-06 / RL-08 / Git `refs.c:1719-1771`).
 ///
 /// Rules are evaluated from back to front (last matching rule wins):
 /// - A leading `!` negates the match (unhides the ref).
-/// - A leading `^` (after optional `!`) is stripped (Libra has no ref
-///   namespaces, so `^` matches the same full ref name).
+/// - A leading `^` (after optional `!`) matches against the full unstripped
+///   ref name; without `^`, when `namespace_prefix` is active (e.g.
+///   `refs/namespaces/foo/`), rules match against the namespace-stripped name
+///   and refs outside that namespace do not match.
 /// - Trailing `/` characters are stripped from the pattern.
-/// - A rule matches iff `refname == pattern` or `refname` starts with
+/// - A rule matches iff `target == pattern` or `target` starts with
 ///   `pattern + "/"`.
-pub(crate) fn ref_is_hidden(refname: &str, rules: &[String]) -> bool {
+pub(crate) fn ref_is_hidden_in_namespace(
+    refname: &str,
+    rules: &[String],
+    namespace_prefix: Option<&str>,
+) -> bool {
+    let stripped = namespace_prefix.and_then(|prefix| refname.strip_prefix(prefix));
     for rule in rules.iter().rev() {
         let mut pattern = rule.as_str();
         let neg = if let Some(rest) = pattern.strip_prefix('!') {
@@ -464,20 +506,37 @@ pub(crate) fn ref_is_hidden(refname: &str, rules: &[String]) -> bool {
         } else {
             false
         };
-        if let Some(rest) = pattern.strip_prefix('^') {
+        let match_full = if let Some(rest) = pattern.strip_prefix('^') {
             pattern = rest;
-        }
+            true
+        } else {
+            false
+        };
+        let target = if match_full || namespace_prefix.is_none() {
+            refname
+        } else {
+            let Some(rel) = stripped else {
+                continue;
+            };
+            rel
+        };
         let trimmed = pattern.trim_end_matches('/');
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(rest) = refname.strip_prefix(trimmed)
+        if let Some(rest) = target.strip_prefix(trimmed)
             && (rest.is_empty() || rest.starts_with('/'))
         {
             return !neg;
         }
     }
     false
+}
+
+/// Evaluate Git's `transfer.hideRefs` / `<section>.hideRefs` rules against a
+/// full ref name without an active `GIT_NAMESPACE`.
+pub(crate) fn ref_is_hidden(refname: &str, rules: &[String]) -> bool {
+    ref_is_hidden_in_namespace(refname, rules, None)
 }
 
 fn is_global_option_token(token: &str, rev_list_cmd: &clap::Command) -> bool {

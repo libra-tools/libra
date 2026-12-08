@@ -1314,6 +1314,11 @@ pub struct FetchRepositoryResult {
     /// Git records these in FETCH_HEAD even when no local destination moved.
     #[serde(skip)]
     fetch_head_records: Vec<FetchHeadRecord>,
+    /// `(source_ref, destination_ref)` pairs for planned tracking updates
+    /// (`plan.update_tracking == true`), used by `pull -v` (`= [up to date]`)
+    /// and configured-remote branch resolution (`DEFER-PL-07`/`DEFER-PL-10`).
+    #[serde(skip)]
+    tracked_ref_mappings: Vec<(String, String)>,
 }
 
 impl FetchRepositoryResult {
@@ -1333,11 +1338,56 @@ impl FetchRepositoryResult {
             bytes_received: 0,
             pruned: Vec::new(),
             fetch_head_records: Vec::new(),
+            tracked_ref_mappings: Vec::new(),
         }
     }
 
     fn display_remote(&self) -> &str {
         self.display_remote.as_deref().unwrap_or(&self.url)
+    }
+
+    pub(crate) fn display_remote_name(&self) -> &str {
+        self.display_remote()
+    }
+
+    pub(crate) fn direct_fetch_head_lines(&self) -> Vec<String> {
+        self.fetch_head_records
+            .iter()
+            .filter(|record| !record.wrote_local_ref)
+            .map(format_fetch_head_plan_line)
+            .collect()
+    }
+
+    pub(crate) fn ref_update_lines(&self) -> Vec<String> {
+        self.refs_updated
+            .iter()
+            .map(format_fetch_ref_update_line)
+            .collect()
+    }
+
+    pub(crate) fn verbose_up_to_date_lines(&self) -> Vec<String> {
+        self.tracked_ref_mappings
+            .iter()
+            .filter(|(_, dst)| !self.refs_updated.iter().any(|u| u.remote_ref == *dst))
+            .map(|(src_ref, dst_ref)| {
+                let src = src_ref
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| src_ref.strip_prefix("refs/tags/"))
+                    .unwrap_or(src_ref);
+                let dst = dst_ref
+                    .strip_prefix("refs/remotes/")
+                    .or_else(|| dst_ref.strip_prefix("refs/tags/"))
+                    .unwrap_or(dst_ref);
+                format!(" = {:<17} {:<10} -> {dst}", "[up to date]", src)
+            })
+            .collect()
+    }
+
+    pub(crate) fn resolved_tracking_target(&self, source_ref: &str) -> Option<String> {
+        self.tracked_ref_mappings
+            .iter()
+            .find(|(src, _)| src == source_ref)
+            .map(|(_, dst)| dst.clone())
     }
 
     /// Release the fetch pack's `.keep` pin — call ONLY after the caller has
@@ -2577,6 +2627,32 @@ fn fetch_display_dst(update: &FetchRefUpdate, is_tag: bool) -> String {
         .to_string()
 }
 
+/// Format a single ref-update line in Git's `display_ref_update` layout
+/// (` <flag> <summary:<17> <src:<10> -> <dst>`).
+fn format_fetch_ref_update_line(update: &FetchRefUpdate) -> String {
+    let is_tag = update.remote_ref.starts_with("refs/tags/");
+    let src = fetch_display_src(update);
+    let dst = fetch_display_dst(update, is_tag);
+    let (flag, summary) = match &update.old_oid {
+        None if is_tag => ('*', "[new tag]".to_string()),
+        None if update.remote_ref.starts_with("refs/remotes/") => ('*', "[new branch]".to_string()),
+        None => ('*', "[new ref]".to_string()),
+        Some(old_oid) => {
+            let old_short = &old_oid[..7.min(old_oid.len())];
+            let new_short = &update.new_oid[..7.min(update.new_oid.len())];
+            if update.forced && is_tag {
+                // Git renders a forced tag move as ` t [tag update]`.
+                ('t', "[tag update]".to_string())
+            } else if update.forced {
+                ('+', format!("{old_short}...{new_short}"))
+            } else {
+                (' ', format!("{old_short}..{new_short}"))
+            }
+        }
+    };
+    format!(" {flag} {summary:<17} {src:<10} -> {dst}")
+}
+
 fn render_fetch_output(
     result: &FetchOutput,
     output: &OutputConfig,
@@ -2674,29 +2750,7 @@ fn render_fetch_output(
         // Git's `display_ref_update` layout (ADR-FP-05):
         // ` <flag> <summary:<17> <src:<10> -> <dst>`.
         for update in &remote.refs_updated {
-            let is_tag = update.remote_ref.starts_with("refs/tags/");
-            let src = fetch_display_src(update);
-            let dst = fetch_display_dst(update, is_tag);
-            let (flag, summary) = match &update.old_oid {
-                None if is_tag => ('*', "[new tag]".to_string()),
-                None if update.remote_ref.starts_with("refs/remotes/") => {
-                    ('*', "[new branch]".to_string())
-                }
-                None => ('*', "[new ref]".to_string()),
-                Some(old_oid) => {
-                    let old_short = &old_oid[..7.min(old_oid.len())];
-                    let new_short = &update.new_oid[..7.min(update.new_oid.len())];
-                    if update.forced && is_tag {
-                        // Git renders a forced tag move as ` t [tag update]`.
-                        ('t', "[tag update]".to_string())
-                    } else if update.forced {
-                        ('+', format!("{old_short}...{new_short}"))
-                    } else {
-                        (' ', format!("{old_short}..{new_short}"))
-                    }
-                }
-            };
-            writeln!(writer, " {flag} {summary:<17} {src:<10} -> {dst}")
+            writeln!(writer, "{}", format_fetch_ref_update_line(update))
                 .map_err(|error| CliError::io(format!("failed to write fetch output: {error}")))?;
         }
 
@@ -4075,6 +4129,48 @@ pub(crate) async fn fetch_refspec_for_pull(
     Ok((result, untracked_oid))
 }
 
+/// Fetch a configured remote using its configured `remote.<name>.fetch`
+/// refspecs for `libra pull <remote>` without an explicit refspec
+/// (`DEFER-PL-07`).
+pub(crate) async fn fetch_remote_default_for_pull(
+    remote_config: RemoteConfig,
+    depth: Option<usize>,
+    notes: bool,
+    output: &OutputConfig,
+) -> Result<FetchRepositoryResult, FetchError> {
+    let (result, _untracked_oid, rejection_error) = fetch_repository_with_result_internal(
+        remote_config,
+        FetchPlanMode::Standard {
+            branch: None,
+            single_branch: false,
+            refmap: None,
+            empty_config_fetches_head_only: false,
+        },
+        depth,
+        false,
+        None,
+        false,
+        false,
+        false,
+        notes,
+        output,
+        false,
+        &[],
+        false,
+        &[],
+        None,
+        None,
+        false,
+        false,
+    )
+    .await?;
+    if let Some(error) = rejection_error {
+        result.release_pack_pin();
+        return Err(error);
+    }
+    Ok(result)
+}
+
 /// Write `.libra/FETCH_HEAD` for a single fetched remote result (used by
 /// `libra pull` so `FETCH_HEAD` stays synchronized with the fetched ref).
 pub(crate) fn write_fetch_head_for_single_remote(
@@ -4335,6 +4431,7 @@ async fn fetch_repository_with_result_internal(
                 bytes_received: 0,
                 pruned: Vec::new(),
                 fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
             },
             None,
             None,
@@ -4469,6 +4566,7 @@ async fn fetch_repository_with_result_internal(
                     bytes_received: 0,
                     pruned: Vec::new(),
                     fetch_head_records: Vec::new(),
+                    tracked_ref_mappings: Vec::new(),
                 },
                 remote_head_oid,
                 Some(FetchError::RefUpdateRejected { message }),
@@ -4548,6 +4646,7 @@ async fn fetch_repository_with_result_internal(
                     bytes_received: 0,
                     pruned: Vec::new(),
                     fetch_head_records: Vec::new(),
+                    tracked_ref_mappings: Vec::new(),
                 },
                 remote_head_oid,
                 Some(FetchError::TagConflict { tags }),
@@ -4573,6 +4672,11 @@ async fn fetch_repository_with_result_internal(
             explicit_refspec,
             explicit_destination,
         );
+        let tracked_ref_mappings = ref_plans
+            .iter()
+            .filter(|plan| plan.update_tracking)
+            .map(|plan| (plan.reference._ref.clone(), plan.destination.clone()))
+            .collect();
         return Ok((
             FetchRepositoryResult {
                 pack_keep_sentinel: None,
@@ -4586,6 +4690,7 @@ async fn fetch_repository_with_result_internal(
                 bytes_received: 0,
                 pruned,
                 fetch_head_records,
+                tracked_ref_mappings,
             },
             remote_head_oid,
             None,
@@ -4628,6 +4733,7 @@ async fn fetch_repository_with_result_internal(
                     bytes_received: 0,
                     pruned: Vec::new(),
                     fetch_head_records: Vec::new(),
+                    tracked_ref_mappings: Vec::new(),
                 },
                 remote_head_oid,
                 Some(FetchError::RefUpdateRejected { message }),
@@ -4651,6 +4757,11 @@ async fn fetch_repository_with_result_internal(
             explicit_refspec,
             explicit_destination,
         );
+        let tracked_ref_mappings = ref_plans
+            .iter()
+            .filter(|plan| plan.update_tracking)
+            .map(|plan| (plan.reference._ref.clone(), plan.destination.clone()))
+            .collect();
         return Ok((
             FetchRepositoryResult {
                 pack_keep_sentinel: None,
@@ -4664,6 +4775,7 @@ async fn fetch_repository_with_result_internal(
                 bytes_received: 0,
                 pruned,
                 fetch_head_records,
+                tracked_ref_mappings,
             },
             remote_head_oid,
             None,
@@ -5048,6 +5160,7 @@ async fn fetch_repository_with_result_internal(
                 bytes_received,
                 pruned: Vec::new(),
                 fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
             },
             remote_head_oid,
             Some(FetchError::RefUpdateRejected { message }),
@@ -5090,6 +5203,7 @@ async fn fetch_repository_with_result_internal(
                 bytes_received,
                 pruned: Vec::new(),
                 fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
             },
             remote_head_oid,
             Some(FetchError::TagConflict { tags }),
@@ -5152,6 +5266,11 @@ async fn fetch_repository_with_result_internal(
             .find(|plan| !plan.update_tracking)
             .map(|plan| plan.reference._hash.clone())
     };
+    let tracked_ref_mappings = ref_plans
+        .iter()
+        .filter(|plan| plan.update_tracking)
+        .map(|plan| (plan.reference._ref.clone(), plan.destination.clone()))
+        .collect();
     let (pack_keep_lock, keep_sentinel) = build_keep_handles(pack_pin, keep_lock);
     Ok((
         FetchRepositoryResult {
@@ -5166,6 +5285,7 @@ async fn fetch_repository_with_result_internal(
             bytes_received,
             pruned,
             fetch_head_records,
+            tracked_ref_mappings,
         },
         resolved_direct_oid,
         None,
@@ -10929,6 +11049,7 @@ mod tests {
                 rejected: Vec::new(),
                 pruned: Vec::new(),
                 fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
             }],
         };
 
@@ -10992,6 +11113,7 @@ mod tests {
                 ],
                 pruned: Vec::new(),
                 fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
             }],
         };
 
@@ -11087,6 +11209,7 @@ mod tests {
                 rejected: Vec::new(),
                 pruned: Vec::new(),
                 fetch_head_records: records,
+                tracked_ref_mappings: Vec::new(),
             }],
         }
     }
@@ -11183,6 +11306,7 @@ mod tests {
                     merge_candidate: false,
                     wrote_local_ref: true,
                 }],
+                tracked_ref_mappings: Vec::new(),
             }],
         };
 
@@ -11429,6 +11553,7 @@ mod tests {
                     old_oid: Some("e".repeat(40)),
                 }],
                 fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
             }],
         };
 
@@ -11485,6 +11610,7 @@ mod tests {
                     old_oid: None,
                 }],
                 fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
             }],
         };
         let porcelain = format_fetch_porcelain(&output);
@@ -11763,6 +11889,7 @@ mod tests {
             bytes_received: 1,
             pruned: Vec::new(),
             fetch_head_records: Vec::new(),
+            tracked_ref_mappings: Vec::new(),
         };
         let cloned = result.clone();
         assert!(
@@ -12015,6 +12142,7 @@ mod tests {
             bytes_received: pack.len(),
             pruned: Vec::new(),
             fetch_head_records: Vec::new(),
+            tracked_ref_mappings: Vec::new(),
         };
         let (shared_hold, shared_install_lock, _, shared_pin) =
             super::write_pack_and_index(&pack, HashKind::Sha1, std::slice::from_ref(&prior))
@@ -13923,6 +14051,7 @@ mod tests {
                 merge_candidate: true,
                 wrote_local_ref: false,
             }],
+            tracked_ref_mappings: Vec::new(),
         };
         let json = serde_json::to_string(&result).expect("serialize FetchRepositoryResult");
         for secret in ["pw-secret", "q-tok-123", "f-tok-456"] {

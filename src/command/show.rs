@@ -74,7 +74,11 @@ pub(crate) const SHOW_PATHSPEC_SEPARATOR_FLAG: &str = "__libra-show-pathspec-sep
 #[command(after_help = SHOW_EXAMPLES)]
 pub struct ShowArgs {
     /// Only show files matching the diff-filter letters (lowercase excludes)
-    #[clap(long = "diff-filter", value_name = "FILTER")]
+    #[clap(
+        long = "diff-filter",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
     pub diff_filter: Option<String>,
     /// Apply `diff.<driver>.textconv` filters (the default for commit diffs;
     /// must be passed explicitly for `<rev>:<path>` and `:<path>` blobs)
@@ -100,8 +104,23 @@ pub struct ShowArgs {
     )]
     pub no_color_moved: bool,
     /// Whitespace rules for moved-line matching (`--color-moved-ws=<modes>`)
-    #[clap(long = "color-moved-ws", value_name = "modes", value_delimiter = ',')]
+    #[clap(
+        long = "color-moved-ws",
+        value_name = "modes",
+        value_delimiter = ',',
+        overrides_with = "no_color_moved_ws"
+    )]
     pub color_moved_ws: Vec<String>,
+    /// Do not ignore whitespace when performing move detection (last of
+    /// `--color-moved-ws`/`--no-color-moved-ws` wins)
+    #[clap(
+        long = "no-color-moved-ws",
+        overrides_with_all = ["color_moved_ws", "no_color_moved_ws"]
+    )]
+    pub no_color_moved_ws: bool,
+    /// Show the full commit diff instead of restricting the diff to pathspecs
+    #[clap(long = "full-diff")]
+    pub full_diff: bool,
     /// Render the patch body as a word-level diff (`--word-diff[=<mode>]`)
     #[clap(
         long = "word-diff",
@@ -413,6 +432,10 @@ pub async fn execute_safe(mut args: ShowArgs, output: &OutputConfig) -> CliResul
         args.date = Some(resolve_cli_date(&date)?);
     }
     validate_color_moved_args(&args)?;
+    crate::command::diff::parse_diff_filter(args.diff_filter.as_deref()).map_err(|error| {
+        CliError::command_usage(error.to_string())
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
     let _ = crate::command::commit::resolve_log_show_signature(
         args.show_signature,
         args.no_show_signature,
@@ -924,18 +947,24 @@ async fn show_commit(
 
     let diff_filter = crate::command::diff::parse_diff_filter(args.diff_filter.as_deref())
         .map_err(|error| {
-            CliError::fatal(error.to_string())
+            CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
         })?;
-    if let Some(filter) = &diff_filter
-        && let Some(mut engine) = commit_diff_output_for_show(&commit, args).await?
-    {
+    let matched_paths = show_effective_paths(&commit, &args.pathspec).await?;
+    if args.full_diff && !args.pathspec.is_empty() && matched_paths.is_empty() {
+        return Ok(String::new());
+    }
+    let filtered_engine = if let Some(filter) = &diff_filter {
+        let mut engine = commit_diff_output_for_show(&commit, args).await?;
         crate::command::diff::apply_diff_filter(&mut engine.files, filter);
         if engine.files.is_empty() {
             // Nothing matches: `show` prints nothing for this commit.
             return Ok(String::new());
         }
-    }
+        Some(engine)
+    } else {
+        None
+    };
     let mut output = String::new();
     let note_blocks = show_note_blocks(&commit, args).await;
     let notes = note_blocks
@@ -972,11 +1001,21 @@ async fn show_commit(
 
     // Render patch-style details when requested.
     if !args.no_patch {
-        let paths = show_effective_paths(&commit, &args.pathspec).await?;
+        let paths = if let Some(engine) = &filtered_engine {
+            engine
+                .files
+                .iter()
+                .map(|file| PathBuf::from(&file.path))
+                .collect()
+        } else if args.full_diff {
+            Vec::new()
+        } else {
+            matched_paths
+        };
 
         // `FIX-AD-01`: a pathspec that matches no changed path renders no
         // diff/stat block — an empty `paths` otherwise means "no filter".
-        if !args.pathspec.is_empty() && paths.is_empty() {
+        if !args.full_diff && !args.pathspec.is_empty() && paths.is_empty() {
         } else if let Some(param) = &args.dirstat {
             // `show --dirstat` replaces the patch with the directory-level
             // distribution, like Git.
@@ -1019,26 +1058,38 @@ async fn show_commit(
             // Show changed file names prefixed by their status letter (A/M/D),
             // tab-separated, matching `git show --name-status`.
             let changed_files = get_changed_files_for_commit(&commit, &paths).await?;
-            if !changed_files.is_empty() {
-                output.push('\n');
-                for file in changed_files {
-                    let status = match file.status {
-                        ChangeType::Added => "A",
-                        ChangeType::Modified => "M",
-                        ChangeType::Deleted => "D",
-                    };
-                    if let Some(filter) = &diff_filter
-                        && !filter.allows(status.chars().next().unwrap_or('M'))
-                    {
-                        continue;
-                    }
-                    output.push_str(&format!("{}\t{}\n", status, file.path.display()));
+            let mut rendered_lines = String::new();
+            for file in changed_files {
+                let status = match file.status {
+                    ChangeType::Added => "A",
+                    ChangeType::Modified => "M",
+                    ChangeType::Deleted => "D",
+                };
+                if let Some(filter) = &diff_filter
+                    && !filter.is_all_or_none()
+                    && !filter.allows(status.chars().next().unwrap_or('M'))
+                {
+                    continue;
                 }
+                rendered_lines.push_str(&format!("{}\t{}\n", status, file.path.display()));
+            }
+            if !rendered_lines.is_empty() {
+                output.push('\n');
+                output.push_str(&rendered_lines);
             }
         } else if args.raw {
             // Show the raw diff format, matching `git show --raw`:
             // `:<old-mode> <new-mode> <old-sha> <new-sha> <status>\t<path>`.
-            let raw_lines = raw_diff_lines_for_commit(&commit, &paths).await?;
+            let raw_lines = if let Some(engine) = &filtered_engine {
+                let text = crate::command::diff::render::format_diff_raw(engine, false, false);
+                if text.is_empty() {
+                    text
+                } else {
+                    format!("{}\n", text.trim_end_matches('\n'))
+                }
+            } else {
+                raw_diff_lines_for_commit(&commit, &paths).await?
+            };
             if !raw_lines.is_empty() {
                 output.push('\n');
                 output.push_str(&raw_lines);
@@ -1780,7 +1831,7 @@ fn build_show_diff_args(
             }
         }
     }
-    if !args.pathspec.is_empty() {
+    if !args.full_diff && !args.pathspec.is_empty() {
         argv.push("--".to_string());
         argv.extend(args.pathspec.iter().cloned());
     }
@@ -1796,18 +1847,16 @@ fn build_show_diff_args(
     Ok(diff_args)
 }
 
-/// Diff-engine output for a commit (helper for `--diff-filter` checks).
+/// Diff-engine output for a commit (including root commits against the empty
+/// tree, used for `--diff-filter` checks).
 async fn commit_diff_output_for_show(
     commit: &Commit,
     args: &ShowArgs,
-) -> CliResult<Option<crate::command::diff::DiffOutput>> {
-    if commit.parent_commit_ids.is_empty() {
-        return Ok(None);
-    }
+) -> CliResult<crate::command::diff::DiffOutput> {
     let diff_args = build_show_diff_args(commit, args, false)?;
-    Ok(Some(
-        crate::command::diff::run_diff_for_service(diff_args).await?,
-    ))
+    crate::command::diff::run_diff_for_service(diff_args)
+        .await
+        .map_err(map_show_diff_error)
 }
 
 /// Map `DiffError` into `CliError` while preserving `show`'s existing

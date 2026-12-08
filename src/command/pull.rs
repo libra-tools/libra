@@ -6,7 +6,7 @@ use clap::Parser;
 use git_internal::errors::GitError;
 use serde::Serialize;
 
-use super::{fetch, merge, rebase, stash, status};
+use super::{fetch, merge, rebase, status};
 use crate::{
     git_protocol::PKT_LINE_PROTOCOL_ERROR_PREFIX,
     internal::{
@@ -77,7 +77,6 @@ pub struct PullArgs {
     no_rebase: bool,
 
     /// Be more verbose (combines with -q/--quiet in command-line order)
-    #[allow(dead_code)] // Parsed and folded against `-q`/`--quiet` in `cli::rewrite_pull_args` (PL-07)
     #[clap(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
     verbose: u8,
 
@@ -124,7 +123,7 @@ pub struct PullArgs {
     no_ff: bool,
 
     /// Limit the fetch to the given number of commits from each tip (shallow fetch)
-    #[clap(long, conflicts_with = "rebase")]
+    #[clap(long)]
     depth: Option<usize>,
 
     /// Produce the merged tree but do not commit or move HEAD (ignored when rebasing diverged history)
@@ -154,8 +153,13 @@ pub struct PullArgs {
 
     /// Stash local (tracked) changes before integrating and re-apply them
     /// afterwards, so `pull` works on a dirty working tree.
-    #[clap(long)]
+    #[clap(long, overrides_with_all = ["autostash", "no_autostash"])]
     autostash: bool,
+
+    /// Do not automatically stash local changes before pulling, overriding
+    /// `pull.autostash`, `rebase.autostash`, and `merge.autostash`.
+    #[clap(long = "no-autostash", overrides_with_all = ["autostash", "no_autostash"])]
+    no_autostash: bool,
 
     /// Do not show the fetch progress meter, matching `git pull --no-progress`.
     #[clap(long = "no-progress")]
@@ -184,6 +188,14 @@ pub struct PullFetchResult {
     pub objects_fetched: usize,
     /// Bytes received in the fetch pack stream (0 when nothing was transferred).
     pub bytes_received: usize,
+    #[serde(skip)]
+    display_remote: Option<String>,
+    #[serde(skip)]
+    direct_fetch_head_lines: Vec<String>,
+    #[serde(skip)]
+    ref_update_lines: Vec<String>,
+    #[serde(skip)]
+    verbose_up_to_date_lines: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -231,6 +243,8 @@ pub struct PullOutput {
     pub merge: Option<PullMergeResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rebase: Option<PullRebaseResult>,
+    #[serde(skip)]
+    verbose: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -246,12 +260,14 @@ pub(crate) enum PullError {
     #[error("you are not currently on a branch")]
     DetachedHeadNoTarget { rebase: bool },
 
+    #[allow(dead_code)]
     #[error("pull --rebase is not supported on a detached HEAD")]
     DetachedHeadRebaseUnsupported,
 
     #[error("invalid value for '--rebase': '{0}'")]
     InvalidRebaseValue(String),
 
+    #[allow(dead_code)]
     #[error("--rebase={value} (rebase-merges) is not supported by libra pull")]
     UnsupportedRebaseMode { value: String },
 
@@ -266,6 +282,19 @@ pub(crate) enum PullError {
          `libra merge --continue` or `libra merge --abort`"
     )]
     MergeInProgress,
+
+    #[error("Pulling is not possible because you have unmerged files.")]
+    UnmergedFiles,
+
+    #[error(
+        "You asked to pull from the remote '{remote}', but did not specify\n\
+         a branch. Because this is not the default configured remote\n\
+         for your current branch, you must specify a branch on the command line."
+    )]
+    ConfiguredRemoteNoBranch { remote: String },
+
+    #[error("Need to specify how to reconcile divergent branches.")]
+    DivergentBranchesUnconfigured,
 
     #[error("cannot inspect this worktree's merge state: {0}")]
     LocalStateProbe(String),
@@ -305,6 +334,7 @@ pub(crate) enum PullError {
     #[error("pull failed during rebase phase: {0}")]
     Rebase(#[source] rebase::RebaseError),
 
+    #[allow(dead_code)]
     #[error("pull --autostash failed: {0}")]
     Autostash(String),
 
@@ -318,6 +348,7 @@ pub(crate) enum PullError {
         expected: &'static str,
     },
 
+    #[allow(dead_code)]
     #[error("unsupported config value '{value}' for '{key}': {reason}")]
     UnsupportedConfig {
         key: String,
@@ -363,6 +394,34 @@ impl From<PullError> for CliError {
                     .with_hint("finish it with 'libra merge --continue'")
                     .with_hint("or discard it with 'libra merge --abort'")
             }
+            PullError::UnmergedFiles => {
+                CliError::failure("Pulling is not possible because you have unmerged files.")
+                    .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                    .with_exit_code(1)
+                    .with_detail("phase", "merge")
+                    .with_hint(
+                        "Fix them up in the work tree, and then use 'libra add <file>' as appropriate to mark resolution and make a commit with 'libra commit'.",
+                    )
+            }
+            PullError::ConfiguredRemoteNoBranch { remote } => CliError::unprefixed_failure(format!(
+                "You asked to pull from the remote '{remote}', but did not specify\n\
+                 a branch. Because this is not the default configured remote\n\
+                 for your current branch, you must specify a branch on the command line."
+            ))
+            .with_stable_code(StableErrorCode::RepoStateInvalid),
+            PullError::DivergentBranchesUnconfigured => CliError::fatal(
+                "Need to specify how to reconcile divergent branches.",
+            )
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_hint(
+                "You have divergent branches and need to specify how to reconcile them by running one of:\n\
+                 \x20 libra config pull.rebase false  # merge\n\
+                 \x20 libra config pull.rebase true   # rebase\n\
+                 \x20 libra config pull.ff only       # fast-forward only",
+            )
+            .with_hint(
+                "You can also pass --rebase, --no-rebase, or --ff-only on the command line to override the configured default per invocation.",
+            ),
             PullError::LocalStateProbe(detail) => CliError::fatal(format!(
                 "cannot inspect this worktree's merge state: {detail}"
             ))
@@ -465,6 +524,7 @@ impl PullArgs {
             no_commit: false,
             commit: false,
             autostash: false,
+            no_autostash: false,
             no_progress: false,
             notes: false,
             allow_unrelated_histories: false,
@@ -478,6 +538,13 @@ enum PullFetchTarget {
         remote_branch: String,
         merge_target: String,
         rebase_target: String,
+    },
+    /// Configured remote without an explicit refspec (`DEFER-PL-07`): fetch
+    /// using `remote.<name>.fetch`, then integrate `branch.<current>.merge`
+    /// if the current branch tracks this remote, or fail with Git's guidance.
+    ConfiguredRemoteDefault {
+        remote_name: String,
+        branch_name: String,
     },
     /// Anonymous repository without a refspec (ADR-PL-07 / PL-10): fetch the
     /// remote's advertised `HEAD` (symbolic or detached) without writing a
@@ -504,6 +571,7 @@ enum FastForwardPolicy {
 enum RebaseMode {
     False,
     True,
+    Merges,
     Interactive,
 }
 
@@ -538,6 +606,11 @@ struct EffectivePullOptions {
     rebase_mode: RebaseMode,
     ff_only: bool,
     no_ff: bool,
+    /// Whether any reconciliation strategy (`--rebase`, `--no-rebase`, `--ff`,
+    /// `--no-ff`, `--ff-only`, `--squash`, `--no-commit`, `--commit`,
+    /// `--allow-unrelated-histories`, `branch.<name>.rebase`, `pull.rebase`,
+    /// `pull.ff`) was explicitly configured (`DEFER-PL-02`).
+    reconciliation_configured: bool,
 }
 
 impl EffectivePullOptions {
@@ -581,13 +654,12 @@ pub(crate) async fn run_pull(
     let cli_log = parse_cli_log_option(&args)?;
     let branch = current_branch_for_pull().await;
     let effective = resolve_effective_pull_options(&args, branch.as_deref()).await?;
-    let target = resolve_pull_target(&args, branch.clone(), effective.rebase()).await?;
-    // ADR-PL-08 / PL-11: detached HEAD with an explicit target only supports
-    // merge mode (including `--ff-only --rebase`, where `effective.rebase()` is
-    // false); rebase mode is refused before fetch.
-    if branch.is_none() && effective.rebase() {
-        return Err(PullError::DetachedHeadRebaseUnsupported);
-    }
+    let ResolvedPullTarget {
+        branch: target_branch,
+        upstream: mut target_upstream,
+        fetch_target,
+        remote_config,
+    } = resolve_pull_target(&args, branch.clone(), effective.rebase()).await?;
     // W2 r8 #2: a persisted merge must refuse the pull BEFORE the fetch — the
     // control slot only excludes concurrent control actions, and a fetch
     // would move FETCH_HEAD and the remote refs for a pull that has nowhere
@@ -595,6 +667,30 @@ pub(crate) async fn run_pull(
     if !effective.rebase() && merge::merge_in_progress().map_err(PullError::LocalStateProbe)? {
         return Err(PullError::MergeInProgress);
     }
+    // `DEFER-PL-03` (TC-2124): refuse an unmerged index before fetch with
+    // Git's exact diagnostic.
+    if merge::has_unmerged_index_entries().map_err(PullError::LocalStateProbe)? {
+        return Err(PullError::UnmergedFiles);
+    }
+    let pull_autostash_config = read_pull_autostash_config().await?;
+    let effective_rebase_autostash = if args.autostash {
+        true
+    } else if args.no_autostash {
+        false
+    } else if let Some(val) = pull_autostash_config {
+        val
+    } else if effective.requested_rebase.is_enabled() {
+        read_rebase_autostash_config().await?.unwrap_or(false)
+    } else {
+        false
+    };
+    let merge_autostash_override = if args.autostash {
+        Some(true)
+    } else if args.no_autostash {
+        Some(false)
+    } else {
+        pull_autostash_config
+    };
     // ADR-PL-02 / PL-05 / PL-15 (`builtin/pull.c:1079-1089`): when rebase was
     // requested (before `--ff-only` folding), run pre-fetch rebase checks so no
     // objects or remote-tracking refs are written on refusal.
@@ -602,8 +698,8 @@ pub(crate) async fn run_pull(
         if Head::current_commit().await.is_none() {
             // PL-05: unborn branch with staged index entries must fail before fetch.
             ensure_empty_index_for_unborn_pull_rebase()?;
-        } else if !args.autostash {
-            // PL-15: born branch without `--autostash` refuses tracked local changes.
+        } else if !effective_rebase_autostash {
+            // PL-15 / DEFER-PL-12: born branch without effective autostash refuses tracked local changes.
             ensure_clean_worktree_for_pull_rebase().await?;
         }
     }
@@ -612,15 +708,16 @@ pub(crate) async fn run_pull(
     let child_output = child_output_for_pull(output);
     let child_output =
         fetch::apply_no_progress(&child_output, args.no_progress).unwrap_or(child_output);
+    let verbose = args.verbose > 0;
 
-    let (fetch_result, merge_target, rebase_target) = match target.fetch_target {
+    let (fetch_result, merge_target, rebase_target) = match fetch_target {
         PullFetchTarget::Branch {
             remote_branch,
             merge_target,
             rebase_target,
         } => {
             let (fetch_result, untracked_oid) = fetch::fetch_refspec_for_pull(
-                target.remote_config.clone(),
+                remote_config,
                 remote_branch,
                 args.depth,
                 args.notes,
@@ -635,9 +732,67 @@ pub(crate) async fn run_pull(
             };
             (fetch_result, merge_target, rebase_target)
         }
+        PullFetchTarget::ConfiguredRemoteDefault {
+            remote_name,
+            branch_name,
+        } => {
+            let fetch_result = fetch::fetch_remote_default_for_pull(
+                remote_config,
+                args.depth,
+                args.notes,
+                &child_output,
+            )
+            .await
+            .map_err(PullError::Fetch)?;
+            fetch::write_fetch_head_for_single_remote(&fetch_result).map_err(PullError::Fetch)?;
+            fetch_result.release_pack_pin();
+
+            let branch_cfg = ConfigKv::branch_config(&branch_name).await.ok().flatten();
+            let Some(branch_cfg) = branch_cfg.filter(|cfg| cfg.remote == remote_name) else {
+                let partial_fetch = build_pull_fetch_result(fetch_result, false);
+                if !output.is_json() && !output.quiet {
+                    let stderr = std::io::stderr();
+                    let mut err_writer = stderr.lock();
+                    let _ = emit_pull_fetch_report(&mut err_writer, &partial_fetch, verbose);
+                }
+                return Err(PullError::ConfiguredRemoteNoBranch {
+                    remote: remote_name,
+                });
+            };
+            let full_merge_ref = if branch_cfg.merge.starts_with("refs/") {
+                branch_cfg.merge.clone()
+            } else {
+                format!("refs/heads/{}", branch_cfg.merge)
+            };
+            let short_branch = full_merge_ref
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&full_merge_ref)
+                .to_string();
+            let tracking_ref = fetch_result
+                .resolved_tracking_target(&full_merge_ref)
+                .unwrap_or_else(|| format!("refs/remotes/{remote_name}/{short_branch}"));
+            let upstream = format!("{remote_name}/{short_branch}");
+            target_upstream = upstream.clone();
+            let fetch_summary = build_pull_fetch_result(fetch_result, false);
+            return run_pull_integrate(
+                args,
+                output,
+                effective,
+                target_branch,
+                target_upstream,
+                fetch_summary,
+                tracking_ref,
+                upstream,
+                cli_log,
+                effective_rebase_autostash,
+                merge_autostash_override,
+                verbose,
+            )
+            .await;
+        }
         PullFetchTarget::RemoteHead => {
             let (fetch_result, head_oid) = fetch::fetch_remote_head_for_pull(
-                target.remote_config.clone(),
+                remote_config,
                 args.depth,
                 args.notes,
                 &child_output,
@@ -651,7 +806,38 @@ pub(crate) async fn run_pull(
     // FETCH_HEAD and ref updates have landed — release the pack's `.keep` pin now.
     fetch_result.release_pack_pin();
 
-    let fetch_summary = PullFetchResult {
+    let show_direct_fetch_head = args.repository.is_some();
+    let fetch_summary = build_pull_fetch_result(fetch_result, show_direct_fetch_head);
+    run_pull_integrate(
+        args,
+        output,
+        effective,
+        target_branch,
+        target_upstream,
+        fetch_summary,
+        merge_target,
+        rebase_target,
+        cli_log,
+        effective_rebase_autostash,
+        merge_autostash_override,
+        verbose,
+    )
+    .await
+}
+
+fn build_pull_fetch_result(
+    fetch_result: fetch::FetchRepositoryResult,
+    show_direct_fetch_head: bool,
+) -> PullFetchResult {
+    let display_remote = Some(fetch_result.display_remote_name().to_string());
+    let direct_fetch_head_lines = if show_direct_fetch_head {
+        fetch_result.direct_fetch_head_lines()
+    } else {
+        Vec::new()
+    };
+    let ref_update_lines = fetch_result.ref_update_lines();
+    let verbose_up_to_date_lines = fetch_result.verbose_up_to_date_lines();
+    PullFetchResult {
         remote: fetch_result.remote,
         url: fetch_result.url,
         refs_updated: fetch_result
@@ -665,7 +851,31 @@ pub(crate) async fn run_pull(
             .collect(),
         objects_fetched: fetch_result.objects_fetched,
         bytes_received: fetch_result.bytes_received,
-    };
+        display_remote,
+        direct_fetch_head_lines,
+        ref_update_lines,
+        verbose_up_to_date_lines,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_pull_integrate(
+    args: PullArgs,
+    output: &OutputConfig,
+    effective: EffectivePullOptions,
+    target_branch: Option<String>,
+    target_upstream: String,
+    fetch_summary: PullFetchResult,
+    merge_target: String,
+    rebase_target: String,
+    cli_log: Option<usize>,
+    effective_rebase_autostash: bool,
+    merge_autostash_override: Option<bool>,
+    verbose: bool,
+) -> Result<PullOutput, PullError> {
+    let child_output = child_output_for_pull(output);
+    let child_output =
+        fetch::apply_no_progress(&child_output, args.no_progress).unwrap_or(child_output);
 
     // ADR-PL-02 / PL-05 / PL-15 (`builtin/pull.c:1172-1176`): when effective
     // mode is rebase and HEAD is unborn (`pull_into_void`) or an ancestor of
@@ -679,16 +889,21 @@ pub(crate) async fn run_pull(
         false
     };
 
-    // `--autostash` on the REBASE path keeps the legacy push/pop wrap (rebase
-    // has no autostash machinery of its own — see COMPATIBILITY.md rebase
-    // row). The MERGE path (including fast-forwardable/unborn rebase dispatch
-    // above) uses the Git-faithful merge-owned autostash below (held on
-    // conflict rather than popped back into a conflicted tree).
-    // ADR-MG-01: the rebase path's gitlink gate lives inside
-    // `rebase::run_rebase_for_pull`, which runs AFTER this push — so the
-    // refusal has to be raised here, before the stash commit and the worktree
-    // reset it performs. (The merge path's own gate is already ahead of the
-    // merge-owned autostash.)
+    // `DEFER-PL-02`: when histories have diverged and the user specified no
+    // reconciliation policy via CLI or `pull.rebase`/`branch.<name>.rebase`/`pull.ff`,
+    // refuse with Git's exit-128 reconciliation guidance after reporting the fetch.
+    if !dispatch_rebase
+        && !effective.reconciliation_configured
+        && histories_are_divergent(&merge_target).await?
+    {
+        if !output.is_json() && !output.quiet {
+            let stderr = std::io::stderr();
+            let mut err_writer = stderr.lock();
+            let _ = emit_pull_fetch_report(&mut err_writer, &fetch_summary, verbose);
+        }
+        return Err(PullError::DivergentBranchesUnconfigured);
+    }
+
     if dispatch_rebase {
         // ADR-PL-09 / PL-09 (`builtin/pull.c:778-779`): warn only when truly
         // running rebase and CLI `--verify-signatures` was given.
@@ -699,21 +914,33 @@ pub(crate) async fn run_pull(
             .await
             .map_err(PullError::Rebase)?;
     }
-    let autostash_entry = if args.autostash && dispatch_rebase {
-        stash::autostash_push()
-            .await
-            .map_err(PullError::Autostash)?
-    } else {
-        None
-    };
 
-    // Capture the integrate result so the autostash can be popped afterwards
-    // even when the merge/rebase fails.
-    let integrate_result: Result<PullOutput, PullError> = if dispatch_rebase {
-        let rebase_result = if effective.rebase_mode == RebaseMode::Interactive {
-            rebase::run_interactive_rebase_for_pull(&rebase_target, &child_output).await
-        } else {
-            rebase::run_rebase_for_pull(&rebase_target, &child_output).await
+    if dispatch_rebase {
+        let rebase_result = match effective.rebase_mode {
+            RebaseMode::Interactive => {
+                rebase::run_interactive_rebase_for_pull(
+                    &rebase_target,
+                    effective_rebase_autostash,
+                    &child_output,
+                )
+                .await
+            }
+            RebaseMode::Merges => {
+                rebase::run_merges_rebase_for_pull(
+                    &rebase_target,
+                    effective_rebase_autostash,
+                    &child_output,
+                )
+                .await
+            }
+            RebaseMode::True | RebaseMode::False => {
+                rebase::run_rebase_for_pull(
+                    &rebase_target,
+                    effective_rebase_autostash,
+                    &child_output,
+                )
+                .await
+            }
         };
         match rebase_result {
             Ok(rebase_summary) => {
@@ -722,8 +949,8 @@ pub(crate) async fn run_pull(
                     "already-up-to-date" | "no-commits"
                 ) || rebase_summary.old_commit == rebase_summary.commit;
                 Ok(PullOutput {
-                    branch: target.branch,
-                    upstream: target.upstream,
+                    branch: target_branch,
+                    upstream: target_upstream,
                     fetch: fetch_summary,
                     merge: None,
                     rebase: Some(PullRebaseResult {
@@ -733,16 +960,16 @@ pub(crate) async fn run_pull(
                         replay_count: rebase_summary.replay_count,
                         up_to_date,
                     }),
+                    verbose,
                 })
             }
             Err(error) => Err(PullError::Rebase(error)),
         }
     } else {
-        // GC-PL-05 C-type / PL-08 / PL-09: read `merge.log` and
-        // `merge.verifySignatures` on every merge dispatch (including
-        // fast-forwardable rebase), even when CLI override flags are given,
-        // matching Git (`merge.log`/`merge.verifySignatures` are not read when
-        // genuinely rebasing).
+        // GC-PL-05 C-type / PL-08 / PL-09 / TC-2138: read `merge.log` and
+        // `pull.verifySignatures` -> `merge.verifySignatures` on every merge
+        // dispatch (including fast-forwardable rebase), even when CLI override
+        // flags are given, matching Git.
         let configured_merge_log = read_pull_merge_log_config().await?;
         let configured_verify_signatures = read_pull_merge_verify_signatures_config().await?;
         let effective_merge_log = if args.no_log {
@@ -767,7 +994,7 @@ pub(crate) async fn run_pull(
         };
         match merge::run_merge_for_pull_with_options(
             &merge_target,
-            &target.upstream,
+            &target_upstream,
             &child_output,
             merge::PullMergeOptions {
                 ff_only,
@@ -799,20 +1026,20 @@ pub(crate) async fn run_pull(
                 // established unsigned merge behavior rather than inheriting
                 // the public `merge` command's new signing default.
                 signing_policy: Some(crate::command::history_config::CommitSigningPolicy::Disable),
-                // `pull --autostash` on the merge path rides the Git-faithful
-                // merge-owned autostash (held on conflict, applied by
-                // --continue/--abort); with no flag, `merge.autostash` config
-                // is resolved inside the merge — matching `git pull`.
-                autostash: if args.autostash { Some(true) } else { None },
+                // `pull --autostash` / `--no-autostash` / `pull.autostash` on
+                // the merge path ride the Git-faithful merge-owned autostash;
+                // when unset, `merge.autostash` config is resolved inside merge.
+                autostash: merge_autostash_override,
                 preserve_held_autostash: false,
                 strategy_evaluation: None,
+                from_pull: true,
             },
         )
         .await
         {
             Ok(merge_result) => Ok(PullOutput {
-                branch: target.branch,
-                upstream: target.upstream,
+                branch: target_branch,
+                upstream: target_upstream,
                 fetch: fetch_summary,
                 merge: Some(PullMergeResult {
                     strategy: merge_result.strategy,
@@ -827,21 +1054,11 @@ pub(crate) async fn run_pull(
                     autostash: merge_result.autostash,
                 }),
                 rebase: None,
+                verbose,
             }),
             Err(error) => Err(PullError::Merge(error)),
         }
-    };
-
-    if let Some((id, raw_line)) = autostash_entry {
-        // Pop EXACTLY the entry this pull pushed — named by the push-time
-        // raw reflog line (immune even to a duplicate commit id another
-        // worktree pushed onto the shared stack meanwhile).
-        stash::autostash_pop_by_entry(&id, &raw_line)
-            .await
-            .map_err(PullError::Autostash)?;
     }
-
-    integrate_result
 }
 
 async fn current_branch_for_pull() -> Option<String> {
@@ -889,6 +1106,67 @@ async fn ensure_clean_worktree_for_pull_rebase() -> Result<(), PullError> {
     }
 
     Ok(())
+}
+
+async fn histories_are_divergent(merge_target: &str) -> Result<bool, PullError> {
+    let Some(head_id) = Head::current_commit().await else {
+        return Ok(false);
+    };
+    let Ok(target_id) = crate::utils::util::get_commit_base(merge_target).await else {
+        return Ok(false);
+    };
+    if head_id == target_id {
+        return Ok(false);
+    }
+    let head_is_ancestor =
+        crate::internal::merge_base::is_ancestor(&head_id, &target_id).map_err(|error| {
+            PullError::WorktreeStatus(format!(
+                "failed to check ancestry between HEAD and '{merge_target}': {error}"
+            ))
+        })?;
+    if head_is_ancestor {
+        return Ok(false);
+    }
+    let target_is_ancestor = crate::internal::merge_base::is_ancestor(&target_id, &head_id)
+        .map_err(|error| {
+            PullError::WorktreeStatus(format!(
+                "failed to check ancestry between '{merge_target}' and HEAD: {error}"
+            ))
+        })?;
+    if target_is_ancestor {
+        return Ok(false);
+    }
+    // Only consider histories divergent (requiring reconciliation policy) when
+    // they share a common ancestor; unrelated histories keep hitting merge's
+    // explicit `refusing to merge unrelated histories` refusal.
+    let base = crate::internal::merge_base::merge_base(&head_id, &target_id).map_err(|error| {
+        PullError::WorktreeStatus(format!(
+            "failed to compute merge base between HEAD and '{merge_target}': {error}"
+        ))
+    })?;
+    Ok(base.is_some())
+}
+
+async fn read_pull_autostash_config() -> Result<Option<bool>, PullError> {
+    read_pull_bool_config("pull.autostash").await
+}
+
+async fn read_rebase_autostash_config() -> Result<Option<bool>, PullError> {
+    read_pull_bool_config("rebase.autostash").await
+}
+
+async fn read_pull_bool_config(key: &str) -> Result<Option<bool>, PullError> {
+    let Some(value) = read_pull_config(key).await? else {
+        return Ok(None);
+    };
+    let parsed = crate::internal::config::parse_git_config_bool(&value).ok_or_else(|| {
+        PullError::InvalidConfig {
+            key: key.to_string(),
+            value,
+            expected: "a Git boolean",
+        }
+    })?;
+    Ok(Some(parsed))
 }
 
 async fn rebase_can_fast_forward_or_unborn(merge_target: &str) -> Result<bool, PullError> {
@@ -962,6 +1240,37 @@ async fn read_pull_merge_log_config() -> Result<usize, PullError> {
 }
 
 async fn read_pull_merge_verify_signatures_config() -> Result<Option<bool>, PullError> {
+    if let Some(err) = injected_pull_config_read_failure("pull.verifySignatures") {
+        return Err(PullError::Merge(merge::PullMergeError::HistoryConfig(err)));
+    }
+    match read_cascaded_config_value_strict(
+        LocalIdentityTarget::CurrentRepo,
+        "pull.verifySignatures",
+    )
+    .await
+    {
+        Ok(Some(raw)) => {
+            let parsed = crate::internal::config::parse_git_config_bool(&raw).ok_or_else(|| {
+                PullError::Merge(merge::PullMergeError::HistoryConfig(
+                    crate::command::history_config::HistoryConfigError::Invalid {
+                        key: "pull.verifySignatures".to_string(),
+                        value: raw,
+                        expected: "a Git boolean",
+                    },
+                ))
+            })?;
+            return Ok(Some(parsed));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return Err(PullError::Merge(merge::PullMergeError::HistoryConfig(
+                crate::command::history_config::HistoryConfigError::Read {
+                    key: "pull.verifySignatures".to_string(),
+                    detail: format!("{error:#}"),
+                },
+            )));
+        }
+    }
     if let Some(err) = injected_pull_config_read_failure("merge.verifySignatures") {
         return Err(PullError::Merge(merge::PullMergeError::HistoryConfig(err)));
     }
@@ -976,9 +1285,6 @@ pub(crate) async fn resolved_pull_mode(args: &PullArgs) -> Option<bool> {
     let effective = resolve_effective_pull_options(args, branch.as_deref())
         .await
         .ok()?;
-    if branch.is_none() && effective.rebase() {
-        return None;
-    }
     Some(effective.rebase())
 }
 
@@ -1014,10 +1320,8 @@ fn resolve_cli_rebase(args: &PullArgs) -> Result<Option<RebaseMode>, PullError> 
     match parse_rebase_value(raw, RebaseValueSource::Cli) {
         ParsedRebaseValue::False => Ok(Some(RebaseMode::False)),
         ParsedRebaseValue::True => Ok(Some(RebaseMode::True)),
+        ParsedRebaseValue::Merges => Ok(Some(RebaseMode::Merges)),
         ParsedRebaseValue::Interactive => Ok(Some(RebaseMode::Interactive)),
-        ParsedRebaseValue::Merges => Err(PullError::UnsupportedRebaseMode {
-            value: raw.to_string(),
-        }),
         ParsedRebaseValue::Invalid => Err(PullError::InvalidRebaseValue(raw.to_string())),
     }
 }
@@ -1041,9 +1345,14 @@ async fn resolve_effective_pull_options(
 
     // 2. When no CLI fast-forward flag was given, read `pull.ff`; any CLI
     //    `--rebase[=<mode>]`/`--no-rebase` relaxes `pull.ff=only` to `--ff`.
+    let configured_pull_ff = if cli_ff.is_none() {
+        configured_pull_ff_explicit().await?
+    } else {
+        None
+    };
     let pull_ff_explicit = match cli_ff {
         Some(policy) => Some(policy),
-        None => configured_pull_ff_explicit().await?.map(|configured| {
+        None => configured_pull_ff.map(|configured| {
             if cli_rebase.is_some() && configured == FastForwardPolicy::Only {
                 FastForwardPolicy::Allow
             } else {
@@ -1055,9 +1364,14 @@ async fn resolve_effective_pull_options(
     // 3. When no CLI rebase flag was given, read `branch.<name>.rebase` (when
     //    on a branch) then `pull.rebase`; merge-only flags (`--ff`, `--no-ff`,
     //    `--squash`, `--no-commit`, `--commit`) do not override configured rebase.
+    let configured_rebase_explicit = if cli_rebase.is_none() {
+        configured_pull_rebase_explicit(branch).await?
+    } else {
+        None
+    };
     let requested_rebase = match cli_rebase {
         Some(mode) => mode,
-        None => configured_pull_rebase(branch).await?,
+        None => configured_rebase_explicit.unwrap_or(RebaseMode::False),
     };
 
     // 4. `--ff-only` (CLI or unrelaxed `pull.ff=only`) forces fast-forward
@@ -1085,25 +1399,37 @@ async fn resolve_effective_pull_options(
         }
     };
 
+    let reconciliation_configured = cli_rebase.is_some()
+        || cli_ff.is_some()
+        || configured_pull_ff.is_some()
+        || configured_rebase_explicit.is_some()
+        || args.squash
+        || args.no_commit
+        || args.commit
+        || args.allow_unrelated_histories;
+
     Ok(EffectivePullOptions {
         requested_rebase,
         rebase_mode,
         ff_only,
         no_ff,
+        reconciliation_configured,
     })
 }
 
-async fn configured_pull_rebase(branch: Option<&str>) -> Result<RebaseMode, PullError> {
+async fn configured_pull_rebase_explicit(
+    branch: Option<&str>,
+) -> Result<Option<RebaseMode>, PullError> {
     if let Some(branch_name) = branch {
         let branch_key = format!("branch.{branch_name}.rebase");
         if let Some(value) = read_pull_config(&branch_key).await? {
-            return parse_config_rebase_mode(&branch_key, &value);
+            return parse_config_rebase_mode(&branch_key, &value).map(Some);
         }
     }
     if let Some(value) = read_pull_config("pull.rebase").await? {
-        return parse_config_rebase_mode("pull.rebase", &value);
+        return parse_config_rebase_mode("pull.rebase", &value).map(Some);
     }
-    Ok(RebaseMode::False)
+    Ok(None)
 }
 
 async fn configured_pull_ff_explicit() -> Result<Option<FastForwardPolicy>, PullError> {
@@ -1146,12 +1472,8 @@ fn parse_config_rebase_mode(key: &str, value: &str) -> Result<RebaseMode, PullEr
     match parse_rebase_value(value, RebaseValueSource::Config) {
         ParsedRebaseValue::False => Ok(RebaseMode::False),
         ParsedRebaseValue::True => Ok(RebaseMode::True),
+        ParsedRebaseValue::Merges => Ok(RebaseMode::Merges),
         ParsedRebaseValue::Interactive => Ok(RebaseMode::Interactive),
-        ParsedRebaseValue::Merges => Err(PullError::UnsupportedConfig {
-            key: key.to_string(),
-            value: value.to_string(),
-            reason: "rebase-merges is not supported by libra pull",
-        }),
         ParsedRebaseValue::Invalid => Err(PullError::InvalidConfig {
             key: key.to_string(),
             value: value.to_string(),
@@ -1237,15 +1559,12 @@ async fn resolve_pull_target(
             let Some(branch_name) = branch else {
                 return Err(PullError::DetachedHeadNoTarget { rebase });
             };
-            let upstream = format!("{remote}/{branch_name}");
-            let merge_target = format!("refs/remotes/{}/{branch_name}", remote_config.name);
             Ok(ResolvedPullTarget {
                 branch: Some(branch_name.clone()),
-                upstream: upstream.clone(),
-                fetch_target: PullFetchTarget::Branch {
-                    remote_branch: branch_name,
-                    merge_target,
-                    rebase_target: upstream,
+                upstream: remote.to_string(),
+                fetch_target: PullFetchTarget::ConfiguredRemoteDefault {
+                    remote_name: remote.to_string(),
+                    branch_name,
                 },
                 remote_config,
             })
@@ -1401,6 +1720,36 @@ fn child_output_for_pull(output: &OutputConfig) -> OutputConfig {
     child
 }
 
+fn emit_pull_fetch_report<W: Write>(
+    err_writer: &mut W,
+    fetch: &PullFetchResult,
+    verbose: bool,
+) -> CliResult<()> {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in &fetch.direct_fetch_head_lines {
+        lines.push(line.as_str());
+    }
+    for line in &fetch.ref_update_lines {
+        lines.push(line.as_str());
+    }
+    if verbose {
+        for line in &fetch.verbose_up_to_date_lines {
+            lines.push(line.as_str());
+        }
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let display = fetch.display_remote.as_deref().unwrap_or(&fetch.url);
+    writeln!(err_writer, "From {display}")
+        .map_err(|error| CliError::io(format!("failed to write pull summary: {error}")))?;
+    for line in lines {
+        writeln!(err_writer, "{line}")
+            .map_err(|error| CliError::io(format!("failed to write pull summary: {error}")))?;
+    }
+    Ok(())
+}
+
 fn render_pull_output(result: &PullOutput, output: &OutputConfig) -> CliResult<()> {
     if output.is_json() {
         return emit_json_data("pull", result, output);
@@ -1410,40 +1759,25 @@ fn render_pull_output(result: &PullOutput, output: &OutputConfig) -> CliResult<(
         return Ok(());
     }
 
-    // ADR-PL-05 / PL-06: fetch report (`From <url>` and ref updates) and
+    // ADR-PL-05 / PL-06 / DEFER-PL-08 / DEFER-PL-10: fetch report (`From <url>`,
+    // `FETCH_HEAD` lines, ref updates, and `-v` `= [up to date]` lines) and
     // rebase completion summaries go to stderr; merge summaries and
     // fast-forward / up-to-date summaries go to stdout; initial pulls onto an
     // unborn branch (`merge.old_commit` is `None`) print no merge summary.
     let stderr = std::io::stderr();
     let mut err_writer = stderr.lock();
-    writeln!(err_writer, "From {}", result.fetch.url)
-        .map_err(|error| CliError::io(format!("failed to write pull summary: {error}")))?;
-
-    for update in &result.fetch.refs_updated {
-        let ref_name = update
-            .remote_ref
-            .strip_prefix("refs/remotes/")
-            .unwrap_or(&update.remote_ref);
-        let new_short = short_oid(&update.new_oid);
-        if let Some(old_oid) = &update.old_oid {
-            writeln!(
-                err_writer,
-                "   {}..{}  {}",
-                short_oid(old_oid),
-                new_short,
-                ref_name
-            )
-            .map_err(|error| CliError::io(format!("failed to write pull summary: {error}")))?;
-        } else {
-            writeln!(err_writer, " * {}  {}", new_short, ref_name)
-                .map_err(|error| CliError::io(format!("failed to write pull summary: {error}")))?;
-        }
-    }
+    emit_pull_fetch_report(&mut err_writer, &result.fetch, result.verbose)?;
 
     if let Some(rebase) = &result.rebase {
         let stdout = std::io::stdout();
         let mut out_writer = stdout.lock();
-        render_pull_rebase_summary(&mut out_writer, &mut err_writer, &result.upstream, rebase)?;
+        render_pull_rebase_summary(
+            &mut out_writer,
+            &mut err_writer,
+            result.branch.as_deref(),
+            &result.upstream,
+            rebase,
+        )?;
         return Ok(());
     }
 
@@ -1489,6 +1823,7 @@ fn render_pull_output(result: &PullOutput, output: &OutputConfig) -> CliResult<(
 fn render_pull_rebase_summary<WO: Write, WE: Write>(
     out_writer: &mut WO,
     err_writer: &mut WE,
+    branch: Option<&str>,
     upstream: &str,
     rebase: &PullRebaseResult,
 ) -> CliResult<()> {
@@ -1520,20 +1855,16 @@ fn render_pull_rebase_summary<WO: Write, WE: Write>(
             .map_err(map_io_err)?;
         }
         _ => {
-            let commits_noun = if rebase.replay_count == 1 {
-                "commit"
-            } else {
-                "commits"
-            };
-            writeln!(
-                err_writer,
-                "Successfully rebased {count} {noun} onto '{upstream}' ({old}..{new}).",
-                count = rebase.replay_count,
-                noun = commits_noun,
-                old = short_oid(&rebase.old_commit),
-                new = short_oid(&rebase.commit),
-                upstream = upstream,
-            )
+            match branch.filter(|name| *name != rebase::DETACHED_HEAD_NAME) {
+                Some(branch_name) => writeln!(
+                    err_writer,
+                    "Successfully rebased and updated refs/heads/{branch_name}.",
+                ),
+                None => writeln!(
+                    err_writer,
+                    "Successfully rebased and updated detached HEAD."
+                ),
+            }
             .map_err(map_io_err)?;
         }
     }
@@ -2023,10 +2354,16 @@ mod tests {
         assert!(PullArgs::try_parse_from(["pull", "--no-ff", "--rebase"]).is_ok());
         assert!(PullArgs::try_parse_from(["pull", "--ff-only", "--rebase"]).is_ok());
         assert!(PullArgs::try_parse_from(["pull", "--rebase", "--ff-only"]).is_ok());
-        // `--depth` is fetch-only and rejected on the rebase path's flag set only
-        // when combined with rebase; a plain `--depth` still parses.
-        assert!(PullArgs::try_parse_from(["pull", "--depth", "2", "--rebase"]).is_err());
+        // `DEFER-PL-04`: `--depth` combines with `--rebase` (shallow fetch then rebase),
+        // and `--no-autostash` overrides `--autostash` last-one-wins (`DEFER-PL-12`).
+        assert!(PullArgs::try_parse_from(["pull", "--depth", "2", "--rebase"]).is_ok());
         assert!(PullArgs::try_parse_from(["pull", "--depth", "2"]).is_ok());
+        let no_auto = PullArgs::try_parse_from(["pull", "--autostash", "--no-autostash"])
+            .expect("--autostash --no-autostash should parse");
+        assert!(no_auto.no_autostash && !no_auto.autostash);
+        let auto = PullArgs::try_parse_from(["pull", "--no-autostash", "--autostash"])
+            .expect("--no-autostash --autostash should parse");
+        assert!(auto.autostash && !auto.no_autostash);
     }
 
     #[test]

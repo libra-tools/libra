@@ -501,3 +501,7 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 - 显式暴露 `-p` / `--patch` 选项（`DFP-02`）。
 - 在仅输出 `--stat` 的模式下跳过 `textconv` 过滤器调用（`t4030#18` / `TC-1173`；`GIC-11`）。
 - 支持按驱动读取 `diff.<driver>.xfuncname` 与 `diff.<driver>.funcname` 块头函数名匹配规则（`DFP-28`）。
+## Wave AF 补充说明（`LSD-22`、`LSD-25`、`LSD-26`）
+
+- 新增 `--line-prefix`、`--output-indicator-new`/`old`/`context` 与 `--no-color-moved-ws`（`DEFER-DIFF-14`）。
+- 全模式按文件对齐 `--diff-filter`（含根提交、连字符值与 exit-`129` 未知类别诊断）。

@@ -360,6 +360,9 @@ pub enum PushError {
         remote_ref: String,
     },
 
+    #[error("failed to push some refs to '{url}'")]
+    PartialPushRejected { url: String, count: usize },
+
     #[error(
         "cannot push to '{remote_ref}': non-fast-forward update (stale info — the lease \
          expects {expected}, but the remote ref is {found})"
@@ -558,6 +561,12 @@ impl From<PushError> for CliError {
                 .with_hint("fetch first, or pass --force to overwrite intentionally"),
             PushError::NonFastForward { .. } => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_hint("pull and integrate remote changes first: 'libra pull'")
+                .with_hint("or use --force to overwrite (data loss risk)"),
+            PushError::PartialPushRejected { count, .. } => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1)
+                .with_detail("rejected_count", count.to_string())
                 .with_hint("pull and integrate remote changes first: 'libra pull'")
                 .with_hint("or use --force to overwrite (data loss risk)"),
             PushError::HashKindMismatch { remote, local } => {
@@ -921,6 +930,13 @@ pub struct PushUpstreamSet {
     pub upstream: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PushRefRejection {
+    pub local_ref: String,
+    pub remote_ref: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PushOutput {
     /// Push target remote name
@@ -929,6 +945,9 @@ pub struct PushOutput {
     pub url: String,
     /// Ref updates performed
     pub updates: Vec<PushRefUpdate>,
+    /// Refs rejected during a non-atomic push (`DEFER-PS-03`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<PushRefRejection>,
     /// Number of objects pushed
     pub objects_pushed: usize,
     /// Bytes of pack data pushed
@@ -1265,6 +1284,17 @@ pub async fn execute_safe(args: PushArgs, output: &OutputConfig) -> CliResult<()
                         any_mutated = true;
                     }
                     render_push_output(&result, output, porcelain)?;
+                    if !result.rejected.is_empty() {
+                        let partial_err = CliError::from(PushError::PartialPushRejected {
+                            url: result.url.clone(),
+                            count: result.rejected.len(),
+                        });
+                        if first_error.is_none() {
+                            first_error = Some(partial_err);
+                        } else {
+                            partial_err.print_stderr();
+                        }
+                    }
                 }
                 Err(err) => {
                     if first_error.is_none() {
@@ -1302,6 +1332,12 @@ pub async fn execute_safe(args: PushArgs, output: &OutputConfig) -> CliResult<()
     render_push_output(&result, output, porcelain)?;
     if !result.dry_run && !result.up_to_date && !result.updates.is_empty() {
         dispatch_current_repo_vcs_event_to_history(VCS_EVENT_POST_PUSH).await;
+    }
+    if !result.rejected.is_empty() {
+        return Err(CliError::from(PushError::PartialPushRejected {
+            url: result.url,
+            count: result.rejected.len(),
+        }));
     }
     Ok(())
 }
@@ -1566,11 +1602,6 @@ fn validate_push_args(args: &PushArgs) -> Result<(), PushError> {
             "repository is required when specifying refspecs, --tags, or --mirror".to_string(),
         ));
     }
-    if args.repository.is_none() && args.set_upstream && !args.all {
-        return Err(PushError::InvalidArguments(
-            "--set-upstream requires a repository unless --all/--branches is given".to_string(),
-        ));
-    }
     if args.set_upstream && !args.all && (args.refspecs.len() > 1 || args.tags) {
         return Err(PushError::InvalidArguments(
             "--set-upstream requires exactly one branch refspec".to_string(),
@@ -1583,6 +1614,59 @@ fn validate_push_args(args: &PushArgs) -> Result<(), PushError> {
     }
 
     Ok(())
+}
+
+/// Resolve the default push destination when no `<repository>` argument was
+/// supplied (`DEFER-PS-04` / `DEFER-PS-06`), following Git's precedence:
+/// `branch.<current>.pushRemote` -> `remote.pushDefault` -> `branch.<current>.remote`
+/// -> configured `origin` -> sole configured remote.
+async fn resolve_default_push_remote(current_branch: Option<&str>) -> Result<String, PushError> {
+    if let Some(branch) = current_branch
+        && let Some(val) = crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            &format!("branch.{branch}.pushRemote"),
+        )
+        .await
+        .map_err(|error| {
+            PushError::RepoState(format!(
+                "failed to read branch.{branch}.pushRemote: {error:#}"
+            ))
+        })?
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return Ok(val);
+    }
+    if let Some(val) = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "remote.pushDefault",
+    )
+    .await
+    .map_err(|error| PushError::RepoState(format!("failed to read remote.pushDefault: {error:#}")))?
+    .map(|v| v.trim().to_string())
+    .filter(|v| !v.is_empty())
+    {
+        return Ok(val);
+    }
+    if let Some(branch) = current_branch
+        && let Some(remote) = ConfigKv::get_remote(branch).await.ok().flatten()
+    {
+        return Ok(remote);
+    }
+    if ConfigKv::remote_config("origin")
+        .await
+        .map_err(|error| PushError::RepoState(error.to_string()))?
+        .is_some()
+    {
+        return Ok("origin".to_string());
+    }
+    let remotes = ConfigKv::all_remote_configs()
+        .await
+        .map_err(|error| PushError::RepoState(error.to_string()))?;
+    if remotes.len() == 1 {
+        return Ok(remotes[0].name.clone());
+    }
+    Err(PushError::NoRemoteConfigured)
 }
 
 async fn validate_local_refspecs(args: &PushArgs) -> Result<(), PushError> {
@@ -1902,17 +1986,15 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     };
     let repository = match args.repository.clone() {
         Some(repo) => repo,
-        None => {
-            let branch = current_branch.as_deref().ok_or(PushError::DetachedHead)?;
-            let remote = ConfigKv::get_remote(branch).await.ok().flatten();
-            match remote {
-                // A local upstream (`branch.<b>.remote=.`) is treated as the
-                // current repository as an anonymous push target (issues/480
-                // HP-16), replacing the earlier fail-closed refusal.
-                Some(remote) => remote,
-                None => return Err(PushError::NoRemoteConfigured),
+        None => match resolve_default_push_remote(current_branch.as_deref()).await {
+            Ok(repo) => repo,
+            Err(PushError::NoRemoteConfigured)
+                if current_branch.is_none() && !args.all && !args.mirror && !args.tags =>
+            {
+                return Err(PushError::DetachedHead);
             }
-        }
+            Err(err) => return Err(err),
+        },
     };
 
     let configured_remote = if should_fail_remote_config_read() {
@@ -1961,12 +2043,6 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             }
         }
     };
-
-    if args.set_upstream && args.all && !is_configured_remote {
-        return Err(PushError::InvalidArguments(
-            "--set-upstream with --all/--branches requires a configured remote".to_string(),
-        ));
-    }
 
     // Load `remote.<repository>.push` when no explicit refspecs or selectors
     // were provided (covers bare `libra push` as well as `libra push <remote>`).
@@ -2118,6 +2194,8 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     // lease check below is the real gate (so the plain non-ff rejection in
     // `add_update_ref_plan` does not pre-empt it).
     let effective_force = args.force || args.force_with_lease.is_some();
+    let allow_partial = !args.atomic;
+    let mut rejected: Vec<PushRefRejection> = Vec::new();
     let mut auto_set_upstream = false;
     let mut plans = if args.mirror {
         build_mirror_update_plan(&remote_refs, &mut warnings).await?
@@ -2129,9 +2207,11 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             add_all_branch_update_plans(
                 &remote_refs,
                 effective_force,
+                allow_partial,
                 &mut warnings,
                 &mut seen_remote_refs,
                 &mut plans,
+                &mut rejected,
             )
             .await?;
         } else if let Some(default_plan) = default_push_plan {
@@ -2147,9 +2227,11 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                         remote_ref,
                         &remote_refs,
                         effective_force,
+                        allow_partial,
                         &mut warnings,
                         &mut seen_remote_refs,
                         &mut plans,
+                        &mut rejected,
                     )?;
                 }
                 DefaultPushResolution::Matching => {
@@ -2172,9 +2254,11 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                                 full_ref,
                                 &remote_refs,
                                 effective_force,
+                                allow_partial,
                                 &mut warnings,
                                 &mut seen_remote_refs,
                                 &mut plans,
+                                &mut rejected,
                             )?;
                         }
                     }
@@ -2228,9 +2312,11 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                             remote_ref,
                             &remote_refs,
                             plan_force,
+                            allow_partial,
                             &mut warnings,
                             &mut seen_remote_refs,
                             &mut plans,
+                            &mut rejected,
                         )?;
                     }
                 }
@@ -2243,9 +2329,11 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                         remote_ref,
                         &remote_refs,
                         plan_force,
+                        allow_partial,
                         &mut warnings,
                         &mut seen_remote_refs,
                         &mut plans,
+                        &mut rejected,
                     )?;
                 }
                 ParsedRefspec::Delete { dst } => {
@@ -2303,9 +2391,11 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             add_all_tag_update_plans(
                 &remote_refs,
                 effective_force,
+                allow_partial,
                 &mut warnings,
                 &mut seen_remote_refs,
                 &mut plans,
+                &mut rejected,
             )
             .await?;
         }
@@ -2326,9 +2416,11 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                     remote_ref,
                     &remote_refs,
                     effective_force,
+                    allow_partial,
                     &mut warnings,
                     &mut seen_remote_refs,
                     &mut plans,
+                    &mut rejected,
                 )?;
             }
         }
@@ -2356,12 +2448,43 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         if let Some(child) = local_rp_child.take() {
             child.close_without_push().await;
         }
-        let (upstream_set, upstreams_set) =
-            set_upstreams_from_push_plans(&repository, &upstream_plans, args.all, output).await?;
+        if !rejected.is_empty() {
+            if rejected.len() == 1 {
+                let rej = &rejected[0];
+                return Err(PushError::NonFastForward {
+                    local_ref: rej.local_ref.clone(),
+                    remote_ref: rej.remote_ref.clone(),
+                });
+            }
+            return Ok(PushOutput {
+                remote: repository,
+                url: repo_url,
+                updates: vec![],
+                rejected,
+                objects_pushed: 0,
+                bytes_pushed: 0,
+                lfs_files_uploaded: 0,
+                lfs_upload: LfsUploadSummary { files_uploaded: 0 },
+                dry_run: args.dry_run,
+                up_to_date: false,
+                upstream_set: None,
+                upstreams_set: Vec::new(),
+                warnings,
+            });
+        }
+        let (upstream_set, upstreams_set) = set_upstreams_from_push_plans(
+            &repository,
+            &upstream_plans,
+            args.all,
+            is_configured_remote,
+            output,
+        )
+        .await?;
         return Ok(PushOutput {
             remote: repository.clone(),
             url: repo_url,
             updates: vec![],
+            rejected: Vec::new(),
             objects_pushed: 0,
             bytes_pushed: 0,
             lfs_files_uploaded: 0,
@@ -2420,6 +2543,7 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             remote: repository.clone(),
             url: repo_url,
             updates: plans.iter().map(|plan| plan.update.clone()).collect(),
+            rejected,
             objects_pushed: obj_count,
             bytes_pushed: 0,
             lfs_files_uploaded: 0,
@@ -2546,6 +2670,7 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     }
 
     let mut pack_data = Vec::new();
+    let mut delta_count = 0usize;
     let needs_pack = plans.iter().any(|plan| plan.new_oid.is_some());
     if !objs.is_empty() && args.thin {
         // `--thin` (lore.md 2.10): REF_DELTA entries against SERVER-KNOWN
@@ -2563,7 +2688,6 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             &progress_output,
         );
         let mut entries = Vec::with_capacity(objs.len());
-        let mut delta_count = 0usize;
         for (i, obj) in objs.iter().enumerate() {
             let mut entry = crate::utils::thin_pack::ThinPackEntry {
                 hash: obj.hash,
@@ -2654,9 +2778,18 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         None
     };
     if !objs.is_empty()
-        && push_progress_line_enabled(output.is_json(), local_progress, output.progress)
+        && push_progress_line_enabled(
+            output.is_json(),
+            output.quiet,
+            local_progress,
+            output.progress,
+        )
     {
+        eprintln!("Enumerating objects: {obj_count}, done.");
+        eprintln!("Counting objects: 100% ({obj_count}/{obj_count}), done.");
+        eprintln!("Compressing objects: 100% ({obj_count}/{obj_count}), done.");
         eprintln!("Writing objects: 100% ({obj_count}/{obj_count}), done.");
+        eprintln!("Total {obj_count} (delta {delta_count}), reused 0 (delta 0), pack-reused 0");
     }
 
     let bytes_pushed = pack_data.len() as u64;
@@ -2665,13 +2798,19 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     // Send pack via the appropriate transport. SSH wraps each read/write/wait
     // operation with the push idle timeout, and HTTPS uses reqwest's
     // connect_timeout + read_timeout.
+    let mut remote_rejected_refs: HashSet<String> = HashSet::new();
     match &remote_client {
         RemoteClient::Ssh(ssh_client) => {
             let response_bytes = ssh_client
                 .send_pack(data.freeze())
                 .await
                 .map_err(|e| classify_transport_error("send-pack", e))?;
-            validate_receive_pack_response(response_bytes, &plans)?;
+            let remote_rejs =
+                parse_receive_pack_response_partial(response_bytes, &plans, allow_partial)?;
+            for rej in remote_rejs {
+                remote_rejected_refs.insert(rej.remote_ref.clone());
+                rejected.push(rej);
+            }
         }
         RemoteClient::Http(http_client) => {
             let res = http_client.send_pack(data.freeze()).await.map_err(|e| {
@@ -2698,12 +2837,21 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                     )),
                 )
             })?;
-            validate_receive_pack_response(data, &plans)?;
+            let remote_rejs = parse_receive_pack_response_partial(data, &plans, allow_partial)?;
+            for rej in remote_rejs {
+                remote_rejected_refs.insert(rej.remote_ref.clone());
+                rejected.push(rej);
+            }
         }
         RemoteClient::Local(local_client) => {
             if let Some(child) = local_rp_child.take() {
                 let response_bytes = child.send_and_finish(data.freeze()).await?;
-                validate_receive_pack_response(response_bytes, &plans)?;
+                let remote_rejs =
+                    parse_receive_pack_response_partial(response_bytes, &plans, allow_partial)?;
+                for rej in remote_rejs {
+                    remote_rejected_refs.insert(rej.remote_ref.clone());
+                    rejected.push(rej);
+                }
             } else {
                 // Local path push (issues/480 HP-07/HP-08): write objects and refs to
                 // the target repo BY PATH (no process cwd switch).
@@ -2748,15 +2896,35 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         }
     }
 
-    update_remote_tracking_refs(&repository, &plans).await?;
+    if !remote_rejected_refs.is_empty() {
+        plans.retain(|plan| !remote_rejected_refs.contains(&plan.update.remote_ref));
+    }
+    let accepted_upstream_plans: Vec<RefUpdatePlan> = upstream_plans
+        .into_iter()
+        .filter(|plan| !remote_rejected_refs.contains(&plan.update.remote_ref))
+        .collect();
 
-    let (upstream_set, upstreams_set) =
-        set_upstreams_from_push_plans(&repository, &upstream_plans, args.all, output).await?;
+    // `DEFER-PS-10`: update local `refs/remotes/<remote>/<branch>` tracking
+    // rows ONLY for configured remotes; anonymous path/URL/bare-name targets
+    // keep config-only upstream records without inventing tracking refs.
+    if is_configured_remote {
+        update_remote_tracking_refs(&repository, &plans).await?;
+    }
+
+    let (upstream_set, upstreams_set) = set_upstreams_from_push_plans(
+        &repository,
+        &accepted_upstream_plans,
+        args.all,
+        is_configured_remote,
+        output,
+    )
+    .await?;
 
     Ok(PushOutput {
         remote: repository,
         url: repo_url,
         updates: plans.iter().map(|plan| plan.update.clone()).collect(),
+        rejected,
         objects_pushed: obj_count,
         bytes_pushed,
         lfs_files_uploaded,
@@ -2772,7 +2940,7 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
 }
 
 fn validate_set_upstream_plan(args: &PushArgs, plans: &[RefUpdatePlan]) -> Result<(), PushError> {
-    if !args.set_upstream || args.all {
+    if !args.set_upstream || args.all || args.refspecs.is_empty() {
         return Ok(());
     }
     if plans.is_empty() {
@@ -2945,13 +3113,14 @@ async fn set_upstreams_from_push_plans(
     repository: &str,
     plans: &[RefUpdatePlan],
     is_all: bool,
+    is_configured_remote: bool,
     output: &OutputConfig,
 ) -> Result<(Option<String>, Vec<PushUpstreamSet>), PushError> {
     if plans.is_empty() {
         return Ok((None, Vec::new()));
     }
 
-    if !is_all {
+    if !is_all && is_configured_remote && plans.len() == 1 {
         let plan = &plans[0];
         let local_branch = plan
             .update
@@ -3589,14 +3758,17 @@ async fn collect_lease_tracking_oids(
     map
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_update_ref_plan(
     local_ref: ResolvedLocalRef,
     remote_ref: String,
     remote_refs: &HashMap<String, String>,
     force: bool,
+    allow_partial: bool,
     warnings: &mut Vec<String>,
     seen_remote_refs: &mut HashSet<String>,
     plans: &mut Vec<RefUpdatePlan>,
+    rejected: &mut Vec<PushRefRejection>,
 ) -> Result<(), PushError> {
     if !seen_remote_refs.insert(remote_ref.clone()) {
         return Err(PushError::InvalidRefspec(format!(
@@ -3619,6 +3791,14 @@ fn add_update_ref_plan(
         LocalRefKind::Tag => old_oid == zero_oid || old_oid == local_ref.oid,
     };
     if !can_update && !force {
+        if allow_partial {
+            rejected.push(PushRefRejection {
+                local_ref: local_ref.full_ref,
+                remote_ref,
+                reason: "non-fast-forward".to_string(),
+            });
+            return Ok(());
+        }
         return Err(PushError::NonFastForward {
             local_ref: local_ref.full_ref,
             remote_ref,
@@ -3697,9 +3877,11 @@ fn add_delete_ref_plan_named(
 async fn add_all_branch_update_plans(
     remote_refs: &HashMap<String, String>,
     force: bool,
+    allow_partial: bool,
     warnings: &mut Vec<String>,
     seen_remote_refs: &mut HashSet<String>,
     plans: &mut Vec<RefUpdatePlan>,
+    rejected: &mut Vec<PushRefRejection>,
 ) -> Result<(), PushError> {
     let branches = Branch::list_branches_result(None)
         .await
@@ -3720,9 +3902,11 @@ async fn add_all_branch_update_plans(
             full_ref,
             remote_refs,
             force,
+            allow_partial,
             warnings,
             seen_remote_refs,
             plans,
+            rejected,
         )?;
     }
     Ok(())
@@ -3731,9 +3915,11 @@ async fn add_all_branch_update_plans(
 async fn add_all_tag_update_plans(
     remote_refs: &HashMap<String, String>,
     force: bool,
+    allow_partial: bool,
     warnings: &mut Vec<String>,
     seen_remote_refs: &mut HashSet<String>,
     plans: &mut Vec<RefUpdatePlan>,
+    rejected: &mut Vec<PushRefRejection>,
 ) -> Result<(), PushError> {
     let tags = tag::list()
         .await
@@ -3750,9 +3936,11 @@ async fn add_all_tag_update_plans(
             full_ref,
             remote_refs,
             force,
+            allow_partial,
             warnings,
             seen_remote_refs,
             plans,
+            rejected,
         )?;
     }
     Ok(())
@@ -3806,6 +3994,7 @@ async fn build_mirror_update_plan(
     let mut plans = Vec::new();
     let mut seen_remote_refs = HashSet::new();
     let mut local_refs = HashSet::new();
+    let mut mirror_rejected = Vec::new();
 
     let branches = Branch::list_branches_result(None)
         .await
@@ -3822,9 +4011,11 @@ async fn build_mirror_update_plan(
             full_ref,
             remote_refs,
             true,
+            false,
             warnings,
             &mut seen_remote_refs,
             &mut plans,
+            &mut mirror_rejected,
         )?;
     }
 
@@ -3844,9 +4035,11 @@ async fn build_mirror_update_plan(
             full_ref,
             remote_refs,
             true,
+            false,
             warnings,
             &mut seen_remote_refs,
             &mut plans,
+            &mut mirror_rejected,
         )?;
     }
 
@@ -4062,10 +4255,19 @@ fn sanitize_remote_ref_rejection(value: &str) -> String {
     result
 }
 
+#[cfg(test)]
 fn validate_receive_pack_response(
-    mut response_data: Bytes,
+    response_data: Bytes,
     plans: &[RefUpdatePlan],
 ) -> Result<(), PushError> {
+    parse_receive_pack_response_partial(response_data, plans, false).map(|_| ())
+}
+
+fn parse_receive_pack_response_partial(
+    mut response_data: Bytes,
+    plans: &[RefUpdatePlan],
+    allow_partial: bool,
+) -> Result<Vec<PushRefRejection>, PushError> {
     // Validate framing through an actual flush before an unpack/ng rejection
     // can return early. Bytes clones and slices share the response allocation.
     let mut frames = response_data.clone();
@@ -4087,11 +4289,17 @@ fn validate_receive_pack_response(
         return Err(PushError::RemoteUnpackFailed);
     }
 
-    let expected_refs: HashSet<_> = plans
+    let expected_refs: HashMap<&str, &str> = plans
         .iter()
-        .map(|plan| plan.update.remote_ref.as_str())
+        .map(|plan| {
+            (
+                plan.update.remote_ref.as_str(),
+                plan.update.local_ref.as_str(),
+            )
+        })
         .collect();
     let mut seen_refs = HashSet::new();
+    let mut rejected = Vec::new();
     loop {
         let (len, pkt_line) = read_pkt_line(&mut response_data)?;
         if len == 0 {
@@ -4106,32 +4314,53 @@ fn validate_receive_pack_response(
             let (refname, reason) = rest
                 .split_once(' ')
                 .unwrap_or((rest, "remote rejected update"));
-            if !expected_refs.contains(refname) {
+            let Some(&local_ref) = expected_refs.get(refname) else {
                 return Err(PushError::Protocol {
                     detail: format!(
                         "{PKT_LINE_PROTOCOL_ERROR_PREFIX}receive-pack rejected an unexpected ref"
                     ),
                 });
+            };
+            seen_refs.insert(refname.to_string());
+            let sanitized_ref = sanitize_remote_ref_rejection(refname);
+            let sanitized_reason = sanitize_remote_ref_rejection(reason);
+            if !allow_partial {
+                return Err(PushError::RemoteRefUpdateFailed {
+                    refname: sanitized_ref,
+                    reason: sanitized_reason,
+                });
             }
-            return Err(PushError::RemoteRefUpdateFailed {
-                refname: sanitize_remote_ref_rejection(refname),
-                reason: sanitize_remote_ref_rejection(reason),
+            rejected.push(PushRefRejection {
+                local_ref: local_ref.to_string(),
+                remote_ref: sanitized_ref,
+                reason: sanitized_reason,
             });
+            continue;
         }
         return Err(PushError::Protocol {
             detail: format!("{PKT_LINE_PROTOCOL_ERROR_PREFIX}unexpected receive-pack status line"),
         });
     }
 
-    for expected in expected_refs {
-        if !seen_refs.contains(expected) {
+    for expected in expected_refs.keys() {
+        if !seen_refs.contains(*expected) {
             return Err(PushError::RemoteRefUpdateFailed {
-                refname: expected.to_string(),
+                refname: (*expected).to_string(),
                 reason: "missing status from remote".to_string(),
             });
         }
     }
-    Ok(())
+    // If every pushed ref was rejected by the remote and there was only one
+    // ref in the batch, preserve the single-ref `RemoteRefUpdateFailed` error
+    // contract (matching existing remote-rejection tests).
+    if rejected.len() == plans.len() && rejected.len() == 1 {
+        let only = rejected.remove(0);
+        return Err(PushError::RemoteRefUpdateFailed {
+            refname: only.remote_ref,
+            reason: only.reason,
+        });
+    }
+    Ok(rejected)
 }
 
 async fn update_remote_tracking_refs(
@@ -4274,6 +4503,25 @@ fn render_push_output(
         }
     }
 
+    for rejection in &result.rejected {
+        let remote_short_name = rejection
+            .remote_ref
+            .strip_prefix("refs/heads/")
+            .or_else(|| rejection.remote_ref.strip_prefix("refs/tags/"))
+            .unwrap_or(&rejection.remote_ref);
+        let local_short_name = rejection
+            .local_ref
+            .strip_prefix("refs/heads/")
+            .or_else(|| rejection.local_ref.strip_prefix("refs/tags/"))
+            .unwrap_or(&rejection.local_ref);
+        writeln!(
+            w,
+            " ! [rejected]        {local_short_name} -> {remote_short_name} ({})",
+            rejection.reason
+        )
+        .map_err(|e| CliError::io(format!("failed to write push output: {e}")))?;
+    }
+
     if result.lfs_files_uploaded > 0 {
         let files_word = if result.lfs_files_uploaded == 1 {
             "file"
@@ -4346,7 +4594,16 @@ fn render_push_porcelain(result: &PushOutput) -> CliResult<()> {
             .map_err(|e| CliError::io(format!("failed to write push output: {e}")))?;
     }
 
-    if result.updates.is_empty() {
+    for rejection in &result.rejected {
+        writeln!(
+            w,
+            "!\t{}:{}\t[rejected] ({})",
+            rejection.local_ref, rejection.remote_ref, rejection.reason
+        )
+        .map_err(|e| CliError::io(format!("failed to write push output: {e}")))?;
+    }
+
+    if result.updates.is_empty() && result.rejected.is_empty() {
         writeln!(w, "Done")
             .map_err(|e| CliError::io(format!("failed to write push output: {e}")))?;
     }
@@ -4418,16 +4675,23 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Single source of truth for whether `push` writes a Git-style
-/// `Writing objects: 100% (<n>/<n>), done.` line to stderr (ADR-PS-04).
-fn push_progress_line_enabled(json_output: bool, local: Option<bool>, mode: ProgressMode) -> bool {
-    if json_output {
+/// Single source of truth for whether `push` writes Git-style progress lines
+/// (`Enumerating`/`Counting`/`Compressing`/`Writing`/`Total`) to stderr
+/// (`ADR-PS-04` / `DEFER-PS-07`).
+fn push_progress_line_enabled(
+    json_output: bool,
+    quiet: bool,
+    local: Option<bool>,
+    mode: ProgressMode,
+) -> bool {
+    if json_output || mode == ProgressMode::Json {
         return false;
     }
-    if mode == ProgressMode::Json {
-        return false;
+    match local {
+        Some(true) => true,
+        Some(false) => false,
+        None => !quiet && mode == ProgressMode::Text,
     }
-    local == Some(true)
 }
 
 fn progress_output_config(output: &OutputConfig, no_progress: bool) -> OutputConfig {
@@ -6828,16 +7092,12 @@ mod test {
     }
 
     #[test]
-    /// Tests failure cases for push command argument parsing.
+    /// Tests argument validation for `push -u` without repository (`DEFER-PS-06`).
     fn test_parse_args_fail() {
-        // `-u` without repository parses (so `-u --all` can omit repository)
-        // and is rejected by `validate_push_args`.
+        // `DEFER-PS-06`: bare `push -u` is accepted and resolves its remote +
+        // refspec from `push.default` + default remote configuration.
         let args = PushArgs::parse_from(["push", "-u"]);
-        assert!(matches!(
-            validate_push_args(&args),
-            Err(PushError::InvalidArguments(message))
-                if message == "--set-upstream requires a repository unless --all/--branches is given"
-        ));
+        assert!(validate_push_args(&args).is_ok());
     }
 
     #[test]

@@ -185,7 +185,6 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 |----------|------------|------------|------|
 | `git send-email` | 没有 `libra send-email`；Libra 不执行 SMTP 投递 | 用 `libra format-patch` 生成，再用 stock Git 或其他 mailer 校验/发送 | [send-email.md](send-email.md) |
 | `git sparse-checkout` | 在 `Commands` 枚举之外按 D10 显式拒绝（`LBR-UNSUPPORTED-001`，退出 128 / fine 8，零写入） | 参阅 D10 策略说明（`sparse-view` 只读视图 / `update-index --skip-worktree`） | [sparse-checkout.md](sparse-checkout.md) |
-| `git submodule` | 在 `Commands` 枚举之外按 D1 显式拒绝（`LBR-UNSUPPORTED-001`，退出 128 / fine 8，零写入） | 参阅 D1 策略说明（独立 `libra clone` 至不存在目录 / package manager 或 vendoring；保留 `160000` gitlink） | [submodule.md](submodule.md) |
 
 ### 其它已注册命令
 
@@ -213,10 +212,12 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra notes` | 公开命令 | 管理提交附注 | [notes.md](notes.md) |
 | `libra op` | 公开命令 | 查看与恢复命令级操作历史 | [op.md](op.md) |
 | `libra pack-objects` | 隐藏 plumbing | 从 stdin 对象 ID 创建 pack | [pack-objects.md](pack-objects.md) |
+| `libra pack-refs` | 公开命令 | 将松散引用原子打包至 `.libra/packed-refs` | [pack-refs.md](pack-refs.md) |
 | `libra multi-pack-index` | 隐藏 plumbing | 写入多包索引（`objects/pack/multi-pack-index`） | [multi-pack-index.md](multi-pack-index.md) |
 | `libra repack` | 公开命令 | 把仓库对象组合成 pack | [repack.md](repack.md) |
 | `libra review` | 公开命令 | 运行只读外部 agent 代码评审 | [review.md](review.md) |
 | `libra sparse-view` | 公开命令 | 管理只读稀疏视图筛选器 | [sparse-view.md](sparse-view.md) |
+| `libra submodule` | 公开命令 | 初始化、更新与管理嵌套子模块仓库 | [submodule.md](submodule.md) |
 | `libra ui` | 命令始终存在；桌面窗口始终编入 | 打开桌面窗口 | [ui.md](ui.md) |
 | `libra upgrade` | 公开命令 | 检查签名稳定通道并更新安装 | [upgrade.md](upgrade.md) |
 | `libra whoami` | 公开命令 | 查询当前 Libra host 会话身份 | [whoami.md](whoami.md) |

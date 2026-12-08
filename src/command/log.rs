@@ -13,7 +13,6 @@ use std::{
 };
 
 use clap::{ArgMatches, Parser, parser::ValueSource};
-use colored::Colorize;
 use git_internal::{
     Diff,
     hash::ObjectHash,
@@ -156,6 +155,7 @@ pub(crate) struct DiffFormatPositions {
     name_status: Option<usize>,
     raw: Option<usize>,
     numstat: Option<usize>,
+    summary: Option<usize>,
     dirstat: Option<usize>,
     quiet: Option<usize>,
     clear_decorations: Option<usize>,
@@ -174,6 +174,7 @@ struct ResolvedDiffFormats {
     name_status: bool,
     raw: bool,
     numstat: bool,
+    summary: bool,
     suppress_dirstat: bool,
 }
 
@@ -380,8 +381,20 @@ pub struct LogArgs {
     #[clap(long = "no-color-moved", overrides_with = "color_moved")]
     pub no_color_moved: bool,
     /// Whitespace rules for moved-line matching (`--color-moved-ws=<modes>`)
-    #[clap(long = "color-moved-ws", value_name = "modes", value_delimiter = ',')]
+    #[clap(
+        long = "color-moved-ws",
+        value_name = "modes",
+        value_delimiter = ',',
+        overrides_with = "no_color_moved_ws"
+    )]
     pub color_moved_ws: Vec<String>,
+    /// Do not ignore whitespace when performing move detection (last of
+    /// `--color-moved-ws`/`--no-color-moved-ws` wins)
+    #[clap(
+        long = "no-color-moved-ws",
+        overrides_with_all = ["color_moved_ws", "no_color_moved_ws"]
+    )]
+    pub no_color_moved_ws: bool,
     /// Show N lines of hunk context (Git's `-U<n>` / `--unified=<n>`)
     #[clap(short = 'U', long = "unified", value_name = "N")]
     pub unified: Option<usize>,
@@ -405,6 +418,40 @@ pub struct LogArgs {
         conflicts_with = "no_prefix"
     )]
     pub dst_prefix: Option<String>,
+    /// Prepend an additional prefix to every line of output (`--line-prefix=<PREFIX>`)
+    #[clap(
+        long = "line-prefix",
+        value_name = "PREFIX",
+        allow_hyphen_values = true
+    )]
+    pub line_prefix: Option<String>,
+    /// Output a binary patch for binary files instead of a summary line
+    #[clap(long = "binary")]
+    pub binary: bool,
+    /// Show the context between diff hunks up to N lines, fusing close hunks
+    #[clap(long = "inter-hunk-context", value_name = "N")]
+    pub inter_hunk_context: Option<usize>,
+    /// Specify the character used to indicate new lines in generated patches
+    #[clap(
+        long = "output-indicator-new",
+        value_name = "CHAR",
+        allow_hyphen_values = true
+    )]
+    pub output_indicator_new: Option<String>,
+    /// Specify the character used to indicate old lines in generated patches
+    #[clap(
+        long = "output-indicator-old",
+        value_name = "CHAR",
+        allow_hyphen_values = true
+    )]
+    pub output_indicator_old: Option<String>,
+    /// Specify the character used to indicate context lines in generated patches
+    #[clap(
+        long = "output-indicator-context",
+        value_name = "CHAR",
+        allow_hyphen_values = true
+    )]
+    pub output_indicator_context: Option<String>,
     /// Ignore whitespace entirely when comparing lines (Git's `-w`)
     #[clap(short = 'w', long = "ignore-all-space")]
     pub ignore_all_space: bool,
@@ -413,14 +460,21 @@ pub struct LogArgs {
     pub ignore_space_change: bool,
     /// Only show commits whose changed files match the filter letters
     /// (`--diff-filter=[ACDMRTUXB*]`, lowercase excludes)
-    #[clap(long = "diff-filter", value_name = "FILTER")]
+    #[clap(
+        long = "diff-filter",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
     pub diff_filter: Option<String>,
     /// Show raw diff lines (`:<oldmode> <newmode> <oldsha> <newsha> <status>\t<path>`)
-    #[clap(long = "raw")]
+    #[clap(long = "raw", overrides_with = "raw")]
     pub raw: bool,
     /// Show numstat lines (`<insertions>\t<deletions>\t<path>`)
-    #[clap(long = "numstat")]
+    #[clap(long = "numstat", overrides_with = "numstat")]
     pub numstat: bool,
+    /// Show a condensed summary of created/deleted files, renames, and mode changes
+    #[clap(long = "summary", overrides_with = "summary")]
+    pub summary: bool,
     /// Show the diffstat block followed by the full patch for each commit
     /// (Git's synonym for `-p --stat`).
     #[clap(long = "patch-with-stat", overrides_with = "patch_with_stat")]
@@ -2777,10 +2831,21 @@ fn parse_line_range(spec: &str) -> CliResult<ParsedLineRange> {
     Ok(ParsedLineRange { file, kind })
 }
 
-/// Keep only the hunks of `patch` whose new-side range intersects `ranges`,
+/// Keep only the hunks of `patch` whose tracked-side range intersects `ranges`,
 /// trimming context and change lines outside the tracked range so the printed
 /// hunk covers the requested lines (Git's `-L` narrows the diff to the range).
+/// When `match_old_side` is true (`-L` combined with `-R`), the commit's lines
+/// sit on the `-` (old) side of the reversed patch.
+#[allow(dead_code)]
 fn filter_patch_to_ranges(patch: &str, ranges: &[LineRange]) -> String {
+    filter_patch_to_ranges_for_side(patch, ranges, false)
+}
+
+fn filter_patch_to_ranges_for_side(
+    patch: &str,
+    ranges: &[LineRange],
+    match_old_side: bool,
+) -> String {
     let mut out = String::with_capacity(patch.len());
     let mut header_lines: Vec<String> = Vec::new();
     let mut kept_hunks: Vec<String> = Vec::new();
@@ -2805,7 +2870,7 @@ fn filter_patch_to_ranges(patch: &str, ranges: &[LineRange]) -> String {
         }
         numbers
     };
-    let in_new_range = |line_no: usize| -> bool {
+    let in_range = |line_no: usize| -> bool {
         ranges
             .iter()
             .any(|range| range.start <= line_no && line_no <= range.end)
@@ -2814,16 +2879,29 @@ fn filter_patch_to_ranges(patch: &str, ranges: &[LineRange]) -> String {
     let flush = |hunk: &mut Option<(usize, usize, Vec<String>)>, kept: &mut Vec<String>| {
         if let Some((hunk_old_start, hunk_new_start, lines)) = hunk.take() {
             let numbers = numbered(hunk_old_start, hunk_new_start, &lines);
-            let relevant = |index: usize| -> bool {
-                let (_old_no, new_no) = numbers[index];
-                in_new_range(new_no)
-            };
+            let mut rel = vec![false; lines.len()];
+            for index in 0..lines.len() {
+                let (old_no, new_no) = numbers[index];
+                if !match_old_side {
+                    rel[index] = in_range(new_no);
+                } else if lines[index].starts_with('+') {
+                    // In a reversed hunk (`-R`), `+` lines immediately after a
+                    // relevant `-`/`+` block belong to the same replacement even
+                    // if `old_no` has advanced to `range.end + 1`.
+                    let prev_in_change_block = index > 0
+                        && rel[index - 1]
+                        && (lines[index - 1].starts_with('-') || lines[index - 1].starts_with('+'));
+                    rel[index] = in_range(old_no) || prev_in_change_block;
+                } else {
+                    rel[index] = in_range(old_no);
+                }
+            }
             let mut begin = 0;
-            while begin < lines.len() && !relevant(begin) {
+            while begin < lines.len() && !rel[begin] {
                 begin += 1;
             }
             let mut finish = lines.len();
-            while finish > begin && !relevant(finish - 1) {
+            while finish > begin && !rel[finish - 1] {
                 finish -= 1;
             }
             if begin < finish {
@@ -2841,10 +2919,12 @@ fn filter_patch_to_ranges(patch: &str, ranges: &[LineRange]) -> String {
                         .filter(|line| !line.starts_with('-') && !line.starts_with('\\'))
                         .count();
                     let (old_start, new_start) = numbers[begin];
-                    // Git numbers a creation hunk's old side from 0.
+                    // Git numbers an empty side from 0 (`@@ -0,0 +...` or `@@ -... +0,0 @@`).
                     let old_start = if old_len == 0 { 0 } else { old_start };
-                    // Git only annotates hunks that have an old side.
-                    let context = if old_len == 0 {
+                    let new_start = if new_len == 0 { 0 } else { new_start };
+                    // Git only annotates hunks when both sides exist and the
+                    // hunk starts strictly after its own length (`line-log.c`).
+                    let context = if old_len == 0 || new_len == 0 || old_start <= old_len {
                         String::new()
                     } else {
                         ranges
@@ -2899,6 +2979,11 @@ fn filter_patch_to_ranges(patch: &str, ranges: &[LineRange]) -> String {
             || owned.starts_with("+++ ")
             || owned.starts_with("new file mode ")
             || owned.starts_with("deleted file mode ")
+            || owned.starts_with("old mode ")
+            || owned.starts_with("new mode ")
+            || owned.starts_with("similarity index ")
+            || owned.starts_with("rename from ")
+            || owned.starts_with("rename to ")
         {
             flush(&mut hunk, &mut kept_hunks);
             header_lines.push(owned.clone());
@@ -3046,12 +3131,20 @@ async fn apply_follow_and_line_filters(
 
 /// Pre-walk, pre-path-resolution guard for `-L` combinations that Git rejects
 /// before inspecting any commits or paths (TC-1792 / `t/t4211-line-log.sh#93`,
-/// LSD-16).
-fn validate_line_range_early(args: &LogArgs) -> CliResult<()> {
+/// TC-1752..TC-1755 / `t/t4211-line-log.sh#44-#45`).
+fn validate_line_range_early(args: &LogArgs, diff_formats: &ResolvedDiffFormats) -> CliResult<()> {
     if args.line_range.is_empty() {
         return Ok(());
     }
-    if args.full_diff {
+    let dirstat_active = !diff_formats.suppress_dirstat
+        && (args.dirstat.is_some() || args.dirstat_by_file.is_some());
+    if args.full_diff
+        || diff_formats.stat
+        || diff_formats.patch_with_stat
+        || diff_formats.numstat
+        || diff_formats.shortstat
+        || dirstat_active
+    {
         return Err(
             CliError::fatal("-L does not yet support the requested diff format")
                 .with_exit_code(128)
@@ -3069,11 +3162,15 @@ fn validate_line_range_early(args: &LogArgs) -> CliResult<()> {
 /// Reject `-L` with pathspecs and validate `-L` syntax before resolving trees
 /// (actual path existence, EOF bounds, and function matches are validated
 /// against the starting commit's tree in [`resolve_line_ranges_from_commit`]).
-fn validate_line_range_args(args: &LogArgs, paths: &[String]) -> CliResult<()> {
+fn validate_line_range_args(
+    args: &LogArgs,
+    diff_formats: &ResolvedDiffFormats,
+    paths: &[String],
+) -> CliResult<()> {
     if args.line_range.is_empty() {
         return Ok(());
     }
-    validate_line_range_early(args)?;
+    validate_line_range_early(args, diff_formats)?;
     if !paths.is_empty() {
         return Err(
             CliError::fatal("-L<range>:<file> cannot be used with pathspec")
@@ -3108,18 +3205,57 @@ fn has_replace_ref(id: &ObjectHash) -> bool {
         .exists()
 }
 
-/// Resolve every `--find-object` value to an object id.
+/// Resolve every `--find-object` operand (full OID, unique abbreviated OID, or
+/// object spec such as `HEAD:file` / `HEAD^{tree}`), verifying that the object
+/// exists in the repository and is either a `blob` or a `tree`.
 async fn resolve_find_objects(values: &[String]) -> CliResult<HashSet<ObjectHash>> {
+    use git_internal::internal::object::types::ObjectType;
+
+    let storage = util::try_objects_storage().map_err(|error| {
+        log_repo_corrupt_error(format!("failed to open object storage: {error}"))
+    })?;
     let mut targets = HashSet::new();
     for value in values {
-        let hash: ObjectHash = value.parse().map_err(|_| {
-            CliError::command_usage(format!("unable to resolve object '{value}'"))
-                .with_stable_code(StableErrorCode::CliInvalidTarget)
+        let hash = match util::resolve_object_spec_typed(value).await {
+            Ok(id) => id,
+            Err(util::CommitBaseError::Ambiguous { name, candidates }) => {
+                return Err(CliError::fatal(format!(
+                    "unable to resolve '{value}': ambiguous object prefix '{name}' ({} candidates)",
+                    candidates.len()
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidTarget));
+            }
+            Err(_) => {
+                return Err(CliError::fatal(format!("unable to resolve '{value}'"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidTarget));
+            }
+        };
+        let exists = storage.exist_checked(&hash).map_err(|error| {
+            log_repo_corrupt_error(format!("failed to check object '{hash}': {error}"))
         })?;
-        // Fail closed when the object is not in the repository.
-        let exists = util::storage_path();
-        let _ = exists;
-        targets.insert(hash);
+        if !exists {
+            return Err(CliError::fatal(format!("unable to resolve '{value}'"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        let obj_type = storage.get_object_type(&hash).map_err(|error| {
+            log_repo_corrupt_error(format!("failed to inspect object '{hash}': {error}"))
+        })?;
+        match obj_type {
+            ObjectType::Blob | ObjectType::Tree => {
+                targets.insert(hash);
+            }
+            other => {
+                return Err(CliError::fatal(format!(
+                    "unable to resolve '{value}': object is a {}, expected blob or tree",
+                    other
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidTarget));
+            }
+        }
     }
     Ok(targets)
 }
@@ -3139,43 +3275,101 @@ fn collect_tree_ids(tree_id: &ObjectHash, out: &mut HashSet<ObjectHash>) -> Resu
     Ok(())
 }
 
-/// Whether `commit`'s diff against its first parent touches any target object.
+/// Whether `commit`'s diff touches any target object.
 async fn commit_touches_objects(commit: &Commit, targets: &HashSet<ObjectHash>) -> CliResult<bool> {
+    let shallow = load_walk_shallow()?;
+    let parents = history_parents(&shallow, commit);
+
     let tree = load_object::<Tree>(&commit.tree_id)
         .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
     let new_items: HashMap<PathBuf, ObjectHash> = tree.get_plain_items()?.into_iter().collect();
     let mut new_trees = HashSet::new();
     collect_tree_ids(&commit.tree_id, &mut new_trees)?;
 
-    let Some(parent_id) = first_history_parent(commit)? else {
+    if parents.is_empty() {
         // A root commit touches everything it introduces.
         return Ok(!targets.is_disjoint(&new_trees)
             || new_items.values().any(|blob| targets.contains(blob)));
-    };
-    let parent = load_object::<Commit>(&parent_id)
-        .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
-    let parent_tree = load_object::<Tree>(&parent.tree_id)
-        .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
-    let old_items: HashMap<PathBuf, ObjectHash> =
-        parent_tree.get_plain_items()?.into_iter().collect();
-    let mut old_trees = HashSet::new();
-    collect_tree_ids(&parent.tree_id, &mut old_trees)?;
+    }
 
-    // Trees that appear on only one side take part in the diff.
-    for tree_id in new_trees.symmetric_difference(&old_trees) {
-        if targets.contains(tree_id) {
+    if parents.len() == 1 {
+        let parent = load_object::<Commit>(&parents[0])
+            .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
+        let parent_tree = load_object::<Tree>(&parent.tree_id)
+            .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
+        let old_items: HashMap<PathBuf, ObjectHash> =
+            parent_tree.get_plain_items()?.into_iter().collect();
+        let mut old_trees = HashSet::new();
+        collect_tree_ids(&parent.tree_id, &mut old_trees)?;
+
+        // Trees that appear on only one side take part in the diff.
+        for tree_id in new_trees.symmetric_difference(&old_trees) {
+            if targets.contains(tree_id) {
+                return Ok(true);
+            }
+        }
+        // Changed file pairs: either side matching is a hit.
+        for path in new_items.keys().chain(old_items.keys()) {
+            let new_blob = new_items.get(path);
+            let old_blob = old_items.get(path);
+            if new_blob == old_blob {
+                continue;
+            }
+            if new_blob.is_some_and(|blob| targets.contains(blob))
+                || old_blob.is_some_and(|blob| targets.contains(blob))
+            {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    // Merge commit: a clean merge taking a blob/tree unchanged from one of its
+    // parents does not introduce/modify that object (matching `git log --find-object`).
+    // Only entries that differ from *every* parent participate in the merge diff.
+    let mut parent_items_list = Vec::with_capacity(parents.len());
+    let mut parent_trees_list = Vec::with_capacity(parents.len());
+    for parent_id in parents {
+        let parent = load_object::<Commit>(parent_id)
+            .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
+        let parent_tree = load_object::<Tree>(&parent.tree_id)
+            .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
+        parent_items_list.push(
+            parent_tree
+                .get_plain_items()?
+                .into_iter()
+                .collect::<HashMap<PathBuf, ObjectHash>>(),
+        );
+        let mut ptrees = HashSet::new();
+        collect_tree_ids(&parent.tree_id, &mut ptrees)?;
+        parent_trees_list.push(ptrees);
+    }
+
+    for tree_id in &new_trees {
+        if targets.contains(tree_id)
+            && parent_trees_list
+                .iter()
+                .all(|ptrees| !ptrees.contains(tree_id))
+        {
             return Ok(true);
         }
     }
-    // Changed file pairs: either side matching is a hit.
-    for path in new_items.keys().chain(old_items.keys()) {
-        let new_blob = new_items.get(path);
-        let old_blob = old_items.get(path);
-        if new_blob == old_blob {
+    let mut all_paths: HashSet<&PathBuf> = new_items.keys().collect();
+    for pitems in &parent_items_list {
+        all_paths.extend(pitems.keys());
+    }
+    for path in all_paths {
+        let new_blob = new_items.get(path).copied();
+        let differs_from_all = parent_items_list
+            .iter()
+            .all(|pitems| pitems.get(path).copied() != new_blob);
+        if !differs_from_all {
             continue;
         }
-        if new_blob.is_some_and(|blob| targets.contains(blob))
-            || old_blob.is_some_and(|blob| targets.contains(blob))
+        if new_blob.is_some_and(|blob| targets.contains(&blob))
+            || parent_items_list
+                .iter()
+                .any(|pitems| pitems.get(path).is_some_and(|blob| targets.contains(blob)))
         {
             return Ok(true);
         }
@@ -3333,7 +3527,6 @@ fn resolve_line_ranges_from_commit(
                     .take(start_index)
                     .rev()
                     .find(|line| is_function_definition(line))
-                    .or_else(|| lines.get(start_index))
                     .map(|line| line.trim_end().to_string());
                 LineRange {
                     start: start_index + 1,
@@ -3508,12 +3701,74 @@ fn patch_change_spans(patch: &str) -> Vec<(usize, usize, usize)> {
     spans
 }
 
+/// Detect an exact-content rename predecessor for `path` in `commit`'s first
+/// parent (when `path` is newly introduced in `commit` with an identical blob
+/// that disappeared from the parent tree).
+fn exact_rename_predecessor(commit: &Commit, path: &PathBuf) -> CliResult<Option<PathBuf>> {
+    let Some(parent_id) = first_history_parent(commit)? else {
+        return Ok(None);
+    };
+    let cur_tree = load_object::<Tree>(&commit.tree_id)
+        .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
+    let cur_items: HashMap<PathBuf, ObjectHash> = cur_tree.get_plain_items()?.into_iter().collect();
+    let Some(cur_blob) = cur_items.get(path).copied() else {
+        return Ok(None);
+    };
+    let parent_commit = load_object::<Commit>(&parent_id)
+        .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
+    let parent_tree = load_object::<Tree>(&parent_commit.tree_id)
+        .map_err(|e| log_repo_corrupt_error(format!("failed to load parent tree: {e}")))?;
+    let parent_items: HashMap<PathBuf, ObjectHash> =
+        parent_tree.get_plain_items()?.into_iter().collect();
+    if parent_items.contains_key(path) {
+        return Ok(None);
+    }
+    Ok(parent_items
+        .iter()
+        .filter(|(p, h)| **p != *path && **h == cur_blob && !cur_items.contains_key(*p))
+        .map(|(p, _)| p)
+        .min()
+        .cloned())
+}
+
+/// Whether `commit` is a merge commit whose blob at `path` matches at least one
+/// parent (clean merge taking `path` unchanged from that parent).
+fn merge_matches_any_parent_for_path(commit: &Commit, path: &Path) -> CliResult<bool> {
+    let shallow = load_walk_shallow()?;
+    let parents = history_parents(&shallow, commit);
+    if parents.len() < 2 {
+        return Ok(false);
+    }
+    let cur_entry = lookup_tree_entry(&commit.tree_id, path)?.map(|(_, id)| id);
+    for parent_id in parents {
+        let parent_commit = load_object::<Commit>(parent_id)
+            .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
+        let parent_entry = lookup_tree_entry(&parent_commit.tree_id, path)?.map(|(_, id)| id);
+        if parent_entry == cur_entry {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Shift `ranges` back to the parent's line numbering using tight change spans.
 async fn remap_ranges_to_parent(
     commit: &Commit,
     ranges: Vec<LineRange>,
     path: &PathBuf,
 ) -> Result<Vec<LineRange>, CliError> {
+    if let Some(predecessor) = exact_rename_predecessor(commit, path)? {
+        let mut remapped = ranges;
+        for range in &mut remapped {
+            if &range.file == path {
+                range.file = predecessor.clone();
+            }
+        }
+        return Ok(remapped);
+    }
+    if merge_matches_any_parent_for_path(commit, path)? {
+        return Ok(ranges);
+    }
     let patch = generate_diff(commit, vec![path.clone()]).await?;
     if patch.is_empty() {
         return Ok(ranges);
@@ -3556,6 +3811,12 @@ async fn commit_affects_line_range(
 ) -> Result<bool, CliError> {
     let tracked: Vec<&LineRange> = ranges.iter().filter(|range| &range.file == path).collect();
     if tracked.is_empty() {
+        return Ok(false);
+    }
+    if exact_rename_predecessor(commit, path)?.is_some() {
+        return Ok(false);
+    }
+    if merge_matches_any_parent_for_path(commit, path)? {
         return Ok(false);
     }
     let patch = generate_diff(commit, vec![path.clone()]).await?;
@@ -3603,8 +3864,15 @@ pub(crate) fn diff_format_positions(matches: &ArgMatches) -> DiffFormatPositions
     .into_iter()
     .flatten()
     .max();
+    let patch = [
+        last_command_line_position(matches, "patch"),
+        last_command_line_position(matches, "binary"),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
     DiffFormatPositions {
-        patch: last_command_line_position(matches, "patch"),
+        patch,
         no_patch: last_command_line_position(matches, "no_patch"),
         stat: last_command_line_position(matches, "stat"),
         shortstat: last_command_line_position(matches, "shortstat"),
@@ -3613,6 +3881,7 @@ pub(crate) fn diff_format_positions(matches: &ArgMatches) -> DiffFormatPositions
         name_status: last_command_line_position(matches, "name_status"),
         raw: last_command_line_position(matches, "raw"),
         numstat: last_command_line_position(matches, "numstat"),
+        summary: last_command_line_position(matches, "summary"),
         dirstat,
         quiet: last_command_line_position(matches, "quiet"),
         clear_decorations: last_command_line_position(matches, "clear_decorations"),
@@ -3668,8 +3937,18 @@ fn resolve_diff_formats(positions: &DiffFormatPositions) -> ResolvedDiffFormats 
     let name_status = after_last_no_patch(positions.name_status, positions.no_patch);
     let raw = after_last_no_patch(positions.raw, positions.no_patch);
     let numstat = after_last_no_patch(positions.numstat, positions.no_patch);
+    let summary = after_last_no_patch(positions.summary, positions.no_patch);
+    let keep_dirstat = after_last_no_patch(positions.dirstat, positions.no_patch);
+    let suppress_dirstat = positions.no_patch.is_some() && !keep_dirstat;
     let no_patch = positions.no_patch.is_some()
-        && !(patch || stat || shortstat || patch_with_stat || raw || numstat);
+        && !(patch
+            || stat
+            || shortstat
+            || patch_with_stat
+            || raw
+            || numstat
+            || summary
+            || keep_dirstat);
 
     ResolvedDiffFormats {
         patch,
@@ -3681,13 +3960,14 @@ fn resolve_diff_formats(positions: &DiffFormatPositions) -> ResolvedDiffFormats 
         name_status,
         raw,
         numstat,
-        suppress_dirstat: false,
+        summary,
+        suppress_dirstat,
     }
 }
 
 fn legacy_diff_formats(args: &LogArgs) -> ResolvedDiffFormats {
     ResolvedDiffFormats {
-        patch: args.patch,
+        patch: args.patch || args.binary,
         no_patch: args.no_patch,
         stat: args.stat,
         shortstat: args.shortstat,
@@ -3696,6 +3976,7 @@ fn legacy_diff_formats(args: &LogArgs) -> ResolvedDiffFormats {
         name_status: args.name_status,
         raw: args.raw,
         numstat: args.numstat,
+        summary: args.summary,
         suppress_dirstat: false,
     }
 }
@@ -3741,6 +4022,7 @@ fn resolved_diff_formats(
             resolved.name_status = after_last_no_patch(pos.name_status, suppress_pos);
             resolved.raw = after_last_no_patch(pos.raw, suppress_pos);
             resolved.numstat = after_last_no_patch(pos.numstat, suppress_pos);
+            resolved.summary = after_last_no_patch(pos.summary, suppress_pos);
             let keep_dirstat = after_last_no_patch(pos.dirstat, suppress_pos);
             resolved.suppress_dirstat = !keep_dirstat;
             resolved.no_patch = !(resolved.patch
@@ -3749,6 +4031,7 @@ fn resolved_diff_formats(
                 || resolved.patch_with_stat
                 || resolved.raw
                 || resolved.numstat
+                || resolved.summary
                 || keep_dirstat);
         } else {
             resolved = ResolvedDiffFormats {
@@ -3759,8 +4042,19 @@ fn resolved_diff_formats(
         }
     }
 
-    // `-L` always prints the hunks of the tracked range, like Git.
-    if (!args.line_range.is_empty() || args.cc) && !resolved.no_patch {
+    // `-L` and `--cc` imply patch output unless suppressed by `-s`/`--no-patch`
+    // or replaced by another explicit diff-format option (such as `--raw`,
+    // `--name-only`, `--name-status`, `--summary`, or `--stat`).
+    let has_other_diff_format = resolved.raw
+        || resolved.numstat
+        || resolved.name_only
+        || resolved.name_status
+        || resolved.summary
+        || resolved.stat
+        || resolved.shortstat
+        || (!resolved.suppress_dirstat
+            && (args.dirstat.is_some() || args.dirstat_by_file.is_some()));
+    if (!args.line_range.is_empty() || args.cc) && !resolved.no_patch && !has_other_diff_format {
         resolved.patch = true;
     }
 
@@ -4157,9 +4451,20 @@ async fn execute_safe_with_diff_formats(
     if args.walk_reflogs {
         validate_walk_reflogs_args(&args, output)?;
     }
-    // LSD-16 (TC-1792 / t4211#93): reject incompatible `-L` diff formats
-    // (such as `-L ... --full-diff`) BEFORE resolving HEAD, commits, or paths.
-    validate_line_range_early(&args)?;
+    // Reject incompatible `-L` diff formats (such as `-L ... --full-diff`,
+    // `--stat`, `--numstat`, `--shortstat`, `--dirstat`) BEFORE resolving HEAD,
+    // commits, or paths.
+    validate_line_range_early(&args, &diff_formats)?;
+    let output_indicators = crate::command::diff::parse_output_indicators(
+        args.output_indicator_new.as_deref(),
+        args.output_indicator_old.as_deref(),
+        args.output_indicator_context.as_deref(),
+    )?;
+    crate::command::diff::validate_word_diff_args(
+        args.word_diff.as_deref(),
+        args.word_diff_regex.as_deref(),
+        args.color_words.as_deref(),
+    )?;
 
     let log_config = resolve_log_config(&args, !output.is_json()).await?;
     let decorate_option = resolve_decorate_option(&args).await?;
@@ -4215,7 +4520,7 @@ async fn execute_safe_with_diff_formats(
     let since = args.since.as_deref().map(parse_date_arg).transpose()?;
     let until = args.until.as_deref().map(parse_date_arg).transpose()?;
     let (ranges, paths) = resolve_log_inputs(&args).await?;
-    validate_line_range_args(&args, &paths)?;
+    validate_line_range_args(&args, &diff_formats, &paths)?;
     let path_filters: Vec<PathBuf> = paths.iter().map(util::to_workdir_path).collect();
     let configured_follow = configured_follow_path(&path_filters, log_config.follow);
     let effective_follow =
@@ -4326,7 +4631,8 @@ async fn execute_safe_with_diff_formats(
     if let Some(filter) = &diff_filter {
         let mut kept = Vec::new();
         for entry in traversed_commits {
-            if commit_passes_diff_filter(&entry.commit, filter).await? {
+            let scope_pathspecs = diff_filter_scope_pathspecs(&entry, &paths);
+            if commit_passes_diff_filter(&entry.commit, filter, &scope_pathspecs).await? {
                 kept.push(entry);
             }
         }
@@ -4747,135 +5053,232 @@ async fn execute_safe_with_diff_formats(
             message = apply_graph_to_message(&message, graph, padding);
         }
 
-        if diff_formats.raw || diff_formats.numstat {
-            // `--raw`/`--numstat` print one record per commit, before any patch.
-            if let Some(output) = commit_diff_output(&commit, &[]).await? {
-                let block = if diff_formats.raw {
-                    crate::command::diff::render::format_diff_raw(&output, false, false)
-                } else {
-                    crate::command::diff::render::format_numstat_output(&output, false)
-                };
-                if !block.is_empty() {
+        let line_range_paths: Vec<PathBuf> = commit_line_ranges
+            .as_ref()
+            .map(|ranges| {
+                let mut unique = Vec::new();
+                for range in ranges {
+                    if !unique.contains(&range.file) {
+                        unique.push(range.file.clone());
+                    }
+                }
+                unique
+            })
+            .unwrap_or_default();
+        let render_path_filters: Vec<PathBuf> = if args.full_diff {
+            Vec::new()
+        } else if !args.line_range.is_empty() {
+            line_range_paths.clone()
+        } else {
+            commit_path_filters
+        };
+
+        let pre_diff_requested = diff_formats.raw || diff_formats.numstat || diff_formats.summary;
+        if pre_diff_requested && !name_only && !name_status {
+            let output = commit_diff_output_for_log(
+                &commit,
+                &args,
+                &render_path_filters,
+                false,
+                color_enabled,
+            )
+            .await?;
+            let mut pre_block = String::new();
+            if diff_formats.raw {
+                let raw = crate::command::diff::render::format_diff_raw(
+                    &output,
+                    args.null,
+                    args.no_abbrev,
+                );
+                if !raw.is_empty() {
+                    pre_block.push_str(raw.trim_end_matches('\n'));
+                    if !args.null {
+                        pre_block.push('\n');
+                    }
+                }
+            }
+            if diff_formats.numstat {
+                let numstat =
+                    crate::command::diff::render::format_numstat_output(&output, args.null);
+                if !numstat.is_empty() {
+                    pre_block.push_str(numstat.trim_end_matches('\n'));
+                    if !args.null {
+                        pre_block.push('\n');
+                    }
+                }
+            }
+            if diff_formats.summary {
+                let summary = crate::command::diff::render::format_diff_summary(&output);
+                if !summary.is_empty() {
+                    pre_block.push_str(summary.trim_end_matches('\n'));
+                    pre_block.push('\n');
+                }
+            }
+            if !pre_block.is_empty() {
+                if !message.is_empty() {
                     if !message.ends_with('\n') {
                         message.push('\n');
                     }
-                    message.push_str(block.trim_end_matches('\n'));
+                    if diff_formats.summary && !diff_formats.raw && !diff_formats.numstat {
+                        message.push('\n');
+                    }
+                }
+                message.push_str(&pre_block);
+                if patch {
                     message.push('\n');
                 }
             }
-        } else if name_only || name_status {
-            let changes = cached_changes.take().unwrap_or_default();
+        }
+
+        if name_only || name_status {
+            let mut changes = if args.full_diff {
+                get_changed_files_for_commit(&commit, &[]).await?
+            } else if !args.line_range.is_empty() {
+                get_changed_files_for_commit(&commit, &render_path_filters).await?
+            } else {
+                cached_changes.take().unwrap_or_default()
+            };
+            if let Some(filter) = &diff_filter {
+                filter_file_changes(&mut changes, filter);
+            }
             append_changed_paths(&mut message, &changes, name_status, args.null);
         } else if let Some(param) = &args.dirstat {
-            let dirstat =
-                compute_commit_dirstat(&commit, commit_path_filters.clone(), param).await?;
+            let dirstat = compute_commit_dirstat_filtered(
+                &commit,
+                render_path_filters.clone(),
+                param,
+                diff_filter.as_ref(),
+            )
+            .await?;
             if !dirstat.is_empty() {
-                if !message.is_empty() && !message.ends_with('\n') {
+                if !message.is_empty() {
+                    if !message.ends_with('\n') {
+                        message.push('\n');
+                    }
+                    // Git separates the commit message from the dirstat block with
+                    // a blank line (same as `--stat`).
                     message.push('\n');
                 }
-                // Git separates the commit message from the dirstat block with
-                // a blank line (same as `--stat`).
-                message.push('\n');
                 message.push_str(&dirstat);
                 message.push('\n');
             }
         } else if patch {
-            // Build the optional diffstat block first (stat, blank line, then the
-            // patch), reusing the existing `--stat` and `-p` renderers in Git's
-            // `--patch-with-stat` order.
-            let mut block = String::new();
-            if stat_before_patch {
-                let stats = compute_commit_stat(&commit, commit_path_filters.clone()).await?;
-                let stat_output = format_stat_output(&stats);
-                if !stat_output.is_empty() {
-                    block.push_str(stat_output.trim_end_matches('\n'));
-                    block.push_str("\n\n");
-                }
-            }
-            let word_diff_active = args.word_diff.is_some()
+            let is_merge = history_parents(&shallow, &commit).len() >= 2;
+            let stat_output = if stat_before_patch {
+                let stats = compute_commit_stat_filtered(
+                    &commit,
+                    render_path_filters.clone(),
+                    diff_filter.as_ref(),
+                )
+                .await?;
+                format_stat_output_with_color(&stats, color_enabled)
+            } else {
+                String::new()
+            };
+            let word_diff_requested = args.word_diff.is_some()
                 || args.color_words.is_some()
                 || args.word_diff_regex.is_some();
-            let mut patch_output = if word_diff_active {
-                word_diff_patch(&commit, &args, color_enabled).await?
-            } else if args.unified.is_some()
+            let word_diff_active = args.color_words.is_some()
+                || args.word_diff_regex.is_some()
+                || matches!(args.word_diff.as_deref(), Some(mode) if mode != "none");
+            let use_diff_engine = word_diff_active
+                || args.unified.is_some()
                 || args.full_index
                 || args.no_prefix
                 || args.src_prefix.is_some()
                 || args.dst_prefix.is_some()
                 || args.ignore_all_space
                 || args.ignore_space_change
-            {
-                // Re-diff through the shared engine so the whitespace rules apply.
-                let mut flags: Vec<&str> = Vec::new();
-                let unified_flag;
-                if let Some(context) = args.unified {
-                    unified_flag = format!("-U{context}");
-                    flags.push(&unified_flag);
-                }
-                if args.full_index {
-                    flags.push("--full-index");
-                }
-                if args.no_prefix {
-                    // The engine has no `--no-prefix` switch; empty prefixes are
-                    // exactly Git's `--no-prefix` (`diff --git a.txt a.txt`).
-                    flags.push("--src-prefix=");
-                    flags.push("--dst-prefix=");
-                }
-                if args.ignore_all_space {
-                    flags.push("-w");
-                }
-                if args.ignore_space_change {
-                    flags.push("-b");
-                }
-                let src_prefix_flag;
-                if let Some(prefix) = &args.src_prefix {
-                    src_prefix_flag = format!("--src-prefix={prefix}");
-                    flags.push(&src_prefix_flag);
-                }
-                let dst_prefix_flag;
-                if let Some(prefix) = &args.dst_prefix {
-                    dst_prefix_flag = format!("--dst-prefix={prefix}");
-                    flags.push(&dst_prefix_flag);
-                }
-                match commit_diff_output(&commit, &flags).await? {
-                    Some(output) => {
-                        let mut text = crate::command::diff::render::format_unified_diff(&output);
-                        if !text.is_empty() && !text.ends_with('\n') {
-                            text.push('\n');
-                        }
-                        text
-                    }
-                    None => String::new(),
-                }
-            } else if args.cc {
-                generate_cc_diff(&commit, &commit_path_filters).await?
-            } else if args.line_range.is_empty() {
-                generate_diff(&commit, commit_path_filters.clone()).await?
-            } else {
+                || args.binary
+                || args.inter_hunk_context.is_some()
+                || args.diff_reverse
+                || args.diff_filter.is_some()
+                || args.color_moved.is_some()
+                || args.output_indicator_new.is_some()
+                || args.output_indicator_old.is_some()
+                || args.output_indicator_context.is_some()
+                || args.line_prefix.is_some();
+            let mut is_binary_patch = false;
+            let mut patch_output = if args.cc && is_merge {
+                generate_cc_diff(&commit, &render_path_filters, diff_filter.as_ref()).await?
+            } else if !args.line_range.is_empty() {
                 // `-L` prints only the hunks touching this commit's tracked
-                // (already remapped) line ranges.
+                // (already remapped) line ranges, composing with diff-output
+                // flags, `-R`, `--word-diff*`, `--diff-filter`, and root commits.
                 let ranges = commit_line_ranges.unwrap_or_default();
-                let mut unique_paths: Vec<PathBuf> = Vec::new();
-                for range in &ranges {
-                    if !unique_paths.contains(&range.file) {
-                        unique_paths.push(range.file.clone());
-                    }
-                }
                 let mut combined = String::new();
-                for path in unique_paths {
+                for path in &line_range_paths {
                     let file_ranges: Vec<LineRange> = ranges
                         .iter()
-                        .filter(|range| range.file == path)
+                        .filter(|range| &range.file == path)
                         .cloned()
                         .collect();
-                    let full = generate_diff(&commit, vec![path]).await?;
-                    combined.push_str(&filter_patch_to_ranges(&full, &file_ranges));
+                    let mut sliced = if use_diff_engine {
+                        let output = commit_diff_output_for_log(
+                            &commit,
+                            &args,
+                            std::slice::from_ref(path),
+                            false,
+                            color_enabled,
+                        )
+                        .await?;
+                        if output.binary_patch {
+                            is_binary_patch = true;
+                            output
+                                .files
+                                .iter()
+                                .map(|file| file.raw_diff.as_str())
+                                .collect()
+                        } else {
+                            let mut text =
+                                crate::command::diff::render::format_unified_diff(&output);
+                            if !text.is_empty() && !text.ends_with('\n') {
+                                text.push('\n');
+                            }
+                            filter_patch_to_ranges_for_side(&text, &file_ranges, args.diff_reverse)
+                        }
+                    } else {
+                        let full = generate_diff(&commit, vec![path.clone()]).await?;
+                        filter_patch_to_ranges_for_side(&full, &file_ranges, args.diff_reverse)
+                    };
+                    if word_diff_active && !is_binary_patch && !sliced.is_empty() {
+                        sliced = crate::command::diff::word_diff_transform_patch(
+                            &sliced,
+                            args.word_diff.as_deref(),
+                            args.word_diff_regex.as_deref(),
+                            args.color_words.as_deref(),
+                            color_enabled,
+                        )?;
+                    }
+                    combined.push_str(&sliced);
                 }
                 combined
+            } else if use_diff_engine {
+                let output = commit_diff_output_for_log(
+                    &commit,
+                    &args,
+                    &render_path_filters,
+                    word_diff_requested,
+                    color_enabled,
+                )
+                .await?;
+                is_binary_patch = output.binary_patch;
+                if is_binary_patch {
+                    output
+                        .files
+                        .iter()
+                        .map(|file| file.raw_diff.as_str())
+                        .collect()
+                } else {
+                    let mut text = crate::command::diff::render::format_unified_diff(&output);
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text
+                }
+            } else {
+                generate_diff(&commit, render_path_filters.clone()).await?
             };
-            if args.diff_reverse {
-                patch_output = reverse_patch(&patch_output);
-            }
             // Moved-line colouring reuses the diff engine's renderer and mode resolution.
             let moved_mode = if word_diff_active {
                 crate::command::diff::ColorMovedMode::No
@@ -4888,39 +5291,105 @@ async fn execute_safe_with_diff_formats(
                 .await
                 .map_err(CliError::from)?
             };
-            if moved_mode != crate::command::diff::ColorMovedMode::No
-                && color_enabled
-                && !patch_output.is_empty()
-            {
-                let ws = crate::command::diff::options::parse_color_moved_ws(&args.color_moved_ws)
-                    .unwrap_or_default();
-                let palette = crate::command::diff::options::load_diff_color_palette().await;
-                patch_output = crate::command::diff::render::maybe_colorize_diff_with_mode(
-                    &patch_output,
-                    true,
-                    moved_mode,
-                    ws,
-                    &palette,
-                );
+            if !patch_output.is_empty() && !word_diff_active && !is_binary_patch {
+                if color_enabled {
+                    let ws =
+                        crate::command::diff::options::parse_color_moved_ws(&args.color_moved_ws)
+                            .map_err(|error| {
+                            CliError::command_usage(error.to_string())
+                                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                        })?;
+                    let palette = crate::command::diff::options::load_diff_color_palette().await;
+                    patch_output =
+                        crate::command::diff::render::maybe_colorize_diff_with_mode_and_indicators(
+                            &patch_output,
+                            true,
+                            moved_mode,
+                            ws,
+                            &palette,
+                            output_indicators,
+                        );
+                } else {
+                    patch_output = crate::command::diff::render::apply_output_indicators(
+                        &patch_output,
+                        output_indicators,
+                    );
+                }
+            }
+            let mut block = String::new();
+            if !stat_output.is_empty() {
+                block.push_str(stat_output.trim_end_matches('\n'));
+                if !patch_output.is_empty() {
+                    block.push_str("\n\n");
+                } else {
+                    block.push('\n');
+                }
             }
             block.push_str(&patch_output);
             if !block.is_empty() {
-                if !message.is_empty() && !message.ends_with('\n') {
-                    message.push('\n');
+                let is_custom_no_term = matches!(
+                    format_type,
+                    FormatType::Custom {
+                        terminator: Terminator::None,
+                        ..
+                    }
+                );
+                let is_oneline_or_silent =
+                    matches!(format_type, FormatType::Oneline | FormatType::Silent);
+                if !message.is_empty() {
+                    if stat_before_patch && !is_oneline_or_silent {
+                        if is_merge && args.cc {
+                            if !message.ends_with('\n') {
+                                message.push('\n');
+                            }
+                            message.push('\n');
+                        } else if is_custom_no_term {
+                            message.push_str("---\n");
+                        } else {
+                            if !message.ends_with('\n') {
+                                message.push('\n');
+                            }
+                            message.push_str("---\n");
+                        }
+                    } else if !message.ends_with('\n') {
+                        message.push('\n');
+                    }
                 }
                 message.push_str(&block);
             }
-        } else if diff_formats.stat && !diff_formats.no_patch {
-            let stats = compute_commit_stat(&commit, commit_path_filters.clone()).await?;
-            let stat_output = format_stat_output(&stats);
+        } else if diff_formats.stat && !diff_formats.no_patch && !pre_diff_requested {
+            let is_merge = history_parents(&shallow, &commit).len() >= 2;
+            let stats = compute_commit_stat_filtered(
+                &commit,
+                render_path_filters.clone(),
+                diff_filter.as_ref(),
+            )
+            .await?;
+            let stat_output = format_stat_output_with_color(&stats, color_enabled);
             if !stat_output.is_empty() {
-                if !message.is_empty() && !message.ends_with('\n') {
-                    message.push('\n');
+                if !message.is_empty() {
+                    if !message.ends_with('\n') {
+                        message.push('\n');
+                    }
+                    if args.cc
+                        && is_merge
+                        && matches!(
+                            format_type,
+                            FormatType::Custom {
+                                terminator: Terminator::Newline,
+                                ..
+                            }
+                        )
+                    {
+                        message.push('\n');
+                    }
                 }
                 message.push_str(&stat_output);
             }
-        } else if diff_formats.shortstat && !diff_formats.no_patch {
-            let stats = compute_commit_stat(&commit, commit_path_filters).await?;
+        } else if diff_formats.shortstat && !diff_formats.no_patch && !pre_diff_requested {
+            let stats =
+                compute_commit_stat_filtered(&commit, render_path_filters, diff_filter.as_ref())
+                    .await?;
             let shortstat_output = format_shortstat_output(&stats);
             if !shortstat_output.is_empty() {
                 if !message.is_empty() && !message.ends_with('\n') {
@@ -4928,6 +5397,13 @@ async fn execute_safe_with_diff_formats(
                 }
                 message.push_str(&shortstat_output);
             }
+        }
+
+        if let Some(prefix) = args.line_prefix.as_deref()
+            && !prefix.is_empty()
+            && !args.null
+        {
+            message = crate::command::diff::render::apply_line_prefix(&message, prefix);
         }
 
         if args.null {
@@ -4951,7 +5427,13 @@ async fn execute_safe_with_diff_formats(
                 || matches!(format_type, FormatType::Separator)
                 || (custom_no_terminator && graph.is_none());
             if !first_commit && separator_between && !matches!(format_type, FormatType::Silent) {
-                pager.write_str("\n")?;
+                if let Some(prefix) = args.line_prefix.as_deref()
+                    && !prefix.is_empty()
+                {
+                    pager.write_str(&format!("{prefix}\n"))?;
+                } else {
+                    pager.write_str("\n")?;
+                }
             }
             pager.write_str(&message)?;
             if !message.is_empty()
@@ -5389,7 +5871,8 @@ async fn run_log(
     let since = args.since.as_deref().map(parse_date_arg).transpose()?;
     let until = args.until.as_deref().map(parse_date_arg).transpose()?;
     let (ranges, paths) = resolve_log_inputs(args).await?;
-    validate_line_range_args(args, &paths)?;
+    let json_diff_formats = legacy_diff_formats(args);
+    validate_line_range_args(args, &json_diff_formats, &paths)?;
     let path_filters: Vec<PathBuf> = paths.iter().map(util::to_workdir_path).collect();
     let configured_follow = configured_follow_path(&path_filters, log_config.follow);
     let effective_follow = resolve_follow_path(args, &paths)?.or_else(|| configured_follow.clone());
@@ -5495,7 +5978,8 @@ async fn run_log(
     if let Some(filter) = &json_diff_filter {
         let mut kept = Vec::new();
         for entry in traversed_commits {
-            if commit_passes_diff_filter(&entry.commit, filter).await? {
+            let scope_pathspecs = diff_filter_scope_pathspecs(&entry, &paths);
+            if commit_passes_diff_filter(&entry.commit, filter, &scope_pathspecs).await? {
                 kept.push(entry);
             }
         }
@@ -6062,12 +6546,34 @@ fn append_changed_paths(
             message.push_str(&format_changes(changes, include_status, true));
         }
     } else if !changes.is_empty() {
-        if !message.is_empty() && !message.ends_with('\n') {
+        if !message.is_empty() {
+            if !message.ends_with('\n') {
+                message.push('\n');
+            }
             message.push('\n');
         }
-        message.push('\n');
         message.push_str(&format_changes(changes, include_status, false));
         message.push('\n');
+    }
+}
+
+/// Filter `FileChange` entries according to `--diff-filter`, honoring both
+/// per-status include/exclude letters and `*` all-or-none selection.
+fn filter_file_changes(changes: &mut Vec<FileChange>, filter: &crate::command::diff::DiffFilter) {
+    let status_char = |change: &FileChange| match change.status {
+        ChangeType::Added => 'A',
+        ChangeType::Modified => 'M',
+        ChangeType::Deleted => 'D',
+    };
+    if filter.is_all_or_none() {
+        if !changes
+            .iter()
+            .any(|change| filter.allows(status_char(change)))
+        {
+            changes.clear();
+        }
+    } else {
+        changes.retain(|change| filter.allows(status_char(change)));
     }
 }
 
@@ -6133,6 +6639,41 @@ pub async fn compute_commit_stat(
     commit: &Commit,
     paths: Vec<PathBuf>,
 ) -> Result<Vec<FileStat>, CliError> {
+    compute_commit_stat_filtered(commit, paths, None).await
+}
+
+fn filter_diff_items_by_diff_filter(
+    diffs: &mut Vec<git_internal::DiffItem>,
+    old_map: &HashMap<PathBuf, ObjectHash>,
+    new_map: &HashMap<PathBuf, ObjectHash>,
+    filter: &crate::command::diff::DiffFilter,
+) {
+    let status_for = |item: &git_internal::DiffItem| {
+        let path = PathBuf::from(&item.path);
+        match (old_map.get(&path), new_map.get(&path)) {
+            (None, Some(_)) => Some('A'),
+            (Some(_), None) => Some('D'),
+            (Some(_), Some(_)) => Some('M'),
+            (None, None) => None,
+        }
+    };
+    if filter.is_all_or_none() {
+        if !diffs
+            .iter()
+            .any(|item| status_for(item).is_some_and(|status| filter.allows(status)))
+        {
+            diffs.clear();
+        }
+    } else {
+        diffs.retain(|item| status_for(item).is_some_and(|status| filter.allows(status)));
+    }
+}
+
+async fn compute_commit_stat_filtered(
+    commit: &Commit,
+    paths: Vec<PathBuf>,
+    diff_filter: Option<&crate::command::diff::DiffFilter>,
+) -> Result<Vec<FileStat>, CliError> {
     let tree = load_object::<Tree>(&commit.tree_id)
         .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
     let new_blobs: Vec<(PathBuf, ObjectHash)> = tree.get_plain_items()?;
@@ -6148,7 +6689,12 @@ pub async fn compute_commit_stat(
         Vec::new()
     };
 
-    let diffs = build_commit_diff_items(old_blobs, new_blobs, paths)?;
+    let old_map: HashMap<PathBuf, ObjectHash> = old_blobs.iter().cloned().collect();
+    let new_map: HashMap<PathBuf, ObjectHash> = new_blobs.iter().cloned().collect();
+    let mut diffs = build_commit_diff_items(old_blobs, new_blobs, paths)?;
+    if let Some(filter) = diff_filter {
+        filter_diff_items_by_diff_filter(&mut diffs, &old_map, &new_map, filter);
+    }
 
     let mut stats = Vec::new();
     for diff_item in diffs {
@@ -6169,6 +6715,7 @@ pub async fn compute_commit_stat(
             });
         }
     }
+    stats.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(stats)
 }
 
@@ -6178,6 +6725,15 @@ pub async fn compute_commit_dirstat(
     commit: &Commit,
     paths: Vec<PathBuf>,
     param: &str,
+) -> Result<String, CliError> {
+    compute_commit_dirstat_filtered(commit, paths, param, None).await
+}
+
+async fn compute_commit_dirstat_filtered(
+    commit: &Commit,
+    paths: Vec<PathBuf>,
+    param: &str,
+    diff_filter: Option<&crate::command::diff::DiffFilter>,
 ) -> Result<String, CliError> {
     let tree = load_object::<Tree>(&commit.tree_id)
         .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
@@ -6192,7 +6748,12 @@ pub async fn compute_commit_dirstat(
     } else {
         Vec::new()
     };
-    let diffs = build_commit_diff_items(old_blobs, new_blobs, paths)?;
+    let old_map: HashMap<PathBuf, ObjectHash> = old_blobs.iter().cloned().collect();
+    let new_map: HashMap<PathBuf, ObjectHash> = new_blobs.iter().cloned().collect();
+    let mut diffs = build_commit_diff_items(old_blobs, new_blobs, paths)?;
+    if let Some(filter) = diff_filter {
+        filter_diff_items_by_diff_filter(&mut diffs, &old_map, &new_map, filter);
+    }
     let entries: Vec<crate::utils::diff_format::DirstatEntry<'_>> = diffs
         .iter()
         .map(|item| {
@@ -6234,6 +6795,10 @@ pub async fn compute_commit_dirstat(
 ///
 /// If `stats` is empty, returns an empty string.
 pub fn format_stat_output(stats: &[FileStat]) -> String {
+    format_stat_output_with_color(stats, colored::control::SHOULD_COLORIZE.should_colorize())
+}
+
+fn format_stat_output_with_color(stats: &[FileStat], color_enabled: bool) -> String {
     const MAX_STAT_BAR_WIDTH: usize = 40;
 
     if stats.is_empty() {
@@ -6244,7 +6809,9 @@ pub fn format_stat_output(stats: &[FileStat]) -> String {
     let total_insertions: usize = stats.iter().map(|s| s.insertions).sum();
     let total_deletions: usize = stats.iter().map(|s| s.deletions).sum();
     let total_files = stats.len();
-    // Git pads the change column to the widest count in this block.
+    // Git pads both the path column and the change count column to the widest
+    // entries in this block.
+    let path_width = stats.iter().map(|stat| stat.path.len()).max().unwrap_or(0);
     let width = stats
         .iter()
         .map(|stat| (stat.insertions + stat.deletions).to_string().len())
@@ -6263,13 +6830,28 @@ pub fn format_stat_output(stats: &[FileStat]) -> String {
             .checked_div(changes)
             .unwrap_or(0);
         let minus_count = bar_width.saturating_sub(plus_count);
+        let plus_bar = if plus_count == 0 {
+            String::new()
+        } else if color_enabled {
+            format!("\x1b[32m{}\x1b[m", "+".repeat(plus_count))
+        } else {
+            "+".repeat(plus_count)
+        };
+        let minus_bar = if minus_count == 0 {
+            String::new()
+        } else if color_enabled {
+            format!("\x1b[31m{}\x1b[m", "-".repeat(minus_count))
+        } else {
+            "-".repeat(minus_count)
+        };
 
         output.push_str(&format!(
-            " {} | {:>width$} {}{}\n",
+            " {:<path_width$} | {:>width$} {}{}\n",
             stat.path,
             changes,
-            "+".repeat(plus_count).green(),
-            "-".repeat(minus_count).red(),
+            plus_bar,
+            minus_bar,
+            path_width = path_width,
             width = width
         ));
     }
@@ -6282,18 +6864,16 @@ pub fn format_stat_output(stats: &[FileStat]) -> String {
     );
     if total_insertions > 0 {
         summary.push_str(&format!(
-            ", {} insertion{}({})",
+            ", {} insertion{}(+)",
             total_insertions,
             if total_insertions == 1 { "" } else { "s" },
-            "+".green()
         ));
     }
     if total_deletions > 0 {
         summary.push_str(&format!(
-            ", {} deletion{}({})",
+            ", {} deletion{}(-)",
             total_deletions,
             if total_deletions == 1 { "" } else { "s" },
-            "-".red()
         ));
     }
     output.push_str(&summary);
@@ -6765,7 +7345,7 @@ impl GraphState {
 
     /// Returns the continuation/padding prefix for subsequent lines of the
     /// commit just rendered (e.g. multi-line `--format=%s%n%b` bodies).
-    fn padding_line(&self) -> String {
+    pub(crate) fn padding_line(&self) -> String {
         let mut line = GraphLine::default();
         self.output_padding_line(&mut line);
         self.pad_horizontally(&mut line);
@@ -7421,68 +8001,6 @@ async fn create_reference_commit_map() -> CliResult<HashMap<ObjectHash, Vec<Refe
     Ok(commit_to_refs)
 }
 
-/// Generate unified diff between commit and its first parent (or empty tree)
-/// Swap the two sides of a rendered patch (`git log -R`): labels, index
-/// hashes, hunk ranges and the +/- content lines all flip, the commit order is
-/// untouched.
-fn reverse_patch(patch: &str) -> String {
-    let swap_prefix = |token: &str| -> String {
-        if let Some(rest) = token.strip_prefix("a/") {
-            format!("b/{rest}")
-        } else if let Some(rest) = token.strip_prefix("b/") {
-            format!("a/{rest}")
-        } else {
-            token.to_string()
-        }
-    };
-    let mut out = String::with_capacity(patch.len());
-    for line in patch.split_inclusive('\n') {
-        let (body, newline) = match line.strip_suffix('\n') {
-            Some(body) => (body, "\n"),
-            None => (line, ""),
-        };
-        let rewritten = if let Some(rest) = body.strip_prefix("diff --git ") {
-            // Swap the two path tokens, Git prints `diff --git b/x a/x`.
-            let mut tokens = rest.splitn(2, ' ');
-            match (tokens.next(), tokens.next()) {
-                (Some(first), Some(second)) => {
-                    format!("diff --git {second} {first}")
-                }
-                _ => body.to_string(),
-            }
-        } else if body.starts_with("--- ") || body.starts_with("+++ ") {
-            let (marker, path) = body.split_at(4);
-            format!("{marker}{}", swap_prefix(path))
-        } else if let Some(rest) = body.strip_prefix("index ") {
-            match rest.split_once(' ') {
-                Some((ranges, mode)) => match ranges.split_once("..") {
-                    Some((old, new)) => format!("index {new}..{old} {mode}"),
-                    None => body.to_string(),
-                },
-                None => body.to_string(),
-            }
-        } else if let Some(rest) = body.strip_prefix("@@ -") {
-            // `@@ -a,b +c,d @@` -> `@@ -c,d +a,b @@`.
-            match rest.split_once(" @@") {
-                Some((ranges, tail)) => match ranges.split_once(" +") {
-                    Some((minus, plus)) => format!("@@ -{plus} +{minus} @@{tail}"),
-                    None => body.to_string(),
-                },
-                None => body.to_string(),
-            }
-        } else if let Some(rest) = body.strip_prefix('+') {
-            format!("-{rest}")
-        } else if let Some(rest) = body.strip_prefix('-') {
-            format!("+{rest}")
-        } else {
-            body.to_string()
-        };
-        out.push_str(&rewritten);
-        out.push_str(newline);
-    }
-    out
-}
-
 /// Blob map of a commit's tree, keyed by workdir-relative path.
 fn tree_blob_map(tree_id: &ObjectHash) -> CliResult<HashMap<PathBuf, ObjectHash>> {
     let tree = load_object::<Tree>(tree_id)
@@ -7522,7 +8040,11 @@ fn lcs_alignment(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
 /// Dense combined diff (`git log --cc`): only the paths that changed against
 /// *every* parent are printed, with one `@@@` hunk per file whose body carries a
 /// column per parent, interleaved in the merge's own line order.
-async fn generate_cc_diff(commit: &Commit, paths: &[PathBuf]) -> CliResult<String> {
+async fn generate_cc_diff(
+    commit: &Commit,
+    paths: &[PathBuf],
+    diff_filter: Option<&crate::command::diff::DiffFilter>,
+) -> CliResult<String> {
     // A non-merge commit keeps the ordinary patch (Git's `--cc` behaviour).
     let shallow = load_walk_shallow()?;
     let parents = shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids);
@@ -7555,6 +8077,18 @@ async fn generate_cc_diff(commit: &Commit, paths: &[PathBuf]) -> CliResult<Strin
         let Some(merge_blob) = merge_blob else {
             continue;
         };
+        if let Some(filter) = diff_filter
+            && !filter.is_all_or_none()
+        {
+            let status = if parent_maps.iter().all(|blobs| !blobs.contains_key(&path)) {
+                'A'
+            } else {
+                'M'
+            };
+            if !filter.allows(status) {
+                continue;
+            }
+        }
         let merge_lines: Vec<String> = match load_object::<Blob>(&merge_blob) {
             Ok(blob) => String::from_utf8_lossy(&blob.data)
                 .lines()
@@ -7760,40 +8294,43 @@ async fn generate_cc_diff(commit: &Commit, paths: &[PathBuf]) -> CliResult<Strin
     Ok(output)
 }
 
-/// Render a commit's patch through the diff engine's word-diff pipeline.
-async fn word_diff_patch(
-    commit: &Commit,
-    args: &LogArgs,
-    color_enabled: bool,
-) -> CliResult<String> {
-    let Some(parent) = first_history_parent(commit)? else {
-        return Ok(String::new());
-    };
-    let mut argv = vec!["diff".to_string()];
-    if let Some(mode) = &args.word_diff {
-        argv.push(format!("--word-diff={mode}"));
+/// Convert a repo-root-relative path into an unambiguous pathspec argument for
+/// `DiffArgs` regardless of the process working directory or glob characters.
+fn repo_relative_pathspec_for_diff(path: &Path) -> String {
+    if crate::utils::pathspec::literal_pathspecs() {
+        util::working_dir()
+            .join(path)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        let normalized = path.to_string_lossy().replace('\\', "/");
+        format!(":(top,literal){normalized}")
     }
-    if let Some(regex) = &args.word_diff_regex {
-        argv.push(format!("--word-diff-regex={regex}"));
-    }
-    if let Some(regex) = &args.color_words {
-        if regex.is_empty() {
-            argv.push("--color-words".to_string());
-        } else {
-            argv.push(format!("--color-words={regex}"));
+}
+
+/// Pathspec scope for `--diff-filter` commit selection: `-L` restricts to the
+/// traced file(s), `--follow` restricts to the followed file(s), and otherwise
+/// raw CLI pathspecs apply.
+fn diff_filter_scope_pathspecs(entry: &TraversedLogCommit, cli_paths: &[String]) -> Vec<String> {
+    if let Some(ranges) = &entry.line_ranges {
+        let mut unique: Vec<PathBuf> = Vec::new();
+        for range in ranges {
+            if !unique.contains(&range.file) {
+                unique.push(range.file.clone());
+            }
         }
+        return unique
+            .iter()
+            .map(|p| repo_relative_pathspec_for_diff(p))
+            .collect();
     }
-    argv.push(parent.to_string());
-    argv.push(commit.id.to_string());
-    let diff_args = crate::command::diff::DiffArgs::try_parse_from(&argv)
-        .map_err(|error| CliError::command_usage(error.to_string()))?;
-    let output =
-        crate::command::diff::run_diff_for_service_word_diff(diff_args, color_enabled).await?;
-    let mut patch = crate::command::diff::render::format_unified_diff(&output);
-    if !patch.is_empty() && !patch.ends_with('\n') {
-        patch.push('\n');
+    if let Some(follow_paths) = &entry.follow_paths {
+        return follow_paths
+            .iter()
+            .map(|p| repo_relative_pathspec_for_diff(p))
+            .collect();
     }
-    Ok(patch)
+    cli_paths.to_vec()
 }
 
 /// Validate `--color-moved` / `--color-moved-ws` values before rendering.
@@ -7806,12 +8343,13 @@ fn validate_color_moved_args(args: &LogArgs) -> CliResult<()> {
         )
     {
         return Err(
-            CliError::fatal(format!("invalid --color-moved mode '{mode}'"))
+            CliError::command_usage(format!("invalid --color-moved mode '{mode}'"))
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         );
     }
     crate::command::diff::options::parse_color_moved_ws(&args.color_moved_ws).map_err(|error| {
-        CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::CliInvalidArguments)
+        CliError::command_usage(error.to_string())
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
     })?;
     Ok(())
 }
@@ -7819,42 +8357,114 @@ fn validate_color_moved_args(args: &LogArgs) -> CliResult<()> {
 /// Parse `--diff-filter` once per run.
 fn resolve_log_diff_filter(args: &LogArgs) -> CliResult<Option<crate::command::diff::DiffFilter>> {
     crate::command::diff::parse_diff_filter(args.diff_filter.as_deref()).map_err(|error| {
-        CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::CliInvalidArguments)
+        CliError::command_usage(error.to_string())
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
     })
 }
 
-/// Whether a commit's changed files pass `--diff-filter`.
+/// Whether a commit's changed files (scoped to `scope_pathspecs`, which carry
+/// `-L` file paths when `-L` is active) pass `--diff-filter`.
 async fn commit_passes_diff_filter(
     commit: &Commit,
     filter: &crate::command::diff::DiffFilter,
+    scope_pathspecs: &[String],
 ) -> CliResult<bool> {
-    match commit_diff_output(commit, &[]).await? {
-        Some(mut output) => {
-            crate::command::diff::apply_diff_filter(&mut output.files, filter);
-            Ok(!output.files.is_empty())
-        }
-        // Root commits introduce files with `A` status.
-        None => Ok(filter.allows('A')),
+    let mut argv = vec!["diff".to_string()];
+    if !scope_pathspecs.is_empty() {
+        argv.push("--".to_string());
+        argv.extend(scope_pathspecs.iter().cloned());
     }
+    let mut diff_args = crate::command::diff::DiffArgs::try_parse_from(&argv)
+        .map_err(|error| CliError::command_usage(error.to_string()))?;
+    if let Some(parent) = first_history_parent(commit)? {
+        diff_args.old = Some(parent.to_string());
+    } else {
+        diff_args.old = None;
+        diff_args.plumbing_empty_old = true;
+    }
+    diff_args.new = Some(commit.id.to_string());
+    let mut output = crate::command::diff::run_diff_for_service(diff_args).await?;
+    crate::command::diff::apply_diff_filter(&mut output.files, filter);
+    Ok(!output.files.is_empty())
 }
 
-/// Build the diff-engine output for a commit against its first parent.
-async fn commit_diff_output(
+/// Build the diff-engine output for a commit (including parentless root commits
+/// via `plumbing_empty_old`), forwarding all active `LogArgs` diff options,
+/// `-R`, `--diff-filter`, optional word-diff flags, and repo-relative `paths`.
+async fn commit_diff_output_for_log(
     commit: &Commit,
-    extra_flags: &[&str],
-) -> Result<Option<crate::command::diff::DiffOutput>, CliError> {
-    let Some(parent) = first_history_parent(commit)? else {
-        return Ok(None);
-    };
+    args: &LogArgs,
+    paths: &[PathBuf],
+    include_word_diff: bool,
+    color_enabled: bool,
+) -> CliResult<crate::command::diff::DiffOutput> {
     let mut argv = vec!["diff".to_string()];
-    argv.extend(extra_flags.iter().map(|flag| (*flag).to_string()));
-    argv.push(parent.to_string());
-    argv.push(commit.id.to_string());
-    let args = crate::command::diff::DiffArgs::try_parse_from(&argv)
+    if let Some(context) = args.unified {
+        argv.push(format!("-U{context}"));
+    }
+    if args.full_index {
+        argv.push("--full-index".to_string());
+    }
+    if args.no_prefix {
+        argv.push("--no-prefix".to_string());
+    }
+    if let Some(prefix) = &args.src_prefix {
+        argv.push(format!("--src-prefix={prefix}"));
+    }
+    if let Some(prefix) = &args.dst_prefix {
+        argv.push(format!("--dst-prefix={prefix}"));
+    }
+    if args.ignore_all_space {
+        argv.push("-w".to_string());
+    }
+    if args.ignore_space_change {
+        argv.push("-b".to_string());
+    }
+    if args.binary {
+        argv.push("--binary".to_string());
+    }
+    if let Some(inter) = args.inter_hunk_context {
+        argv.push(format!("--inter-hunk-context={inter}"));
+    }
+    if args.diff_reverse {
+        argv.push("-R".to_string());
+    }
+    if let Some(filter) = &args.diff_filter {
+        argv.push(format!("--diff-filter={filter}"));
+    }
+    if include_word_diff {
+        if let Some(mode) = &args.word_diff {
+            argv.push(format!("--word-diff={mode}"));
+        }
+        if let Some(regex) = &args.word_diff_regex {
+            argv.push(format!("--word-diff-regex={regex}"));
+        }
+        if let Some(regex) = &args.color_words {
+            if regex.is_empty() {
+                argv.push("--color-words".to_string());
+            } else {
+                argv.push(format!("--color-words={regex}"));
+            }
+        }
+    }
+    if !paths.is_empty() {
+        argv.push("--".to_string());
+        argv.extend(paths.iter().map(|p| repo_relative_pathspec_for_diff(p)));
+    }
+    let mut diff_args = crate::command::diff::DiffArgs::try_parse_from(&argv)
         .map_err(|error| CliError::command_usage(error.to_string()))?;
-    Ok(Some(
-        crate::command::diff::run_diff_for_service(args).await?,
-    ))
+    if let Some(parent) = first_history_parent(commit)? {
+        diff_args.old = Some(parent.to_string());
+    } else {
+        diff_args.old = None;
+        diff_args.plumbing_empty_old = true;
+    }
+    diff_args.new = Some(commit.id.to_string());
+    if include_word_diff {
+        crate::command::diff::run_diff_for_service_word_diff(diff_args, color_enabled).await
+    } else {
+        Ok(crate::command::diff::run_diff_for_service(diff_args).await?)
+    }
 }
 
 pub(crate) async fn generate_diff(

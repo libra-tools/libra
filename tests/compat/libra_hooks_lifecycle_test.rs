@@ -909,3 +909,365 @@ fn hooks_resolution_honors_core_hooks_path_libra_hooks_and_git_hooks_sandboxed()
         "empty core.hooksPath must disable hook lookup without fallback"
     );
 }
+
+#[test]
+fn csn09_git_hooks_and_core_hooks_path_commit_msg_abort_rewrite_and_no_verify() {
+    // CSN-09 (#778 / DEFER-CS-01):
+    // - t7504#11 (TC-0888): failing `.git/hooks/commit-msg` aborts with zero HEAD/index mutations
+    // - t7504#16/#17 (TC-0891/0892): `--no-verify` bypasses failing `commit-msg`
+    // - t7504#24 (TC-0896): editing `.git/hooks/commit-msg` (in-place and `mv "$1.tmp" "$1"`)
+    //   rewrites commit message (and `-S` signs the rewritten message)
+    // - t7504#28 (TC-0898): `merge --allow-unrelated-histories` invokes `commit-msg` (abort &
+    //   rewrite), bypassed by `merge --no-verify`
+    // - AC4: `commit-msg` emptying the message or failing after an editor aborts cleanly
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo("csn09-commit-msg");
+    fixture.stage(&repo, "init.txt", "init\n");
+    fixture.success(&repo, &["commit", "--no-gpg-sign", "-m", "initial"]);
+
+    let git_hooks = repo.join(".git/hooks");
+    fs::create_dir_all(&git_hooks).expect("create .git/hooks");
+    let git_commit_msg = git_hooks.join("commit-msg");
+
+    // 1. Failing `.git/hooks/commit-msg` aborts `commit -m "another"` with zero mutations.
+    fs::write(
+        &git_commit_msg,
+        "#!/bin/sh\necho 'rejected by git hook' >&2\nexit 1\n",
+    )
+    .expect("write failing .git/hooks/commit-msg");
+    fs::set_permissions(&git_commit_msg, fs::Permissions::from_mode(0o755))
+        .expect("chmod failing commit-msg");
+
+    fixture.stage(&repo, "file1.txt", "one\n");
+    let head_before = fixture.oid(&repo, "HEAD");
+    let index_before = fs::read(repo.join(".libra/index")).expect("read index before abort");
+    let blocked = fixture.run(&repo, &["commit", "--no-gpg-sign", "-m", "another"]);
+    assert!(
+        !blocked.status.success(),
+        "failing .git/hooks/commit-msg must abort commit"
+    );
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("rejected by git hook"),
+        "expected hook stderr, got: {}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    assert_eq!(fixture.oid(&repo, "HEAD"), head_before);
+    assert_eq!(
+        fs::read(repo.join(".libra/index")).expect("read index after abort"),
+        index_before
+    );
+
+    // 2. `--no-verify` bypasses failing `.git/hooks/commit-msg` (t7504#16/#17).
+    fixture.success(
+        &repo,
+        &["commit", "--no-gpg-sign", "--no-verify", "-m", "bypassed"],
+    );
+    let msg = String::from_utf8(fixture.success(&repo, &["log", "-1", "--format=%s"]).stdout)
+        .expect("utf8 subject");
+    assert_eq!(msg.trim(), "bypassed");
+
+    // 3. Editing `.git/hooks/commit-msg` via atomic rename `mv "$1.tmp" "$1"` rewrites message (TC-0896).
+    fs::write(
+        &git_commit_msg,
+        "#!/bin/sh\nprintf 'new message\\n' > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
+    )
+    .expect("write atomic-rename editing commit-msg");
+    fs::set_permissions(&git_commit_msg, fs::Permissions::from_mode(0o755))
+        .expect("chmod editing commit-msg");
+
+    fixture.stage(&repo, "file2.txt", "two\n");
+    fixture.success(&repo, &["commit", "--no-gpg-sign", "-m", "additional"]);
+    let rewritten = String::from_utf8(fixture.success(&repo, &["log", "-1", "--format=%s"]).stdout)
+        .expect("utf8 rewritten subject");
+    assert_eq!(rewritten.trim(), "new message");
+
+    // Also verify `-F`, `-t`, `--amend`, and in-place rewrite via `core.hooksPath`.
+    let custom_hooks = repo.join("my-hooks");
+    fs::create_dir_all(&custom_hooks).expect("create custom hooksPath dir");
+    let custom_commit_msg = custom_hooks.join("commit-msg");
+    fs::write(
+        &custom_commit_msg,
+        "#!/bin/sh\nprintf 'from core.hooksPath\\n' > \"$1\"\n",
+    )
+    .expect("write core.hooksPath commit-msg");
+    fs::set_permissions(&custom_commit_msg, fs::Permissions::from_mode(0o755))
+        .expect("chmod core.hooksPath commit-msg");
+    fixture.success(&repo, &["config", "set", "core.hooksPath", "my-hooks"]);
+
+    let msg_file = fixture.root.join("msg-input.txt");
+    fs::write(&msg_file, "from -F\n").expect("write -F file");
+    fixture.stage(&repo, "file3.txt", "three\n");
+    fixture.success(
+        &repo,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "-F",
+            msg_file.to_str().expect("utf8 msg path"),
+        ],
+    );
+    assert_eq!(
+        String::from_utf8(fixture.success(&repo, &["log", "-1", "--format=%s"]).stdout)
+            .expect("utf8")
+            .trim(),
+        "from core.hooksPath"
+    );
+
+    // `--amend --no-edit` invokes `commit-msg` and honors rewrite.
+    fs::write(
+        &custom_commit_msg,
+        "#!/bin/sh\nprintf 'amended by commit-msg\\n' > \"$1\"\n",
+    )
+    .expect("update custom commit-msg for amend");
+    fs::set_permissions(&custom_commit_msg, fs::Permissions::from_mode(0o755))
+        .expect("chmod amend commit-msg");
+    fixture.success(&repo, &["commit", "--no-gpg-sign", "--amend", "--no-edit"]);
+    assert_eq!(
+        String::from_utf8(fixture.success(&repo, &["log", "-1", "--format=%s"]).stdout)
+            .expect("utf8")
+            .trim(),
+        "amended by commit-msg"
+    );
+
+    // 4. Signed commit (`-S` via fake `gpg.program`) signs the POST-`commit-msg` rewritten message.
+    let fake_gpg = fixture.root.join("fake-gpg.sh");
+    let signed_payload_capture = fixture.root.join("signed-payload.txt");
+    fs::write(
+        &fake_gpg,
+        format!(
+            "#!/bin/sh\ncat > \"{}\"\nprintf '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 0123456789ABCDEF0123456789ABCDEF01234567\\n' >&2\nprintf '%s\\n' '-----BEGIN PGP SIGNATURE-----' 'fake' '-----END PGP SIGNATURE-----'\n",
+            signed_payload_capture.display()
+        ),
+    )
+    .expect("write fake gpg");
+    fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).expect("chmod fake gpg");
+    fixture.success(
+        &repo,
+        &[
+            "config",
+            "set",
+            "gpg.program",
+            fake_gpg.to_str().expect("utf8 fake gpg"),
+        ],
+    );
+    fixture.success(&repo, &["config", "set", "gpg.format", "openpgp"]);
+    fs::write(
+        &custom_commit_msg,
+        "#!/bin/sh\nprintf 'signed post-hook message\\n' > \"$1\"\n",
+    )
+    .expect("write post-hook sign commit-msg");
+    fs::set_permissions(&custom_commit_msg, fs::Permissions::from_mode(0o755))
+        .expect("chmod sign commit-msg");
+    fixture.stage(&repo, "file4.txt", "four\n");
+    fixture.success(&repo, &["commit", "-S", "-m", "pre-hook message"]);
+    let captured_payload =
+        fs::read_to_string(&signed_payload_capture).expect("read signed payload");
+    assert!(
+        captured_payload.contains("signed post-hook message")
+            && !captured_payload.contains("pre-hook message"),
+        "commit -S must sign the post-commit-msg rewritten message:\n{captured_payload}"
+    );
+    fixture.success(&repo, &["config", "unset", "gpg.program"]);
+
+    // 5. AC4: `commit-msg` emptying the message or failing after editor aborts cleanly.
+    let editor = fixture.root.join("ok-editor.sh");
+    fs::write(
+        &editor,
+        "#!/bin/sh\nprintf 'edited in editor\\n' > \"$1\"\n",
+    )
+    .expect("write ok editor");
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).expect("chmod ok editor");
+    let editor_str = editor.to_str().expect("utf8 editor");
+
+    fs::write(&custom_commit_msg, "#!/bin/sh\n: > \"$1\"\n").expect("write emptying commit-msg");
+    fs::set_permissions(&custom_commit_msg, fs::Permissions::from_mode(0o755))
+        .expect("chmod emptying commit-msg");
+    fixture.stage(&repo, "file5.txt", "five\n");
+    let head_before_empty = fixture.oid(&repo, "HEAD");
+    let emptied = fixture.run_with_env(
+        &repo,
+        &["commit", "--no-gpg-sign"],
+        &[("GIT_EDITOR", editor_str)],
+    );
+    assert!(
+        !emptied.status.success(),
+        "commit-msg emptying the message after editor must abort"
+    );
+    assert_eq!(fixture.oid(&repo, "HEAD"), head_before_empty);
+
+    fs::write(&custom_commit_msg, "#!/bin/sh\nexit 12\n")
+        .expect("write failing after-editor commit-msg");
+    fs::set_permissions(&custom_commit_msg, fs::Permissions::from_mode(0o755))
+        .expect("chmod failing after-editor commit-msg");
+    let failed_after_editor = fixture.run_with_env(
+        &repo,
+        &["commit", "--no-gpg-sign"],
+        &[("GIT_EDITOR", editor_str)],
+    );
+    assert!(
+        !failed_after_editor.status.success(),
+        "commit-msg failing after editor must abort"
+    );
+    assert_eq!(fixture.oid(&repo, "HEAD"), head_before_empty);
+
+    // 6. Unset `core.hooksPath` to test `.git/hooks/commit-msg` on `merge --allow-unrelated-histories` (t7504#28).
+    fixture.success(&repo, &["config", "unset", "core.hooksPath"]);
+    fixture.success(
+        &repo,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--no-verify",
+            "-m",
+            "finish main",
+        ],
+    );
+    fixture.success(&repo, &["switch", "--orphan", "unrelated"]);
+    fixture.stage(&repo, "unrelated.txt", "unrelated\n");
+    fixture.success(
+        &repo,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--no-verify",
+            "-m",
+            "unrelated root",
+        ],
+    );
+    fixture.success(&repo, &["switch", "main"]);
+
+    // Failing `.git/hooks/commit-msg` aborts `merge --allow-unrelated-histories`.
+    fs::write(&git_commit_msg, "#!/bin/sh\nexit 19\n").expect("write failing merge commit-msg");
+    fs::set_permissions(&git_commit_msg, fs::Permissions::from_mode(0o755))
+        .expect("chmod failing merge commit-msg");
+    let head_before_merge = fixture.oid(&repo, "HEAD");
+    let merge_blocked = fixture.run(
+        &repo,
+        &["merge", "--allow-unrelated-histories", "unrelated"],
+    );
+    assert!(
+        !merge_blocked.status.success(),
+        "merge --allow-unrelated-histories must invoke .git/hooks/commit-msg and abort on failure"
+    );
+    assert_eq!(fixture.oid(&repo, "HEAD"), head_before_merge);
+
+    // Editing `.git/hooks/commit-msg` rewrites `merge --allow-unrelated-histories` message.
+    fs::write(
+        &git_commit_msg,
+        "#!/bin/sh\nprintf 'rewritten unrelated merge\\n' > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
+    )
+    .expect("write rewriting merge commit-msg");
+    fs::set_permissions(&git_commit_msg, fs::Permissions::from_mode(0o755))
+        .expect("chmod rewriting merge commit-msg");
+    fixture.success(
+        &repo,
+        &["merge", "--allow-unrelated-histories", "unrelated"],
+    );
+    assert_eq!(
+        String::from_utf8(fixture.success(&repo, &["log", "-1", "--format=%s"]).stdout)
+            .expect("utf8 merge subject")
+            .trim(),
+        "rewritten unrelated merge"
+    );
+
+    // `merge --no-verify` bypasses failing `.git/hooks/commit-msg`.
+    fixture.success(&repo, &["switch", "--orphan", "unrelated2"]);
+    fixture.stage(&repo, "unrelated2.txt", "unrelated2\n");
+    fixture.success(
+        &repo,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--no-verify",
+            "-m",
+            "unrelated2 root",
+        ],
+    );
+    fixture.success(&repo, &["switch", "main"]);
+    fs::write(&git_commit_msg, "#!/bin/sh\nexit 23\n")
+        .expect("write failing commit-msg for merge --no-verify");
+    fs::set_permissions(&git_commit_msg, fs::Permissions::from_mode(0o755))
+        .expect("chmod failing commit-msg for merge --no-verify");
+    fixture.success(
+        &repo,
+        &[
+            "merge",
+            "--allow-unrelated-histories",
+            "--no-verify",
+            "unrelated2",
+        ],
+    );
+}
+
+#[test]
+fn csn09_hooks_skip_unreadable_global_config_but_fail_closed_on_corrupt_local_config() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo("csn09-config-fallback");
+    let custom_hooks = repo.join("local-hooks");
+    fs::create_dir_all(&custom_hooks).expect("create local-hooks");
+    let commit_msg_hook = custom_hooks.join("commit-msg");
+    fs::write(
+        &commit_msg_hook,
+        "#!/bin/sh\nprintf 'hook ran with local config\\n' > \"$1\"\n",
+    )
+    .expect("write local commit-msg hook");
+    fs::set_permissions(&commit_msg_hook, fs::Permissions::from_mode(0o755))
+        .expect("chmod local commit-msg hook");
+    fixture.success(&repo, &["config", "set", "core.hooksPath", "local-hooks"]);
+    fixture.stage(&repo, "a.txt", "a\n");
+
+    // Replacing outer `~/.libra/config.db` and `~/.libra/config.redb` with
+    // directories makes global config unreadable on both SQLite and pure-Redb;
+    // optional hook lookup must gracefully skip outer scope while still
+    // honoring local repo `core.hooksPath`.
+    let bad_global_db = fixture.home.join(".libra/config.db");
+    let bad_global_redb = fixture.home.join(".libra/config.redb");
+    fs::create_dir_all(&bad_global_db).expect("make outer global sqlite config unreadable");
+    fs::create_dir_all(&bad_global_redb).expect("make outer global redb config unreadable");
+    fixture.success(
+        &repo,
+        &["commit", "--no-gpg-sign", "-m", "ok with bad global"],
+    );
+
+    // Restore clean global config before inspecting log & staging `b.txt`,
+    // then verify the hook ran and corrupting the local repo database fails closed.
+    fs::remove_dir_all(&bad_global_db).expect("remove unreadable global sqlite config dir");
+    fs::remove_dir_all(&bad_global_redb).expect("remove unreadable global redb config dir");
+    assert_eq!(
+        String::from_utf8(fixture.success(&repo, &["log", "-1", "--format=%s"]).stdout)
+            .expect("utf8 subject")
+            .trim(),
+        "hook ran with local config",
+        "local core.hooksPath hook must execute even when outer global config is unreadable"
+    );
+    fixture.stage(&repo, "b.txt", "b\n");
+    let sqlite_db = repo.join(".libra/libra.db");
+    let redb_dir = repo.join(".libra/redb");
+    if sqlite_db.exists() {
+        fs::write(&sqlite_db, b"not-a-valid-sqlite-database").expect("corrupt local sqlite db");
+    } else if redb_dir.is_dir() {
+        let mut corrupted_redb = false;
+        for entry in fs::read_dir(&redb_dir).expect("read .libra/redb") {
+            let path = entry.expect("redb dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) == Some("redb") {
+                fs::write(&path, b"not-a-valid-redb-database").expect("corrupt local redb db");
+                corrupted_redb = true;
+            }
+        }
+        assert!(
+            corrupted_redb,
+            "expected at least one .redb file in {}",
+            redb_dir.display()
+        );
+    } else {
+        panic!(
+            "expected either .libra/libra.db or .libra/redb/*.redb to exist in {}",
+            repo.display()
+        );
+    }
+    let failed = fixture.run(&repo, &["commit", "--no-gpg-sign", "-m", "corrupt local"]);
+    assert!(
+        !failed.status.success(),
+        "corrupt local repo config must fail closed"
+    );
+}

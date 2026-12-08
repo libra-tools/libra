@@ -915,3 +915,8 @@ libra log --format=format:
 ## Wave AE 补充说明（`DFP-28`）
 
 - `libra log -p` 接入按驱动配置的 `diff.<driver>.xfuncname` 与 `diff.<driver>.funcname` 块头函数名规则。
+## Wave AF 补充说明（`CSR2-03`、`LSD-03`、`LSD-19`、`LSD-21`..`LSD-26`）
+
+- **合并差异着色与移动行（`LSD-03`、`LSD-25`）**：支持着色 `log --cc -p --stat --color-moved`（排序列对齐 `--stat` 与 `blocks`/`zebra`/`dimmed-zebra`），新增 `--no-color-moved-ws`（`DEFER-DIFF-14`）。
+- **差异格式与行前缀选项（`LSD-19`、`LSD-21`、`LSD-22`）**：新增 `--summary`、`--line-prefix`、`--binary`、`--inter-hunk-context`、`--output-indicator-{new,old,context}` 与 `--full-diff`；对齐 `--word-diff*` + `-L` / `--no-prefix` / 根提交；`-L` 前置拒绝不兼容差异格式（exit `128`）。
+- **对象过滤、反转与 `-L`（`CSR2-03`、`LSD-23`、`LSD-24`、`LSD-26`）**：`--find-object` 支持缩略 OID/spec 并对非 blob/tree 退出 `128`；`-R` 支持真实输入反转（含 `-L -R`）；`-L` 修复未出生 orphan 仓（`TC-1787`）、精确改名与清洁合并跳过；`--diff-filter` 贯通全模式与根提交并对未知类别退出 `129`。

@@ -234,12 +234,15 @@ pub struct CloneArgs {
     #[clap(long = "filter", value_name = "spec", action = clap::ArgAction::Append)]
     pub filter: Vec<String>,
 
-    /// Ref storage format for the new repository (Git's
-    /// `--ref-storage-format <format>`). Libra stores refs in SQLite, so only
-    /// `sqlite` is accepted; `files`/`reftable` are not implemented and unknown
-    /// formats are a usage error.
+    /// Reference storage format metadata for the new repository (`files`,
+    /// `reftable`, `sqlite`, or `redb`).
     #[clap(long = "ref-storage-format", value_name = "format")]
     pub ref_storage_format: Option<String>,
+
+    /// Copy hook and exclude templates from `template-directory` instead of
+    /// using the built-in defaults (empty `--template=` skips default templates).
+    #[clap(long = "template", value_name = "TEMPLATE-DIRECTORY")]
+    pub template: Option<String>,
 
     /// Initialise a cone-mode sparse checkout: only the top-level files are
     /// materialised and every deeper entry stays in the index with the
@@ -302,9 +305,8 @@ pub struct CloneArgs {
     #[clap(long = "no-bundle-uri", overrides_with_all = ["bundle_uri", "no_bundle_uri"])]
     pub no_bundle_uri: bool,
 
-    /// Explicitly rejected: Libra does not implement Git submodules (D1/D4).
-    /// Hidden from `--help`; accepts optional `=<pathspec>` so it is classified
-    /// with `LBR-UNSUPPORTED-001` instead of an unknown option.
+    /// Initialize and clone submodules after creating the superproject,
+    /// optionally restricted to `<pathspec>`.
     #[clap(
         long = "recurse-submodules",
         alias = "recursive",
@@ -312,21 +314,50 @@ pub struct CloneArgs {
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = "",
-        hide = true,
         action = clap::ArgAction::Set,
         overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
     )]
     pub recurse_submodules: Option<String>,
 
-    /// Explicitly accepted as Git's default (no submodules); cancels an earlier
-    /// `--recurse-submodules` / `--recursive`. Hidden from `--help`.
+    /// Do not initialize or clone submodules; cancels an earlier
+    /// `--recurse-submodules` or `--recursive`.
     #[clap(
         long = "no-recurse-submodules",
         alias = "no-recursive",
-        hide = true,
         overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
     )]
     pub no_recurse_submodules: bool,
+
+    /// Clone submodules with a shallow history of depth 1.
+    #[clap(long = "shallow-submodules", overrides_with = "no_shallow_submodules")]
+    pub shallow_submodules: bool,
+
+    /// Disable forced depth-1 shallow cloning for submodules.
+    #[clap(long = "no-shallow-submodules", overrides_with = "shallow_submodules")]
+    pub no_shallow_submodules: bool,
+
+    /// Use each submodule's configured remote tracking branch instead of the
+    /// superproject's recorded gitlink commit.
+    #[clap(long = "remote-submodules")]
+    pub remote_submodules: bool,
+
+    /// Apply any partial-clone object filter to cloned submodules as well.
+    #[clap(
+        long = "also-filter-submodules",
+        overrides_with = "no_also_filter_submodules"
+    )]
+    pub also_filter_submodules: bool,
+
+    /// Do not propagate object filters to cloned submodules.
+    #[clap(
+        long = "no-also-filter-submodules",
+        overrides_with = "also_filter_submodules"
+    )]
+    pub no_also_filter_submodules: bool,
+
+    /// Number of submodule clones to run concurrently.
+    #[clap(short = 'j', long = "jobs", value_name = "N")]
+    pub jobs: Option<usize>,
 }
 
 /// `--reject-shallow`: refuse a clone that ended up shallow without the user
@@ -1390,8 +1421,6 @@ pub enum CloneError {
     HardlinkFailed { message: String },
     #[error("object filter '{filter}' is not supported ({kind})")]
     UnsupportedFilter { filter: String, kind: &'static str },
-    #[error("ref storage format '{format}' is not supported; libra stores refs in sqlite")]
-    UnsupportedRefStorageFormat { format: String },
     #[error("unknown ref storage format '{format}'")]
     UnknownRefStorageFormat { format: String },
     #[error("unable to access sparse blob in '{filter}'")]
@@ -1406,8 +1435,6 @@ pub enum CloneError {
         "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together"
     )]
     BundleUriWithShallow,
-    #[error("--recurse-submodules is not supported: Libra does not implement submodules")]
-    RecurseSubmodulesUnsupported,
     #[error("failed to resolve remote HEAD for '{remote}'")]
     RemoteHeadState { remote: String, corrupt: bool },
 }
@@ -1490,15 +1517,8 @@ impl From<CloneError> for CliError {
                 .with_hint(
                     "the Cloudflare publish site host was removed; clone a git remote or use `libra cloud` for repository backup.",
                 ),
-            CloneError::UnsupportedRefStorageFormat { ref format } => {
-                CliError::command_usage(format!(
-                    "ref storage format '{format}' is not supported; libra stores refs in sqlite"
-                ))
-                .with_stable_code(crate::utils::error::StableErrorCode::Unsupported)
-                .with_hint("supported ref storage format: sqlite")
-            }
             CloneError::UnknownRefStorageFormat { ref format } => {
-                CliError::command_usage(format!("unknown ref storage format '{format}'"))
+                CliError::fatal(format!("unknown ref storage format '{format}'"))
                     .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
             }
             CloneError::SparseBlobUnreadable { ref filter } => {
@@ -1549,11 +1569,6 @@ impl From<CloneError> for CliError {
                 ),
             CloneError::BundleUriWithShallow => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
-            CloneError::RecurseSubmodulesUnsupported => CliError::failure(error.to_string())
-                .with_stable_code(StableErrorCode::Unsupported)
-                .with_hint(
-                    "submodules are an intentional product boundary (see docs/development/commands/_compatibility.md D1 and D4); clone without --recurse-submodules",
-                ),
             CloneError::RemoteHeadState { remote, corrupt } => {
                 if corrupt {
                     CliError::fatal(format!(
@@ -2080,7 +2095,7 @@ fn contains_initialized_repo(metadata_root: &Path) -> bool {
 /// initial checkout never depends on pointer discovery. `git_dir` must be
 /// absent or an empty directory; on failure the metadata is put back so the
 /// destination is never left half-relocated.
-fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), String> {
+async fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), String> {
     let storage = worktree.join(util::ROOT_DIR);
     if !storage.is_dir() {
         return Err(format!(
@@ -2088,6 +2103,7 @@ fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), String> {
             storage.display()
         ));
     }
+    ensure_disjoint_relocation_paths(&storage, git_dir).map_err(|error| error.to_string())?;
     if git_dir.exists() {
         if !git_dir.is_dir() || !util::is_empty_dir(git_dir) {
             return Err(format!(
@@ -2129,7 +2145,10 @@ fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), String> {
         }
     }
 
-    let pointer = format!("gitdir: {}\n", git_dir.display());
+    let canonical_git_dir = git_dir
+        .canonicalize()
+        .unwrap_or_else(|_| git_dir.to_path_buf());
+    let pointer = format!("gitdir: {}\n", canonical_git_dir.display());
     if let Err(error) = fs::write(&storage, pointer) {
         // Put the metadata back so a failed clone is not left half-relocated.
         let _ = fs::rename(git_dir, &storage);
@@ -2138,30 +2157,179 @@ fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), String> {
             storage.display()
         ));
     }
+
+    // CFP-07 (#740 / TC-2194): persist `core.worktree` in the relocated config
+    // store on both SQLite and pure-Redb so commands invoked from the separate
+    // gitdir or via `GIT_DIR` resolve back to the worktree cleanly.
+    let canonical_worktree = worktree
+        .canonicalize()
+        .unwrap_or_else(|_| worktree.to_path_buf());
+    crate::internal::gitmodules::set_storage_config(
+        &canonical_git_dir,
+        "core.worktree",
+        &canonical_worktree.to_string_lossy(),
+    )
+    .await
+    .map_err(|error| format!("could not record core.worktree in relocated config: {error}"))?;
+    Ok(())
+}
+
+/// Resolve a relocation path that may not exist yet by canonicalizing the
+/// deepest existing ancestor (resolving symlinks) and normalizing remaining
+/// components. Rejects dangling symlinks and non-directory intermediates.
+fn resolve_relocation_path(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()?.join(path)
+    };
+    #[cfg(windows)]
+    let absolute = util::normalize_abs_path(&absolute);
+    let mut resolved = PathBuf::new();
+    let mut missing = Vec::<std::ffi::OsString>::new();
+    let mut components = absolute.components().peekable();
+    while let Some(component) = components.next() {
+        match component {
+            std::path::Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            std::path::Component::RootDir => resolved.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if missing.pop().is_none() {
+                    resolved.pop();
+                }
+            }
+            std::path::Component::Normal(name) => {
+                if !missing.is_empty() {
+                    missing.push(name.to_os_string());
+                    continue;
+                }
+                let candidate = resolved.join(name);
+                match fs::canonicalize(&candidate) {
+                    Ok(real) => {
+                        if components.peek().is_some() && !fs::metadata(&real)?.is_dir() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::NotADirectory,
+                                format!(
+                                    "path component '{}' is not a directory",
+                                    candidate.display()
+                                ),
+                            ));
+                        }
+                        resolved = real;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        match fs::symlink_metadata(&candidate) {
+                            Err(missing_error)
+                                if missing_error.kind() == io::ErrorKind::NotFound =>
+                            {
+                                missing.push(name.to_os_string());
+                            }
+                            Err(other) => return Err(other),
+                            Ok(_) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "cannot resolve path through dangling symlink '{}'",
+                                        candidate.display()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    for name in missing {
+        resolved.push(name);
+    }
+    Ok(resolved)
+}
+
+fn ensure_disjoint_relocation_paths(src: &Path, dst: &Path) -> io::Result<()> {
+    let canon_src = if src.exists() {
+        fs::canonicalize(src)?
+    } else {
+        resolve_relocation_path(src)?
+    };
+    let canon_dst = resolve_relocation_path(dst)?;
+    if canon_dst == canon_src {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--separate-git-dir '{}' cannot be the same as source metadata directory '{}'",
+                canon_dst.display(),
+                canon_src.display()
+            ),
+        ));
+    }
+    if canon_dst.starts_with(&canon_src) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--separate-git-dir '{}' cannot be nested inside source metadata directory '{}'",
+                canon_dst.display(),
+                canon_src.display()
+            ),
+        ));
+    }
+    if canon_src.starts_with(&canon_dst) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--separate-git-dir '{}' cannot contain source metadata directory '{}'",
+                canon_dst.display(),
+                canon_src.display()
+            ),
+        ));
+    }
     Ok(())
 }
 
 /// Recursive directory copy used when the metadata cannot be renamed across
-/// filesystems (symlinks, including `objects/info/alternates`, are recreated).
+/// filesystems (symlinks, including `objects/info/alternates`, are recreated
+/// without following them, and special files are rejected fail-closed).
 fn copy_dir_recursive(from: &Path, to: &Path) -> io::Result<()> {
+    ensure_disjoint_relocation_paths(from, to)?;
+    copy_dir_recursive_inner(from, to)
+}
+
+fn copy_dir_recursive_inner(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
+        let src_path = entry.path();
         let target = to.join(entry.file_name());
         let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
-        } else if file_type.is_symlink() {
-            let link = fs::read_link(entry.path())?;
+        if file_type.is_symlink() {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(&link, &target)?;
+            {
+                let link = fs::read_link(&src_path)?;
+                std::os::unix::fs::symlink(&link, &target)?;
+            }
             #[cfg(not(unix))]
             {
-                let _ = link;
-                fs::copy(entry.path(), &target)?;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "refusing to follow symlink '{}' during metadata relocation on this platform",
+                        src_path.display()
+                    ),
+                ));
             }
+        } else if file_type.is_dir() {
+            copy_dir_recursive_inner(&src_path, &target)?;
+        } else if file_type.is_file() {
+            fs::copy(&src_path, &target)?;
         } else {
-            fs::copy(entry.path(), &target)?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to copy special file '{}' during metadata relocation",
+                    src_path.display()
+                ),
+            ));
         }
     }
     Ok(())
@@ -2435,10 +2603,6 @@ async fn execute_clone_inner(
     original_dir: &Path,
     output: &OutputConfig,
 ) -> Result<CloneOutput, (CloneError, Option<String>)> {
-    if args.recurse_submodules.is_some() {
-        return Err((CloneError::RecurseSubmodulesUnsupported, None));
-    }
-
     if args.bundle_uri.is_some()
         && (args.depth.is_some()
             || args.shallow_since.is_some()
@@ -2458,29 +2622,21 @@ async fn execute_clone_inner(
         return Err((CloneError::SeparateGitDirWithBare, None));
     }
 
-    // Filters this build does not implement fail closed instead of silently
-    // cloning everything (Git's `list-objects-filter` validation).
-    if let Some(format) = args.ref_storage_format.as_deref() {
-        match format.trim() {
-            // The only backend Libra implements; nothing to negotiate.
-            "sqlite" => {}
-            "files" | "reftable" => {
-                return Err((
-                    CloneError::UnsupportedRefStorageFormat {
-                        format: format.trim().to_string(),
-                    },
-                    None,
-                ));
-            }
-            other => {
-                return Err((
-                    CloneError::UnknownRefStorageFormat {
-                        format: other.to_string(),
-                    },
-                    None,
-                ));
-            }
-        }
+    // CFP-13 (#750): accept `files`, `reftable`, `sqlite`, and `redb`; reject
+    // unknown formats before creating the destination directory (`TC-0639`).
+    if let Some(format) = args.ref_storage_format.as_deref()
+        && crate::internal::ref_storage_format::RefStorageFormat::parse(
+            format,
+            crate::internal::ref_storage_format::RefStorageFormatSource::CloneCli,
+        )
+        .is_err()
+    {
+        return Err((
+            CloneError::UnknownRefStorageFormat {
+                format: format.to_string(),
+            },
+            None,
+        ));
     }
 
     let mut object_filter = match normalize_clone_filter(&args.filter) {
@@ -2514,6 +2670,25 @@ async fn execute_clone_inner(
     } else {
         local_path.join(util::ROOT_DIR)
     };
+
+    if let Some(raw_git_dir) = args.separate_git_dir.as_deref() {
+        let candidate_git_dir = {
+            let path = PathBuf::from(raw_git_dir);
+            if path.is_absolute() {
+                path
+            } else {
+                original_dir.join(path)
+            }
+        };
+        if let Err(error) = ensure_disjoint_relocation_paths(&metadata_root, &candidate_git_dir) {
+            return Err((
+                CloneError::SeparateGitDirFailed {
+                    message: error.to_string(),
+                },
+                None,
+            ));
+        }
+    }
 
     if crate::internal::protocol::mega2_traces::is_traces_locator_url(&args.remote_repo) {
         return Err((CloneError::TracesLocatorRefused, None));
@@ -2842,21 +3017,40 @@ async fn clone_into_destination(
         eprintln!("Initializing repository ...");
     }
 
-    let init_output = command::init::run_init(command::init::InitArgs {
-        bare: args.bare,
-        template: None,
-        initial_branch: args.branch.clone(),
-        repo_directory: local_path.to_string_lossy().into_owned(),
-        quiet: true,
-        shared: None,
-        object_format: Some(object_format.clone()),
-        ref_format: None,
-        separate_git_dir: None,
-        separate_libra_dir: None,
-        recurse_submodules: false,
-        from_git_repository: None,
-        vault: true,
-    })
+    // GIC-13 (#942 / TC-3565): resolve relative `--template` against caller's
+    // original cwd before `init` runs inside `local_path`, preserving empty
+    // `--template=` so `init` skips built-in default templates.
+    let resolved_template = args.template.as_deref().map(|raw| {
+        if raw.is_empty() {
+            String::new()
+        } else {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                raw.to_string()
+            } else {
+                original_dir.join(p).to_string_lossy().into_owned()
+            }
+        }
+    });
+
+    let init_output = command::init::run_init(
+        command::init::InitArgs {
+            bare: args.bare,
+            template: resolved_template,
+            initial_branch: args.branch.clone(),
+            repo_directory: local_path.to_string_lossy().into_owned(),
+            quiet: true,
+            shared: None,
+            object_format: Some(object_format.clone()),
+            ref_format: None,
+            separate_git_dir: None,
+            separate_libra_dir: None,
+            recurse_submodules: false,
+            from_git_repository: None,
+            vault: true,
+        }
+        .with_ref_storage_format(args.ref_storage_format.clone()),
+    )
     .await
     .map_err(|source| CloneError::InitializeRepository { source })?;
 
@@ -2962,31 +3156,48 @@ async fn clone_into_destination(
     // `--reference <R>` / `--reference-if-able <R>`: register the reference's
     // object store as an alternate of the fresh clone so its objects can be
     // borrowed. `--reference` requires the path to exist; `--reference-if-able`
-    // silently skips a missing one.
+    // silently skips a missing one. Uses `util::resolve_repo_gitdir` (CFP-07 /
+    // TC-0668) so `.libra`/`.git` `gitdir:` pointer files resolve to `L/objects`.
     let mut reference_alternate = false;
     // `--dissociate` keeps the clone self-contained: never register (or borrow
     // from) the reference store.
     if !args.no_local && !args.dissociate {
+        let resolve_ref_path = |raw: &String| -> PathBuf {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                original_dir.join(p)
+            }
+        };
         let mut references: Vec<PathBuf> = args
             .reference
             .iter()
-            .map(PathBuf::from)
+            .map(resolve_ref_path)
             .filter(|path| path.exists())
             .collect();
         references.extend(
             args.reference_if_able
                 .iter()
-                .map(PathBuf::from)
+                .map(resolve_ref_path)
                 .filter(|path| path.exists()),
         );
         if let Some(reference) = references.first() {
-            let source_objects = if reference.join(util::ROOT_DIR).is_dir() {
-                reference.join(util::ROOT_DIR).join("objects")
-            } else {
-                reference.join("objects")
-            };
+            let source_objects = util::resolve_repo_gitdir(reference)
+                .map(|gitdir| gitdir.join("objects"))
+                .unwrap_or_else(|| {
+                    if reference.join(util::ROOT_DIR).is_dir() {
+                        reference.join(util::ROOT_DIR).join("objects")
+                    } else {
+                        reference.join("objects")
+                    }
+                });
             if source_objects.is_dir() {
-                let dest_objects = local_path.join(util::ROOT_DIR).join("objects");
+                let dest_objects = if args.bare {
+                    local_path.join("objects")
+                } else {
+                    local_path.join(util::ROOT_DIR).join("objects")
+                };
                 let info = dest_objects.join("info");
                 fs::create_dir_all(&info).map_err(|error| CloneError::SetupFailed {
                     message: format!("could not create '{}': {error}", info.display()),
@@ -3499,6 +3710,45 @@ async fn clone_into_destination(
             .map_err(|message| CloneError::HardlinkFailed { message })?;
     }
 
+    // GAW-04 (#552): preserve `0o160000` gitlink entries from HEAD into the
+    // cloned index (and create empty mount directories), and when
+    // `--recurse-submodules` was requested, recursively initialize and populate
+    // submodules before restoring cwd or relocating `--separate-git-dir`.
+    if !args.bare && !args.no_checkout {
+        let clone_storage = local_path.join(util::ROOT_DIR);
+        command::submodule::ensure_head_gitlinks_in_index_and_worktree(local_path, &clone_storage)
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to register gitlink entries after clone: {error}"),
+            })?;
+        if let Some(sub_spec) = args.recurse_submodules.as_deref()
+            && !args.no_recurse_submodules
+        {
+            let pathspecs = if sub_spec.is_empty() {
+                Vec::new()
+            } else {
+                vec![sub_spec.to_string()]
+            };
+            let sub_opts = command::submodule::CloneSubmoduleOptions {
+                pathspecs,
+                shallow_submodules: args.shallow_submodules && !args.no_shallow_submodules,
+                remote_submodules: args.remote_submodules,
+                jobs: args.jobs,
+                quiet: output.quiet,
+            };
+            command::submodule::run_clone_recurse_submodules(
+                local_path,
+                &clone_storage,
+                &sub_opts,
+                output,
+            )
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to populate submodules during clone: {error}"),
+            })?;
+        }
+    }
+
     // Restore original directory before returning.
     env::set_current_dir(original_dir).map_err(|source| CloneError::RestoreDirectory {
         path: original_dir.to_path_buf(),
@@ -3509,7 +3759,7 @@ async fn clone_into_destination(
     // move it to the requested directory now that the checkout is complete and
     // leave the `gitdir:` pointer file in its place.
     if let Some(git_dir) = &separate_git_dir
-        && let Err(message) = relocate_libra_dir(local_path, git_dir)
+        && let Err(message) = relocate_libra_dir(local_path, git_dir).await
     {
         return Err(CloneError::SeparateGitDirFailed { message });
     }
@@ -5230,5 +5480,95 @@ mod tests {
         assert!(normalize_clone_filter(&["sparse:path=/tmp/x".to_string()]).is_err());
         assert!(normalize_clone_filter(&["combine:".to_string()]).is_err());
         assert!(normalize_clone_filter(&["object:type=invalid".to_string()]).is_err());
+    }
+
+    #[test]
+    fn copy_dir_recursive_rejects_nested_and_overlapping_destinations() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("work/.libra");
+        fs::create_dir_all(&src).expect("create src");
+        fs::write(src.join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+
+        let nested = src.join("nested");
+        let err = copy_dir_recursive(&src, &nested).expect_err("nested destination must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            !nested.exists(),
+            "nested destination must not be created on rejection"
+        );
+
+        let err_same = copy_dir_recursive(&src, &src).expect_err("same destination must fail");
+        assert_eq!(err_same.kind(), io::ErrorKind::InvalidInput);
+
+        let err_parent =
+            copy_dir_recursive(&src, &tmp.path().join("work")).expect_err("ancestor dst must fail");
+        assert_eq!(err_parent.kind(), io::ErrorKind::InvalidInput);
+
+        #[cfg(unix)]
+        {
+            let alias = tmp.path().join("alias-to-libra");
+            std::os::unix::fs::symlink(&src, &alias).expect("create symlink alias");
+            let err_alias = copy_dir_recursive(&src, &alias.join("nested"))
+                .expect_err("symlink-nested destination must fail");
+            assert_eq!(err_alias.kind(), io::ErrorKind::InvalidInput);
+            assert!(!src.join("nested").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_preserves_symlinks_and_rejects_special_files() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("outside-secret.txt");
+        fs::write(&outside, "secret-payload\n").expect("write outside secret");
+
+        let src = tmp.path().join("src-meta");
+        let dst = tmp.path().join("dst-meta");
+        fs::create_dir_all(src.join("objects/info")).expect("create src/objects/info");
+        fs::write(src.join("regular.txt"), "hello\n").expect("write regular");
+        std::os::unix::fs::symlink(&outside, src.join("objects/info/ext-link"))
+            .expect("create ext symlink");
+        std::os::unix::fs::symlink("/nonexistent/dangling-target", src.join("dangling-link"))
+            .expect("create dangling symlink");
+
+        copy_dir_recursive(&src, &dst).expect("copy with symlinks must succeed");
+
+        assert_eq!(
+            fs::read_to_string(dst.join("regular.txt")).expect("read regular copy"),
+            "hello\n"
+        );
+        let copied_ext_meta =
+            fs::symlink_metadata(dst.join("objects/info/ext-link")).expect("ext-link metadata");
+        assert!(
+            copied_ext_meta.file_type().is_symlink(),
+            "symlink inside metadata dir must be recreated as symlink, not dereferenced"
+        );
+        assert_eq!(
+            fs::read_link(dst.join("objects/info/ext-link")).expect("read_link ext-link"),
+            outside
+        );
+        let copied_dangling_meta =
+            fs::symlink_metadata(dst.join("dangling-link")).expect("dangling-link metadata");
+        assert!(
+            copied_dangling_meta.file_type().is_symlink(),
+            "dangling symlink inside metadata dir must be preserved as symlink"
+        );
+        assert_eq!(
+            fs::read_link(dst.join("dangling-link")).expect("read_link dangling-link"),
+            PathBuf::from("/nonexistent/dangling-target")
+        );
+
+        let fifo_src = tmp.path().join("fifo-src");
+        let fifo_dst = tmp.path().join("fifo-dst");
+        fs::create_dir_all(&fifo_src).expect("create fifo_src");
+        let fifo_path = fifo_src.join("pipe");
+        let fifo_c = CString::new(fifo_path.as_os_str().as_bytes()).expect("fifo cstring");
+        // SAFETY: `fifo_c` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let err = copy_dir_recursive(&fifo_src, &fifo_dst)
+            .expect_err("FIFO special file must be rejected fail-closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }
