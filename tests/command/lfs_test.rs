@@ -28,7 +28,21 @@ fn libra_command(cwd: &Path) -> Command {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("USERPROFILE", &home)
-        .env_remove("LIBRA_READ_POLICY");
+        .env_remove("LIBRA_READ_POLICY")
+        .env(libra::command::commit::LIBRA_NO_AUTO_MAINTENANCE_ENV, "1");
+    for key in [
+        "LIBRA_D1_ACCOUNT_ID",
+        "LIBRA_D1_API_TOKEN",
+        "LIBRA_D1_DATABASE_ID",
+        "LIBRA_STORAGE_ENDPOINT",
+        "LIBRA_STORAGE_BUCKET",
+        "LIBRA_STORAGE_ACCESS_KEY",
+        "LIBRA_STORAGE_SECRET_KEY",
+        "LIBRA_STORAGE_TYPE",
+        "LIBRA_STORAGE_BACKEND",
+    ] {
+        cmd.env_remove(key);
+    }
     cmd
 }
 

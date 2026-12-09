@@ -1061,7 +1061,11 @@ fn parse_refspec(refspec: &str) -> Result<ParsedRefspec, PushError> {
         return Err(PushError::InvalidRefspec(refspec.to_string()));
     }
     if let Some(pattern) = refspec.strip_prefix('^') {
-        if pattern.is_empty() {
+        if pattern.is_empty()
+            || pattern.contains(':')
+            || pattern.starts_with('+')
+            || pattern.starts_with('^')
+        {
             return Err(PushError::InvalidRefspec(refspec.to_string()));
         }
         return Ok(ParsedRefspec::Exclude {
@@ -1215,17 +1219,72 @@ async fn resolve_remote_group(name: &str) -> Result<Option<Vec<String>>, PushErr
     }
 }
 
-pub async fn execute_safe(args: PushArgs, output: &OutputConfig) -> CliResult<()> {
-    let mut args = args;
-    validate_ref_set_selectors(&args).map_err(CliError::from)?;
+fn validate_source_ref_name(input: &str, original: &str) -> Result<(), PushError> {
+    if input == "HEAD" {
+        return Ok(());
+    }
+    if input.starts_with("refs/heads/") || input.starts_with("refs/tags/") {
+        return ensure_valid_ref(input.to_string(), original).map(|_| ());
+    }
+    if input.starts_with("refs/") {
+        return Err(PushError::InvalidRefspec(original.to_string()));
+    }
+    ensure_valid_ref(format!("refs/heads/{input}"), original).map(|_| ())
+}
+
+fn validate_destination_ref_name(input: &str, original: &str) -> Result<(), PushError> {
+    if input.starts_with("refs/") {
+        ensure_valid_ref(input.to_string(), original).map(|_| ())
+    } else {
+        ensure_valid_ref(format!("refs/heads/{input}"), original).map(|_| ())
+    }
+}
+
+fn validate_refspec_syntax(refspecs: &[String]) -> Result<(), PushError> {
+    for refspec in refspecs {
+        match parse_refspec(refspec)? {
+            ParsedRefspec::Update { src, dst, .. } => {
+                validate_source_ref_name(&src, refspec)?;
+                validate_destination_ref_name(&dst, refspec)?;
+            }
+            ParsedRefspec::Delete { dst } => {
+                normalize_delete_ref(&dst)?;
+            }
+            ParsedRefspec::Wildcard { src, dst, .. } => {
+                if src.matches('*').count() != 1 || dst.matches('*').count() != 1 {
+                    return Err(PushError::InvalidRefspec(refspec.clone()));
+                }
+                let src_candidate = src.replacen('*', "x", 1);
+                let dst_candidate = dst.replacen('*', "x", 1);
+                validate_source_ref_name(&src_candidate, refspec)?;
+                validate_destination_ref_name(&dst_candidate, refspec)?;
+            }
+            ParsedRefspec::Exclude { pattern } => {
+                let stars = pattern.matches('*').count();
+                if stars > 1 {
+                    return Err(PushError::InvalidRefspec(refspec.clone()));
+                }
+                if stars == 1 {
+                    let candidate = pattern.replacen('*', "x", 1);
+                    validate_destination_ref_name(&candidate, refspec)?;
+                } else {
+                    validate_destination_ref_name(&pattern, refspec)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_rewrite_cli_args(args: &PushArgs, output: &OutputConfig) -> CliResult<Vec<String>> {
+    validate_ref_set_selectors(args).map_err(CliError::from)?;
     // Expand `tag <name>` shorthand BEFORE `--delete` rewriting so both
     // `push origin tag v1.0` and `push --delete origin tag v1.0` work cleanly.
-    args.refspecs =
-        expand_tag_shorthand(std::mem::take(&mut args.refspecs)).map_err(CliError::from)?;
+    let refspecs = expand_tag_shorthand(args.refspecs.clone()).map_err(CliError::from)?;
     // `-d`/`--delete`: rewrite each positional REFSPEC into a `:<ref>` deletion
     // request, reusing the existing deletion path.
-    args.refspecs = apply_delete_flag(
-        std::mem::take(&mut args.refspecs),
+    let refspecs = apply_delete_flag(
+        refspecs,
         args.delete,
         args.set_upstream,
         args.tags,
@@ -1244,6 +1303,33 @@ pub async fn execute_safe(args: PushArgs, output: &OutputConfig) -> CliResult<()
         .with_stable_code(StableErrorCode::CliInvalidArguments)
         .with_hint("choose one machine-readable format: --porcelain or --json/--machine"));
     }
+
+    let validated_args = PushArgs {
+        refspecs: refspecs.clone(),
+        ..args.clone()
+    };
+    validate_push_args(&validated_args).map_err(CliError::from)?;
+    if !args.no_signed
+        && let Some(raw) = args.signed.as_deref()
+    {
+        parse_signed_push_mode(raw).map_err(CliError::from)?;
+    }
+    validate_refspec_syntax(&refspecs).map_err(CliError::from)?;
+
+    Ok(refspecs)
+}
+
+/// Validate pure CLI option conflicts, `--delete`/`tag` syntax,
+/// `validate_push_args` rules, `--signed=<val>`, and explicit refspec syntax
+/// before entering the central operation boundary so exit-129 refusals perform
+/// no pre-snapshot or operation-log writes.
+pub(crate) fn validate_cli_args(args: &PushArgs, output: &OutputConfig) -> CliResult<()> {
+    validate_and_rewrite_cli_args(args, output).map(|_| ())
+}
+
+pub async fn execute_safe(args: PushArgs, output: &OutputConfig) -> CliResult<()> {
+    let mut args = args;
+    args.refspecs = validate_and_rewrite_cli_args(&args, output)?;
 
     // `remotes.<group>` expansion (CFP-20 / t5566-push-group.sh): checked after
     // `ConfigKv::remote_config` returns `None` and before local-path fallback.
@@ -1674,28 +1760,12 @@ async fn validate_local_refspecs(args: &PushArgs) -> Result<(), PushError> {
         return Ok(());
     }
 
+    validate_refspec_syntax(&args.refspecs)?;
+
     for refspec in &args.refspecs {
-        match parse_refspec(refspec)? {
-            ParsedRefspec::Update { src, dst, .. } => {
-                let local_ref = resolve_local_ref(&src).await?;
-                normalize_destination_ref_for_source(&src, &dst, &local_ref)?;
-            }
-            ParsedRefspec::Delete { dst } => {
-                // Remote existence/ambiguity checks happen in run_push, where
-                // the discovery refs are available; here only the syntax is
-                // validated.
-                normalize_delete_ref(&dst)?;
-            }
-            ParsedRefspec::Wildcard { src, dst, .. } => {
-                // Validation only: the expansion needs the local ref list, which
-                // the planner loads once.
-                if src.matches('*').count() != dst.matches('*').count() {
-                    return Err(PushError::InvalidRefspec(refspec.clone()));
-                }
-            }
-            // A negative refspec only scopes the others; its pattern is
-            // validated by the planner.
-            ParsedRefspec::Exclude { .. } => {}
+        if let ParsedRefspec::Update { src, dst, .. } = parse_refspec(refspec)? {
+            let local_ref = resolve_local_ref(&src).await?;
+            normalize_destination_ref_for_source(&src, &dst, &local_ref)?;
         }
     }
 
@@ -7527,6 +7597,58 @@ old1 new1 refs/heads/main\n"
         assert!(parse_refspec("a:b:c").is_err());
         assert!(parse_refspec("a::b").is_err());
         assert!(parse_refspec(":a:b").is_err());
+        assert!(parse_refspec("^refs/heads/secret:refs/heads/secret").is_err());
+        assert!(parse_refspec("^+refs/heads/main").is_err());
+        assert!(parse_refspec("^^refs/heads/main").is_err());
+    }
+
+    #[test]
+    fn test_validate_refspec_syntax_covers_update_wildcard_exclude() {
+        for invalid in [
+            "^refs/heads/secret:refs/heads/secret",
+            "^refs/heads/*/*",
+            "^bad..name",
+            "^+refs/heads/main",
+            "^^refs/heads/main",
+            "^refs/heads/",
+            "refs/heads/*/*:refs/heads/*/*",
+            "refs/heads/*:refs/heads/main",
+            "refs/libra/*:refs/libra/*",
+            "refs/heads/bad..*:refs/heads/bad..*",
+            "refs/heads/bad..name:main",
+            "bad..name:main",
+            "bad..name",
+            "refs/libra/traces",
+        ] {
+            let specs = vec![invalid.to_string()];
+            assert!(
+                matches!(
+                    validate_refspec_syntax(&specs),
+                    Err(PushError::InvalidRefspec(_))
+                ),
+                "expected InvalidRefspec for {invalid:?}"
+            );
+        }
+
+        for valid in [
+            "HEAD",
+            "main",
+            "nonexistent",
+            "main:refs/libra/traces",
+            "refs/heads/*:refs/heads/mirror/*",
+            "refs/tags/*:refs/tags/*",
+            "^refs/heads/keep",
+            "^refs/heads/theirs/*",
+            "^topic",
+            ":refs/heads/gone",
+        ] {
+            let specs = vec![valid.to_string()];
+            assert!(
+                validate_refspec_syntax(&specs).is_ok(),
+                "expected valid refspec for {valid:?}, got {:?}",
+                validate_refspec_syntax(&specs)
+            );
+        }
     }
 
     #[test]

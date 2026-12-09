@@ -109,6 +109,16 @@ pub enum LfsCmds {
     },
 }
 
+/// Read-only LFS queries (`locks`, `ls-files`, and bare `track` listing)
+/// must not open an operation-log v2 mutation transaction or write
+/// pre-snapshot objects into `.libra/objects`.
+pub(crate) fn lfs_is_read_only_query(cmd: &LfsCmds) -> bool {
+    matches!(
+        cmd,
+        LfsCmds::Locks { .. } | LfsCmds::LsFiles { .. } | LfsCmds::Track { pattern: None }
+    )
+}
+
 pub async fn execute(cmd: LfsCmds) -> CliResult<()> {
     execute_safe(cmd, &OutputConfig::default()).await
 }

@@ -22,12 +22,39 @@ use super::{
 #[cfg(feature = "storage-sqlite")]
 use super::{create_committed_sqlite_repo_via_cli, init_sqlite_repo_via_cli};
 
+const CLOUD_ENV_KEYS_TO_REMOVE: &[&str] = &[
+    "LIBRA_D1_ACCOUNT_ID",
+    "LIBRA_D1_API_TOKEN",
+    "LIBRA_D1_DATABASE_ID",
+    "LIBRA_STORAGE_ENDPOINT",
+    "LIBRA_STORAGE_BUCKET",
+    "LIBRA_STORAGE_ACCESS_KEY",
+    "LIBRA_STORAGE_SECRET_KEY",
+    "LIBRA_STORAGE_TYPE",
+    "LIBRA_STORAGE_BACKEND",
+];
+
+fn isolate_offline_libra_command(cmd: &mut Command) {
+    for key in CLOUD_ENV_KEYS_TO_REMOVE {
+        cmd.env_remove(key);
+    }
+    cmd.env(libra::command::commit::LIBRA_NO_AUTO_MAINTENANCE_ENV, "1");
+}
+
+fn isolate_offline_libra_tokio_command(cmd: &mut TokioCommand) {
+    for key in CLOUD_ENV_KEYS_TO_REMOVE {
+        cmd.env_remove(key);
+    }
+    cmd.env(libra::command::commit::LIBRA_NO_AUTO_MAINTENANCE_ENV, "1");
+}
+
 fn libra_command(cwd: &std::path::Path) -> Command {
     let home = cwd.join(".libra-test-home");
     let config_home = home.join(".config");
     fs::create_dir_all(&config_home).expect("failed to create isolated HOME");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+    isolate_offline_libra_command(&mut cmd);
     cmd.current_dir(cwd)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &config_home)
@@ -75,6 +102,7 @@ fn libra_tokio_command(cwd: &std::path::Path) -> TokioCommand {
     fs::create_dir_all(&config_home).expect("failed to create isolated HOME");
 
     let mut cmd = TokioCommand::new(env!("CARGO_BIN_EXE_libra"));
+    isolate_offline_libra_tokio_command(&mut cmd);
     cmd.current_dir(cwd)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &config_home)
@@ -5260,6 +5288,7 @@ impl Ps01Fixture {
         extra_env: &[(&str, &str)],
     ) -> std::process::Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        isolate_offline_libra_command(&mut cmd);
         cmd.args(args)
             .current_dir(cwd)
             .env("HOME", &self.home)
@@ -6425,6 +6454,7 @@ impl Ps02Fixture {
         extra_env: &[(&str, &str)],
     ) -> std::process::Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        isolate_offline_libra_command(&mut cmd);
         cmd.args(args)
             .current_dir(cwd)
             .env("HOME", &self.home)
@@ -9620,6 +9650,7 @@ fn push_local_libra_fails_closed_when_target_config_corrupt_instead_of_skipping_
 
     let run_isolated = |args: &[&str], cwd: &Path, backend: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        isolate_offline_libra_command(&mut cmd);
         cmd.current_dir(cwd)
             .args(args)
             .env("HOME", &home)
@@ -9749,16 +9780,16 @@ fn push_gpg_sign_config_fails_closed_on_invalid_or_corrupt_config_without_unsign
     let system_db = tmp.path().join("system.db");
 
     let run_isolated = |args: &[&str], cwd: &std::path::Path| {
-        Command::new(env!("CARGO_BIN_EXE_libra"))
-            .current_dir(cwd)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        isolate_offline_libra_command(&mut cmd);
+        cmd.current_dir(cwd)
             .args(args)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("USERPROFILE", &home)
             .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
-            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
-            .output()
-            .expect("execute libra binary")
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db);
+        cmd.output().expect("execute libra binary")
     };
 
     let bare = tmp.path().join("bare.git");
@@ -10165,5 +10196,147 @@ fn cfp02_ac4_push_progress_full_lines_tty_and_suppression() {
         !no_prog_stderr.contains("Enumerating objects")
             && !no_prog_stderr.contains("Writing objects"),
         "--no-progress must suppress automatic progress lines:\n{no_prog_stderr}"
+    );
+}
+
+#[test]
+fn push_mirror_tags_cli_rejection_writes_no_snapshot_or_operation_log() {
+    let repo = TempDir::new().expect("create temp repo");
+    assert_cli_success(
+        &libra_command(repo.path())
+            .args(["init", "--vault=false"])
+            .output()
+            .expect("init repo"),
+        "init repo",
+    );
+    assert_cli_success(
+        &libra_command(repo.path())
+            .args(["config", "user.name", "Test User"])
+            .output()
+            .expect("config user.name"),
+        "config user.name",
+    );
+    assert_cli_success(
+        &libra_command(repo.path())
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .expect("config user.email"),
+        "config user.email",
+    );
+    fs::write(repo.path().join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(
+        &libra_command(repo.path())
+            .args(["add", "a.txt"])
+            .output()
+            .expect("add a.txt"),
+        "add a.txt",
+    );
+    assert_cli_success(
+        &libra_command(repo.path())
+            .args(["commit", "-m", "initial", "--no-verify"])
+            .output()
+            .expect("commit initial"),
+        "commit initial",
+    );
+    assert_cli_success(
+        &libra_command(repo.path())
+            .args(["remote", "add", "origin", "https://example.com/repo.git"])
+            .output()
+            .expect("remote add origin"),
+        "remote add origin",
+    );
+
+    let objects_dir = repo.path().join(".libra/objects");
+    let before_objects = ps01_hash_tree(&objects_dir);
+    let before_op_log_out = libra_command(repo.path())
+        .args(["--json", "op", "log", "-n", "100"])
+        .output()
+        .expect("read op log before");
+    assert_cli_success(&before_op_log_out, "op log before");
+    let before_op_log: serde_json::Value =
+        serde_json::from_slice(&before_op_log_out.stdout).expect("parse op log json before");
+
+    for args in [
+        &["push", "--mirror", "--tags", "origin"][..],
+        &["push", "--tags"][..],
+        &["push", "--mirror"][..],
+        &["push", "--set-upstream", "origin", "main", "other"][..],
+        &["push", "origin", "a:b:c"][..],
+        &["push", "origin", "src:"][..],
+        &["push", "origin", ":bad..name"][..],
+        &["push", "origin", "refs/heads/*:refs/heads/main"][..],
+        &["push", "origin", "main:bad..name"][..],
+        &["push", "origin", "refs/libra/traces"][..],
+        &["push", "--signed=bogus", "origin", "main"][..],
+        &[
+            "push",
+            "origin",
+            "refs/heads/*:refs/heads/*",
+            "^refs/heads/secret:refs/heads/secret",
+        ][..],
+        &["push", "origin", "^refs/heads/*/*"][..],
+        &["push", "origin", "^bad..name"][..],
+        &["push", "origin", "refs/heads/*/*:refs/heads/*/*"][..],
+        &["push", "origin", "refs/libra/*:refs/libra/*"][..],
+        &["push", "origin", "refs/heads/bad..name:main"][..],
+        &["push", "origin", "bad..name"][..],
+    ] {
+        let out = libra_command(repo.path())
+            .args(args)
+            .output()
+            .expect("run rejected push");
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "expected exit 129 for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "expected LBR-CLI-002 for {args:?}, got: {stderr}"
+        );
+
+        let mut json_args = vec!["--json"];
+        json_args.extend_from_slice(args);
+        let json_out = libra_command(repo.path())
+            .args(&json_args)
+            .output()
+            .expect("run rejected json push");
+        assert_eq!(json_out.status.code(), Some(129));
+        let err_json: serde_json::Value =
+            serde_json::from_slice(&json_out.stderr).unwrap_or_else(|e| {
+                panic!(
+                    "expected clean JSON stderr without warnings for {json_args:?} ({e}): {}",
+                    String::from_utf8_lossy(&json_out.stderr)
+                )
+            });
+        assert_eq!(err_json["error_code"], "LBR-CLI-002");
+        assert_eq!(err_json["exit_code"], 129);
+    }
+
+    let after_objects = ps01_hash_tree(&objects_dir);
+    assert_eq!(
+        after_objects, before_objects,
+        "exit-129 push CLI refusals must not write any pre-snapshot objects"
+    );
+
+    let after_op_log_out = libra_command(repo.path())
+        .args(["--json", "op", "log", "-n", "100"])
+        .output()
+        .expect("read op log after");
+    assert_cli_success(&after_op_log_out, "op log after");
+    let after_op_log: serde_json::Value =
+        serde_json::from_slice(&after_op_log_out.stdout).expect("parse op log json after");
+    assert_eq!(
+        after_op_log, before_op_log,
+        "exit-129 push CLI refusals must not append operation-log entries"
+    );
+
+    let repair_dir = repo.path().join(".libra/object-index-repair");
+    let repair_entries = ps01_hash_tree(&repair_dir);
+    assert!(
+        repair_entries.is_empty(),
+        "exit-129 push CLI refusals must leave zero object-index-repair markers: {repair_entries:?}"
     );
 }

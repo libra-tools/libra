@@ -1089,6 +1089,51 @@ fn flush_pending_object_index_batch(key: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn can_batch_index_update(first: &IndexUpdateMsg, next: &IndexUpdateMsg) -> bool {
+    next.db_path == first.db_path && next.retry_budget.same_budget_as(&first.retry_budget)
+}
+
+fn collect_consumer_batch_from_rx(
+    rx: &mut Receiver<IndexUpdateMsg>,
+    first: IndexUpdateMsg,
+    defer_batching: bool,
+) -> (Vec<IndexUpdateMsg>, Option<IndexUpdateMsg>) {
+    let mut batch = vec![first];
+    let mut pending_next = None;
+    if !defer_batching {
+        while batch.len() < INDEX_REPAIR_MARKER_BATCH {
+            match rx.try_recv() {
+                Ok(next) if can_batch_index_update(&batch[0], &next) => batch.push(next),
+                Ok(other) => {
+                    pending_next = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    (batch, pending_next)
+}
+
+fn group_by_retry_budget<T>(
+    items: Vec<T>,
+    budget_of: impl Fn(&T) -> &RetryBudgetHandle,
+) -> Vec<Vec<T>> {
+    let mut groups: Vec<(RetryBudgetHandle, Vec<T>)> = Vec::new();
+    for item in items {
+        let item_budget = budget_of(&item);
+        if let Some((_, group)) = groups
+            .iter_mut()
+            .find(|(group_budget, _)| group_budget.same_budget_as(item_budget))
+        {
+            group.push(item);
+        } else {
+            groups.push((item_budget.clone(), vec![item]));
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
 async fn run_index_update_consumer(mut rx: Receiver<IndexUpdateMsg>) {
     let mut pending_next: Option<IndexUpdateMsg> = None;
     loop {
@@ -1100,26 +1145,15 @@ async fn run_index_update_consumer(mut rx: Receiver<IndexUpdateMsg>) {
             },
         };
 
-        let mut batch = vec![first];
         #[cfg(any(test, feature = "test-support"))]
-        let defer_batching = test_object_index_faults(&batch[0].db_path)
+        let defer_batching = test_object_index_faults(&first.db_path)
             .consumer_delay
             .is_some();
         #[cfg(not(any(test, feature = "test-support")))]
         let defer_batching = false;
 
-        if !defer_batching {
-            while batch.len() < INDEX_REPAIR_MARKER_BATCH {
-                match rx.try_recv() {
-                    Ok(next) if next.db_path == batch[0].db_path => batch.push(next),
-                    Ok(other) => {
-                        pending_next = Some(other);
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
+        let (batch, next_pending) = collect_consumer_batch_from_rx(&mut rx, first, defer_batching);
+        pending_next = next_pending;
 
         // Guards ensure decrement happens on drop (scope exit or panic) for
         // every message in the batch.
@@ -1276,61 +1310,63 @@ async fn apply_queued_index_update_batch(batch: &[IndexUpdateMsg]) {
         return;
     }
 
-    let live_msgs: Vec<&IndexUpdateMsg> = live.iter().map(|(msg, _)| *msg).collect();
-    if let Err(error) = update_object_index_msgs_batch(&db_path, &live_msgs).await {
-        for (msg, _) in &live {
-            record_index_update_failure(msg);
-        }
-        tracing::warn!(
-            "Failed to batch-update {} object_index row(s) in {}: {}",
-            live.len(),
-            db_path.display(),
-            error
-        );
-        return;
-    }
-
-    // Retire every marker whose row just committed, syncing each unique parent
-    // directory at most once when `--sync-data` is enabled.
     let mut parents_to_sync: BTreeMap<PathBuf, Vec<&IndexUpdateMsg>> = BTreeMap::new();
     let sync_data = crate::utils::atomic_write::sync_data_enabled();
-    for (msg, marker_path) in &live {
-        #[cfg(any(test, feature = "test-support"))]
-        if test_object_index_faults(&db_path).marker_retirement_failure {
-            record_index_update_failure(msg);
+    for group in group_by_retry_budget(live, |(msg, _)| &msg.retry_budget) {
+        let group_msgs: Vec<&IndexUpdateMsg> = group.iter().map(|(msg, _)| *msg).collect();
+        if let Err(error) = update_object_index_msgs_batch(&db_path, &group_msgs).await {
+            for (msg, _) in &group {
+                record_index_update_failure(msg);
+            }
             tracing::warn!(
-                "Object index updated for {}, but its repair marker '{}' could not be retired: injected object-index repair marker retirement failure",
-                msg.hash,
-                marker_path.display()
+                "Failed to batch-update {} object_index row(s) in {}: {}",
+                group.len(),
+                db_path.display(),
+                error
             );
             continue;
         }
-        match fs::remove_file(marker_path) {
-            Ok(()) => {
-                if sync_data {
-                    if let Some(parent) = marker_path.parent() {
-                        parents_to_sync
-                            .entry(parent.to_path_buf())
-                            .or_default()
-                            .push(*msg);
-                    } else {
-                        record_index_update_failure(msg);
-                        tracing::warn!(
-                            "Object index repair marker has no parent directory: {}",
-                            marker_path.display()
-                        );
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
+
+        // Retire every marker whose row just committed, syncing each unique parent
+        // directory at most once when `--sync-data` is enabled.
+        for (msg, marker_path) in &group {
+            #[cfg(any(test, feature = "test-support"))]
+            if test_object_index_faults(&db_path).marker_retirement_failure {
                 record_index_update_failure(msg);
                 tracing::warn!(
-                    "Object index updated for {}, but its repair marker '{}' could not be retired: {}",
+                    "Object index updated for {}, but its repair marker '{}' could not be retired: injected object-index repair marker retirement failure",
                     msg.hash,
-                    marker_path.display(),
-                    error
+                    marker_path.display()
                 );
+                continue;
+            }
+            match fs::remove_file(marker_path) {
+                Ok(()) => {
+                    if sync_data {
+                        if let Some(parent) = marker_path.parent() {
+                            parents_to_sync
+                                .entry(parent.to_path_buf())
+                                .or_default()
+                                .push(*msg);
+                        } else {
+                            record_index_update_failure(msg);
+                            tracing::warn!(
+                                "Object index repair marker has no parent directory: {}",
+                                marker_path.display()
+                            );
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    record_index_update_failure(msg);
+                    tracing::warn!(
+                        "Object index updated for {}, but its repair marker '{}' could not be retired: {}",
+                        msg.hash,
+                        marker_path.display(),
+                        error
+                    );
+                }
             }
         }
     }
@@ -1484,8 +1520,7 @@ fn retry_jitter_seed(attempt: usize) -> u64 {
 #[derive(Clone, Debug)]
 struct RetryBudgetHandle {
     budget_ms: u64,
-    started_at: Arc<std::sync::OnceLock<Instant>>,
-    deadline: Arc<std::sync::OnceLock<Instant>>,
+    spent_us: Arc<AtomicU64>,
 }
 
 impl RetryBudgetHandle {
@@ -1498,46 +1533,61 @@ impl RetryBudgetHandle {
     fn with_budget_ms(budget_ms: u64) -> Self {
         Self {
             budget_ms: budget_ms.min(OBJECT_INDEX_RETRY_BUDGET_MAX_MS),
-            started_at: Arc::new(std::sync::OnceLock::new()),
-            deadline: Arc::new(std::sync::OnceLock::new()),
+            spent_us: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    fn start_if_needed(&self, now: Instant) -> (Instant, Instant) {
-        let started = *self.started_at.get_or_init(|| now);
-        let deadline = *self
-            .deadline
-            .get_or_init(|| started + Duration::from_millis(self.budget_ms));
-        (started, deadline)
+    fn budget_us(&self) -> u64 {
+        self.budget_ms.saturating_mul(1_000)
     }
 
-    fn remaining(&self, now: Instant) -> Duration {
-        let (_, deadline) = self.start_if_needed(now);
-        deadline.saturating_duration_since(now)
+    fn remaining(&self) -> Duration {
+        let spent = self.spent_us.load(Ordering::Relaxed);
+        Duration::from_micros(self.budget_us().saturating_sub(spent))
     }
 
-    fn elapsed(&self, now: Instant) -> Duration {
-        let (started, _) = self.start_if_needed(now);
-        now.saturating_duration_since(started)
+    fn elapsed(&self) -> Duration {
+        Duration::from_micros(self.spent_us.load(Ordering::Relaxed))
+    }
+
+    fn record_sleep(&self, slept: Duration) {
+        let cap = self.budget_us();
+        if cap == 0 || slept.is_zero() {
+            return;
+        }
+        let delta_us = u64::try_from(slept.as_micros())
+            .unwrap_or(cap)
+            .max(1)
+            .min(cap);
+        let _ = self
+            .spent_us
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_add(delta_us).min(cap))
+            });
     }
 
     fn budget_ms(&self) -> u64 {
         self.budget_ms
     }
 
+    fn same_budget_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.spent_us, &other.spent_us)
+    }
+
     #[cfg(test)]
     fn shares_deadline_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.deadline, &other.deadline)
+        self.same_budget_as(other)
     }
 }
 
 // Each top-level embedded CLI invocation owns a distinct failure counter and
-// wall-clock retry budget handle. Queue messages clone those handles at enqueue
+// retry sleep-budget handle. Queue messages clone those handles at enqueue
 // time, so a task that finishes after the 60-second foreground budget cannot
 // charge the next invocation, and N objects in one invocation share a single
-// sleep deadline. Direct library callers outside a CLI invocation keep
-// `retry_budget: None` on the global fallback scope so every top-level call
-// gets a fresh deadline and re-reads `LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS`.
+// cumulative backoff budget without charging unrelated foreground runtime. Direct
+// library callers outside a CLI invocation keep `retry_budget: None` on the
+// global fallback scope so every top-level call gets a fresh budget and
+// re-reads `LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS`.
 #[derive(Clone)]
 struct IndexWorkScope {
     failures: Arc<AtomicUsize>,
@@ -5367,8 +5417,7 @@ async fn update_object_index_batch_with_budget<T: std::borrow::Borrow<IndexUpdat
                 if error.starts_with("object-index database disappeared during durable repair:") {
                     return Err(error);
                 }
-                let now = Instant::now();
-                let remaining = budget.remaining(now);
+                let remaining = budget.remaining();
                 if remaining.is_zero() {
                     let failed_markers = updates
                         .iter()
@@ -5377,7 +5426,7 @@ async fn update_object_index_batch_with_budget<T: std::borrow::Borrow<IndexUpdat
                     tracing::warn!(
                         db_path = %db_path.display(),
                         attempts = attempt,
-                        elapsed_ms = budget.elapsed(now).as_millis() as u64,
+                        elapsed_ms = budget.elapsed().as_millis() as u64,
                         budget_ms = budget.budget_ms(),
                         failed_objects = updates.len(),
                         failed_markers,
@@ -5399,7 +5448,9 @@ async fn update_object_index_batch_with_budget<T: std::borrow::Borrow<IndexUpdat
                     error = %error,
                     "Retrying durable object-index repair batch after transient failure"
                 );
+                let sleep_started = Instant::now();
                 tokio::time::sleep(delay).await;
+                budget.record_sleep(sleep_started.elapsed().max(delay));
             }
         }
     }
@@ -5424,30 +5475,45 @@ async fn resolve_repo_id_for_index(db_conn: &DatabaseConnection) -> Result<Strin
     }
 }
 
-async fn update_object_index_msgs_batch(
+trait ObjectIndexBatchRunner {
+    fn run_batch<'a>(
+        &'a mut self,
+        db_path: &'a Path,
+        updates: &'a [&'a IndexUpdateMsg],
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'a;
+}
+
+struct LiveObjectIndexBatchRunner;
+
+impl ObjectIndexBatchRunner for LiveObjectIndexBatchRunner {
+    fn run_batch<'a>(
+        &'a mut self,
+        db_path: &'a Path,
+        updates: &'a [&'a IndexUpdateMsg],
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'a {
+        update_object_index_msgs_batch_once(db_path, updates)
+    }
+}
+
+async fn retry_object_index_msgs_single_budget<R>(
     db_path: &Path,
     updates: &[&IndexUpdateMsg],
-) -> Result<(), String> {
+    budget: &RetryBudgetHandle,
+    runner: &mut R,
+) -> Result<(), String>
+where
+    R: ObjectIndexBatchRunner + Send,
+{
     if updates.is_empty() {
         return Ok(());
     }
-    #[cfg(any(test, feature = "test-support"))]
-    if test_object_index_faults(db_path).update_failure {
-        return Err("injected object index update failure".to_string());
-    }
-
-    let budget = updates
-        .first()
-        .map(|msg| msg.retry_budget.clone())
-        .unwrap_or_else(active_or_fresh_retry_budget);
     let mut attempt: usize = 0;
     loop {
         attempt += 1;
-        match update_object_index_msgs_batch_once(db_path, updates).await {
+        match runner.run_batch(db_path, updates).await {
             Ok(()) => return Ok(()),
             Err(err) => {
-                let now = Instant::now();
-                let remaining = budget.remaining(now);
+                let remaining = budget.remaining();
                 if remaining.is_zero() {
                     let failed_markers = updates
                         .iter()
@@ -5456,7 +5522,7 @@ async fn update_object_index_msgs_batch(
                     tracing::warn!(
                         db_path = %db_path.display(),
                         attempts = attempt,
-                        elapsed_ms = budget.elapsed(now).as_millis() as u64,
+                        elapsed_ms = budget.elapsed().as_millis() as u64,
                         budget_ms = budget.budget_ms(),
                         failed_objects = updates.len(),
                         failed_markers,
@@ -5478,10 +5544,65 @@ async fn update_object_index_msgs_batch(
                     error = %err,
                     "Retrying batched object index update after transient failure"
                 );
+                let sleep_started = Instant::now();
                 tokio::time::sleep(delay).await;
+                budget.record_sleep(sleep_started.elapsed().max(delay));
             }
         }
     }
+}
+
+async fn retry_object_index_msgs_by_budget<R>(
+    db_path: &Path,
+    updates: &[&IndexUpdateMsg],
+    runner: &mut R,
+) -> Result<(), String>
+where
+    R: ObjectIndexBatchRunner + Send,
+{
+    let Some(first) = updates.first() else {
+        return Ok(());
+    };
+    if updates
+        .iter()
+        .all(|msg| msg.retry_budget.same_budget_as(&first.retry_budget))
+    {
+        return retry_object_index_msgs_single_budget(
+            db_path,
+            updates,
+            &first.retry_budget,
+            runner,
+        )
+        .await;
+    }
+
+    let mut first_err: Option<String> = None;
+    for group in group_by_retry_budget(updates.to_vec(), |msg| &msg.retry_budget) {
+        let group_budget = group[0].retry_budget.clone();
+        if let Err(err) =
+            retry_object_index_msgs_single_budget(db_path, &group, &group_budget, runner).await
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+async fn update_object_index_msgs_batch(
+    db_path: &Path,
+    updates: &[&IndexUpdateMsg],
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if test_object_index_faults(db_path).update_failure {
+        return Err("injected object index update failure".to_string());
+    }
+
+    let mut runner = LiveObjectIndexBatchRunner;
+    retry_object_index_msgs_by_budget(db_path, updates, &mut runner).await
 }
 
 async fn update_object_index_msgs_batch_once(
@@ -5605,14 +5726,13 @@ async fn update_object_index_with_budget(
         match update_object_index_once(db_path, o_id, o_type, o_size).await {
             Ok(()) => return Ok(()),
             Err(err) => {
-                let now = Instant::now();
-                let remaining = budget.remaining(now);
+                let remaining = budget.remaining();
                 if remaining.is_zero() {
                     tracing::warn!(
                         db_path = %db_path.display(),
                         object_id = o_id,
                         attempts = attempt,
-                        elapsed_ms = budget.elapsed(now).as_millis() as u64,
+                        elapsed_ms = budget.elapsed().as_millis() as u64,
                         budget_ms = budget.budget_ms(),
                         failed_objects = 1usize,
                         failed_markers = 1usize,
@@ -5635,7 +5755,9 @@ async fn update_object_index_with_budget(
                     error = %err,
                     "Retrying object index update after transient failure"
                 );
+                let sleep_started = Instant::now();
                 tokio::time::sleep(delay).await;
+                budget.record_sleep(sleep_started.elapsed().max(delay));
             }
         }
     }
@@ -5822,9 +5944,10 @@ async fn update_object_index_once(
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         ffi::OsString,
         fs,
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -10518,14 +10641,14 @@ mod tests {
             "distinct invocations must have distinct deadline handles"
         );
 
-        // Exhausting scope A's deadline must not affect scope B.
+        // Exhausting scope A's budget must not affect scope B.
         super::ACTIVE_INDEX_WORK_SCOPE
             .scope(
                 super::IndexWorkScope::for_invocation_with_budget(budget_a.clone()),
                 async {
                     let h = super::active_or_fresh_retry_budget();
                     assert!(h.shares_deadline_with(&budget_a));
-                    assert_eq!(h.remaining(Instant::now()), Duration::ZERO);
+                    assert_eq!(h.remaining(), Duration::ZERO);
                 },
             )
             .await;
@@ -10537,12 +10660,38 @@ mod tests {
                     let h = super::active_or_fresh_retry_budget();
                     assert!(h.shares_deadline_with(&budget_b));
                     assert!(
-                        h.remaining(Instant::now()) > Duration::from_secs(4),
+                        h.remaining() > Duration::from_secs(4),
                         "second invocation must start with a fresh budget"
                     );
                 },
             )
             .await;
+    }
+
+    #[test]
+    fn object_index_retry_budget_counts_retry_sleep_not_unrelated_foreground_time() {
+        let budget = super::RetryBudgetHandle::with_budget_ms(200);
+        let cloned = budget.clone();
+        assert!(budget.shares_deadline_with(&cloned));
+
+        budget.record_sleep(Duration::from_millis(50));
+        assert_eq!(budget.remaining(), Duration::from_millis(150));
+
+        // Foreground command work longer than the full 200ms retry budget must
+        // not consume retry sleep budget before later objects flush/enqueue.
+        std::thread::sleep(Duration::from_millis(220));
+        assert_eq!(
+            budget.remaining(),
+            Duration::from_millis(150),
+            "unrelated foreground elapsed time must not shrink retry sleep budget"
+        );
+        assert_eq!(cloned.remaining(), Duration::from_millis(150));
+
+        budget.record_sleep(Duration::from_millis(150));
+        assert_eq!(budget.remaining(), Duration::ZERO);
+        assert_eq!(cloned.remaining(), Duration::ZERO);
+        assert_eq!(budget.elapsed(), Duration::from_millis(200));
+        assert_eq!(cloned.elapsed(), Duration::from_millis(200));
     }
 
     #[test]
@@ -10559,35 +10708,42 @@ mod tests {
         );
     }
 
+    fn make_test_index_update_msg(
+        hash: &str,
+        db_path: &Path,
+        retry_budget: super::RetryBudgetHandle,
+    ) -> super::IndexUpdateMsg {
+        super::IndexUpdateMsg {
+            hash: hash.to_string(),
+            obj_type: "blob".to_string(),
+            size: 10,
+            db_path: db_path.to_path_buf(),
+            marker_path: None,
+            _marker_lock: None,
+            failure_counter: super::current_index_failure_counter(),
+            pending_counter: super::current_index_pending_counter(),
+            retry_budget,
+        }
+    }
+
     #[tokio::test]
     async fn object_index_queue_message_carries_enqueue_budget() {
         let invocation_budget = super::RetryBudgetHandle::with_budget_ms(1_500);
+        let db_path = PathBuf::from("/tmp/fake.db");
         super::ACTIVE_INDEX_WORK_SCOPE
             .scope(
                 super::IndexWorkScope::for_invocation_with_budget(invocation_budget.clone()),
                 async {
-                    let msg1 = super::IndexUpdateMsg {
-                        hash: "0123456789abcdef0123456789abcdef01234567".to_string(),
-                        obj_type: "blob".to_string(),
-                        size: 10,
-                        db_path: PathBuf::from("/tmp/fake.db"),
-                        marker_path: None,
-                        _marker_lock: None,
-                        failure_counter: super::current_index_failure_counter(),
-                        pending_counter: super::current_index_pending_counter(),
-                        retry_budget: super::active_or_fresh_retry_budget(),
-                    };
-                    let msg2 = super::IndexUpdateMsg {
-                        hash: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
-                        obj_type: "blob".to_string(),
-                        size: 12,
-                        db_path: PathBuf::from("/tmp/fake.db"),
-                        marker_path: None,
-                        _marker_lock: None,
-                        failure_counter: super::current_index_failure_counter(),
-                        pending_counter: super::current_index_pending_counter(),
-                        retry_budget: super::active_or_fresh_retry_budget(),
-                    };
+                    let msg1 = make_test_index_update_msg(
+                        "0123456789abcdef0123456789abcdef01234567",
+                        &db_path,
+                        super::active_or_fresh_retry_budget(),
+                    );
+                    let msg2 = make_test_index_update_msg(
+                        "abcdef0123456789abcdef0123456789abcdef01",
+                        &db_path,
+                        super::active_or_fresh_retry_budget(),
+                    );
                     assert!(
                         msg1.retry_budget.shares_deadline_with(&invocation_budget),
                         "enqueued message must share the invoking scope's Arc deadline"
@@ -10599,5 +10755,164 @@ mod tests {
                 },
             )
             .await;
+    }
+
+    #[tokio::test]
+    async fn object_index_consumer_batching_splits_distinct_retry_budgets() {
+        let db_path = PathBuf::from("/tmp/same-repo.db");
+        let budget_a = super::RetryBudgetHandle::with_budget_ms(1_000);
+        let budget_b = super::RetryBudgetHandle::with_budget_ms(1_000);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+
+        for (hash, budget) in [
+            ("a111111111111111111111111111111111111111", budget_a.clone()),
+            ("a222222222222222222222222222222222222222", budget_a.clone()),
+            ("b111111111111111111111111111111111111111", budget_b),
+            ("a333333333333333333333333333333333333333", budget_a),
+        ] {
+            tx.send(make_test_index_update_msg(hash, &db_path, budget))
+                .await
+                .expect("send message");
+        }
+        drop(tx);
+
+        let first_a = rx.recv().await.expect("first A message");
+        let (batch1, pending1) = super::collect_consumer_batch_from_rx(&mut rx, first_a, false);
+        assert_eq!(
+            batch1
+                .iter()
+                .map(|msg| msg.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "a111111111111111111111111111111111111111",
+                "a222222222222222222222222222222222222222",
+            ]
+        );
+        let first_b = pending1.expect("B message queued as pending_next");
+        assert_eq!(first_b.hash, "b111111111111111111111111111111111111111");
+
+        let (batch2, pending2) = super::collect_consumer_batch_from_rx(&mut rx, first_b, false);
+        assert_eq!(
+            batch2
+                .iter()
+                .map(|msg| msg.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b111111111111111111111111111111111111111"]
+        );
+        let trailing_a = pending2.expect("trailing A message queued as pending_next");
+        assert_eq!(trailing_a.hash, "a333333333333333333333333333333333333333");
+
+        let (batch3, pending3) = super::collect_consumer_batch_from_rx(&mut rx, trailing_a, false);
+        assert_eq!(
+            batch3
+                .iter()
+                .map(|msg| msg.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a333333333333333333333333333333333333333"]
+        );
+        assert!(pending3.is_none());
+    }
+
+    struct FailFirstAttemptRunner {
+        attempts: HashMap<String, usize>,
+        succeeded: Vec<String>,
+    }
+
+    impl FailFirstAttemptRunner {
+        fn new() -> Self {
+            Self {
+                attempts: HashMap::new(),
+                succeeded: Vec::new(),
+            }
+        }
+    }
+
+    impl super::ObjectIndexBatchRunner for FailFirstAttemptRunner {
+        async fn run_batch<'a>(
+            &'a mut self,
+            _db_path: &'a Path,
+            updates: &'a [&'a super::IndexUpdateMsg],
+        ) -> Result<(), String> {
+            let mut group_attempt = 0usize;
+            for msg in updates {
+                let count = self.attempts.entry(msg.hash.clone()).or_default();
+                *count += 1;
+                group_attempt = group_attempt.max(*count);
+            }
+            if group_attempt == 1 {
+                Err("database is locked".to_string())
+            } else {
+                for msg in updates {
+                    self.succeeded.push(msg.hash.clone());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn object_index_mixed_retry_budget_batch_does_not_starve_fresh_handle() {
+        let db_path = PathBuf::from("/tmp/mixed-budget.db");
+        let exhausted = super::RetryBudgetHandle::with_budget_ms(0);
+        let fresh = super::RetryBudgetHandle::with_budget_ms(500);
+        let msg_exhausted = make_test_index_update_msg(
+            "1111111111111111111111111111111111111111",
+            &db_path,
+            exhausted.clone(),
+        );
+        let msg_fresh = make_test_index_update_msg(
+            "2222222222222222222222222222222222222222",
+            &db_path,
+            fresh.clone(),
+        );
+
+        let mut mixed_runner = FailFirstAttemptRunner::new();
+        let mixed_err = super::retry_object_index_msgs_by_budget(
+            &db_path,
+            &[&msg_exhausted, &msg_fresh],
+            &mut mixed_runner,
+        )
+        .await;
+
+        assert!(
+            mixed_err.is_err(),
+            "exhausted budget group must report its failure"
+        );
+        assert_eq!(
+            mixed_runner.attempts.get(&msg_exhausted.hash).copied(),
+            Some(1)
+        );
+        assert_eq!(mixed_runner.attempts.get(&msg_fresh.hash).copied(), Some(2));
+        assert_eq!(mixed_runner.succeeded, vec![msg_fresh.hash.clone()]);
+        assert_eq!(exhausted.elapsed(), Duration::ZERO);
+        assert!(fresh.elapsed() > Duration::ZERO);
+
+        let fresh_a = super::RetryBudgetHandle::with_budget_ms(500);
+        let fresh_b = super::RetryBudgetHandle::with_budget_ms(500);
+        let msg_a = make_test_index_update_msg(
+            "3333333333333333333333333333333333333333",
+            &db_path,
+            fresh_a.clone(),
+        );
+        let msg_b = make_test_index_update_msg(
+            "4444444444444444444444444444444444444444",
+            &db_path,
+            fresh_b.clone(),
+        );
+        let mut fresh_runner = FailFirstAttemptRunner::new();
+        let both_ok = super::retry_object_index_msgs_by_budget(
+            &db_path,
+            &[&msg_a, &msg_b],
+            &mut fresh_runner,
+        )
+        .await;
+        assert!(
+            both_ok.is_ok(),
+            "two fresh handles must both retry and succeed: {both_ok:?}"
+        );
+        assert_eq!(fresh_runner.attempts.get(&msg_a.hash).copied(), Some(2));
+        assert_eq!(fresh_runner.attempts.get(&msg_b.hash).copied(), Some(2));
+        assert!(fresh_a.elapsed() > Duration::ZERO);
+        assert!(fresh_b.elapsed() > Duration::ZERO);
     }
 }
