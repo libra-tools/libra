@@ -6574,7 +6574,7 @@ async fn sr13b_zero_lease_leak_on_validate_seal_failure_base_changed_and_future_
             .lock()
             .expect("lock")
             .faults
-            .stall_chunk_get_after_bytes = Some((128, 3000));
+            .stall_chunk_get_after_bytes = Some((128, 5000));
         seed_managed_restore_session(&home, &fixture.origin, token, "u-sr13b-can").await;
         let client = connect_restore_client_with_timeouts(
             &home,
@@ -6591,31 +6591,41 @@ async fn sr13b_zero_lease_leak_on_validate_seal_failure_base_changed_and_future_
             let _ = run_managed_restore_with_client(&client, &flags, "repo-cancel").await;
         });
 
-        // Wait until the restore task has acquired its lease and entered the stalled chunk GET.
+        // Wait until the restore task has acquired its lease, entered the stalled chunk GET,
+        // and the server has flushed the partial chunk body prefix before stalling.
         let mut saw_chunk_get = false;
-        for _ in 0..200 {
+        for _ in 0..3000 {
+            if task.is_finished() {
+                break;
+            }
             {
                 let st = fixture.state.lock().expect("lock");
-                if st.request_log.iter().any(|r| {
-                    r.contains("GET /api/repository-storage/restore") && r.contains("occurrence=")
-                }) {
-                    saw_chunk_get = true;
+                if st.stalled_chunk_prefix_flushed > 0 {
+                    saw_chunk_get = !task.is_finished();
                     break;
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(
-            saw_chunk_get,
-            "restore task did not reach stalled chunk GET before cancellation"
-        );
+        if !saw_chunk_get || task.is_finished() {
+            let st = fixture.state.lock().expect("lock");
+            panic!(
+                "restore task did not pause after stalled chunk GET prefix flush before cancellation (task_finished={}, stalled_chunk_prefix_flushed={}, request_log={:?})",
+                task.is_finished(),
+                st.stalled_chunk_prefix_flushed,
+                st.request_log
+            );
+        }
 
         task.abort();
-        let _ = task.await;
+        assert!(
+            matches!(task.await, Err(err) if err.is_cancelled()),
+            "restore task must still be running and get cancelled mid-stall"
+        );
 
         // Wait for `ActiveRestoreLease::drop` background release to reach the server.
         let mut released = false;
-        for _ in 0..200 {
+        for _ in 0..3000 {
             {
                 let st = fixture.state.lock().expect("lock");
                 if !st.leases.is_empty() && st.leases.values().all(|l| l.released) {
@@ -7199,7 +7209,7 @@ async fn p1_2_codex_lease_release_survives_mid_release_cancel_and_retries_transi
             .lock()
             .expect("lock")
             .faults
-            .drop_first_release_after_delay_ms = Some(2000);
+            .drop_first_release_after_delay_ms = Some(5000);
         seed_managed_restore_session(&home, &fixture.origin, token, "u-codex-p1-2a").await;
         let client = connect_restore_client_with_timeouts(
             &home,
@@ -7218,7 +7228,10 @@ async fn p1_2_codex_lease_release_survives_mid_release_cancel_and_retries_transi
 
         // Wait until the first `op: "release"` enters the server and blocks mid-await.
         let mut saw_first_release = false;
-        for _ in 0..300 {
+        for _ in 0..3000 {
+            if task.is_finished() {
+                break;
+            }
             {
                 let st = fixture.state.lock().expect("lock");
                 if st
@@ -7226,24 +7239,29 @@ async fn p1_2_codex_lease_release_survives_mid_release_cancel_and_retries_transi
                     .iter()
                     .any(|(op, _)| op == "release_delayed_drop")
                 {
-                    saw_first_release = true;
+                    saw_first_release = !task.is_finished();
                     break;
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(
-            saw_first_release,
-            "restore task did not reach release_active() before cancellation"
+            saw_first_release && !task.is_finished(),
+            "restore task did not pause in release_active() before cancellation (task_finished={}, ops={:?})",
+            task.is_finished(),
+            fixture.state.lock().expect("lock").restore_ops_log
         );
 
         // Cancel the task right in the middle of `release_active().await`!
         task.abort();
-        let _ = task.await;
+        assert!(
+            matches!(task.await, Err(err) if err.is_cancelled()),
+            "restore task must still be running and get cancelled mid-release_active"
+        );
 
         // `ActiveRestoreLease::drop` MUST still see `Some(pending)` and fire a second release!
         let mut released = false;
-        for _ in 0..300 {
+        for _ in 0..3000 {
             {
                 let st = fixture.state.lock().expect("lock");
                 let rel_count = st

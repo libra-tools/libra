@@ -2248,7 +2248,7 @@ async fn session_start_hint_launches_source_free_capture_recovery_worker() {
     std::fs::write(&release, b"").expect("release the held detached worker");
 
     let mut quarantined = false;
-    for _ in 0..80 {
+    for _ in 0..900 {
         let count = repo
             .query_rows(
                 "SELECT COUNT(*) AS n FROM metadata_kv WHERE scope = 'agent_capture_quarantine'",
@@ -2268,7 +2268,7 @@ async fn session_start_hint_launches_source_free_capture_recovery_worker() {
         quarantined,
         "the worker must quarantine five unresolvable headers and the tampered envelope after refilling"
     );
-    let released_deadline = Instant::now() + Duration::from_secs(10);
+    let released_deadline = Instant::now() + Duration::from_secs(45);
     while repo.capture_worker_lock_owned() {
         assert!(
             Instant::now() < released_deadline,
@@ -2277,7 +2277,7 @@ async fn session_start_hint_launches_source_free_capture_recovery_worker() {
         std::thread::sleep(Duration::from_millis(10));
     }
     // The worker refills its queue after quarantining, so it may replay the
-    // valid artifact within the same 2s batch. Once it has exited, that
+    // valid artifact within the same replay batch. Once it has exited, that
     // artifact is either recovered or still pending for the next hint, never
     // quarantined or lost.
     assert_eq!(
@@ -2305,7 +2305,7 @@ async fn session_start_hint_launches_source_free_capture_recovery_worker() {
     assert!(retry.status.success(), "retry hint: {}", describe(&retry));
 
     let mut quarantined_envelope = false;
-    for _ in 0..80 {
+    for _ in 0..900 {
         let count = repo
             .query_rows(
                 "SELECT COUNT(*) AS n FROM metadata_kv WHERE scope = 'agent_capture_quarantine'",
@@ -2327,7 +2327,7 @@ async fn session_start_hint_launches_source_free_capture_recovery_worker() {
     );
 
     let mut recovered = false;
-    for _ in 0..80 {
+    for _ in 0..900 {
         if repo.checkpoints().len() == 1 {
             recovered = true;
             break;

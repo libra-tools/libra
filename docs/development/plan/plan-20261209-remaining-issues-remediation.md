@@ -1,11 +1,11 @@
 # Remaining Open Issues & CI Closeout Remediation Plan（2026-12-09）
 
 > **计划日期**：2026-12-09；**基线**：`main@f74c8c8f`（基于 `6887ad8` + competitor audit `f74c8c8f`，`v0.30.806`，承接 `plan-20261205-open-issues-closeout.md` **203/203** 全清后的最后 4 个留置 Open Issues 深度核验结果）。
-> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07` 与 `R261209-08`）。
+> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`、`R261209-08` 与 `R261209-09`）。
 > **明确不支持政策（用户确认，2026-12-09）**：`fetch-pack` 与顶层 `prune` 保持“确定不支持”（维持 `docs/development/gap/grit-gap.md` 与 `issues/481.md` `DEFER-04` 决策，不纳入本计划实现范围）。
-> **执行与关单策略**：全部新任务卡持续在本地开发、双后端（SQLite + pure-Redb）验证、文档与网站同步、Codex `VERDICT: PASS` 审核；待全部任务卡完成（含 `6887ad8` 远端 CI 暴露问题的本地修复）后执行最终提交推送，待 GitHub Actions（`Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality`）100% 全绿并发布 Release（含 `PM-24` 全部 5 条字面声明）后，严格按“正文 + 全部评论均有已完成任务卡”标准调用 `gh issue close` 关闭已完结 Issue，未满足条件者保持开启。
+> **执行与关单策略**：全部新任务卡持续在本地开发、双后端（SQLite + pure-Redb）验证、文档与网站同步、Codex `VERDICT: PASS` 审核；待全部任务卡完成（含远端 CI 暴露问题的本地修复）后执行最终提交推送，待 GitHub Actions（`Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality`）100% 全绿并发布 Release（含 `PM-24` 全部 5 条字面声明）后，严格按“正文 + 全部评论均有已完成任务卡”标准调用 `gh issue close` 关闭已完结 Issue，未满足条件者保持开启。
 
-## 任务卡总表（8 张）
+## 任务卡总表（9 张）
 
 | 卡片 | 关联 Issue | 优先级 | 类型 | 依赖 | 状态 | 标题 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -16,7 +16,8 @@
 | `R261209-05` | `#1052` | `P2` | `implementation` | - | `done / locally-accepted` | 新增顶层命令 `libra merge-tree`（`DEFER-01`）、`libra range-diff` 与 `libra show-branch`，并登记 `fetch-pack`/`prune` 明确不支持政策 |
 | `R261209-06` | `#983` | `P1` | `benchmark_or_analysis` | - | `done / locally-accepted` | Memory 评测框架独立隔离 `uv`+`pytest`+`Harbor` 真实运行时 Milestone-1 验证与外部凭据/预算边界核验 |
 | `R261209-07` | CI (`6887ad8`) | `P0` | `ci_fix` | - | `done / locally-accepted` | 定位并本地修复 `6887ad8` GitHub Actions 与双后端全量暴露的全部失败项，随 R1–R11 审校通过推送至 `c14dd09b` |
-| `R261209-08` | CI (`c14dd09`) | `P0` | `ci_fix` | `R261209-07` | `done / locally-accepted` | 修复 GitHub Actions Rust 1.100/1.101 `compat-clippy` 阻塞（`snapshot.rs` `needless_bool` 与 `grep/argv.rs` 区间模式）并推送验证全绿 |
+| `R261209-08` | CI (`c14dd09`) | `P0` | `ci_fix` | `R261209-07` | `done / locally-accepted` | 修复 GitHub Actions Rust 1.100/1.101 `compat-clippy` 阻塞（`snapshot.rs` `needless_bool` 与 `grep/argv.rs` 区间模式）并推送至 `52cdf202` |
+| `R261209-09` | CI (`52cdf202`) | `P0` | `ci_fix` | `R261209-08` | `done / locally-accepted` | 修复 `compat-offline-core-1/3` 仅剩 2 项并发负载超时（`doctor` replay `2s` 预算与 `managed_cloud_restore` `3s`/`2s` 轮询）并收口远端全绿与发布关单 |
 
 ---
 
@@ -175,6 +176,24 @@
   - `src/command/grep/argv.rs`：将 `matches!(ch, 'A' | 'B' | 'C')` 改为 `'A'..='C'`。
 - **验收标准**：
   - [x] AC1: 本地同时通过 `cargo +nightly fmt --all -- --check`、`cargo +nightly clippy --all-targets --all-features -- -D warnings`（Clippy 0.1.101）、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`libra-core` `snapshot::tests::defer_in03_` 与 `grep::argv::` 单测，并重编 SQLite `libra`。
-  - [ ] AC2: 推送后远端 `Check, Build and Test`（全部 9 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806` 且 `Build and Release to R2` 全绿，并按策略关闭已完全解决的 Issue（保持 `#983` OPEN）。
+  - [x] AC2: 推送 `main@52cdf202` 后远端 `CodeQL Advanced`（`48242272281`）、`CodeQL - Code Quality`（`48242272169`）、`compat-rustfmt`、`compat-redundancy` 与 `compat-clippy`（Rust 1.100）全绿；`compat-offline-core-1/3`（`48242272698` / Job `148095588883`）在 4h15m 内完整跑完（彻底消除 6h 超时）且 `7470 passed, 2 failed`，余下 2 项并发负载超时交由 `R261209-09` 收口。
 - **验证回执**：
-  - 本地双版本 Clippy（stable 1.99.1 与 nightly 1.102/Clippy 0.1.101）均零错误零告警通过，待推送验证远端全绿与 Release 发布。
+  - 本地双版本 Clippy（stable 1.99.1 与 nightly 1.102/Clippy 0.1.101）均零错误零告警通过；`main@52cdf202` 已验证静态/CodeQL 全绿且 `compat-offline-core-1/3` 消除 6h 超时（7470/7472 通过），仅余 2 项 CI 负载预算超时转 `R261209-09`。
+
+---
+
+### [R261209-09] CI (`52cdf202`): 修复 `compat-offline-core-1/3` 仅剩 2 项并发负载超时并收口远端全绿与发布关单
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P0` | **Kind**: `ci_fix` | **Depends on**: `R261209-08`
+- **触发问题（`48242272698` / Job `148095588883`）**：
+  - `libra::agent_hook_crash_test terminal_native_replay_is_complete_and_idempotent`（3 次均败）：`src/command/agent/doctor.rs:4406` 的 `ARTIFACT_REPLAY_BUDGET` 仅 `2s`，在 CI 8 并发负载下 `agent doctor --repair` 耗时 3–4 秒触发 `DeadlineExceeded -> RetryLater`。
+  - `libra::managed_cloud_restore p1_2_codex_lease_release_survives_mid_release_cancel_and_retries_transient_503`（`tests/managed_cloud_restore.rs:7235`）：`for _ in 0..300`（3s）等待 restore task 进入 `release_active()` 在 CI 负载下提前超时（`sr13b` 同类取消用例及 `session_start_hint_launches_source_free_capture_recovery_worker` 亦存在短轮询风险）。
+- **修复内容**：
+  - `src/command/agent/doctor.rs`：将 `ARTIFACT_REPLAY_BUDGET` 由 `2s` 调整为 `30s`（对齐同文件 `store::open` / `artifact_deadline` 及 `ai_root_tests` 的 `30s` 预算，保留 `doctor.rs:711` Codex 对账 `2s` 契约不变），并新增 `artifact_replay_budget_defaults_to_30s_and_honors_test_override` 单元测试。
+  - `tests/helpers/managed_storage_https_server.rs` & `tests/managed_cloud_restore.rs`：在 `ServerState` 新增 `stalled_chunk_prefix_flushed` 计数并于 `Stalled200` 确认 header+prefix flush 均成功后、`delay_ms` 睡眠之前递增；`sr13b` 与 `p1_2_codex_lease_release_survives_mid_release_cancel_and_retries_transient_503` 将前后轮询上限由 `200`/`300`（2s/3s）拓宽至 `3000`（30s）、故障注入延迟调整为 `5000ms`（低于 10s 客户端超时），并在 `task.abort()` 前后强断言 `!task.is_finished()` 与 `JoinError::is_cancelled()`，确保真实发生中途取消。
+  - `tests/agent_hook_crash_test.rs`：将 `session_start_hint_launches_source_free_capture_recovery_worker` 的 `released_deadline` 由 `10s` 拓宽至 `45s`、3 处后端隔离等待轮询由 `80`（4s）拓宽至 `900`（45s），以覆盖 `30s` worker 批处理预算及调度裕量，同时严格保留 `L2230` 父进程 `< 2s` 返回契约不动。
+- **验收标准**：
+  - [x] AC1: 本地通过 `cargo +nightly fmt --all -- --check`、`cargo +nightly clippy --all-targets --all-features -- -D warnings`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、双后端（SQLite + pure-Redb）`doctor` 单测与 `agent_hook_crash_test` / `managed_cloud_restore` / `agent_doctor_repair_test`、重编 SQLite `libra`，以及 Codex 只读审校 `VERDICT: PASS`。
+  - [ ] AC2: 签名提交推送后，远端 `Check, Build and Test`（全部 9 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 项字面量）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
+- **验证回执**：
+  - 本地门禁全绿：`cargo +nightly fmt --all -- --check`、stable 1.99.1 + nightly Clippy（`-D warnings`）、SQLite `doctor::` 单测 `24 passed / 6730 skipped`、SQLite 集成三套件 `102 passed / 1 skipped`、Pure-Redb 集成双套件 `9 passed / 0 skipped`、Pure-Redb `doctor::` 单测 `26 passed / 6689 skipped`、SQLite `libra` 重编全部退出 0，且 Codex R14 只读终审 `P0: 0, P1: 0, P2: 0`（`VERDICT: PASS`），待签名推送验证远端全绿、发布 `v0.30.806` 并关单。
