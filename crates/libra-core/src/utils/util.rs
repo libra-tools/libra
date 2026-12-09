@@ -2833,9 +2833,11 @@ fn windows_resolve_gitdir_pointer_beneath(
     display_path: &Path,
     marker_name: &str,
 ) -> Option<PathBuf> {
-    let bytes =
-        crate::utils::beneath::read_regular_file_beneath(dir_handle, Path::new(marker_name), 4096)
-            .ok()?;
+    let bytes = crate::utils::beneath::read_regular_file_in_dir(
+        dir_handle,
+        std::ffi::OsStr::new(marker_name),
+    )
+    .ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let first_line = text.lines().next()?;
     let raw_target = first_line
