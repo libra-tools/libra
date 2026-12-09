@@ -5,7 +5,7 @@
 
 use std::{
     collections::BTreeMap,
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     path::Path,
 };
 
@@ -14,6 +14,7 @@ use super::{
     beneath::{self, RawLstat},
     lfs, util,
 };
+use crate::utils::{atomic_stream::StreamingAtomicFile, atomic_write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CleanPolicy {
@@ -211,7 +212,7 @@ pub fn read_clean_blob_bytes(
     index_has_text_crlf: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<Vec<u8>> {
     let path = path.as_ref();
-    match read_clean_blob_bytes_inner(path, mode, None, index_has_text_crlf).map_err(|error| {
+    match read_clean_blob_bytes_inner(path, mode, None, index_has_text_crlf, false).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -228,6 +229,34 @@ pub fn read_clean_blob_bytes(
     }
 }
 
+/// Read the representation to stage and persist the raw LFS payload when tracked.
+///
+/// This is the staging-only counterpart to [`read_clean_blob_bytes`]. It keeps
+/// read-only diff/status callers side-effect free while ensuring a successful
+/// `add` leaves the content-addressed payload under `.libra/lfs/objects`.
+pub fn read_clean_blob_bytes_for_staging(
+    path: impl AsRef<Path>,
+    mode: CleanMode,
+    index_has_text_crlf: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<Vec<u8>> {
+    let path = path.as_ref();
+    match read_clean_blob_bytes_inner(path, mode, None, index_has_text_crlf, true).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "read worktree blob '{}' for staging: {error}; check the file and its attribute sources",
+                path.display()
+            ),
+        )
+    })? {
+        BoundedCleanBlobRead::Content { bytes, .. } => Ok(bytes),
+        BoundedCleanBlobRead::ExceededBudget { .. } => Err(io::Error::other(format!(
+            "unbounded staging read of worktree blob '{}' unexpectedly exceeded budget",
+            path.display()
+        ))),
+    }
+}
+
 /// Bounded counterpart of [`read_clean_blob_bytes`]: checks raw file size and
 /// deterministic LFS pointer size BEFORE streaming, and always reports bytes
 /// consumed from disk even when returning [`BoundedCleanBlobRead::ExceededBudget`].
@@ -238,7 +267,7 @@ pub fn read_clean_blob_bytes_bounded(
     index_has_text_crlf: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<BoundedCleanBlobRead> {
     let path = path.as_ref();
-    read_clean_blob_bytes_inner(path, mode, Some(max_bytes), index_has_text_crlf).map_err(|error| {
+    read_clean_blob_bytes_inner(path, mode, Some(max_bytes), index_has_text_crlf, false).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -254,6 +283,7 @@ fn read_clean_blob_bytes_inner(
     mode: CleanMode,
     max_bytes: Option<u64>,
     index_has_text_crlf: impl FnOnce() -> io::Result<bool>,
+    persist_lfs: bool,
 ) -> io::Result<BoundedCleanBlobRead> {
     let workdir = util::try_working_dir()?;
     let absolute = if path.is_absolute() {
@@ -285,6 +315,16 @@ fn read_clean_blob_bytes_inner(
         attributes.get("filter"),
         Some(AttributeState::Value(value)) if value == "lfs"
     );
+    let lfs_objects_root = if is_lfs && persist_lfs {
+        let storage = util::try_get_storage_path(Some(workdir.clone()))?;
+        Some(storage.join("lfs").join("objects"))
+    } else {
+        None
+    };
+    let mut lfs_backup = lfs_objects_root
+        .as_ref()
+        .map(|root| StreamingAtomicFile::new_in(root, atomic_write::sync_data_enabled()))
+        .transpose()?;
     let mut file = beneath::open_file_beneath(&root, relative)?;
     let before = RawLstat::from_metadata(&file.metadata()?)?;
     if let Some(cap) = max_bytes {
@@ -323,6 +363,9 @@ fn read_clean_blob_bytes_inner(
         remaining -= read as u64;
         if let Some(hash) = &mut lfs_hash {
             hash.update(&buffer[..read]);
+            if let Some(backup) = lfs_backup.as_mut() {
+                backup.write_all(&buffer[..read])?;
+            }
         } else {
             bytes.extend_from_slice(&buffer[..read]);
         }
@@ -340,6 +383,12 @@ fn read_clean_blob_bytes_inner(
         let consumed = before.len.max(pointer.len() as u64);
         if max_bytes.is_some_and(|cap| consumed > cap) {
             return Ok(BoundedCleanBlobRead::ExceededBudget { consumed });
+        }
+        if let (Some(backup), Some(objects_root)) = (lfs_backup.take(), lfs_objects_root.as_ref()) {
+            let object_path = lfs::lfs_object_path_in(objects_root, &oid);
+            if !object_path.exists() {
+                backup.persist(&object_path)?;
+            }
         }
         return Ok(BoundedCleanBlobRead::Content {
             bytes: pointer,
