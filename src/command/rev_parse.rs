@@ -473,11 +473,17 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
             Ok(result) => results.push(result),
             Err(error) => {
                 // The single-revision modes fail with exit 128 when the argument
-                // does not name exactly one object; with the global `-q`/`--quiet`
-                // they fail silently with exit code 1 instead of printing.
-                // Genuine I/O, corruption, or CLI usage failures propagate verbatim
-                // so storage/pack-index errors are never masked.
-                if single_revision && error.stable_code() == StableErrorCode::CliInvalidTarget {
+                // does not name exactly one object (including `IoReadFailed`
+                // from object-shard enumeration per ADR-RP-03); with global
+                // `-q`/`--quiet` they exit silently with code 1. Genuine
+                // corruption, usage failures, and non-single-revision I/O
+                // errors propagate verbatim.
+                if single_revision
+                    && matches!(
+                        error.stable_code(),
+                        StableErrorCode::CliInvalidTarget | StableErrorCode::IoReadFailed
+                    )
+                {
                     if output.quiet {
                         return Err(CliError::silent_exit(1));
                     }

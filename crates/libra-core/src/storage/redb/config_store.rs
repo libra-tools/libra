@@ -29,9 +29,10 @@ use crate::{
         backend::StorageBackendKind,
         codec::{decode_versioned, encode_versioned},
         config_store::{
-            ConfigEntry, ConfigStore, LegacyConfigEntry, MetadataCasOutcome, MetadataEntryRecord,
-            MetadataStore, SchemaVersionReceipt, config_redb_path_in_scope_dir, key_in_section,
-            validate_config_role, validate_metadata_role, validate_section_name,
+            ConfigBatchAppliedOp, ConfigBatchOp, ConfigEntry, ConfigStore, LegacyConfigEntry,
+            MetadataCasOutcome, MetadataEntryRecord, MetadataStore, SchemaVersionReceipt,
+            config_redb_path_in_scope_dir, key_in_section, validate_config_role,
+            validate_metadata_role, validate_section_name,
         },
         error::{StorageBackendError, StorageResult},
         meta::{begin_checked_read, begin_checked_write_blocking, init_meta_schema},
@@ -2043,6 +2044,231 @@ fn collect_exact_key_ids_wtx(wtx: &WriteTransaction, key: &str) -> StorageResult
     Ok(ids)
 }
 
+fn collect_case_insensitive_wtx(
+    wtx: &WriteTransaction,
+    key: &str,
+) -> StorageResult<Vec<(u64, ConfigEntry)>> {
+    let primary = wtx
+        .open_table(CONFIG_KV_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open config_kv for case-insensitive lookup"))?;
+    let iter = primary.iter().map_err(|err| {
+        map_redb_storage_err(err, "iterate config_kv for case-insensitive lookup")
+    })?;
+    let mut matched = Vec::new();
+    for item in iter {
+        let (k_guard, v_guard) =
+            item.map_err(|err| map_redb_storage_err(err, "read config_kv case-insensitive row"))?;
+        let entry = decode_config_row(v_guard.value())?;
+        if entry.key.eq_ignore_ascii_case(key) {
+            matched.push((k_guard.value(), entry));
+        }
+    }
+    Ok(matched)
+}
+
+fn apply_set_in_wtx(
+    wtx: &WriteTransaction,
+    key: &str,
+    value: &str,
+    encrypted: bool,
+) -> StorageResult<Vec<ConfigEntry>> {
+    let matched = collect_case_insensitive_wtx(wtx, key)?;
+    let previous: Vec<ConfigEntry> = matched.iter().map(|(_, entry)| entry.clone()).collect();
+    let mut exact_ids: Vec<u64> = Vec::new();
+    let mut exact_encrypted = false;
+    let mut other_cased: Vec<(u64, String, bool)> = Vec::new();
+    for (id, entry) in matched {
+        if entry.key == key {
+            exact_ids.push(id);
+            exact_encrypted |= entry.encrypted;
+        } else {
+            other_cased.push((id, entry.key, entry.encrypted));
+        }
+    }
+    if exact_ids.len() > 1 {
+        return Err(StorageBackendError::BackendInternal {
+            detail: "cannot set multi-valued config key; use unset_all or add".to_string(),
+        });
+    }
+    let exact_id = exact_ids.into_iter().next();
+
+    let has_existing_encrypted = exact_encrypted || other_cased.iter().any(|(_, _, enc)| *enc);
+    if !encrypted && has_existing_encrypted {
+        return Err(StorageBackendError::BackendInternal {
+            detail: "cannot replace an encrypted configuration value with plaintext".to_string(),
+        });
+    }
+    let encoded = encode_config_row(key, value, encrypted)?;
+
+    if let Some(id) = exact_id {
+        let mut primary = wtx
+            .open_table(CONFIG_KV_TABLE)
+            .map_err(|err| map_redb_table_err(err, "open config_kv for set update"))?;
+        let mut index = wtx
+            .open_table(CONFIG_KV_BY_KEY_INDEX)
+            .map_err(|err| map_redb_table_err(err, "open config_kv_by_key for set update"))?;
+        for (old_id, old_key, _) in &other_cased {
+            primary
+                .remove(*old_id)
+                .map_err(|err| map_redb_storage_err(err, "remove other-cased config_kv row"))?;
+            index
+                .remove((old_key.as_str(), *old_id))
+                .map_err(|err| map_redb_storage_err(err, "remove other-cased index entry"))?;
+        }
+        primary
+            .insert(id, encoded.as_slice())
+            .map_err(|err| map_redb_storage_err(err, "update config_kv row"))?;
+        return Ok(previous);
+    }
+
+    let new_id = next_sequence_id(wtx, SEQ_KEY_CONFIG_KV, CONFIG_KV_TABLE)?;
+    let marker = encode_index_marker()?;
+    let mut primary = wtx
+        .open_table(CONFIG_KV_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open config_kv for set insert"))?;
+    let mut index = wtx
+        .open_table(CONFIG_KV_BY_KEY_INDEX)
+        .map_err(|err| map_redb_table_err(err, "open config_kv_by_key for set insert"))?;
+    for (old_id, old_key, _) in &other_cased {
+        primary
+            .remove(*old_id)
+            .map_err(|err| map_redb_storage_err(err, "remove other-cased config_kv row"))?;
+        index
+            .remove((old_key.as_str(), *old_id))
+            .map_err(|err| map_redb_storage_err(err, "remove other-cased index entry"))?;
+    }
+    primary
+        .insert(new_id, encoded.as_slice())
+        .map_err(|err| map_redb_storage_err(err, "insert config_kv row"))?;
+    index
+        .insert((key, new_id), marker.as_slice())
+        .map_err(|err| map_redb_storage_err(err, "insert config_kv index entry"))?;
+    Ok(previous)
+}
+
+fn apply_set_if_absent_in_wtx(
+    wtx: &WriteTransaction,
+    key: &str,
+    value: &str,
+    encrypted: bool,
+) -> StorageResult<ConfigBatchAppliedOp> {
+    let matched = collect_case_insensitive_wtx(wtx, key)?;
+    let previous: Vec<ConfigEntry> = matched.into_iter().map(|(_, entry)| entry).collect();
+    if !previous.is_empty() {
+        return Ok(ConfigBatchAppliedOp {
+            applied: false,
+            previous,
+        });
+    }
+    let new_id = next_sequence_id(wtx, SEQ_KEY_CONFIG_KV, CONFIG_KV_TABLE)?;
+    let encoded = encode_config_row(key, value, encrypted)?;
+    let marker = encode_index_marker()?;
+    let mut primary = wtx
+        .open_table(CONFIG_KV_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open config_kv for set_if_absent"))?;
+    let mut index = wtx
+        .open_table(CONFIG_KV_BY_KEY_INDEX)
+        .map_err(|err| map_redb_table_err(err, "open config_kv_by_key for set_if_absent"))?;
+    primary
+        .insert(new_id, encoded.as_slice())
+        .map_err(|err| map_redb_storage_err(err, "insert config_kv set_if_absent row"))?;
+    index
+        .insert((key, new_id), marker.as_slice())
+        .map_err(|err| map_redb_storage_err(err, "insert config_kv set_if_absent index"))?;
+    Ok(ConfigBatchAppliedOp {
+        applied: true,
+        previous,
+    })
+}
+
+fn apply_unset_all_in_wtx(wtx: &WriteTransaction, key: &str) -> StorageResult<Vec<ConfigEntry>> {
+    let exact_ids = collect_exact_key_ids_wtx(wtx, key)?;
+    if exact_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut primary = wtx
+        .open_table(CONFIG_KV_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open config_kv for unset_all"))?;
+    let mut index = wtx
+        .open_table(CONFIG_KV_BY_KEY_INDEX)
+        .map_err(|err| map_redb_table_err(err, "open config_kv_by_key for unset_all"))?;
+    let mut previous = Vec::with_capacity(exact_ids.len());
+    for id in exact_ids {
+        let raw = primary
+            .remove(id)
+            .map_err(|err| map_redb_storage_err(err, "remove config_kv unset_all row"))?
+            .ok_or_else(|| StorageBackendError::BackendInternal {
+                detail: "config_kv secondary index points to missing primary row".to_string(),
+            })?;
+        previous.push(decode_config_row(raw.value())?);
+        index
+            .remove((key, id))
+            .map_err(|err| map_redb_storage_err(err, "remove config_kv unset_all index"))?;
+    }
+    Ok(previous)
+}
+
+fn apply_restore_if_eq_in_wtx(
+    wtx: &WriteTransaction,
+    expected_key: &str,
+    expected_value: &str,
+    expected_encrypted: bool,
+    restore_entries: &[ConfigEntry],
+) -> StorageResult<ConfigBatchAppliedOp> {
+    let matched = collect_case_insensitive_wtx(wtx, expected_key)?;
+    let previous: Vec<ConfigEntry> = matched.iter().map(|(_, entry)| entry.clone()).collect();
+    let [(existing_id, existing_row)] = matched.as_slice() else {
+        return Ok(ConfigBatchAppliedOp {
+            applied: false,
+            previous,
+        });
+    };
+    if existing_row.key != expected_key
+        || existing_row.value != expected_value
+        || existing_row.encrypted != expected_encrypted
+    {
+        return Ok(ConfigBatchAppliedOp {
+            applied: false,
+            previous,
+        });
+    }
+    {
+        let mut primary = wtx
+            .open_table(CONFIG_KV_TABLE)
+            .map_err(|err| map_redb_table_err(err, "open config_kv for restore_if_eq delete"))?;
+        let mut index = wtx.open_table(CONFIG_KV_BY_KEY_INDEX).map_err(|err| {
+            map_redb_table_err(err, "open config_kv_by_key for restore_if_eq delete")
+        })?;
+        primary
+            .remove(*existing_id)
+            .map_err(|err| map_redb_storage_err(err, "remove config_kv restore_if_eq row"))?;
+        index
+            .remove((expected_key, *existing_id))
+            .map_err(|err| map_redb_storage_err(err, "remove config_kv restore_if_eq index"))?;
+    }
+    for entry in restore_entries {
+        let new_id = next_sequence_id(wtx, SEQ_KEY_CONFIG_KV, CONFIG_KV_TABLE)?;
+        let encoded = encode_config_row(&entry.key, &entry.value, entry.encrypted)?;
+        let marker = encode_index_marker()?;
+        let mut primary = wtx
+            .open_table(CONFIG_KV_TABLE)
+            .map_err(|err| map_redb_table_err(err, "open config_kv for restore_if_eq insert"))?;
+        let mut index = wtx.open_table(CONFIG_KV_BY_KEY_INDEX).map_err(|err| {
+            map_redb_table_err(err, "open config_kv_by_key for restore_if_eq insert")
+        })?;
+        primary
+            .insert(new_id, encoded.as_slice())
+            .map_err(|err| map_redb_storage_err(err, "insert config_kv restore_if_eq row"))?;
+        index
+            .insert((entry.key.as_str(), new_id), marker.as_slice())
+            .map_err(|err| map_redb_storage_err(err, "insert config_kv restore_if_eq index"))?;
+    }
+    Ok(ConfigBatchAppliedOp {
+        applied: true,
+        previous,
+    })
+}
+
 fn wtx_has_table(wtx: &WriteTransaction, table_name: &str) -> StorageResult<bool> {
     Ok(wtx
         .list_tables()
@@ -2318,91 +2544,59 @@ impl ConfigStore for RedbConfigStore {
         let key_owned = key.to_owned();
         let value_owned = value.to_owned();
         self.run_write(move |wtx| {
-            let exact_ids = collect_exact_key_ids_wtx(wtx, &key_owned)?;
-            if exact_ids.len() > 1 {
-                return Err(StorageBackendError::BackendInternal {
-                    detail: "cannot set multi-valued config key; use unset_all or add".to_string(),
-                });
-            }
-            let exact_id = exact_ids.into_iter().next();
+            apply_set_in_wtx(wtx, &key_owned, &value_owned, encrypted).map(|_| ())
+        })
+        .await
+    }
 
-            // Always scan for ASCII-case-insensitive variants so `set` removes
-            // other-cased rows and inherits encryption even when an exact row
-            // already exists.
-            let mut exact_encrypted = false;
-            let mut other_cased: Vec<(u64, String, bool)> = Vec::new();
-            {
-                let primary = wtx
-                    .open_table(CONFIG_KV_TABLE)
-                    .map_err(|err| map_redb_table_err(err, "open config_kv for case scan"))?;
-                let iter = primary
-                    .iter()
-                    .map_err(|err| map_redb_storage_err(err, "iterate config_kv for case scan"))?;
-                for item in iter {
-                    let (k_guard, v_guard) =
-                        item.map_err(|err| map_redb_storage_err(err, "read config_kv case scan"))?;
-                    let row = decode_config_row(v_guard.value())?;
-                    if row.key == key_owned {
-                        exact_encrypted |= row.encrypted;
-                    } else if row.key.eq_ignore_ascii_case(&key_owned) {
-                        other_cased.push((k_guard.value(), row.key, row.encrypted));
+    async fn apply_batch(&self, ops: &[ConfigBatchOp]) -> StorageResult<Vec<ConfigBatchAppliedOp>> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ops_owned = ops.to_vec();
+        self.run_write(move |wtx| {
+            let mut outcomes = Vec::with_capacity(ops_owned.len());
+            for op in &ops_owned {
+                let outcome = match op {
+                    ConfigBatchOp::Set {
+                        key,
+                        value,
+                        encrypted,
+                    } => {
+                        let previous = apply_set_in_wtx(wtx, key, value, *encrypted)?;
+                        ConfigBatchAppliedOp {
+                            applied: true,
+                            previous,
+                        }
                     }
-                }
+                    ConfigBatchOp::SetIfAbsent {
+                        key,
+                        value,
+                        encrypted,
+                    } => apply_set_if_absent_in_wtx(wtx, key, value, *encrypted)?,
+                    ConfigBatchOp::UnsetAll { key } => {
+                        let previous = apply_unset_all_in_wtx(wtx, key)?;
+                        ConfigBatchAppliedOp {
+                            applied: !previous.is_empty(),
+                            previous,
+                        }
+                    }
+                    ConfigBatchOp::RestoreIfEq {
+                        expected_key,
+                        expected_value,
+                        expected_encrypted,
+                        restore_entries,
+                    } => apply_restore_if_eq_in_wtx(
+                        wtx,
+                        expected_key,
+                        expected_value,
+                        *expected_encrypted,
+                        restore_entries,
+                    )?,
+                };
+                outcomes.push(outcome);
             }
-            let has_existing_encrypted =
-                exact_encrypted || other_cased.iter().any(|(_, _, enc)| *enc);
-            if !encrypted && has_existing_encrypted {
-                return Err(StorageBackendError::BackendInternal {
-                    detail: "cannot replace an encrypted configuration value with plaintext"
-                        .to_string(),
-                });
-            }
-            let encoded = encode_config_row(&key_owned, &value_owned, encrypted)?;
-
-            if let Some(id) = exact_id {
-                let mut primary = wtx
-                    .open_table(CONFIG_KV_TABLE)
-                    .map_err(|err| map_redb_table_err(err, "open config_kv for set update"))?;
-                let mut index = wtx.open_table(CONFIG_KV_BY_KEY_INDEX).map_err(|err| {
-                    map_redb_table_err(err, "open config_kv_by_key for set update")
-                })?;
-                for (old_id, old_key, _) in &other_cased {
-                    primary.remove(*old_id).map_err(|err| {
-                        map_redb_storage_err(err, "remove other-cased config_kv row")
-                    })?;
-                    index.remove((old_key.as_str(), *old_id)).map_err(|err| {
-                        map_redb_storage_err(err, "remove other-cased index entry")
-                    })?;
-                }
-                primary
-                    .insert(id, encoded.as_slice())
-                    .map_err(|err| map_redb_storage_err(err, "update config_kv row"))?;
-                return Ok(());
-            }
-
-            let new_id = next_sequence_id(wtx, SEQ_KEY_CONFIG_KV, CONFIG_KV_TABLE)?;
-            let marker = encode_index_marker()?;
-            let mut primary = wtx
-                .open_table(CONFIG_KV_TABLE)
-                .map_err(|err| map_redb_table_err(err, "open config_kv for set insert"))?;
-            let mut index = wtx
-                .open_table(CONFIG_KV_BY_KEY_INDEX)
-                .map_err(|err| map_redb_table_err(err, "open config_kv_by_key for set insert"))?;
-            for (old_id, old_key, _) in &other_cased {
-                primary
-                    .remove(*old_id)
-                    .map_err(|err| map_redb_storage_err(err, "remove other-cased config_kv row"))?;
-                index
-                    .remove((old_key.as_str(), *old_id))
-                    .map_err(|err| map_redb_storage_err(err, "remove other-cased index entry"))?;
-            }
-            primary
-                .insert(new_id, encoded.as_slice())
-                .map_err(|err| map_redb_storage_err(err, "insert config_kv row"))?;
-            index
-                .insert((key_owned.as_str(), new_id), marker.as_slice())
-                .map_err(|err| map_redb_storage_err(err, "insert config_kv index entry"))?;
-            Ok(())
+            Ok(outcomes)
         })
         .await
     }
@@ -2492,29 +2686,8 @@ impl ConfigStore for RedbConfigStore {
 
     async fn unset_all(&self, key: &str) -> StorageResult<usize> {
         let key_owned = key.to_owned();
-        self.run_write(move |wtx| {
-            let exact_ids = collect_exact_key_ids_wtx(wtx, &key_owned)?;
-            if exact_ids.is_empty() {
-                return Ok(0);
-            }
-            let mut primary = wtx
-                .open_table(CONFIG_KV_TABLE)
-                .map_err(|err| map_redb_table_err(err, "open config_kv for unset_all"))?;
-            let mut index = wtx
-                .open_table(CONFIG_KV_BY_KEY_INDEX)
-                .map_err(|err| map_redb_table_err(err, "open config_kv_by_key for unset_all"))?;
-            let removed = exact_ids.len();
-            for id in exact_ids {
-                primary
-                    .remove(id)
-                    .map_err(|err| map_redb_storage_err(err, "remove config_kv unset_all row"))?;
-                index
-                    .remove((key_owned.as_str(), id))
-                    .map_err(|err| map_redb_storage_err(err, "remove config_kv unset_all index"))?;
-            }
-            Ok(removed)
-        })
-        .await
+        self.run_write(move |wtx| apply_unset_all_in_wtx(wtx, &key_owned).map(|prev| prev.len()))
+            .await
     }
 
     async fn cas_plaintext_values(

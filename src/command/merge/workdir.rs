@@ -396,6 +396,9 @@ pub(crate) fn reset_workdir_tracked_only(
         worktree::untracked_workdir_paths(current_index).map_err(PullMergeError::IndexLoad)?;
     for untracked in &untracked_paths {
         for target_path in new_index.tracked_files() {
+            if is_gitlink_index_path(new_index, &target_path).unwrap_or(false) {
+                continue;
+            }
             if untracked != &target_path && untracked.starts_with(&target_path) {
                 return Err(PullMergeError::UntrackedDirectoryOverwrite {
                     dir: target_path.display().to_string(),

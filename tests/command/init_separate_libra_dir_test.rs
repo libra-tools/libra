@@ -359,27 +359,35 @@ fn cfp07_cli_pointer_layout_write_commands_and_push_t5516_118() {
 }
 
 #[test]
-fn test_init_ref_format_files_rejected() {
+fn test_init_ref_format_files_accepted() {
     let temp_root = tempdir().unwrap();
     let repo = temp_root.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     let output = run_libra_command(&["init", "--ref-format=files"], &repo);
-    assert_eq!(output.status.code(), Some(129));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("ref-format"), "{stderr}");
-    assert!(!repo.join(".libra").exists());
+    assert_cli_success(&output, "init --ref-format=files");
+    assert!(repo.join(".libra").exists());
+    let ver = run_libra_command(&["config", "get", "core.repositoryformatversion"], &repo);
+    assert_cli_success(&ver, "config get core.repositoryformatversion");
+    assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "1");
+    let storage = run_libra_command(&["config", "get", "extensions.refstorage"], &repo);
+    assert_cli_success(&storage, "config get extensions.refstorage");
+    assert_eq!(String::from_utf8_lossy(&storage.stdout).trim(), "files");
 }
 
 #[test]
-fn test_init_ref_format_reftable_rejected() {
+fn test_init_ref_format_reftable_accepted() {
     let temp_root = tempdir().unwrap();
     let repo = temp_root.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     let output = run_libra_command(&["init", "--ref-format=reftable"], &repo);
-    assert_eq!(output.status.code(), Some(129));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("ref-format"), "{stderr}");
-    assert!(!repo.join(".libra").exists());
+    assert_cli_success(&output, "init --ref-format=reftable");
+    assert!(repo.join(".libra").exists());
+    let ver = run_libra_command(&["config", "get", "core.repositoryformatversion"], &repo);
+    assert_cli_success(&ver, "config get core.repositoryformatversion");
+    assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "1");
+    let storage = run_libra_command(&["config", "get", "extensions.refstorage"], &repo);
+    assert_cli_success(&storage, "config get extensions.refstorage");
+    assert_eq!(String::from_utf8_lossy(&storage.stdout).trim(), "reftable");
 }
 
 #[test]

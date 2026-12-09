@@ -264,9 +264,9 @@ impl MergeWhitespace {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct MergeInputNormalization {
-    whitespace: Option<MergeWhitespace>,
-    renormalize: bool,
+pub(crate) struct MergeInputNormalization {
+    pub(crate) whitespace: Option<MergeWhitespace>,
+    pub(crate) renormalize: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -9065,6 +9065,21 @@ pub(crate) fn builtin_merge_driver_for_path(
     )
 }
 
+/// Resolve the effective built-in driver for a repository-relative path using an
+/// explicit attributes source (such as `<branch1>`'s tree during in-memory
+/// `merge-tree`), honoring `--attr-source` and repo/global attributes rules.
+pub(crate) fn builtin_merge_driver_for_path_from(
+    path: &Path,
+    default_driver: Option<&str>,
+    attr_source: attributes::AttributeSourceKind<'_>,
+) -> BuiltinMergeDriver {
+    let merge_attr = attributes::all_attribute_states_for_path_from(path, attr_source)
+        .into_iter()
+        .find(|(name, _)| name == "merge")
+        .map(|(_, state)| state);
+    select_builtin_merge_driver(merge_attr, default_driver)
+}
+
 /// Read `merge.default` through the same strict local-to-system cascade used
 /// by the other merge configuration. The caller decides whether it is inside
 /// a repository; merge-file outside a repository must not consult config.
@@ -9164,10 +9179,10 @@ pub(crate) enum NormalizedOutputSection {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MergeContentOptions {
-    favor: Option<MergeFavor>,
-    conflict_style: ConflictStyle,
-    extra_marker_size: usize,
-    normalization: MergeInputNormalization,
+    pub(crate) favor: Option<MergeFavor>,
+    pub(crate) conflict_style: ConflictStyle,
+    pub(crate) extra_marker_size: usize,
+    pub(crate) normalization: MergeInputNormalization,
 }
 
 /// Apply one built-in low-level driver without MG-10 presentation refinement.
@@ -10367,7 +10382,7 @@ pub(crate) struct MergeRenameConfig {
 /// is the default: infer the destination, but leave every relocated path
 /// unmerged so the user explicitly confirms it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirectoryRenameMode {
+pub(crate) enum DirectoryRenameMode {
     False,
     Conflict,
     True,
@@ -10676,22 +10691,22 @@ pub(crate) struct ResolveRenameNotice {
 /// kept separately because it is a split-directory conflict, not a rename.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DirectoryRename {
-    old: PathBuf,
-    new: PathBuf,
-    side: MergeSide,
+    pub(crate) old: PathBuf,
+    pub(crate) new: PathBuf,
+    pub(crate) side: MergeSide,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DirectoryRenameSplit {
-    old: PathBuf,
-    destinations: Vec<PathBuf>,
-    side: MergeSide,
+    pub(crate) old: PathBuf,
+    pub(crate) destinations: Vec<PathBuf>,
+    pub(crate) side: MergeSide,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct DirectoryRenamePlan {
-    renames: Vec<DirectoryRename>,
-    splits: Vec<DirectoryRenameSplit>,
+    pub(crate) renames: Vec<DirectoryRename>,
+    pub(crate) splits: Vec<DirectoryRenameSplit>,
 }
 
 /// Aggregate per-file rename pairs into provisional directory renames.
@@ -10701,7 +10716,7 @@ pub(crate) struct DirectoryRenamePlan {
 /// count wins; a tied highest count is a split. This is Git's
 /// `get_provisional_directory_renames` rule — it is deliberately a plurality,
 /// not a strict-majority test.
-fn infer_provisional_directory_renames(
+pub(crate) fn infer_provisional_directory_renames(
     matches: &[rename_detect::RenameMatch],
     side: MergeSide,
 ) -> DirectoryRenamePlan {
@@ -13452,16 +13467,17 @@ fn clone_index_entry(
 async fn prefetch_missing_materialized_blobs_for_merge(
     rebuilt_index: &Index,
 ) -> Result<(), PullMergeError> {
-    let partial_remote = match crate::internal::config::ConfigKv::get("extensions.partialClone")
-        .await
-        .map_err(|error| {
-            PullMergeError::HistoryConfig(
-                crate::command::history_config::HistoryConfigError::Read {
-                    key: "extensions.partialClone".to_string(),
-                    detail: format!("{error:#}"),
-                },
-            )
-        })? {
+    let partial_remote = match crate::internal::config::ConfigKv::get_var_case_insensitive(
+        "extensions.",
+        "partialclone",
+    )
+    .await
+    .map_err(|error| {
+        PullMergeError::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
+            key: "extensions.partialClone".to_string(),
+            detail: format!("{error:#}"),
+        })
+    })? {
         Some(entry) if !entry.is_valueless() => Some(entry.value),
         _ => None,
     };

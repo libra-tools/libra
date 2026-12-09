@@ -2,7 +2,9 @@
 
 从仓库中 prune 不可达对象的历史设计。
 
-> 状态：未发布。`libra prune` 未注册到当前版本的公开 CLI。运行它会返回标准 unknown-command 错误（`LBR-CLI-001`）。下面的接口描述的是保留的设计材料，不是用户可见命令契约。
+> 状态：未发布（2026-12-09 已正式确认为明确不支持）。`libra prune` 未注册到公开 CLI，且不纳入顶层命令实现范围（见 `docs/development/gap/grit-gap.md`、`issues/481.md` `DEFER-04` 与 `issues/1052.md`）。运行它会返回标准 unknown-command 错误（`LBR-CLI-001`，退出码 `129`）。下面的接口描述的是保留的历史设计材料，不是用户可见命令契约。
+>
+> **替代命令：** 清理不可达对象请使用 [`libra gc`](gc.md)、[`libra repack`](repack.md) 或 [`libra maintenance`](maintenance.md)（`run --task gc`）；专项清理请使用 [`libra remote`](remote.md)（`prune`）、[`libra worktree`](worktree.md)（`prune`）或 [`libra notes`](notes.md)（`prune`）。
 
 ## 概要
 

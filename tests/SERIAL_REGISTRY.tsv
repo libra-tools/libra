@@ -790,6 +790,8 @@ test_grep_working_tree_searches_only_tracked_files	lane:cwd	changes the process 
 test_grep_working_tree_symlink_emits_warning_and_skips_target	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_history_commands_on_complete_repo_regression	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_history_commands_on_shallow_repo_matrix	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_http_lazy_fetch_objects_without_filter_redb	lane:cwd+env	R261209-02: mutates process cwd (ChangeDirGuard) and inherits process env
+test_http_lazy_fetch_objects_without_filter_sqlite	lane:cwd+env	R261209-02: mutates process cwd (ChangeDirGuard) and inherits process env
 test_incremental_repack_consolidates_with_linked_worktree_roots	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group
 test_index_pack_json_output_reports_generated_index	lane:cwd	depends on the process working directory: asserts a path REPORTED BY THE CLI (JSON response value) whose absolute-ness cannot be proven from the test source — a concurrent cwd swap would re-anchor the relative interpretation (TA-01 R33 path-argument proof)
 test_index_unknown_extended_bit_fails_closed	lane:hash_kind	sets the thread-local object hash kind
@@ -851,6 +853,8 @@ test_merge_dry_run_clean_three_way_writes_no_objects	lane:cwd+env+hash_kind	fail
 test_merge_json_remote_branch_outputs_summary	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_merge_remote_branch	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_merge_same_file_non_overlapping_edits_merges_without_conflict	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_multi_promisor_sequential_fetch_and_lazy_fetch_redb	lane:cwd	R261209-02: mutates process cwd (ChangeDirGuard)
+test_multi_promisor_sequential_fetch_and_lazy_fetch_sqlite	lane:cwd	R261209-02: mutates process cwd (ChangeDirGuard)
 test_mv_bad_source_output_matches_command_text	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_mv_dry_run_output_matches_command_text	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_mv_dry_run_writes_no_objects	lane:cwd	retains the classifier-required cwd lane for upstream issue 483 preview and operation-recording checks in isolated repositories
@@ -883,8 +887,12 @@ test_op_restore_force_allows_dirty_worktree_and_emits_confirmation	lane:cwd	chan
 test_op_restore_json_records_new_operation_and_restores_head_and_branch_ref	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_open_no_remote	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_open_remote_origin	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_partial_clone_config_atomicity_and_rollback_redb	lane:cwd	R261209-02: serialized on cwd lane for partial-clone atomicity and rollback verification
+test_partial_clone_config_atomicity_and_rollback_sqlite	lane:cwd	R261209-02: serialized on cwd lane for partial-clone atomicity and rollback verification
 test_parts_of_switch_module_function	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_prefetch_releases_pack_keep_pins	lane:env	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper)
+test_promisor_quiet_cli_override_in_lazy_fetch_and_unshallow_lazy_fetch_redb	lane:cwd	changes the process working directory (ChangeDirGuard) while exercising lazy fetch promisor.quiet overrides
+test_promisor_quiet_cli_override_in_lazy_fetch_and_unshallow_lazy_fetch_sqlite	lane:cwd	changes the process working directory (ChangeDirGuard) while exercising lazy fetch promisor.quiet overrides
 test_pull_allow_unrelated_with_rebase_and_ff_only	lane:cwd	classifier-derived cwd lane for serial test
 test_pull_conflict_error_includes_merge_phase_and_hints	lane:env	mutates or depends on the process environment (set_var/remove_var/EnvVarGuard, or spawns without env_clear so children inherit the racing env — directly or via an expanded helper)
 test_pull_deleted_upstream_branch_diagnostic	lane:cwd	classifier-derived cwd lane for serial test
@@ -1112,6 +1120,8 @@ test_show_stat_matches_git	lane:cwd	changes the process working directory (Chang
 test_show_tree_objects_matrix	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_show_tree_output_uses_git_modes_and_types	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_ssh_changed_host_key_never_prompts	lane:cwd+env	uses an isolated repository and fake SSH/keyscan environment while proving changed keys never prompt
+test_ssh_lazy_fetch_objects_without_filter_redb	lane:cwd+env	R261209-02: mutates process cwd (ChangeDirGuard) and LIBRA_SSH_COMMAND (ScopedEnvVar)
+test_ssh_lazy_fetch_objects_without_filter_sqlite	lane:cwd+env	R261209-02: mutates process cwd (ChangeDirGuard) and LIBRA_SSH_COMMAND (ScopedEnvVar)
 test_stash_branch_refuses_corrupt_existing_branch	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_stash_drop	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_stash_drop_missing_reflog_returns_no_stash_found	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)

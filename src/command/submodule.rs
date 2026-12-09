@@ -550,7 +550,7 @@ pub async fn ensure_head_gitlinks_in_index_and_worktree(
         }
     }
     if index_changed {
-        index.save(&index_path).map_err(|err| {
+        crate::utils::index_tx::publish(&index, &index_path).map_err(|err| {
             CliError::fatal(format!(
                 "failed to save index '{}' with gitlink entries: {err}",
                 index_path.display()
@@ -944,7 +944,7 @@ fn stage_gitmodules_and_gitlink(
     gitlink_entry.mode = GITLINK_MODE;
     index.add(gitlink_entry);
 
-    index.save(index_path).map_err(|err| {
+    crate::utils::index_tx::publish(index, index_path).map_err(|err| {
         CliError::fatal(format!(
             "failed to save index '{}': {err}",
             index_path.display()

@@ -47,6 +47,18 @@ enum RepoType {
     LibraRepo,
 }
 
+const GIT_INFINITE_DEPTH: usize = 0x7fff_ffff;
+const MAX_GIT_CONFIG_POLICY_BYTES: u64 = 1024 * 1024;
+
+struct CustomUploadPackFetchParams<'a> {
+    have: &'a [String],
+    want: &'a [String],
+    shallow: &'a [String],
+    depth: Option<usize>,
+    unshallow: bool,
+    filter: Option<&'a ObjectFilter>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalClient {
     repo_path: PathBuf,
@@ -950,6 +962,33 @@ impl LocalClient {
             .await
     }
 
+    async fn validate_local_upload_pack_filter(
+        &self,
+        active_filter: &ObjectFilter,
+    ) -> Result<(), IoError> {
+        let policy = match self.source_type {
+            RepoType::GitRepo => {
+                load_git_upload_pack_filter_policy(&self.repo_path).map_err(IoError::other)?
+            }
+            RepoType::LibraRepo => {
+                let storage_dir = self.libra_storage_dir();
+                let backend =
+                    crate::storage::runtime::detect_repo_backend(&storage_dir).map_err(|err| {
+                        IoError::other(format!(
+                            "failed to detect backend for local repository '{}': {err}",
+                            storage_dir.display()
+                        ))
+                    })?;
+                load_libra_upload_pack_filter_policy(&storage_dir, backend, false)
+                    .await
+                    .map_err(IoError::other)?
+            }
+        };
+        policy
+            .validate_local_filter(active_filter, None)
+            .map_err(IoError::other)
+    }
+
     pub async fn fetch_objects_with_unshallow(
         &self,
         have: &[String],
@@ -961,16 +1000,21 @@ impl LocalClient {
     ) -> Result<FetchStream, IoError> {
         if let Some(active_filter) = filter.as_ref() {
             crate::utils::trace::emit_pack_objects_filter_trace(&active_filter.config_value());
+            self.validate_local_upload_pack_filter(active_filter)
+                .await?;
         }
         if let Some(upload_pack) = self.upload_pack.as_deref() {
             return self
                 .fetch_via_custom_upload_pack(
                     upload_pack,
-                    have,
-                    want,
-                    shallow,
-                    depth,
-                    filter.as_ref(),
+                    CustomUploadPackFetchParams {
+                        have,
+                        want,
+                        shallow,
+                        depth,
+                        unshallow,
+                        filter: filter.as_ref(),
+                    },
                 )
                 .await;
         }
@@ -1332,13 +1376,18 @@ impl LocalClient {
     async fn fetch_via_custom_upload_pack(
         &self,
         upload_pack: &str,
-        have: &[String],
-        want: &[String],
-        shallow: &[String],
-        depth: Option<usize>,
-        filter: Option<&ObjectFilter>,
+        params: CustomUploadPackFetchParams<'_>,
     ) -> Result<FetchStream, IoError> {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let CustomUploadPackFetchParams {
+            have,
+            want,
+            shallow,
+            depth,
+            unshallow,
+            filter,
+        } = params;
 
         let mut child = spawn_custom_upload_pack(upload_pack, &self.repo_path)
             .await
@@ -1389,12 +1438,17 @@ impl LocalClient {
                     format!("invalid upload-pack advertisement from '{upload_pack}': {err}"),
                 )
             })?;
+        let wire_depth = if unshallow {
+            Some(GIT_INFINITE_DEPTH)
+        } else {
+            depth
+        };
         let filter_spec = filter.map(ObjectFilter::config_value);
         let request = super::generate_upload_pack_content_with_capabilities_and_filter(
             have,
             want,
             shallow,
-            depth,
+            wire_depth,
             &discovery.capabilities,
             filter_spec.as_deref(),
         )?;
@@ -3190,6 +3244,754 @@ async fn peel_tag_object_hash(
     }
 }
 
+/// Server/local partial-clone filter policy loaded from `uploadpack.allowfilter`
+/// and `uploadpackfilter.*` configuration keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UploadPackFilterPolicy {
+    pub(crate) allow_filter: Option<bool>,
+    pub(crate) default_allow: Option<bool>,
+    pub(crate) allow_blob_none: Option<bool>,
+    pub(crate) allow_blob_limit: Option<bool>,
+    pub(crate) allow_tree: Option<bool>,
+    pub(crate) allow_object_type: Option<bool>,
+    pub(crate) allow_sparse_oid: Option<bool>,
+    pub(crate) allow_combine: Option<bool>,
+    pub(crate) tree_max_depth: Option<u64>,
+    pub(crate) has_any_policy_key: bool,
+}
+
+impl UploadPackFilterPolicy {
+    /// Parse policy entries in precedence order (later entries override earlier
+    /// ones; section, canonical subsection names, and variable names are matched
+    /// case-insensitively).
+    pub(crate) fn from_entries<'a>(
+        entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, String> {
+        let mut policy = Self::default();
+        for (key, value) in entries {
+            let normalized_key = key.trim().to_ascii_lowercase();
+            match normalized_key.as_str() {
+                "uploadpack.allowfilter" => {
+                    let parsed = crate::internal::config::parse_git_config_bool(value)
+                        .ok_or_else(|| format!("bad boolean config value '{value}' for '{key}'"))?;
+                    policy.allow_filter = Some(parsed);
+                }
+                "uploadpackfilter.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.default_allow = Some(
+                        crate::internal::config::parse_git_config_bool(value).ok_or_else(|| {
+                            format!("bad boolean config value '{value}' for '{key}'")
+                        })?,
+                    );
+                }
+                "uploadpackfilter.blob:none.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.allow_blob_none = Some(parse_policy_bool(key, value)?);
+                }
+                "uploadpackfilter.blob:limit.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.allow_blob_limit = Some(parse_policy_bool(key, value)?);
+                }
+                "uploadpackfilter.tree.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.allow_tree = Some(parse_policy_bool(key, value)?);
+                }
+                "uploadpackfilter.object:type.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.allow_object_type = Some(parse_policy_bool(key, value)?);
+                }
+                "uploadpackfilter.sparse:oid.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.allow_sparse_oid = Some(parse_policy_bool(key, value)?);
+                }
+                "uploadpackfilter.combine.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.allow_combine = Some(parse_policy_bool(key, value)?);
+                }
+                "uploadpackfilter.tree.maxdepth" => {
+                    policy.has_any_policy_key = true;
+                    if crate::internal::config::is_valueless_config_raw(value) {
+                        return Err(format!("missing numeric value for '{key}'"));
+                    }
+                    let normalized = value.trim().to_ascii_lowercase();
+                    let parsed = crate::internal::config::parse_git_config_int(&normalized)
+                        .ok_or_else(|| format!("bad numeric config value '{value}' for '{key}'"))?;
+                    let depth = u64::try_from(parsed)
+                        .map_err(|_| format!("invalid negative value '{value}' for '{key}'"))?;
+                    policy.tree_max_depth = Some(depth);
+                }
+                _ => {}
+            }
+        }
+        Ok(policy)
+    }
+
+    pub(crate) fn is_server_filtering_enabled(&self) -> bool {
+        self.allow_filter == Some(true)
+    }
+
+    pub(crate) fn should_enforce_local_filter(&self) -> bool {
+        self.allow_filter.is_some() || self.has_any_policy_key
+    }
+
+    fn is_type_allowed(&self, per_type: Option<bool>) -> bool {
+        per_type.or(self.default_allow).unwrap_or(true)
+    }
+
+    /// Validate a filter request against `upload-pack` protocol policy (`uploadpack.allowfilter`
+    /// must be `true`, and `uploadpackfilter.*` rules are enforced).
+    pub(crate) fn validate_server_filter(
+        &self,
+        filter: &ObjectFilter,
+        raw_spec: Option<&str>,
+    ) -> Result<(), String> {
+        if !self.is_server_filtering_enabled() {
+            let spec = raw_spec
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| filter.config_value());
+            return Err(format!(
+                "filtering capability not negotiated: filter '{spec}' not allowed"
+            ));
+        }
+        self.validate_policy_rules(filter, raw_spec)
+    }
+
+    /// Validate a filter request for direct `LocalClient` filesystem transfers.
+    /// When neither `uploadpack.allowfilter` nor any `uploadpackfilter.*` key is configured,
+    /// direct local `--filter` remains permissive for partial-clone compatibility.
+    pub(crate) fn validate_local_filter(
+        &self,
+        filter: &ObjectFilter,
+        raw_spec: Option<&str>,
+    ) -> Result<(), String> {
+        if !self.should_enforce_local_filter() {
+            return Ok(());
+        }
+        if self.allow_filter == Some(false) {
+            let spec = raw_spec
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| filter.config_value());
+            return Err(format!(
+                "filter '{spec}' not allowed: uploadpack.allowfilter is false"
+            ));
+        }
+        self.validate_policy_rules(filter, raw_spec)
+    }
+
+    fn validate_policy_rules(
+        &self,
+        filter: &ObjectFilter,
+        raw_spec: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(raw) = raw_spec.map(str::trim)
+            && raw.starts_with("combine:")
+            && !matches!(filter, ObjectFilter::Combine(_))
+            && !self.is_type_allowed(self.allow_combine)
+        {
+            return Err(format!("filter '{raw}' not allowed"));
+        }
+        self.validate_filter_node(filter)
+    }
+
+    fn validate_filter_node(&self, filter: &ObjectFilter) -> Result<(), String> {
+        let allowed = match filter {
+            ObjectFilter::BlobNone => self.is_type_allowed(self.allow_blob_none),
+            ObjectFilter::BlobLimit(_) => self.is_type_allowed(self.allow_blob_limit),
+            ObjectFilter::TreeDepth(depth) => {
+                if !self.is_type_allowed(self.allow_tree) {
+                    return Err(format!("filter '{}' not allowed", filter.config_value()));
+                }
+                if let Some(max_depth) = self.tree_max_depth
+                    && u64::from(*depth) > max_depth
+                {
+                    return Err(format!(
+                        "filter '{}' not allowed: tree depth {} exceeds maxDepth {}",
+                        filter.config_value(),
+                        depth,
+                        max_depth
+                    ));
+                }
+                return Ok(());
+            }
+            ObjectFilter::ObjectType(_) => self.is_type_allowed(self.allow_object_type),
+            ObjectFilter::SparseOid { .. } => self.is_type_allowed(self.allow_sparse_oid),
+            ObjectFilter::Combine(parts) => {
+                if !self.is_type_allowed(self.allow_combine) {
+                    return Err(format!("filter '{}' not allowed", filter.config_value()));
+                }
+                for part in parts {
+                    self.validate_filter_node(part)?;
+                }
+                return Ok(());
+            }
+        };
+        if !allowed {
+            return Err(format!("filter '{}' not allowed", filter.config_value()));
+        }
+        Ok(())
+    }
+}
+
+fn parse_policy_bool(key: &str, value: &str) -> Result<bool, String> {
+    crate::internal::config::parse_git_config_bool(value)
+        .ok_or_else(|| format!("bad boolean config value '{value}' for '{key}'"))
+}
+
+#[cfg(test)]
+fn parse_git_ini_section(inner: &str) -> String {
+    let inner = inner.trim();
+    let mut quote = false;
+    let mut escaped = false;
+    let mut split_at = None;
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quote {
+            match ch {
+                '\\' => escaped = true,
+                '"' => quote = false,
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '"' {
+            quote = true;
+        } else if ch.is_ascii_whitespace() {
+            split_at = Some(idx);
+            break;
+        }
+    }
+    if let Some(idx) = split_at {
+        let head = inner[..idx].trim().to_ascii_lowercase();
+        let rest = inner[idx..].trim();
+        let sub = if let Some(stripped) = rest.strip_prefix('"') {
+            parse_git_ini_quoted(stripped)
+        } else {
+            rest.to_string()
+        };
+        if sub.is_empty() {
+            head
+        } else {
+            format!("{head}.{sub}")
+        }
+    } else if let Some((head, tail)) = inner.split_once('.') {
+        format!("{}.{}", head.to_ascii_lowercase(), tail)
+    } else {
+        inner.to_ascii_lowercase()
+    }
+}
+
+#[cfg(test)]
+fn parse_git_ini_quoted(after_open_quote: &str) -> String {
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in after_open_quote.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn strip_git_ini_comment_and_parse_value(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in raw.trim().chars() {
+        if escaped {
+            let resolved = match ch {
+                'n' => '\n',
+                't' => '\t',
+                'b' => '\u{8}',
+                other => other,
+            };
+            out.push(resolved);
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                other => out.push(other),
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => in_quotes = true,
+            '#' | ';' => break,
+            other => out.push(other),
+        }
+    }
+    out.trim().to_string()
+}
+
+#[cfg(test)]
+fn split_git_ini_section_end(trimmed: &str) -> Option<(&str, &str)> {
+    let rest = trimmed.strip_prefix('[')?;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = true;
+        } else if ch == ']' {
+            return Some((&rest[..idx], rest[idx + 1..].trim()));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn strip_git_ini_comment_outside_quotes(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && (ch == '#' || ch == ';') {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+#[cfg(test)]
+pub(crate) fn parse_git_config_entries_for_policy(text: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    let mut logical_lines = Vec::new();
+    let mut pending = String::new();
+    for raw in text.lines() {
+        let no_cr = raw.trim_end_matches('\r');
+        let trailing_bs = no_cr.chars().rev().take_while(|&c| c == '\\').count();
+        if trailing_bs % 2 == 1 {
+            pending.push_str(&no_cr[..no_cr.len() - 1]);
+            continue;
+        }
+        if pending.is_empty() {
+            logical_lines.push(no_cr.to_string());
+        } else {
+            pending.push_str(no_cr.trim_start());
+            logical_lines.push(std::mem::take(&mut pending));
+        }
+    }
+    if !pending.is_empty() {
+        logical_lines.push(pending);
+    }
+
+    let mut section = String::new();
+    for raw in logical_lines {
+        let mut remainder = raw.trim();
+        if remainder.is_empty() || remainder.starts_with('#') || remainder.starts_with(';') {
+            continue;
+        }
+        if remainder.starts_with('[') {
+            let Some((inner, after_bracket)) = split_git_ini_section_end(remainder) else {
+                continue;
+            };
+            section = parse_git_ini_section(inner);
+            remainder = after_bracket;
+            if remainder.is_empty() || remainder.starts_with('#') || remainder.starts_with(';') {
+                continue;
+            }
+        }
+        if section.is_empty() {
+            continue;
+        }
+        let clean = strip_git_ini_comment_outside_quotes(remainder).trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let (name, value) = match clean.split_once('=') {
+            Some((name, value)) => (name.trim(), strip_git_ini_comment_and_parse_value(value)),
+            None => (
+                clean,
+                crate::internal::config::VALUELESS_CONFIG_SENTINEL.to_string(),
+            ),
+        };
+        if name.is_empty() {
+            continue;
+        }
+        entries.push((format!("{}.{}", section, name.to_ascii_lowercase()), value));
+    }
+    entries
+}
+
+fn read_git_head_branch_for_include(repo_path: &Path) -> (Option<String>, Option<String>) {
+    let head_path = repo_path.join("HEAD");
+    let file = match fs::File::open(&head_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (None, None),
+        Err(err) => {
+            return (
+                None,
+                Some(format!(
+                    "cannot open git HEAD '{}': {err}",
+                    head_path.display()
+                )),
+            );
+        }
+    };
+    let mut raw = Vec::new();
+    if let Err(err) = file.take(4096).read_to_end(&mut raw) {
+        return (
+            None,
+            Some(format!(
+                "cannot read git HEAD '{}': {err}",
+                head_path.display()
+            )),
+        );
+    }
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return (
+            None,
+            Some(format!(
+                "git HEAD '{}' is not valid UTF-8",
+                head_path.display()
+            )),
+        );
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if let Some(target) = trimmed.strip_prefix("ref:") {
+        let target = target.trim();
+        if let Some(branch) = target.strip_prefix("refs/heads/") {
+            return (Some(branch.to_string()), None);
+        }
+    }
+    (None, None)
+}
+
+pub(crate) fn load_git_upload_pack_filter_policy(
+    repo_path: &Path,
+) -> Result<UploadPackFilterPolicy, String> {
+    let config_path = repo_path.join("config");
+    let (branch, branch_error) = read_git_head_branch_for_include(repo_path);
+    let ctx = crate::internal::config::ConfigIncludeContext {
+        branch,
+        branch_error,
+        git_dir: Some(repo_path.to_path_buf()),
+    };
+    let entries = crate::internal::config::load_git_config_file_with_includes_bounded(
+        &config_path,
+        &ctx,
+        MAX_GIT_CONFIG_POLICY_BYTES,
+        true,
+    )
+    .map_err(|err| format!("{err:#}"))?;
+    let pairs: Vec<(String, String)> = entries
+        .into_iter()
+        .map(|entry| {
+            let kv = entry.to_config_kv_entry();
+            (kv.key, kv.value)
+        })
+        .collect();
+    UploadPackFilterPolicy::from_entries(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+}
+
+pub(crate) async fn load_libra_upload_pack_filter_policy(
+    storage_dir: &Path,
+    backend: crate::storage::StorageBackendKind,
+    include_cli_overrides: bool,
+) -> Result<UploadPackFilterPolicy, String> {
+    let db_entries = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_repo_config_store_read_only(storage_dir)
+                .await
+                .map_err(|err| {
+                    format!(
+                        "failed to open target config store '{}': {err}",
+                        storage_dir.display()
+                    )
+                })?;
+            ConfigKv::list_all_with_store(&*store)
+                .await
+                .map_err(|err| format!("failed to read target config entries: {err}"))?
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = storage_dir.join(DATABASE);
+            let conn = get_db_conn_instance_for_path(&db_path)
+                .await
+                .map_err(|err| {
+                    format!(
+                        "failed to open target database '{}': {err}",
+                        db_path.display()
+                    )
+                })?;
+            ConfigKv::list_all_with_conn(&conn)
+                .await
+                .map_err(|err| format!("failed to read target config entries: {err}"))?
+        }
+    };
+
+    let mut pairs: Vec<(String, String)> = db_entries
+        .into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect();
+    if include_cli_overrides
+        && let Some(overrides) = crate::internal::config::current_cli_config_overrides()
+    {
+        for entry in overrides.entries() {
+            pairs.push((entry.raw_key.clone(), entry.value.clone()));
+        }
+    }
+    UploadPackFilterPolicy::from_entries(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SparseFilterResolveError {
+    MissingOrUnreadable { filter: String },
+    Invalid { filter: String },
+}
+
+enum SparsePathLookupError {
+    Missing,
+    NotABlob,
+}
+
+fn find_blob_in_commit(
+    storage: &ClientStorage,
+    commit_oid: &ObjectHash,
+    path: &str,
+) -> Result<ObjectHash, SparsePathLookupError> {
+    let commit_bytes = storage
+        .get(commit_oid)
+        .map_err(|_| SparsePathLookupError::Missing)?;
+    let commit = Commit::from_bytes(&commit_bytes, *commit_oid)
+        .map_err(|_| SparsePathLookupError::NotABlob)?;
+    let mut current = commit.tree_id;
+    let components: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .collect();
+    if components.is_empty() {
+        return Err(SparsePathLookupError::NotABlob);
+    }
+    for (idx, component) in components.iter().enumerate() {
+        let tree_bytes = storage
+            .get(&current)
+            .map_err(|_| SparsePathLookupError::Missing)?;
+        let tree =
+            Tree::from_bytes(&tree_bytes, current).map_err(|_| SparsePathLookupError::Missing)?;
+        let entry = tree
+            .tree_items
+            .iter()
+            .find(|item| item.name == *component)
+            .ok_or(SparsePathLookupError::Missing)?;
+        let is_last = idx + 1 == components.len();
+        if is_last {
+            if matches!(entry.mode, TreeItemMode::Tree | TreeItemMode::Commit) {
+                return Err(SparsePathLookupError::NotABlob);
+            }
+            return Ok(entry.id);
+        }
+        if !matches!(entry.mode, TreeItemMode::Tree) {
+            return Err(SparsePathLookupError::Missing);
+        }
+        current = entry.id;
+    }
+    Err(SparsePathLookupError::Missing)
+}
+
+fn peel_storage_object_to_commit(
+    storage: &ClientStorage,
+    mut oid: ObjectHash,
+) -> Option<ObjectHash> {
+    for _ in 0..32 {
+        match storage.get_object_type(&oid).ok()? {
+            ObjectType::Commit => return Some(oid),
+            ObjectType::Tag => {
+                let bytes = storage.get(&oid).ok()?;
+                let tag = Tag::from_bytes(&bytes, oid).ok()?;
+                oid = tag.object_hash;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn resolve_sparse_rev_oid(
+    refs: &[(String, String)],
+    hash_kind: HashKind,
+    rev: &str,
+) -> Option<ObjectHash> {
+    if let Some(oid) = refs
+        .iter()
+        .find(|(_, refname)| {
+            refname == rev
+                || refname == &format!("refs/heads/{rev}")
+                || refname == &format!("refs/tags/{rev}")
+        })
+        .and_then(|(hash, _)| {
+            crate::internal::object_format::parse_hex_for_kind(hash_kind, hash).ok()
+        })
+    {
+        return Some(oid);
+    }
+    crate::internal::object_format::parse_hex_for_kind(hash_kind, rev).ok()
+}
+
+pub(crate) fn resolve_sparse_filter_rules(
+    storage: &ClientStorage,
+    hash_kind: HashKind,
+    refs: &[(String, String)],
+    spec: &str,
+    allowed_oids: Option<&HashSet<ObjectHash>>,
+) -> Result<Vec<String>, SparseFilterResolveError> {
+    let blob_oid = if let Some((rev, path)) = spec.split_once(':') {
+        if path.is_empty() {
+            return Err(SparseFilterResolveError::Invalid {
+                filter: spec.to_string(),
+            });
+        }
+        let rev_oid = resolve_sparse_rev_oid(refs, hash_kind, rev).ok_or_else(|| {
+            SparseFilterResolveError::MissingOrUnreadable {
+                filter: spec.to_string(),
+            }
+        })?;
+        if let Some(allowed) = allowed_oids
+            && !allowed.contains(&rev_oid)
+        {
+            return Err(SparseFilterResolveError::MissingOrUnreadable {
+                filter: spec.to_string(),
+            });
+        }
+        let commit_oid = peel_storage_object_to_commit(storage, rev_oid).ok_or_else(|| {
+            SparseFilterResolveError::Invalid {
+                filter: spec.to_string(),
+            }
+        })?;
+        match find_blob_in_commit(storage, &commit_oid, path) {
+            Ok(oid) => oid,
+            Err(SparsePathLookupError::Missing) => {
+                return Err(SparseFilterResolveError::MissingOrUnreadable {
+                    filter: spec.to_string(),
+                });
+            }
+            Err(SparsePathLookupError::NotABlob) => {
+                return Err(SparseFilterResolveError::Invalid {
+                    filter: spec.to_string(),
+                });
+            }
+        }
+    } else {
+        let oid = resolve_sparse_rev_oid(refs, hash_kind, spec).ok_or_else(|| {
+            SparseFilterResolveError::MissingOrUnreadable {
+                filter: spec.to_string(),
+            }
+        })?;
+        if let Some(allowed) = allowed_oids
+            && !allowed.contains(&oid)
+        {
+            return Err(SparseFilterResolveError::MissingOrUnreadable {
+                filter: spec.to_string(),
+            });
+        }
+        let obj_type = storage.get_object_type(&oid).map_err(|_| {
+            SparseFilterResolveError::MissingOrUnreadable {
+                filter: spec.to_string(),
+            }
+        })?;
+        if obj_type != ObjectType::Blob {
+            return Err(SparseFilterResolveError::Invalid {
+                filter: spec.to_string(),
+            });
+        }
+        oid
+    };
+
+    let bytes =
+        storage
+            .get(&blob_oid)
+            .map_err(|_| SparseFilterResolveError::MissingOrUnreadable {
+                filter: spec.to_string(),
+            })?;
+    let text = String::from_utf8_lossy(&bytes);
+    if text.contains('\0') {
+        return Err(SparseFilterResolveError::Invalid {
+            filter: spec.to_string(),
+        });
+    }
+    let rules = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if rules.is_empty() {
+        return Err(SparseFilterResolveError::Invalid {
+            filter: spec.to_string(),
+        });
+    }
+    Ok(rules)
+}
+
+pub(crate) fn populate_sparse_filter_rules_with_storage(
+    filter: &mut ObjectFilter,
+    storage: &ClientStorage,
+    hash_kind: HashKind,
+    refs: &[(String, String)],
+    allowed_oids: Option<&HashSet<ObjectHash>>,
+) -> Result<(), SparseFilterResolveError> {
+    match filter {
+        ObjectFilter::SparseOid { spec, rules } => {
+            *rules = resolve_sparse_filter_rules(storage, hash_kind, refs, spec, allowed_oids)?;
+            Ok(())
+        }
+        ObjectFilter::Combine(parts) => {
+            for part in parts {
+                populate_sparse_filter_rules_with_storage(
+                    part,
+                    storage,
+                    hash_kind,
+                    refs,
+                    allowed_oids,
+                )?;
+            }
+            Ok(())
+        }
+        ObjectFilter::BlobNone
+        | ObjectFilter::BlobLimit(_)
+        | ObjectFilter::TreeDepth(_)
+        | ObjectFilter::ObjectType(_) => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -4265,6 +5067,259 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&log_file).expect("read log"),
             format!("ok val|{}", dir.path().display())
+        );
+    }
+
+    #[test]
+    fn upload_pack_filter_policy_evaluates_git_and_libra_rules() {
+        // Empty policy keeps direct local permissive, while server mode stays disabled.
+        let empty = UploadPackFilterPolicy::default();
+        assert!(!empty.is_server_filtering_enabled());
+        assert!(!empty.should_enforce_local_filter());
+        assert!(
+            empty
+                .validate_local_filter(&ObjectFilter::BlobNone, None)
+                .is_ok()
+        );
+        assert!(
+            empty
+                .validate_server_filter(&ObjectFilter::BlobNone, None)
+                .is_err()
+        );
+
+        // Git INI parsing with subsection, comments, mixed case, maxDepth, and combine fallback.
+        let git_cfg = r#"
+[uploadpack]
+    allowFilter = true
+[uploadpackfilter]
+    allow = false # fallback denies unlisted filters
+[uploadpackfilter "blob:none"]
+    Allow = true
+[uploadpackfilter "tree"]
+    allow = true
+    maxDepth = 1
+[uploadpackfilter "combine"]
+    allow = true
+"#;
+        let entries = parse_git_config_entries_for_policy(git_cfg);
+        let policy = UploadPackFilterPolicy::from_entries(
+            entries.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+        .expect("parse git config policy");
+        assert!(policy.is_server_filtering_enabled());
+        assert!(
+            policy
+                .validate_server_filter(&ObjectFilter::BlobNone, None)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_server_filter(&ObjectFilter::TreeDepth(1), None)
+                .is_ok()
+        );
+        let depth_err = policy
+            .validate_server_filter(&ObjectFilter::TreeDepth(2), None)
+            .expect_err("tree:2 must exceed maxDepth 1");
+        assert!(depth_err.contains("exceeds maxDepth 1"));
+        assert!(
+            policy
+                .validate_server_filter(&ObjectFilter::BlobLimit(64), None)
+                .is_err(),
+            "blob:limit falls back to uploadpackfilter.allow=false"
+        );
+        let combined_ok = ObjectFilter::parse_spec("combine:blob:none+tree:1").expect("parse");
+        assert!(policy.validate_server_filter(&combined_ok, None).is_ok());
+        let combined_bad = ObjectFilter::parse_spec("combine:blob:none+tree:2").expect("parse");
+        let combined_err = policy
+            .validate_server_filter(&combined_bad, None)
+            .expect_err("combine must enforce sub-filter maxDepth");
+        assert!(combined_err.contains("exceeds maxDepth 1"));
+
+        // Invalid boolean / negative maxDepth fail closed.
+        assert!(
+            UploadPackFilterPolicy::from_entries([("uploadpack.allowfilter", "notabool")]).is_err()
+        );
+        assert!(
+            UploadPackFilterPolicy::from_entries([("uploadpackfilter.tree.maxDepth", "-1")])
+                .is_err()
+        );
+
+        // `tree.allow` unset falls back to `uploadpackfilter.allow` while still checking `maxDepth`.
+        let fallback_policy = UploadPackFilterPolicy::from_entries([
+            ("uploadpackfilter.allow", "true"),
+            ("uploadpackfilter.tree.maxDepth", "0"),
+        ])
+        .expect("parse fallback maxDepth");
+        assert!(
+            fallback_policy
+                .validate_local_filter(&ObjectFilter::TreeDepth(0), None)
+                .is_ok()
+        );
+        assert!(
+            fallback_policy
+                .validate_local_filter(&ObjectFilter::TreeDepth(1), None)
+                .is_err()
+        );
+
+        // Single-element raw `combine:blob:none` honors `uploadpackfilter.combine.allow=false`.
+        let no_combine = UploadPackFilterPolicy::from_entries([
+            ("uploadpack.allowfilter", "true"),
+            ("uploadpackfilter.combine.allow", "false"),
+        ])
+        .expect("parse no-combine");
+        let single_combine = ObjectFilter::parse_spec("combine:blob:none").expect("parse");
+        assert!(
+            no_combine
+                .validate_server_filter(&single_combine, Some("combine:blob:none"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn load_git_upload_pack_filter_policy_fails_closed_on_error_and_oversize() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Missing config defaults permissively.
+        assert_eq!(
+            load_git_upload_pack_filter_policy(dir.path()).expect("missing config allowed"),
+            UploadPackFilterPolicy::default()
+        );
+
+        // Unreadable / non-regular config (e.g. a directory named `config`) must fail closed.
+        let cfg_dir = tempfile::tempdir().expect("tempdir dir-config");
+        fs::create_dir(cfg_dir.path().join("config")).expect("create dir named config");
+        assert!(
+            load_git_upload_pack_filter_policy(cfg_dir.path()).is_err(),
+            "directory at git config path must fail closed"
+        );
+
+        // Oversized config (> 1 MiB) must fail closed without reading unboundedly.
+        let big_dir = tempfile::tempdir().expect("tempdir big-config");
+        let big_payload = format!(
+            "[core]\n\tbare = true\n# {}\n",
+            "x".repeat((MAX_GIT_CONFIG_POLICY_BYTES as usize) + 16)
+        );
+        fs::write(big_dir.path().join("config"), big_payload).expect("write oversized config");
+        let oversize_err = load_git_upload_pack_filter_policy(big_dir.path())
+            .expect_err("oversized config must fail closed");
+        assert!(oversize_err.contains("exceeds"), "err={oversize_err}");
+
+        // Included config `[include] path = ...` must be enforced.
+        let inc_dir = tempfile::tempdir().expect("tempdir include");
+        fs::write(
+            inc_dir.path().join("deny.inc"),
+            "[uploadpack]\n\tallowfilter = false\n",
+        )
+        .unwrap();
+        fs::write(
+            inc_dir.path().join("config"),
+            "[include]\n\tpath = deny.inc\n",
+        )
+        .unwrap();
+        let inc_policy =
+            load_git_upload_pack_filter_policy(inc_dir.path()).expect("include policy loads");
+        assert!(
+            inc_policy
+                .validate_local_filter(&ObjectFilter::BlobNone, None)
+                .is_err()
+        );
+
+        // Conditional `[includeIf "gitdir:..."]` and `[includeIf "onbranch:..."]` must apply.
+        let cond_dir = tempfile::tempdir().expect("tempdir includeIf");
+        fs::write(cond_dir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            cond_dir.path().join("cond.inc"),
+            "[uploadpackfilter]\n\tallow = false\n",
+        )
+        .unwrap();
+        fs::write(
+            cond_dir.path().join("config"),
+            "[includeIf \"onbranch:main\"]\n\tpath = cond.inc\n",
+        )
+        .unwrap();
+        let cond_policy =
+            load_git_upload_pack_filter_policy(cond_dir.path()).expect("onbranch policy loads");
+        assert!(
+            cond_policy
+                .validate_local_filter(&ObjectFilter::BlobNone, None)
+                .is_err()
+        );
+
+        // Unknown `[includeIf "..."]` must fail closed.
+        let unk_dir = tempfile::tempdir().expect("tempdir unknown includeIf");
+        fs::write(
+            unk_dir.path().join("config"),
+            "[includeIf \"hasconfig:remote.*.url:https://example.com\"]\n\tpath = extra.inc\n",
+        )
+        .unwrap();
+        assert!(
+            load_git_upload_pack_filter_policy(unk_dir.path()).is_err(),
+            "unknown includeIf condition must fail closed"
+        );
+
+        // Circular include must fail closed.
+        let cyc_dir = tempfile::tempdir().expect("tempdir cycle");
+        fs::write(
+            cyc_dir.path().join("config"),
+            "[include]\n\tpath = config\n",
+        )
+        .unwrap();
+        assert!(
+            load_git_upload_pack_filter_policy(cyc_dir.path()).is_err(),
+            "cyclic include must fail closed"
+        );
+
+        // Aggregate bytes across included files > 1 MiB must fail closed.
+        let agg_dir = tempfile::tempdir().expect("tempdir aggregate size");
+        let half = format!("[core]\n# {}\n", "y".repeat(600 * 1024));
+        fs::write(agg_dir.path().join("a.inc"), &half).unwrap();
+        fs::write(agg_dir.path().join("b.inc"), &half).unwrap();
+        fs::write(
+            agg_dir.path().join("config"),
+            "[include]\n\tpath = a.inc\n[include]\n\tpath = b.inc\n",
+        )
+        .unwrap();
+        let agg_err = load_git_upload_pack_filter_policy(agg_dir.path())
+            .expect_err("aggregate include > 1 MiB must fail closed");
+        assert!(
+            agg_err.contains("exceeds") || agg_err.contains("budget"),
+            "err={agg_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_upload_pack_enforces_local_filter_policy_before_spawning() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            repo.path().join("config"),
+            "[uploadpack]\n\tallowfilter = false\n",
+        )
+        .expect("write git config");
+
+        let sentinel = repo.path().join("spawned.txt");
+        let client = LocalClient {
+            repo_path: repo.path().to_path_buf(),
+            source_type: RepoType::GitRepo,
+            upload_pack: Some(format!("sh -c 'touch {}'", sentinel.display())),
+        };
+        let err = client
+            .fetch_objects_with_unshallow(
+                &[],
+                &["0123456789abcdef0123456789abcdef01234567".to_string()],
+                &[],
+                None,
+                false,
+                Some(ObjectFilter::BlobNone),
+            )
+            .await
+            .err()
+            .expect("custom upload-pack must be blocked when allowfilter = false");
+        assert!(
+            err.to_string().contains("uploadpack.allowfilter is false"),
+            "err={err}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "custom upload-pack must not be spawned if filter policy rejects the request"
         );
     }
 }

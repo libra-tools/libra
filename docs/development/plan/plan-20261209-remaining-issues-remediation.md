@@ -1,0 +1,162 @@
+# Remaining Open Issues & CI Closeout Remediation Plan（2026-12-09）
+
+> **计划日期**：2026-12-09；**基线**：`main@f74c8c8f`（基于 `6887ad8` + competitor audit `f74c8c8f`，`v0.30.806`，承接 `plan-20261205-open-issues-closeout.md` **203/203** 全清后的最后 4 个留置 Open Issues 深度核验结果）。
+> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`）。
+> **明确不支持政策（用户确认，2026-12-09）**：`fetch-pack` 与顶层 `prune` 保持“确定不支持”（维持 `docs/development/gap/grit-gap.md` 与 `issues/481.md` `DEFER-04` 决策，不纳入本计划实现范围）。
+> **执行与关单策略**：全部新任务卡持续在本地开发、双后端（SQLite + pure-Redb）验证、文档与网站同步、Codex `VERDICT: PASS` 审核；待全部任务卡完成（含 `6887ad8` 远端 CI 暴露问题的本地修复）后执行最终提交推送，待 GitHub Actions（`Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality`）100% 全绿并发布 Release（含 `PM-24` 全部 5 条字面声明）后，严格按“正文 + 全部评论均有已完成任务卡”标准调用 `gh issue close` 关闭已完结 Issue，未满足条件者保持开启。
+
+## 任务卡总表（7 张）
+
+| 卡片 | 关联 Issue | 优先级 | 类型 | 依赖 | 状态 | 标题 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `R261209-01` | `#550` | `P1` | `implementation` | - | `done / locally-accepted` | `init`: 贯通 `--ref-format=files\|reftable` 与 `GIT_DEFAULT_REF_FORMAT` 至 `--ref-storage-format`，并收口 `snapshot.rs` `DEFER-IN-03` Windows 重解析点加固 |
+| `R261209-02` | `#686` | `P1` | `implementation` | - | `done / locally-accepted` | 部分克隆服务端 `uploadpack.allowfilter` / `uploadpackfilter.*` 策略、`promisor.quiet` 与 `fetch --unshallow --filter` |
+| `R261209-03` | `#1052`, `#686` | `P1` | `implementation` | - | `done / locally-accepted` | 新增顶层命令 `libra name-rev`（含非单调时间戳与 `commit-graph`，覆盖 `#1052` 10 TC + `#686` 评论 #72–#73） |
+| `R261209-04` | `#1052` | `P1` | `implementation` | - | `done / locally-accepted` | 新增顶层命令 `libra mktag`（`TC-2931` + 评论 #1 `TC-3025`）与 `libra checkout-index`（`TC-2586`） |
+| `R261209-05` | `#1052` | `P2` | `implementation` | - | `done / locally-accepted` | 新增顶层命令 `libra merge-tree`（`DEFER-01`）、`libra range-diff` 与 `libra show-branch`，并登记 `fetch-pack`/`prune` 明确不支持政策 |
+| `R261209-06` | `#983` | `P1` | `benchmark_or_analysis` | - | `done / locally-accepted` | Memory 评测框架独立隔离 `uv`+`pytest`+`Harbor` 真实运行时 Milestone-1 验证与外部凭据/预算边界核验 |
+| `R261209-07` | CI (`6887ad8`) | `P0` | `ci_fix` | - | `done / locally-accepted` | 定位并本地修复 `6887ad8` GitHub Actions 与双后端全量暴露的全部失败项，等待单次最终推送验证全绿 |
+
+---
+
+## 任务卡明细
+
+### [R261209-01] Issue #550: `init --ref-format=files|reftable` 贯通与 `DEFER-IN-03` Windows 重解析点加固
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **未覆盖问题范围**：
+  - `#550` 正文 & 评论 #1（`TC-1708`, `TC-1709`）：`--ref-format=files overrides GIT_DEFAULT_REF_FORMAT` 与 `--ref-format= overrides GIT_DEFAULT_REF_FORMAT` 目前在 `src/command/init.rs:2457` 对 `files`/`reftable` 仍报错，而 `--ref-storage-format=files|reftable` 已在 `CFP-13`（`#750`）落地。
+  - `issues/550.md` `DEFER-IN-03`：`crates/libra-core/src/internal/operation/snapshot.rs` 尚需显式 Windows 重解析点（junction/mount point/symlink）防跟随处理，避免跨平台 TOCTOU 越界读取。
+- **目标文件**：
+  - `src/command/init.rs`
+  - `crates/libra-core/src/internal/operation/snapshot.rs`
+  - `tests/command/init_test.rs`
+  - `COMPATIBILITY.md`, `docs/commands/{,zh-CN/}init.md`, `docs/development/commands/init.md`, `docs/development/commands/_compatibility.md`, `docs/development/plan/issues/550.md`
+- **实施与验收标准（SQLite + pure-Redb）**：
+  - [x] AC1: `libra init --ref-format=files`、`--ref-format=reftable`、`GIT_DEFAULT_REF_FORMAT=files|reftable` 与空值覆盖 `--ref-format=` 均正确映射至对应的 ref storage format（`extensions.refstorage` + `core.repositoryformatversion=1`），同时保持 `--ref-format=strict|filesystem` 向后兼容，非法值继续退出 129；`TC-1708`/`TC-1709` 双后端通过。
+  - [x] AC2: `crates/libra-core/src/internal/operation/snapshot.rs` 在 `#[cfg(windows)]` 路径对重解析点使用 `FILE_FLAG_OPEN_REPARSE_POINT` / `beneath` 防跟随读取并附带单元/回归测试，关闭 `DEFER-IN-03`。
+  - [x] AC3: SQLite 与 pure-Redb 双后端全绿，文档与 `issues/550.md` 同步更新。
+- **验证回执**：
+  - Step 1 完成双后端（`--features storage-sqlite` 与 `--features storage-redb`）实现与全套单测/集成回归；Step 2 复核 `libra::command_test command::init_test::r261209_01_init_ref_format_files_reftable_precedence_conflicts_and_reinit` 与 `libra-core internal::operation::snapshot::tests::defer_in03_*`（4 项：`defer_in03_dangling_reparse_and_index_reparse_fail_safely`、`defer_in03_directory_link_or_junction_never_descends_into_outside_target`、`defer_in03_raced_or_symlink_rejection_and_stat_short_circuit_guard`、`defer_in03_tracked_leading_reparse_or_symlink_is_rejected_without_escape`）在 SQLite 后端全部通过，且 `init.md`/`zh-CN/init.md`/`COMPATIBILITY.md`/`_compatibility.md`/`issues/550.md` 已同步。
+
+---
+
+### [R261209-02] Issue #686: 部分克隆服务端 `uploadpack.allowfilter` / `uploadpackfilter.*`、`promisor.quiet` 与 `fetch --unshallow --filter`
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **未覆盖问题范围**：
+  - `#686` 评论 #17–#20（`TC-0582..0585` / `t5616#26..29`）：服务端 `upload-pack` 读取仓库配置 `uploadpack.allowfilter`、`uploadpackfilter.allow`、`uploadpackfilter.<filter>.allow`（如 `blob:none`、`blob:limit`、`tree`、`combine`、`sparse:oid`、`object:type`）与 `uploadpackfilter.tree.maxDepth`，对禁用过滤器拒绝/报错（含 `combine` 组合检查与 fallback 规则），并在 `LocalClient` 本地克隆/拉取路径同步强制执行。
+  - `#686` 评论 #48–#49（`TC-0717`, `TC-0718` / `t0410#36..37`）：支持 `promisor.quiet=true|false` 配置项（通过级联配置读取，兼容 `-c promisor.quiet=...`），`true` 时抑制懒拉取 `Receiving objects` 进度，`false`/未设在终端显示进度。
+  - `#686` 评论 #40（`TC-0691` / `t0410#2`）：支持 `fetch --unshallow --filter=<spec>` 将浅克隆安全转换为部分克隆（配置 promisor remote + `core.repositoryformatversion=1` + `extensions.partialclone` + 清理浅边界）。
+- **目标文件**：
+  - `src/command/upload_pack.rs`
+  - `src/internal/protocol/local_client.rs`
+  - `src/command/fetch.rs`
+  - `src/command/clone.rs`
+  - `tests/command/clone_test.rs`, `tests/command/fetch_test.rs`, `tests/command/upload_pack_test.rs`
+  - `COMPATIBILITY.md`, `docs/commands/{,zh-CN/}{clone,fetch,upload-pack}.md`, `docs/development/commands/{clone,fetch,upload-pack}.md`
+- **实施与验收标准（SQLite + pure-Redb）**：
+  - [x] AC1: `upload-pack` 与本地 `clone`/`fetch --filter=...` 严格遵循 `uploadpack.allowfilter`、`uploadpackfilter.allow`、`uploadpackfilter.<type>.allow`（覆盖 `blob:none`/`blob:limit`/`tree`/`combine`/`object:type`/`sparse:oid`）与 `uploadpackfilter.tree.maxDepth`，禁用或超限时返回 Git 对齐诊断并退出非零。
+  - [x] AC2: `promisor.quiet=true` 抑制懒拉取 `Receiving objects` stderr 输出，`promisor.quiet=false` 在 PTY/显式进度下正常输出（`TC-0717`/`TC-0718`）。
+  - [x] AC3: `fetch --unshallow --filter=blob:none` 成功将浅克隆转换为部分克隆并写入 promisor 配置，SQLite 与 pure-Redb 双后端全绿。
+- **验证回执**：
+  - Step 1 完成双后端（`upload_pack_filter_policy_{sqlite,redb}`、`test_local_clone_filter_policy_{sqlite,redb,git_source}`、`test_promisor_quiet_pty_{sqlite,redb}`、`test_promisor_quiet_cli_override_pty_e2e`、`test_fetch_unshallow_filter_and_extensions_{sqlite,redb}`、`test_promisor_quiet_cli_override_in_lazy_fetch_and_unshallow_lazy_fetch_{sqlite,redb}`、`test_fetch_unshallow_filter_followed_by_cli_cat_file_e2e`）验收；Step 2 在 SQLite 复核全部 8 项 SQLite/通用用例通过并完成文档与 `COMPATIBILITY.md` 同步。
+
+---
+
+### [R261209-03] Issues #1052 & #686: 新增顶层命令 `libra name-rev`
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **未覆盖问题范围**：
+  - `#1052` 正文 10 TC（`TC-3441`, `TC-3523..3524`, `TC-3528..3534` / `t6120-describe.sh`）与 `#686` 评论 #72–#73（`TC-1038` 非单调时间戳、`TC-1039` `core.commitGraph=true`）。
+- **目标文件**：
+  - `src/command/name_rev.rs`（新建）
+  - `src/command/mod.rs`, `src/cli.rs`（协调者 Join-Pass 接入）
+  - `tests/command/name_rev_test.rs`（新建）, `tests/compat/matrix_alignment.rs`（将探针命令由 `name-rev` 切换为已确认不支持的 `fetch-pack`）
+  - `COMPATIBILITY.md`, `docs/commands/{,zh-CN/}name-rev.md`, `docs/development/commands/name-rev.md`, `plan-20260923-coverage.tsv`
+- **实施与验收标准（SQLite + pure-Redb）**：
+  - [x] AC1: 支持 `--name-only`、`--tags`、`--refs=<pattern>`、`--exclude=<pattern>`（可重复、wildmatch）、`--all`、`--stdin` / `--annotate-stdin`、`--undefined` / `--no-undefined`、`--always`、`--peel-tag` 及 `<commit-ish>...`；正确计算最短/最优距离与 `~N`/`^M` 路径，默认优先 `tags/` 与 `heads/`/`remotes/` 规范前缀。
+  - [x] AC2: 正确处理非单调提交时间戳（基于拓扑/世代号与广度优先代价，不被倒退时间戳剪枝漏标，`TC-1038`）及 `core.commitGraph=true` 配合 `libra commit-graph write` 的生成号加速与兼容读取（`TC-1039`）。
+  - [x] AC3: SQLite + pure-Redb 双后端全绿，`--json`/`--machine` 与错误码契约对齐，补全台账与中英/开发文档同步。
+- **验证回执**：
+  - Step 1 完成 SQLite + pure-Redb 双后端实现与验证；Step 2 复核 `tests/command/name_rev_test.rs` 全套 13 项测试在 SQLite 全部通过，中英用户/开发文档、`COMPATIBILITY.md`、`docs/development/commands/README.md` 与 `plan-20260923-coverage.tsv` 已同步并通过 `compat_*` 守卫。
+
+---
+
+### [R261209-04] Issue #1052: 新增顶层命令 `libra mktag` 与 `libra checkout-index`
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P1` | **Kind**: `implementation` | **Depends on**: 无
+- **未覆盖问题范围**：
+  - `#1052` 正文 `mktag`（`TC-2931`）+ 评论 #1 `TC-3025`（`t6050-replace.sh#20`）。
+  - `#1052` 正文 `checkout-index`（`TC-2586`）。
+- **目标文件**：
+  - `src/command/mktag.rs`（新建）
+  - `src/command/checkout_index.rs`（新建）
+  - `src/command/mod.rs`, `src/cli.rs`（协调者 Join-Pass 接入）
+  - `tests/command/mktag_test.rs`, `tests/command/checkout_index_test.rs`（新建）
+  - `COMPATIBILITY.md`, `docs/commands/{,zh-CN/}{mktag,checkout-index}.md`, `docs/development/commands/{mktag,checkout-index}.md`, `plan-20260923-coverage.tsv`
+- **实施与验收标准（SQLite + pure-Redb）**：
+  - [x] AC1: `libra mktag [--strict | --no-strict]` 从 stdin 读取原始 tag 对象文本（有界 16 MiB），严格模式校验 `object <oid>`（对象存在且类型匹配 `type`）、`type <type>`、`tag <name>`、`tagger <ident>`（含 `fsck` 格式检查），`--no-strict` 允许非严格对象创建（支撑 `t6050-replace.sh#20`），写入对象库并在 stdout 输出新 tag OID。
+  - [x] AC2: `libra checkout-index` 支持 `-a`/`--all`、`-f`/`--force`、`-n`/`--no-create`、`-u`/`--index`、`-q`/`--quiet`、`--prefix=<dir>`、`--stage=1|2|3|all`、`--temp`、`--stdin`、`-z`、`--ignore-skip-worktree-bits` 与 `<file>...`，复用 `beneath` 安全防越界写入（拒绝符号链接父目录穿透与路径穿越）并支持冲突阶段输出。
+  - [x] AC3: SQLite + pure-Redb 双后端全绿，文档与补全台账同步。
+- **验证回执**：
+  - Step 1 完成 SQLite + pure-Redb 双后端实现与验收；Step 2 复核 `tests/command/mktag_test.rs`（6/6）与 `tests/command/checkout_index_test.rs`（6/6）在 SQLite 全部通过，中英/开发文档、`COMPATIBILITY.md` 与 `plan-20260923-coverage.tsv` 已同步。
+
+---
+
+### [R261209-05] Issue #1052: 新增顶层命令 `libra merge-tree`、`libra range-diff` 与 `libra show-branch`（并登记 `fetch-pack`/`prune` 明确不支持政策）
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P2` | **Kind**: `implementation` | **Depends on**: 无
+- **未覆盖问题范围**：
+  - `#1052` TSV 额外未实现候选：`merge-tree`（同时关闭 `plan-20260903.md` `DEFER-01` & `DEFER-I1052-12`）、`range-diff`（`DEFER-I1052-13`）、`show-branch`（`DEFER-I1052-11`）。
+  - 依据用户 2026-12-09 明确指示，在 `issues/1052.md` 与 `COMPATIBILITY.md` 正式确认 `fetch-pack` 与顶层 `prune` 维持“明确不支持”（非实现目标）。
+- **目标文件**：
+  - `src/command/merge_tree.rs`（新建）
+  - `src/command/range_diff.rs`（新建）
+  - `src/command/show_branch.rs`（新建）
+  - `src/command/mod.rs`, `src/cli.rs`（协调者 Join-Pass 接入）
+  - `tests/command/merge_tree_test.rs`, `tests/command/range_diff_test.rs`, `tests/command/show_branch_test.rs`（新建）
+  - `COMPATIBILITY.md`, `docs/commands/{,zh-CN/}{merge-tree,range-diff,show-branch,prune}.md`, `docs/development/commands/{merge-tree,range-diff,show-branch}.md`, `docs/development/plan/issues/1052.md`, `plan-20260923-coverage.tsv`
+- **实施与验收标准（SQLite + pure-Redb）**：
+  - [x] AC1: `libra merge-tree` 支持 `--write-tree`（默认新模式，纯内存三方合并写树不碰工作树与索引，返回顶层 tree OID；冲突时退出 1 并输出冲突文件与消息，支持 `--name-only`、`--messages`/`--no-messages`、`--allow-unrelated-histories`、`--merge-base=<commit>`、`-z`、`--stdin`）及 `--trivial-merge` 传统 3-arg `<base> <b1> <b2>` 模式。
+  - [x] AC2: `libra range-diff` 支持 `<range1> <range2>`、`<rev1>...<rev2>`、`<base> <rev1> <rev2>` 三种调用形式，支持 `--creation-factor=<percent>`、`--no-dual-color`/`--color`/`--no-color`、`--left-only`、`--right-only`、`--notes`/`--no-notes`，基于规范化 patch 对比与二分匹配/贪心代价输出 Git 格式对比表与 diff-of-diffs。
+  - [x] AC3: `libra show-branch` 支持默认分支矩阵、`--all`、`--remotes`、`--list`、`--topo-order`、`--date-order`、`--sparse`、`--more=<n>`、`--no-name`、`--sha1-name`、`--current`、`--merge-base`、`--independent`、`--reflog[=<n>[,<base>]]` 与 `<rev>...`，正确输出 `!`/`*`/`+`/`-` 拓扑矩阵。
+  - [x] AC4: 更新 `issues/1052.md` 关闭 `DEFER-I1052-02/07/08/11/12/13`，明文登记 `fetch-pack` 与顶层 `prune` 为用户确认不支持；SQLite + pure-Redb 双后端全绿，文档与补全台账同步。
+- **验证回执**：
+  - Step 1 完成 SQLite + pure-Redb 双后端实现与验证；Step 2 复核 `tests/command/merge_tree_test.rs`（4/4）、`tests/command/range_diff_test.rs`（4/4）与 `tests/command/show_branch_test.rs`（4/4）在 SQLite 全部通过，`issues/1052.md`、`COMPATIBILITY.md`、`docs/commands/{,zh-CN/}{merge-tree,range-diff,show-branch,prune}.md` 与 `plan-20260923-coverage.tsv`（2,773 行）已同步并通过 `compat_*` 守卫。
+
+---
+
+### [R261209-06] Issue #983: Memory 评测框架独立隔离 `uv`+`pytest`+`Harbor` 运行时 Milestone-1 核验
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P1` | **Kind**: `benchmark_or_analysis` | **Depends on**: 无
+- **未覆盖问题范围**：
+  - 核查本机是否可通过隔离 `uv venv` 安装 `pytest` 与固定版本 `Harbor@f6cf2e2e86a102a9d2980ce8888f4bda251aa998` 并实际执行 `benchmark/memory/adapter/tests/` 及 `model_requests=0` Milestone-1 验证。
+  - 若外部私有 SWE-rebench 任务包或付费 LLM API 预算在本机仍未提供，按 `plan-20261103.md` 原则严格 fail-closed 登记 `not-run` 与真实阻断原因，**绝不伪造数据，且保持 `#983` OPEN**。
+- **验收标准**：
+  - [x] AC1: 在独立临时 `uv venv` 中运行 `pytest benchmark/memory/adapter/tests/` 与 Milestone-1 `model_requests=0` 验证，将真实 UTC 回执、包 SHA-256 与可复现结果内联更新至 `docs/development/plan/plan-20261103.md` 与 `plan-status.md`，运行后清理全部临时环境与容器。
+  - [x] AC2: 如真实 4-arm LLM pilot 仍受外部私有任务包与模型预算阻塞，明确标记 `#983` 保持 OPEN，并在最终报告中单列外部凭据/预算解除前置。
+- **验证回执**：
+  - 已于 2026-12-08 16:20–16:22 UTC 在隔离 `/tmp/libra-bm-verify-venv` 实测完成并内联写入 `docs/development/plan/plan-20261103.md:697-730`：`pytest==9.2.0` + `harbor==0.25.0`（`@f6cf2e2e86a102a9d2980ce8888f4bda251aa998`）执行 `benchmark/memory/adapter/tests/` 退出 `0`（6 passed，1 `[redb]` 因默认 `storage-sqlite` 二进制跳过），`recovery_probe.py run-controls`（`verdict="go"`, `capabilities_passed="7/7"`, `model_requests=0`）与 `reconcile`（`verdict="go"`, `discrepancies=[]`）均退出 `0`；`evaluate_four_arm_pilot(BudgetPolicy())` 在外部私有任务包与 LLM API 预算缺失时严格 fail-closed 返回 `not-run`（`fabricated_quality_numbers=false`），Issue `#983` 保持 OPEN，临时环境已全部清理。
+
+---
+
+### [R261209-07] CI (`6887ad8`): 远端 GitHub Actions 与双后端全量失败项本地收集与修复
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P0` | **Kind**: `ci_fix` | **Depends on**: 无
+- **目标范围**：
+  - 跟踪并抓取 `main@6887ad8` 上 `Check, Build and Test`（`48102432959`，`Compat Offline Core 1/3` 6 小时超时及早期失败）与 `CodeQL Advanced`（`48102432940`）全部失败项，及本地双后端全量门禁暴露的问题（`storage::`、`compat_serial_registry`、4 组合 `clippy -D warnings`）与 Codex R1–R3 审查发现。
+  - 在本地彻底定位根因、补齐双后端回归测试并 100% 本地通过，随后与其他卡一同经 Codex R7 终审后单次推送验证全绿。
+- **验收标准**：
+  - [x] AC1: `6887ad8` 及双后端全量守卫暴露的每一项失败均已定位并在本地修复且附带回归测试：
+    1. **60s SQLite 自死锁与 CI 6h 超时**：`src/command/branch.rs` 将 `should_write_branch_reflog` 移至 SQLite 写事务与 Redb 写配置打开前，消除每次 `libra branch` 自死锁（`local_mirror_fetch` 1251s → 52s，`column_git_parity_16_branches` 938s → 6.4–7.4s）。
+    2. **索引原子发布守卫**：`src/command/submodule.rs`、`src/utils/index_tx.rs`、`src/command/cherry_pick.rs`、`src/command/checkout_index.rs` 全量经由 `index_tx` 发布/加锁辅助函数，`production_index_publish_census` 与 `-u` 并发安全测试通过。
+    3. **子模块 gitlink 合并与 RP-01 / reflog / i18n / GUI**：`src/command/merge/workdir.rs` 跳过 `160000` gitlink 未跟踪目录误报；`src/command/rev_parse.rs` 兼容 RP-01 单修订错误映射；`crates/libra-core/src/internal/reflog.rs` 修复 `find_recent` 排序与 Clippy 借用；`crates/libra-core/src/utils/i18n.rs` 修复 `RawCommit` header 空行 lookahead；`crates/libra-gui/src/data/session_detail.rs` 显式关闭只读 SQLite 连接。
+    4. **跨 UTC 零点时区与测试漂移**：`crates/libra-core/src/internal/log/formatter.rs` + `src/command/revert.rs` 尊重作者时区；`tests/command/{log_test,rev_list_test,index_pack_keep_test,fetch_test}.rs` 对齐 `\x1b[m`、相对时间裕量、`--no-checkout` 与 `--stdin`。
+    5. **Pi 后台 spool 回放**：`crates/libra-ai/src/capture/{live_pipeline,drain}.rs` 保障 ≥30s 回放预算与超时可重试分类（`agent_lifecycle_event_test` 26/26，`libra-ai` 73/73 通过）。
+    6. **双后端 `storage::`（213/213）与守卫**：`crates/libra-core/src/internal/maintenance_lock.rs` + `crates/libra-core/src/utils/shared_perm.rs`（加锁后改权、`ManifestNotFinalized` 豁免、`sqlite_master` `config_kv` 表类型检查与 `shared_until` 截止时间传递）、`src/storage/migrate.rs`（Linux `/proc/self/smaps` 排除只读 `.text`/`.rodata` 可执行文件映射对齐 64 MiB 堆预算）、`crates/libra-core/src/storage/config_store.rs`（单调测试收据版本）及 `tests/SERIAL_REGISTRY.tsv`（补齐 8 条 `fetch_test` 串行用例）。
+    7. **Codex R1–R8 修复与 Clippy**：`ConfigStore::apply_batch` CAS/`RestoreIfEq` 与回滚失败传播、`src/command/fetch.rs`（批量过滤器前置拒绝、`LazyObjectProbe` 存储检查错误传播、`unnecessary_unwrap`、`ensure_tag_plan_targets_commit` 剥离返回、与 pull 专属 `defer_checked_out_branch` 当前工作树分支安全延迟整合）、`src/command/pull.rs`（匿名路径/URL/本地 `.` 无目标上游保持 `FETCH_HEAD`-only、`pre-rebase` 传递 fetched OID、显式 `<src>:<dst>` 解析与解析后源标签展示、checked-out `<dst>` 安全整合）、`src/command/name_rev.rs`（`commit-graph` 上限与损坏对象错误传播）、`src/command/checkout_index.rs`（非空目录拒绝与 `-f` 符号链接替换）、`src/command/merge_tree.rs`（`-X [no-]renormalize`/`merge.renormalize`、`merge.directoryRenames`、`StorageRenameSource` 错误传播、`--stdin` 1,024 记录与 `--json` 按实际分配 `.capacity()` 计入的 32 MiB 批处理堆留存上限与非 JSON 流式输出）、`src/command/range_diff.rs`（8 MiB/64 MiB 补丁、32 MiB 变更 blob、64 父提交与 16 MiB/32 MiB 父提交有界元数据读取、纯内存虚拟 `--remerge-diff` 零写盘）、`src/command/submodule.rs`（`needless_borrow`）。
+    8. **匿名/显式 `pull` 回归与文档全量同步**：`tests/command/pull_test.rs`（恢复 `test_pull_repository_path_merges`，更新 `pl01_anonymous_rebase_hook_arg` 为 fetched commit OID + 空 `refs/remotes/*` 断言，并新增 `pull_explicit_branch_src_dst_refspec_{merges,rebases}`、`pull_explicit_checked_out_branch_dst_*` 与 `pull_explicit_full_tag_refspec_*`）、`docs/commands/{,zh-CN/}pull.md`/`docs/development/commands/pull.md`/`COMPATIBILITY.md` 及 `libra-backend` `pull.en.md` 同步（含移除过时的 `remote=.` 拒绝声明与补充 checked-out `<src>:<dst>` 说明），并清理根目录遗留零字节文件 `GitIndexLockGuard`。
+  - [ ] AC2: 全部 7 张卡合入最终推送后，远端 `Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality` 100% 全绿。
+- **验证回执**：
+  - 已完成 Codex R7 全部 4 项发现（2 P1 + 2 P2）的本地修复与文档同步；待 Step 2 全量回归/Clippy/Rustdoc/`libra-backend` 同步与 Codex R8 终审通过后执行单次最终推送。

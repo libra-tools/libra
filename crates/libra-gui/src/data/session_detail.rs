@@ -197,7 +197,19 @@ pub async fn read_session_detail(
         StorageBackendKind::Sqlite => {
             #[cfg(feature = "storage-sqlite")]
             {
-                load_raw_sqlite(&scope.storage, session_id).await
+                match crate::internal::ai::capture::store::open_readonly(
+                    &scope.storage,
+                    super::repo::READ_BUSY_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(conn) => {
+                        let result = load_raw_sqlite_with_conn(&conn, session_id).await;
+                        conn.close().await.ok();
+                        result
+                    }
+                    Err(err) => Err(format!("capture catalog could not be opened: {err}")),
+                }
             }
             #[cfg(not(feature = "storage-sqlite"))]
             {
@@ -261,15 +273,10 @@ fn empty_error_detail(session_id: &str, error: impl Into<String>) -> SessionDeta
 }
 
 #[cfg(feature = "storage-sqlite")]
-async fn load_raw_sqlite(
-    storage: &Path,
+async fn load_raw_sqlite_with_conn(
+    conn: &sea_orm::DatabaseConnection,
     session_id: &str,
 ) -> Result<(RawSessionMeta, Vec<RawCheckpointRow>), String> {
-    let conn =
-        crate::internal::ai::capture::store::open_readonly(storage, super::repo::READ_BUSY_TIMEOUT)
-            .await
-            .map_err(|err| format!("capture catalog could not be opened: {err}"))?;
-
     let row = conn
         .query_one_raw(sea_orm::Statement::from_sql_and_values(
             conn.get_database_backend(),
@@ -341,7 +348,6 @@ async fn load_raw_sqlite(
     }
     // Keep chronological order (oldest -> newest) for timelines.
     checkpoints.reverse();
-    conn.close().await.ok();
     Ok((raw_session, checkpoints))
 }
 

@@ -105,6 +105,12 @@ const VISIBLE_COMMANDS: &[&str] = &[
     "automation",
     "sandbox",
     "agent",
+    "checkout-index",
+    "merge-tree",
+    "mktag",
+    "name-rev",
+    "range-diff",
+    "show-branch",
 ];
 
 /// Phrases that should NEVER appear in any `<cmd> --help` body. Each

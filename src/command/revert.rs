@@ -2353,8 +2353,9 @@ async fn build_revert_message(
         let full_hash = reverted_commit_id.to_string();
         let abbrev_len = resolve_reference_abbrev_len(full_hash.len()).await?;
         let short_hash: String = full_hash.chars().take(abbrev_len).collect();
-        let date = crate::internal::log::formatter::format_timestamp_with(
+        let date = crate::internal::log::formatter::format_timestamp_with_timezone(
             reverted_commit.author.timestamp as i64,
+            &reverted_commit.author.timezone,
             "short",
         );
         return Ok(format!(

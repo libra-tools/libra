@@ -10,7 +10,8 @@ use std::{
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DbErr,
-    EntityTrait, QueryFilter, QueryOrder, Set, Statement, TransactionError, TransactionTrait,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionError,
+    TransactionTrait,
 };
 use serde::Serialize;
 use tokio::time::sleep;
@@ -361,6 +362,26 @@ impl Reflog {
         .await?)
     }
 
+    /// Read at most the newest `limit` reflog entries for `ref_name` in
+    /// newest-append-first (`id DESC`) order matching [`Self::find_recent_with_store`].
+    pub async fn find_recent<C: ConnectionTrait>(
+        db: &C,
+        ref_name: &str,
+        limit: usize,
+    ) -> Result<Vec<Model>, ReflogError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(Self::scope_head(
+            reflog::Entity::find().filter(reflog::Column::RefName.eq(ref_name)),
+            ref_name,
+        )
+        .order_by_desc(reflog::Column::Id)
+        .limit(u64::try_from(limit).unwrap_or(u64::MAX))
+        .all(db)
+        .await?)
+    }
+
     /// Read all reflog entries for `ref_name` using an explicitly pinned
     /// [`WorktreeScope`] when `ref_name == "HEAD"`.
     pub async fn find_all_for_scope<C: ConnectionTrait>(
@@ -429,13 +450,36 @@ impl Reflog {
         ref_name: &str,
         scope: &WorktreeScope,
     ) -> Result<Vec<Model>, ReflogError> {
+        Self::find_for_scope_with_store_limited(store, ref_name, scope, None).await
+    }
+
+    /// Read at most the newest `limit` reflog entries for `ref_name` from a
+    /// [`crate::storage::GitStore`] using the current [`WorktreeScope`].
+    pub async fn find_recent_with_store(
+        store: &dyn crate::storage::GitStore,
+        ref_name: &str,
+        limit: usize,
+    ) -> Result<Vec<Model>, ReflogError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let scope = WorktreeScope::current();
+        Self::find_for_scope_with_store_limited(store, ref_name, &scope, Some(limit)).await
+    }
+
+    async fn find_for_scope_with_store_limited(
+        store: &dyn crate::storage::GitStore,
+        ref_name: &str,
+        scope: &WorktreeScope,
+        limit: Option<usize>,
+    ) -> Result<Vec<Model>, ReflogError> {
         let worktree_id = if ref_name == HEAD {
             scope.worktree_id()
         } else {
             None
         };
         let entries = store
-            .list_reflog(ref_name, worktree_id, None)
+            .list_reflog(ref_name, worktree_id, limit)
             .await
             .map_err(|err| ReflogError::Storage(err.to_string()))?;
         Ok(entries
@@ -1544,5 +1588,117 @@ mod tests {
                 "rebase (start): checkout main"
             );
         }
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn find_recent_sqlite_orders_by_id_desc_with_skewed_timestamps() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("libra.db");
+        let db = crate::internal::db::create_database(db_path.to_str().unwrap())
+            .await
+            .expect("create sqlite db");
+        let o0 = "0".repeat(40);
+        let o1 = "1".repeat(40);
+        let o2 = "2".repeat(40);
+
+        for (old, new, ts, msg) in [
+            (&o0, &o1, 2_000i64, "first"),
+            (&o1, &o2, 1_000i64, "second"),
+        ] {
+            super::ActiveModel {
+                ref_name: Set("refs/heads/main".to_string()),
+                old_oid: Set(old.clone()),
+                new_oid: Set(new.clone()),
+                committer_name: Set("Test".to_string()),
+                committer_email: Set("t@example.com".to_string()),
+                timestamp: Set(ts),
+                action: Set("commit".to_string()),
+                message: Set(msg.to_string()),
+                worktree_id: Set(None),
+                ..Default::default()
+            }
+            .save(&db)
+            .await
+            .expect("insert reflog row");
+        }
+
+        let recent = super::Reflog::find_recent(&db, "refs/heads/main", 2)
+            .await
+            .expect("find_recent");
+        assert_eq!(
+            recent
+                .iter()
+                .map(|r| (r.new_oid.as_str(), r.timestamp))
+                .collect::<Vec<_>>(),
+            vec![(o2.as_str(), 1_000), (o1.as_str(), 2_000)]
+        );
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn find_recent_redb_orders_by_id_desc_with_skewed_timestamps() {
+        use crate::storage::{GitStore, RedbGitStore, RefKey, RefTarget, ReflogWrite};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = RedbGitStore::create(tmp.path().join("git.redb")).expect("create redb store");
+        let key = RefKey::LocalBranch {
+            name: "main".to_string(),
+        };
+        let o0 = "0".repeat(40);
+        let o1 = "1".repeat(40);
+        let o2 = "2".repeat(40);
+
+        store
+            .update_ref_cas(
+                &key,
+                None,
+                Some(&RefTarget::Direct(o1.clone())),
+                &[ReflogWrite {
+                    ref_name: "refs/heads/main".to_string(),
+                    old_oid: o0,
+                    new_oid: o1.clone(),
+                    timestamp: 2_000,
+                    committer_name: "Test".to_string(),
+                    committer_email: "t@example.com".to_string(),
+                    action: "commit".to_string(),
+                    message: "first".to_string(),
+                    worktree_id: None,
+                }],
+            )
+            .await
+            .expect("first redb update");
+        store
+            .update_ref_cas(
+                &key,
+                Some(&RefTarget::Direct(o1.clone())),
+                Some(&RefTarget::Direct(o2.clone())),
+                &[ReflogWrite {
+                    ref_name: "refs/heads/main".to_string(),
+                    old_oid: o1.clone(),
+                    new_oid: o2.clone(),
+                    timestamp: 1_000,
+                    committer_name: "Test".to_string(),
+                    committer_email: "t@example.com".to_string(),
+                    action: "commit".to_string(),
+                    message: "second".to_string(),
+                    worktree_id: None,
+                }],
+            )
+            .await
+            .expect("second redb update");
+
+        let recent = super::Reflog::find_recent_with_store(&store, "refs/heads/main", 2)
+            .await
+            .expect("find_recent_with_store");
+        assert_eq!(
+            recent
+                .iter()
+                .map(|r| (r.new_oid.as_str(), r.timestamp))
+                .collect::<Vec<_>>(),
+            vec![(o2.as_str(), 1_000), (o1.as_str(), 2_000)]
+        );
     }
 }

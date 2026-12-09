@@ -22,7 +22,7 @@ Libra 专有 ignore 规则时请自行创建（或转换现有 `.gitignore`）�
 
 在已初始化的仓库中再次运行 `libra init` 是安全的：与 `git init` 一致，它会就地重新初始化，打印 `Reinitialized existing Libra repository in <path>`，补齐缺失的标准布局（模板、目录）并重新应用 `--shared`，同时保留现有仓库数据——配置、`HEAD`、refs、对象、vault 与仓库 id 均不受影响。打开数据库仍可能应用 schema 迁移；保留数据不等于保留旧数据库结构。当 `--initial-branch` 与现有 HEAD 不一致时会被忽略（并给出警告）；若 `--object-format` 与已存值不同，则在任何布局/数据库副作用前以 `LBR-REPO-003`（退出码 128）fail-closed 拒绝（SQLite 后端经 `mode=ro` 只读无迁移连接读取已存格式）；若已有仓库持久化了未知的 `core.objectformat`，也会经同一只读无迁移检查以 `LBR-REPO-002`（退出码 128）fail-closed 拒绝，绝不回落为 `sha1` 或执行布局 top-up。`--from-git-repository` 在已初始化的仓库上会被拒绝。
 
-在 Unix 上，重新初始化可正常处理静态互指符号链接对（如 `loop1 -> loop2`、`loop2 -> loop1`）。共享工作区快照扫描在散列阶段使用不跟随末级链接的 `symlink_metadata`，对静态互指环、自环与悬空链接直接按链接目标文本散列而不触发 `ELOOP`；既有的 `init` 路径与布局守卫不变，该契约仅限定静态工作区夹具与扫描后持久化前的 OID 失配窗口，不承诺任意并发替换安全或 Windows reparse point 行为。
+在 Unix 与 Windows 上，共享工作区快照扫描在散列与遍历阶段均采用不跟随末级链接或重解析点的安全机制（Unix 使用 `symlink_metadata` + `beneath` 校验，Windows 使用 `FILE_FLAG_OPEN_REPARSE_POINT`、`GetFinalPathNameByHandleW` 与 `beneath` 边界校验，重解析点旁路 stat 短路并在不支持的重解析 tag 如云占位符上 fail-closed），使静态互指环（`loop1 -> loop2`、`loop2 -> loop1`）、自环、悬空链接与 Windows junction/重解析点既不会触发 `ELOOP`，也不会发生跨工作树根目录的越界读取；既有的 `init` 路径与布局守卫不变（`IN-01` / `DEFER-IN-01` / `DEFER-IN-03`）。
 
 不能把用户级 Libra home（`LIBRA_HOME`，默认 `~/.libra`）或全局配置目录（`<XDG_CONFIG_HOME 或 ~/.config>/libra`）内的路径作为仓库存储根。该目录保存用户状态；全局配置保存在 `<XDG_CONFIG_HOME 或 ~/.config>/libra/config.db`（legacy `~/.libra/config.db` 在自动迁移前仍是回退，或 `LIBRA_CONFIG_GLOBAL_DB` 指定的位置）。检查同样适用于尚不存在的目录、路径别名和 linked worktree 的 `commondir` 目标。
 
@@ -159,7 +159,17 @@ libra init --shared=0660 shared-repo
 
 ### `--ref-format <FORMAT>`
 
-选择分支名校验规则。可选值：`strict`（默认）与 `filesystem`。Libra 的引用存于 SQLite，因此 Git 的存储后端 `files` 与 `reftable` 会被拒绝并给出提示（有意差异 D25）。
+选择引用存储格式或分支名校验规则。可选值：`files`、`reftable`、`strict`（默认）与 `filesystem`（传入空值 `--ref-format=` 时按 Git 语义重置 `GIT_DEFAULT_REF_FORMAT`）。
+
+- 传入 `files` 或 `reftable`（或通过 `GIT_DEFAULT_REF_FORMAT=files|reftable`）会直接映射至对应的引用存储格式（写入 `extensions.refstorage=files|reftable` 与 `core.repositoryformatversion=1`），并在重初始化格式不一致时 fail-closed 拒绝（`TC-1708` / `TC-1709`、`#550`）。
+- 传入 `strict` 或 `filesystem` 继续保持向后兼容的 Libra 分支名校验规则。
+- 同时传入互相冲突的 `--ref-format` 与 `--ref-storage-format` 会以 `LBR-CLI-002`（退出 `129`）拒绝。
+
+```bash
+libra init --ref-format=files my-repo
+libra init --ref-format=reftable my-reftable-repo
+libra init --ref-format= my-default-repo
+```
 
 ### `-q, --quiet`
 
@@ -247,11 +257,9 @@ Libra 将所有元数据（config、refs、reflogs、rebase state）存储在 `.
 
 现代开发工作流越来越需要提交来源证明（供应链安全的签名提交、CI 中的验证合并）。Git 将签名留作手动 opt-in，并需要外部 GPG/SSH 密钥管理。Libra 采取相反立场：在 `init` 时启用 vault-backed PGP 签名，并自动生成密钥。不需要签名的开发者可以用 `--vault false` 退出，但 secure-by-default 路径意味着新仓库无需额外设置即可立即用于验证工作流。
 
-### 没有 `--separate-git-dir` / `--separate-libra-dir`
+### `--separate-git-dir <PATH>` 与已移除的 `--separate-libra-dir`
 
-Git 支持通过 `--separate-git-dir` 将 `.git` 目录与工作树解耦，创建一个 `gitdir:` 指针文件。该功能很少使用，却为每个路径解析例程增加复杂度，并在指针文件或目标目录被独立移动时造成微妙破坏。Libra 移除此功能，始终将 `.libra/` 与工作树根共址，简化仓库发现算法并消除一种用户困惑来源。
-
-两个选项仍会被**解析**：传入时返回 `LBR-CLI-002`（退出码 129）与迁移提示，而不是笼统的 “unexpected argument”（有意差异 D25）。**迁移使用 `--separate-git-dir` 的 Git 仓库**只需：
+自 Wave AF（`CFP-07` / `#740`）起，非裸 `libra init --separate-git-dir <PATH>` **已支持**：将仓库元数据存放在 `<PATH>`，在工作区写入 `<worktree>/.libra`（`gitdir:` 指针文件）并持久化 `core.worktree`，全部读写命令均已放行指针布局（`--bare --separate-git-dir` 仍拒绝）。旧版 `--separate-libra-dir` 继续在解析层以 `LBR-CLI-002`（退出码 `129`）拒绝并给出迁移提示（有意差异 `D25`）。**迁移已有 Git `--separate-git-dir` 仓库**可执行：
 
 ```bash
 libra init --from-git-repository <worktree> <new-dir>
@@ -288,7 +296,7 @@ jj（`jj git init`）包装 Git 后端，不创建自己的对象存储；它将
 | 对象哈希格式 | `git init --object-format=sha256` | 从 Git 后端继承 | `libra init --object-format sha256` |
 | 模板目录 | `git init --template=<dir>` | N/A | `libra init --template <dir>` |
 | 共享权限 | `git init --shared[=<mode>]` | N/A | `libra init --shared[=<mode>]` |
-| 独立存储目录 | `git init --separate-git-dir=<dir>` | `jj git init --colocate` | 已移除 |
+| 独立存储目录 | `git init --separate-git-dir=<dir>` | `jj git init --colocate` | `libra init --separate-git-dir <dir>`（非裸仓支持；`--separate-libra-dir` 已移除） |
 | 从 Git 仓库导入 | N/A（使用 `git clone --local`） | `jj git init --git-repo <path>` | `libra init --from-git-repository <path>` |
 | Vault / 签名 bootstrap | N/A（手动 GPG/SSH 设置） | N/A | `libra init --vault <bool>`（默认：true） |
 | Ref 存储格式 | `git init --ref-format=<format>`（Git 2.45+） | N/A | `libra init --ref-format <format>` |
@@ -349,19 +357,17 @@ jj（`jj git init`）包装 Git 后端，不创建自己的对象存储；它将
 
 ## 兼容性说明
 
-- `--separate-libra-dir` 和 `--separate-git-dir` 已移除
-- 非 bare 仓库始终在工作树内使用标准 `.libra/` 布局
-- 不再检测曾使用 `gitdir:` `.libra` 链接文件的历史仓库
+- `--separate-libra-dir` 已移除（有意差异 `D25`：返回 `LBR-CLI-002` 与迁移提示）。非裸 `--separate-git-dir <PATH>` 已于 Wave AF（`CFP-07`）交付：生成 `gitdir:` 指针文件并持久化 `core.worktree`。
+- 未使用 `--separate-git-dir` 的非裸仓库在工作树内使用标准 `.libra/` 布局。
 
-旧 separate-layout 仓库迁移：
+旧 `--separate-libra-dir` 独立布局仓库迁移：
 
 ```bash
 rm .libra
 mv /path/to/separate/storage .libra
 ```
 
-
-> `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
+> 指针布局（`--separate-git-dir`）：自 Wave AF（`CFP-07`）移除 `pointer_layout_permits` 后，全部读写命令均已放行指针布局。
 
 reinit warns with git's ignored initial-branch line.
 
@@ -369,14 +375,16 @@ reinit warns with git's ignored initial-branch line.
 
 仓库命令会在运行前校验 `core.repositoryformatversion` 与 `extensions.*`：版本大于 1、版本 0 携带 `extensions.objectformat`、或版本 1 携带未支持扩展都会以 `LBR-REPO-002` 失败；`config` 豁免以便修复。
 
-版本 1 还校验 `extensions.objectformat` 与 `core.objectformat` 一致（非法或不一致为 `LBR-REPO-002`）以及 `extensions.refstorage`（接受 `files`，`reftable` 不支持，其它值非法）。
+版本 1 还校验 `extensions.objectformat` 与 `core.objectformat` 一致（非法或不一致为 `LBR-REPO-002`）以及 `extensions.refstorage`（接受 `files` 与 `reftable`，其它值非法）。
+
 ## Wave AE 补充说明（`GIC-16`）
 
 - 使用非 SHA-1 对象格式（`sha256` / `blake3`）初始化仓库时，写入 `core.repositoryformatversion=1` 与 `extensions.objectformat=<format>`（`TC-1706`）。
 - 识别并接受 Git 的 `extensions.noop`（及 `extensions.noop-no-arg`）无操作扩展。
-## Wave AF 补充说明（`GIC-01`、`CFP-07`、`CFP-13`）
 
-- **`--ref-format` 与 `GIT_DEFAULT_REF_FORMAT`（`GIC-01` / `#550`）**：`--ref-format` 遵循 `GIT_DEFAULT_REF_FORMAT` 级联并支持空值 `--ref-format=` 重置，统一 SQLite/Redb 诊断文案，并同步闭环 `DEFER-IN-01` 工作区快照 `beneath` 路径加固。
+## Wave AF 与 `R261209-01` 补充说明（`GIC-01`、`CFP-07`、`CFP-13`、`#550`）
+
+- **`--ref-format=files|reftable` 与 `GIT_DEFAULT_REF_FORMAT`（`GIC-01` + `R261209-01` / `#550`）**：`--ref-format=files|reftable` 与 `GIT_DEFAULT_REF_FORMAT=files|reftable`（含空值 `--ref-format=` 重置）现已直接映射至对应的引用存储格式（写入 `extensions.refstorage` 与 `core.repositoryformatversion=1`，重初始化不匹配时 fail-closed 拒绝），同时保留 `--ref-format=strict|filesystem` 向后兼容（`TC-1708` / `TC-1709`）；`snapshot.rs` 同步关闭 `DEFER-IN-01`（`beneath` 加固）与 `DEFER-IN-03`（Windows 重解析点 `FILE_FLAG_OPEN_REPARSE_POINT`/`beneath` 防跟随与 stat 短路跳过）。
 - **`--separate-git-dir` 指针布局（`CFP-07` / `#740`）**：非裸 `init --separate-git-dir <PATH>` 将仓库元数据建于 `<PATH>`、在工作区写入 `gitdir:` 指针文件并持久化 `core.worktree`（`--bare --separate-git-dir` 继续拒绝）；全量读写命令均已放行指针布局。
 - **`--ref-storage-format`（`CFP-13` / `#750`）**：支持 `files`/`reftable`/`sqlite`/`redb`（及 `GIT_DEFAULT_REF_STORAGE_FORMAT` / `GIT_REF_STORAGE_FORMAT`），对 `files`/`reftable` 写入 `extensions.refstorage` 与 `core.repositoryformatversion=1`，重初始化格式不匹配时 fail-closed。
 

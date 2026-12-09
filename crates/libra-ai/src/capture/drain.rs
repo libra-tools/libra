@@ -160,14 +160,28 @@ fn note_ready_read(storage: &Path, name: &str) {
 /// `ready/` and a later consumer retries it; only envelope-specific failures
 /// move a file to `quarantine/`.
 fn is_retryable(error: &anyhow::Error) -> bool {
-    if super::scope_binding::active_repository_failure_class(error).is_some() {
+    if super::scope_binding::active_repository_failure_class(error).is_some()
+        || super::live::is_agent_traces_read_deadline(error)
+    {
         return true;
     }
     error.chain().any(|cause| {
-        // Database classes and filesystem failures (full disk, an unwritable
-        // object store) describe the environment, not the envelope.
+        // Database classes, capture deadline expirations, and filesystem
+        // failures (full disk, an unwritable object store) describe transient
+        // runtime conditions, not an unreadable envelope.
         if cause.is::<CaptureDatabaseBusy>()
             || cause.is::<CaptureSchemaTooNew>()
+            || matches!(
+                cause.downcast_ref::<super::catalog::CaptureCatalogError>(),
+                Some(
+                    super::catalog::CaptureCatalogError::DatabaseBusy
+                        | super::catalog::CaptureCatalogError::DeadlineExceeded
+                )
+            )
+            || matches!(
+                cause.downcast_ref::<super::checkpoint::CheckpointStoreError>(),
+                Some(super::checkpoint::CheckpointStoreError::DeadlineExceeded)
+            )
             || cause.is::<std::io::Error>()
         {
             return true;
@@ -180,6 +194,9 @@ fn is_retryable(error: &anyhow::Error) -> bool {
             "disk i/o error",
             "database or disk is full",
             "unable to open database",
+            "deadline expired",
+            "deadline elapsed",
+            "exceeded its deadline",
         ]
         .iter()
         .any(|pattern| text.contains(pattern))
@@ -393,5 +410,22 @@ mod tests {
             .collect::<Vec<_>>();
         quarantined.sort();
         assert_eq!(quarantined.len(), 2, "{quarantined:?}");
+    }
+
+    #[test]
+    fn capture_spool_treats_deadline_expiration_as_retryable() {
+        if !capture_tests_enabled("capture_spool_treats_deadline_expiration_as_retryable") {
+            return;
+        }
+        use crate::capture::{catalog::CaptureCatalogError, checkpoint::CheckpointStoreError};
+
+        for err in [
+            anyhow::Error::new(CaptureCatalogError::DeadlineExceeded),
+            anyhow::Error::new(CaptureCatalogError::DatabaseBusy),
+            anyhow::Error::new(CheckpointStoreError::DeadlineExceeded),
+            anyhow!("capture ingress deadline expired before runtime processing"),
+        ] {
+            assert!(is_retryable(&err), "expected retryable error: {err:#}");
+        }
     }
 }

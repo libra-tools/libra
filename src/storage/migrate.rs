@@ -62121,11 +62121,55 @@ mod tests {
                     Some(kb.saturating_mul(1024))
                 })
             };
-            let live = parse_kb("VmRSS:")
-                .or_else(|| parse_kb("RssAnon:"))
-                .ok_or_else(|| "missing VmRSS/RssAnon in /proc/self/status".to_string())?;
-            let peak = parse_kb("VmHWM:")
+            let vm_rss = parse_kb("VmRSS:")
+                .ok_or_else(|| "missing VmRSS in /proc/self/status".to_string())?;
+            let rss_anon = parse_kb("RssAnon:")
+                .ok_or_else(|| "missing RssAnon in /proc/self/status".to_string())?;
+            let vm_hwm = parse_kb("VmHWM:")
                 .ok_or_else(|| "missing VmHWM in /proc/self/status".to_string())?;
+
+            // Exclude clean read-only demand-paged `.text`/`.rodata` pages of the
+            // large test executable itself so Linux RSS parity matches macOS
+            // `ri_phys_footprint` and Windows `peak_pagefile_usage` rather than
+            // counting code pages faulted from the ~500 MiB test binary. Never
+            // exclude `rw-p` data, `[anon]`, `[heap]`, `[stack]`, or DB maps.
+            let exe_path = fs::read_link("/proc/self/exe")
+                .map_err(|e| format!("failed to read /proc/self/exe: {e}"))?;
+            let exe_str = exe_path.to_string_lossy();
+            let exe_str = exe_str.strip_suffix(" (deleted)").unwrap_or(&exe_str);
+            let smaps = fs::read_to_string("/proc/self/smaps")
+                .map_err(|e| format!("failed to read /proc/self/smaps: {e}"))?;
+            let mut exe_ro_rss: usize = 0;
+            let mut in_exe_ro_mapping = false;
+            for line in smaps.lines() {
+                if let Some(first_tok) = line.split_whitespace().next()
+                    && first_tok.contains('-')
+                    && !line.ends_with(" kB")
+                {
+                    let mut parts = line.split_whitespace();
+                    let _addr = parts.next();
+                    let perms = parts.next().unwrap_or("");
+                    let _offset = parts.next();
+                    let _dev = parts.next();
+                    let _inode = parts.next();
+                    let mapped = line
+                        .splitn(6, char::is_whitespace)
+                        .nth(5)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    in_exe_ro_mapping = (perms == "r--p" || perms == "r-xp") && mapped == exe_str;
+                } else if in_exe_ro_mapping && let Some(rest) = line.strip_prefix("Rss:") {
+                    let kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .ok_or_else(|| format!("malformed Rss line in /proc/self/smaps: {line}"))?;
+                    exe_ro_rss = exe_ro_rss.saturating_add(kb.saturating_mul(1024));
+                }
+            }
+
+            let live = vm_rss.saturating_sub(exe_ro_rss).max(rss_anon);
+            let peak = vm_hwm.saturating_sub(exe_ro_rss).max(live);
             if live == 0 || peak == 0 {
                 return Err("Linux /proc/self/status returned zero memory metrics".to_string());
             }

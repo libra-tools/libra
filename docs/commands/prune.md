@@ -2,10 +2,9 @@
 
 Historical design for pruning unreachable objects from the repository.
 
-> Status: unpublished. `libra prune` is not registered in the public CLI in the
-> current release. Running it returns the standard unknown-command error
-> (`LBR-CLI-001`). The interface below describes preserved design material, not
-> a user-visible command contract.
+> Status: unpublished (confirmed intentionally unsupported as of 2026-12-09). `libra prune` is not registered in the public CLI and will not be added as a top-level command (`docs/development/gap/grit-gap.md`, `issues/481.md` `DEFER-04`, `issues/1052.md`). Running it returns the standard unknown-command error (`LBR-CLI-001`, exit `129`). The interface below describes preserved historical design material, not a user-visible command contract.
+>
+> **Supported alternatives:** Use [`libra gc`](gc.md), [`libra repack`](repack.md), or [`libra maintenance`](maintenance.md) (`run --task gc`) to clean unreachable objects; for specialized subcommand pruning, use [`libra remote`](remote.md) (`prune`), [`libra worktree`](worktree.md) (`prune`), or [`libra notes`](notes.md) (`prune`).
 
 ## Synopsis
 

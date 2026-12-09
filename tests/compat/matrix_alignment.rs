@@ -676,21 +676,21 @@ fn sc01_a14() {
 #[test]
 fn sc01_a22() {
     let fixture = ScFixture::non_repo();
-    let output = fixture.run(&["name-rev"], false);
+    let output = fixture.run(&["fetch-pack"], false);
     assert_eq!(output.status.code(), Some(129));
 }
 
 #[test]
 fn sc01_a23() {
     let fixture = ScFixture::non_repo();
-    let output = fixture.run(&["name-rev"], true);
+    let output = fixture.run(&["fetch-pack"], true);
     assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
 fn sc01_a24() {
     let fixture = ScFixture::non_repo();
-    let output = fixture.run(&["name-rev"], false);
+    let output = fixture.run(&["fetch-pack"], false);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("LBR-CLI-001"),
@@ -816,21 +816,21 @@ fn gaw04_submodule_top_level_command_is_active() {
 #[test]
 fn sm01_a33() {
     let fixture = ScFixture::non_repo();
-    let output = sm_run(&fixture, &["name-rev"], false);
+    let output = sm_run(&fixture, &["fetch-pack"], false);
     assert_eq!(output.status.code(), Some(129));
 }
 
 #[test]
 fn sm01_a34() {
     let fixture = ScFixture::non_repo();
-    let output = sm_run(&fixture, &["name-rev"], true);
+    let output = sm_run(&fixture, &["fetch-pack"], true);
     assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
 fn sm01_a35() {
     let fixture = ScFixture::non_repo();
-    let output = sm_run(&fixture, &["name-rev"], false);
+    let output = sm_run(&fixture, &["fetch-pack"], false);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("LBR-CLI-001"),

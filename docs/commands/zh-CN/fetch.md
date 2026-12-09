@@ -76,7 +76,8 @@ refspec 目标可位于任意 `refs/<命名空间>/...`（例如 `+refs/heads/*:
 | `<refspec>` | 源引用或精确 `<src>:<dst>` 映射。需要 `<repository>`。省略时使用 `remote.<name>.fetch`，再回退为所有远程分支。 | `libra fetch origin refs/heads/main:refs/remotes/origin/release` |
 | `-a`, `--all` | 从每个已配置远程获取（跳过配置了 `remote.<name>.skipFetchAll = true` 的远程；显式 `libra fetch <remote>` 仍正常获取）。与 `<repository>` 冲突。 | `libra fetch --all` |
 | `--depth <N>` | 将获取限制为每个远程分支 tip 起的指定提交数量（shallow fetch）。网络 Git（`git://`）、HTTP(S) 和 SSH 服务端须通告 `shallow` 能力；进程内本地 Git 路径与本地 Libra 远程均直接支持 `--depth` 并持久化 `.libra/shallow` 边界（`CFP-08`）。 | `libra fetch origin --depth 1` |
-| `--unshallow` | 将浅仓库转换为完整仓库：抓取完整历史并删除浅边界记录。同时支持 Git 源与本地 Libra 源（`CFP-08`）；非浅仓库会报错。 | `libra fetch --unshallow origin main` |
+| `--unshallow` | 将浅仓库转换为完整仓库：抓取完整历史并删除浅边界记录。同时支持 Git 源与本地 Libra 源（`CFP-08`），并可与 `--filter <spec>` 组合将浅克隆安全转换为部分克隆（`R261209-02`）；非浅仓库会报错。 | `libra fetch --unshallow origin main` |
+| `--filter <spec>` | 按部分克隆过滤规格（`blob:none`、`blob:limit=<n>`、`tree:<depth>`、`object:type=<type>`、`sparse:oid=<spec>`、`combine:<f1>+<f2>`）从抓取 pack 中裁剪对象；可重复传入，并在服务端或本地策略已配置时遵循 `uploadpack.allowfilter` / `uploadpackfilter.*`（`R261209-02`）。 | `libra fetch --unshallow --filter=blob:none origin` |
 | `--negotiation-tip <commit>` | 把协商 `have` 集限制为从给定提交或 ref 可达的提交（可重复）。本地传输同样生效（以限定集计算可达对象差集）。缺失/无法解析的 tip 会报错。 | `libra fetch --negotiation-tip <oid> origin main` |
 | `--tags` | 从远程获取每个标签到本地 `refs/tags/*`（覆盖默认的 auto-follow 和 `remote.<name>.tagOpt`）。 | `libra fetch origin --tags` |
 | `--no-tags` | 完全不获取标签，连从已获取提交可达的标签也不获取（覆盖默认的 auto-follow）。 | `libra fetch origin --no-tags` |
@@ -565,8 +566,12 @@ ext:: runs the command as an argument vector and does not use a shell
 - **Alternates 协商（`CFP-14`）**：通过 `apply_alternates_to_negotiation` 将已登记 alternates 纳入协商 `have`，避免 `--reference` 克隆重复传输共享对象。
 - **任意 `refs/*` 命名空间（`CFP-19`）**：支持 SQLite/Redb `generic_reference` 任意 `refs/*` 自定义命名空间（如 `refs/pull/42/head`）的本地广告、拉取与 `--prune` 清理（`TC-1382`、`TC-1384`）。
 
-## Wave AH 补充说明（`RBT-01`、`CFP-17`、`GIC-06`）
+## Wave AH 与 `R261209-02` 补充说明（`RBT-01`、`CFP-17`、`GIC-06`、`#686`）
 
 - **`--prune-tags` 与通配 `refs/tags/*` 清理（`RBT-01` / `#533`）**：支持 `fetch --prune-tags` 与按 refspec 作用域清理标签（`fetch --prune --tags <remote> <refspec>`，`TC-1370`/`TC-1371`）。
 - **Promisor `GIT_TRACE2_PERF` 计数（`CFP-17` / `#756`）**：在 `lazy_fetch_objects` 中输出 `promisor`/`fetch_count` 性能事件。
 - **`LIBRA_TRACE` / `GIT_TRACE` 并行抓取追踪（`GIC-06` / `#663`）**：抓取追踪统一走 `LIBRA_TRACE` > `GIT_TRACE` 优先级并支持 `LIBRA_TRACE=0` 关闭。
+- **部分克隆策略、`promisor.quiet` 与 `--unshallow --filter`（`R261209-02` / `#686`）**：
+  - `lazy_fetch_objects` 通过严格级联配置读取 `promisor.quiet=true|false`（兼容 `-c promisor.quiet=...`），为 `true` 时抑制懒拉取 stderr 上的 `Receiving objects` 进度，为 `false` 或未配置时按终端/显式进度正常输出，非法布尔值或读配置失败 fail-closed。
+  - `fetch --unshallow --filter=<spec>` 支持将浅克隆安全转换为部分克隆：按过滤器下载完整提交历史并移除本地浅边界记录，同时持久化 `remote.<name>.promisor=true`、`remote.<name>.partialclonefilter=<spec>`、`core.repositoryformatversion=1` 与 `extensions.partialClone=<name>`。
+  - `upload-pack` 服务端与 `LocalClient` 本地抓取同步强制执行 `uploadpack.allowfilter`、`uploadpackfilter.allow`、`uploadpackfilter.<type>.allow` 与 `uploadpackfilter.tree.maxDepth`。

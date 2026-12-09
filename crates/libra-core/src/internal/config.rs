@@ -927,6 +927,48 @@ impl ConfigKv {
         }
     }
 
+    /// Atomically apply a sequence of configuration mutations inside one
+    /// repository storage transaction, returning each operation's applied flag
+    /// and pre-mutation snapshot.
+    pub async fn apply_batch(
+        ops: &[crate::storage::ConfigBatchOp],
+    ) -> Result<Vec<crate::storage::ConfigBatchAppliedOp>> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Sqlite => {
+                #[cfg(feature = "storage-sqlite")]
+                {
+                    let db = get_db_conn_instance().await;
+                    let store = crate::storage::sqlite::SqliteConfigStore::from_connection(
+                        db,
+                        crate::internal::db::schema::DatabaseRole::Repository,
+                        false,
+                    )
+                    .map_err(|err| anyhow!(err))?;
+                    crate::storage::ConfigStore::apply_batch(&store, ops)
+                        .await
+                        .map_err(|err| anyhow!("failed to apply config_kv batch in store: {err}"))
+                }
+                #[cfg(not(feature = "storage-sqlite"))]
+                {
+                    let _ = ops;
+                    Err(anyhow!("SQLite storage backend is disabled in this build"))
+                }
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                store
+                    .apply_batch(ops)
+                    .await
+                    .map_err(|err| anyhow!("failed to apply config_kv batch in store: {err}"))
+            }
+        }
+    }
+
     /// Store a valueless (implicit-NULL) entry on `db`.
     pub async fn set_valueless_with_conn<C: ConnectionTrait>(db: &C, key: &str) -> Result<()> {
         Self::set_with_conn(db, key, VALUELESS_CONFIG_SENTINEL, false).await
@@ -995,24 +1037,28 @@ impl ConfigKv {
         }
     }
 
-    /// Pool-acquiring counterpart of [`Self::list_all_with_conn`].
-    pub async fn list_all() -> Result<Vec<ConfigKvEntry>> {
-        let mut entries = match crate::storage::runtime::detect_current_repo_backend()
-            .map_err(|err| anyhow!(err))?
-        {
+    /// List persisted repository `config_kv` entries in insertion order
+    /// without injecting command-line `-c` overrides.
+    pub async fn list_persisted_local() -> Result<Vec<ConfigKvEntry>> {
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
             crate::storage::StorageBackendKind::Sqlite => {
                 let db = crate::internal::worktree_scope::request_db()
                     .await
                     .map_err(|err| anyhow!(err))?;
-                Self::list_all_with_conn(&db).await?
+                Self::list_all_with_conn(&db).await
             }
             crate::storage::StorageBackendKind::Redb => {
                 let store = crate::storage::runtime::open_current_repo_config_store_read_only()
                     .await
                     .map_err(|err| anyhow!(err))?;
-                Self::list_all_with_store(store.as_ref()).await?
+                Self::list_all_with_store(store.as_ref()).await
             }
-        };
+        }
+    }
+
+    /// Pool-acquiring counterpart of [`Self::list_all_with_conn`].
+    pub async fn list_all() -> Result<Vec<ConfigKvEntry>> {
+        let mut entries = Self::list_persisted_local().await?;
         append_cli_config_overrides(&mut entries, None);
         Ok(entries)
     }
@@ -5947,6 +5993,15 @@ fn matches_include_if_condition(
     ctx: &ConfigIncludeContext,
     base_dir: Option<&Path>,
 ) -> Result<bool> {
+    matches_include_if_condition_inner(condition, ctx, base_dir, false)
+}
+
+fn matches_include_if_condition_inner(
+    condition: &str,
+    ctx: &ConfigIncludeContext,
+    base_dir: Option<&Path>,
+    fail_on_unknown: bool,
+) -> Result<bool> {
     if let Some(raw_pattern) = condition.strip_prefix("onbranch:") {
         if let Some(err) = ctx.branch_error.as_deref() {
             return Err(anyhow!("failed to evaluate includeIf.{condition}: {err}"));
@@ -5966,6 +6021,10 @@ fn matches_include_if_condition(
         (pat, false)
     } else if let Some(pat) = condition.strip_prefix("gitdir/i:") {
         (pat, true)
+    } else if fail_on_unknown {
+        return Err(anyhow!(
+            "unsupported includeIf condition '{condition}' in security-sensitive config lookup"
+        ));
     } else {
         // Forward-compatible: unknown includeIf conditions evaluate to false.
         return Ok(false);
@@ -6303,6 +6362,16 @@ fn push_ini_escape(out: &mut String, esc: char, path: &Path, line_no: usize) -> 
 /// devices, directories, oversized files, and permission/IO errors all fail
 /// closed with `Err`.
 fn read_bounded_ini_file(path: &Path) -> Result<Option<(PathBuf, String)>> {
+    Ok(
+        read_bounded_ini_file_with_limit(path, MAX_CONFIG_INCLUDE_BYTES)?
+            .map(|(canonical, text, _)| (canonical, text)),
+    )
+}
+
+fn read_bounded_ini_file_with_limit(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<(PathBuf, String, u64)>> {
     use std::io::Read;
 
     let lmeta = match std::fs::symlink_metadata(path) {
@@ -6329,9 +6398,9 @@ fn read_bounded_ini_file(path: &Path) -> Result<Option<(PathBuf, String)>> {
             path.display()
         ));
     }
-    if lmeta.len() > MAX_CONFIG_INCLUDE_BYTES {
+    if lmeta.len() > max_bytes {
         return Err(anyhow!(
-            "config file '{}' exceeds maximum supported size of {MAX_CONFIG_INCLUDE_BYTES} bytes",
+            "config file '{}' exceeds maximum supported size of {max_bytes} bytes",
             path.display()
         ));
     }
@@ -6360,9 +6429,9 @@ fn read_bounded_ini_file(path: &Path) -> Result<Option<(PathBuf, String)>> {
                 path.display()
             ));
         }
-        if fmeta.len() > MAX_CONFIG_INCLUDE_BYTES {
+        if fmeta.len() > max_bytes {
             return Err(anyhow!(
-                "config file '{}' exceeds maximum supported size of {MAX_CONFIG_INCLUDE_BYTES} bytes",
+                "config file '{}' exceeds maximum supported size of {max_bytes} bytes",
                 path.display()
             ));
         }
@@ -6416,9 +6485,9 @@ fn read_bounded_ini_file(path: &Path) -> Result<Option<(PathBuf, String)>> {
                 path.display()
             ));
         }
-        if fmeta.len() > MAX_CONFIG_INCLUDE_BYTES {
+        if fmeta.len() > max_bytes {
             return Err(anyhow!(
-                "config file '{}' exceeds maximum supported size of {MAX_CONFIG_INCLUDE_BYTES} bytes",
+                "config file '{}' exceeds maximum supported size of {max_bytes} bytes",
                 path.display()
             ));
         }
@@ -6437,17 +6506,18 @@ fn read_bounded_ini_file(path: &Path) -> Result<Option<(PathBuf, String)>> {
     let canonical = std::fs::canonicalize(path)
         .map_err(|err| anyhow!("unable to resolve config file '{}': {err}", path.display()))?;
     let mut bytes = Vec::new();
-    file.take(MAX_CONFIG_INCLUDE_BYTES + 1)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|err| anyhow!("unable to read config file '{}': {err}", path.display()))?;
-    if bytes.len() as u64 > MAX_CONFIG_INCLUDE_BYTES {
+    let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if byte_len > max_bytes {
         return Err(anyhow!(
-            "config file '{}' exceeds maximum supported size of {MAX_CONFIG_INCLUDE_BYTES} bytes",
+            "config file '{}' exceeds maximum supported size of {max_bytes} bytes",
             path.display()
         ));
     }
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(Some((canonical, text)))
+    Ok(Some((canonical, text, byte_len)))
 }
 
 fn resolve_include_target_path(raw: &str, base_dir: Option<&Path>) -> Result<PathBuf> {
@@ -6469,6 +6539,14 @@ fn resolve_include_target_path(raw: &str, base_dir: Option<&Path>) -> Result<Pat
     }
 }
 
+struct IncludeEvalState<'a> {
+    ctx: &'a ConfigIncludeContext,
+    active_stack: Vec<PathBuf>,
+    out: Vec<ExpandedCliConfigEntry>,
+    remaining_bytes: Option<u64>,
+    fail_on_unknown_include_if: bool,
+}
+
 fn evaluate_include_file_recursive(
     target_path: &Path,
     from_path: Option<&Path>,
@@ -6476,6 +6554,25 @@ fn evaluate_include_file_recursive(
     depth: usize,
     active_stack: &mut Vec<PathBuf>,
     out: &mut Vec<ExpandedCliConfigEntry>,
+) -> Result<()> {
+    let mut state = IncludeEvalState {
+        ctx,
+        active_stack: std::mem::take(active_stack),
+        out: std::mem::take(out),
+        remaining_bytes: None,
+        fail_on_unknown_include_if: false,
+    };
+    let res = evaluate_include_file_recursive_with_state(&mut state, target_path, from_path, depth);
+    *active_stack = state.active_stack;
+    *out = state.out;
+    res
+}
+
+fn evaluate_include_file_recursive_with_state(
+    state: &mut IncludeEvalState<'_>,
+    target_path: &Path,
+    from_path: Option<&Path>,
+    depth: usize,
 ) -> Result<()> {
     if depth >= MAX_CONFIG_INCLUDE_DEPTH {
         let from_desc = from_path
@@ -6487,11 +6584,27 @@ fn evaluate_include_file_recursive(
         ));
     }
 
-    let Some((canonical, text)) = read_bounded_ini_file(target_path)? else {
-        return Ok(());
+    let file_limit = match state.remaining_bytes {
+        Some(0) => {
+            return Err(anyhow!(
+                "config file tree exceeds aggregate byte budget while reading '{}'",
+                target_path.display()
+            ));
+        }
+        Some(rem) => rem.min(MAX_CONFIG_INCLUDE_BYTES),
+        None => MAX_CONFIG_INCLUDE_BYTES,
     };
 
-    if active_stack.contains(&canonical) {
+    let Some((canonical, text, byte_len)) =
+        read_bounded_ini_file_with_limit(target_path, file_limit)?
+    else {
+        return Ok(());
+    };
+    if let Some(rem) = state.remaining_bytes.as_mut() {
+        *rem = rem.saturating_sub(byte_len);
+    }
+
+    if state.active_stack.contains(&canonical) {
         let from_desc = from_path
             .map(|p| format!("\nfrom\n\t{}", p.display()))
             .unwrap_or_default();
@@ -6503,7 +6616,7 @@ fn evaluate_include_file_recursive(
 
     let parsed = parse_git_ini_text_strict(&text, target_path)?;
     let next_base = target_path.parent();
-    active_stack.push(canonical);
+    state.active_stack.push(canonical);
     let result = (|| -> Result<()> {
         for item in parsed {
             let is_include = item.identity.section() == "include"
@@ -6519,7 +6632,7 @@ fn evaluate_include_file_recursive(
             let raw_val = item.value.clone();
             let raw_key = item.raw_key.clone();
 
-            out.push(ExpandedCliConfigEntry {
+            state.out.push(ExpandedCliConfigEntry {
                 raw_key: item.raw_key,
                 identity: item.identity,
                 value: item.value,
@@ -6530,7 +6643,12 @@ fn evaluate_include_file_recursive(
             let should_follow = if is_include {
                 true
             } else if let Some(ref cond) = include_if_cond {
-                matches_include_if_condition(cond, ctx, next_base)?
+                matches_include_if_condition_inner(
+                    cond,
+                    state.ctx,
+                    next_base,
+                    state.fail_on_unknown_include_if,
+                )?
             } else {
                 false
             };
@@ -6539,20 +6657,37 @@ fn evaluate_include_file_recursive(
                     return Err(anyhow!("fatal: missing value for '{raw_key}'"));
                 }
                 let nested_target = resolve_include_target_path(&raw_val, next_base)?;
-                evaluate_include_file_recursive(
+                evaluate_include_file_recursive_with_state(
+                    state,
                     &nested_target,
                     Some(target_path),
-                    ctx,
                     depth + 1,
-                    active_stack,
-                    out,
                 )?;
             }
         }
         Ok(())
     })();
-    active_stack.pop();
+    state.active_stack.pop();
     result
+}
+
+/// Read a Git-layout configuration file and expand all `include.path` /
+/// `includeIf.<condition>.path` directives under an aggregate byte budget.
+pub fn load_git_config_file_with_includes_bounded(
+    config_path: &Path,
+    ctx: &ConfigIncludeContext,
+    max_total_bytes: u64,
+    fail_on_unknown_include_if: bool,
+) -> Result<Vec<ExpandedCliConfigEntry>> {
+    let mut state = IncludeEvalState {
+        ctx,
+        active_stack: Vec::new(),
+        out: Vec::new(),
+        remaining_bytes: Some(max_total_bytes),
+        fail_on_unknown_include_if,
+    };
+    evaluate_include_file_recursive_with_state(&mut state, config_path, None, 0)?;
+    Ok(state.out)
 }
 
 /// Expand CLI `-c` overrides in argv order, evaluating any `include.path` and
@@ -6612,59 +6747,49 @@ fn read_branch_name_for_storage(
                     storage_root.display()
                 )
             })?;
-        let head = match authority {
+        let (backend, sqlite_db_path) = match authority {
             crate::storage::manifest::StorageAuthority::FreshEmpty => {
                 // Genuinely uninitialized storage directory (e.g. pre-init or a
                 // standalone Git-layout directory without a Libra database).
                 return Ok(None);
             }
-            crate::storage::manifest::StorageAuthority::Manifest(layout) => match layout.backend {
-                crate::storage::StorageBackendKind::Redb => {
-                    let store = crate::storage::runtime::open_git_store_read_only(storage_root)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "failed to open redb repository store at '{}'",
-                                storage_root.display()
-                            )
-                        })?;
-                    Head::current_result_with_store(store.as_ref())
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "failed to read repository HEAD at '{}'",
-                                storage_root.display()
-                            )
-                        })?
-                }
-                crate::storage::StorageBackendKind::Sqlite => {
-                    let db_path = storage_root.join(DATABASE);
-                    let conn = open_scoped_config_reader(&db_path, DatabaseRole::Repository)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "failed to open sqlite repository database '{}'",
-                                db_path.display()
-                            )
-                        })?;
-                    let scope = crate::internal::worktree_scope::WorktreeScope::current();
-                    Head::current_for_scope_result_with_conn(&conn, &scope)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "failed to read repository HEAD from '{}'",
-                                db_path.display()
-                            )
-                        })?
-                }
-            },
-            crate::storage::manifest::StorageAuthority::LegacySqlite { git_db_path } => {
-                let conn = open_scoped_config_reader(&git_db_path, DatabaseRole::Repository)
+            crate::storage::manifest::StorageAuthority::Manifest(layout) => {
+                let db_path = (layout.backend == crate::storage::StorageBackendKind::Sqlite)
+                    .then(|| storage_root.join(DATABASE));
+                (layout.backend, db_path)
+            }
+            crate::storage::manifest::StorageAuthority::LegacySqlite { git_db_path } => (
+                crate::storage::StorageBackendKind::Sqlite,
+                Some(git_db_path),
+            ),
+        };
+        let head = match backend {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_git_store_read_only(storage_root)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to open redb repository store at '{}'",
+                            storage_root.display()
+                        )
+                    })?;
+                Head::current_result_with_store(store.as_ref())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to read repository HEAD at '{}'",
+                            storage_root.display()
+                        )
+                    })?
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_path = sqlite_db_path.unwrap_or_else(|| storage_root.join(DATABASE));
+                let conn = open_scoped_config_reader(&db_path, DatabaseRole::Repository)
                     .await
                     .with_context(|| {
                         format!(
                             "failed to open sqlite repository database '{}'",
-                            git_db_path.display()
+                            db_path.display()
                         )
                     })?;
                 let scope = crate::internal::worktree_scope::WorktreeScope::current();
@@ -6673,7 +6798,7 @@ fn read_branch_name_for_storage(
                     .with_context(|| {
                         format!(
                             "failed to read repository HEAD from '{}'",
-                            git_db_path.display()
+                            db_path.display()
                         )
                     })?
             }

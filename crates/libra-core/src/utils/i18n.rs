@@ -447,8 +447,23 @@ pub struct RawCommit {
     pub committer: Signature,
     pub encoding: Option<String>,
     pub gpgsig: Option<String>,
+    pub has_header_blank_line: bool,
     pub raw_body: Vec<u8>,
     pub raw_bytes: Vec<u8>,
+}
+
+fn is_commit_extra_header_line(line: &[u8]) -> bool {
+    let Some(space_idx) = line.iter().position(|&b| b == b' ') else {
+        return false;
+    };
+    if space_idx == 0 {
+        return false;
+    }
+    let name = &line[..space_idx];
+    name[0].is_ascii_lowercase()
+        && name
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 /// Signature extraction outcome from raw commit bytes.
@@ -590,49 +605,87 @@ impl RawCommit {
         }
         pos = committer_end + 1;
 
+        // Verify whether a valid extra-header section terminated by a blank
+        // line (`\n`) exists before consuming any lines after `committer`, so
+        // synthetic commit objects built without the blank-line separator
+        // (`Commit::from_tree_id`) retain their body verbatim.
+        let mut scan = pos;
+        let mut found_blank = false;
+        while scan < data.len() {
+            if data[scan] == b'\n' {
+                found_blank = true;
+                break;
+            }
+            if data[scan] == b' ' {
+                break;
+            }
+            let line_end = data[scan..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|rel| scan + rel + 1)
+                .unwrap_or(data.len());
+            let first_line = data[scan..line_end]
+                .strip_suffix(b"\n")
+                .unwrap_or(&data[scan..line_end]);
+            if !is_commit_extra_header_line(first_line) {
+                break;
+            }
+            scan = line_end;
+            while scan < data.len() && data[scan] == b' ' {
+                let cont_end = data[scan..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|rel| scan + rel + 1)
+                    .unwrap_or(data.len());
+                scan = cont_end;
+            }
+        }
+
         // Parse optional extra headers (`encoding`, `gpgsig`, `gpgsig-sha256`,
         // `mergetag`, etc.) up to the separating blank line.
         let mut encoding: Option<String> = None;
         let mut gpgsig: Option<String> = None;
-        while pos < data.len() {
-            if data[pos] == b'\n' {
-                pos += 1;
-                break;
-            }
-            if data[pos] == b' ' {
-                break;
-            }
-            let header_start = pos;
-            let line_end = data[pos..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map(|rel| pos + rel + 1)
-                .unwrap_or(data.len());
-            let first_line = data[pos..line_end]
-                .strip_suffix(b"\n")
-                .unwrap_or(&data[pos..line_end]);
-            pos = line_end;
-            while pos < data.len() && data[pos] == b' ' {
-                let cont_end = data[pos..]
+        if found_blank {
+            while pos < data.len() {
+                if data[pos] == b'\n' {
+                    pos += 1;
+                    break;
+                }
+                if data[pos] == b' ' {
+                    break;
+                }
+                let header_start = pos;
+                let line_end = data[pos..]
                     .iter()
                     .position(|&b| b == b'\n')
                     .map(|rel| pos + rel + 1)
                     .unwrap_or(data.len());
-                pos = cont_end;
-            }
-            if let Some(enc_raw) = first_line.strip_prefix(b"encoding ") {
-                let enc_str = String::from_utf8_lossy(enc_raw).trim().to_string();
-                if !enc_str.is_empty() {
-                    encoding = Some(enc_str);
+                let first_line = data[pos..line_end]
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&data[pos..line_end]);
+                pos = line_end;
+                while pos < data.len() && data[pos] == b' ' {
+                    let cont_end = data[pos..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map(|rel| pos + rel + 1)
+                        .unwrap_or(data.len());
+                    pos = cont_end;
                 }
-            } else if first_line.starts_with(b"gpgsig ")
-                || first_line.starts_with(b"gpgsig-sha256 ")
-            {
-                let block = &data[header_start..pos];
-                let block_str = String::from_utf8_lossy(block)
-                    .trim_end_matches('\n')
-                    .to_string();
-                gpgsig = Some(block_str);
+                if let Some(enc_raw) = first_line.strip_prefix(b"encoding ") {
+                    let enc_str = String::from_utf8_lossy(enc_raw).trim().to_string();
+                    if !enc_str.is_empty() {
+                        encoding = Some(enc_str);
+                    }
+                } else if first_line.starts_with(b"gpgsig ")
+                    || first_line.starts_with(b"gpgsig-sha256 ")
+                {
+                    let block = &data[header_start..pos];
+                    let block_str = String::from_utf8_lossy(block)
+                        .trim_end_matches('\n')
+                        .to_string();
+                    gpgsig = Some(block_str);
+                }
             }
         }
 
@@ -648,6 +701,7 @@ impl RawCommit {
             committer,
             encoding,
             gpgsig,
+            has_header_blank_line: found_blank,
             raw_body,
             raw_bytes: data.to_vec(),
         })
@@ -668,11 +722,16 @@ impl RawCommit {
     /// Build a valid UTF-8 `git_internal::Commit` view of this commit.
     pub fn to_decoded_commit(&self) -> Commit {
         let body_utf8 = self.decode_body_utf8();
-        let formatted_msg = format_commit_headers_and_msg(
-            &body_utf8,
-            self.encoding.as_deref(),
-            self.gpgsig.as_deref(),
-        );
+        let formatted_msg =
+            if self.has_header_blank_line || self.encoding.is_some() || self.gpgsig.is_some() {
+                format_commit_headers_and_msg(
+                    &body_utf8,
+                    self.encoding.as_deref(),
+                    self.gpgsig.as_deref(),
+                )
+            } else {
+                body_utf8
+            };
         Commit {
             id: self.id,
             tree_id: self.tree_id,
@@ -914,6 +973,70 @@ mod tests {
                 assert_eq!(payload, expected_payload);
             }
             other => panic!("expected signature, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn raw_commit_handles_standard_headers_and_synthetic_commits_without_blank_line() {
+        use git_internal::internal::object::ObjectTrait;
+
+        let tree_id = ObjectHash::from_bytes(&[0x33u8; 20]).expect("tree oid");
+        let author = Signature {
+            signature_type: SignatureType::Author,
+            name: "Alice".to_string(),
+            email: "alice@example.com".to_string(),
+            timestamp: 10,
+            timezone: "+0000".to_string(),
+        };
+        let committer = Signature {
+            signature_type: SignatureType::Committer,
+            ..author.clone()
+        };
+
+        // 1. Standard commit with blank-line separator before body.
+        let standard = build_encoded_commit_bytes(
+            tree_id,
+            vec![],
+            author.clone(),
+            committer.clone(),
+            "Hello\n",
+            None,
+            None,
+        )
+        .expect("encode standard");
+        let raw_std = RawCommit::from_bytes(&standard.raw_bytes, standard.id).expect("parse std");
+        assert!(raw_std.has_header_blank_line);
+        assert_eq!(raw_std.raw_body, b"Hello\n");
+        assert_eq!(raw_std.to_decoded_commit().message, "\nHello\n");
+
+        // 2. Commit with encoding + gpgsig + blank-line separator.
+        let sig = "gpgsig -----BEGIN PGP SIGNATURE-----\n xyz\n -----END PGP SIGNATURE-----";
+        let signed = build_encoded_commit_bytes(
+            tree_id,
+            vec![],
+            author.clone(),
+            committer.clone(),
+            "Body\n",
+            Some("ISO-8859-1"),
+            Some(sig),
+        )
+        .expect("encode signed");
+        let raw_signed = RawCommit::from_bytes(&signed.raw_bytes, signed.id).expect("parse signed");
+        assert!(raw_signed.has_header_blank_line);
+        assert_eq!(raw_signed.encoding.as_deref(), Some("ISO-8859-1"));
+        assert!(raw_signed.gpgsig.is_some());
+        assert_eq!(raw_signed.raw_body, b"Body\n");
+
+        // 3. Synthetic commits built via `Commit::from_tree_id` without a leading `\n`.
+        for body in ["M\n", "root commit\n"] {
+            let synthetic = Commit::from_tree_id(tree_id, Vec::new(), body);
+            let bytes = synthetic.to_data().expect("serialize synthetic commit");
+            let raw_syn = RawCommit::from_bytes(&bytes, synthetic.id).expect("parse synthetic");
+            assert!(!raw_syn.has_header_blank_line, "body={body:?}");
+            assert!(raw_syn.encoding.is_none());
+            assert!(raw_syn.gpgsig.is_none());
+            assert_eq!(raw_syn.raw_body, body.as_bytes());
+            assert_eq!(raw_syn.to_decoded_commit().message, body);
         }
     }
 }

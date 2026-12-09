@@ -538,6 +538,8 @@ enum PullFetchTarget {
         remote_branch: String,
         merge_target: String,
         rebase_target: String,
+        suppress_tracking: bool,
+        explicit_destination: bool,
     },
     /// Configured remote without an explicit refspec (`DEFER-PL-07`): fetch
     /// using `remote.<name>.fetch`, then integrate `branch.<current>.merge`
@@ -715,10 +717,14 @@ pub(crate) async fn run_pull(
             remote_branch,
             merge_target,
             rebase_target,
+            suppress_tracking,
+            explicit_destination,
         } => {
             let (fetch_result, untracked_oid) = fetch::fetch_refspec_for_pull(
                 remote_config,
                 remote_branch,
+                suppress_tracking,
+                target_branch.as_deref(),
                 args.depth,
                 args.notes,
                 &child_output,
@@ -727,6 +733,10 @@ pub(crate) async fn run_pull(
             .map_err(PullError::Fetch)?;
             let (merge_target, rebase_target) = if let Some(direct_oid) = untracked_oid {
                 (direct_oid.clone(), direct_oid)
+            } else if explicit_destination
+                && let Some(written_dest) = fetch_result.first_tracked_destination()
+            {
+                (written_dest.to_string(), written_dest.to_string())
             } else {
                 (merge_target, rebase_target)
             };
@@ -1490,43 +1500,51 @@ async fn resolve_pull_target(
     match (&args.repository, &args.refspec) {
         (Some(remote), Some(refspec)) => {
             let (remote_config, is_anonymous) = resolve_remote_config(remote).await?;
-            // `pull <remote> <tag>:<dest>` (`ADR-I997-02`): the fetch handles the
-            // tag refspec and writes the peeled commit to `<dest>`; merge that
-            // destination directly instead of deriving a branch tracking ref.
-            let tag_refspec_source = refspec
-                .strip_prefix('+')
-                .unwrap_or(refspec)
-                .split_once(':')
-                .map(|(source, _)| source.starts_with("refs/tags/"))
-                .unwrap_or(false);
-            if tag_refspec_source {
-                let destination = refspec
-                    .split_once(':')
-                    .map(|(_, destination)| destination)
-                    .unwrap_or_default();
-                let merge_target = if destination.starts_with("refs/") {
-                    destination.to_string()
-                } else {
-                    format!("refs/tags/{destination}")
-                };
+            // Explicit `<src>:<dst>` refspecs (both branch and tag sources) write
+            // their requested `<dst>` local ref; integrate that written ref directly
+            // instead of treating `<src>:<dst>` as a single branch name (`ADR-I997-02`).
+            let body = refspec.strip_prefix('+').unwrap_or(refspec);
+            if let Some((source_raw, destination_raw)) = body.split_once(':') {
+                let source_is_tag = source_raw.starts_with("refs/tags/");
+                let merge_target =
+                    if destination_raw.starts_with("refs/") || destination_raw == "HEAD" {
+                        destination_raw.to_string()
+                    } else if ["heads/", "tags/", "remotes/"]
+                        .iter()
+                        .any(|prefix| destination_raw.starts_with(prefix))
+                    {
+                        format!("refs/{destination_raw}")
+                    } else if source_is_tag {
+                        format!("refs/tags/{destination_raw}")
+                    } else {
+                        format!("refs/heads/{destination_raw}")
+                    };
+                let display_source = source_raw
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| source_raw.strip_prefix("refs/tags/"))
+                    .unwrap_or(source_raw);
+                let upstream = format!("{remote}/{display_source}");
                 return Ok(ResolvedPullTarget {
                     branch,
-                    upstream: format!("{remote}/{refspec}"),
+                    upstream,
                     fetch_target: PullFetchTarget::Branch {
                         remote_branch: refspec.to_string(),
                         rebase_target: merge_target.clone(),
                         merge_target,
+                        suppress_tracking: false,
+                        explicit_destination: true,
                     },
                     remote_config,
                 });
             }
             let remote_branch = normalize_remote_branch_name(refspec);
             let upstream = format!("{remote}/{remote_branch}");
-            // Anonymous pulls write a tracking ref under the sanitized
-            // single-component name; merge and rebase both target that fetched
-            // ref while configured remotes keep `<remote>/<branch>` for rebase
-            // so `pre-rebase` hooks receive the configured tracking ref name
-            // (issues/532 PL-01).
+            // Anonymous destination-less pulls suppress `refs/remotes/*`
+            // (`FETCH_HEAD`-only, matching Git) and integrate the fetched
+            // commit OID returned via `untracked_oid` (also passed to
+            // `pre-rebase` hooks), while configured remotes keep
+            // `<remote>/<branch>` for `rebase_target` so `pre-rebase` hooks
+            // receive the configured tracking ref name (issues/532 PL-01).
             let merge_target = format!("refs/remotes/{}/{remote_branch}", remote_config.name);
             let rebase_target = if is_anonymous {
                 merge_target.clone()
@@ -1540,6 +1558,8 @@ async fn resolve_pull_target(
                     remote_branch,
                     merge_target,
                     rebase_target,
+                    suppress_tracking: is_anonymous,
+                    explicit_destination: false,
                 },
                 remote_config,
             })
@@ -1595,6 +1615,8 @@ async fn resolve_pull_target(
                         remote_branch: merge_short,
                         rebase_target: merge_target.clone(),
                         merge_target,
+                        suppress_tracking: true,
+                        explicit_destination: false,
                     },
                     remote_config,
                 });
@@ -1623,6 +1645,8 @@ async fn resolve_pull_target(
                         branch_config.remote, remote_branch
                     ),
                     rebase_target: upstream,
+                    suppress_tracking: false,
+                    explicit_destination: false,
                 },
                 remote_config,
             })
@@ -1962,9 +1986,13 @@ fn map_fetch_error_to_cli(error: &fetch::FetchError) -> CliError {
         }
         fetch::FetchError::InvalidRefspec { .. } => CliError::command_usage(error.to_string())
             .with_stable_code(StableErrorCode::CliInvalidArguments),
-        fetch::FetchError::TagConflict { .. } => CliError::failure(error.to_string())
-            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-            .with_hint("pass --force to overwrite the local tag"),
+        fetch::FetchError::TagConflict { tags } => {
+            CliError::failure(format!("refusing to clobber the existing tag(s): {tags}"))
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_hint(
+                    "run 'libra fetch --force' to overwrite the local tag, or pull with an explicit '+<src>:<dst>' refspec",
+                )
+        }
         fetch::FetchError::ConfigRead { .. } => {
             CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
         }
@@ -1994,13 +2022,27 @@ fn map_fetch_error_to_cli(error: &fetch::FetchError) -> CliError {
         | fetch::FetchError::StorageConfig { .. } => {
             CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
         }
+        fetch::FetchError::LazyObjectProbe { source, .. } => {
+            fetch::map_lazy_object_probe_error(error, source)
+        }
         fetch::FetchError::PackDirCreate { .. }
         | fetch::FetchError::PackWrite { .. }
         | fetch::FetchError::UpdateRefs { .. } => {
             CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
         }
-        fetch::FetchError::RefUpdateRejected { .. } => CliError::conflict(error.to_string())
-            .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+        fetch::FetchError::RefUpdateRejected { message } => {
+            let sanitized = message
+                .replace(
+                    "requires '+' in the refspec or --force",
+                    "requires '+' in the refspec (or run 'libra fetch --force' first)",
+                )
+                .replace(
+                    "(use --force to overwrite)",
+                    "(run 'libra fetch --force' to overwrite)",
+                );
+            CliError::conflict(format!("fetch destination update rejected: {sanitized}"))
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+        }
         fetch::FetchError::UnsupportedShallowLocalLibra => CliError::fatal(error.to_string())
             .with_stable_code(StableErrorCode::RepoCorrupt)
             .with_hint(
@@ -2012,6 +2054,11 @@ fn map_fetch_error_to_cli(error: &fetch::FetchError) -> CliError {
         }
         fetch::FetchError::UnsupportedLocalGitSha256 => fetch::map_unsupported_local_git_sha256(),
         fetch::FetchError::GitSourceConfig(error) => fetch::map_git_source_config_error(error),
+        fetch::FetchError::PartialCloneRollbackFailed {
+            remote,
+            written_keys,
+            ..
+        } => fetch::map_partial_clone_rollback_error(error, remote, written_keys),
     }
 }
 
@@ -2631,5 +2678,69 @@ mod tests {
             reason: "unsupported remote scheme 'ftp'".to_string(),
         });
         assert_eq!(url_err.stable_code(), StableErrorCode::CliInvalidTarget);
+    }
+
+    #[test]
+    fn map_fetch_error_to_cli_guides_pull_without_nonexistent_pull_force_flag() {
+        let tag_err = map_fetch_error_to_cli(&fetch::FetchError::TagConflict {
+            tags: "v1.0".to_string(),
+        });
+        assert_eq!(
+            tag_err.stable_code(),
+            StableErrorCode::ConflictOperationBlocked
+        );
+        assert!(
+            !tag_err.message().contains("--force"),
+            "TagConflict pull error message must not suggest nonexistent `pull --force`: {}",
+            tag_err.message()
+        );
+        let tag_json: serde_json::Value =
+            serde_json::from_str(&tag_err.render_json()).expect("valid tag conflict json");
+        let hints = tag_json["hints"].as_array().expect("tag conflict hints");
+        let hint_text = hints
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            hint_text.contains("libra fetch --force") && hint_text.contains("+<src>:<dst>"),
+            "unexpected TagConflict hint: {hint_text}"
+        );
+
+        let non_ff_other = map_fetch_error_to_cli(&fetch::FetchError::RefUpdateRejected {
+            message: "non-fast-forward update to 'refs/heads/other' requires '+' in the refspec or --force"
+                .to_string(),
+        });
+        assert_eq!(
+            non_ff_other.stable_code(),
+            StableErrorCode::ConflictOperationBlocked
+        );
+        assert_eq!(
+            non_ff_other.message(),
+            "fetch destination update rejected: non-fast-forward update to 'refs/heads/other' requires '+' in the refspec (or run 'libra fetch --force' first)"
+        );
+
+        let tag_clobber = map_fetch_error_to_cli(&fetch::FetchError::RefUpdateRejected {
+            message:
+                "would clobber existing tag 'refs/tags/v1' (requires '+' in the refspec or --force)"
+                    .to_string(),
+        });
+        assert_eq!(
+            tag_clobber.message(),
+            "fetch destination update rejected: would clobber existing tag 'refs/tags/v1' (requires '+' in the refspec (or run 'libra fetch --force' first))"
+        );
+
+        let checked_out_non_ff = map_fetch_error_to_cli(&fetch::FetchError::RefUpdateRejected {
+            message: "non-fast-forward update to 'refs/heads/main' requires '+' in the refspec"
+                .to_string(),
+        });
+        assert!(
+            checked_out_non_ff
+                .message()
+                .contains("requires '+' in the refspec")
+                && !checked_out_non_ff.message().contains("--force"),
+            "checked-out non-ff message unexpectedly mentioned --force: {}",
+            checked_out_non_ff.message()
+        );
     }
 }

@@ -399,7 +399,24 @@ pub fn load_valid_journal(index_path: &Path) -> io::Result<Option<ResolveUndoJou
     Ok(load_valid_journal_locked(&lock, index_path))
 }
 
-fn serialize_index_to_bytes(index: &Index, index_path: &Path) -> Result<Vec<u8>, GitError> {
+fn ensure_matching_git_lock(git_lock: &GitIndexLockGuard, index_path: &Path) -> io::Result<()> {
+    let expected_lock = git_lock_path(index_path);
+    if git_lock.path() != expected_lock {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "mismatched Git index lock '{}' for index '{}'",
+                git_lock.path().display(),
+                index_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Serialize `index` into canonical on-disk index bytes using a sibling
+/// temporary file next to `index_path` without modifying `index_path`.
+pub fn serialize_index_to_bytes(index: &Index, index_path: &Path) -> Result<Vec<u8>, GitError> {
     let parent = index_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -411,6 +428,38 @@ fn serialize_index_to_bytes(index: &Index, index_path: &Path) -> Result<Vec<u8>,
     let bytes = fs::read(&temp_path).map_err(GitError::IOError)?;
     drop(temp);
     Ok(bytes)
+}
+
+/// Directly overwrite `index_path` atomically under already-held
+/// [`IndexTxLock`] and [`GitIndexLockGuard`] guards without updating companion
+/// `.resolve-undo` or `.index-tx-epoch` sidecars. Intended for rollback fallback
+/// when companion sidecars are obstructed or unwritable.
+pub fn write_index_atomic_direct_locked(
+    _lock: &IndexTxLock,
+    git_lock: &GitIndexLockGuard,
+    index: &Index,
+    index_path: &Path,
+) -> Result<(), GitError> {
+    ensure_matching_git_lock(git_lock, index_path).map_err(GitError::IOError)?;
+    let bytes = serialize_index_to_bytes(index, index_path)?;
+    write_index_atomic(index_path, &bytes).map_err(GitError::IOError)
+}
+
+/// Directly unlink `index_path` under already-held [`IndexTxLock`] and
+/// [`GitIndexLockGuard`] guards without updating companion `.resolve-undo` or
+/// `.index-tx-epoch` sidecars. Missing files are treated as `Ok(())`. Intended
+/// for rollback fallback when companion sidecars are obstructed or unwritable.
+pub fn remove_index_file_direct_locked(
+    _lock: &IndexTxLock,
+    git_lock: &GitIndexLockGuard,
+    index_path: &Path,
+) -> io::Result<()> {
+    ensure_matching_git_lock(git_lock, index_path)?;
+    match fs::remove_file(index_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 fn read_bounded_journal_backup(jp: &Path) -> Option<Vec<u8>> {

@@ -1550,6 +1550,10 @@ impl ConfigStore for ScopeLockedConfigStore {
         self.inner.set(key, value, encrypted).await
     }
 
+    async fn apply_batch(&self, ops: &[ConfigBatchOp]) -> StorageResult<Vec<ConfigBatchAppliedOp>> {
+        self.inner.apply_batch(ops).await
+    }
+
     async fn add(&self, key: &str, value: &str, encrypted: bool) -> StorageResult<()> {
         self.inner.add(key, value, encrypted).await
     }
@@ -3275,6 +3279,46 @@ pub struct ConfigEntry {
     pub encrypted: bool,
 }
 
+/// One atomic configuration mutation operation applied by
+/// [`ConfigStore::apply_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigBatchOp {
+    /// Upsert a single-valued key, replacing any other-cased ASCII variants.
+    Set {
+        key: String,
+        value: String,
+        encrypted: bool,
+    },
+    /// Insert `(key, value, encrypted)` only when no ASCII-case-insensitive
+    /// variant of `key` currently exists.
+    SetIfAbsent {
+        key: String,
+        value: String,
+        encrypted: bool,
+    },
+    /// Delete every entry matching exact `key`.
+    UnsetAll { key: String },
+    /// Conditionally restore `restore_entries` only if the sole ASCII-case-insensitive
+    /// entry for `expected_key` currently matches `(expected_key, expected_value, expected_encrypted)`.
+    RestoreIfEq {
+        expected_key: String,
+        expected_value: String,
+        expected_encrypted: bool,
+        restore_entries: Vec<ConfigEntry>,
+    },
+}
+
+/// Per-operation outcome and pre-mutation snapshot returned by
+/// [`ConfigStore::apply_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigBatchAppliedOp {
+    /// Whether this operation mutated persisted storage (`false` on no-op or CAS mismatch).
+    pub applied: bool,
+    /// Pre-existing matching entries observed atomically inside the same write
+    /// transaction before this operation executed.
+    pub previous: Vec<ConfigEntry>,
+}
+
 /// One legacy 3-column configuration row stored in `config`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegacyConfigEntry {
@@ -3434,6 +3478,11 @@ pub trait ConfigStore: Send + Sync + std::fmt::Debug {
     /// `encrypted == true` (callers must encrypt first and pass `encrypted =
     /// true` so plaintext is never persisted under an encrypted flag).
     async fn set(&self, key: &str, value: &str, encrypted: bool) -> StorageResult<()>;
+
+    /// Atomically apply a sequence of configuration mutations inside a single
+    /// storage transaction, returning each operation's applied flag and
+    /// pre-mutation entries.
+    async fn apply_batch(&self, ops: &[ConfigBatchOp]) -> StorageResult<Vec<ConfigBatchAppliedOp>>;
 
     /// Append a value for `key` (supports multi-value keys).
     ///
@@ -4308,8 +4357,14 @@ mod tests {
             key: "url".to_string(),
             value: "https://example.com/repo.git".to_string(),
         };
+        let next_repo_version = sq_repo_init
+            .iter()
+            .map(|r| r.version)
+            .max()
+            .unwrap_or(2026112200)
+            + 1;
         let extra_repo_receipt = SchemaVersionReceipt {
-            version: 2026112201,
+            version: next_repo_version,
             name: "rb03_test_receipt".to_string(),
             applied_at: "2026-11-22T00:00:00Z".to_string(),
         };
@@ -11896,5 +11951,166 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
+    #[tokio::test]
+    async fn dual_backend_apply_batch_cas_and_rollback_equivalence() {
+        use std::sync::Arc;
+
+        use tempfile::tempdir;
+
+        use crate::storage::{redb::RedbConfigStore, sqlite::SqliteConfigStore};
+
+        let dir = tempdir().expect("create temp dir for dual-backend apply_batch test");
+        let sqlite_store =
+            SqliteConfigStore::create(&dir.path().join("libra.db"), DatabaseRole::Repository)
+                .await
+                .expect("create SqliteConfigStore");
+        let redb_store = RedbConfigStore::create(
+            dir.path().join("git.gen-00000001.redb"),
+            DatabaseRole::Repository,
+        )
+        .expect("create RedbConfigStore");
+
+        let backends: Vec<Arc<dyn ConfigStore>> =
+            vec![Arc::new(sqlite_store), Arc::new(redb_store)];
+
+        for store in &backends {
+            // Seed pre-existing values before batch mutation.
+            store
+                .set("core.repositoryFormatVersion", "0", false)
+                .await
+                .expect("seed other-cased formatversion");
+            store
+                .set("extensions.partialClone", "upstream", false)
+                .await
+                .expect("seed partialClone");
+
+            let applied = store
+                .apply_batch(&[
+                    ConfigBatchOp::Set {
+                        key: "core.repositoryformatversion".to_string(),
+                        value: "1".to_string(),
+                        encrypted: false,
+                    },
+                    ConfigBatchOp::SetIfAbsent {
+                        key: "extensions.partialclone".to_string(),
+                        value: "origin".to_string(),
+                        encrypted: false,
+                    },
+                    ConfigBatchOp::SetIfAbsent {
+                        key: "remote.origin.promisor".to_string(),
+                        value: "true".to_string(),
+                        encrypted: false,
+                    },
+                    ConfigBatchOp::Set {
+                        key: "remote.origin.partialclonefilter".to_string(),
+                        value: "blob:none".to_string(),
+                        encrypted: false,
+                    },
+                ])
+                .await
+                .expect("apply_batch forward");
+            assert_eq!(applied.len(), 4);
+            assert!(applied[0].applied);
+            assert_eq!(
+                applied[0].previous,
+                vec![ConfigEntry {
+                    key: "core.repositoryFormatVersion".to_string(),
+                    value: "0".to_string(),
+                    encrypted: false,
+                }]
+            );
+            assert!(!applied[1].applied, "SetIfAbsent must not overwrite");
+            assert_eq!(
+                store
+                    .get("extensions.partialClone")
+                    .await
+                    .expect("get partialClone")
+                    .map(|e| e.value),
+                Some("upstream".to_string())
+            );
+            assert!(applied[2].applied);
+            assert!(applied[2].previous.is_empty());
+            assert!(applied[3].applied);
+            assert!(applied[3].previous.is_empty());
+
+            // Simulate a concurrent edit to `remote.origin.partialclonefilter` between
+            // forward persistence and failure rollback.
+            store
+                .set("remote.origin.partialclonefilter", "tree:0", false)
+                .await
+                .expect("concurrent edit");
+
+            let rb = store
+                .apply_batch(&[
+                    ConfigBatchOp::RestoreIfEq {
+                        expected_key: "core.repositoryformatversion".to_string(),
+                        expected_value: "1".to_string(),
+                        expected_encrypted: false,
+                        restore_entries: applied[0].previous.clone(),
+                    },
+                    ConfigBatchOp::RestoreIfEq {
+                        expected_key: "remote.origin.promisor".to_string(),
+                        expected_value: "true".to_string(),
+                        expected_encrypted: false,
+                        restore_entries: Vec::new(),
+                    },
+                    ConfigBatchOp::RestoreIfEq {
+                        expected_key: "remote.origin.partialclonefilter".to_string(),
+                        expected_value: "blob:none".to_string(),
+                        expected_encrypted: false,
+                        restore_entries: Vec::new(),
+                    },
+                ])
+                .await
+                .expect("apply_batch conditional rollback");
+            assert!(rb[0].applied, "format version must restore");
+            assert!(rb[1].applied, "untouched promisor must be unset");
+            assert!(
+                !rb[2].applied,
+                "concurrently edited partialclonefilter must NOT be overwritten"
+            );
+
+            assert_eq!(
+                store
+                    .get("core.repositoryFormatVersion")
+                    .await
+                    .expect("get restored format version"),
+                Some(ConfigEntry {
+                    key: "core.repositoryFormatVersion".to_string(),
+                    value: "0".to_string(),
+                    encrypted: false,
+                })
+            );
+            assert_eq!(
+                store
+                    .get("core.repositoryformatversion")
+                    .await
+                    .expect("get lowercase format version"),
+                None
+            );
+            assert_eq!(
+                store
+                    .get("remote.origin.promisor")
+                    .await
+                    .expect("promisor must be removed"),
+                None
+            );
+            assert_eq!(
+                store
+                    .get("remote.origin.partialclonefilter")
+                    .await
+                    .expect("concurrent edit must remain intact")
+                    .map(|e| e.value),
+                Some("tree:0".to_string())
+            );
+        }
+
+        assert_eq!(
+            backends[0].list_all().await.expect("sqlite list_all"),
+            backends[1].list_all().await.expect("redb list_all")
+        );
     }
 }

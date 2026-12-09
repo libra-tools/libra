@@ -58,11 +58,11 @@ Command Groups:
   Working Tree            status, add, rm, mv, restore, clean, stash, dirty, layer, sparse-view, sparse-checkout, hydrate",
     media_group_entry!(),
     ", lfs, ls-files, check-ignore, check-attr, check-mailmap, worktree, submodule
-  History Inspection      log, shortlog, show, show-ref, format-patch, ls-remote, ls-tree, diff, grep, blame, describe, notes, archive, revision
+  History Inspection      log, shortlog, show, show-ref, show-branch, format-patch, ls-remote, ls-tree, diff, range-diff, grep, blame, describe, name-rev, notes, archive, revision
   Commit And Branching    commit, branch, switch, checkout, tag, merge, mergetool, rebase, reset, cherry-pick, revert, am, rerere, metadata
   Remote And Cloud        remote, fetch, pull, push, open, cloud, cache, credential, bundle, auth, login, logout, whoami, mega2
   AI And Automation       automation, memory, sandbox, agent, review, investigate, service
-  Maintenance And Plumbing fsck, gc, maintenance, repack, pack-refs, commit-graph, logfile, upgrade, cat-file, hash-object, write-tree, mktree, read-tree, update-index, update-ref, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
+  Maintenance And Plumbing fsck, gc, maintenance, repack, pack-refs, commit-graph, logfile, upgrade, cat-file, hash-object, write-tree, mktree, mktag, read-tree, checkout-index, update-index, update-ref, merge-tree, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
   Desktop                 ui
 
 Help Topics:
@@ -331,7 +331,7 @@ async fn validate_repository_format_for_storage(
         return Ok(());
     }
     for (key, value) in extensions {
-        match key.as_str() {
+        match key.to_ascii_lowercase().as_str() {
             "extensions.objectformat" => {
                 let Ok(parsed) = crate::internal::object_format::parse_config_value(&value) else {
                     return Err(CliError::fatal(format!(
@@ -355,6 +355,14 @@ async fn validate_repository_format_for_storage(
                     .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
                 }
             },
+            "extensions.partialclone" => {
+                if value.trim().is_empty() {
+                    return Err(
+                        CliError::fatal(format!("invalid value for '{key}': {value}"))
+                            .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt),
+                    );
+                }
+            }
             // Git's built-in test/no-op extensions (`t0410#3`): valid in v1 repos.
             "extensions.noop" | "extensions.noop-without-value" => {}
             _ => {
@@ -1247,6 +1255,11 @@ enum Commands {
     #[command(about = "List references in a local repository")]
     ShowRef(command::show_ref::ShowRefArgs),
     #[command(
+        about = "Show branches and their commits",
+        after_help = command::show_branch::SHOW_BRANCH_EXAMPLES
+    )]
+    ShowBranch(command::show_branch::ShowBranchArgs),
+    #[command(
         about = "Generate mbox-formatted patch files from commits",
         after_help = command::format_patch::FORMAT_PATCH_EXAMPLES
     )]
@@ -1286,6 +1299,11 @@ enum Commands {
     RevList(command::rev_list::RevListArgs),
     #[command(about = "Show changes between commits, commit and working tree, etc")]
     Diff(command::diff::DiffArgs),
+    #[command(
+        about = "Compare two commit ranges (e.g., two versions of a rebase branch)",
+        after_help = command::range_diff::RANGE_DIFF_EXAMPLES
+    )]
+    RangeDiff(command::range_diff::RangeDiffArgs),
     #[command(about = "Search for patterns in tracked files")]
     Grep(command::grep::GrepArgs),
     #[command(about = "Show author and history of each line of a file")]
@@ -1295,6 +1313,11 @@ enum Commands {
         alias = "desc"
     )]
     Describe(command::describe::DescribeArgs),
+    #[command(
+        about = "Find symbolic names for given revisions",
+        after_help = command::name_rev::NAME_REV_EXAMPLES
+    )]
+    NameRev(command::name_rev::NameRevArgs),
     #[command(
         about = "Add, show, list, or remove notes attached to commits",
         after_help = command::notes::NOTES_EXAMPLES
@@ -1355,6 +1378,11 @@ enum Commands {
     )]
     Mktree(command::mktree::MktreeArgs),
     #[command(
+        about = "Create a tag object with extra validation",
+        after_help = command::mktag::MKTAG_EXAMPLES
+    )]
+    Mktag(command::mktag::MktagArgs),
+    #[command(
         about = "Create a commit object from an existing tree (plumbing; no ref updates)",
         after_help = command::commit_tree::COMMIT_TREE_EXAMPLES,
         name = "commit-tree"
@@ -1365,6 +1393,11 @@ enum Commands {
         after_help = command::read_tree::READ_TREE_EXAMPLES
     )]
     ReadTree(command::read_tree::ReadTreeArgs),
+    #[command(
+        about = "Copy files from the index to the working tree (git checkout-index)",
+        after_help = command::checkout_index::CHECKOUT_INDEX_EXAMPLES
+    )]
+    CheckoutIndex(command::checkout_index::CheckoutIndexArgs),
     #[command(
         about = "Modify the index directly (add/remove/cacheinfo)",
         after_help = command::update_index::UPDATE_INDEX_EXAMPLES
@@ -1409,6 +1442,11 @@ enum Commands {
         after_help = command::merge_file::MERGE_FILE_EXAMPLES
     )]
     MergeFile(command::merge_file::MergeFileArgs),
+    #[command(
+        about = "Perform a merge without touching the index or working tree",
+        after_help = command::merge_tree::MERGE_TREE_EXAMPLES
+    )]
+    MergeTree(command::merge_tree::MergeTreeArgs),
     #[command(
         about = "Find the best common ancestor(s) of two commits",
         after_help = command::merge_base::MERGE_BASE_EXAMPLES
@@ -4159,6 +4197,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Dirty(_)
         | Commands::Checkout(_)
         | Commands::Switch(_)
+        | Commands::CheckoutIndex(_)
         | Commands::Mergetool(_)
         | Commands::MergeFile(_)
         | Commands::Apply(_)
@@ -4346,6 +4385,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::HashObject(_)
         | Commands::WriteTree(_)
         | Commands::Mktree(_)
+        | Commands::Mktag(_)
         | Commands::CommitTree(_)
         | Commands::FastImport(_)
         | Commands::IndexPack(_)
@@ -4353,6 +4393,13 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::MultiPackIndex(_)
         | Commands::ReceivePack(_)
         | Commands::Bundle(_) => Repository,
+        Commands::MergeTree(args) => {
+            if args.trivial_merge {
+                ReadOnly
+            } else {
+                Repository
+            }
+        }
         Commands::Cloud(args) => {
             if args.is_managed() {
                 ReadOnly
@@ -4381,10 +4428,12 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::LsRemote(_)
         | Commands::UploadPack(_)
         | Commands::ShowRef(_)
+        | Commands::ShowBranch(_)
         | Commands::ForEachRef(_)
         | Commands::RevParse(_)
         | Commands::RevList(_)
         | Commands::Diff(_)
+        | Commands::RangeDiff(_)
         | Commands::DiffTree(_)
         | Commands::DiffIndex(_)
         | Commands::DiffFiles(_)
@@ -4394,6 +4443,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Grep(_)
         | Commands::Blame(_)
         | Commands::Describe(_)
+        | Commands::NameRev(_)
         | Commands::Show(_)
         | Commands::Shortlog(_)
         | Commands::CatFile(_)
@@ -4654,6 +4704,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         Commands::ReadTree(args) => !args.dry_run,
         Commands::Restore(_)
         | Commands::Checkout(_)
+        | Commands::CheckoutIndex(_)
         | Commands::Switch(_)
         | Commands::Apply(_)
         | Commands::UpdateIndex(_)
@@ -4710,6 +4761,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::FastImport(_)
         | Commands::WriteTree(_)
         | Commands::Mktree(_)
+        | Commands::Mktag(_)
         | Commands::CommitTree(_)
         | Commands::PackObjects(_)
         | Commands::MultiPackIndex(_)
@@ -4788,6 +4840,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::PackRefs(_)
         | Commands::Maintenance(_)
         | Commands::File(_) => true,
+        Commands::MergeTree(args) => !args.trivial_merge,
         Commands::CommitGraph(args) => matches!(
             args.command,
             command::commit_graph::CommitGraphSubcommand::Write(_)
@@ -4830,10 +4883,12 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::LsRemote(_)
         | Commands::UploadPack(_)
         | Commands::ShowRef(_)
+        | Commands::ShowBranch(_)
         | Commands::ForEachRef(_)
         | Commands::RevParse(_)
         | Commands::RevList(_)
         | Commands::Diff(_)
+        | Commands::RangeDiff(_)
         | Commands::DiffTree(_)
         | Commands::DiffIndex(_)
         | Commands::DiffFiles(_)
@@ -4843,6 +4898,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::Grep(_)
         | Commands::Blame(_)
         | Commands::Describe(_)
+        | Commands::NameRev(_)
         | Commands::Show(_)
         | Commands::Shortlog(_)
         | Commands::CatFile(_)
@@ -5654,6 +5710,7 @@ fn command_requires_work_tree(
         | Commands::Add(_)
         | Commands::Commit(_)
         | Commands::Checkout(_)
+        | Commands::CheckoutIndex(_)
         | Commands::Switch(_)
         | Commands::Restore(_)
         | Commands::Rm(_)
@@ -5716,6 +5773,9 @@ fn command_requires_work_tree(
         | Commands::Shortlog(_)
         | Commands::Show(_)
         | Commands::ShowRef(_)
+        | Commands::ShowBranch(_)
+        | Commands::RangeDiff(_)
+        | Commands::NameRev(_)
         | Commands::FormatPatch(_)
         | Commands::Mailinfo(_)
         | Commands::ForEachRef(_)
@@ -5740,6 +5800,7 @@ fn command_requires_work_tree(
         | Commands::HashObject(_)
         | Commands::WriteTree(_)
         | Commands::Mktree(_)
+        | Commands::Mktag(_)
         | Commands::CommitTree(_)
         | Commands::ReadTree(_)
         | Commands::UpdateIndex(_)
@@ -5750,6 +5811,7 @@ fn command_requires_work_tree(
         | Commands::Branch(_)
         | Commands::Tag(_)
         | Commands::MergeFile(_)
+        | Commands::MergeTree(_)
         | Commands::MergeBase(_)
         | Commands::FmtMergeMsg(_)
         | Commands::DiffTree(_)
@@ -7919,6 +7981,9 @@ async fn parse_async_scoped_inner(
                 Commands::ShowRef(cmd_args) => {
                     command::show_ref::execute_safe(cmd_args, &output).await?
                 }
+                Commands::ShowBranch(cmd_args) => {
+                    command::show_branch::execute_safe(cmd_args, &output).await?
+                }
                 Commands::FormatPatch(cmd_args) => {
                     command::format_patch::execute_safe(cmd_args, &output).await?
                 }
@@ -7961,6 +8026,9 @@ async fn parse_async_scoped_inner(
                 Commands::MergeFile(cmd_args) => {
                     command::merge_file::execute_safe(cmd_args, &output).await?
                 }
+                Commands::MergeTree(cmd_args) => {
+                    command::merge_tree::execute_safe(cmd_args, &output).await?
+                }
                 Commands::MergeBase(cmd_args) => {
                     command::merge_base::execute_safe(cmd_args, &output).await?
                 }
@@ -8001,6 +8069,9 @@ async fn parse_async_scoped_inner(
                 Commands::Describe(cmd_args) => {
                     command::describe::execute_safe(cmd_args, &output).await?
                 }
+                Commands::NameRev(cmd_args) => {
+                    command::name_rev::execute_safe(cmd_args, &output).await?
+                }
                 Commands::Notes(cmd_args) => {
                     command::notes::execute_safe(cmd_args, &output, &utf8_argv).await?
                 }
@@ -8038,11 +8109,17 @@ async fn parse_async_scoped_inner(
                 Commands::Mktree(cmd_args) => {
                     command::mktree::execute_safe(cmd_args, &output).await?
                 }
+                Commands::Mktag(cmd_args) => {
+                    command::mktag::execute_safe(cmd_args, &output).await?
+                }
                 Commands::CommitTree(cmd_args) => {
                     command::commit_tree::execute_safe(cmd_args, &output).await?
                 }
                 Commands::ReadTree(cmd_args) => {
                     command::read_tree::execute_safe(cmd_args, &output).await?
+                }
+                Commands::CheckoutIndex(cmd_args) => {
+                    command::checkout_index::execute_safe(cmd_args, &output).await?
                 }
                 Commands::UpdateIndex(cmd_args) => {
                     command::update_index::execute_safe(cmd_args, &output).await?
@@ -8117,6 +8194,9 @@ async fn parse_async_scoped_inner(
                     command::commit_graph::execute_safe(cmd_args, &output).await?
                 }
                 Commands::Diff(cmd_args) => command::diff::execute_safe(cmd_args, &output).await?,
+                Commands::RangeDiff(cmd_args) => {
+                    command::range_diff::execute_safe(cmd_args, &output).await?
+                }
                 Commands::Grep(cmd_args) => {
                     command::grep::execute_safe_with_resolution(
                         cmd_args,
@@ -11316,10 +11396,16 @@ mod tests {
             ("ls-tree", vec!["libra", "ls-tree", "HEAD"], false),
             ("ls-remote", vec!["libra", "ls-remote", "origin"], false),
             ("show-ref", vec!["libra", "show-ref"], false),
+            ("show-branch", vec!["libra", "show-branch"], false),
             ("for-each-ref", vec!["libra", "for-each-ref"], false),
             ("rev-parse", vec!["libra", "rev-parse", "HEAD"], false),
             ("rev-list", vec!["libra", "rev-list", "HEAD"], false),
             ("diff", vec!["libra", "diff"], false),
+            (
+                "range-diff",
+                vec!["libra", "range-diff", "HEAD~1...HEAD"],
+                false,
+            ),
             ("diff-tree", vec!["libra", "diff-tree", "HEAD"], false),
             ("diff-index", vec!["libra", "diff-index", "HEAD"], false),
             ("diff-files", vec!["libra", "diff-files"], false),
@@ -11329,10 +11415,34 @@ mod tests {
                 vec!["libra", "merge-base", "HEAD", "HEAD"],
                 false,
             ),
+            (
+                "merge-tree",
+                vec!["libra", "merge-tree", "main", "topic"],
+                true,
+            ),
+            (
+                "merge-tree",
+                vec![
+                    "libra",
+                    "merge-tree",
+                    "--trivial-merge",
+                    "base",
+                    "main",
+                    "topic",
+                ],
+                false,
+            ),
+            (
+                "checkout-index",
+                vec!["libra", "checkout-index", "-a"],
+                true,
+            ),
+            ("mktag", vec!["libra", "mktag"], true),
             ("fmt-merge-msg", vec!["libra", "fmt-merge-msg"], false),
             ("grep", vec!["libra", "grep", "pat"], false),
             ("blame", vec!["libra", "blame", "a.txt"], false),
             ("describe", vec!["libra", "describe"], false),
+            ("name-rev", vec!["libra", "name-rev", "HEAD"], false),
             ("show", vec!["libra", "show"], false),
             ("shortlog", vec!["libra", "shortlog"], false),
             ("cat-file", vec!["libra", "cat-file", "-t", "HEAD"], false),

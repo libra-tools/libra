@@ -2530,19 +2530,21 @@ fn decode_spool_envelope(bytes: &[u8], resolve: SpoolReplayResolver) -> Result<D
         .get("display_batch_limit")
         .and_then(|limit| limit.as_u64())
         .and_then(|limit| u32::try_from(limit).ok());
-    // A hook that ran with a capture budget is replayed inside the
-    // consumer's own capture window: a provider that owns its export window
-    // keeps that budget, every other replay gets the consumer budget. A hook
-    // run without a budget is replayed without one, as it would have run
-    // in-process; its database waits use the 30-second connection timeout.
+    // Spool replay runs offline/asynchronously, so it must use at least the
+    // 30-second ADR-CQ-03 consumer window even for providers with a tighter
+    // realtime hook budget (such as Pi's 1500 ms delivery window). Returning a
+    // budget here also prevents `effective_capture_deadline` from re-injecting a
+    // tighter realtime budget when `hook_deadline == false`.
     let hook_deadline = value
         .get("hook_deadline")
         .and_then(|flag| flag.as_bool())
         .unwrap_or(true);
-    let deadline = if hook_deadline {
+    let deadline = if hook_deadline || binding.missing_host_capture_budget().is_some() {
         let budget = binding
             .missing_host_capture_budget()
-            .unwrap_or(SPOOL_REPLAY_CAPTURE_BUDGET);
+            .map_or(SPOOL_REPLAY_CAPTURE_BUDGET, |provider_budget| {
+                provider_budget.max(SPOOL_REPLAY_CAPTURE_BUDGET)
+            });
         Some(
             CaptureDeadline::from_budget_millis(
                 u64::try_from(budget.as_millis())

@@ -125,6 +125,12 @@ const VISIBLE_COMMANDS: &[&str] = &[
     "revision",
     "auth",
     "ui",
+    "checkout-index",
+    "merge-tree",
+    "mktag",
+    "name-rev",
+    "range-diff",
+    "show-branch",
 ];
 
 #[test]

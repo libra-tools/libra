@@ -4024,7 +4024,17 @@ fn pl01_anonymous_rebase_hook_arg() {
 
     f1.env.ok(&f1.repo, &["pull", "--rebase", ".", "side"]);
     let log = fs::read_to_string(&hook_log).expect("read pre-rebase hook log");
-    assert_eq!(log, "refs/remotes/local/side:\n");
+    assert_eq!(log, format!("{}:\n", f1.c1));
+    assert!(
+        f1.env
+            .ok(
+                &f1.repo,
+                &["for-each-ref", "--format=%(refname)", "refs/remotes"]
+            )
+            .trim()
+            .is_empty(),
+        "anonymous pull --rebase must keep FETCH_HEAD-only semantics and create no refs/remotes/*"
+    );
 }
 
 #[test]
@@ -8136,4 +8146,438 @@ fn mp201_ac8_divergent_branches_without_config_refuses_with_guidance() {
     );
     let parents = f2.env.ok(&f2.d, &["log", "-1", "--format=%P"]);
     assert_eq!(parents.split_whitespace().count(), 2);
+}
+
+#[test]
+fn pull_explicit_branch_src_dst_refspec_merges() {
+    // 1. Configured remote with explicit full `refs/heads/<src>:refs/heads/<dst>`.
+    let f2 = PlFixtureF2::new();
+    f2.env.commit(&f2.d, "local-div.txt", "local\n", "local");
+    let out = f2.env.run(
+        &f2.d,
+        &[
+            "pull",
+            "--no-rebase",
+            "origin",
+            "refs/heads/feat:refs/heads/fetched-feat",
+        ],
+    );
+    assert_cli_success(
+        &out,
+        "pull --no-rebase origin refs/heads/feat:refs/heads/fetched-feat",
+    );
+    assert_eq!(
+        f2.env
+            .ok(&f2.d, &["rev-parse", "--verify", "refs/heads/fetched-feat"]),
+        f2.f1
+    );
+    let head_parents = f2.env.ok(&f2.d, &["log", "-1", "--format=%P"]);
+    assert_eq!(
+        head_parents.split_whitespace().count(),
+        2,
+        "explicit branch src:dst merge must produce a 2-parent merge commit: {head_parents:?}"
+    );
+    assert!(f2.d.join("f1.txt").exists(), "merged feat content missing");
+    let remote_refs = f2.env.ok(
+        &f2.d,
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+    );
+    assert!(
+        !remote_refs.contains(':'),
+        "explicit branch src:dst pull must never synthesize colon tracking refs: {remote_refs}"
+    );
+
+    // 2. Anonymous path with forced short `+feat:fetched-anon`.
+    let f2_anon = PlFixtureF2::new();
+    f2_anon
+        .env
+        .commit(&f2_anon.d, "local-anon.txt", "local\n", "local anon");
+    let anon_out = f2_anon.env.run(
+        &f2_anon.d,
+        &["pull", "--no-rebase", "../up", "+feat:fetched-anon"],
+    );
+    assert_cli_success(&anon_out, "pull --no-rebase ../up +feat:fetched-anon");
+    assert_eq!(
+        f2_anon.env.ok(
+            &f2_anon.d,
+            &["rev-parse", "--verify", "refs/heads/fetched-anon"]
+        ),
+        f2_anon.f1
+    );
+    let anon_parents = f2_anon.env.ok(&f2_anon.d, &["log", "-1", "--format=%P"]);
+    assert_eq!(
+        anon_parents.split_whitespace().count(),
+        2,
+        "anonymous explicit branch +src:dst merge must integrate into HEAD: {anon_parents:?}"
+    );
+    assert!(
+        f2_anon.d.join("f1.txt").exists(),
+        "anonymous merged feat content missing"
+    );
+    let anon_remote_refs = f2_anon.env.ok(
+        &f2_anon.d,
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+    );
+    assert!(
+        !anon_remote_refs.contains("refs/remotes/up") && !anon_remote_refs.contains(':'),
+        "anonymous explicit src:dst must only write explicit destination ref: {anon_remote_refs}"
+    );
+}
+
+#[test]
+fn pull_explicit_branch_src_dst_refspec_rebases() {
+    // 1. Configured remote with explicit `refs/heads/feat:refs/heads/rebased-feat`.
+    let f2 = PlFixtureF2::new();
+    f2.env.commit(&f2.d, "local-rb.txt", "local\n", "local rb");
+    let out = f2.env.run(
+        &f2.d,
+        &[
+            "pull",
+            "--rebase",
+            "origin",
+            "refs/heads/feat:refs/heads/rebased-feat",
+        ],
+    );
+    assert_cli_success(
+        &out,
+        "pull --rebase origin refs/heads/feat:refs/heads/rebased-feat",
+    );
+    assert_eq!(
+        f2.env
+            .ok(&f2.d, &["rev-parse", "--verify", "refs/heads/rebased-feat"]),
+        f2.f1
+    );
+    assert_eq!(
+        f2.env.ok(&f2.d, &["rev-parse", "HEAD~2"]),
+        f2.f1,
+        "configured explicit branch src:dst rebase must replay onto fetched target"
+    );
+    assert_eq!(
+        f2.env
+            .ok(&f2.d, &["rev-list", "--merges", "--count", "HEAD"]),
+        "0"
+    );
+    assert!(
+        f2.d.join("f1.txt").exists()
+            && f2.d.join("m2.txt").exists()
+            && f2.d.join("local-rb.txt").exists(),
+        "rebased worktree should preserve both upstream and replayed files"
+    );
+    let remote_refs = f2.env.ok(
+        &f2.d,
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+    );
+    assert!(
+        !remote_refs.contains(':'),
+        "explicit branch src:dst rebase must never synthesize colon tracking refs: {remote_refs}"
+    );
+
+    // 2. Anonymous path with explicit `feat:rebased-anon`.
+    let f2_anon = PlFixtureF2::new();
+    f2_anon
+        .env
+        .commit(&f2_anon.d, "local-anon-rb.txt", "local\n", "local anon rb");
+    let anon_out = f2_anon.env.run(
+        &f2_anon.d,
+        &["pull", "--rebase", "../up", "feat:rebased-anon"],
+    );
+    assert_cli_success(&anon_out, "pull --rebase ../up feat:rebased-anon");
+    assert_eq!(
+        f2_anon.env.ok(
+            &f2_anon.d,
+            &["rev-parse", "--verify", "refs/heads/rebased-anon"]
+        ),
+        f2_anon.f1
+    );
+    assert_eq!(
+        f2_anon.env.ok(&f2_anon.d, &["rev-parse", "HEAD~2"]),
+        f2_anon.f1,
+        "anonymous explicit branch src:dst rebase must replay onto fetched target"
+    );
+    assert_eq!(
+        f2_anon
+            .env
+            .ok(&f2_anon.d, &["rev-list", "--merges", "--count", "HEAD"]),
+        "0"
+    );
+    assert!(
+        f2_anon.d.join("f1.txt").exists()
+            && f2_anon.d.join("m2.txt").exists()
+            && f2_anon.d.join("local-anon-rb.txt").exists(),
+        "anonymous rebased worktree should preserve both upstream and replayed files"
+    );
+    let anon_remote_refs = f2_anon.env.ok(
+        &f2_anon.d,
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+    );
+    assert!(
+        !anon_remote_refs.contains("refs/remotes/up") && !anon_remote_refs.contains(':'),
+        "anonymous explicit src:dst rebase must only write explicit destination ref: {anon_remote_refs}"
+    );
+}
+
+#[test]
+fn pull_explicit_checked_out_branch_dst_fast_forwards_configured_and_anonymous() {
+    // 1. Configured remote `origin main:main` while `main` is checked out (merge/ff).
+    let f2 = PlFixtureF2::new();
+    f2.env.ok(&f2.d, &["reset", "--hard", &f2.m1]);
+    let new_up = f2
+        .env
+        .commit(&f2.up, "ff-checked-out.txt", "up-ff\n", "up ff");
+    let out = f2
+        .env
+        .run(&f2.d, &["pull", "--no-rebase", "origin", "main:main"]);
+    assert_cli_success(&out, "pull --no-rebase origin main:main");
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), new_up);
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "refs/heads/main"]), new_up);
+    assert_eq!(
+        fs::read_to_string(f2.d.join("ff-checked-out.txt")).unwrap(),
+        "up-ff\n"
+    );
+    assert_eq!(f2.env.ok(&f2.d, &["status", "--porcelain"]), "");
+
+    // 2. Configured remote `origin main:main` with `--rebase` (fast-forwards cleanly).
+    let new_up2 = f2
+        .env
+        .commit(&f2.up, "rb-checked-out.txt", "up-rb\n", "up rb");
+    let rb_out = f2
+        .env
+        .run(&f2.d, &["pull", "--rebase", "origin", "main:main"]);
+    assert_cli_success(&rb_out, "pull --rebase origin main:main");
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), new_up2);
+    assert_eq!(
+        fs::read_to_string(f2.d.join("rb-checked-out.txt")).unwrap(),
+        "up-rb\n"
+    );
+    assert_eq!(f2.env.ok(&f2.d, &["status", "--porcelain"]), "");
+
+    // 3. Anonymous repository `../up main:main` while `main` is checked out.
+    let f2_anon = PlFixtureF2::new();
+    f2_anon
+        .env
+        .ok(&f2_anon.d, &["reset", "--hard", &f2_anon.m1]);
+    let anon_up = f2_anon
+        .env
+        .commit(&f2_anon.up, "anon-ff.txt", "anon-up\n", "anon up");
+    let anon_out = f2_anon
+        .env
+        .run(&f2_anon.d, &["pull", "--no-rebase", "../up", "main:main"]);
+    assert_cli_success(&anon_out, "pull --no-rebase ../up main:main");
+    assert_eq!(f2_anon.env.ok(&f2_anon.d, &["rev-parse", "HEAD"]), anon_up);
+    assert_eq!(
+        f2_anon
+            .env
+            .ok(&f2_anon.d, &["rev-parse", "refs/heads/main"]),
+        anon_up
+    );
+    assert_eq!(
+        fs::read_to_string(f2_anon.d.join("anon-ff.txt")).unwrap(),
+        "anon-up\n"
+    );
+    assert_eq!(f2_anon.env.ok(&f2_anon.d, &["status", "--porcelain"]), "");
+    let anon_remote_refs = f2_anon.env.ok(
+        &f2_anon.d,
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+    );
+    assert!(
+        !anon_remote_refs.contains("refs/remotes/up"),
+        "anonymous checked-out main:main pull must not create refs/remotes/up/*: {anon_remote_refs}"
+    );
+}
+
+#[test]
+fn pull_explicit_checked_out_branch_dst_rejects_non_ff_dirty_and_integrates_forced() {
+    // 1. Diverged checked-out `main` without `+` must reject non-fast-forward `main:main`.
+    let f2 = PlFixtureF2::new();
+    let up_tip = f2.env.commit(&f2.up, "up-div.txt", "up-div\n", "up div");
+    let loc_tip = f2.env.commit(&f2.d, "loc-div.txt", "loc-div\n", "loc div");
+    let non_ff = f2
+        .env
+        .run(&f2.d, &["pull", "--no-rebase", "origin", "main:main"]);
+    assert!(
+        !non_ff.status.success(),
+        "non-fast-forward checked-out main:main without '+' must fail"
+    );
+    let (_human, report) = parse_cli_error_stderr(&non_ff.stderr);
+    assert_eq!(report.error_code, "LBR-CONFLICT-002");
+    assert!(
+        report.message.contains("non-fast-forward")
+            && report.message.contains("requires '+' in the refspec")
+            && !report.message.contains("--force"),
+        "expected pull-specific non-fast-forward '+' message without '--force', got: {}",
+        report.message
+    );
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD"]), loc_tip);
+    assert!(!f2.d.join("up-div.txt").exists());
+
+    // 2. Diverged checked-out `main` with `+main:main` + `--no-rebase` merges cleanly.
+    let forced_merge = f2
+        .env
+        .run(&f2.d, &["pull", "--no-rebase", "origin", "+main:main"]);
+    assert_cli_success(&forced_merge, "pull --no-rebase origin +main:main");
+    let parents = f2.env.ok(&f2.d, &["log", "-1", "--format=%P"]);
+    assert_eq!(
+        parents.split_whitespace().count(),
+        2,
+        "forced checked-out +main:main merge must create a 2-parent merge commit: {parents:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(f2.d.join("up-div.txt")).unwrap(),
+        "up-div\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f2.d.join("loc-div.txt")).unwrap(),
+        "loc-div\n"
+    );
+
+    // 3. Diverged checked-out `main` with `+main:main` + `--rebase` replays local commit onto upstream.
+    let f2_rb = PlFixtureF2::new();
+    let up_rb = f2_rb.env.commit(&f2_rb.up, "up-rb.txt", "up-rb\n", "up rb");
+    let _loc_rb = f2_rb
+        .env
+        .commit(&f2_rb.d, "loc-rb.txt", "loc-rb\n", "loc rb");
+    let forced_rb = f2_rb
+        .env
+        .run(&f2_rb.d, &["pull", "--rebase", "origin", "+main:main"]);
+    assert_cli_success(&forced_rb, "pull --rebase origin +main:main");
+    assert_eq!(f2_rb.env.ok(&f2_rb.d, &["rev-parse", "HEAD~1"]), up_rb);
+    assert_eq!(
+        f2_rb
+            .env
+            .ok(&f2_rb.d, &["rev-list", "--merges", "--count", "HEAD"]),
+        "0"
+    );
+    assert!(f2_rb.d.join("up-rb.txt").exists() && f2_rb.d.join("loc-rb.txt").exists());
+
+    // 4. Fast-forwardable checked-out `main` with dirty overlapping file fails before moving HEAD.
+    let f2_dirty = PlFixtureF2::new();
+    f2_dirty
+        .env
+        .ok(&f2_dirty.d, &["reset", "--hard", &f2_dirty.m1]);
+    let base_head = f2_dirty.env.ok(&f2_dirty.d, &["rev-parse", "HEAD"]);
+    f2_dirty
+        .env
+        .commit(&f2_dirty.up, "m2.txt", "up-overlap\n", "up overlap");
+    fs::write(f2_dirty.d.join("m2.txt"), "dirty local\n").unwrap();
+    let dirty_out = f2_dirty
+        .env
+        .run(&f2_dirty.d, &["pull", "--no-rebase", "origin", "main:main"]);
+    assert!(
+        !dirty_out.status.success(),
+        "dirty overlapping file must stop checked-out main:main fast-forward"
+    );
+    assert_eq!(
+        f2_dirty.env.ok(&f2_dirty.d, &["rev-parse", "HEAD"]),
+        base_head
+    );
+    assert_eq!(
+        fs::read_to_string(f2_dirty.d.join("m2.txt")).unwrap(),
+        "dirty local\n"
+    );
+    assert!(!up_tip.is_empty());
+
+    // 5. Diverged non-checked-out destination `main:other` without `+` rewrites fetch's
+    //    `--force` suffix so pull never recommends an unavailable `pull --force` flag.
+    let f2_other = PlFixtureF2::new();
+    f2_other.env.ok(&f2_other.d, &["switch", "-c", "other"]);
+    let other_tip = f2_other
+        .env
+        .commit(&f2_other.d, "other-only.txt", "other\n", "other only");
+    f2_other.env.ok(&f2_other.d, &["switch", "main"]);
+    f2_other
+        .env
+        .commit(&f2_other.up, "up-other.txt", "up-other\n", "up other");
+    let non_ff_other = f2_other.env.run(
+        &f2_other.d,
+        &["pull", "--no-rebase", "origin", "main:other"],
+    );
+    assert!(
+        !non_ff_other.status.success(),
+        "non-fast-forward explicit pull into non-checked-out 'other' without '+' must fail"
+    );
+    let (_human_other, report_other) = parse_cli_error_stderr(&non_ff_other.stderr);
+    assert_eq!(report_other.error_code, "LBR-CONFLICT-002");
+    assert!(
+        report_other
+            .message
+            .contains("requires '+' in the refspec (or run 'libra fetch --force' first)")
+            && !report_other.message.contains("or --force"),
+        "expected pull-aware RefUpdateRejected wording without 'or --force', got: {}",
+        report_other.message
+    );
+    assert_eq!(
+        f2_other
+            .env
+            .ok(&f2_other.d, &["rev-parse", "refs/heads/other"]),
+        other_tip
+    );
+}
+
+#[test]
+fn pull_explicit_checked_out_branch_dst_still_rejects_other_worktree() {
+    let f2 = PlFixtureF2::new();
+    f2.env.commit(&f2.up, "up-wt.txt", "up-wt\n", "up wt");
+    let wt_path = f2.d.parent().unwrap().join("wt-other");
+    let wt_add = f2.env.run(
+        &f2.d,
+        &[
+            "worktree",
+            "add",
+            "other-wt",
+            "--path",
+            wt_path.to_str().unwrap(),
+        ],
+    );
+    assert_cli_success(&wt_add, "worktree add");
+    let sw = f2.env.run(&wt_path, &["switch", "-c", "other"]);
+    assert_cli_success(&sw, "switch -c other in linked worktree");
+
+    let out = f2
+        .env
+        .run(&f2.d, &["pull", "--no-rebase", "origin", "main:other"]);
+    assert!(
+        !out.status.success(),
+        "explicit pull into branch checked out in another worktree must fail"
+    );
+    let (_human, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CONFLICT-002");
+    assert!(
+        report
+            .message
+            .contains("refusing to fetch into checked-out branch 'refs/heads/other'"),
+        "expected linked-worktree checked-out refusal, got: {}",
+        report.message
+    );
+}
+
+#[test]
+fn pull_explicit_full_tag_refspec_reports_parsed_upstream_and_checked_out_dst() {
+    let (_root, dest, peeled) = pull_tag_fixture();
+    let json_out = run_libra_command(
+        &["--json", "pull", "origin", "refs/tags/v1:refs/heads/tmp"],
+        &dest,
+    );
+    assert_cli_success(&json_out, "--json pull tag refspec");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid pull --json output");
+    assert_eq!(parsed["data"]["upstream"], "origin/v1");
+    let head_tmp =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dest).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_tmp, peeled);
+
+    // Also pull the tag directly into the checked-out `main` branch on a fresh fixture.
+    let (_root2, dest2, peeled2) = pull_tag_fixture();
+    let checked_out =
+        run_libra_command(&["pull", "origin", "refs/tags/v1:refs/heads/main"], &dest2);
+    assert_cli_success(&checked_out, "pull tag into checked-out main");
+    let head2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dest2).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(head2, peeled2);
+    assert_eq!(
+        fs::read_to_string(dest2.join("f.txt")).unwrap(),
+        "advanced\n"
+    );
 }

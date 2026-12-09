@@ -2130,6 +2130,13 @@ mod receive_config_store_tests {
             Ok(())
         }
 
+        async fn apply_batch(
+            &self,
+            _ops: &[crate::storage::ConfigBatchOp],
+        ) -> StorageResult<Vec<crate::storage::ConfigBatchAppliedOp>> {
+            Ok(Vec::new())
+        }
+
         async fn add(&self, _key: &str, _value: &str, _encrypted: bool) -> StorageResult<()> {
             Ok(())
         }

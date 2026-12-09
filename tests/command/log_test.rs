@@ -9667,7 +9667,7 @@ fn word_diff_and_color_words() {
     // AC3: `--color-words` colours the changed tokens.
     assert_eq!(
         patch_body(&["--color=always", "--color-words"]),
-        "\u{1b}[31mfoo_bar\u{1b}[0m\u{1b}[32mfoo_BAR\u{1b}[0m baz \u{1b}[31mqux\u{1b}[0m\u{1b}[32mQUX\u{1b}[0m\n",
+        "\u{1b}[31mfoo_bar\u{1b}[m\u{1b}[32mfoo_BAR\u{1b}[m baz \u{1b}[31mqux\u{1b}[m\u{1b}[32mQUX\u{1b}[m\n",
         "AC3"
     );
     // AC4: an explicit word regex changes the token boundaries.
@@ -9679,7 +9679,7 @@ fn word_diff_and_color_words() {
     // AC5: the regex also applies to `--color-words=<regex>`.
     assert_eq!(
         patch_body(&["--color=always", "--color-words=[A-Za-z]+"]),
-        "foo_\u{1b}[31mbar\u{1b}[0m\u{1b}[32mBAR\u{1b}[0m baz \u{1b}[31mqux\u{1b}[0m\u{1b}[32mQUX\u{1b}[0m\n",
+        "foo_\u{1b}[31mbar\u{1b}[m\u{1b}[32mBAR\u{1b}[m baz \u{1b}[31mqux\u{1b}[m\u{1b}[32mQUX\u{1b}[m\n",
         "AC5"
     );
     // AC6: `--color-words` wins over `--word-diff=plain`.
@@ -9755,7 +9755,7 @@ fn show_word_diff_and_color_words() {
     // AC3: colour-words.
     assert_eq!(
         body(&["--color=always", "--color-words"]),
-        "\u{1b}[31mfoo_bar\u{1b}[0m\u{1b}[32mfoo_BAR\u{1b}[0m baz \u{1b}[31mqux\u{1b}[0m\u{1b}[32mQUX\u{1b}[0m\n",
+        "\u{1b}[31mfoo_bar\u{1b}[m\u{1b}[32mfoo_BAR\u{1b}[m baz \u{1b}[31mqux\u{1b}[m\u{1b}[32mQUX\u{1b}[m\n",
         "AC3"
     );
     // AC4: explicit regex.
@@ -9767,7 +9767,7 @@ fn show_word_diff_and_color_words() {
     // AC5: regex colour-words.
     assert_eq!(
         body(&["--color=always", "--color-words=[A-Za-z]+"]),
-        "foo_\u{1b}[31mbar\u{1b}[0m\u{1b}[32mBAR\u{1b}[0m baz \u{1b}[31mqux\u{1b}[0m\u{1b}[32mQUX\u{1b}[0m\n",
+        "foo_\u{1b}[31mbar\u{1b}[m\u{1b}[32mBAR\u{1b}[m baz \u{1b}[31mqux\u{1b}[m\u{1b}[32mQUX\u{1b}[m\n",
         "AC5"
     );
     // AC6: `--color-words` wins over `--word-diff=plain`.
@@ -11786,15 +11786,15 @@ fn log_pretty_date_placeholders_and_human_date_tc1733() {
     // 2. Same year, outside 5-day window (6 days ago if day-of-year >= 10, else +6 days)
     // 3. Recent 2 days ago in non-UTC offset (-0500)
     // 4. Recent 2 hours ago (110m -> "2 hours ago", 20m margin to next threshold)
-    // 5. Recent 13 minutes ago (790s -> "13 minutes ago", 20s margin)
-    // 6. Future same-day (+120s -> "in the future")
+    // 5. Recent 13 minutes ago (760s sampled right before the commit -> "13 minutes ago", ~49s margin)
+    // 6. Future same-day (+120s sampled right before the commit -> "in the future")
     let local_tz = if tz_env == "UTC" { "+0000" } else { "+0800" };
     let same_year_other_day = if chrono::Datelike::ordinal(&now_utc) >= 10 {
         now - 6 * 86_400
     } else {
         now + 6 * 86_400
     };
-    let cases = [
+    let mut cases = vec![
         (
             "old-year",
             "1599134400 +0200".to_string(),
@@ -11815,19 +11815,9 @@ fn log_pretty_date_placeholders_and_human_date_tc1733() {
             format!("{} {local_tz}", now - 110 * 60),
             format!("{} {local_tz}", now - 110 * 60),
         ),
-        (
-            "thirteen-min-ago",
-            format!("{} {local_tz}", now - 13 * 60 - 10),
-            format!("{} {local_tz}", now - 13 * 60 - 10),
-        ),
-        (
-            "future-same-day",
-            format!("{} {local_tz}", now + 120),
-            format!("{} {local_tz}", now + 120),
-        ),
     ];
 
-    for (label, author_date, committer_date) in &cases {
+    let commit_pair = |label: &str, author_date: &str, committer_date: &str| {
         std::fs::write(repo.join("f.txt"), format!("{label}\n")).expect("write libra f");
         assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "libra add");
         assert_cli_success(
@@ -11846,6 +11836,26 @@ fn log_pretty_date_placeholders_and_human_date_tc1733() {
         std::fs::write(git_repo.join("f.txt"), format!("{label}\n")).expect("write git f");
         run_git(&["add", "f.txt"], author_date, committer_date);
         run_git(&["commit", "-q", "-m", label], author_date, committer_date);
+    };
+
+    for (label, author_date, committer_date) in &cases {
+        commit_pair(label, author_date, committer_date);
+    }
+    // Sample wall clock after earlier commits so slow CI subprocess startup does
+    // not push "13 minutes ago" (threshold 810s) to "14 minutes ago".
+    let now_recent = chrono::Utc::now().timestamp();
+    cases.push((
+        "thirteen-min-ago",
+        format!("{} {local_tz}", now_recent - 13 * 60 + 20),
+        format!("{} {local_tz}", now_recent - 13 * 60 + 20),
+    ));
+    cases.push((
+        "future-same-day",
+        format!("{} {local_tz}", now_recent + 120),
+        format!("{} {local_tz}", now_recent + 120),
+    ));
+    for (label, author_date, committer_date) in &cases[4..] {
+        commit_pair(label, author_date, committer_date);
     }
 
     let libra_log = |args: &[&str]| {

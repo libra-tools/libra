@@ -100,7 +100,7 @@ libra clone --mirror git@github.com:user/repo.git repo-mirror.git
 
 ### `--filter <spec>` / `--shallow-since <date>` / `--shallow-exclude <rev>`
 
-Git 用于*减少*传输内容的 fetch 整形标志。`--filter=blob:none` 是部分克隆：本地传输（`file://` 或 `--no-local`）只传输提交与 tree，并记录 promisor 配置（`remote.<name>.promisor=true`、`remote.<name>.partialclonefilter=blob:none`、`extensions.partialClone=<name>`，远端名取 `-o` 或 `clone.defaultRemoteName` 的生效值），缺失对象随后按需从该 promisor 远端拉取。`combine:blob:none+tree:1`（等价于 `--filter=tree:1 --filter=blob:none`，两种顺序均可）只传输提交与它们的根 tree，记录为 `remote.<name>.partialclonefilter=combine:blob:none+tree:1`。其余 filter 规格一律 fail-closed 并以 `LBR-UNSUPPORTED-001` 拒绝（`tree:<depth>`、`object:type=<type>`、`blob:limit=<n>`、`sparse:path=<path>`、`combine:...` 以及取值不同的重复 `--filter`）；`--filter=sparse:oid=<rev>:<path>` 从 `<rev>:<path>` 的 blob 读取稀疏规则，保留全部提交与 tree，只保留路径命中规则的 blob，并记录 `remote.<name>.partialclonefilter=sparse:oid=<rev>:<path>`；被过滤掉的 blob 随后按需从 promisor 远端拉取；该按需拉取与普通传输一样输出 `Receiving objects`，并遵循全局 `--progress` 设置（`auto` 只在终端绘制，`text` 始终绘制，`none` 从不绘制）。源未广告 `filter` 能力时回退为完整克隆（不写 promisor 配置）。网络远端的 filter 协商尚未实现。`--shallow-since`/`--shallow-exclude` 按日期或排除 ref 限定浅历史，但 **Libra 的 fetch 只支持用 `--depth` 主动限定浅历史**，因此这两个标志被接受但**忽略并告警**。不带 `--depth` 时会获取源中可用的历史；若源本身已浅，克隆仍为浅克隆并保留源通告的边界。`--shallow-exclude` 可多次给出。
+Git 用于*减少*传输内容的 fetch 整形标志。`--filter=blob:none` 是部分克隆：本地传输（`file://` 或 `--no-local`）只传输提交与 tree，并记录 promisor 配置（`remote.<name>.promisor=true`、`remote.<name>.partialclonefilter=blob:none`、`extensions.partialClone=<name>`，远端名取 `-o` 或 `clone.defaultRemoteName` 的生效值），缺失对象随后按需从该 promisor 远端拉取。`combine:blob:none+tree:1`（等价于 `--filter=tree:1 --filter=blob:none`，两种顺序均可）只传输提交与它们的根 tree，记录为 `remote.<name>.partialclonefilter=combine:blob:none+tree:1`。其余 filter 规格一律 fail-closed 并以 `LBR-UNSUPPORTED-001` 拒绝（`tree:<depth>`、`object:type=<type>`、`blob:limit=<n>`、`sparse:path=<path>`、`combine:...` 以及取值不同的重复 `--filter`）；`--filter=sparse:oid=<rev>:<path>` 从 `<rev>:<path>` 的 blob 读取稀疏规则，保留全部提交与 tree，只保留路径命中规则的 blob，并记录 `remote.<name>.partialclonefilter=sparse:oid=<rev>:<path>`；被过滤掉的 blob 随后按需从 promisor 远端拉取；该按需拉取与普通传输一样输出 `Receiving objects`，并遵循全局 `--progress` 设置（`auto` 只在终端绘制，`text` 始终绘制，`none` 从不绘制）。源未广告 `filter` 能力时回退为完整克隆（不写 promisor 配置）。在 `libra upload-pack` 服务端及经 `LocalClient` 的本地克隆/拉取路径上，若源仓库配置了 `uploadpack.allowfilter`、`uploadpackfilter.allow`、`uploadpackfilter.<type>.allow` 或 `uploadpackfilter.tree.maxDepth`，会严格校验过滤策略并拒绝被禁用或超深的请求（仅在完全未配置策略键时对直接本地克隆保持兼容放行）；按需 promisor 懒拉取会读取严格级联 `promisor.quiet=true|false` 配置（`R261209-02`）。`--shallow-since`/`--shallow-exclude` 按日期或排除 ref 限定浅历史，但 **Libra 的 fetch 只支持用 `--depth` 主动限定浅历史**，因此这两个标志被接受但**忽略并告警**。不带 `--depth` 时会获取源中可用的历史；若源本身已浅，克隆仍为浅克隆并保留源通告的边界。`--shallow-exclude` 可多次给出。
 
 ```bash
 libra clone --filter blob:none git@github.com:user/repo.git
@@ -427,7 +427,7 @@ Libra 使用 `.libraignore` 作为忽略策略。非裸克隆期间，每个检�
 | Verbose / 进度 | `--progress` / `--verbose` | N/A | `--progress` 是 clone 的布尔开关；裸 `--progress` 在重定向 stderr 时输出完成行；`--progress=<mode>` 选择显式全局模式；`--verbose` N/A |
 | 不检出 | `-n` / `--no-checkout` | N/A | `--no-checkout` |
 | 稀疏检出 | `--sparse` | N/A | `--sparse`（cone 模式 `.libra/info/sparse-checkout` 与 `skip-worktree`） |
-| Filter（部分克隆） | `--filter=<spec>` | `blob:none` 本地传输生效（只传提交/tree + promisor 配置 + 按需拉取）；`sparse:oid=` 仅校验；其余 `LBR-UNSUPPORTED-001` | 网络远端 filter 协商未实现；`--depth` 仍可叠加 |
+| Filter（部分克隆） | `--filter=<spec>` | N/A | 支持本地与网络 filter 协商；当源仓库配置 `uploadpack.allowfilter` / `uploadpackfilter.*` 时本地克隆强制校验策略（`R261209-02`）；`--depth` 仍可叠加 |
 | Bundle URI | `--bundle-uri=<uri>` | N/A | `--bundle-uri=<uri>`（本地路径 / `file://`，单个 bundle 或 bundle list） / `--no-bundle-uri` |
 | Vault 签名引导 | N/A | N/A | 始终启用（匹配 init） |
 | SSH key 检测 | N/A | N/A | 自动检测 + 提示 |
@@ -697,6 +697,7 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 - **自定义 upload-pack（`CFP-09` / `#744`）**：本地与 SSH 传输均支持 `-u`/`--upload-pack <cmd>`，并持久化 `remote.<name>.uploadpack` 供后续 `fetch` 消费。
 - **真实 `--reference` alternates 协商（`CFP-14` / `#751`）**：支持 `--reference`/`--reference-if-able` 与 `--no-local`、bare/non-bare、可重复去重（含 `-s`）、gitfile 指针解析、真实 fetch alternate 协商与 `--local --dissociate`。
 
-## Wave AH 补充说明（`CSR2-01`、`CFP-17`）
+## Wave AH 与 `R261209-02` 补充说明（`CSR2-01`、`CFP-17`、`#686`）
 
 - **完整稀疏检出与部分克隆联动（`#551`、`#756`）**：`clone --sparse` 写出 `.libra/info/sparse-checkout`，与顶层 [`libra sparse-checkout`](sparse-checkout.md)、稀疏 `checkout`/`switch`/`reset`/`restore`、广义稀疏部分克隆 `merge`（`t6421#2/#3`）及 `lazy_fetch_objects` 中的 `GIT_TRACE2_PERF` `promisor`/`fetch_count` 计数完整互通。
+- **服务端/本地 `uploadpackfilter.*` 策略与 `promisor.quiet`（`R261209-02` / `#686`）**：通过 `LocalClient` 进行的本地 `clone`/`fetch` 会读取源仓库的 `uploadpack.allowfilter`、`uploadpackfilter.allow`、`uploadpackfilter.<type>.allow`（覆盖 `blob:none`、`blob:limit`、`tree`、`object:type`、`sparse:oid`、`combine`）与 `uploadpackfilter.tree.maxDepth` 策略并严格拒绝被禁用或超深的过滤请求（仅在完全未配置策略键时保持兼容放行）；promisor 懒拉取过程读取严格级联 `promisor.quiet=true|false`（兼容 `-c promisor.quiet=...`）以控制是否抑制 `Receiving objects` 进度。

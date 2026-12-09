@@ -285,7 +285,16 @@ impl CommitFormatter {
         let short_hash: String = commit.id.to_string().chars().take(ctx.abbrev_len).collect();
         let (message, _) = parse_commit_msg(&commit.message);
         let subject = message.lines().next().unwrap_or("");
-        let date = format_timestamp_with(commit.author.timestamp as i64, "short");
+        let date_mode = if self.date_mode.is_empty() || self.date_mode == "default" {
+            "short"
+        } else {
+            &self.date_mode
+        };
+        let date = format_timestamp_with_timezone(
+            commit.author.timestamp as i64,
+            &commit.author.timezone,
+            date_mode,
+        );
         format!(
             "{}{} ({}, {})",
             ctx.graph_prefix,
@@ -781,7 +790,7 @@ pub fn medium_commit_block(commit: &Commit) -> String {
     out
 }
 
-fn format_timestamp_with_timezone(timestamp: i64, timezone: &str, mode: &str) -> String {
+pub fn format_timestamp_with_timezone(timestamp: i64, timezone: &str, mode: &str) -> String {
     let Some(utc) = DateTime::<Utc>::from_timestamp(timestamp, 0) else {
         return timestamp.to_string();
     };
@@ -1396,5 +1405,32 @@ mod fixed_date_tests {
             .unwrap()
             .timestamp();
         assert_eq!(format_human_date(leap_day, utc, leap_now), "Thu 09:15");
+    }
+
+    #[test]
+    fn reference_preset_honors_author_timezone_across_utc_midnight() {
+        let mut commit = fixed_commit();
+        commit.author.timestamp = DateTime::parse_from_rfc3339("2026-12-08T23:02:00+00:00")
+            .unwrap()
+            .timestamp() as usize;
+        commit.author.timezone = "+0800".into();
+        let ctx = FormatContext {
+            graph_prefix: "",
+            decoration: "",
+            decoration_wrapped: "",
+            commit_color: None,
+            abbrev_len: 7,
+            notes: "",
+            extra_hashes: "",
+        };
+        let reference =
+            CommitFormatter::new(FormatType::Preset(LogPreset::Reference)).format(&commit, &ctx);
+        let tformat = CommitFormatter::new(parse_pretty_format("tformat:%h (%s, %as)".into()))
+            .format(&commit, &ctx);
+        assert!(
+            reference.contains("(Subject, 2026-12-09)"),
+            "expected +0800 local date 2026-12-09 instead of UTC 2026-12-08: {reference}"
+        );
+        assert_eq!(reference.trim_end(), tformat.trim_end());
     }
 }

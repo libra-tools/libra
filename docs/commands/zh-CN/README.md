@@ -62,6 +62,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | 命令 | 别名 | 说明 | 文档 |
 |------|------|------|------|
 | `libra add` | | 将工作树文件更改暂存到索引 | [add.md](add.md) |
+| `libra checkout-index` | | 从暂存区（index）复制文件到工作树（`git checkout-index`） | [checkout-index.md](checkout-index.md) |
 | `libra rm` | `remove`、`delete` | 从工作树和/或索引移除文件 | [rm.md](rm.md) |
 | `libra mv` | | 移动或重命名文件、目录或符号链接 | [mv.md](mv.md) |
 | `libra restore` | `unstage` | 恢复工作树文件，或从索引取消暂存 | [restore.md](restore.md) |
@@ -94,6 +95,8 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra fast-import` | | 原子发布 refs 地导入 quoted/inline/tag/notes fast-import 流 | [fast-import.md](fast-import.md) |
 | `libra blame` | | 将文件每一行追溯到引入它的提交 | [blame.md](blame.md) |
 | `libra describe` | `desc` | 找到最近的可达标签，并格式化为 `tag-N-g<abbrev>` | [describe.md](describe.md) |
+| `libra name-rev` | | 为给定修订查找符号引用相对名称（`git name-rev`） | [name-rev.md](name-rev.md) |
+| `libra range-diff` | | 对比两个提交范围（`git range-diff`） | [range-diff.md](range-diff.md) |
 | `libra grep` | | 在已跟踪文件中搜索模式，支持正则、revision 和 index | [grep.md](grep.md) |
 | `libra reflog` | | 查看、删除或检查引用变更日志是否存在 | [reflog.md](reflog.md) |
 | `libra rev-list` | | 列出从 revision 可达的 commit objects | [rev-list.md](rev-list.md) |
@@ -108,6 +111,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra tag` | | 创建、列出或删除轻量标签和附注标签 | [tag.md](tag.md) |
 | `libra switch` | `sw` | 切换分支、创建新分支或分离 HEAD，并提供模糊建议 | [switch.md](switch.md) |
 | `libra checkout` | | 分支兼容表面和显式 `--` 路径恢复别名；优先使用 `switch` / `restore` | [checkout.md](checkout.md) |
+| `libra show-branch` | | 展示多个分支及其提交祖先矩阵（`git show-branch`） | [show-branch.md](show-branch.md) |
 
 ### 历史操作
 
@@ -119,6 +123,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra merge-file` | | 对三个文件做三路合并（git merge-file） | [merge-file.md](merge-file.md) |
 | `libra fmt-merge-msg` | | 从 `FETCH_HEAD` 或 stdin 生成合并提交消息 | [fmt-merge-msg.md](fmt-merge-msg.md) |
 | `libra merge-base` | | 查找两个提交的最佳共同祖先 | [merge-base.md](merge-base.md) |
+| `libra merge-tree` | | 不触碰索引与工作树的纯内存三方合并（`git merge-tree`） | [merge-tree.md](merge-tree.md) |
 | `libra rebase` | `rb` | 在另一个基底 tip 上重新应用提交，并支持冲突解决 | [rebase.md](rebase.md) |
 | `libra cherry-pick` | `cp` | 将已有提交的更改应用到当前分支 | [cherry-pick.md](cherry-pick.md) |
 | `libra revert` | | 创建新提交以撤销指定提交的更改 | [revert.md](revert.md) |
@@ -175,6 +180,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra hash-object` | | 从文件或标准输入计算 Git-compatible blob object IDs | [hash-object.md](hash-object.md) |
 | `libra write-tree` | | 把当前 index 写成一个 tree object | [write-tree.md](write-tree.md) |
 | `libra mktree` | | 从 stdin 读取 `ls-tree` 格式条目构建树对象（`-z`、`--missing`、`--batch`） | [mktree.md](mktree.md) |
+| `libra mktag` | | 对标签对象文本执行额外校验并写入对象库（`git mktag`） | [mktag.md](mktag.md) |
 | `libra read-tree` | | 把一个 tree object 读入 index（仅 index） | [read-tree.md](read-tree.md) |
 | `libra update-index` | | 直接修改 index（add/remove/cacheinfo） | [update-index.md](update-index.md) |
 | `libra update-ref` | | 安全地更新、创建或删除引用、worktree 作用域伪引用及符号引用（支持 `--stdin`） | [update-ref.md](update-ref.md) |
@@ -191,6 +197,8 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | Git 命令 | Libra 状态 | 安全工作流 | 文档 |
 |----------|------------|------------|------|
 | `git send-email` | 没有 `libra send-email`；Libra 不执行 SMTP 投递 | 用 `libra format-patch` 生成，再用 stock Git 或其他 mailer 校验/发送 | [send-email.md](send-email.md) |
+| `git fetch-pack` | 明确不支持（`LBR-CLI-001`，退出 129）；协议协商已内嵌 | 直接使用 [`libra fetch`](fetch.md) 或 [`libra clone`](clone.md) | [fetch.md](fetch.md) |
+| `git prune` | 明确不支持顶层命令（`LBR-CLI-001`，退出 129） | 使用 [`libra gc`](gc.md) / [`libra repack`](repack.md) / [`libra maintenance`](maintenance.md)（`run --task gc`），或 `libra remote prune` / `worktree prune` / `notes prune` | [prune.md](prune.md) |
 
 ### 其它已注册命令
 

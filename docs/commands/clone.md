@@ -209,7 +209,11 @@ rule, recording `remote.<name>.partialclonefilter=sparse:oid=<rev>:<path>`; a fi
 blob is then fetched on demand from the promisor remote; that on-demand fetch reports
 `Receiving objects` like any other transfer, following the global `--progress` setting
 (`auto` draws it only on a terminal, `text` always, `none` never). When the source does not advertise the `filter` capability the clone falls back to a
-full clone (no promisor rows are recorded). Network filter negotiation is not implemented yet. `--shallow-since`
+full clone (no promisor rows are recorded). For local transfers (`LocalClient`) as well as
+`libra upload-pack` servers, repository `uploadpack.allowfilter`, `uploadpackfilter.allow`,
+`uploadpackfilter.<type>.allow`, and `uploadpackfilter.tree.maxDepth` rules are enforced
+when configured (remaining permissive for direct local clones only when no policy key is set);
+lazy promisor object fetches read strict cascaded `promisor.quiet=true|false` (`R261209-02`). `--shallow-since`
 and `--shallow-exclude` bound shallow history by date or excluded ref, but
 **Libra's fetch uses only `--depth` to request a new shallow cutoff**, so those two
 are accepted but **ignored, with a warning**. Without `--depth`, Libra fetches the
@@ -712,7 +716,7 @@ not, because its operation-log model fetches all refs by design.
 | Verbose / progress | `--progress` / `--verbose` | N/A | `--progress` is a boolean clone flag; bare `--progress` emits a completion line on redirected stderr; `--progress=<mode>` selects an explicit global mode; `--verbose` N/A |
 | No checkout | `-n` / `--no-checkout` | N/A | `--no-checkout` |
 | Sparse checkout | `--sparse` | N/A | `--sparse` (cone-mode `.libra/info/sparse-checkout` + `skip-worktree`) |
-| Filter (partial clone) | `--filter=<spec>` | N/A | accepted no-op for Git remotes (ignored + warning; no new cutoff except `--depth`; source shallow boundaries preserved) |
+| Filter (partial clone) | `--filter=<spec>` | N/A | Local & network filter negotiation supported; enforces source `uploadpack.allowfilter` & `uploadpackfilter.*` policy when configured on local clones (`R261209-02`) |
 | Bundle URI | `--bundle-uri=<uri>` | N/A | `--bundle-uri=<uri>` (local path / `file://`, single bundle or bundle list) / `--no-bundle-uri` |
 | Vault signing bootstrap | N/A | N/A | Always enabled (matches init) |
 | SSH key detection | N/A | N/A | Automatic detection + hint |
@@ -1044,6 +1048,7 @@ existing command hints and structured error fields retain their behavior.
 - **Custom upload-pack (`CFP-09` / `#744`)**: accepts `-u` / `--upload-pack <cmd>` for local and SSH transports and persists `remote.<name>.uploadpack` for subsequent `libra fetch` runs.
 - **Real `--reference` alternates (`CFP-14` / `#751`)**: honors `--reference` / `--reference-if-able` with `--no-local`, bare and non-bare targets, repeatable deduplicated references (including `-s`), gitfile resolution, real fetch alternate negotiation (`apply_alternates_to_negotiation`), and `--local --dissociate`.
 
-## Wave AH Notes (`CSR2-01`, `CFP-17`)
+## Wave AH & `R261209-02` Notes (`CSR2-01`, `CFP-17`, `#686`)
 
 - **Full sparse-checkout & partial-clone integration (`#551`, `#756`)**: `clone --sparse` writes `.libra/info/sparse-checkout` and works seamlessly with top-level [`libra sparse-checkout`](sparse-checkout.md), sparse `checkout`/`switch`/`reset`/`restore`, generalized sparse partial-clone `merge` (`t6421#2/#3`), and `GIT_TRACE2_PERF` `promisor`/`fetch_count` counters in `lazy_fetch_objects`.
+- **Upload-pack filter policy enforcement & `promisor.quiet` (`R261209-02` / `#686`)**: local `clone` and `fetch` transfers through `LocalClient` load the source repository's `uploadpack.allowfilter`, `uploadpackfilter.allow`, `uploadpackfilter.<type>.allow` (`blob:none`, `blob:limit`, `tree`, `object:type`, `sparse:oid`, `combine`), and `uploadpackfilter.tree.maxDepth` configuration (falling back to permissive local mode only when no policy key is set), and lazy promisor object fetches read strict cascaded `promisor.quiet=true|false` (supporting `-c promisor.quiet=...`) to control `Receiving objects` progress output.

@@ -1257,6 +1257,13 @@ pub struct FetchArgs {
     /// `remote.<name>.fetchNotesDeps=true`.
     #[clap(long = "notes")]
     pub notes: bool,
+
+    /// Omit objects from the fetched pack according to a partial-clone filter
+    /// specification (for example `blob:none`, `blob:limit=<n>`, `tree:<depth>`,
+    /// `object:type=<type>`, `sparse:oid=<spec>`, or `combine:<f1>+<f2>`).
+    /// Can be repeated; repeated `--filter` flags combine cleanly.
+    #[clap(long = "filter", value_name = "spec", action = clap::ArgAction::Append)]
+    pub filter: Vec<String>,
 }
 
 /// How tags are handled for a fetch, resolved per-remote from CLI flags then
@@ -1407,6 +1414,12 @@ impl FetchRepositoryResult {
             .iter()
             .find(|(src, _)| src == source_ref)
             .map(|(_, dst)| dst.clone())
+    }
+
+    pub(crate) fn first_tracked_destination(&self) -> Option<&str> {
+        self.tracked_ref_mappings
+            .first()
+            .map(|(_, dst)| dst.as_str())
     }
 
     /// Release the fetch pack's `.keep` pin — call ONLY after the caller has
@@ -1592,11 +1605,28 @@ pub enum FetchError {
     /// AutoFollow could not tell whether a tag object is present.
     #[error("failed to read object storage while checking fetched tags: {message}")]
     TagObjectProbe { message: String },
+    /// Lazy promisor fetch could not verify whether a fetched object is present locally.
+    #[error("failed to verify lazy-fetched object '{oid}' from remote '{remote}': {source}")]
+    LazyObjectProbe {
+        remote: String,
+        oid: String,
+        source: GitError,
+    },
     /// Confirmed object-storage settings could not be completed, or the
     /// repository database remained busy past the storage wait budget.
     #[error("{}", format_fetch_storage_error(failure))]
     StorageConfig {
         failure: crate::utils::client_storage::StorageConfigFailure,
+    },
+    /// Restoring prior local configuration after a failed partial-clone fetch failed.
+    #[error(
+        "{original}; additionally failed to roll back partial-clone configuration for remote '{remote}': {rollback_error}"
+    )]
+    PartialCloneRollbackFailed {
+        remote: String,
+        original: Box<FetchError>,
+        rollback_error: String,
+        written_keys: Vec<String>,
     },
 }
 
@@ -1743,8 +1773,43 @@ impl From<FetchError> for CliError {
             FetchError::TagObjectProbe { .. } => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
+            FetchError::LazyObjectProbe { source, .. } => {
+                map_lazy_object_probe_error(&error, source)
+            }
+            FetchError::PartialCloneRollbackFailed {
+                remote,
+                written_keys,
+                ..
+            } => map_partial_clone_rollback_error(&error, remote, written_keys),
         }
     }
+}
+
+pub(crate) fn map_lazy_object_probe_error(error: &FetchError, source: &GitError) -> CliError {
+    let code = match crate::utils::client_storage::ClientStorage::classify_read_failure(source) {
+        crate::utils::client_storage::ObjectReadFailure::Corrupt => StableErrorCode::RepoCorrupt,
+        _ => StableErrorCode::IoReadFailed,
+    };
+    CliError::fatal(error.to_string()).with_stable_code(code)
+}
+
+pub(crate) fn map_partial_clone_rollback_error(
+    error: &FetchError,
+    remote: &str,
+    written_keys: &[String],
+) -> CliError {
+    let keys_hint = if written_keys.is_empty() {
+        format!(
+            "core.repositoryformatversion, extensions.partialClone, remote.{remote}.promisor, remote.{remote}.partialclonefilter"
+        )
+    } else {
+        written_keys.join(", ")
+    };
+    CliError::fatal(error.to_string())
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+        .with_hint(format!(
+            "inspect local config with 'libra config --list --local' and revert/unset [{keys_hint}] via 'libra config unset --local <key>', or retry 'libra fetch --filter=... {remote}' once storage is writable"
+        ))
 }
 
 /// Shared hint for ADR-B3-01 local Git sha256 reject (clone/fetch/pull).
@@ -1869,66 +1934,87 @@ pub async fn execute(args: FetchArgs) {
 /// authentication/network/pack negotiation fails, object writes fail, or
 /// remote-tracking refs cannot be updated.
 pub async fn execute_safe(mut args: FetchArgs, output: &OutputConfig) -> CliResult<()> {
-    // `--porcelain` and `--json` are both machine formats; `--json` is a global
-    // flag so this exclusion is enforced here (usage error 129), not by clap.
-    if args.porcelain && output.is_json() {
-        return Err(
-            CliError::command_usage("--porcelain and --json are mutually exclusive")
-                .with_stable_code(StableErrorCode::CliInvalidArguments),
-        );
-    }
-    // `--refmap` overrides the mapping for a command-line refspec; without one
-    // it is meaningless (Git errors).
-    if args.refmap.is_some() && args.refspecs.is_empty() {
-        return Err(
-            CliError::command_usage("--refmap requires a command-line refspec")
-                .with_stable_code(StableErrorCode::CliInvalidArguments),
-        );
-    }
-    // Git's `all < 0` fallback: without `--all`/`--no-all` and without a
-    // repository argument, `fetch.all=true` behaves like `--all`; an explicit
-    // repository always overrides the configuration.
-    if !args.all && !args.no_all && args.repository.is_none() && configured_fetch_all().await? {
-        args.all = true;
-    }
-    args.no_all = false;
+    Box::pin(async move {
+        // `--porcelain` and `--json` are both machine formats; `--json` is a global
+        // flag so this exclusion is enforced here (usage error 129), not by clap.
+        if args.porcelain && output.is_json() {
+            return Err(
+                CliError::command_usage("--porcelain and --json are mutually exclusive")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+        // `--refmap` overrides the mapping for a command-line refspec; without one
+        // it is meaningless (Git errors).
+        if args.refmap.is_some() && args.refspecs.is_empty() {
+            return Err(
+                CliError::command_usage("--refmap requires a command-line refspec")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+        // Git's `all < 0` fallback: without `--all`/`--no-all` and without a
+        // repository argument, `fetch.all=true` behaves like `--all`; an explicit
+        // repository always overrides the configuration.
+        if !args.all && !args.no_all && args.repository.is_none() && configured_fetch_all().await? {
+            args.all = true;
+        }
+        args.no_all = false;
 
-    // Part C W1 (§C.4.2): `FETCH_HEAD` is now worktree-local (see
-    // `fetch_head_path`), and fetch's other writes — the shared object store and
-    // `refs/remotes/*` — are repository-scoped by design, so a standalone fetch
-    // no longer touches another worktree's state. The W0 linked-worktree guard
-    // is therefore lifted here. (Fetching INTO a local branch checked out in
-    // another worktree is still refused by `reject_checked_out_destination`, and
-    // `pull` remains guarded because its merge/rebase state is still shared.)
-    let porcelain = args.porcelain;
-    let dry_run = args.dry_run;
-    let append = args.append;
-    let no_write_fetch_head = args.no_write_fetch_head;
-    if args.multiple {
-        return run_multiple_remote_fetch(args, output).await;
-    }
-    let outcome = run_fetch(args, output).await?;
-    let result = outcome.output;
-    // FETCH_HEAD records fetched refs for succeeding remotes; `--dry-run`,
-    // `--no-write-fetch-head`, and total failure leave `FETCH_HEAD` untouched.
-    if !dry_run && !no_write_fetch_head && outcome.has_succeeded_remote {
-        write_fetch_head(&result, append).map_err(CliError::from)?;
-    }
-    // Release each pack's `.keep` pin once roots have landed (or on failure) so
-    // a later repack can consolidate the pack.
-    for remote in &result.remotes {
-        remote.release_pack_pin();
-    }
-    if porcelain {
-        render_fetch_porcelain(&result, output)?;
-    } else if outcome.first_failure.is_none() || (!output.is_json() && outcome.has_succeeded_remote)
-    {
-        render_fetch_output(&result, output, dry_run, !no_write_fetch_head)?;
-    }
-    if let Some(error) = outcome.first_failure {
-        return Err(error);
-    }
-    Ok(())
+        let parsed_filter = ObjectFilter::parse_many(&args.filter).map_err(|err| {
+            CliError::command_usage(format!(
+                "invalid filter-spec '{}': {}",
+                err.filter, err.kind
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
+        if (args.all || args.multiple) && parsed_filter.is_some() {
+            return Err(CliError::fatal(if args.all {
+                "--filter cannot be combined with --all"
+            } else {
+                "--filter cannot be combined with --multiple"
+            })
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128));
+        }
+
+        // Part C W1 (§C.4.2): `FETCH_HEAD` is now worktree-local (see
+        // `fetch_head_path`), and fetch's other writes — the shared object store and
+        // `refs/remotes/*` — are repository-scoped by design, so a standalone fetch
+        // no longer touches another worktree's state. The W0 linked-worktree guard
+        // is therefore lifted here. (Fetching INTO a local branch checked out in
+        // another worktree is still refused by `reject_checked_out_destination`, and
+        // `pull` remains guarded because its merge/rebase state is still shared.)
+        let porcelain = args.porcelain;
+        let dry_run = args.dry_run;
+        let append = args.append;
+        let no_write_fetch_head = args.no_write_fetch_head;
+        if args.multiple {
+            return run_multiple_remote_fetch(args, output).await;
+        }
+        let outcome = run_fetch(args, output).await?;
+        let result = outcome.output;
+        // FETCH_HEAD records fetched refs for succeeding remotes; `--dry-run`,
+        // `--no-write-fetch-head`, and total failure leave `FETCH_HEAD` untouched.
+        if !dry_run && !no_write_fetch_head && outcome.has_succeeded_remote {
+            write_fetch_head(&result, append).map_err(CliError::from)?;
+        }
+        // Release each pack's `.keep` pin once roots have landed (or on failure) so
+        // a later repack can consolidate the pack.
+        for remote in &result.remotes {
+            remote.release_pack_pin();
+        }
+        if porcelain {
+            render_fetch_porcelain(&result, output)?;
+        } else if outcome.first_failure.is_none()
+            || (!output.is_json() && outcome.has_succeeded_remote)
+        {
+            render_fetch_output(&result, output, dry_run, !no_write_fetch_head)?;
+        }
+        if let Some(error) = outcome.first_failure {
+            return Err(error);
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Effective concurrency for `--jobs` (Libra runs the fetches serially, so this
@@ -2246,11 +2332,28 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
         prune,
         no_prune,
         notes,
-        multiple: _,
+        filter,
+        multiple,
         jobs: _,
         no_all: _,
         write_fetch_head: _,
     } = args;
+    let object_filter = ObjectFilter::parse_many(&filter).map_err(|err| {
+        CliError::command_usage(format!(
+            "invalid filter-spec '{}': {}",
+            err.filter, err.kind
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
+    if (all || multiple) && object_filter.is_some() {
+        return Err(CliError::fatal(if all {
+            "--filter cannot be combined with --all"
+        } else {
+            "--filter cannot be combined with --multiple"
+        })
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128));
+    }
     let is_multi_refspec = refspecs.len() > 1;
     let refspec = (!is_multi_refspec)
         .then(|| refspecs.first().cloned())
@@ -2344,10 +2447,11 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
                 &negotiation_tip,
                 unshallow,
                 &results,
-                None,
+                object_filter.clone(),
                 None,
                 atomic,
                 porcelain,
+                !dry_run,
             )
             .await
             .map_err(CliError::from);
@@ -2518,10 +2622,12 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRun
         &negotiation_tip,
         unshallow,
         &[],
-        None,
+        object_filter,
         None,
         atomic,
         porcelain,
+        !anonymous && !dry_run,
+        None,
     )
     .await
     .map_err(CliError::from)?;
@@ -3765,95 +3871,287 @@ pub(crate) async fn lazy_fetch_object(oid: &ObjectHash) -> Result<bool, FetchErr
     Ok(lazy_fetch_objects(&[*oid]).await? > 0)
 }
 
-/// Fetch several missing promisor objects in ONE transfer.
+async fn lazy_fetch_from_remote(
+    remote: &RemoteConfig,
+    oids: &[ObjectHash],
+    promisor_quiet: bool,
+) -> Result<usize, FetchError> {
+    let hash_kind = git_internal::hash::get_hash_kind();
+    let want = oids.iter().map(|oid| oid.to_string()).collect::<Vec<_>>();
+    let trace_guard = crate::utils::trace2::start_promisor_fetch(&remote.name, oids.len() as u64);
+    let result: Result<usize, FetchError> = async {
+        let client = RemoteClient::from_spec_with_remote_and_confirmation(
+            &remote.url,
+            Some(&remote.name),
+            None,
+        )
+        .await
+        .map_err(|err| match err {
+            RemoteClientInitError::SshHostKeyPolicy(policy) => FetchError::ConfigRead {
+                key: policy.key().to_string(),
+                message: policy.to_string(),
+            },
+            RemoteClientInitError::InvalidSpec(message) => FetchError::LocalState { message },
+        })?;
+        // Lazy promisor fetches must NEVER inherit `current_active_network_filter()`;
+        // every transport branch explicitly passes `filter = None`.
+        let mut stream = match &client {
+            RemoteClient::Local(inner) => inner.fetch_objects(&[], &want, &[], None, None).await,
+            RemoteClient::Git(inner) => {
+                inner
+                    .fetch_objects_with_expected_shallow_boundaries_and_filter(
+                        &[],
+                        &want,
+                        &[],
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+            }
+            RemoteClient::Bundle(inner) => inner.fetch_objects(&[], &want, &[], None).await,
+            RemoteClient::Http(inner) => match inner.discovery_reference(UploadPack).await {
+                Ok(discovery) => {
+                    inner
+                        .fetch_objects_with_capabilities_and_filter(
+                            &[],
+                            &want,
+                            &[],
+                            None,
+                            &discovery.capabilities,
+                            discovery.version,
+                            discovery.hash_kind,
+                            None,
+                        )
+                        .await
+                }
+                Err(error) => Err(IoError::other(format!(
+                    "failed to discover HTTPS upload-pack capabilities: {error}"
+                ))),
+            },
+            RemoteClient::Ssh(inner) => {
+                inner
+                    .fetch_objects_with_expected_shallow_boundaries_and_filter(
+                        &[],
+                        &want,
+                        &[],
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+            }
+        }
+        .map_err(|error| FetchError::LocalState {
+            message: format!("lazy fetch of {} object(s) failed: {error}", oids.len()),
+        })?;
+        // The progress meter follows `promisor.quiet` (suppressing lazy promisor
+        // transfer output when true) and otherwise falls back to global `--progress`.
+        let lazy_progress = if promisor_quiet {
+            ProgressMode::None
+        } else {
+            crate::utils::output::global_progress()
+        };
+        let lazy_output = OutputConfig {
+            progress: lazy_progress,
+            ..Default::default()
+        };
+        let mut data =
+            read_fetch_stream_for_kind(&mut stream, &lazy_output, "lazy-fetch", hash_kind).await?;
+        let Some(spool_path) = data.take_pack_spool_path() else {
+            return Ok(0);
+        };
+        let (_keep, lock, pack_file, _pin) =
+            write_pack_and_index_from_file(&spool_path, data.pack_len, hash_kind, &[]).await?;
+        if let Some(path) = pack_file {
+            set_hash_kind(hash_kind);
+            let received = Arc::new(ReceivedObjects::default());
+            build_received_index(&path, hash_kind, false, Some(received.clone()))?;
+            drop(lock);
+            record_received_objects(&received).await?;
+        }
+        if matches!(lazy_progress, ProgressMode::Text) {
+            eprintln!("Receiving objects: 100%");
+        }
+        if std::env::var_os("LIBRA_TEST").is_some() {
+            eprintln!("libra-test: lazy-fetch want={}", oids.len());
+        }
+        Ok(oids.len())
+    }
+    .await;
+    trace_guard.finish(if result.is_ok() { 0 } else { 1 });
+    result
+}
+
+fn check_lazy_fetched_object_present(
+    remote_name: &str,
+    oid: &ObjectHash,
+    check_result: Result<bool, GitError>,
+) -> Result<bool, FetchError> {
+    check_result.map_err(|source| FetchError::LazyObjectProbe {
+        remote: remote_name.to_string(),
+        oid: oid.to_string(),
+        source,
+    })
+}
+
+/// Fetch several missing promisor objects in ONE transfer (falling back across
+/// additional configured promisor remotes when multiple promisor remotes exist).
 ///
-/// Returns how many objects were requested (0 when this repository is not a
-/// promisor clone or the remote produced nothing). Under `LIBRA_TEST=1` the
+/// Returns how many objects were installed locally (0 when this repository is not
+/// a promisor clone or the remote produced nothing). Under `LIBRA_TEST=1` the
 /// seam line `libra-test: lazy-fetch want=<n>` reports the batch size, which is
 /// how the sparse/partial merge contract ("one fetch, six objects") is observed.
-pub(crate) async fn lazy_fetch_objects(oids: &[ObjectHash]) -> Result<usize, FetchError> {
+#[doc(hidden)]
+pub async fn lazy_fetch_objects(oids: &[ObjectHash]) -> Result<usize, FetchError> {
     if oids.is_empty() || crate::utils::util::is_lazy_fetch_suppressed() {
         return Ok(0);
     }
-    let Some(remote_name) = ConfigKv::get("extensions.partialClone")
+    let primary_remote_name = ConfigKv::get_var_case_insensitive("extensions.", "partialclone")
         .await
         .map_err(|error| FetchError::LocalState {
             message: format!("failed to read extensions.partialClone: {error}"),
         })?
-        .map(|entry| entry.value)
-    else {
-        return Ok(0);
-    };
-    let Some(remote) = ConfigKv::remote_config(&remote_name)
-        .await
-        .map_err(|error| FetchError::LocalState {
-            message: format!("failed to read remote.{remote_name}: {error}"),
-        })?
-    else {
-        return Ok(0);
-    };
-    let client =
-        RemoteClient::from_spec_with_remote_and_confirmation(&remote.url, Some(&remote_name), None)
+        .map(|entry| entry.value);
+    let mut candidate_remotes = Vec::new();
+    let mut seen_remotes = HashSet::new();
+    if let Some(ref primary_name) = primary_remote_name
+        && let Some(remote) = ConfigKv::remote_config(primary_name)
             .await
-            .map_err(|err| match err {
-                RemoteClientInitError::SshHostKeyPolicy(policy) => FetchError::ConfigRead {
-                    key: policy.key().to_string(),
-                    message: policy.to_string(),
-                },
-                RemoteClientInitError::InvalidSpec(message) => FetchError::LocalState { message },
+            .map_err(|error| FetchError::LocalState {
+                message: format!("failed to read remote.{primary_name}: {error}"),
+            })?
+    {
+        seen_remotes.insert(remote.name.clone());
+        candidate_remotes.push(remote);
+    }
+    let mut all_remotes =
+        ConfigKv::all_remote_configs()
+            .await
+            .map_err(|error| FetchError::LocalState {
+                message: format!("failed to list remote configurations: {error}"),
             })?;
-    let hash_kind = git_internal::hash::get_hash_kind();
-    let want = oids.iter().map(|oid| oid.to_string()).collect::<Vec<_>>();
-    // Local-style transports take the object ids directly; HTTP/SSH would need
-    // a full capability negotiation and are not covered by the lazy path yet.
-    let trace_guard = crate::utils::trace2::start_promisor_fetch(&remote_name, oids.len() as u64);
-    let mut stream = match &client {
-        RemoteClient::Local(inner) => inner.fetch_objects(&[], &want, &[], None, None).await,
-        RemoteClient::Git(inner) => inner.fetch_objects(&[], &want, &[], None).await,
-        RemoteClient::Bundle(inner) => inner.fetch_objects(&[], &want, &[], None).await,
-        RemoteClient::Http(_) | RemoteClient::Ssh(_) => {
-            trace_guard.finish(0);
-            return Ok(0);
+    all_remotes.sort_by(|a, b| a.name.cmp(&b.name));
+    for remote in all_remotes {
+        if seen_remotes.contains(&remote.name) {
+            continue;
+        }
+        let promisor_entry =
+            ConfigKv::get_var_case_insensitive(&format!("remote.{}.", remote.name), "promisor")
+                .await
+                .map_err(|error| FetchError::LocalState {
+                    message: format!("failed to read remote.{}.promisor: {error}", remote.name),
+                })?;
+        let is_promisor = match promisor_entry {
+            Some(entry) => {
+                crate::internal::config::parse_git_config_bool(&entry.value).unwrap_or(false)
+            }
+            None => false,
+        };
+        if is_promisor {
+            seen_remotes.insert(remote.name.clone());
+            candidate_remotes.push(remote);
         }
     }
-    .map_err(|error| FetchError::LocalState {
-        message: format!("lazy fetch of {} object(s) failed: {error}", oids.len()),
-    })?;
-    // The progress meter follows the invocation's global `--progress` setting:
-    // `auto` already resolved to `none` off a terminal, and `none` stays silent.
-    let lazy_output = OutputConfig {
-        progress: crate::utils::output::global_progress(),
-        ..Default::default()
-    };
-    let mut data =
-        read_fetch_stream_for_kind(&mut stream, &lazy_output, "lazy-fetch", hash_kind).await?;
-    let Some(spool_path) = data.take_pack_spool_path() else {
-        trace_guard.finish(0);
+    if candidate_remotes.is_empty() {
         return Ok(0);
-    };
-    let (_keep, lock, pack_file, _pin) =
-        write_pack_and_index_from_file(&spool_path, data.pack_len, hash_kind, &[]).await?;
-    if let Some(path) = pack_file {
-        set_hash_kind(hash_kind);
-        let received = Arc::new(ReceivedObjects::default());
-        build_received_index(&path, hash_kind, false, Some(received.clone()))?;
-        drop(lock);
-        record_received_objects(&received).await?;
     }
-    // A promisor lazy fetch reports like any other transfer. The global
-    // `--progress` setting decides: `text` always draws it, `auto` resolved to
-    // `none` when stderr is not a terminal, and `none` stays byte-clean.
-    if matches!(
-        crate::utils::output::global_progress(),
-        crate::utils::output::ProgressMode::Text
-    ) {
-        eprintln!("Receiving objects: 100%");
+    let promisor_quiet =
+        match crate::internal::config::read_cascaded_config_value_strict_standalone(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            "promisor.quiet",
+        )
+        .await
+        {
+            Ok(Some(raw)) => {
+                crate::internal::config::parse_git_config_bool(&raw).ok_or_else(|| {
+                    FetchError::ConfigRead {
+                        key: "promisor.quiet".to_string(),
+                        message: format!("invalid boolean config value '{raw}'"),
+                    }
+                })?
+            }
+            Ok(None) => false,
+            Err(error) => {
+                return Err(FetchError::ConfigRead {
+                    key: "promisor.quiet".to_string(),
+                    message: error.to_string(),
+                });
+            }
+        };
+    let storage = util::resolve_configured_objects_storage()
+        .map_err(|failure| FetchError::StorageConfig { failure })?;
+    let mut remaining: Vec<ObjectHash> = oids.to_vec();
+    let mut total_fetched = 0usize;
+    let mut last_err: Option<FetchError> = None;
+
+    for remote in &candidate_remotes {
+        match lazy_fetch_from_remote(remote, &remaining, promisor_quiet).await {
+            Ok(0) => {}
+            Ok(_) => {
+                let mut next_remaining = Vec::new();
+                for oid in remaining {
+                    if check_lazy_fetched_object_present(
+                        &remote.name,
+                        &oid,
+                        storage.exist_checked(&oid),
+                    )? {
+                        total_fetched += 1;
+                    } else {
+                        next_remaining.push(oid);
+                    }
+                }
+                remaining = next_remaining;
+                if remaining.is_empty() {
+                    return Ok(total_fetched);
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
     }
-    if std::env::var_os("LIBRA_TEST").is_some() {
-        eprintln!("libra-test: lazy-fetch want={}", oids.len());
+
+    if !remaining.is_empty() && candidate_remotes.len() > 1 && remaining.len() > 1 {
+        let mut still_missing = Vec::new();
+        for oid in remaining {
+            let mut resolved = false;
+            let mut per_oid_err: Option<FetchError> = None;
+            for remote in &candidate_remotes {
+                match lazy_fetch_from_remote(remote, &[oid], promisor_quiet).await {
+                    Ok(_) => {
+                        if check_lazy_fetched_object_present(
+                            &remote.name,
+                            &oid,
+                            storage.exist_checked(&oid),
+                        )? {
+                            total_fetched += 1;
+                            resolved = true;
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        per_oid_err = Some(err);
+                    }
+                }
+            }
+            if !resolved {
+                still_missing.push(oid);
+                if let Some(err) = per_oid_err {
+                    last_err = Some(err);
+                }
+            }
+        }
+        remaining = still_missing;
     }
-    trace_guard.finish(0);
-    Ok(oids.len())
+
+    if remaining.is_empty() {
+        return Ok(total_fetched);
+    }
+    match last_err {
+        Some(err) => Err(err),
+        None => Ok(total_fetched),
+    }
 }
 
 // The fetch pipeline mirrors Git's option surface; the arguments are already
@@ -4327,6 +4625,8 @@ pub(crate) async fn fetch_revision_oid_for_clone(
         bundle_verification,
         false,
         false,
+        false,
+        None,
     )
     .await?;
     if let Some(error) = rejection_error {
@@ -4372,6 +4672,8 @@ pub(crate) async fn fetch_refspecs_for_clone(
         bundle_verification,
         false,
         false,
+        false,
+        None,
     )
     .await?;
     if let Some(error) = rejection_error {
@@ -4414,6 +4716,8 @@ pub(crate) async fn fetch_remote_head_for_pull(
         None,
         false,
         false,
+        false,
+        None,
     )
     .await?;
     if let Some(error) = rejection_error {
@@ -4430,6 +4734,11 @@ pub(crate) async fn fetch_remote_head_for_pull(
 /// Fetch a single explicit refspec for `libra pull` (CFP-24 / MP2-08 /
 /// `DEFER-I997-01`).
 ///
+/// When `suppress_tracking` is true (anonymous repository pulls),
+/// destination-less refspecs fetch into `FETCH_HEAD` only (`refmap: Some("")`)
+/// without creating or advancing `refs/remotes/*` tracking branches; explicit
+/// `src:dst` refspecs continue to write their requested destination.
+///
 /// Returns `(result, untracked_oid)`: when the refspec resolved to a tag,
 /// arbitrary `refs/<other>`, OID, or unmapped ref fetched into `FETCH_HEAD`
 /// only (`update_tracking == false`), `untracked_oid` carries its resolved
@@ -4439,6 +4748,8 @@ pub(crate) async fn fetch_remote_head_for_pull(
 pub(crate) async fn fetch_refspec_for_pull(
     remote_config: RemoteConfig,
     refspec: String,
+    suppress_tracking: bool,
+    defer_checked_out_branch: Option<&str>,
     depth: Option<usize>,
     notes: bool,
     output: &OutputConfig,
@@ -4448,7 +4759,7 @@ pub(crate) async fn fetch_refspec_for_pull(
         FetchPlanMode::Standard {
             branch: Some(refspec),
             single_branch: true,
-            refmap: None,
+            refmap: suppress_tracking.then_some(""),
             empty_config_fetches_head_only: false,
         },
         depth,
@@ -4467,6 +4778,8 @@ pub(crate) async fn fetch_refspec_for_pull(
         None,
         false,
         false,
+        false,
+        defer_checked_out_branch,
     )
     .await?;
     if let Some(error) = rejection_error {
@@ -4509,6 +4822,8 @@ pub(crate) async fn fetch_remote_default_for_pull(
         None,
         false,
         false,
+        false,
+        None,
     )
     .await?;
     if let Some(error) = rejection_error {
@@ -4570,6 +4885,7 @@ async fn fetch_repository_with_result_reusing(
         bundle_verification,
         false,
         false,
+        false,
     )
     .await?;
     if let Some(error) = rejection_error {
@@ -4602,6 +4918,7 @@ async fn fetch_repository_with_result_reusing_with_rejections(
     bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
     atomic: bool,
     porcelain: bool,
+    persist_partial_clone: bool,
 ) -> Result<(FetchRepositoryResult, Option<FetchError>), FetchError> {
     let (result, _, rejection_error) = fetch_repository_with_result_internal(
         remote_config,
@@ -4627,9 +4944,143 @@ async fn fetch_repository_with_result_reusing_with_rejections(
         bundle_verification,
         atomic,
         porcelain,
+        persist_partial_clone,
+        None,
     )
     .await?;
     Ok((result, rejection_error))
+}
+
+struct PartialCloneConfigRollback {
+    remote_name: String,
+    written_keys: Vec<String>,
+    ops: Vec<crate::storage::ConfigBatchOp>,
+}
+
+fn build_partial_clone_rollback_guard(
+    remote_name: &str,
+    write_ops: &[crate::storage::ConfigBatchOp],
+    applied: Vec<crate::storage::ConfigBatchAppliedOp>,
+) -> Result<PartialCloneConfigRollback, FetchError> {
+    if applied.len() != write_ops.len() {
+        return Err(FetchError::LocalState {
+            message: format!(
+                "partial-clone configuration batch returned {} outcomes for {} operations",
+                applied.len(),
+                write_ops.len()
+            ),
+        });
+    }
+    let mut rollback_ops = Vec::new();
+    let mut written_keys = Vec::new();
+    for (op, outcome) in write_ops.iter().zip(applied) {
+        if !outcome.applied {
+            continue;
+        }
+        let (key, value, encrypted) = match op {
+            crate::storage::ConfigBatchOp::Set {
+                key,
+                value,
+                encrypted,
+            }
+            | crate::storage::ConfigBatchOp::SetIfAbsent {
+                key,
+                value,
+                encrypted,
+            } => (key, value, *encrypted),
+            _ => continue,
+        };
+        let unchanged = outcome.previous.len() == 1
+            && outcome.previous[0].key == *key
+            && outcome.previous[0].value == *value
+            && outcome.previous[0].encrypted == encrypted;
+        if unchanged {
+            continue;
+        }
+        written_keys.push(key.clone());
+        rollback_ops.push(crate::storage::ConfigBatchOp::RestoreIfEq {
+            expected_key: key.clone(),
+            expected_value: value.clone(),
+            expected_encrypted: encrypted,
+            restore_entries: outcome.previous,
+        });
+    }
+    Ok(PartialCloneConfigRollback {
+        remote_name: remote_name.to_string(),
+        written_keys,
+        ops: rollback_ops,
+    })
+}
+
+async fn persist_partial_clone_config_atomic(
+    remote_name: &str,
+    filter_spec: &str,
+) -> Result<PartialCloneConfigRollback, FetchError> {
+    let write_ops = vec![
+        crate::storage::ConfigBatchOp::Set {
+            key: "core.repositoryformatversion".to_string(),
+            value: "1".to_string(),
+            encrypted: false,
+        },
+        crate::storage::ConfigBatchOp::SetIfAbsent {
+            key: "extensions.partialClone".to_string(),
+            value: remote_name.to_string(),
+            encrypted: false,
+        },
+        crate::storage::ConfigBatchOp::Set {
+            key: format!("remote.{remote_name}.promisor"),
+            value: "true".to_string(),
+            encrypted: false,
+        },
+        crate::storage::ConfigBatchOp::Set {
+            key: format!("remote.{remote_name}.partialclonefilter"),
+            value: filter_spec.to_string(),
+            encrypted: false,
+        },
+    ];
+
+    let applied =
+        ConfigKv::apply_batch(&write_ops)
+            .await
+            .map_err(|error| FetchError::LocalState {
+                message: format!(
+                    "failed to persist partial-clone configuration atomically: {error}"
+                ),
+            })?;
+    build_partial_clone_rollback_guard(remote_name, &write_ops, applied)
+}
+
+fn combine_partial_clone_rollback_result(
+    guard: &PartialCloneConfigRollback,
+    original: FetchError,
+    rollback_result: Result<(), String>,
+) -> FetchError {
+    match rollback_result {
+        Ok(()) => original,
+        Err(rollback_error) => FetchError::PartialCloneRollbackFailed {
+            remote: guard.remote_name.clone(),
+            original: Box::new(original),
+            rollback_error,
+            written_keys: guard.written_keys.clone(),
+        },
+    }
+}
+
+async fn rollback_or_combine_error(
+    guard: Option<&PartialCloneConfigRollback>,
+    original: FetchError,
+) -> FetchError {
+    let Some(guard) = guard else {
+        return original;
+    };
+    if guard.ops.is_empty() {
+        return original;
+    }
+    let rollback_result = ConfigKv::apply_batch(&guard.ops)
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string());
+    combine_partial_clone_rollback_result(guard, original, rollback_result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4652,7 +5103,10 @@ async fn fetch_repository_with_result_internal(
     bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
     atomic: bool,
     porcelain: bool,
+    persist_partial_clone: bool,
+    defer_checked_out_branch: Option<&str>,
 ) -> Result<(FetchRepositoryResult, Option<String>, Option<FetchError>), FetchError> {
+    Box::pin(async move {
     let remote_head_only = matches!(plan_mode, FetchPlanMode::RemoteHeadOnly);
     let direct_oid = match &plan_mode {
         FetchPlanMode::DirectOid { oid } => Some(oid.clone()),
@@ -4799,7 +5253,7 @@ async fn fetch_repository_with_result_internal(
         .filter(|reference| reference._ref.starts_with("refs/heads/"))
         .cloned()
         .collect::<Vec<_>>();
-    let ref_plans = if let Some(oid) = direct_oid.clone() {
+    let mut ref_plans = if let Some(oid) = direct_oid.clone() {
         vec![FetchRefPlan {
             reference: DiscRef {
                 _ref: oid.clone(),
@@ -5047,6 +5501,82 @@ async fn fetch_repository_with_result_internal(
     let configured_storage = util::resolve_configured_objects_storage()
         .map_err(|failure| FetchError::StorageConfig { failure })?;
 
+    let shallow_boundaries = read_shallow_boundaries_for_kind(discovery.hash_kind)?;
+    // `--unshallow` requests the complete history: force a full (unlimited)
+    // depth, and refuse when the repository is not actually shallow.
+    if unshallow && shallow_boundaries.is_empty() {
+        return Err(FetchError::LocalState {
+            message: "--unshallow requires a shallow repository; no shallow history is recorded"
+                .to_string(),
+        });
+    }
+
+    let filter = match filter {
+        Some(mut parsed_filter) => {
+            let server_supports_filter = match &remote_client {
+                RemoteClient::Local(client) if !client.uses_custom_upload_pack() => true,
+                RemoteClient::Local(_)
+                | RemoteClient::Http(_)
+                | RemoteClient::Ssh(_)
+                | RemoteClient::Git(_) => crate::internal::protocol::server_advertises_filter(
+                    &discovery.capabilities,
+                    discovery.version,
+                ),
+                RemoteClient::Bundle(_) => false,
+            };
+            if server_supports_filter {
+                if parsed_filter.has_sparse_oid()
+                    && let RemoteClient::Local(client) = &remote_client
+                    && !client.uses_custom_upload_pack()
+                {
+                    let objects_dir = client.object_storage_dir();
+                    if !objects_dir.is_dir() {
+                        return Err(FetchError::LocalState {
+                            message: format!(
+                                "unable to access sparse blob in '{}'",
+                                parsed_filter.config_value()
+                            ),
+                        });
+                    }
+                    let source_storage =
+                        crate::utils::client_storage::ClientStorage::init_local_existing_with_alternates(
+                            objects_dir,
+                        );
+                    let source_refs: Vec<(String, String)> = discovery
+                        .refs
+                        .iter()
+                        .map(|r| (r._hash.clone(), r._ref.clone()))
+                        .collect();
+                    crate::internal::protocol::local_client::populate_sparse_filter_rules_with_storage(
+                        &mut parsed_filter,
+                        &source_storage,
+                        discovery.hash_kind,
+                        &source_refs,
+                        None,
+                    )
+                    .map_err(|err| match err {
+                        crate::internal::protocol::local_client::SparseFilterResolveError::MissingOrUnreadable { filter } => {
+                            FetchError::LocalState {
+                                message: format!("unable to access sparse blob in '{filter}'"),
+                            }
+                        }
+                        crate::internal::protocol::local_client::SparseFilterResolveError::Invalid { filter } => {
+                            FetchError::LocalState {
+                                message: format!("unable to parse sparse filter data in '{filter}'"),
+                            }
+                        }
+                    })?;
+                }
+                Some(parsed_filter)
+            } else {
+                emit_warning(crate::internal::protocol::FILTER_NOT_RECOGNIZED_WARNING);
+                None
+            }
+        }
+        None => None,
+    };
+    let active_filter_spec = filter.as_ref().map(ObjectFilter::config_value);
+
     if refs.is_empty() {
         let (refs_updated, rejected) = if skip_ref_updates {
             (Vec::new(), Vec::new())
@@ -5155,15 +5685,6 @@ async fn fetch_repository_with_result_internal(
             append_bundle_autofollow_tag_wants(&mut want, &discovery.refs, bv, discovery.hash_kind);
         }
     }
-    let shallow_boundaries = read_shallow_boundaries_for_kind(discovery.hash_kind)?;
-    // `--unshallow` requests the complete history: force a full (unlimited)
-    // depth, and refuse when the repository is not actually shallow.
-    if unshallow && shallow_boundaries.is_empty() {
-        return Err(FetchError::LocalState {
-            message: "--unshallow requires a shallow repository; no shallow history is recorded"
-                .to_string(),
-        });
-    }
     let effective_depth = if unshallow { None } else { depth };
     let shallow = shallow_boundaries.iter().cloned().collect::<Vec<_>>();
     let trace_in_process_negotiation = want.is_empty()
@@ -5173,20 +5694,22 @@ async fn fetch_repository_with_result_internal(
         )
         || matches!(&remote_client, RemoteClient::Bundle(_));
     if trace_in_process_negotiation {
-        let trace_filter = filter.as_ref().map(ObjectFilter::config_value);
         crate::internal::protocol::packet_trace::trace_negotiation(
             &have,
             &want,
             &shallow,
             effective_depth,
-            trace_filter.as_deref(),
+            active_filter_spec.as_deref(),
         );
     }
-    let (objects_fetched, bytes_received, keep_lock, pack_pin) = run_negotiated_transport(
-        &have,
-        &want,
-        (0usize, 0usize, None, PackPinGuard(None)),
-        || async {
+    let (objects_fetched, bytes_received, keep_lock, pack_pin, pending_shallow_write) =
+        crate::internal::protocol::with_active_network_filter(
+            active_filter_spec.clone(),
+            run_negotiated_transport(
+                &have,
+                &want,
+                (0usize, 0usize, None, PackPinGuard(None), None),
+                || async {
             let mut result_stream = remote_client
                 .fetch_objects(
                     &have,
@@ -5394,28 +5917,39 @@ async fn fetch_repository_with_result_internal(
                 )?;
             }
             record_received_objects(&received).await?;
-            if unshallow {
+            let pending_shallow_write = if unshallow {
                 // `--unshallow` drops the client's shallow boundaries while
                 // keeping any boundary inherent to a shallow local source.
                 if matches!(&remote_client, RemoteClient::Local(_)) {
-                    write_shallow_boundaries(&final_boundaries)?;
+                    Some(final_boundaries)
                 } else {
-                    write_shallow_boundaries(&BTreeSet::new())?;
+                    Some(BTreeSet::new())
                 }
             } else if !shallow_updates.is_empty() || !fetch_data.unshallow.is_empty() {
-                write_shallow_boundaries(&final_boundaries)?;
-            }
-            Ok((objects_fetched, bytes_received, keep_lock, pack_pin))
+                Some(final_boundaries)
+            } else {
+                None
+            };
+            Ok((
+                objects_fetched,
+                bytes_received,
+                keep_lock,
+                pack_pin,
+                pending_shallow_write,
+            ))
         },
+        ),
     )
     .await?;
 
     /// Reject a tag source whose peeled chain ends at a non-commit when the
     /// destination is branch-like (`RB/I997-01` AC5): a tag may name a tree/blob,
-    /// but a branch ref may not point at one.
-    async fn ensure_tag_plan_targets_commit(plan: &FetchRefPlan) -> Result<(), FetchError> {
+    /// but a branch ref may not point at one. Returns `Some(peeled_commit_oid)`
+    /// for non-tag destinations so branch updates (and deferred checked-out pull
+    /// integration) always carry the peeled commit OID.
+    async fn ensure_tag_plan_targets_commit(plan: &FetchRefPlan) -> Result<Option<String>, FetchError> {
         if !plan.update_tracking || plan.destination.starts_with("refs/tags/") {
-            return Ok(());
+            return Ok(None);
         }
         let Some(mut oid) =
             crate::internal::object_format::parse_repo_oid(&plan.reference._hash).ok()
@@ -5427,7 +5961,7 @@ async fn fetch_repository_with_result_internal(
         };
         for _ in 0..32 {
             match tag::load_object_trait(&oid).await {
-                Ok(TagObject::Commit(_)) => return Ok(()),
+                Ok(TagObject::Commit(_)) => return Ok(Some(oid.to_string())),
                 Ok(TagObject::Tag(tag_object)) => oid = tag_object.object_hash,
                 Ok(TagObject::Tree(_) | TagObject::Blob(_)) => {
                     return Err(FetchError::InvalidRefspec {
@@ -5451,8 +5985,46 @@ async fn fetch_repository_with_result_internal(
         })
     }
 
-    for plan in &ref_plans {
-        ensure_tag_plan_targets_commit(plan).await?;
+    for plan in &mut ref_plans {
+        if let Some(peeled_commit) = ensure_tag_plan_targets_commit(plan).await? {
+            plan.reference._hash = peeled_commit;
+        }
+    }
+
+    let mut deferred_checked_out_rejections: Vec<FetchRefRejection> = Vec::new();
+    if !skip_ref_updates
+        && !dry_run
+        && !update_head_ok
+        && let Some(checked_out_branch) = defer_checked_out_branch
+        && !repository_is_bare().await
+    {
+        let checked_out_ref = format!("refs/heads/{checked_out_branch}");
+        let current_head_oid = Head::current_commit().await.map(|oid| oid.to_string());
+        for plan in &mut ref_plans {
+            if !plan.update_tracking
+                || !plan.explicit_destination
+                || plan.destination != checked_out_ref
+            {
+                continue;
+            }
+            if current_head_oid.as_deref() != Some(plan.reference._hash.as_str()) {
+                let forced =
+                    fetch_update_is_forced(current_head_oid.as_deref(), &plan.reference._hash);
+                if forced && !force && !plan.force {
+                    deferred_checked_out_rejections.push(FetchRefRejection {
+                        remote_ref: plan.destination.clone(),
+                        old_oid: current_head_oid.clone(),
+                        new_oid: plan.reference._hash.clone(),
+                        reason: format!(
+                            "non-fast-forward update to '{}' requires '+' in the refspec",
+                            plan.destination
+                        ),
+                    });
+                    continue;
+                }
+            }
+            plan.update_tracking = false;
+        }
     }
 
     // Determine tags to persist per the resolved mode BEFORE committing any
@@ -5476,13 +6048,32 @@ async fn fetch_repository_with_result_internal(
     );
     let fail_on_tag_conflict = matches!(tag_mode, TagFetchMode::All);
 
+    let partial_clone_guard = if persist_partial_clone
+        && !dry_run
+        && let Some(spec) = active_filter_spec.as_deref()
+    {
+        Some(persist_partial_clone_config_atomic(&remote_config.name, spec).await?)
+    } else {
+        None
+    };
+
+    let mut shallow_mutated = false;
+    if let Some(boundaries) = pending_shallow_write.as_ref() {
+        if let Err(err) = write_shallow_boundaries(boundaries) {
+            return Err(rollback_or_combine_error(partial_clone_guard.as_ref(), err).await);
+        }
+        shallow_mutated = true;
+    }
+
     let (mut refs_updated, rejected, mut tag_rejections) = if skip_ref_updates {
         // ADR-PL-07 / PL-10 / CFP-08: anonymous remote HEAD fetch and
         // `clone --revision` direct-OID fetch write no tracking refs and must
         // not mutate or remove any existing `refs/remotes/*`.
         (Vec::new(), Vec::new(), Vec::new())
+    } else if !deferred_checked_out_rejections.is_empty() {
+        (Vec::new(), deferred_checked_out_rejections, Vec::new())
     } else {
-        let outcome = update_references(
+        let outcome = match update_references(
             &remote_config,
             &ref_plans,
             &ref_heads,
@@ -5497,7 +6088,16 @@ async fn fetch_repository_with_result_internal(
                 fail_on_conflict: fail_on_tag_conflict,
             }),
         )
-        .await?;
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let guard = (!shallow_mutated)
+                    .then_some(partial_clone_guard.as_ref())
+                    .flatten();
+                return Err(rollback_or_combine_error(guard, err).await);
+            }
+        };
         (
             outcome.refs_updated,
             outcome.ref_rejections,
@@ -5523,6 +6123,11 @@ async fn fetch_repository_with_result_internal(
 
     if !rejected.is_empty() {
         let message = rejected[0].reason.clone();
+        let guard = (!shallow_mutated)
+            .then_some(partial_clone_guard.as_ref())
+            .flatten();
+        let combined_error =
+            rollback_or_combine_error(guard, FetchError::RefUpdateRejected { message }).await;
         let (pack_keep_lock, keep_sentinel) = build_keep_handles(pack_pin, keep_lock);
         return Ok((
             FetchRepositoryResult {
@@ -5540,23 +6145,37 @@ async fn fetch_repository_with_result_internal(
                 tracked_ref_mappings: Vec::new(),
             },
             remote_head_oid,
-            Some(FetchError::RefUpdateRejected { message }),
+            Some(combined_error),
         ));
     }
 
     if skip_ref_updates || !atomic {
         let (tag_updates, separate_tag_rejections) =
-            persist_fetched_tags(&tags_to_persist, force, fail_on_tag_conflict, atomic).await?;
+            match persist_fetched_tags(&tags_to_persist, force, fail_on_tag_conflict, atomic).await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    let guard = (!shallow_mutated && refs_updated.is_empty())
+                        .then_some(partial_clone_guard.as_ref())
+                        .flatten();
+                    return Err(rollback_or_combine_error(guard, err).await);
+                }
+            };
         refs_updated.extend(tag_updates);
         tag_rejections = separate_tag_rejections;
     }
 
     if !tag_rejections.is_empty() {
+        let guard = (!shallow_mutated && (atomic || refs_updated.is_empty()))
+            .then_some(partial_clone_guard.as_ref())
+            .flatten();
         let tags = tag_rejections
             .iter()
             .map(|r| r.remote_ref.as_str())
             .collect::<Vec<_>>()
             .join(", ");
+        let combined_error =
+            rollback_or_combine_error(guard, FetchError::TagConflict { tags }).await;
         if !porcelain && !output.is_json() {
             for rej in &tag_rejections {
                 let short = rej
@@ -5583,7 +6202,7 @@ async fn fetch_repository_with_result_internal(
                 tracked_ref_mappings: Vec::new(),
             },
             remote_head_oid,
-            Some(FetchError::TagConflict { tags }),
+            Some(combined_error),
         ));
     }
 
@@ -5667,6 +6286,8 @@ async fn fetch_repository_with_result_internal(
         resolved_direct_oid,
         None,
     ))
+    })
+    .await
 }
 
 /// Effective `--notes` opt-in for a remote: the CLI flag OR the persisted
@@ -15016,5 +15637,176 @@ mod tests {
             }
             other => panic!("expected FetchError::ConfigRead, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn partial_clone_rollback_guard_and_failure_surfacing() {
+        use crate::storage::{ConfigBatchAppliedOp, ConfigBatchOp, ConfigEntry};
+
+        let write_ops = vec![
+            ConfigBatchOp::Set {
+                key: "core.repositoryformatversion".to_string(),
+                value: "1".to_string(),
+                encrypted: false,
+            },
+            ConfigBatchOp::SetIfAbsent {
+                key: "extensions.partialClone".to_string(),
+                value: "origin".to_string(),
+                encrypted: false,
+            },
+            ConfigBatchOp::Set {
+                key: "remote.origin.promisor".to_string(),
+                value: "true".to_string(),
+                encrypted: false,
+            },
+            ConfigBatchOp::Set {
+                key: "remote.origin.partialclonefilter".to_string(),
+                value: "blob:none".to_string(),
+                encrypted: false,
+            },
+        ];
+        let applied = vec![
+            ConfigBatchAppliedOp {
+                applied: true,
+                previous: vec![ConfigEntry {
+                    key: "core.repositoryformatversion".to_string(),
+                    value: "0".to_string(),
+                    encrypted: false,
+                }],
+            },
+            ConfigBatchAppliedOp {
+                applied: false,
+                previous: vec![ConfigEntry {
+                    key: "extensions.partialClone".to_string(),
+                    value: "upstream".to_string(),
+                    encrypted: false,
+                }],
+            },
+            ConfigBatchAppliedOp {
+                applied: true,
+                previous: Vec::new(),
+            },
+            ConfigBatchAppliedOp {
+                applied: true,
+                previous: Vec::new(),
+            },
+        ];
+
+        let guard = super::build_partial_clone_rollback_guard("origin", &write_ops, applied)
+            .expect("build rollback guard");
+        assert_eq!(
+            guard.written_keys,
+            vec![
+                "core.repositoryformatversion".to_string(),
+                "remote.origin.promisor".to_string(),
+                "remote.origin.partialclonefilter".to_string(),
+            ],
+            "SetIfAbsent no-op must be omitted from rollback written_keys"
+        );
+        assert!(matches!(
+            guard.ops.as_slice(),
+            [
+                ConfigBatchOp::RestoreIfEq {
+                    expected_key: k0,
+                    expected_value: v0,
+                    expected_encrypted: false,
+                    restore_entries: r0,
+                },
+                ConfigBatchOp::RestoreIfEq {
+                    expected_key: k1,
+                    expected_value: v1,
+                    expected_encrypted: false,
+                    restore_entries: r1,
+                },
+                ConfigBatchOp::RestoreIfEq {
+                    expected_key: k2,
+                    expected_value: v2,
+                    expected_encrypted: false,
+                    restore_entries: r2,
+                },
+            ] if k0 == "core.repositoryformatversion"
+                && v0 == "1"
+                && r0.len() == 1
+                && r0[0].value == "0"
+                && k1 == "remote.origin.promisor"
+                && v1 == "true"
+                && r1.is_empty()
+                && k2 == "remote.origin.partialclonefilter"
+                && v2 == "blob:none"
+                && r2.is_empty()
+        ));
+
+        let combined = super::combine_partial_clone_rollback_result(
+            &guard,
+            FetchError::RefUpdateRejected {
+                message: "non-fast-forward".to_string(),
+            },
+            Err("disk read-only".to_string()),
+        );
+        let display = combined.to_string();
+        assert!(
+            display.contains("non-fast-forward")
+                && display.contains("roll back")
+                && display.contains("disk read-only"),
+            "combined rollback failure must retain both causes: {display}"
+        );
+
+        let cli = crate::utils::error::CliError::from(combined);
+        assert_eq!(
+            cli.stable_code(),
+            crate::utils::error::StableErrorCode::IoWriteFailed
+        );
+        assert_eq!(cli.stable_code().as_str(), "LBR-IO-002");
+        let hint = cli.hints()[0].as_str();
+        assert!(
+            hint.contains("remote.origin.promisor")
+                && hint.contains("remote.origin.partialclonefilter")
+                && hint.contains("libra config --list --local"),
+            "repair hint must name written keys and repair command: {hint}"
+        );
+    }
+
+    #[test]
+    fn lazy_object_probe_propagates_storage_errors_with_context() {
+        let oid = ObjectHash::from_bytes(&[0x42; 20]).unwrap();
+        assert!(
+            super::check_lazy_fetched_object_present("origin", &oid, Ok(true))
+                .expect("present object should return true")
+        );
+        assert!(
+            !super::check_lazy_fetched_object_present("origin", &oid, Ok(false))
+                .expect("missing object should return false")
+        );
+
+        let io_err = super::check_lazy_fetched_object_present(
+            "origin",
+            &oid,
+            Err(git_internal::errors::GitError::IOError(
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+            )),
+        )
+        .expect_err("I/O error must propagate as LazyObjectProbe");
+        let io_msg = io_err.to_string();
+        assert!(
+            io_msg.contains("origin") && io_msg.contains(&oid.to_string()),
+            "error must retain remote and oid context: {io_msg}"
+        );
+        assert_eq!(
+            crate::utils::error::CliError::from(io_err).stable_code(),
+            crate::utils::error::StableErrorCode::IoReadFailed
+        );
+
+        let corrupt_err = super::check_lazy_fetched_object_present(
+            "upstream",
+            &oid,
+            Err(git_internal::errors::GitError::InvalidObjectInfo(
+                "corrupt loose header".to_string(),
+            )),
+        )
+        .expect_err("corrupt object probe error must propagate as LazyObjectProbe");
+        assert_eq!(
+            crate::utils::error::CliError::from(corrupt_err).stable_code(),
+            crate::utils::error::StableErrorCode::RepoCorrupt
+        );
     }
 }

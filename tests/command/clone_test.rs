@@ -4630,9 +4630,22 @@ fn run_libra_in_pty_with_stdout_file(
     cwd: &std::path::Path,
     stdout_path: &std::path::Path,
 ) -> (bool, String) {
+    run_libra_in_pty_with_stdout_file_and_env(args, cwd, stdout_path, &[])
+}
+
+fn run_libra_in_pty_with_stdout_file_and_env(
+    args: &[&str],
+    cwd: &std::path::Path,
+    stdout_path: &std::path::Path,
+    extra_env: &[(&str, &str)],
+) -> (bool, String) {
     use std::io::Read;
 
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    let home = cwd.join(".libra-test-home");
+    let config_home = home.join(".config");
+    fs::create_dir_all(&config_home).expect("failed to create isolated HOME");
 
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -4651,6 +4664,12 @@ fn run_libra_in_pty_with_stdout_file(
     cmd.arg("-c");
     cmd.arg(format!("{quoted} >'{}'", stdout_path.display()));
     cmd.cwd(cwd);
+    cmd.env("HOME", &home);
+    cmd.env("USERPROFILE", &home);
+    cmd.env("XDG_CONFIG_HOME", &config_home);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     let mut child = pair.slave.spawn_command(cmd).expect("spawn on the pty");
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().expect("pty reader");
@@ -14086,5 +14105,515 @@ fn test_clone_sparse_partial_merge_objects_many_t6421_3() {
     assert_eq!(
         String::from_utf8_lossy(&merged_shared.stdout),
         "A-top\nl2\nl3\nl4\nl5\nl6\nl7\nB-bottom\n"
+    );
+}
+
+fn verify_local_clone_filter_policy(env: &[(&str, &str)]) {
+    use crate::command::{assert_cli_success, run_libra_command_with_env};
+
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    fs::create_dir_all(src.join("sub")).expect("mkdir src/sub");
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], &src, env),
+        "init source",
+    );
+    for (k, v) in [
+        ("user.name", "Local Filter"),
+        ("user.email", "local-filter@example.com"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", k, v], &src, env),
+            k,
+        );
+    }
+    fs::write(src.join("root.txt"), "root\n").expect("write root.txt");
+    fs::write(src.join("sub/deep.txt"), "deep\n").expect("write deep.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "root.txt", "sub/deep.txt"], &src, env),
+        "add files",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], &src, env),
+        "commit c1",
+    );
+
+    let url = format!("file://{}", src.display());
+
+    // 1. Compatibility guard: unconfigured local source allows `clone --filter=blob:none`.
+    let dst_unconf = root.path().join("dst-unconfigured");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "clone",
+                "--bare",
+                "--filter=blob:none",
+                &url,
+                dst_unconf.to_str().unwrap(),
+            ],
+            root.path(),
+            env,
+        ),
+        "unconfigured local filter clone must remain permissive",
+    );
+
+    // 2. Explicit `uploadpack.allowfilter = false` refuses `--filter` on local clone.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "set", "uploadpack.allowfilter", "false"],
+            &src,
+            env,
+        ),
+        "set allowfilter=false",
+    );
+    let dst_denied = root.path().join("dst-denied");
+    let denied = run_libra_command_with_env(
+        &[
+            "clone",
+            "--bare",
+            "--filter=blob:none",
+            &url,
+            dst_denied.to_str().unwrap(),
+        ],
+        root.path(),
+        env,
+    );
+    assert!(
+        !denied.status.success(),
+        "allowfilter=false must reject --filter"
+    );
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("not allowed"),
+        "expected policy denial message, got: {}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert!(
+        !dst_denied.exists(),
+        "failed clone must clean up destination"
+    );
+
+    // 3. Configure `uploadpackfilter.*` policy without `uploadpack.allowfilter`: strictly enforced.
+    let _ = run_libra_command_with_env(&["config", "unset", "uploadpack.allowfilter"], &src, env);
+    for (k, v) in [
+        ("uploadpackfilter.allow", "false"),
+        ("uploadpackfilter.blob:none.allow", "true"),
+        ("uploadpackfilter.tree.maxDepth", "1"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", k, v], &src, env),
+            k,
+        );
+    }
+    let dst_blob_ok = root.path().join("dst-blob-ok");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "clone",
+                "--bare",
+                "--filter=blob:none",
+                &url,
+                dst_blob_ok.to_str().unwrap(),
+            ],
+            root.path(),
+            env,
+        ),
+        "blob:none explicitly allowed",
+    );
+    let dst_tree_denied = root.path().join("dst-tree-denied");
+    let tree_denied = run_libra_command_with_env(
+        &[
+            "clone",
+            "--bare",
+            "--filter=tree:1",
+            &url,
+            dst_tree_denied.to_str().unwrap(),
+        ],
+        root.path(),
+        env,
+    );
+    assert!(
+        !tree_denied.status.success(),
+        "tree falls back to uploadpackfilter.allow=false"
+    );
+
+    // 4. `uploadpackfilter.allow = true` allows `tree:1` and rejects `tree:2` & `combine:+tree:2`.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "set", "uploadpackfilter.allow", "true"],
+            &src,
+            env,
+        ),
+        "set uploadpackfilter.allow=true",
+    );
+    let dst_tree1 = root.path().join("dst-tree1");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "clone",
+                "--bare",
+                "--filter=tree:1",
+                &url,
+                dst_tree1.to_str().unwrap(),
+            ],
+            root.path(),
+            env,
+        ),
+        "tree:1 within maxDepth=1",
+    );
+    let dst_tree2 = root.path().join("dst-tree2");
+    let tree2 = run_libra_command_with_env(
+        &[
+            "clone",
+            "--bare",
+            "--filter=tree:2",
+            &url,
+            dst_tree2.to_str().unwrap(),
+        ],
+        root.path(),
+        env,
+    );
+    assert!(!tree2.status.success(), "tree:2 exceeds maxDepth=1");
+    assert!(
+        String::from_utf8_lossy(&tree2.stderr).contains("exceeds maxDepth 1"),
+        "stderr={}",
+        String::from_utf8_lossy(&tree2.stderr)
+    );
+
+    let dst_combine2 = root.path().join("dst-combine2");
+    let combine2 = run_libra_command_with_env(
+        &[
+            "clone",
+            "--bare",
+            "--filter=combine:blob:none+tree:2",
+            &url,
+            dst_combine2.to_str().unwrap(),
+        ],
+        root.path(),
+        env,
+    );
+    assert!(
+        !combine2.status.success(),
+        "combine with tree:2 exceeds maxDepth=1"
+    );
+    assert!(
+        String::from_utf8_lossy(&combine2.stderr).contains("exceeds maxDepth 1"),
+        "stderr={}",
+        String::from_utf8_lossy(&combine2.stderr)
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn test_local_clone_filter_policy_sqlite() {
+    verify_local_clone_filter_policy(&[("LIBRA_STORAGE_BACKEND", "sqlite")]);
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn test_local_clone_filter_policy_redb() {
+    verify_local_clone_filter_policy(&[("LIBRA_STORAGE_BACKEND", "redb")]);
+}
+
+#[test]
+fn test_local_clone_filter_policy_git_source() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    let root = tempdir().expect("tempdir");
+    let git_src = root.path().join("git-src");
+    fs::create_dir_all(git_src.join("sub")).expect("mkdir git-src");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&git_src)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&git_src)
+            .args(["config", "user.name", "G"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&git_src)
+            .args(["config", "user.email", "g@example.com"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(git_src.join("a.txt"), "a\n").unwrap();
+    fs::write(git_src.join("sub/b.txt"), "b\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&git_src)
+            .args(["add", "a.txt", "sub/b.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&git_src)
+            .args(["commit", "-q", "-m", "c1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&git_src)
+            .args(["config", "uploadpackfilter.tree.maxDepth", "1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let url = format!("file://{}", git_src.display());
+    let dst_ok = root.path().join("dst-ok");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                "--filter=tree:1",
+                &url,
+                dst_ok.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "git source tree:1 within maxDepth 1",
+    );
+
+    let dst_bad = root.path().join("dst-bad");
+    let bad = run_libra_command(
+        &[
+            "clone",
+            "--bare",
+            "--filter=tree:2",
+            &url,
+            dst_bad.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert!(!bad.status.success(), "git source tree:2 must fail");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("exceeds maxDepth 1"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
+fn verify_promisor_quiet_pty(env: &[(&str, &str)]) {
+    use crate::command::{assert_cli_success, run_libra_command_with_env};
+
+    let root = tempdir().expect("tempdir");
+    let source = root.path().join("src");
+    fs::create_dir_all(&source).expect("mkdir src");
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], &source, env),
+        "init source",
+    );
+    for (k, v) in [
+        ("user.name", "Promisor Quiet"),
+        ("user.email", "promisor@example.com"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", k, v], &source, env),
+            k,
+        );
+    }
+    fs::write(source.join("a.txt"), "alpha\n").expect("write a.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], &source, env),
+        "add a.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], &source, env),
+        "commit c1",
+    );
+    let s1 = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &source, env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["rm", "a.txt"], &source, env),
+        "rm a.txt",
+    );
+    fs::write(source.join("b.txt"), "beta\n").expect("write b.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "b.txt"], &source, env),
+        "add b.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], &source, env),
+        "commit c2",
+    );
+
+    let url = format!("file://{}", source.display());
+    let clone_partial = |name: &str| {
+        let dest = root.path().join(name);
+        let out = run_libra_command_with_env(
+            &[
+                "clone",
+                "--bare",
+                "--filter=blob:none",
+                &url,
+                dest.to_str().unwrap(),
+            ],
+            root.path(),
+            env,
+        );
+        assert_cli_success(&out, name);
+        dest
+    };
+
+    let libra = env!("CARGO_BIN_EXE_libra");
+    let spec = format!("{s1}:a.txt");
+
+    // 1. `promisor.quiet = true` silences `"Receiving objects"` even on a PTY.
+    let d_quiet = clone_partial("d-quiet");
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "set", "promisor.quiet", "true"], &d_quiet, env),
+        "set promisor.quiet=true",
+    );
+    let out_quiet = root.path().join("out-quiet.txt");
+    let (ok_quiet, term_quiet) = run_libra_in_pty_with_stdout_file_and_env(
+        &[libra, "cat-file", "-p", &spec],
+        &d_quiet,
+        &out_quiet,
+        env,
+    );
+    assert!(ok_quiet, "pty cat-file failed: {term_quiet}");
+    assert_eq!(fs::read_to_string(&out_quiet).unwrap(), "alpha\n");
+    assert!(
+        !term_quiet.contains("Receiving objects"),
+        "promisor.quiet=true must suppress lazy fetch progress on PTY: {term_quiet}"
+    );
+
+    // 2. `promisor.quiet = false` retains `"Receiving objects"` on a PTY.
+    let d_loud = clone_partial("d-loud");
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "set", "promisor.quiet", "false"], &d_loud, env),
+        "set promisor.quiet=false",
+    );
+    let out_loud = root.path().join("out-loud.txt");
+    let (ok_loud, term_loud) = run_libra_in_pty_with_stdout_file_and_env(
+        &[libra, "cat-file", "-p", &spec],
+        &d_loud,
+        &out_loud,
+        env,
+    );
+    assert!(ok_loud, "pty cat-file failed: {term_loud}");
+    assert_eq!(fs::read_to_string(&out_loud).unwrap(), "alpha\n");
+    assert!(
+        term_loud.contains("Receiving objects"),
+        "promisor.quiet=false must report progress on PTY: {term_loud}"
+    );
+
+    // 3. Invalid `promisor.quiet` value fails closed during lazy fetch.
+    let d_bad = clone_partial("d-bad");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "set", "promisor.quiet", "invalid-bool"],
+            &d_bad,
+            env,
+        ),
+        "set invalid promisor.quiet",
+    );
+    let bad = run_libra_command_with_env(&["cat-file", "-p", &spec], &d_bad, env);
+    assert!(
+        !bad.status.success(),
+        "invalid promisor.quiet must fail closed"
+    );
+    let stderr_bad = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr_bad.contains("promisor.quiet") || stderr_bad.contains("unreadable object"),
+        "expected promisor.quiet or unreadable-object failure on stderr, got: {stderr_bad}"
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn test_promisor_quiet_pty_sqlite() {
+    verify_promisor_quiet_pty(&[("LIBRA_STORAGE_BACKEND", "sqlite")]);
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn test_promisor_quiet_pty_redb() {
+    verify_promisor_quiet_pty(&[("LIBRA_STORAGE_BACKEND", "redb")]);
+}
+
+#[test]
+fn test_promisor_quiet_cli_override_pty_e2e() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    let root = tempdir().expect("tempdir");
+    let source = root.path().join("src");
+    fs::create_dir_all(&source).expect("mkdir src");
+    assert_cli_success(&run_libra_command(&["init"], &source), "init");
+    run_libra_command(&["config", "set", "user.name", "t"], &source);
+    run_libra_command(&["config", "set", "user.email", "t@t"], &source);
+    fs::write(source.join("a.txt"), "alpha\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &source), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &source),
+        "c1",
+    );
+    let s1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &source).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["rm", "a.txt"], &source), "rm a");
+    fs::write(source.join("b.txt"), "beta\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], &source), "add b");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &source),
+        "c2",
+    );
+
+    let url = format!("file://{}", source.display());
+    let dest = root.path().join("dest");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                "--filter=blob:none",
+                &url,
+                dest.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "clone",
+    );
+    let libra = env!("CARGO_BIN_EXE_libra");
+    let out_file = root.path().join("out.txt");
+    let (ok, term) = run_libra_in_pty_with_stdout_file(
+        &[
+            libra,
+            "-c",
+            "promisor.quiet=true",
+            "cat-file",
+            "-p",
+            &format!("{s1}:a.txt"),
+        ],
+        &dest,
+        &out_file,
+    );
+    assert!(ok, "pty -c promisor.quiet=true failed: {term}");
+    assert_eq!(fs::read_to_string(&out_file).unwrap(), "alpha\n");
+    assert!(
+        !term.contains("Receiving objects"),
+        "expected quiet PTY: {term}"
     );
 }

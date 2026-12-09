@@ -13,8 +13,6 @@ use std::{
 use libra::internal::vault;
 #[cfg(unix)]
 use libra::utils::test::ConfigDbFixture;
-#[cfg(unix)]
-use libra::utils::test::ScopedEnvVar;
 use libra::{
     command::fetch,
     internal::{
@@ -25,7 +23,7 @@ use libra::{
     },
     utils::{
         output::OutputConfig,
-        test::{ChangeDirGuard, setup_with_new_libra_in},
+        test::{ChangeDirGuard, ScopedEnvVar, setup_with_new_libra_in},
     },
 };
 use serial_test::serial;
@@ -2623,6 +2621,7 @@ fn local_fetch_args(repository: &str, prune: bool, dry_run: bool) -> fetch::Fetc
         prune,
         no_prune: false,
         notes: false,
+        filter: Vec::new(),
     }
 }
 
@@ -10968,4 +10967,1459 @@ fn rbt01_fetch_prune_tag_and_multi_refspec_tc1371() {
             "expected {surviving} to survive multi-refspec prune"
         );
     }
+}
+
+async fn read_repo_config_map(storage_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let backend =
+        libra::storage::runtime::detect_repo_backend(storage_dir).expect("detect repo backend");
+    let entries = match backend {
+        #[cfg(feature = "storage-redb")]
+        libra::storage::StorageBackendKind::Redb => {
+            let store = libra::storage::runtime::open_repo_config_store_read_only(storage_dir)
+                .await
+                .expect("open redb config store");
+            ConfigKv::list_all_with_store(&*store)
+                .await
+                .expect("list redb config")
+        }
+        #[cfg(feature = "storage-sqlite")]
+        libra::storage::StorageBackendKind::Sqlite => {
+            let conn =
+                libra::internal::db::get_db_conn_instance_for_path(&storage_dir.join("libra.db"))
+                    .await
+                    .expect("open sqlite config conn");
+            ConfigKv::list_all_with_conn(&conn)
+                .await
+                .expect("list sqlite config")
+        }
+        #[allow(unreachable_patterns)]
+        _ => panic!("backend feature disabled for test"),
+    };
+    entries
+        .into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect()
+}
+
+fn verify_fetch_unshallow_filter_and_extensions(env: &[(&str, &str)]) {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], &src, env),
+        "init source",
+    );
+    for (k, v) in [
+        ("user.name", "Unshallow Filter"),
+        ("user.email", "unshallow@example.com"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", k, v], &src, env),
+            k,
+        );
+    }
+    fs::write(src.join("old.txt"), "ancient blob\n").expect("write old.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "old.txt"], &src, env),
+        "add old.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], &src, env),
+        "commit c1",
+    );
+    let c1_hex = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &src, env).stdout,
+    )
+    .trim()
+    .to_string();
+    let old_blob_hex = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD:old.txt"], &src, env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["rm", "old.txt"], &src, env),
+        "rm old.txt",
+    );
+    fs::write(src.join("new.txt"), "latest blob\n").expect("write new.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "new.txt"], &src, env),
+        "add new.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], &src, env),
+        "commit c2",
+    );
+
+    let url = format!("file://{}", src.display());
+    let clone_shallow = |name: &str| {
+        let dst = root.path().join(name);
+        let out = run_libra_command_with_env(
+            &["clone", "--depth=1", &url, dst.to_str().unwrap()],
+            root.path(),
+            env,
+        );
+        assert_cli_success(&out, name);
+        let shallow_text = fs::read_to_string(dst.join(".libra/shallow")).expect("shallow file");
+        assert!(
+            !shallow_text.trim().is_empty(),
+            "shallow clone must record boundary"
+        );
+        dst
+    };
+
+    let c1_oid = libra::internal::object_format::parse_hex_for_kind(
+        git_internal::hash::HashKind::Sha1,
+        &c1_hex,
+    )
+    .expect("c1 oid");
+    let old_blob_oid = libra::internal::object_format::parse_hex_for_kind(
+        git_internal::hash::HashKind::Sha1,
+        &old_blob_hex,
+    )
+    .expect("old blob oid");
+
+    // 1. TC-0691: `fetch --unshallow --filter=blob:none origin` removes shallow boundary,
+    // fetches commit C1 without old blob, and persists v1 + promisor config.
+    let dst = clone_shallow("dst-unshallow");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["fetch", "--unshallow", "--filter=blob:none", "origin"],
+            &dst,
+            env,
+        ),
+        "fetch --unshallow --filter=blob:none origin",
+    );
+    let shallow_after = dst.join(".libra/shallow");
+    let shallow_cleared = !shallow_after.exists()
+        || fs::read_to_string(&shallow_after)
+            .expect("read shallow after")
+            .trim()
+            .is_empty();
+    assert!(
+        shallow_cleared,
+        "shallow boundaries must be removed by --unshallow"
+    );
+
+    let storage = libra::utils::client_storage::ClientStorage::init_local_existing_with_alternates(
+        dst.join(".libra/objects"),
+    );
+    assert!(
+        storage.exist_checked(&c1_oid).unwrap_or(false),
+        "unshallow must fetch parent commit C1"
+    );
+    assert!(
+        !storage.exist_checked(&old_blob_oid).unwrap_or(false),
+        "--filter=blob:none must exclude C1's old blob during unshallow"
+    );
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let cfg = rt.block_on(read_repo_config_map(&dst.join(".libra")));
+    assert_eq!(
+        cfg.get("core.repositoryformatversion").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        cfg.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("extensions.partialclone"))
+            .map(|(_, v)| v.as_str()),
+        Some("origin")
+    );
+    assert_eq!(
+        cfg.get("remote.origin.promisor").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        cfg.get("remote.origin.partialclonefilter")
+            .map(String::as_str),
+        Some("blob:none")
+    );
+
+    // 2. TC-0692: `core.repositoryformatversion = 1` + `extensions.noop = true` is tolerated.
+    let dst_noop = clone_shallow("dst-noop");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "set", "core.repositoryformatversion", "1"],
+            &dst_noop,
+            env,
+        ),
+        "set v1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "set", "extensions.noop", "true"],
+            &dst_noop,
+            env,
+        ),
+        "set extensions.noop",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["fetch", "--unshallow", "--filter=blob:none", "origin"],
+            &dst_noop,
+            env,
+        ),
+        "fetch --unshallow --filter=blob:none must tolerate extensions.noop",
+    );
+
+    // 3. TC-0693: unknown `extensions.unknownext = 1` in v1 repo fails closed (exit 128).
+    let dst_unknown = clone_shallow("dst-unknown");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "set", "core.repositoryformatversion", "1"],
+            &dst_unknown,
+            env,
+        ),
+        "set v1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "set", "extensions.unknownext", "1"],
+            &dst_unknown,
+            env,
+        ),
+        "set unknown extension",
+    );
+    let err_unknown = run_libra_command_with_env(
+        &["fetch", "--unshallow", "--filter=blob:none", "origin"],
+        &dst_unknown,
+        env,
+    );
+    assert_eq!(err_unknown.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&err_unknown.stderr).contains("is not supported"),
+        "stderr={}",
+        String::from_utf8_lossy(&err_unknown.stderr)
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn test_fetch_unshallow_filter_and_extensions_sqlite() {
+    verify_fetch_unshallow_filter_and_extensions(&[("LIBRA_STORAGE_BACKEND", "sqlite")]);
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn test_fetch_unshallow_filter_and_extensions_redb() {
+    verify_fetch_unshallow_filter_and_extensions(&[("LIBRA_STORAGE_BACKEND", "redb")]);
+}
+
+async fn verify_promisor_quiet_cli_override_in_lazy_fetch_and_unshallow_lazy_fetch(
+    env: &[(&str, &str)],
+) {
+    use std::sync::Arc;
+
+    use libra::internal::config::{CliConfigOverrides, with_cli_config_overrides};
+
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(&run_libra_command_with_env(&["init"], &src, env), "init");
+    for (k, v) in [
+        ("user.name", "T"),
+        ("user.email", "t@example.com"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", k, v], &src, env),
+            k,
+        );
+    }
+    fs::write(src.join("a.txt"), "lazy-content\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], &src, env),
+        "add a",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], &src, env),
+        "c1",
+    );
+    let blob_hex = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD:a.txt"], &src, env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(&["rm", "a.txt"], &src, env),
+        "rm a",
+    );
+    fs::write(src.join("b.txt"), "later\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "b.txt"], &src, env),
+        "add b",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], &src, env),
+        "c2",
+    );
+
+    let url = format!("file://{}", src.display());
+    let dst = root.path().join("dst");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["clone", "--depth=1", &url, dst.to_str().unwrap()],
+            root.path(),
+            env,
+        ),
+        "shallow clone",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["fetch", "--unshallow", "--filter=blob:none", "origin"],
+            &dst,
+            env,
+        ),
+        "unshallow --filter",
+    );
+
+    let blob_oid = libra::internal::object_format::parse_hex_for_kind(
+        git_internal::hash::HashKind::Sha1,
+        &blob_hex,
+    )
+    .expect("blob oid");
+
+    let _cwd = ChangeDirGuard::new(&dst);
+    // Invalid `-c promisor.quiet=invalid` fails closed before lazy fetch writes objects.
+    let bad_overrides = Arc::new(
+        CliConfigOverrides::parse_all(["promisor.quiet=notabool"]).expect("parse override"),
+    );
+    let err = with_cli_config_overrides(bad_overrides, fetch::lazy_fetch_objects(&[blob_oid]))
+        .await
+        .expect_err("invalid promisor.quiet override must fail closed");
+    assert!(
+        err.to_string().contains("promisor.quiet"),
+        "unexpected error: {err}"
+    );
+
+    // Valid `-c promisor.quiet=true` succeeds and fetches missing blob from origin.
+    let ok_overrides =
+        Arc::new(CliConfigOverrides::parse_all(["promisor.quiet=true"]).expect("parse override"));
+    let fetched = with_cli_config_overrides(ok_overrides, fetch::lazy_fetch_objects(&[blob_oid]))
+        .await
+        .expect("lazy_fetch_objects after unshallow --filter");
+    assert_eq!(fetched, 1);
+
+    let storage = libra::utils::client_storage::ClientStorage::init_local_existing_with_alternates(
+        dst.join(".libra/objects"),
+    );
+    assert_eq!(
+        storage.get(&blob_oid).expect("read fetched blob"),
+        b"lazy-content\n"
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+#[serial(cwd)]
+async fn test_promisor_quiet_cli_override_in_lazy_fetch_and_unshallow_lazy_fetch_sqlite() {
+    verify_promisor_quiet_cli_override_in_lazy_fetch_and_unshallow_lazy_fetch(&[(
+        "LIBRA_STORAGE_BACKEND",
+        "sqlite",
+    )])
+    .await;
+}
+
+#[cfg(feature = "storage-redb")]
+#[tokio::test]
+#[serial(cwd)]
+async fn test_promisor_quiet_cli_override_in_lazy_fetch_and_unshallow_lazy_fetch_redb() {
+    verify_promisor_quiet_cli_override_in_lazy_fetch_and_unshallow_lazy_fetch(&[(
+        "LIBRA_STORAGE_BACKEND",
+        "redb",
+    )])
+    .await;
+}
+
+#[test]
+fn test_fetch_unshallow_filter_followed_by_cli_cat_file_e2e() {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(&run_libra_command(&["init"], &src), "init");
+    run_libra_command(&["config", "set", "user.name", "T"], &src);
+    run_libra_command(&["config", "set", "user.email", "t@t"], &src);
+    fs::write(src.join("old.txt"), "ancient blob\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "old.txt"], &src), "add old");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &src),
+        "c1",
+    );
+    let old_blob_hex =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:old.txt"], &src).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(&run_libra_command(&["rm", "old.txt"], &src), "rm old");
+    fs::write(src.join("new.txt"), "new blob\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "new.txt"], &src), "add new");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &src),
+        "c2",
+    );
+
+    let url = format!("file://{}", src.display());
+    let dst = root.path().join("dst");
+    assert_cli_success(
+        &run_libra_command(
+            &["clone", "--depth=1", &url, dst.to_str().unwrap()],
+            root.path(),
+        ),
+        "shallow clone",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["fetch", "--unshallow", "--filter=blob:none", "origin"],
+            &dst,
+        ),
+        "unshallow --filter",
+    );
+    let cat = run_libra_command(&["cat-file", "-p", &old_blob_hex], &dst);
+    assert_cli_success(&cat, "cli cat-file lazy fetch after unshallow --filter");
+    assert_eq!(cat.stdout, b"ancient blob\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_custom_upload_pack_unshallow_and_filter_policy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir().expect("tempdir");
+    let up = root.path().join("upstream.git");
+    assert!(
+        std::process::Command::new("/usr/bin/git")
+            .args(["init", "--bare", "-b", "main"])
+            .arg(&up)
+            .status()
+            .expect("git init upstream")
+            .success()
+    );
+    let wt = root.path().join("wt");
+    assert!(
+        std::process::Command::new("/usr/bin/git")
+            .args(["clone", up.to_str().unwrap(), wt.to_str().unwrap()])
+            .status()
+            .expect("git clone wt")
+            .success()
+    );
+    for (msg, file, content) in [("c1", "f1.txt", "one\n"), ("c2", "f2.txt", "two\n")] {
+        fs::write(wt.join(file), content).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/git")
+                .args(["-C", wt.to_str().unwrap(), "add", file])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("/usr/bin/git")
+                .args([
+                    "-C",
+                    wt.to_str().unwrap(),
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    msg,
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert!(
+        std::process::Command::new("/usr/bin/git")
+            .args(["-C", wt.to_str().unwrap(), "push", "-u", "origin", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let wrapper = root.path().join("custom-upload-pack.sh");
+    let marker = root.path().join("upload-pack.invoked");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho invoked >> '{}'\nexec /usr/bin/git upload-pack \"$@\"\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&wrapper, perms).unwrap();
+
+    // 1. Custom upload-pack must still enforce local uploadpackfilter.* policy BEFORE transfer spawn.
+    //    `uploadpack.allowfilter=true` makes discovery advertise `filter` (1 discovery spawn),
+    //    and `uploadpackfilter.allow=false` must reject `blob:none` before a 2nd spawn for transfer.
+    for (key, val) in [
+        ("uploadpack.allowfilter", "true"),
+        ("uploadpackfilter.allow", "false"),
+    ] {
+        assert!(
+            std::process::Command::new("/usr/bin/git")
+                .args(["-C", up.to_str().unwrap(), "config", key, val])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let denied_dst = root.path().join("denied-dst");
+    assert_cli_success(
+        &run_libra_command(&["init", denied_dst.to_str().unwrap()], root.path()),
+        "init denied-dst",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", up.to_str().unwrap()],
+            &denied_dst,
+        ),
+        "remote add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "remote.origin.uploadpack",
+                wrapper.to_str().unwrap(),
+            ],
+            &denied_dst,
+        ),
+        "set remote.origin.uploadpack on denied_dst",
+    );
+    let denied = run_libra_command(&["fetch", "--filter=blob:none", "origin"], &denied_dst);
+    let denied_stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        !denied.status.success(),
+        "custom upload-pack must reject disallowed filter; stderr={denied_stderr}"
+    );
+    assert!(
+        denied_stderr.contains("not allowed") || denied_stderr.contains("uploadpackfilter"),
+        "expected filter-policy rejection in stderr: {denied_stderr}"
+    );
+    let invocations = fs::read_to_string(&marker).unwrap_or_default();
+    assert_eq!(
+        invocations.lines().count(),
+        1,
+        "custom upload-pack filter policy must fail before spawning upload-pack for transfer; got invocations:\n{invocations}"
+    );
+    assert!(
+        std::process::Command::new("/usr/bin/git")
+            .args([
+                "-C",
+                up.to_str().unwrap(),
+                "config",
+                "--unset",
+                "uploadpackfilter.allow",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 2. Shallow clone followed by `fetch --unshallow` via `remote.origin.uploadpack` wrapper.
+    let up_url = format!("file://{}", up.display());
+    let dst = root.path().join("dst");
+    assert_cli_success(
+        &run_libra_command(
+            &["clone", "--depth=1", &up_url, dst.to_str().unwrap()],
+            root.path(),
+        ),
+        "shallow clone git upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "remote.origin.uploadpack",
+                wrapper.to_str().unwrap(),
+            ],
+            &dst,
+        ),
+        "set remote.origin.uploadpack",
+    );
+    let _ = fs::remove_file(&marker);
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--unshallow", "origin"], &dst),
+        "fetch --unshallow over custom upload-pack",
+    );
+    assert!(
+        marker.exists(),
+        "fetch --unshallow must invoke custom upload-pack"
+    );
+    assert!(
+        !dst.join(".libra/shallow").exists()
+            || fs::read_to_string(dst.join(".libra/shallow"))
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
+        "shallow file must be cleared after unshallow"
+    );
+    let log_out = run_libra_command(&["log", "--oneline", "origin/main"], &dst);
+    assert_cli_success(
+        &log_out,
+        "log origin/main after custom upload-pack unshallow",
+    );
+    let log_txt = String::from_utf8_lossy(&log_out.stdout);
+    assert!(
+        log_txt.contains("c1") && log_txt.contains("c2"),
+        "log={log_txt}"
+    );
+}
+
+#[test]
+fn test_fetch_rejects_all_and_multiple_with_filter() {
+    let root = tempdir().expect("tempdir");
+    let r1 = root.path().join("r1");
+    let r2 = root.path().join("r2");
+    let dst = root.path().join("dst");
+    for repo in [&r1, &r2] {
+        fs::create_dir_all(repo).expect("mkdir remote");
+        assert_cli_success(&run_libra_command(&["init"], repo), "init remote");
+        run_libra_command(&["config", "set", "user.name", "T"], repo);
+        run_libra_command(&["config", "set", "user.email", "t@t"], repo);
+        fs::write(repo.join("f.txt"), "data\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], repo), "add f");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], repo),
+            "commit",
+        );
+    }
+
+    fs::create_dir_all(&dst).expect("mkdir dst");
+    assert_cli_success(&run_libra_command(&["init"], &dst), "init dst");
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "r1", &format!("file://{}", r1.display())],
+            &dst,
+        ),
+        "remote add r1",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "r2", &format!("file://{}", r2.display())],
+            &dst,
+        ),
+        "remote add r2",
+    );
+
+    let all_err = run_libra_command(&["fetch", "--all", "--filter=blob:none"], &dst);
+    assert_eq!(all_err.status.code(), Some(128));
+    let all_stderr = String::from_utf8_lossy(&all_err.stderr);
+    assert!(
+        all_stderr.contains("--filter cannot be combined with --all"),
+        "stderr={all_stderr}"
+    );
+
+    let multi_err = run_libra_command(
+        &["fetch", "--multiple", "--filter=blob:none", "r1", "r2"],
+        &dst,
+    );
+    assert_eq!(multi_err.status.code(), Some(128));
+    let multi_stderr = String::from_utf8_lossy(&multi_err.stderr);
+    assert!(
+        multi_stderr.contains("--filter cannot be combined with --multiple"),
+        "stderr={multi_stderr}"
+    );
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let cfg = rt.block_on(read_repo_config_map(&dst.join(".libra")));
+    assert!(
+        !cfg.keys()
+            .any(|k| k.eq_ignore_ascii_case("extensions.partialclone")),
+        "rejected fetch must not write extensions.partialClone: {cfg:?}"
+    );
+    assert!(
+        !cfg.keys().any(|k| k.ends_with(".promisor")),
+        "rejected fetch must not write promisor keys: {cfg:?}"
+    );
+}
+
+async fn verify_http_lazy_fetch_objects_without_filter(env: &[(&str, &str)]) {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    fn pkt_line(payload: &[u8]) -> Vec<u8> {
+        let mut out = format!("{:04x}", payload.len() + 4).into_bytes();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let root = tempdir().expect("tempdir");
+    let git_fixture = root.path().join("src");
+    fs::create_dir_all(&git_fixture).expect("mkdir src");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&git_fixture)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "HTTP Mock")
+            .env("GIT_AUTHOR_EMAIL", "mock@example.com")
+            .env("GIT_COMMITTER_NAME", "HTTP Mock")
+            .env("GIT_COMMITTER_EMAIL", "mock@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run_git(&["init", "-b", "main"]);
+    fs::write(git_fixture.join("hello.txt"), "http lazy content\n").expect("write hello.txt");
+    run_git(&["add", "hello.txt"]);
+    run_git(&["commit", "-m", "init"]);
+    let head_oid = String::from_utf8_lossy(&run_git(&["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+    let blob_hex = String::from_utf8_lossy(&run_git(&["rev-parse", "HEAD:hello.txt"]).stdout)
+        .trim()
+        .to_string();
+    let pack_response = {
+        let mut req = Vec::new();
+        req.extend_from_slice(&pkt_line(
+            format!("want {blob_hex} side-band-64k ofs-delta\n").as_bytes(),
+        ));
+        req.extend_from_slice(b"0000");
+        req.extend_from_slice(&pkt_line(b"done\n"));
+        let mut child = std::process::Command::new("git")
+            .args([
+                "upload-pack",
+                "--stateless-rpc",
+                git_fixture.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn git upload-pack");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&req)
+            .expect("write upload-pack req");
+        let output = child.wait_with_output().expect("wait git upload-pack");
+        assert!(
+            output.status.success(),
+            "git upload-pack failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    listener
+        .set_nonblocking(true)
+        .expect("set nonblocking listener");
+    let port = listener.local_addr().expect("local addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let captured_posts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_posts);
+    let head_clone = head_oid.clone();
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    let _ = socket.set_nonblocking(false);
+                    let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_length = 0usize;
+                    while let Ok(n) = socket.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_length
+                        {
+                            break;
+                        }
+                    }
+                    let Some(end) = header_end else {
+                        continue;
+                    };
+                    let req_head = String::from_utf8_lossy(&raw[..end]).to_string();
+                    let first_line = req_head.lines().next().unwrap_or("");
+                    if first_line.starts_with("GET ") && first_line.contains("info/refs") {
+                        let mut body = Vec::new();
+                        body.extend_from_slice(&pkt_line(b"# service=git-upload-pack\n"));
+                        body.extend_from_slice(b"0000");
+                        body.extend_from_slice(&pkt_line(b"version 2\n"));
+                        body.extend_from_slice(&pkt_line(b"agent=git/2.43.0\n"));
+                        body.extend_from_slice(&pkt_line(b"ls-refs=unborn\n"));
+                        body.extend_from_slice(&pkt_line(b"fetch=shallow filter wait-for-done\n"));
+                        body.extend_from_slice(&pkt_line(b"object-format=sha1\n"));
+                        body.extend_from_slice(b"0000");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes());
+                        let _ = socket.write_all(&body);
+                    } else if first_line.starts_with("POST ") {
+                        let body_text = String::from_utf8_lossy(&raw[end..]).to_string();
+                        captured_clone.lock().unwrap().push(body_text.clone());
+                        let body = if body_text.contains("command=ls-refs") {
+                            let mut b = Vec::new();
+                            b.extend_from_slice(&pkt_line(
+                                format!("{head_clone} HEAD symref-target:refs/heads/main\n")
+                                    .as_bytes(),
+                            ));
+                            b.extend_from_slice(b"0000");
+                            b
+                        } else {
+                            let sideband_start = pack_response
+                                .windows(8)
+                                .position(|w| w == b"0008NAK\n")
+                                .map(|p| p + 8)
+                                .unwrap_or(0);
+                            let mut b = Vec::new();
+                            b.extend_from_slice(&pkt_line(b"packfile\n"));
+                            b.extend_from_slice(&pack_response[sideband_start..]);
+                            b.extend_from_slice(b"0000");
+                            b
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes());
+                        let _ = socket.write_all(&body);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let _no_proxy = ScopedEnvVar::set("NO_PROXY", "127.0.0.1,localhost");
+    let _no_proxy_lo = ScopedEnvVar::set("no_proxy", "127.0.0.1,localhost");
+    let _http_proxy = ScopedEnvVar::set("HTTP_PROXY", "");
+    let _http_proxy_lo = ScopedEnvVar::set("http_proxy", "");
+    let _https_proxy = ScopedEnvVar::set("HTTPS_PROXY", "");
+    let _https_proxy_lo = ScopedEnvVar::set("https_proxy", "");
+    let _all_proxy = ScopedEnvVar::set("ALL_PROXY", "");
+    let _all_proxy_lo = ScopedEnvVar::set("all_proxy", "");
+
+    let dst = root.path().join("dst");
+    fs::create_dir_all(&dst).expect("mkdir dst");
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], &dst, env),
+        "init dst",
+    );
+    let remote_url = format!("http://127.0.0.1:{port}/repo.git");
+    for args in [
+        &["remote", "add", "origin", &remote_url][..],
+        &["config", "set", "core.repositoryformatversion", "1"],
+        &["config", "set", "extensions.partialClone", "origin"],
+        &["config", "set", "remote.origin.promisor", "true"],
+        &[
+            "config",
+            "set",
+            "remote.origin.partialclonefilter",
+            "blob:none",
+        ],
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(args, &dst, env),
+            &args.join(" "),
+        );
+    }
+
+    let blob_oid = libra::internal::object_format::parse_hex_for_kind(
+        git_internal::hash::HashKind::Sha1,
+        &blob_hex,
+    )
+    .expect("blob oid");
+
+    let _cwd = ChangeDirGuard::new(&dst);
+    let fetched = libra::internal::protocol::with_active_network_filter(
+        Some("blob:none".to_string()),
+        fetch::lazy_fetch_objects(&[blob_oid]),
+    )
+    .await
+    .expect("HTTP lazy fetch must succeed");
+    assert_eq!(fetched, 1);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    let posts = captured_posts.lock().unwrap().join("\n");
+    assert!(
+        posts.contains(&format!("want {blob_hex}\n")),
+        "expected HTTP lazy fetch want for {blob_hex}, got:\n{posts}"
+    );
+    assert!(
+        !posts.contains("filter "),
+        "HTTP lazy fetch must never transmit a filter line, got:\n{posts}"
+    );
+    let storage = libra::utils::client_storage::ClientStorage::init_local_existing_with_alternates(
+        dst.join(".libra/objects"),
+    );
+    assert_eq!(
+        storage.get(&blob_oid).expect("read fetched blob"),
+        b"http lazy content\n"
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+#[serial(cwd, env)]
+async fn test_http_lazy_fetch_objects_without_filter_sqlite() {
+    verify_http_lazy_fetch_objects_without_filter(&[("LIBRA_STORAGE_BACKEND", "sqlite")]).await;
+}
+
+#[cfg(feature = "storage-redb")]
+#[tokio::test]
+#[serial(cwd, env)]
+async fn test_http_lazy_fetch_objects_without_filter_redb() {
+    verify_http_lazy_fetch_objects_without_filter(&[("LIBRA_STORAGE_BACKEND", "redb")]).await;
+}
+
+#[cfg(unix)]
+async fn verify_ssh_lazy_fetch_objects_without_filter(env: &[(&str, &str)]) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir().expect("tempdir");
+    let up = root.path().join("upstream.git");
+    let work = root.path().join("work");
+    assert!(
+        std::process::Command::new("/usr/bin/git")
+            .args(["init", "--bare", up.to_str().unwrap()])
+            .status()
+            .expect("init bare repo")
+            .success()
+    );
+    assert!(
+        std::process::Command::new("/usr/bin/git")
+            .args([
+                "-C",
+                up.to_str().unwrap(),
+                "config",
+                "uploadpack.allowFilter",
+                "true"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("/usr/bin/git")
+            .args([
+                "-C",
+                up.to_str().unwrap(),
+                "config",
+                "uploadpack.allowAnySHA1InWant",
+                "true",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::create_dir_all(&work).unwrap();
+    let run_git_work = |args: &[&str]| {
+        let out = std::process::Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(&work)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "SSH Mock")
+            .env("GIT_AUTHOR_EMAIL", "ssh@example.com")
+            .env("GIT_COMMITTER_NAME", "SSH Mock")
+            .env("GIT_COMMITTER_EMAIL", "ssh@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run_git_work(&["init", "-b", "main"]);
+    fs::write(work.join("ssh_blob.txt"), "ssh lazy content\n").unwrap();
+    run_git_work(&["add", "ssh_blob.txt"]);
+    run_git_work(&["commit", "-m", "ssh commit"]);
+    let blob_hex =
+        String::from_utf8_lossy(&run_git_work(&["rev-parse", "HEAD:ssh_blob.txt"]).stdout)
+            .trim()
+            .to_string();
+    run_git_work(&["push", up.to_str().unwrap(), "HEAD:refs/heads/main"]);
+
+    let wrapper = root.path().join("ssh-wrapper.sh");
+    let up_quoted = up.to_str().unwrap().replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-G\" ]; then\n    exit 255\n  fi\ndone\nexec /usr/bin/git upload-pack '{up_quoted}'\n"
+    );
+    fs::write(&wrapper, script).expect("write ssh wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dst = root.path().join("dst");
+    fs::create_dir_all(&dst).unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], &dst, env),
+        "init dst",
+    );
+    for args in [
+        &[
+            "remote",
+            "add",
+            "origin",
+            "ssh://git@fixture.invalid/repo.git",
+        ][..],
+        &["config", "set", "ssh.strictHostKeyChecking", "no"],
+        &["config", "set", "core.repositoryformatversion", "1"],
+        &["config", "set", "extensions.partialClone", "origin"],
+        &["config", "set", "remote.origin.promisor", "true"],
+        &[
+            "config",
+            "set",
+            "remote.origin.partialclonefilter",
+            "blob:none",
+        ],
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(args, &dst, env),
+            &args.join(" "),
+        );
+    }
+
+    let blob_oid = libra::internal::object_format::parse_hex_for_kind(
+        git_internal::hash::HashKind::Sha1,
+        &blob_hex,
+    )
+    .expect("blob oid");
+
+    let _ssh = ScopedEnvVar::set("LIBRA_SSH_COMMAND", &wrapper);
+    let _cwd = ChangeDirGuard::new(&dst);
+    let fetched = libra::internal::protocol::with_active_network_filter(
+        Some("blob:none".to_string()),
+        fetch::lazy_fetch_objects(&[blob_oid]),
+    )
+    .await
+    .expect("SSH lazy fetch must succeed");
+    assert_eq!(fetched, 1);
+
+    let storage = libra::utils::client_storage::ClientStorage::init_local_existing_with_alternates(
+        dst.join(".libra/objects"),
+    );
+    assert_eq!(
+        storage.get(&blob_oid).expect("read SSH fetched blob"),
+        b"ssh lazy content\n"
+    );
+}
+
+#[cfg(all(unix, feature = "storage-sqlite"))]
+#[tokio::test]
+#[serial(cwd, env)]
+async fn test_ssh_lazy_fetch_objects_without_filter_sqlite() {
+    verify_ssh_lazy_fetch_objects_without_filter(&[("LIBRA_STORAGE_BACKEND", "sqlite")]).await;
+}
+
+#[cfg(all(unix, feature = "storage-redb"))]
+#[tokio::test]
+#[serial(cwd, env)]
+async fn test_ssh_lazy_fetch_objects_without_filter_redb() {
+    verify_ssh_lazy_fetch_objects_without_filter(&[("LIBRA_STORAGE_BACKEND", "redb")]).await;
+}
+
+async fn verify_multi_promisor_sequential_fetch_and_lazy_fetch(env: &[(&str, &str)]) {
+    let root = tempdir().expect("tempdir");
+    let setup_src = |name: &str, f1: (&str, &str), f2: (&str, &str)| {
+        let dir = root.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        assert_cli_success(&run_libra_command_with_env(&["init"], &dir, env), name);
+        for (k, v) in [
+            ("user.name", "Multi Promisor"),
+            ("user.email", "mp@example.com"),
+            ("commit.gpgSign", "false"),
+            ("vault.signing", "false"),
+        ] {
+            assert_cli_success(
+                &run_libra_command_with_env(&["config", "set", k, v], &dir, env),
+                k,
+            );
+        }
+        fs::write(dir.join(f1.0), f1.1).unwrap();
+        fs::write(dir.join(f2.0), f2.1).unwrap();
+        assert_cli_success(
+            &run_libra_command_with_env(&["add", f1.0, f2.0], &dir, env),
+            "add",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(&["commit", "-m", name, "--no-verify"], &dir, env),
+            "commit",
+        );
+        let hex_a = String::from_utf8_lossy(
+            &run_libra_command_with_env(&["rev-parse", &format!("HEAD:{}", f1.0)], &dir, env)
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let hex_b = String::from_utf8_lossy(
+            &run_libra_command_with_env(&["rev-parse", &format!("HEAD:{}", f2.0)], &dir, env)
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        (
+            dir,
+            libra::internal::object_format::parse_hex_for_kind(
+                git_internal::hash::HashKind::Sha1,
+                &hex_a,
+            )
+            .unwrap(),
+            libra::internal::object_format::parse_hex_for_kind(
+                git_internal::hash::HashKind::Sha1,
+                &hex_b,
+            )
+            .unwrap(),
+        )
+    };
+
+    let (r1, r1_a, r1_b) = setup_src("r1", ("r1_a.txt", "r1-alpha\n"), ("r1_b.txt", "r1-beta\n"));
+    let (r2, r2_a, r2_b) = setup_src("r2", ("r2_a.txt", "r2-alpha\n"), ("r2_b.txt", "r2-beta\n"));
+
+    let dst = root.path().join("dst");
+    fs::create_dir_all(&dst).unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], &dst, env),
+        "init dst",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["remote", "add", "r1", &format!("file://{}", r1.display())],
+            &dst,
+            env,
+        ),
+        "add r1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["remote", "add", "r2", &format!("file://{}", r2.display())],
+            &dst,
+            env,
+        ),
+        "add r2",
+    );
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["fetch", "--filter=blob:none", "r1"], &dst, env),
+        "fetch r1 filtered",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["fetch", "--filter=blob:none", "r2"], &dst, env),
+        "fetch r2 filtered",
+    );
+
+    let cfg = read_repo_config_map(&dst.join(".libra")).await;
+    assert_eq!(
+        cfg.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("extensions.partialclone"))
+            .map(|(_, v)| v.as_str()),
+        Some("r1"),
+        "secondary filtered fetch must preserve extensions.partialClone: {cfg:?}"
+    );
+    assert_eq!(
+        cfg.get("remote.r1.promisor").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        cfg.get("remote.r1.partialclonefilter").map(String::as_str),
+        Some("blob:none")
+    );
+    assert_eq!(
+        cfg.get("remote.r2.promisor").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        cfg.get("remote.r2.partialclonefilter").map(String::as_str),
+        Some("blob:none")
+    );
+
+    let storage = libra::utils::client_storage::ClientStorage::init_local_existing_with_alternates(
+        dst.join(".libra/objects"),
+    );
+    for oid in [&r1_a, &r1_b, &r2_a, &r2_b] {
+        assert!(!storage.exist_checked(oid).unwrap_or(false));
+    }
+
+    let _cwd = ChangeDirGuard::new(&dst);
+    assert_eq!(
+        fetch::lazy_fetch_objects(&[r2_a])
+            .await
+            .expect("lazy fetch from r2"),
+        1
+    );
+    assert_eq!(storage.get(&r2_a).unwrap(), b"r2-alpha\n");
+
+    assert_eq!(
+        fetch::lazy_fetch_objects(&[r1_a])
+            .await
+            .expect("lazy fetch from r1"),
+        1
+    );
+    assert_eq!(storage.get(&r1_a).unwrap(), b"r1-alpha\n");
+
+    assert_eq!(
+        fetch::lazy_fetch_objects(&[r1_b, r2_b])
+            .await
+            .expect("mixed batch lazy fetch across both promisors"),
+        2
+    );
+    assert_eq!(storage.get(&r1_b).unwrap(), b"r1-beta\n");
+    assert_eq!(storage.get(&r2_b).unwrap(), b"r2-beta\n");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+#[serial(cwd)]
+async fn test_multi_promisor_sequential_fetch_and_lazy_fetch_sqlite() {
+    verify_multi_promisor_sequential_fetch_and_lazy_fetch(&[("LIBRA_STORAGE_BACKEND", "sqlite")])
+        .await;
+}
+
+#[cfg(feature = "storage-redb")]
+#[tokio::test]
+#[serial(cwd)]
+async fn test_multi_promisor_sequential_fetch_and_lazy_fetch_redb() {
+    verify_multi_promisor_sequential_fetch_and_lazy_fetch(&[("LIBRA_STORAGE_BACKEND", "redb")])
+        .await;
+}
+
+async fn verify_partial_clone_config_atomicity_and_rollback(env: &[(&str, &str)]) {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], &src, env),
+        "init src",
+    );
+    for (k, v) in [
+        ("user.name", "Atomic Test"),
+        ("user.email", "atomic@example.com"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", k, v], &src, env),
+            k,
+        );
+    }
+    fs::write(src.join("a.txt"), "c1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], &src, env),
+        "add a",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], &src, env),
+        "c1",
+    );
+    let c1_hex = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &src, env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "-b", "diverged"], &src, env),
+        "branch diverged",
+    );
+    fs::write(src.join("div.txt"), "div\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "div.txt"], &src, env),
+        "add div",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "div", "--no-verify"], &src, env),
+        "commit div",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "main"], &src, env),
+        "checkout main",
+    );
+    fs::write(src.join("b.txt"), "c2\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "b.txt"], &src, env),
+        "add b",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], &src, env),
+        "c2",
+    );
+    let c2_hex = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &src, env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    let url = format!("file://{}", src.display());
+
+    // 1. Atomic config batch failure on multi-valued `remote.origin.promisor`
+    //    must leave partial-clone keys, shallow boundaries, and refs untouched.
+    let dst_shallow = root.path().join("dst-shallow");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["clone", "--depth=1", &url, dst_shallow.to_str().unwrap()],
+            root.path(),
+            env,
+        ),
+        "shallow clone",
+    );
+    let shallow_before = fs::read_to_string(dst_shallow.join(".libra/shallow")).unwrap();
+    assert_eq!(shallow_before.trim(), c2_hex);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--add", "remote.origin.promisor", "true"],
+            &dst_shallow,
+            env,
+        ),
+        "add promisor 1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--add", "remote.origin.promisor", "true"],
+            &dst_shallow,
+            env,
+        ),
+        "add promisor 2",
+    );
+    let fail_batch = run_libra_command_with_env(
+        &["fetch", "--unshallow", "--filter=blob:none", "origin"],
+        &dst_shallow,
+        env,
+    );
+    assert!(
+        !fail_batch.status.success(),
+        "multi-valued promisor key must fail atomic partial-clone batch"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_shallow.join(".libra/shallow"))
+            .unwrap()
+            .trim(),
+        c2_hex,
+        "failed atomic config write must not clear shallow boundary"
+    );
+    let cfg_shallow = read_repo_config_map(&dst_shallow.join(".libra")).await;
+    assert_ne!(
+        cfg_shallow
+            .get("core.repositoryformatversion")
+            .map(String::as_str),
+        Some("1"),
+        "failed batch must roll back core.repositoryformatversion: {cfg_shallow:?}"
+    );
+    assert!(
+        !cfg_shallow
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("extensions.partialclone")),
+        "failed batch must roll back extensions.partialClone: {cfg_shallow:?}"
+    );
+    assert!(
+        !cfg_shallow.contains_key("remote.origin.partialclonefilter"),
+        "failed batch must roll back partialclonefilter: {cfg_shallow:?}"
+    );
+    assert!(
+        run_libra_command_with_env(&["rev-parse", &c1_hex], &dst_shallow, env)
+            .status
+            .success()
+            || !shallow_before.is_empty(),
+    );
+
+    // 2. Non-FF ref rejection after `persist_partial_clone_config_atomic` must
+    //    roll back all persisted partial-clone config keys.
+    let dst_rej = root.path().join("dst-rej");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["clone", &url, dst_rej.to_str().unwrap()],
+            root.path(),
+            env,
+        ),
+        "full clone",
+    );
+    let fail_ref = run_libra_command_with_env(
+        &[
+            "fetch",
+            "--filter=blob:none",
+            "origin",
+            "refs/heads/diverged:refs/remotes/origin/main",
+        ],
+        &dst_rej,
+        env,
+    );
+    assert!(
+        !fail_ref.status.success(),
+        "non-FF fetch without --force must fail"
+    );
+    let cfg_rej = read_repo_config_map(&dst_rej.join(".libra")).await;
+    assert_ne!(
+        cfg_rej
+            .get("core.repositoryformatversion")
+            .map(String::as_str),
+        Some("1"),
+        "ref rejection must roll back core.repositoryformatversion: {cfg_rej:?}"
+    );
+    assert!(
+        !cfg_rej
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("extensions.partialclone")),
+        "ref rejection must roll back extensions.partialClone: {cfg_rej:?}"
+    );
+    assert!(
+        !cfg_rej.contains_key("remote.origin.promisor"),
+        "ref rejection must roll back remote.origin.promisor: {cfg_rej:?}"
+    );
+    assert!(
+        !cfg_rej.contains_key("remote.origin.partialclonefilter"),
+        "ref rejection must roll back remote.origin.partialclonefilter: {cfg_rej:?}"
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+#[serial(cwd)]
+async fn test_partial_clone_config_atomicity_and_rollback_sqlite() {
+    verify_partial_clone_config_atomicity_and_rollback(&[("LIBRA_STORAGE_BACKEND", "sqlite")])
+        .await;
+}
+
+#[cfg(feature = "storage-redb")]
+#[tokio::test]
+#[serial(cwd)]
+async fn test_partial_clone_config_atomicity_and_rollback_redb() {
+    verify_partial_clone_config_atomicity_and_rollback(&[("LIBRA_STORAGE_BACKEND", "redb")]).await;
 }

@@ -2141,7 +2141,7 @@ fn snapshot_objects_inventory(
 }
 
 /// PM-33 (t5616#33, #747): `rev-list --objects --missing={print,allow-promisor}`
-/// on a `--bare --filter=sparse:oid=main:only-one` partial clone.
+/// on a `--no-checkout --filter=sparse:oid=main:only-one` partial clone.
 #[test]
 fn rev_list_missing_on_partial_clone_fixture() {
     let root = tempdir().expect("temp root");
@@ -2227,24 +2227,29 @@ fn rev_list_missing_on_partial_clone_fixture() {
         "switch back to main",
     );
 
-    // Bare partial clone D with sparse:oid=main:only-one.
-    let dest = root.path().join("dest.git");
+    // Partial clone D with `--no-checkout --filter=sparse:oid=main:only-one` so
+    // `refs/remotes/origin/*` tracking refs are populated (matching Libra's
+    // promisor attribution rule) without triggering checkout lazy-fetches.
+    let dest = root.path().join("dest");
     let source_url = format!("file://{}", source.display());
     assert_cli_success(
         &run_libra_command(
             &[
                 "clone",
-                "--bare",
+                "--no-checkout",
                 "--filter=sparse:oid=main:only-one",
                 &source_url,
                 dest.to_str().expect("dest utf-8"),
             ],
             root.path(),
         ),
-        "bare sparse:oid partial clone",
+        "no-checkout sparse:oid partial clone",
     );
-    let objects_dir = dest.join("objects");
-    assert!(objects_dir.is_dir(), "bare clone must have objects/");
+    let objects_dir = dest.join(".libra").join("objects");
+    assert!(
+        objects_dir.is_dir(),
+        "no-checkout clone must have .libra/objects/"
+    );
 
     // AC3, AC4, AC5: while S is reachable, neither print nor allow-promisor lazy-fetches.
     let inv_before = snapshot_objects_inventory(&objects_dir);

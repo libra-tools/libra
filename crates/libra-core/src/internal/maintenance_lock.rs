@@ -197,7 +197,7 @@ fn open_lock_file(path: &Path) -> CliResult<File> {
             .with_stable_code(StableErrorCode::IoWriteFailed)
         })?;
     }
-    let file = File::options()
+    File::options()
         .create(true)
         .truncate(false)
         .write(true)
@@ -208,7 +208,40 @@ fn open_lock_file(path: &Path) -> CliResult<File> {
                 path.display()
             ))
             .with_stable_code(StableErrorCode::IoWriteFailed)
-        })?;
+        })
+}
+
+fn is_unfinalized_manifest_lock_path(path: &Path) -> bool {
+    // Allow maintenance lock acquisition during crash recovery of an unfinalized
+    // Phase 2 migration without caching a stale `sharedRepository = None` result
+    // or prematurely failing closed while `storage-format.json` has `finalized == false`.
+    path.parent().is_some_and(|storage_root| {
+        matches!(
+            crate::storage::manifest::detect_storage_authority(storage_root),
+            Err(crate::storage::StorageBackendError::ManifestNotFinalized { .. })
+        )
+    })
+}
+
+fn apply_shared_perm_to_lock_file(
+    path: &Path,
+    shared: &crate::utils::shared_perm::SharedMode,
+) -> CliResult<()> {
+    crate::utils::shared_perm::adjust_shared_perm_for_maintenance_lock(path, shared).map_err(
+        |error| {
+            CliError::fatal(format!(
+                "failed to adjust shared permissions on the repository maintenance lock '{}': {error}",
+                path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        },
+    )
+}
+
+fn adjust_lock_file_shared_perm(path: &Path) -> CliResult<()> {
+    if is_unfinalized_manifest_lock_path(path) {
+        return Ok(());
+    }
     if let Some(shared) = crate::utils::shared_perm::get_shared_mode_for_path(path).map_err(
         |error| {
             CliError::fatal(format!(
@@ -218,16 +251,56 @@ fn open_lock_file(path: &Path) -> CliResult<File> {
             .with_stable_code(StableErrorCode::IoReadFailed)
         },
     )? {
-        crate::utils::shared_perm::adjust_shared_perm_for_maintenance_lock(path, &shared)
+        apply_shared_perm_to_lock_file(path, &shared)?;
+    }
+    Ok(())
+}
+
+#[cfg_attr(
+    not(all(test, feature = "test-live-agent")),
+    allow(dead_code, reason = "consumed by MaintenanceLock::shared_until")
+)]
+async fn adjust_lock_file_shared_perm_until(path: &Path, deadline: Instant) -> CliResult<bool> {
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    if is_unfinalized_manifest_lock_path(path) {
+        return Ok(true);
+    }
+    let Some(shared_opt) =
+        crate::utils::shared_perm::get_shared_mode_for_path_until(path, deadline)
+            .await
             .map_err(|error| {
                 CliError::fatal(format!(
-                    "failed to adjust shared permissions on the repository maintenance lock '{}': {error}",
+                    "failed to read core.sharedRepository for the repository maintenance lock '{}': {error}",
                     path.display()
                 ))
-                .with_stable_code(StableErrorCode::IoWriteFailed)
-            })?;
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?
+    else {
+        return Ok(false);
+    };
+    if let Some(shared) = shared_opt {
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        apply_shared_perm_to_lock_file(path, &shared)?;
     }
-    Ok(file)
+    Ok(true)
+}
+
+fn ensure_lock_inode_unchanged(path: &Path, file: &File, expected: &LockKey) -> CliResult<()> {
+    if lock_key(path, file)? != *expected {
+        return Err(CliError::fatal(format!(
+            "the repository maintenance lock '{}' changed while it was being acquired",
+            path.display()
+        ))
+        .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+        .with_hint(
+            "retry with no other Libra command running; if this persists, inspect what is replacing the lock file",
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse when the pathname we just opened resolves to a DIFFERENT file than
@@ -364,6 +437,7 @@ impl MaintenanceLock {
                 .with_stable_code(StableErrorCode::IoWriteFailed)
             })?;
         }
+        adjust_lock_file_shared_perm(&path)?;
 
         // Another thread of this process may have recorded a hold while we
         // were waiting. Join it and let our own descriptor close: `flock` is
@@ -410,14 +484,7 @@ impl MaintenanceLock {
             }
             // The named file may have changed during the preceding sleep.
             // Recheck before joining a process hold, not only after an OS try.
-            if lock_key(&path, &file)? != key {
-                return Err(CliError::fatal(format!(
-                    "the repository maintenance lock '{}' changed while it was being acquired",
-                    path.display()
-                ))
-                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-                .with_hint("retry with no other Libra command running; if this persists, inspect what is replacing the lock file"));
-            }
+            ensure_lock_inode_unchanged(&path, &file, &key)?;
             {
                 let held = locks();
                 ensure_not_replaced_under_a_live_hold(&held, &path, &key)?;
@@ -430,14 +497,14 @@ impl MaintenanceLock {
             }
             match file.try_lock_shared() {
                 Ok(()) => {
-                    if lock_key(&path, &file)? != key {
-                        return Err(CliError::fatal(format!(
-                            "the repository maintenance lock '{}' changed while it was being acquired",
-                            path.display()
-                        ))
-                        .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-                        .with_hint("retry with no other Libra command running; if this persists, inspect what is replacing the lock file"));
+                    ensure_lock_inode_unchanged(&path, &file, &key)?;
+                    if Instant::now() >= deadline {
+                        return Ok(None);
                     }
+                    if !adjust_lock_file_shared_perm_until(&path, deadline).await? {
+                        return Ok(None);
+                    }
+                    ensure_lock_inode_unchanged(&path, &file, &key)?;
                     // Register-or-join is one short atomic map operation.
                     // Keep filesystem work and every await outside this guard.
                     let mut held = locks();
@@ -530,6 +597,7 @@ impl MaintenanceLock {
         loop {
             match file.try_lock() {
                 Ok(()) => {
+                    adjust_lock_file_shared_perm(&path)?;
                     let mut locks = locks();
                     // A concurrent thread of this process cannot have
                     // recorded a hold — it would have had to take the same
@@ -792,6 +860,112 @@ mod tests {
         drop(first);
         let second = MaintenanceLock::try_exclusive(dir.path(), Duration::from_millis(50)).unwrap();
         assert!(second.is_some(), "the lock was released");
+    }
+
+    #[test]
+    #[serial]
+    fn shared_until_respects_deadline_when_sqlite_config_lookup_blocks() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use sea_orm::ConnectionTrait;
+
+        let dir = tempdir().unwrap();
+        let storage = dir.path().join(".libra");
+        std::fs::create_dir_all(&storage).unwrap();
+        let db_path = storage.join("libra.db");
+
+        crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(&storage));
+
+        let blocker_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let blocker_conn = blocker_rt.block_on(async {
+            let target = db_path.clone();
+            let mut opts = sea_orm::ConnectOptions::new("sqlite://maintenance-lock-blocker");
+            opts.max_connections(1);
+            opts.sqlx_logging(false);
+            opts.map_sqlx_sqlite_opts(move |sqlite_opts| {
+                sqlite_opts.filename(&target).create_if_missing(true)
+            });
+            let conn = sea_orm::Database::connect(opts).await.unwrap();
+            conn.execute_unprepared("CREATE TABLE dummy (id INTEGER PRIMARY KEY);")
+                .await
+                .unwrap();
+            conn.execute_unprepared("BEGIN EXCLUSIVE").await.unwrap();
+            conn
+        });
+
+        let wait_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let storage_for_wait = storage.clone();
+        let (outcome, elapsed, ticks) = wait_rt.block_on(async move {
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let ticker_ticks = ticks.clone();
+            let ticker = tokio::spawn(async move {
+                loop {
+                    ticker_ticks.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            let started = Instant::now();
+            let outcome = MaintenanceLock::shared_until(
+                &storage_for_wait,
+                started + Duration::from_millis(80),
+            )
+            .await
+            .unwrap();
+            let elapsed = started.elapsed();
+            ticker.abort();
+            let _ = ticker.await;
+            (outcome, elapsed, ticks.load(Ordering::SeqCst))
+        });
+        drop(wait_rt);
+
+        assert!(
+            outcome.is_none(),
+            "blocked config lookup must return Ok(None) at deadline instead of holding the OS lock"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "shared_until overran its 80ms deadline during blocked DB lookup: {elapsed:?}"
+        );
+        assert!(
+            ticks >= 2,
+            "shared_until must yield to current-thread tasks while DB lookup runs (ticks={ticks})"
+        );
+        assert_eq!(
+            held(&storage),
+            None,
+            "timed-out shared_until must not register a process hold"
+        );
+        let probe = open_lock_file(&lock_path(&storage)).unwrap();
+        probe
+            .try_lock()
+            .expect("timed-out shared_until must release OS flock immediately");
+        drop(probe);
+
+        blocker_rt.block_on(async move {
+            let _ = blocker_conn.execute_unprepared("ROLLBACK").await;
+            let _ = blocker_conn.close().await;
+        });
+        // Allow the detached background probe thread to observe the unblocked DB before tempdir cleanup.
+        let settle_start = Instant::now();
+        while settle_start.elapsed() < Duration::from_secs(1) {
+            if matches!(
+                crate::utils::shared_perm::get_cached_repo_shared_mode(&storage),
+                Ok(Some(_))
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(&storage));
     }
 }
 

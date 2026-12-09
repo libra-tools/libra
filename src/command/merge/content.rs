@@ -75,11 +75,27 @@ use crate::{
 };
 
 pub(crate) fn text_renormalization_for_path(path: &Path) -> TextRenormalization {
-    let text = attributes::attribute_state_for_path("text", path);
+    text_renormalization_for_path_from(path, attributes::AttributeSourceKind::Worktree)
+}
+
+pub(crate) fn text_renormalization_for_path_from(
+    path: &Path,
+    attr_source: attributes::AttributeSourceKind<'_>,
+) -> TextRenormalization {
+    let attrs = attributes::all_attribute_states_for_path_from(path, attr_source);
+    let mut text: Option<&AttributeState> = None;
+    let mut eol: Option<&AttributeState> = None;
+    for (name, state) in &attrs {
+        match name.as_str() {
+            "text" => text = Some(state),
+            "eol" => eol = Some(state),
+            _ => {}
+        }
+    }
     let eol_implies_text = matches!(
-        attributes::attribute_state_for_path("eol", path),
-        Some(AttributeState::Value(value)) if value.eq_ignore_ascii_case("lf")
-            || value.eq_ignore_ascii_case("crlf")
+        eol,
+        Some(AttributeState::Value(value))
+            if value.eq_ignore_ascii_case("lf") || value.eq_ignore_ascii_case("crlf")
     );
     match text {
         Some(AttributeState::Unset) => TextRenormalization::Never,
@@ -227,6 +243,30 @@ pub(crate) fn backfill_normalized_merge(
     theirs: &NormalizedMergeInput,
     original_ours: &[u8],
 ) -> Vec<u8> {
+    backfill_normalized_merge_labeled(
+        rendered,
+        marker_len,
+        base,
+        ours,
+        theirs,
+        original_ours,
+        ConflictMarkerLabels {
+            ours: "ours",
+            base: "original",
+            theirs: "theirs",
+        },
+    )
+}
+
+pub(crate) fn backfill_normalized_merge_labeled(
+    rendered: &[u8],
+    marker_len: usize,
+    base: &NormalizedMergeInput,
+    ours: &NormalizedMergeInput,
+    theirs: &NormalizedMergeInput,
+    original_ours: &[u8],
+    labels: ConflictMarkerLabels<'_>,
+) -> Vec<u8> {
     let inputs = [base, ours, theirs];
     let mut cursors = [0usize; 3];
     let mut section = NormalizedOutputSection::Merged;
@@ -234,16 +274,16 @@ pub(crate) fn backfill_normalized_merge(
     let mut output = Vec::with_capacity(rendered.len());
     for record in split_lines_preserving_eol(rendered) {
         let (body, output_eol) = split_original_line(record);
-        let marker = if normalized_marker(body, b'<', marker_len, Some(b"ours")) {
+        let marker = if normalized_marker(body, b'<', marker_len, Some(labels.ours.as_bytes())) {
             section = NormalizedOutputSection::Ours;
             true
-        } else if normalized_marker(body, b'|', marker_len, Some(b"original")) {
+        } else if normalized_marker(body, b'|', marker_len, Some(labels.base.as_bytes())) {
             section = NormalizedOutputSection::Base;
             true
         } else if normalized_marker(body, b'=', marker_len, None) {
             section = NormalizedOutputSection::Theirs;
             true
-        } else if normalized_marker(body, b'>', marker_len, Some(b"theirs")) {
+        } else if normalized_marker(body, b'>', marker_len, Some(labels.theirs.as_bytes())) {
             section = NormalizedOutputSection::Merged;
             true
         } else {
@@ -316,6 +356,33 @@ pub(crate) fn merge_bytes_with_input_normalization(
     theirs: &[u8],
     options: MergeContentOptions,
 ) -> Result<BuiltinMergeOutcome, String> {
+    merge_bytes_with_input_normalization_labeled(
+        driver,
+        path,
+        attributes::AttributeSourceKind::Worktree,
+        base,
+        ours,
+        theirs,
+        options,
+        ConflictMarkerLabels {
+            ours: "ours",
+            base: "original",
+            theirs: "theirs",
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_bytes_with_input_normalization_labeled(
+    driver: BuiltinMergeDriver,
+    path: &Path,
+    attr_source: attributes::AttributeSourceKind<'_>,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    options: MergeContentOptions,
+    labels: ConflictMarkerLabels<'_>,
+) -> Result<BuiltinMergeOutcome, String> {
     let MergeContentOptions {
         favor,
         conflict_style,
@@ -323,7 +390,7 @@ pub(crate) fn merge_bytes_with_input_normalization(
         normalization,
     } = options;
     let text_mode = if normalization.renormalize {
-        text_renormalization_for_path(path)
+        text_renormalization_for_path_from(path, attr_source)
     } else {
         TextRenormalization::Never
     };
@@ -340,7 +407,7 @@ pub(crate) fn merge_bytes_with_input_normalization(
             .iter()
             .any(|input| merge_input_is_binary(input))
     {
-        return merge_bytes_with_refined_driver(
+        return merge_bytes_with_refined_driver_labeled(
             driver,
             base,
             ours,
@@ -348,6 +415,7 @@ pub(crate) fn merge_bytes_with_input_normalization(
             favor,
             conflict_style,
             extra_marker_size,
+            labels,
         );
     }
 
@@ -361,7 +429,7 @@ pub(crate) fn merge_bytes_with_input_normalization(
         &normalized_theirs.canonical,
     ])
     .saturating_add(extra_marker_size);
-    let outcome = merge_bytes_with_refined_driver(
+    let outcome = merge_bytes_with_refined_driver_labeled(
         driver,
         &normalized_base.canonical,
         &normalized_ours.canonical,
@@ -369,15 +437,17 @@ pub(crate) fn merge_bytes_with_input_normalization(
         favor,
         conflict_style,
         extra_marker_size,
+        labels,
     )?;
     let backfill = |bytes: Vec<u8>| {
-        backfill_normalized_merge(
+        backfill_normalized_merge_labeled(
             &bytes,
             marker_len,
             &normalized_base,
             &normalized_ours,
             &normalized_theirs,
             ours,
+            labels,
         )
     };
     Ok(match outcome {

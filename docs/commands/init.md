@@ -53,7 +53,7 @@ database side effect (on SQLite, the comparison opens the repository database re
 same read-only, no-migration check—never falling back to `sha1` or performing layout top-up.
 `--from-git-repository` is rejected on an already-initialized repository.
 
-On Unix, reinitialization handles a static pair of symbolic links that point to each other. During the working-copy snapshot scan, Libra inspects symbolic links with `symlink_metadata` without following their final target so static mutual loops, self-loops, and dangling links hash their link target text instead of failing with `ELOOP`; existing `init` path/layout guards remain unchanged, and concurrent path-replacement races outside the snapshot OID-mismatch window are not covered by this guarantee.
+On Unix, reinitialization handles a static pair of symbolic links that point to each other. During the working-copy snapshot scan, Libra inspects symbolic links and Windows reparse points without following their targets (`lstat_with_reparse_beneath` using `FILE_FLAG_OPEN_REPARSE_POINT` and `beneath` handle validation, bypassing stat short-circuits on reparse entries and failing closed on unsupported tags such as cloud placeholders) so static mutual loops, self-loops, dangling links, and Windows reparse/junction targets never escape the worktree root or trigger `ELOOP`; existing `init` path/layout guards remain unchanged.
 
 Initializing a repository whose storage root is the Libra home itself (`$LIBRA_HOME`,
 default `~/.libra`), or a path inside the global configuration directory
@@ -337,9 +337,17 @@ libra init --shared=0660 shared-repo
 
 ### `--ref-format <FORMAT>`
 
-Select the branch-name validation rules. Accepted values: `strict` (default) and
-`filesystem`. Libra stores refs in SQLite, so Git's storage backends `files` and
-`reftable` are rejected with a hint (intentional difference, D25).
+Select the reference storage format or branch-name validation rules. Accepted values: `files`, `reftable`, `strict` (default), and `filesystem` (`--ref-format=` with an empty value clears/resets `GIT_DEFAULT_REF_FORMAT`, matching Git).
+
+- Passing `files` or `reftable` (directly or via `GIT_DEFAULT_REF_FORMAT`) maps directly to the corresponding Git-compatible reference storage format (`extensions.refstorage=files|reftable` and `core.repositoryformatversion=1`), enforcing fail-closed mismatch guards on re-initialization (`TC-1708` / `TC-1709`, `#550`).
+- Passing `strict` or `filesystem` preserves backward-compatible Libra branch-name validation rules (`strict` / `filesystem`).
+- Combining conflicting `--ref-format` and `--ref-storage-format` values fails with `LBR-CLI-002` (exit `129`).
+
+```bash
+libra init --ref-format=files my-repo
+libra init --ref-format=reftable my-reftable-repo
+libra init --ref-format= my-default-repo
+```
 
 ### `-q, --quiet`
 
@@ -440,18 +448,9 @@ PGP signing is enabled at `init` time, generating a key automatically. Developer
 not need signing can opt out with `--vault false`, but the secure-by-default path means
 new repositories are immediately ready for verified workflows without additional setup.
 
-### No `--separate-git-dir` / `--separate-libra-dir`
+### `--separate-git-dir <PATH>` vs removed `--separate-libra-dir`
 
-Git supports decoupling the `.git` directory from the worktree via `--separate-git-dir`,
-creating a `gitdir:` pointer file. This feature is rarely used, adds complexity to every
-path-resolution routine, and creates subtle breakage when the pointer file or target
-directory is moved independently. Libra removed this feature in favor of always co-locating
-`.libra/` with the worktree root, simplifying the repository discovery algorithm and
-eliminating a source of user confusion.
-
-Both flags are still *parsed*: passing them fails with `LBR-CLI-002` (exit 129) and a
-migration hint instead of a generic "unexpected argument" error (intentional difference
-D25). **Migrating a Git repository that uses `--separate-git-dir`** only needs:
+As of Wave AF (`CFP-07` / `#740`), non-bare `libra init --separate-git-dir <PATH>` is **supported**: repository metadata is stored at `<PATH>`, `<worktree>/.libra` is written as a `gitdir:` pointer file, `core.worktree` is persisted, and full read/write commands run in that pointer layout (`--bare --separate-git-dir` remains refused). Legacy `--separate-libra-dir` remains parsed and refused with `LBR-CLI-002` (exit `129`) and a migration hint (`D25` intentional difference). **Migrating an existing separate-layout or Git `--separate-git-dir` repository** can also run:
 
 ```bash
 libra init --from-git-repository <worktree> <new-dir>
@@ -508,7 +507,7 @@ rather than ongoing cohabitation.
 | Object hash format | `git init --object-format=sha256` | Inherits from Git backend | `libra init --object-format sha256` |
 | Template directory | `git init --template=<dir>` | N/A | `libra init --template <dir>` |
 | Shared permissions | `git init --shared[=<mode>]` | N/A | `libra init --shared[=<mode>]` |
-| Separate storage dir | `git init --separate-git-dir=<dir>` | `jj git init --colocate` | Removed |
+| Separate storage dir | `git init --separate-git-dir=<dir>` | `jj git init --colocate` | `libra init --separate-git-dir <dir>` (non-bare; `--separate-libra-dir` removed) |
 | Import from Git repo | N/A (use `git clone --local`) | `jj git init --git-repo <path>` | `libra init --from-git-repository <path>` |
 | Vault / signing bootstrap | N/A (manual GPG/SSH setup) | N/A | `libra init --vault <bool>` (default: true) |
 | Ref storage format | `git init --ref-format=<format>` (Git 2.45+) | N/A | `libra init --ref-format <format>` |
@@ -570,36 +569,32 @@ This is intentionally less strict than `libra commit`: missing identity does not
 
 ## Compatibility Notes
 
-- `--separate-libra-dir` and `--separate-git-dir` are removed
-- non-bare repositories always use the standard `.libra/` layout inside the worktree
-- historical repositories that used a `gitdir:` `.libra` link file are no longer detected
+- `--separate-libra-dir` is removed (`D25` intentional difference; fails with `LBR-CLI-002` and migration hint). Non-bare `--separate-git-dir <PATH>` is supported (`CFP-07`), writing a `gitdir:` pointer file and persisting `core.worktree`.
+- Non-bare repositories without `--separate-git-dir` use the standard `.libra/` directory inside the worktree.
 
-Migration for old separate-layout repositories:
+Migration for old separate-layout repositories (`--separate-libra-dir`):
 
 ```bash
 rm .libra
 mv /path/to/separate/storage .libra
 ```
 
-
-> `clone --separate-git-dir` pointer layout: when `<worktree>/.libra` is a `gitdir:`
-> pointer file, this command is refused with `LBR-UNSUPPORTED-001` before any index,
-> `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
-> listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
-> `completions` run in that layout.
+> Pointer layout (`--separate-git-dir`): since Wave AF (`CFP-07`), `pointer_layout_permits` restrictions are removed and full read/write commands operate on `gitdir:` pointer layouts.
 
 reinit warns with git's ignored initial-branch line.
 
 Repository commands validate `core.repositoryformatversion` and `extensions.*` before running: a version above 1, a version-0 repository carrying `extensions.objectformat`, or a version-1 repository carrying an unsupported extension fails with `LBR-REPO-002`. `config` is exempt so the offending keys can be repaired.
 
 Version 1 also validates `extensions.objectformat` against `core.objectformat` (invalid or mismatched values are `LBR-REPO-002`) and `extensions.refstorage` (`files` and `reftable` accepted, other values invalid).
+
 ## Wave AE Notes (`GIC-16`)
 
 - Repositories initialized with non-SHA-1 object formats (`sha256` / `blake3`) now record `core.repositoryformatversion=1` together with `extensions.objectformat=<format>` (`TC-1706`).
 - Recognizes and accepts Git's `extensions.noop` (and `extensions.noop-no-arg`) no-op repository extensions alongside `extensions.objectformat` and `extensions.refstorage`.
-## Wave AF Notes (`GIC-01`, `CFP-07`, `CFP-13`)
 
-- **`--ref-format` & `GIT_DEFAULT_REF_FORMAT` (`GIC-01` / `#550`)**: `--ref-format` honors `GIT_DEFAULT_REF_FORMAT`, accepts an empty `--ref-format=` value to reset back to the default strategy, aligns SQLite/Redb diagnostic wording, and pairs with `DEFER-IN-01` snapshot `beneath` path hardening.
+## Wave AF & `R261209-01` Notes (`GIC-01`, `CFP-07`, `CFP-13`, `#550`)
+
+- **`--ref-format=files|reftable` & `GIT_DEFAULT_REF_FORMAT` (`GIC-01` + `R261209-01` / `#550`)**: `--ref-format=files|reftable` and `GIT_DEFAULT_REF_FORMAT=files|reftable` (plus empty `--ref-format=` reset) now map directly to the corresponding reference storage format (`extensions.refstorage=files|reftable` + `core.repositoryformatversion=1`) with fail-closed re-initialization mismatch checks while keeping `--ref-format=strict|filesystem` backward compatibility (`TC-1708`/`TC-1709`); `snapshot.rs` closes `DEFER-IN-01` (`beneath` hardening) and `DEFER-IN-03` (Windows reparse-point `FILE_FLAG_OPEN_REPARSE_POINT`/`beneath` no-follow & stat short-circuit bypass).
 - **`--separate-git-dir` pointer layout (`CFP-07` / `#740`)**: non-bare `init --separate-git-dir <PATH>` creates repository metadata at `<PATH>`, writes a `gitdir:` pointer file at `<worktree>/.libra`, and persists `core.worktree` (`--bare --separate-git-dir` remains refused); full read and write commands now operate on pointer layouts (`pointer_layout_permits` removed).
 - **`--ref-storage-format` (`CFP-13` / `#750`)**: accepts `files`, `reftable`, `sqlite`, or `redb` (and `GIT_DEFAULT_REF_STORAGE_FORMAT` / `GIT_REF_STORAGE_FORMAT`), persisting `extensions.refstorage` and `core.repositoryformatversion=1` for Git compatibility formats (`files`/`reftable`) with fail-closed re-initialization mismatch checks.
 

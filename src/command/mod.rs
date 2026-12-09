@@ -27,6 +27,7 @@ pub mod check_attr;
 pub mod check_ignore;
 pub mod check_mailmap;
 pub mod checkout;
+pub mod checkout_index;
 pub mod cherry_pick;
 pub mod clean;
 pub mod clone;
@@ -88,11 +89,14 @@ pub mod merge;
 pub mod merge_base;
 pub mod merge_file;
 pub(crate) mod merge_message;
+pub mod merge_tree;
 pub mod mergetool;
 pub mod metadata;
+pub mod mktag;
 pub mod mktree;
 pub mod multi_pack_index;
 pub mod mv;
+pub mod name_rev;
 pub mod notes;
 pub mod op;
 pub mod open;
@@ -100,6 +104,7 @@ pub mod pack_objects;
 pub mod pack_refs;
 pub mod pull;
 pub mod push;
+pub mod range_diff;
 pub mod read_tree;
 pub mod rebase;
 pub mod rebase_todo;
@@ -128,6 +133,7 @@ pub mod sandbox;
 pub mod service;
 pub mod shortlog;
 pub mod show;
+pub mod show_branch;
 pub mod show_ref;
 mod show_ref_check;
 mod show_ref_deref;
@@ -265,15 +271,19 @@ struct RootLazyFetchPort;
 impl libra_core::internal::object_io::CoreLazyFetchPort for RootLazyFetchPort {
     fn lazy_fetch_missing_object(&self, hash: &ObjectHash) -> Option<Vec<u8>> {
         let hash = *hash;
+        let override_lease = crate::internal::config::capture_cli_config_override_lease();
         let fetched = std::thread::scope(|scope| {
             scope
-                .spawn(|| {
+                .spawn(move || {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .ok()?;
                     runtime
-                        .block_on(crate::command::fetch::lazy_fetch_object(&hash))
+                        .block_on(crate::internal::config::with_cli_config_override_lease(
+                            override_lease,
+                            crate::command::fetch::lazy_fetch_object(&hash),
+                        ))
                         .ok()
                 })
                 .join()

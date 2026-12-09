@@ -2694,6 +2694,7 @@ async fn create_branch_impl(
 
     let mut previous_commit = None;
     if record_operation {
+        let write_reflog = should_write_branch_reflog(create_reflog).await;
         match crate::storage::runtime::detect_current_repo_backend()
             .map_err(|error| BranchError::StorageQueryFailed(error.to_string()))?
         {
@@ -2808,7 +2809,6 @@ async fn create_branch_impl(
                         },
                     },
                 };
-                let write_reflog = should_write_branch_reflog(create_reflog).await;
                 let reflogs = if write_reflog {
                     vec![
                         crate::internal::reflog::Reflog::build_reflog_write_with_store(
@@ -2983,7 +2983,7 @@ async fn create_branch_impl(
                             },
                         },
                     };
-                    if should_write_branch_reflog(create_reflog).await {
+                    if write_reflog {
                         crate::internal::reflog::Reflog::insert_single_entry(
                             &transaction,
                             &context,
@@ -10075,6 +10075,12 @@ mod tests {
             }
             async fn set(&self, _key: &str, _value: &str, _encrypted: bool) -> StorageResult<()> {
                 Ok(())
+            }
+            async fn apply_batch(
+                &self,
+                _ops: &[crate::storage::ConfigBatchOp],
+            ) -> StorageResult<Vec<crate::storage::ConfigBatchAppliedOp>> {
+                Ok(Vec::new())
             }
             async fn add(&self, _key: &str, _value: &str, _encrypted: bool) -> StorageResult<()> {
                 Err(io_err("injected add failure"))

@@ -1,24 +1,21 @@
 //! Integration tests for hidden `libra upload-pack` (`I1048-08`) and
 //! `ext::` + `--namespace` roundtrip / TC-2198 verification (`I1048-07`).
 
-#[cfg(feature = "storage-sqlite")]
-use std::process::Command;
 use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
-    process::{Output, Stdio},
+    process::{Command, Output, Stdio},
 };
 
 use tempfile::tempdir;
 
-use super::{assert_cli_success, base_libra_command, run_libra_command};
-#[cfg(feature = "storage-sqlite")]
 use super::{
-    create_committed_sqlite_repo_via_cli, init_sqlite_repo_via_cli, run_libra_command_with_env,
+    assert_cli_success, base_libra_command, run_libra_command, run_libra_command_with_env,
 };
-
 #[cfg(feature = "storage-sqlite")]
+use super::{create_committed_sqlite_repo_via_cli, init_sqlite_repo_via_cli};
+
 fn pkt_line(payload: &str) -> Vec<u8> {
     let len = payload.len() + 4;
     let mut out = format!("{len:04x}").into_bytes();
@@ -1376,4 +1373,308 @@ fn upload_pack_issue1048_deep_tag_chain_fails_closed() {
         !out.stdout.windows(4).any(|w| w == b"PACK"),
         "deep tag chain failure must not emit an incomplete pack"
     );
+}
+
+fn inspect_pack_objects_via_git(root: &Path, pack_bytes: &[u8]) -> Vec<(String, String)> {
+    let bare = root.join(format!(
+        "verify-pack-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    assert!(
+        Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(&bare)
+            .status()
+            .expect("git init bare")
+            .success()
+    );
+    let mut idx_child = Command::new("git")
+        .args(["index-pack", "--stdin"])
+        .current_dir(&bare)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git index-pack");
+    {
+        let mut pipe = idx_child.stdin.take().expect("index-pack stdin");
+        pipe.write_all(pack_bytes).expect("write pack bytes");
+    }
+    let idx = idx_child.wait_with_output().expect("wait git index-pack");
+    assert!(
+        idx.status.success(),
+        "git index-pack --stdin failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&idx.stdout),
+        String::from_utf8_lossy(&idx.stderr)
+    );
+    let idx_path = fs::read_dir(bare.join("objects/pack"))
+        .expect("read pack dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("idx"))
+        .expect("generated pack .idx");
+    let verified = Command::new("git")
+        .args(["verify-pack", "-v"])
+        .arg(&idx_path)
+        .current_dir(&bare)
+        .output()
+        .expect("git verify-pack");
+    assert!(
+        verified.status.success(),
+        "git verify-pack failed: stderr={}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    String::from_utf8_lossy(&verified.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let oid = parts.next()?;
+            let kind = parts.next()?;
+            if oid.len() == 40 && matches!(kind, "commit" | "tree" | "blob" | "tag") {
+                Some((oid.to_string(), kind.to_string()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn verify_upload_pack_filter_policy(env: &[(&str, &str)]) {
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], &repo, env),
+        "init repo",
+    );
+    for (k, v) in [
+        ("user.name", "Filter Test"),
+        ("user.email", "filter@example.com"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", k, v], &repo, env),
+            k,
+        );
+    }
+    fs::create_dir_all(repo.join("sub")).expect("mkdir sub");
+    fs::write(repo.join("root.txt"), "root-file-data\n").expect("write root.txt");
+    fs::write(repo.join("sub/nested.txt"), "nested-file-data\n").expect("write nested.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "root.txt", "sub/nested.txt"], &repo, env),
+        "add files",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "initial", "--no-verify"], &repo, env),
+        "commit initial",
+    );
+
+    let rev_parse = |spec: &str| -> String {
+        let out = run_libra_command_with_env(&["rev-parse", spec], &repo, env);
+        assert_cli_success(&out, spec);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let head_oid = rev_parse("HEAD");
+    let root_blob_oid = rev_parse("HEAD:root.txt");
+    let nested_blob_oid = rev_parse("HEAD:sub/nested.txt");
+    let repo_str = repo.to_string_lossy().to_string();
+
+    let build_req = |caps: &str, filters: &[&str]| -> Vec<u8> {
+        let mut req = Vec::new();
+        req.extend_from_slice(&pkt_line(&format!("want {head_oid} {caps}\n")));
+        for spec in filters {
+            req.extend_from_slice(&pkt_line(&format!("filter {spec}\n")));
+        }
+        req.extend_from_slice(b"0000");
+        req.extend_from_slice(&pkt_line("done\n"));
+        req
+    };
+
+    // 1. Default unconfigured: `filter` is NOT advertised and requests using `filter` fail closed.
+    let adv_default =
+        run_libra_bytes_with_env(&["upload-pack", &repo_str], root.path(), b"0000", env);
+    assert_cli_success(&adv_default, "upload-pack adv default");
+    let (lines_default, _) = parse_pkt_section(&adv_default.stdout);
+    assert!(
+        !lines_default[0]
+            .split(['\0', ' ', '\n'])
+            .any(|c| c == "filter"),
+        "filter capability must NOT be advertised when uploadpack.allowfilter is unset: {:?}",
+        lines_default[0]
+    );
+
+    let err_default = run_libra_bytes_with_env(
+        &["upload-pack", &repo_str],
+        root.path(),
+        &build_req("ofs-delta filter", &["blob:none"]),
+        env,
+    );
+    assert_eq!(err_default.status.code(), Some(128));
+
+    // 2. Enable `uploadpack.allowfilter = true`: `filter` IS advertised.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "set", "uploadpack.allowfilter", "true"],
+            &repo,
+            env,
+        ),
+        "enable allowfilter",
+    );
+    let adv_enabled =
+        run_libra_bytes_with_env(&["upload-pack", &repo_str], root.path(), b"0000", env);
+    assert_cli_success(&adv_enabled, "upload-pack adv enabled");
+    let (lines_enabled, _) = parse_pkt_section(&adv_enabled.stdout);
+    assert!(
+        lines_enabled[0]
+            .split(['\0', ' ', '\n'])
+            .any(|c| c == "filter"),
+        "expected `filter` capability when uploadpack.allowfilter=true: {:?}",
+        lines_enabled[0]
+    );
+
+    // 3. `uploadpackfilter.allow = false` with `uploadpackfilter.blob:none.allow = true`.
+    for (k, v) in [
+        ("uploadpackfilter.allow", "false"),
+        ("uploadpackfilter.blob:none.allow", "true"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", k, v], &repo, env),
+            k,
+        );
+    }
+
+    let ok_blob_none = run_libra_bytes_with_env(
+        &["upload-pack", &repo_str],
+        root.path(),
+        &build_req("ofs-delta filter", &["blob:none"]),
+        env,
+    );
+    assert_cli_success(&ok_blob_none, "blob:none allowed");
+    let (_, after_ad) = parse_pkt_section(&ok_blob_none.stdout);
+    let nak_prefix = pkt_line("NAK\n");
+    assert!(
+        after_ad.starts_with(&nak_prefix),
+        "expected NAK before pack"
+    );
+    let objs_blob_none = inspect_pack_objects_via_git(root.path(), &after_ad[nak_prefix.len()..]);
+    assert!(
+        objs_blob_none.iter().any(|(oid, _)| oid == &head_oid),
+        "commit must be in pack"
+    );
+    assert!(
+        !objs_blob_none.iter().any(|(_, kind)| kind == "blob"),
+        "blob:none must exclude all blobs, got {objs_blob_none:?}"
+    );
+
+    let err_blob_limit = run_libra_bytes_with_env(
+        &["upload-pack", &repo_str],
+        root.path(),
+        &build_req("ofs-delta filter", &["blob:limit=100"]),
+        env,
+    );
+    assert_eq!(err_blob_limit.status.code(), Some(128));
+    assert!(String::from_utf8_lossy(&err_blob_limit.stderr).contains("not allowed"));
+
+    // 4. `uploadpackfilter.allow = true` + `uploadpackfilter.tree.maxDepth = 1` + `combine` tests.
+    for (k, v) in [
+        ("uploadpackfilter.allow", "true"),
+        ("uploadpackfilter.tree.maxDepth", "1"),
+        ("uploadpackfilter.combine.allow", "true"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", k, v], &repo, env),
+            k,
+        );
+    }
+
+    let ok_tree1 = run_libra_bytes_with_env(
+        &["upload-pack", &repo_str],
+        root.path(),
+        &build_req("ofs-delta filter", &["tree:1"]),
+        env,
+    );
+    assert_cli_success(&ok_tree1, "tree:1 allowed within maxDepth 1");
+    let (_, after_tree1) = parse_pkt_section(&ok_tree1.stdout);
+    let objs_tree1 = inspect_pack_objects_via_git(root.path(), &after_tree1[nak_prefix.len()..]);
+    let tree_count = objs_tree1.iter().filter(|(_, kind)| kind == "tree").count();
+    assert_eq!(tree_count, 1, "tree:1 keeps only root tree: {objs_tree1:?}");
+    assert!(
+        !objs_tree1
+            .iter()
+            .any(|(oid, _)| oid == &root_blob_oid || oid == &nested_blob_oid),
+        "tree:1 must omit blobs"
+    );
+
+    let err_tree2 = run_libra_bytes_with_env(
+        &["upload-pack", &repo_str],
+        root.path(),
+        &build_req("ofs-delta filter", &["tree:2"]),
+        env,
+    );
+    assert_eq!(err_tree2.status.code(), Some(128));
+    assert!(String::from_utf8_lossy(&err_tree2.stderr).contains("exceeds maxDepth 1"));
+
+    let err_combine_tree2 = run_libra_bytes_with_env(
+        &["upload-pack", &repo_str],
+        root.path(),
+        &build_req("ofs-delta filter", &["combine:blob:none+tree:2"]),
+        env,
+    );
+    assert_eq!(err_combine_tree2.status.code(), Some(128));
+    assert!(String::from_utf8_lossy(&err_combine_tree2.stderr).contains("exceeds maxDepth 1"));
+
+    let ok_combine_tree1 = run_libra_bytes_with_env(
+        &["upload-pack", &repo_str],
+        root.path(),
+        &build_req("ofs-delta filter", &["combine:blob:none+tree:1"]),
+        env,
+    );
+    assert_cli_success(&ok_combine_tree1, "combine:blob:none+tree:1 allowed");
+
+    // 5. `uploadpackfilter.combine.allow = false` rejects combine even when components are allowed.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "set", "uploadpackfilter.combine.allow", "false"],
+            &repo,
+            env,
+        ),
+        "disable combine",
+    );
+    let err_combine_disabled = run_libra_bytes_with_env(
+        &["upload-pack", &repo_str],
+        root.path(),
+        &build_req("ofs-delta filter", &["combine:blob:none+tree:1"]),
+        env,
+    );
+    assert_eq!(err_combine_disabled.status.code(), Some(128));
+
+    // 6. Multiple filter lines in one negotiation are rejected cleanly.
+    let err_multi = run_libra_bytes_with_env(
+        &["upload-pack", &repo_str],
+        root.path(),
+        &build_req("ofs-delta filter", &["blob:none", "tree:1"]),
+        env,
+    );
+    assert_eq!(err_multi.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&err_multi.stderr).contains("multiple filter-specs"),
+        "stderr={}",
+        String::from_utf8_lossy(&err_multi.stderr)
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn upload_pack_filter_policy_sqlite() {
+    verify_upload_pack_filter_policy(&[("LIBRA_STORAGE_BACKEND", "sqlite")]);
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn upload_pack_filter_policy_redb() {
+    verify_upload_pack_filter_policy(&[("LIBRA_STORAGE_BACKEND", "redb")]);
 }

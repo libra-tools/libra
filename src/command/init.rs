@@ -482,7 +482,7 @@ struct InitArgsParsed {
     #[clap(long = "object-format", name = "format", required = false)]
     object_format: Option<String>,
 
-    /// Ref name validation strategy: `strict` (default) or `filesystem` (empty resets `GIT_DEFAULT_REF_FORMAT`)
+    /// Reference format: `files`, `reftable`, `strict` (default), or `filesystem` (empty resets `GIT_DEFAULT_REF_FORMAT`)
     #[clap(long = "ref-format", value_name = "FORMAT", required = false)]
     ref_format: Option<String>,
 
@@ -1012,7 +1012,7 @@ async fn run_init_internal(
     }
     let (cli_ref_format, cli_ref_storage_format) =
         unpack_ref_format_fields(args.ref_format.as_deref());
-    let ref_format = resolve_ref_format(cli_ref_format)?;
+    let ref_formats = resolve_ref_formats(cli_ref_format, cli_ref_storage_format)?;
 
     // Empty `--template=` means "no template": only the repository-required
     // structure is created, and the built-in hooks/exclude defaults are skipped.
@@ -1195,7 +1195,7 @@ async fn run_init_internal(
         });
         return reinitialize_existing(
             &args,
-            cli_ref_storage_format,
+            &ref_formats,
             &root_dir,
             template_dir.as_deref(),
             &target_dir,
@@ -1206,17 +1206,13 @@ async fn run_init_internal(
         .await;
     }
 
-    // CFP-13 (#750): resolve `--ref-storage-format` / `GIT_DEFAULT_REF_STORAGE_FORMAT`
-    // before creating any target or storage directories so invalid values fail cleanly.
+    // CFP-13 (#750) / #550: resolve `--ref-format=files|reftable` / `GIT_DEFAULT_REF_FORMAT`
+    // and `--ref-storage-format` / `GIT_DEFAULT_REF_STORAGE_FORMAT` before creating any
+    // target or storage directories so invalid values fail cleanly.
     let env_default_ref_storage =
         std::env::var(crate::internal::ref_storage_format::ENV_DEFAULT_REF_STORAGE_FORMAT).ok();
-    let ref_storage_format = crate::internal::ref_storage_format::resolve_for_init(
-        cli_ref_storage_format,
-        env_default_ref_storage.as_deref(),
-    )
-    .map_err(|error| InitError::UnknownRefStorageFormat {
-        message: error.to_string(),
-    })?;
+    let (ref_format, ref_storage_format) =
+        ref_formats.resolve_for_fresh_init(env_default_ref_storage.as_deref())?;
 
     let from_git = args
         .from_git_repository
@@ -1921,7 +1917,7 @@ pub(crate) fn run_conversion_gate(
 #[allow(clippy::too_many_arguments)]
 async fn reinitialize_existing(
     args: &InitArgs,
-    cli_ref_storage_format: Option<&str>,
+    ref_formats: &RefFormatResolution,
     root_dir: &Path,
     template_dir: Option<&Path>,
     target_dir: &Path,
@@ -1945,10 +1941,8 @@ async fn reinitialize_existing(
             ),
         });
     }
-    let (cli_ref_format, _) = unpack_ref_format_fields(args.ref_format.as_deref());
     if let Some(requested) = args.initial_branch.as_deref() {
-        let requested_ref_format = resolve_ref_format(cli_ref_format)?;
-        validate_branch_name(requested, &requested_ref_format)?;
+        validate_branch_name(requested, &ref_formats.branch_format)?;
     }
     let requested_object_format = args
         .object_format
@@ -1957,13 +1951,8 @@ async fn reinitialize_existing(
         .transpose()?;
     let env_reinit_ref_storage =
         std::env::var(crate::internal::ref_storage_format::ENV_REF_STORAGE_FORMAT).ok();
-    let requested_ref_storage = crate::internal::ref_storage_format::resolve_for_reinit(
-        cli_ref_storage_format,
-        env_reinit_ref_storage.as_deref(),
-    )
-    .map_err(|error| InitError::UnknownRefStorageFormat {
-        message: error.to_string(),
-    })?;
+    let requested_ref_storage =
+        ref_formats.storage_for_reinit(env_reinit_ref_storage.as_deref())?;
 
     // ADR-B3-01 / CFP-13: compare stored objectformat & extensions.refstorage
     // via a read-only, no-migration connection BEFORE layout/DB upgrade side effects.
@@ -2438,39 +2427,179 @@ fn expand_home(raw: &str) -> String {
     raw.to_string()
 }
 
-/// ADR-IN-02 / GIC-01: ref-format values are a CLI usage choice; consults
-/// `GIT_DEFAULT_REF_FORMAT` when `--ref-format` is absent, treats empty
-/// `--ref-format=` as resetting to Libra's default (`RefFormat::Strict`), and
-/// refuses Git's `files`/`reftable` storage names on `--ref-format` with an
-/// accurate SQLite/Redb message pointing callers to `--ref-storage-format`.
-fn resolve_ref_format(raw: Option<&str>) -> Result<RefFormat, InitError> {
-    let effective = match raw {
-        Some("") => return Ok(RefFormat::Strict),
-        Some(value) => Some(value.to_string()),
-        None => std::env::var("GIT_DEFAULT_REF_FORMAT")
-            .ok()
-            .filter(|v| !v.is_empty()),
-    };
-    match effective.as_deref() {
-        None | Some("strict") => Ok(RefFormat::Strict),
-        Some("filesystem") => Ok(RefFormat::Filesystem),
-        Some("files") | Some("reftable") => Err(invalid_argument(
-            format!(
-                "--ref-format={} is not implemented; Libra stores refs in its repository \
-                 database (SQLite or Redb) and --ref-format only selects branch-name validation",
-                effective.as_deref().unwrap_or_default()
-            ),
-            Some(
-                "use --ref-format=strict (default), --ref-format=filesystem, or \
-                 --ref-storage-format=<files|reftable|sqlite|redb>"
-                    .to_string(),
-            ),
-        )),
-        Some(other) => Err(invalid_argument(
+#[derive(Debug, Clone, PartialEq)]
+struct RefFormatResolution {
+    branch_format: RefFormat,
+    /// Storage format explicitly requested via CLI `--ref-format=files|reftable`.
+    cli_storage_from_ref_format: Option<crate::internal::ref_storage_format::RefStorageFormat>,
+    /// Raw non-empty `GIT_DEFAULT_REF_FORMAT` captured when `--ref-format` was absent,
+    /// deferred until fresh init actually needs the fallback so overrides/reinit ignore invalid values.
+    env_default_ref_format_raw: Option<String>,
+    /// Storage format explicitly requested via CLI `--ref-storage-format=<format>`.
+    cli_storage_from_flag: Option<crate::internal::ref_storage_format::RefStorageFormat>,
+    /// True when `--ref-storage-format=` (empty value) was passed on the CLI.
+    cli_ref_storage_reset: bool,
+}
+
+impl RefFormatResolution {
+    /// Resolve the effective branch validation format and ref storage format for
+    /// fresh repository initialization.
+    ///
+    /// Precedence:
+    /// 1. Explicit CLI `--ref-storage-format=<format>` or `--ref-format=files|reftable`
+    ///    (conflicting non-empty values on both CLI flags are rejected in [`resolve_ref_formats`]).
+    /// 2. Explicit CLI `--ref-storage-format=` resets to backend default (`None`).
+    /// 3. `GIT_DEFAULT_REF_STORAGE_FORMAT` environment variable (when non-empty).
+    /// 4. `GIT_DEFAULT_REF_FORMAT` (parsed lazily only when reached, so higher-precedence
+    ///    overrides and repository re-initialization do not fail on invalid env values).
+    fn resolve_for_fresh_init(
+        &self,
+        env_default_ref_storage: Option<&str>,
+    ) -> Result<
+        (
+            RefFormat,
+            Option<crate::internal::ref_storage_format::RefStorageFormat>,
+        ),
+        InitError,
+    > {
+        if let Some(rsf) = self.cli_storage_from_flag {
+            return Ok((self.branch_format.clone(), Some(rsf)));
+        }
+        if let Some(rsf) = self.cli_storage_from_ref_format {
+            return Ok((self.branch_format.clone(), Some(rsf)));
+        }
+        if self.cli_ref_storage_reset {
+            return Ok((self.branch_format.clone(), None));
+        }
+        if let Some(env_rsf) =
+            crate::internal::ref_storage_format::resolve_for_init(None, env_default_ref_storage)
+                .map_err(|error| InitError::UnknownRefStorageFormat {
+                    message: error.to_string(),
+                })?
+        {
+            return Ok((self.branch_format.clone(), Some(env_rsf)));
+        }
+        if let Some(raw) = self.env_default_ref_format_raw.as_deref() {
+            return parse_ref_format_token(raw);
+        }
+        Ok((self.branch_format.clone(), None))
+    }
+
+    /// Resolve the requested ref storage format during repository re-initialization.
+    ///
+    /// Only explicit CLI flags (`--ref-storage-format` / `--ref-format=files|reftable`)
+    /// and `GIT_REF_STORAGE_FORMAT` act as re-init compatibility assertions;
+    /// `GIT_DEFAULT_REF_FORMAT` does not fail or alter an existing repository.
+    fn storage_for_reinit(
+        &self,
+        env_reinit_ref_storage: Option<&str>,
+    ) -> Result<Option<crate::internal::ref_storage_format::RefStorageFormat>, InitError> {
+        if let Some(rsf) = self.cli_storage_from_flag {
+            return Ok(Some(rsf));
+        }
+        if let Some(rsf) = self.cli_storage_from_ref_format {
+            return Ok(Some(rsf));
+        }
+        if self.cli_ref_storage_reset {
+            return Ok(None);
+        }
+        crate::internal::ref_storage_format::resolve_for_reinit(None, env_reinit_ref_storage)
+            .map_err(|error| InitError::UnknownRefStorageFormat {
+                message: error.to_string(),
+            })
+    }
+}
+
+fn parse_ref_format_token(
+    raw: &str,
+) -> Result<
+    (
+        RefFormat,
+        Option<crate::internal::ref_storage_format::RefStorageFormat>,
+    ),
+    InitError,
+> {
+    use crate::internal::ref_storage_format::RefStorageFormat;
+    match raw {
+        "strict" => Ok((RefFormat::Strict, None)),
+        "filesystem" => Ok((RefFormat::Filesystem, None)),
+        "files" => Ok((RefFormat::Strict, Some(RefStorageFormat::Files))),
+        "reftable" => Ok((RefFormat::Strict, Some(RefStorageFormat::Reftable))),
+        other => Err(invalid_argument(
             format!("unknown ref format '{other}'"),
-            Some("supported values: strict, filesystem".to_string()),
+            Some("supported values: files, reftable, strict, filesystem".to_string()),
         )),
     }
+}
+
+/// Issue #550 / ADR-IN-02 / GIC-01: resolve explicit CLI `--ref-format` and
+/// `--ref-storage-format`, and capture `GIT_DEFAULT_REF_FORMAT` for lazy
+/// fallback evaluation on fresh init.
+///
+/// Maps `--ref-format=files|reftable` (and `GIT_DEFAULT_REF_FORMAT=files|reftable`)
+/// to the corresponding [`RefStorageFormat`] using `RefFormat::Strict` branch-name
+/// validation, treats empty `--ref-format=` as resetting to Libra's defaults
+/// (`RefFormat::Strict` + backend default ref storage format), preserves `strict` /
+/// `filesystem`, and fails closed with exit 129 (`LBR-CLI-002`) on conflicting
+/// explicit CLI `--ref-format` and `--ref-storage-format` values or unknown formats.
+fn resolve_ref_formats(
+    cli_ref_format: Option<&str>,
+    cli_ref_storage_format: Option<&str>,
+) -> Result<RefFormatResolution, InitError> {
+    use crate::internal::ref_storage_format::{RefStorageFormat, RefStorageFormatSource};
+
+    let (branch_format, cli_storage_from_ref_format, env_default_ref_format_raw) =
+        match cli_ref_format {
+            Some("") => (RefFormat::Strict, None, None),
+            Some(value) => {
+                let (rf, rsf) = parse_ref_format_token(value)?;
+                (rf, rsf, None)
+            }
+            None => (
+                RefFormat::Strict,
+                None,
+                std::env::var("GIT_DEFAULT_REF_FORMAT")
+                    .ok()
+                    .filter(|v| !v.is_empty()),
+            ),
+        };
+
+    let (cli_storage_from_flag, cli_ref_storage_reset) =
+        match cli_ref_storage_format {
+            Some("") => (None, true),
+            Some(raw) => {
+                let parsed = RefStorageFormat::parse(raw, RefStorageFormatSource::InitCli)
+                    .map_err(|error| InitError::UnknownRefStorageFormat {
+                        message: error.to_string(),
+                    })?;
+                (Some(parsed), false)
+            }
+            None => (None, false),
+        };
+
+    if let (Some(from_rf), Some(from_rsf)) = (cli_storage_from_ref_format, cli_storage_from_flag)
+        && from_rf != from_rsf
+    {
+        return Err(invalid_argument(
+            format!(
+                "--ref-format={} conflicts with --ref-storage-format={}",
+                from_rf.as_str(),
+                from_rsf.as_str()
+            ),
+            Some(
+                "pass matching values or specify only one of '--ref-format' or '--ref-storage-format'"
+                    .to_string(),
+            ),
+        ));
+    }
+
+    Ok(RefFormatResolution {
+        branch_format,
+        cli_storage_from_ref_format,
+        env_default_ref_format_raw,
+        cli_storage_from_flag,
+        cli_ref_storage_reset,
+    })
 }
 
 fn is_initialized_storage_dir(storage_dir: &Path) -> bool {

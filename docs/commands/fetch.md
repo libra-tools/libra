@@ -261,7 +261,8 @@ auto-follow never overwrites an existing local tag and never fails for it.
 | `<refspec>` | Source ref or exact `<src>:<dst>` mapping. Requires `<repository>`. When omitted, `remote.<name>.fetch` mappings are used, falling back to all remote branches. | `libra fetch origin refs/heads/main:refs/remotes/origin/release` |
 | `-a`, `--all` | Fetch from every configured remote (skipping remotes with `remote.<name>.skipFetchAll = true`; explicit `libra fetch <remote>` still fetches them). Conflicts with `<repository>`. | `libra fetch --all` |
 | `--depth <N>` | Limit fetching to the specified number of commits from the tip of each remote branch (shallow fetch). Network Git (`git://`), HTTP(S), and SSH servers must advertise the `shallow` capability; in-process local Git paths and local Libra remotes support `--depth` directly by computing true shallow boundaries and persisting `.libra/shallow` (`CFP-08`). | `libra fetch origin --depth 1` |
-| `--unshallow` | Convert a shallow repository to a complete one: fetch the full history and drop the shallow boundary records. Supported for both Git remotes and local Libra sources (`CFP-08`); a repository without shallow history errors. | `libra fetch --unshallow origin main` |
+| `--unshallow` | Convert a shallow repository to a complete one: fetch the full history and drop the shallow boundary records. Supported for both Git remotes and local Libra sources (`CFP-08`), and combinable with `--filter <spec>` to convert a shallow clone into a partial clone (`R261209-02`); a repository without shallow history errors. | `libra fetch --unshallow origin main` |
+| `--filter <spec>` | Omit objects from the fetched pack according to a partial-clone filter specification (`blob:none`, `blob:limit=<n>`, `tree:<depth>`, `object:type=<type>`, `sparse:oid=<spec>`, `combine:<f1>+<f2>`); repeatable and subject to source `uploadpack.allowfilter` / `uploadpackfilter.*` policy when configured (`R261209-02`). | `libra fetch --unshallow --filter=blob:none origin` |
 | `--negotiation-tip <commit>` | Restrict the negotiation `have` set to commits reachable from the given commit or ref (repeatable). Accepted by the local transport, which computes the object difference from the narrowed set. A missing/unresolvable tip errors. | `libra fetch --negotiation-tip <oid> origin main` |
 | `--tags` | Fetch every tag from the remote into the local `refs/tags/*` (overrides the default auto-follow and `remote.<name>.tagOpt`). | `libra fetch origin --tags` |
 | `--no-tags` | Fetch no tags at all, not even tags reachable from fetched commits (overrides the default auto-follow). | `libra fetch origin --no-tags` |
@@ -905,8 +906,12 @@ By default, `ext::` remote specs are denied before SSH spec parsing and before a
 - **Alternate negotiation (`CFP-14`)**: advertises registered alternates as negotiation `have` tips via `apply_alternates_to_negotiation` so `--reference` clones avoid re-fetching shared objects.
 - **Arbitrary `refs/*` namespaces (`CFP-19`)**: advertises, fetches, and prunes custom `refs/*` namespaces (such as `refs/pull/42/head`) stored in `generic_reference` across SQLite and Redb (`TC-1382`, `TC-1384`).
 
-## Wave AH Notes (`RBT-01`, `CFP-17`, `GIC-06`)
+## Wave AH & `R261209-02` Notes (`RBT-01`, `CFP-17`, `GIC-06`, `#686`)
 
 - **`--prune-tags` & wildcard `refs/tags/*` pruning (`RBT-01` / `#533`)**: supports `fetch --prune-tags` and refspec-scoped tag pruning (`fetch --prune --tags <remote> <refspec>`, `TC-1370`/`TC-1371`).
 - **Promisor `GIT_TRACE2_PERF` counters (`CFP-17` / `#756`)**: emits `promisor`/`fetch_count` telemetry inside `lazy_fetch_objects`.
 - **`LIBRA_TRACE` / `GIT_TRACE` parallel task tracing (`GIC-06` / `#663`)**: routes fetch tracing through `LIBRA_TRACE` > `GIT_TRACE` with `LIBRA_TRACE=0` suppression.
+- **Partial-clone server policy, `promisor.quiet`, and `--unshallow --filter` (`R261209-02` / `#686`)**:
+  - `lazy_fetch_objects` reads strict cascaded `promisor.quiet=true|false` (including `-c promisor.quiet=...`), suppressing lazy-fetch `Receiving objects` progress on stderr when `true` and preserving terminal/explicit progress when `false`/unset (invalid boolean or read errors fail closed).
+  - `fetch --unshallow --filter=<spec>` safely converts a shallow repository into a partial clone by downloading filtered history, dropping client shallow boundaries (preserving any inherent shallow source boundaries), and persisting `remote.<name>.promisor=true`, `remote.<name>.partialclonefilter=<spec>`, `core.repositoryformatversion=1`, and `extensions.partialClone=<name>`.
+  - Both `upload-pack` and local `LocalClient` fetches enforce `uploadpack.allowfilter`, `uploadpackfilter.allow`, `uploadpackfilter.<type>.allow`, and `uploadpackfilter.tree.maxDepth`.

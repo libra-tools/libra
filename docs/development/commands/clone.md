@@ -418,8 +418,9 @@ See the user-facing `clone` page for the local-path Git `objectformat=sha256` re
 - `CFP-13`（`#750`）：支持 `--ref-storage-format=files|reftable|sqlite|redb`。
 - `GAW-04`（`#552`）：交付 `--recurse-submodules`、`--shallow-submodules`、`--remote-submodules`、`--also-filter-submodules` 与 `-j` 递归子模块初始化更新。
 
-## Wave AG（2026-12-08，`CFP-01` / `CFP-09` / `CFP-14`）
+## Wave AG & R261209-02（`CFP-01` / `CFP-09` / `CFP-14` / `#686`）
 
 - `CFP-01`（`#530`）：`refs/bundles/*` SQLite/Redb 持久化、`fetch.bundleURI`/`fetch.bundleCreationToken`、有界流式 HTTP/HTTPS bundle URI + 嵌套列表 + SSRF 防护 + 服务端 v2 `bundle-uri`（`transfer.bundleURI=true`）、增量/thin bundle、`GIT_TRACE_PACKET`/`GIT_TRACE_PACKFILE`、bare clone 直接 `refs/heads/*` 映射（`DEFER-CLN-08`）、子模块过滤透传（`--[no-]also-filter-submodules`/`clone.filterSubmodules`/`--reference-if-able`）。
 - `CFP-09`（`#744`）：`CloneArgs.upload_pack`（`-u`/`--upload-pack`）与 `remote.<name>.uploadpack` 持久化，覆盖 `local_client.rs` 与 `ssh_client.rs`。
 - `CFP-14`（`#751`）：`--reference`/`--reference-if-able` 解除 `--no-local` 限制，支持 bare/non-bare、可重复去重（含 `-s`）、gitfile 解析、`apply_alternates_to_negotiation` 与 `--local --dissociate` 修复。
+- `R261209-02`（`#686`）：`LocalClient` 在本地克隆/拉取路径读取并强制执行源仓库的 `uploadpack.allowfilter`、`uploadpackfilter.allow`、`uploadpackfilter.{blob:none,blob:limit,tree,object:type,sparse:oid,combine}.allow` 与 `uploadpackfilter.tree.maxDepth` 策略（仅在未配置任何策略键时保持兼容放行）；按需 promisor 懒拉取遵循严格级联 `promisor.quiet=true|false` 配置默认。

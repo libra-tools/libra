@@ -8,7 +8,7 @@
 
 - **可见性**：在 `src/cli.rs::Commands::UploadPack` 上标记 `hide = true`，不出现在面向用户的 `libra --help` 列表（`HIDDEN_COMMANDS` 含 `"upload-pack"`）。
 - **命名空间**：复用 `I1048-14` / `I1048-11` 提供的命名空间解析与读取 API；`--namespace` 覆盖 `GIT_NAMESPACE`（`--namespace=""` 等同无命名空间）。启用命名空间时剥离 `refs/namespaces/<ns>/` 前缀并仅暴露该命名空间内引用；无命名空间时同时广告默认引用与完整 `refs/namespaces/<ns>/<ref>` 名称；空命名空间输出与 Git 一致的 `<zero> capabilities^{}\0<caps>\n0000`。
-- **能力通告**：仅通告实际实现的能力 `multi_ack multi_ack_detailed side-band side-band-64k ofs-delta no-progress include-tag [symref=HEAD:<target>] object-format=<kind> agent=libra/<version>`，不通告 `shallow`、`thin-pack` 或 `filter`，请求未通告能力立即以退出码 `128` 拒绝。
+- **能力通告与过滤器策略（`R261209-02` / `#686`）**：基础能力通告 `multi_ack multi_ack_detailed side-band side-band-64k ofs-delta no-progress include-tag [symref=HEAD:<target>] object-format=<kind> agent=libra/<version>`；在 SQLite 与 Redb 双后端经 `load_libra_upload_pack_filter_policy` 读取 `uploadpack.allowfilter`、`uploadpackfilter.allow`、`uploadpackfilter.<type>.allow`（`blob:none`/`blob:limit`/`tree`/`object:type`/`sparse:oid`/`combine`）及 `uploadpackfilter.tree.maxDepth`，仅当 `uploadpack.allowfilter = true` 时通告 `filter`，并通过 `validate_server_filter` 对禁用或超深请求返回 `ERR` pkt-line（未通告 `shallow`/`thin-pack` 仍以退出码 `128` 拒绝）。
 - **内部协议与流式边界**：详见内部协议说明 [`docs/development/internal/upload-pack.md`](../internal/upload-pack.md)。
 
 ## 设计方案

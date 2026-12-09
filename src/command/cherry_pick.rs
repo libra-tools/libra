@@ -6892,46 +6892,18 @@ fn hash_file_nofollow_bounded(path: &Path, max_bytes: u64) -> Result<Option<[u8;
 }
 
 fn compute_serialized_index_sha256(index: &Index, index_file: &Path) -> Result<[u8; 32], String> {
-    let parent = index_file
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    let tmp = tempfile::Builder::new()
-        .prefix(".libra-cp-idxhash-")
-        .tempfile_in(parent)
-        .map_err(|err| err.to_string())?;
-    index
-        .save(tmp.path())
+    use sha2::Digest as _;
+
+    let bytes = crate::utils::index_tx::serialize_index_to_bytes(index, index_file)
         .map_err(|err| format!("failed to serialize index: {err}"))?;
-    hash_file_nofollow_bounded(tmp.path(), crate::utils::index_tx::MAX_INDEX_LOAD_BYTES)?
-        .ok_or_else(|| "temporary serialized index disappeared".to_string())
-}
-
-fn write_index_atomic_direct(index: &Index, index_file: &Path) -> Result<(), String> {
-    use std::io::Write as _;
-
-    let parent = index_file
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    let tmp = tempfile::Builder::new()
-        .prefix(".libra-cp-idxrb-")
-        .tempfile_in(parent)
-        .map_err(|err| err.to_string())?;
-    index
-        .save(tmp.path())
-        .map_err(|err| format!("failed to serialize rollback index: {err}"))?;
-    let mut src = fs::File::open(tmp.path()).map_err(|err| err.to_string())?;
-    let mut staged = crate::utils::atomic_stream::StreamingAtomicFile::new_in(parent, false)
-        .map_err(|err| err.to_string())?;
-    io::copy(&mut src, &mut staged).map_err(|err| err.to_string())?;
-    staged.flush().map_err(|err| err.to_string())?;
-    crate::utils::shared_perm::adjust_shared_perm_for_index_file(staged.as_file(), index_file)
-        .map_err(|err| err.to_string())?;
-    staged.persist(index_file).map_err(|err| err.to_string())?;
-    Ok(())
+    if bytes.len() as u64 > crate::utils::index_tx::MAX_INDEX_LOAD_BYTES {
+        return Err(format!(
+            "'{}' exceeds maximum size limit ({} bytes)",
+            index_file.display(),
+            crate::utils::index_tx::MAX_INDEX_LOAD_BYTES
+        ));
+    }
+    Ok(sha2::Sha256::digest(&bytes).into())
 }
 
 /// Restore `index_file` to its pre-operation state while holding both `lock`
@@ -6940,13 +6912,14 @@ fn write_index_atomic_direct(index: &Index, index_file: &Path) -> Result<(), Str
 /// - When `pre_index_sha256` is `None` (the index did not exist before the
 ///   cherry-pick started), removes `index_file` via
 ///   [`crate::utils::index_tx::remove_index_with_git_lock_locked`] (falling
-///   back to direct `fs::remove_file` if companion sidecars are obstructed)
-///   instead of writing an empty index file.
+///   back to [`crate::utils::index_tx::remove_index_file_direct_locked`] if
+///   companion sidecars are obstructed) instead of writing an empty index file.
 /// - When `pre_index_sha256` is `Some(_)`, tries full transactional publish of
 ///   `current_index` via
 ///   [`crate::utils::index_tx::publish_with_git_lock_locked_detailed`] first,
-///   falling back to an atomic temp+rename directly onto `index_file` if
-///   companion sidecars are unwritable or obstructed.
+///   falling back to
+///   [`crate::utils::index_tx::write_index_atomic_direct_locked`] if companion
+///   sidecars are unwritable or obstructed.
 fn rollback_index_locked(
     lock: &crate::utils::index_tx::IndexTxLock,
     git_lock: &crate::utils::index_tx::GitIndexLockGuard,
@@ -6959,13 +6932,14 @@ fn rollback_index_locked(
             lock, git_lock, index_file,
         ) {
             Ok(_) => Ok(()),
-            Err(remove_err) => match fs::remove_file(index_file) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(format!(
+            Err(remove_err) => crate::utils::index_tx::remove_index_file_direct_locked(
+                lock, git_lock, index_file,
+            )
+            .map_err(|err| {
+                format!(
                     "failed to remove previously-absent index during rollback ({remove_err}); direct unlink failed: {err}"
-                )),
-            },
+                )
+            }),
         };
     }
 
@@ -6982,7 +6956,7 @@ fn rollback_index_locked(
             // `index_file` was already atomically replaced with `current_index`,
             // and only a post-replace sidecar (e.g. `.index-tx-epoch`) failed.
             // Verify the bytes on disk match `current_index` / `pre_index_sha256`;
-            // if not, fall back to a direct atomic temp+rename write.
+            // if not, fall back to a locked direct atomic write.
             let verified = hash_file_nofollow_bounded(
                 index_file,
                 crate::utils::index_tx::MAX_INDEX_LOAD_BYTES,
@@ -6995,11 +6969,23 @@ fn rollback_index_locked(
             if verified {
                 Ok(())
             } else {
-                write_index_atomic_direct(current_index, index_file)
+                crate::utils::index_tx::write_index_atomic_direct_locked(
+                    lock,
+                    git_lock,
+                    current_index,
+                    index_file,
+                )
+                .map_err(|err| format!("failed to serialize rollback index: {err}"))
             }
         }
         Err(crate::utils::index_tx::LockedPublishError::BeforeReplace(_)) => {
-            write_index_atomic_direct(current_index, index_file)
+            crate::utils::index_tx::write_index_atomic_direct_locked(
+                lock,
+                git_lock,
+                current_index,
+                index_file,
+            )
+            .map_err(|err| format!("failed to serialize rollback index: {err}"))
         }
     }
 }

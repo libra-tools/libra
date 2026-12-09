@@ -1099,179 +1099,28 @@ fn validate_sparse_oid_filter(
     let storage = crate::utils::client_storage::ClientStorage::init_local_existing_with_alternates(
         objects_dir,
     );
-
-    let blob_oid = if let Some((rev, path)) = spec.split_once(':') {
-        if path.is_empty() {
-            return Err(CloneError::SparseFilterInvalid {
-                filter: spec.to_string(),
-            });
-        }
-        let rev_oid = resolve_sparse_rev_oid(discovery, rev).ok_or_else(|| {
-            CloneError::SparseBlobUnreadable {
-                filter: spec.to_string(),
-            }
-        })?;
-        let commit_oid = peel_storage_object_to_commit(&storage, rev_oid).ok_or_else(|| {
-            CloneError::SparseFilterInvalid {
-                filter: spec.to_string(),
-            }
-        })?;
-        match find_blob_in_commit(&storage, &commit_oid, path) {
-            Ok(oid) => oid,
-            Err(SparsePathLookupError::Missing) => {
-                return Err(CloneError::SparseBlobUnreadable {
-                    filter: spec.to_string(),
-                });
-            }
-            Err(SparsePathLookupError::NotABlob) => {
-                return Err(CloneError::SparseFilterInvalid {
-                    filter: spec.to_string(),
-                });
-            }
-        }
-    } else {
-        let oid = resolve_sparse_rev_oid(discovery, spec).ok_or_else(|| {
-            CloneError::SparseBlobUnreadable {
-                filter: spec.to_string(),
-            }
-        })?;
-        let obj_type =
-            storage
-                .get_object_type(&oid)
-                .map_err(|_| CloneError::SparseBlobUnreadable {
-                    filter: spec.to_string(),
-                })?;
-        if obj_type != git_internal::internal::object::types::ObjectType::Blob {
-            return Err(CloneError::SparseFilterInvalid {
-                filter: spec.to_string(),
-            });
-        }
-        oid
-    };
-
-    let bytes = storage
-        .get(&blob_oid)
-        .map_err(|_| CloneError::SparseBlobUnreadable {
-            filter: spec.to_string(),
-        })?;
-    let text = String::from_utf8_lossy(&bytes);
-    if text.contains('\0') {
-        return Err(CloneError::SparseFilterInvalid {
-            filter: spec.to_string(),
-        });
-    }
-    let rules = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    if rules.is_empty() {
-        return Err(CloneError::SparseFilterInvalid {
-            filter: spec.to_string(),
-        });
-    }
-    Ok(rules)
-}
-
-fn resolve_sparse_rev_oid(
-    discovery: &DiscoveryResult,
-    rev: &str,
-) -> Option<git_internal::hash::ObjectHash> {
-    if let Some(oid) = discovery
+    let refs: Vec<(String, String)> = discovery
         .refs
         .iter()
-        .find(|reference| {
-            reference._ref == rev
-                || reference._ref == format!("refs/heads/{rev}")
-                || reference._ref == format!("refs/tags/{rev}")
-        })
-        .and_then(|reference| {
-            crate::internal::object_format::parse_hex_for_kind(
-                discovery.hash_kind,
-                &reference._hash,
-            )
-            .ok()
-        })
-    {
-        return Some(oid);
-    }
-    crate::internal::object_format::parse_hex_for_kind(discovery.hash_kind, rev).ok()
-}
-
-fn peel_storage_object_to_commit(
-    storage: &crate::utils::client_storage::ClientStorage,
-    mut oid: git_internal::hash::ObjectHash,
-) -> Option<git_internal::hash::ObjectHash> {
-    use git_internal::internal::object::{ObjectTrait, tag::Tag, types::ObjectType};
-    for _ in 0..32 {
-        match storage.get_object_type(&oid).ok()? {
-            ObjectType::Commit => return Some(oid),
-            ObjectType::Tag => {
-                let bytes = storage.get(&oid).ok()?;
-                let tag = Tag::from_bytes(&bytes, oid).ok()?;
-                oid = tag.object_hash;
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-enum SparsePathLookupError {
-    Missing,
-    NotABlob,
-}
-
-/// Resolve `<path>` inside the commit's tree, returning the blob id.
-fn find_blob_in_commit(
-    storage: &crate::utils::client_storage::ClientStorage,
-    commit_oid: &git_internal::hash::ObjectHash,
-    path: &str,
-) -> Result<git_internal::hash::ObjectHash, SparsePathLookupError> {
-    use git_internal::internal::object::{
-        ObjectTrait,
-        commit::Commit,
-        tree::{Tree, TreeItemMode},
-    };
-    let commit_bytes = storage
-        .get(commit_oid)
-        .map_err(|_| SparsePathLookupError::Missing)?;
-    let commit = Commit::from_bytes(&commit_bytes, *commit_oid)
-        .map_err(|_| SparsePathLookupError::NotABlob)?;
-    let mut current = commit.tree_id;
-    let components: Vec<&str> = path
-        .trim_matches('/')
-        .split('/')
-        .filter(|component| !component.is_empty())
+        .map(|r| (r._hash.clone(), r._ref.clone()))
         .collect();
-    if components.is_empty() {
-        return Err(SparsePathLookupError::NotABlob);
-    }
-    for (idx, component) in components.iter().enumerate() {
-        let tree_bytes = storage
-            .get(&current)
-            .map_err(|_| SparsePathLookupError::Missing)?;
-        let tree =
-            Tree::from_bytes(&tree_bytes, current).map_err(|_| SparsePathLookupError::Missing)?;
-        let entry = tree
-            .tree_items
-            .iter()
-            .find(|item| item.name == *component)
-            .ok_or(SparsePathLookupError::Missing)?;
-        let is_last = idx + 1 == components.len();
-        if is_last {
-            if matches!(entry.mode, TreeItemMode::Tree | TreeItemMode::Commit) {
-                return Err(SparsePathLookupError::NotABlob);
-            }
-            return Ok(entry.id);
+    crate::internal::protocol::local_client::resolve_sparse_filter_rules(
+        &storage,
+        discovery.hash_kind,
+        &refs,
+        spec,
+        None,
+    )
+    .map_err(|err| {
+        match err {
+        crate::internal::protocol::local_client::SparseFilterResolveError::MissingOrUnreadable {
+            filter,
+        } => CloneError::SparseBlobUnreadable { filter },
+        crate::internal::protocol::local_client::SparseFilterResolveError::Invalid { filter } => {
+            CloneError::SparseFilterInvalid { filter }
         }
-        if !matches!(entry.mode, TreeItemMode::Tree) {
-            return Err(SparsePathLookupError::Missing);
-        }
-        current = entry.id;
     }
-    Err(SparsePathLookupError::Missing)
+    })
 }
 
 fn clone_fetch_option_warnings(args: &CloneArgs, local_clone: bool) -> Vec<String> {
@@ -2076,6 +1925,14 @@ fn map_fetch_error(source: fetch::FetchError) -> CliError {
         fetch::FetchError::TagObjectProbe { .. }
         | fetch::FetchError::StorageConfig { .. } => CliError::fatal(source.to_string())
             .with_stable_code(StableErrorCode::IoReadFailed),
+        fetch::FetchError::LazyObjectProbe { source: probe, .. } => {
+            fetch::map_lazy_object_probe_error(&source, probe)
+        }
+        fetch::FetchError::PartialCloneRollbackFailed {
+            remote,
+            written_keys,
+            ..
+        } => fetch::map_partial_clone_rollback_error(&source, remote, written_keys),
         _ => CliError::fatal(source.to_string())
             .with_stable_code(StableErrorCode::NetworkUnavailable)
             .with_hint("network error during transfer; check connectivity and retry"),
@@ -2859,51 +2716,54 @@ pub async fn execute(args: CloneArgs) {
 /// This is the **rendering layer**: it calls `execute_clone()` to get a
 /// `CloneOutput` and then renders it according to the `OutputConfig`.
 pub async fn execute_safe(mut args: CloneArgs, output: &OutputConfig) -> CliResult<()> {
-    // `-o`/`--origin` becomes a config key and a `refs/remotes/<name>/*` ref
-    // component, so reject invalid names up front (before touching the
-    // filesystem) rather than writing a malformed key/ref.
-    if let Some(name) = &args.origin {
-        validate_remote_name(name)?;
-    }
-
-    // `--mirror` implies `--bare`: the mirror is a bare repository whose refs
-    // mirror the source. Set it before dispatch so every bare-aware code path
-    // (layout, no checkout, cloud rejection) treats a mirror as bare.
-    if args.mirror {
-        args.bare = true;
-    }
-
-    let original_dir = util::cur_dir();
-    apply_submodule_clone_propagation(&mut args, &original_dir);
-    // §C.4.2: same as `init` — the target repository does not exist yet, and
-    // clone creates it, enters it and checks out INSIDE it. A pin from an
-    // enclosing repository would send the checkout's index write there.
-    let scope = crate::internal::worktree_scope::WorktreeScope::unpinned();
-    let (result, cleanup_warning) = execute_clone(&args, &original_dir, output).await;
-    drop(scope);
-
-    // Always restore the working directory.
-    if env::current_dir().ok().as_ref() != Some(&original_dir) {
-        #[cfg(test)]
-        let _cwd_lock = crate::utils::test::cwd_lock_guard();
-        env::set_current_dir(&original_dir).map_err(|source| {
-            CliError::from(CloneError::RestoreDirectory {
-                path: original_dir.clone(),
-                source,
-            })
-        })?;
-    }
-
-    match result {
-        Ok(clone_output) => render_clone_result(&clone_output, output),
-        Err(error) => {
-            let mut cli_error = CliError::from(error);
-            if let Some(warning) = cleanup_warning {
-                cli_error = cli_error.with_priority_hint(warning);
-            }
-            Err(cli_error)
+    Box::pin(async move {
+        // `-o`/`--origin` becomes a config key and a `refs/remotes/<name>/*` ref
+        // component, so reject invalid names up front (before touching the
+        // filesystem) rather than writing a malformed key/ref.
+        if let Some(name) = &args.origin {
+            validate_remote_name(name)?;
         }
-    }
+
+        // `--mirror` implies `--bare`: the mirror is a bare repository whose refs
+        // mirror the source. Set it before dispatch so every bare-aware code path
+        // (layout, no checkout, cloud rejection) treats a mirror as bare.
+        if args.mirror {
+            args.bare = true;
+        }
+
+        let original_dir = util::cur_dir();
+        apply_submodule_clone_propagation(&mut args, &original_dir);
+        // §C.4.2: same as `init` — the target repository does not exist yet, and
+        // clone creates it, enters it and checks out INSIDE it. A pin from an
+        // enclosing repository would send the checkout's index write there.
+        let scope = crate::internal::worktree_scope::WorktreeScope::unpinned();
+        let (result, cleanup_warning) = execute_clone(&args, &original_dir, output).await;
+        drop(scope);
+
+        // Always restore the working directory.
+        if env::current_dir().ok().as_ref() != Some(&original_dir) {
+            #[cfg(test)]
+            let _cwd_lock = crate::utils::test::cwd_lock_guard();
+            env::set_current_dir(&original_dir).map_err(|source| {
+                CliError::from(CloneError::RestoreDirectory {
+                    path: original_dir.clone(),
+                    source,
+                })
+            })?;
+        }
+
+        match result {
+            Ok(clone_output) => render_clone_result(&clone_output, output),
+            Err(error) => {
+                let mut cli_error = CliError::from(error);
+                if let Some(warning) = cleanup_warning {
+                    cli_error = cli_error.with_priority_hint(warning);
+                }
+                Err(cli_error)
+            }
+        }
+    })
+    .await
 }
 
 /// Render the successful clone result to stdout / stderr.

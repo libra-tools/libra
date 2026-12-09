@@ -94,6 +94,12 @@ const COMMANDS: &[&str] = &[
     "reflog",
     "open",
     "sandbox",
+    "checkout-index",
+    "merge-tree",
+    "mktag",
+    "name-rev",
+    "range-diff",
+    "show-branch",
 ];
 
 fn extract_section<'a>(help: &'a str, heading: &str) -> Option<&'a str> {

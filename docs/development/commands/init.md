@@ -53,7 +53,7 @@ flowchart TD
 - 公开状态：已公开；模块状态：已导出。
 - 用户文档：`docs/commands/init.md`。
 - Synopsis：`libra init [OPTIONS] [DIRECTORY]`。
-- 公开参数/子命令包括：`[DIRECTORY]`、`--bare`、`-b, --initial-branch <INITIAL_BRANCH>`、`--object-format <format>`（`sha1`/`sha256`/`blake3`；Convert 仅 SHA-1→SHA-1；reinit 禁换算法）、`--from-git-repository <path>`、`--vault <VAULT>`（`CS-02` / `ADR-CS-01`：默认初始化 vault 密钥但不写入 `vault.signing=true`，新仓 `InitOutput.vault_signing=false`、人类输出 `signing: disabled`；提交签名按「最后出现的 CLI 签名标志 > `commit.gpgSign` > 显式 `vault.signing=true` > 默认不签名」决策；既有仓的 `vault.signing=true` 保持不变）、`--template <template-directory>`、`--shared[=<MODE>]`、`--ref-format <REF_FORMAT>`、`-q, --quiet`。新仓库省略 `-b/--initial-branch` 时使用 local → global → system 的 `init.defaultBranch`，否则回退到 `main`；Git 转换使用并报告源仓库 `HEAD` 分支。
+- 公开参数/子命令包括：`[DIRECTORY]`、`--bare`、`-b, --initial-branch <INITIAL_BRANCH>`、`--object-format <format>`（`sha1`/`sha256`/`blake3`；Convert 仅 SHA-1→SHA-1；reinit 禁换算法）、`--from-git-repository <path>`、`--vault <VAULT>`（`CS-02` / `ADR-CS-01`：默认初始化 vault 密钥但不写入 `vault.signing=true`，新仓 `InitOutput.vault_signing=false`、人类输出 `signing: disabled`；提交签名按「最后出现的 CLI 签名标志 > `commit.gpgSign` > 显式 `vault.signing=true` > 默认不签名」决策；既有仓的 `vault.signing=true` 保持不变）、`--template <template-directory>`、`--shared[=<MODE>]`、`--ref-format <REF_FORMAT>`（`files`/`reftable`/`strict`/`filesystem`，配合 `GIT_DEFAULT_REF_FORMAT` 与空值 `--ref-format=` 重置，`R261209-01`）、`--ref-storage-format <format>`（`files`/`reftable`/`sqlite`/`redb`）、`--separate-git-dir <PATH>`（非裸指针布局 + `core.worktree`）、`-q, --quiet`。新仓库省略 `-b/--initial-branch` 时使用 local → global → system 的 `init.defaultBranch`，否则回退到 `main`；Git 转换使用并报告源仓库 `HEAD` 分支。
 
 
 ## 还未实现的功能
@@ -88,8 +88,9 @@ Missing or unreadable `--template` paths warn (`warning: templates not found in 
 
 版本 1 校验 `extensions.objectformat` 取值与 `core.objectformat` 一致，并校验 `extensions.refstorage`：`files` 接受、`reftable` 不支持、其它值非法；`config` 仍豁免以修复。
 - 2026-12-06（Wave AE `GIC-16` / `#948`）：非 sha1（`sha256`/`blake3`）仓库写入 `repositoryformatversion=1` + `extensions.objectformat`；仓库打开预检识别 `extensions.noop`（`TC-1706`）。
-## Wave AF（2026-12-07，`GIC-01` / `CFP-07` / `CFP-13`）
+## Wave AF & R261209-01（`GIC-01` / `CFP-07` / `CFP-13` / `#550`）
 
-- `GIC-01`（`#550`）：`--ref-format` 接入 `GIT_DEFAULT_REF_FORMAT` 与空值 `--ref-format=` 重置，统一 SQLite/Redb 文案并完成 `snapshot.rs` `beneath` 路径加固（收口 `issues/550.md` `IN-02..IN-07` 与 `DEFER-IN-01`）。
+- `GIC-01` + `R261209-01`（`#550`）：`--ref-format=files|reftable` 与 `GIT_DEFAULT_REF_FORMAT=files|reftable`（含空值 `--ref-format=` 重置）已贯通至对应 `RefStorageFormat`（`extensions.refstorage` + `core.repositoryformatversion=1` + 重初始化不匹配检查），同时保留 `--ref-format=strict|filesystem` 向后兼容（`TC-1708`/`TC-1709`）；`crates/libra-core/src/internal/operation/snapshot.rs` 完成 `DEFER-IN-01` `beneath` 加固与 `DEFER-IN-03` Windows 重解析点（`FILE_FLAG_OPEN_REPARSE_POINT` / `GetFinalPathNameByHandleW` / `beneath` / stat 短路跳过）防逃逸加固。
 - `CFP-07`（`#740`）：交付非裸 `init --separate-git-dir`、`core.worktree` 持久化并移除 `pointer_layout_permits` 写限制。
 - `CFP-13`（`#750`）：新增 `src/internal/ref_storage_format.rs` 支持 `--ref-storage-format=files|reftable|sqlite|redb`、`extensions.refstorage` 与 `core.repositoryformatversion=1` 校验。
+- `D25`（`_compatibility.md`）：仅保留 `init --separate-libra-dir` 与 `init --recurse-submodules` 拒绝；`--separate-git-dir` 与 `--ref-format=files|reftable` 已分别交付。

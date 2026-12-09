@@ -355,6 +355,11 @@ impl WorkspaceSnapshotter {
             None => ClientStorage::try_init_local(self.scope.storage.join("objects"))?,
         };
         let autocrlf = self.autocrlf_enabled().await;
+        let root_dir = if all_files.is_empty() {
+            None
+        } else {
+            Some(crate::utils::beneath::open_root(&self.scope.worktree_root)?)
+        };
 
         for entry in index.tracked_entries(0) {
             tracked_names.insert(entry.name.clone());
@@ -376,24 +381,27 @@ impl WorkspaceSnapshotter {
                 false,
             )?;
             let key = relative.to_string_lossy().replace('\\', "/");
-            let absolute = self.scope.worktree_root.join(&relative);
             if path_has_symlink_leading_component(&self.scope.worktree_root, &relative) {
                 // Git's `has_symlink_leading_path`: the path is absent from the
-                // logical worktree; never follow the link.
+                // logical worktree; never follow the link or reparse point.
                 complete = false;
                 continue;
             }
-            let metadata = match fs::symlink_metadata(&absolute) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let Some(root_dir) = root_dir.as_ref() else {
+                complete = false;
+                continue;
+            };
+            let stat = match lstat_with_reparse_beneath(root_dir, &relative) {
+                Ok(stat) => stat,
+                Err(error) if is_raced_or_symlink_rejection(&error) => {
                     complete = false;
                     continue;
                 }
                 Err(error) => return Err(ScanError::Io(error)),
             };
-            let content_len = metadata.len();
+            let content_len = stat.raw.len;
             let short_circuit_oid = if self.stat_short_circuit && tracked_names.contains(&key) {
-                try_reuse_index_oid(
+                try_reuse_index_oid_with_stat(
                     &ShortCircuitCtx {
                         index: &index,
                         index_file_mtime,
@@ -403,7 +411,7 @@ impl WorkspaceSnapshotter {
                     },
                     &key,
                     &relative,
-                    &metadata,
+                    &stat,
                 )?
             } else {
                 None
@@ -418,12 +426,12 @@ impl WorkspaceSnapshotter {
                         complete = false;
                         continue;
                     }
-                    Err(ScanError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    Err(ScanError::Io(error)) if is_raced_or_symlink_rejection(&error) => {
                         // The directory listing and the hash are a bounded
                         // snapshot attempt, not a filesystem freeze.  A path
-                        // disappearing between them makes the capture partial;
-                        // it must not turn an otherwise valid command into an
-                        // unrelated fatal I/O error.
+                        // disappearing or turning into a symlink/reparse point
+                        // between them makes the capture partial rather than a
+                        // fatal I/O error.
                         complete = false;
                         continue;
                     }
@@ -817,16 +825,26 @@ impl WorkspaceSnapshotter {
     ) -> Result<(ObjectHash, Vec<u8>, TreeItemMode), ScanError> {
         use std::io::Read as _;
 
-        // DEFER-IN-01 (issue #550): pin every parent directory via no-follow
-        // `beneath` descriptors so symlink-to-file / file-to-symlink / parent
-        // directory replacement races cannot follow outside the worktree, and
-        // bind entry kind, mode, content, and OID from one consistent observation.
-        let before = crate::utils::beneath::lstat_beneath(root_dir, relative)?;
-        if before.len > self.max_bytes {
+        // DEFER-IN-01 / DEFER-IN-03 (issue #550): pin every parent directory via
+        // no-follow `beneath` descriptors (including Windows `FILE_FLAG_OPEN_REPARSE_POINT`
+        // + `FILE_ATTRIBUTE_REPARSE_POINT` detection) so symlink-to-file /
+        // file-to-symlink / junction / parent directory replacement races cannot
+        // follow outside the worktree, and bind entry kind, mode, content, and
+        // OID from one consistent observation.
+        let before = lstat_with_reparse_beneath(root_dir, relative)?;
+        if before.raw.len > self.max_bytes {
             return Err(ScanError::Budget("file-size limit".to_string()));
         }
-        let (bytes, mode) = if before.is_symlink {
-            let bytes = crate::utils::beneath::read_symlink_beneath(root_dir, relative)?;
+        let (bytes, mode) = if before.raw.is_symlink || before.is_reparse_point {
+            let bytes = match crate::utils::beneath::read_symlink_beneath(root_dir, relative) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    // Unsupported Windows reparse tags (e.g. cloud placeholders)
+                    // must fail closed without reading or descending into targets.
+                    return Err(ScanError::Unstable(relative.to_path_buf()));
+                }
+                Err(error) => return Err(ScanError::Io(error)),
+            };
             if bytes.len() as u64 > self.max_bytes {
                 return Err(ScanError::Budget("file-size limit".to_string()));
             }
@@ -835,18 +853,22 @@ impl WorkspaceSnapshotter {
                     "snapshot persistence timeout".to_string(),
                 ));
             }
-            let after = crate::utils::beneath::lstat_beneath(root_dir, relative)?;
-            if !after.is_symlink
-                || before.len != after.len
-                || before.mtime_sec != after.mtime_sec
-                || before.mtime_nsec != after.mtime_nsec
+            let after = lstat_with_reparse_beneath(root_dir, relative)?;
+            if after.raw.is_symlink != before.raw.is_symlink
+                || after.is_reparse_point != before.is_reparse_point
+                || before.raw.len != after.raw.len
+                || before.raw.mtime_sec != after.raw.mtime_sec
+                || before.raw.mtime_nsec != after.raw.mtime_nsec
             {
                 return Err(ScanError::Unstable(relative.to_path_buf()));
             }
             (bytes, TreeItemMode::Link)
-        } else if before.is_file {
+        } else if before.raw.is_file {
             let mut file = crate::utils::beneath::open_file_beneath_blocking(root_dir, relative)?;
             let opened_meta = file.metadata()?;
+            if is_symlink_or_reparse_metadata(&opened_meta) {
+                return Err(ScanError::Unstable(relative.to_path_buf()));
+            }
             let opened_stat = crate::utils::beneath::RawLstat::from_metadata(&opened_meta)?;
             if opened_stat.len > self.max_bytes {
                 return Err(ScanError::Budget("file-size limit".to_string()));
@@ -867,16 +889,17 @@ impl WorkspaceSnapshotter {
                 ));
             }
             let after_id = crate::utils::beneath::entry_identity_beneath(root_dir, relative)?;
-            let after = crate::utils::beneath::lstat_beneath(root_dir, relative)?;
+            let after = lstat_with_reparse_beneath(root_dir, relative)?;
             if after_id != opened_id
-                || !after.is_file
-                || after.is_symlink
-                || opened_stat.len != after.len
-                || opened_stat.mtime_sec != after.mtime_sec
-                || opened_stat.mtime_nsec != after.mtime_nsec
-                || before.len != after.len
-                || before.mtime_sec != after.mtime_sec
-                || before.mtime_nsec != after.mtime_nsec
+                || !after.raw.is_file
+                || after.raw.is_symlink
+                || after.is_reparse_point
+                || opened_stat.len != after.raw.len
+                || opened_stat.mtime_sec != after.raw.mtime_sec
+                || opened_stat.mtime_nsec != after.raw.mtime_nsec
+                || before.raw.len != after.raw.len
+                || before.raw.mtime_sec != after.raw.mtime_sec
+                || before.raw.mtime_nsec != after.raw.mtime_nsec
             {
                 return Err(ScanError::Unstable(relative.to_path_buf()));
             }
@@ -889,13 +912,39 @@ impl WorkspaceSnapshotter {
     }
 
     fn hash_file(&self, relative: &Path, deadline: Instant) -> Result<ObjectHash, ScanError> {
-        // ADR-IN-01 / DEFER-IN-01 (issue #550): inspect metadata through a
-        // pinned worktree root descriptor without following any symlink
-        // component so static mutual loops, self-loops, dangling links, and
-        // parent-component swaps fail safely while keeping worker hashing and
-        // deadline enforcement intact.
+        // ADR-IN-01 / DEFER-IN-01 / DEFER-IN-03 (issue #550): inspect metadata
+        // through a pinned worktree root descriptor without following any symlink
+        // or Windows reparse point so static loops, dangling links, junctions,
+        // and parent-component swaps fail safely while keeping worker hashing
+        // and deadline enforcement intact.
         let root_dir = crate::utils::beneath::open_root(&self.scope.worktree_root)?;
-        let before = crate::utils::beneath::lstat_beneath(&root_dir, relative)?;
+        let before = lstat_with_reparse_beneath(&root_dir, relative)?;
+        #[cfg(windows)]
+        if before.is_reparse_point && !before.raw.is_symlink {
+            let target = match crate::utils::beneath::read_symlink_beneath(&root_dir, relative) {
+                Ok(target) => target,
+                Err(error)
+                    if is_raced_or_symlink_rejection(&error)
+                        || error.kind() == io::ErrorKind::InvalidData =>
+                {
+                    return Err(ScanError::Unstable(relative.to_path_buf()));
+                }
+                Err(error) => return Err(ScanError::Io(error)),
+            };
+            if Instant::now() > deadline {
+                return Err(ScanError::Budget("snapshot scan timeout".to_string()));
+            }
+            let after = lstat_with_reparse_beneath(&root_dir, relative)?;
+            if !after.is_reparse_point
+                || after.raw.is_symlink
+                || before.raw.len != after.raw.len
+                || before.raw.mtime_sec != after.raw.mtime_sec
+                || before.raw.mtime_nsec != after.raw.mtime_nsec
+            {
+                return Err(ScanError::Unstable(relative.to_path_buf()));
+            }
+            return Ok(ObjectHash::from_type_and_data(ObjectType::Blob, &target));
+        }
         let request = || IoRequest::FileBlobHash {
             path: path_to_bytes(relative),
             root: path_to_bytes(&self.scope.worktree_root),
@@ -920,18 +969,42 @@ impl WorkspaceSnapshotter {
                 .submit_absolute(request(), path_key, timeout)
                 .map_err(|error| ScanError::Worker(error.to_string()))?
         };
-        let hex = events
+        let hex_result = events
             .into_iter()
             .find_map(|event| match event {
                 IoEvent::DoneHash { hex } => Some(unwrap_wire(hex)),
                 _ => None,
             })
-            .ok_or_else(|| ScanError::Worker("hash worker returned no result".to_string()))??;
-        let after = crate::utils::beneath::lstat_beneath(&root_dir, relative)?;
-        if before.is_symlink != after.is_symlink
-            || before.len != after.len
-            || before.mtime_sec != after.mtime_sec
-            || before.mtime_nsec != after.mtime_nsec
+            .ok_or_else(|| ScanError::Worker("hash worker returned no result".to_string()))?;
+        let hex = match hex_result {
+            Ok(hex) => hex,
+            Err(error) if is_raced_or_symlink_rejection(&error) => {
+                return Err(ScanError::Io(error));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Other => {
+                match lstat_with_reparse_beneath(&root_dir, relative) {
+                    Ok(now)
+                        if now.is_reparse_point
+                            || now.raw.is_symlink
+                            || now.raw.is_dir
+                            || !now.raw.is_file =>
+                    {
+                        return Err(ScanError::Unstable(relative.to_path_buf()));
+                    }
+                    Err(probe_err) if is_raced_or_symlink_rejection(&probe_err) => {
+                        return Err(ScanError::Unstable(relative.to_path_buf()));
+                    }
+                    _ => return Err(ScanError::Io(error)),
+                }
+            }
+            Err(error) => return Err(ScanError::Io(error)),
+        };
+        let after = lstat_with_reparse_beneath(&root_dir, relative)?;
+        if before.raw.is_symlink != after.raw.is_symlink
+            || before.is_reparse_point != after.is_reparse_point
+            || before.raw.len != after.raw.len
+            || before.raw.mtime_sec != after.raw.mtime_sec
+            || before.raw.mtime_nsec != after.raw.mtime_nsec
         {
             return Err(ScanError::Unstable(relative.to_path_buf()));
         }
@@ -1217,6 +1290,200 @@ fn clear_nonblocking_flag(file: &fs::File) -> Result<(), IndexReadError> {
     Ok(())
 }
 
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+struct NofollowStat {
+    raw: crate::utils::beneath::RawLstat,
+    is_reparse_point: bool,
+}
+
+fn is_symlink_or_reparse_metadata(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct SnapshotReparseOrEscapeError(&'static str);
+
+#[cfg(windows)]
+impl std::fmt::Display for SnapshotReparseOrEscapeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for SnapshotReparseOrEscapeError {}
+
+#[cfg(windows)]
+fn is_snapshot_reparse_or_escape_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<SnapshotReparseOrEscapeError>())
+}
+
+#[cfg(windows)]
+fn windows_final_path_name(file: &fs::File) -> io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_DOS},
+    };
+
+    let handle = file.as_raw_handle() as HANDLE;
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
+    };
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 1, 0);
+        let len = unsafe {
+            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
+        };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        buf.truncate(len as usize);
+    } else {
+        buf.truncate(len as usize);
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf)))
+}
+
+#[cfg(windows)]
+fn strip_windows_nt_prefix(path: &Path) -> PathBuf {
+    let rendered = path.to_string_lossy();
+    if let Some(rest) = rendered.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = rendered.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
+fn windows_path_is_beneath(candidate: &Path, root: &Path) -> bool {
+    let candidate = strip_windows_nt_prefix(candidate);
+    let root = strip_windows_nt_prefix(root);
+    if candidate.as_os_str().eq_ignore_ascii_case(root.as_os_str()) {
+        return true;
+    }
+    let candidate_str = candidate.to_string_lossy();
+    let root_str = root.to_string_lossy();
+    if candidate_str.len() <= root_str.len() {
+        return false;
+    }
+    let Some(prefix) = candidate_str.as_bytes().get(..root_str.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(root_str.as_bytes()) {
+        return false;
+    }
+    matches!(
+        candidate_str.as_bytes().get(root_str.len()),
+        Some(&b'\\') | Some(&b'/')
+    )
+}
+
+#[cfg(windows)]
+fn assert_windows_handle_beneath(child: &fs::File, root_path: &Path) -> io::Result<()> {
+    let child_path = windows_final_path_name(child)?;
+    if !windows_path_is_beneath(&child_path, root_path) {
+        return Err(io::Error::other(SnapshotReparseOrEscapeError(
+            "beneath open escaped the repository root",
+        )));
+    }
+    Ok(())
+}
+
+fn lstat_with_reparse_beneath(root_dir: &fs::File, relative: &Path) -> io::Result<NofollowStat> {
+    #[cfg(not(windows))]
+    {
+        let raw = crate::utils::beneath::lstat_beneath(root_dir, relative)?;
+        let is_reparse_point = raw.is_symlink;
+        Ok(NofollowStat {
+            raw,
+            is_reparse_point,
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::{os::windows::fs::OpenOptionsExt, path::Component};
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+        };
+
+        if relative.is_absolute() || relative.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "beneath path must be worktree-relative",
+            ));
+        }
+        for component in relative.components() {
+            match component {
+                Component::CurDir | Component::Normal(_) => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "beneath path must not contain '..' or a prefix",
+                    ));
+                }
+            }
+        }
+        let parent = relative
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("."));
+        let name = relative.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "beneath lstat missing file name",
+            )
+        })?;
+        let dir = match parent {
+            Some(parent) => crate::utils::beneath::open_beneath(root_dir, parent)?,
+            None => root_dir.try_clone()?,
+        };
+        let root_path = windows_final_path_name(root_dir)?;
+        let dir_path = windows_final_path_name(&dir)?;
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir_path.join(name))?;
+        assert_windows_handle_beneath(&file, &root_path)?;
+        drop(dir);
+        let meta = file.metadata()?;
+        let is_reparse_point = is_symlink_or_reparse_metadata(&meta);
+        let raw = crate::utils::beneath::RawLstat::from_metadata(&meta)?;
+        Ok(NofollowStat {
+            raw,
+            is_reparse_point,
+        })
+    }
+}
+
 fn open_index_file_nofollow(index_path: &Path) -> Result<Option<fs::File>, IndexReadError> {
     #[cfg(unix)]
     {
@@ -1240,10 +1507,6 @@ fn open_index_file_nofollow(index_path: &Path) -> Result<Option<fs::File>, Index
     #[cfg(windows)]
     {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
         let file = match fs::OpenOptions::new()
             .read(true)
@@ -1364,14 +1627,11 @@ struct ShortCircuitCtx<'a> {
     storage: &'a ClientStorage,
 }
 
-/// ADR-BRL-04: reuse the index oid when every equivalence condition holds.
-/// `Ok(None)` falls through to the worker hash path. A storage read error
-/// does not fall through.
-fn try_reuse_index_oid(
+fn try_reuse_index_oid_with_stat(
     ctx: &ShortCircuitCtx<'_>,
     key: &str,
     relative: &Path,
-    metadata: &fs::Metadata,
+    stat: &NofollowStat,
 ) -> Result<Option<ObjectHash>, ScanError> {
     let Some(entry) = ctx.index.get(key, 0) else {
         return Ok(None);
@@ -1379,23 +1639,18 @@ fn try_reuse_index_oid(
     if entry.flags.stage != 0 {
         return Ok(None);
     }
-    // Only regular files: symlinks and gitlinks always hash (G5/G6 equivalence
-    // still holds because both short-circuit modes take the hash path).
+    // Only regular files: symlinks, Windows reparse points, and gitlinks
+    // always hash (G5/G6 equivalence still holds because both short-circuit
+    // modes take the hash path).
     if !is_regular_index_mode(entry.mode) {
         return Ok(None);
     }
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() || file_type.is_dir() || !metadata.is_file() {
+    if stat.is_reparse_point || stat.raw.is_symlink || stat.raw.is_dir || !stat.raw.is_file {
         return Ok(None);
     }
-    let (ctime, mtime) = metadata_stat_times(metadata);
-    if stat_diff::index_entry_stat_differs(
-        entry,
-        ctime,
-        mtime,
-        metadata.len(),
-        ctx.index_file_mtime,
-    ) {
+    let (ctime, mtime) = raw_lstat_stat_times(&stat.raw);
+    if stat_diff::index_entry_stat_differs(entry, ctime, mtime, stat.raw.len, ctx.index_file_mtime)
+    {
         return Ok(None);
     }
     if path_has_content_conversion(relative, ctx.worktree_root, ctx.autocrlf) {
@@ -1412,39 +1667,22 @@ fn is_regular_index_mode(mode: u32) -> bool {
     mode & 0o170000 == 0o100000
 }
 
-fn metadata_stat_times(metadata: &fs::Metadata) -> (SystemTime, SystemTime) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
+fn system_time_from_parts(seconds: i64, nanos: i64) -> SystemTime {
+    if seconds < 0 {
+        return UNIX_EPOCH;
+    }
+    let nanos = u32::try_from(nanos)
+        .ok()
+        .filter(|nanos| *nanos < 1_000_000_000)
+        .unwrap_or(0);
+    UNIX_EPOCH + Duration::new(seconds as u64, nanos)
+}
 
-        fn at(seconds: i64, nanos: i64) -> SystemTime {
-            if seconds < 0 {
-                return UNIX_EPOCH;
-            }
-            let nanos = u32::try_from(nanos)
-                .ok()
-                .filter(|nanos| *nanos < 1_000_000_000)
-                .unwrap_or(0);
-            UNIX_EPOCH + Duration::new(seconds as u64, nanos)
-        }
-        (
-            at(metadata.ctime(), metadata.ctime_nsec()),
-            at(metadata.mtime(), metadata.mtime_nsec()),
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        (
-            metadata
-                .created()
-                .or_else(|_| metadata.modified())
-                .unwrap_or(UNIX_EPOCH),
-            metadata
-                .modified()
-                .or_else(|_| metadata.created())
-                .unwrap_or(UNIX_EPOCH),
-        )
-    }
+fn raw_lstat_stat_times(stat: &crate::utils::beneath::RawLstat) -> (SystemTime, SystemTime) {
+    (
+        system_time_from_parts(stat.ctime_sec, stat.ctime_nsec),
+        system_time_from_parts(stat.mtime_sec, stat.mtime_nsec),
+    )
 }
 
 /// Fail-closed conversion gate (ADR-BRL-04): any autocrlf, text/eol/filter/
@@ -1455,7 +1693,7 @@ fn path_has_content_conversion(relative: &Path, worktree_root: &Path, autocrlf: 
         return true;
     }
     // LFS via the pinned-root beneath API (does not require process cwd).
-    match fs::File::open(worktree_root) {
+    match crate::utils::beneath::open_root(worktree_root) {
         Ok(root) => {
             match attributes::is_lfs_tracked_beneath_session(worktree_root, &root, relative, None) {
                 Ok(true) => return true,
@@ -1499,7 +1737,7 @@ fn path_has_symlink_leading_component(workdir: &Path, relative: &Path) -> bool {
     let mut current = workdir.to_path_buf();
     for component in parent.components() {
         current.push(component);
-        if fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        if fs::symlink_metadata(&current).is_ok_and(|meta| is_symlink_or_reparse_metadata(&meta)) {
             return true;
         }
     }
@@ -1558,6 +1796,15 @@ fn is_raced_or_symlink_rejection(error: &io::Error) -> bool {
     {
         return true;
     }
+    #[cfg(windows)]
+    if is_snapshot_reparse_or_escape_error(error)
+        || matches!(
+            error.raw_os_error(),
+            Some(267) | Some(1920) | Some(1921) | Some(4390) | Some(4392) | Some(4393)
+        )
+    {
+        return true;
+    }
     #[cfg(unix)]
     if is_nofollow_symlink_error(error)
         || matches!(
@@ -1570,13 +1817,13 @@ fn is_raced_or_symlink_rejection(error: &io::Error) -> bool {
     false
 }
 
-fn tree_item_mode_from_raw_lstat(stat: &crate::utils::beneath::RawLstat) -> TreeItemMode {
-    if stat.is_symlink {
+fn tree_item_mode_from_stat(stat: &NofollowStat) -> TreeItemMode {
+    if stat.is_reparse_point || stat.raw.is_symlink {
         TreeItemMode::Link
     } else {
         #[cfg(unix)]
         {
-            if stat.mode & 0o111 != 0 {
+            if stat.raw.mode & 0o111 != 0 {
                 TreeItemMode::BlobExecutable
             } else {
                 TreeItemMode::Blob
@@ -1628,8 +1875,8 @@ fn tree_from_working_copy(
             .or_else(|| {
                 pinned_root
                     .as_ref()
-                    .and_then(|dir| crate::utils::beneath::lstat_beneath(dir, Path::new(name)).ok())
-                    .map(|stat| tree_item_mode_from_raw_lstat(&stat))
+                    .and_then(|dir| lstat_with_reparse_beneath(dir, Path::new(name)).ok())
+                    .map(|stat| tree_item_mode_from_stat(&stat))
             })
             .unwrap_or(TreeItemMode::Blob);
         insert_tree_path(&mut root, name, mode, *oid)?;
@@ -1639,7 +1886,7 @@ fn tree_from_working_copy(
 
 #[cfg(test)]
 fn untracked_tree_item_mode(metadata: &fs::Metadata) -> TreeItemMode {
-    if metadata.file_type().is_symlink() {
+    if is_symlink_or_reparse_metadata(metadata) {
         TreeItemMode::Link
     } else {
         regular_worktree_file_mode(metadata)
@@ -1905,7 +2152,11 @@ mod tests {
         let storage =
             ClientStorage::from_test_storage(Arc::new(ReadFail), std::path::PathBuf::new());
         let metadata = std::fs::symlink_metadata(&path).expect("meta");
-        let error = try_reuse_index_oid(
+        let stat = NofollowStat {
+            raw: crate::utils::beneath::RawLstat::from_metadata(&metadata).expect("raw lstat"),
+            is_reparse_point: is_symlink_or_reparse_metadata(&metadata),
+        };
+        let error = try_reuse_index_oid_with_stat(
             &ShortCircuitCtx {
                 index: &index,
                 index_file_mtime: Some(
@@ -1917,7 +2168,7 @@ mod tests {
             },
             "same.txt",
             relative,
-            &metadata,
+            &stat,
         )
         .expect_err("a read failure must not fall through as a missing object");
         let rendered = error.to_string();
@@ -3049,6 +3300,415 @@ mod tests {
             outcome2.snapshot.completeness,
             Completeness::Partial,
             "present-to-modified drift before index facet capture must mark snapshot Partial"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn defer_in03_snapshot_fixture(
+        tracked_files: &[(&str, &[u8])],
+    ) -> (tempfile::TempDir, WorkspaceSnapshotter, ClientStorage) {
+        let dir = tempfile::tempdir().expect("create DEFER-IN-03 tempdir");
+        let root = dir
+            .path()
+            .canonicalize()
+            .expect("canonical DEFER-IN-03 root");
+        let worktree = root.join("repo");
+        let storage_path = worktree.join(".libra");
+        fs::create_dir_all(storage_path.join("objects")).expect("create .libra/objects");
+
+        #[cfg(feature = "storage-sqlite")]
+        {
+            use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+            let db_path = storage_path.join(util::DATABASE);
+            let conn = crate::internal::db::create_database(
+                db_path.to_str().expect("UTF-8 DEFER-IN-03 database path"),
+            )
+            .await
+            .expect("create DEFER-IN-03 sqlite database");
+            crate::internal::model::reference::ActiveModel {
+                name: Set(Some("main".to_string())),
+                kind: Set(crate::internal::model::reference::ConfigKind::Head),
+                commit: Set(None),
+                remote: Set(None),
+                worktree_id: Set(None),
+                ..Default::default()
+            }
+            .insert(&conn)
+            .await
+            .expect("seed DEFER-IN-03 sqlite HEAD");
+            conn.close()
+                .await
+                .expect("close DEFER-IN-03 sqlite database");
+        }
+        #[cfg(not(feature = "storage-sqlite"))]
+        {
+            crate::storage::runtime::init_redb_repository_storage(&storage_path)
+                .await
+                .expect("init DEFER-IN-03 redb repository storage");
+            let git_store = crate::storage::runtime::open_git_store_read_write(&storage_path)
+                .await
+                .expect("open DEFER-IN-03 redb git store");
+            crate::internal::head::Head::update_for_scope_result_with_store(
+                &*git_store,
+                crate::internal::head::Head::Branch("main".to_string()),
+                None,
+                &crate::internal::worktree_scope::WorktreeScope::Main,
+            )
+            .await
+            .expect("seed DEFER-IN-03 redb HEAD");
+        }
+
+        let mut index = Index::new();
+        for (rel, content) in tracked_files {
+            let full = worktree.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).expect("create tracked parent dirs");
+            }
+            fs::write(&full, content).expect("write tracked file");
+            let oid = ObjectHash::from_type_and_data(ObjectType::Blob, content);
+            let entry =
+                IndexEntry::new_from_file(Path::new(rel), oid, &worktree).expect("index entry");
+            index.add(entry);
+        }
+        index
+            .save(storage_path.join("index"))
+            .expect("save DEFER-IN-03 index");
+
+        let storage = ClientStorage::try_init_local(storage_path.join("objects"))
+            .expect("DEFER-IN-03 storage");
+        let scope = PinnedRequestScope {
+            scope: crate::internal::worktree_scope::WorktreeScope::Main,
+            workdir: worktree.clone(),
+            worktree_root: worktree,
+            gitdir: storage_path.clone(),
+            storage: storage_path,
+        };
+        let seed = ObjectHash::from_type_and_data(ObjectType::Blob, b"defer-in03-seed");
+        let snapshotter =
+            WorkspaceSnapshotter::new(scope, WorkspaceStatePointer::new("defer-in03", seed, 0))
+                .with_storage(storage.clone())
+                .with_stat_short_circuit(false);
+        (dir, snapshotter, storage)
+    }
+
+    #[cfg(unix)]
+    fn create_dir_link_or_junction(link: &Path, target: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn create_dir_link_or_junction(link: &Path, target: &Path) -> io::Result<()> {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()?;
+        if status.success() {
+            return Ok(());
+        }
+        std::os::windows::fs::symlink_dir(target, link)
+    }
+
+    /// DEFER-IN-03: symlinks (Unix) and directory junctions / reparse points
+    /// (Windows `mklink /J`) must never be followed into host targets or
+    /// descended into during `scan_working_copy` or `capture`.
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn defer_in03_directory_link_or_junction_never_descends_into_outside_target() {
+        use git_internal::internal::object::ObjectTrait as _;
+
+        let (_dir, mut snapshotter, storage) = defer_in03_snapshot_fixture(&[]).await;
+        let outside = tempfile::tempdir().expect("create outside directory");
+        let secret_bytes = b"DEFER_IN03_OUTSIDE_SECRET_DO_NOT_READ\n";
+        let deep_bytes = b"DEFER_IN03_DEEP_SECRET_DO_NOT_READ\n";
+        fs::create_dir_all(outside.path().join("nested")).expect("create outside/nested");
+        fs::write(outside.path().join("secret.txt"), secret_bytes).expect("write outside secret");
+        fs::write(outside.path().join("nested/deep.txt"), deep_bytes)
+            .expect("write outside deep secret");
+        let secret_oid = ObjectHash::from_type_and_data(ObjectType::Blob, secret_bytes);
+        let deep_oid = ObjectHash::from_type_and_data(ObjectType::Blob, deep_bytes);
+
+        let worktree = snapshotter.scope.worktree_root.clone();
+        fs::write(worktree.join("plain.txt"), b"plain\n").expect("write plain.txt");
+        create_dir_link_or_junction(&worktree.join("escape"), outside.path())
+            .expect("create directory symlink or junction");
+
+        let scan = snapshotter
+            .scan_working_copy()
+            .await
+            .expect("scan_working_copy must not fail on directory link/junction");
+        assert_eq!(scan.completeness, Completeness::Full);
+        assert!(scan.untracked.contains_key("plain.txt"));
+        assert!(scan.untracked.contains_key("escape"));
+        assert!(
+            !scan.untracked.contains_key("escape/secret.txt")
+                && !scan.untracked.contains_key("escape/nested/deep.txt"),
+            "scanner must never descend into directory symlink or junction: {:?}",
+            scan.untracked
+        );
+
+        let outcome = snapshotter
+            .capture()
+            .await
+            .expect("capture must succeed without descending into directory link/junction");
+        assert_eq!(outcome.snapshot.completeness, Completeness::Full);
+        assert!(!storage.exist(&secret_oid));
+        assert!(!storage.exist(&deep_oid));
+
+        let raw_tree = storage
+            .get(&outcome.snapshot.working_copy_tree_oid)
+            .expect("read working copy tree");
+        let tree = git_internal::internal::object::tree::Tree::from_bytes(
+            &raw_tree,
+            outcome.snapshot.working_copy_tree_oid,
+        )
+        .expect("decode working copy tree");
+        let escape_item = tree
+            .tree_items
+            .iter()
+            .find(|item| item.name == "escape")
+            .expect("escape tree item");
+        assert_eq!(escape_item.mode, TreeItemMode::Link);
+        let plain_item = tree
+            .tree_items
+            .iter()
+            .find(|item| item.name == "plain.txt")
+            .expect("plain.txt tree item");
+        assert_eq!(plain_item.mode, TreeItemMode::Blob);
+    }
+
+    /// DEFER-IN-03: tracked descendants beneath a replaced directory symlink or
+    /// Windows junction must be rejected without following into outside files.
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn defer_in03_tracked_leading_reparse_or_symlink_is_rejected_without_escape() {
+        let (_dir, mut snapshotter, storage) =
+            defer_in03_snapshot_fixture(&[("sub/secret.txt", b"initial tracked\n")]).await;
+        let outside = tempfile::tempdir().expect("create outside directory");
+        let outside_secret = b"EXTERNAL_SECRET_MUST_NEVER_BE_CAPTURED\n";
+        fs::write(outside.path().join("secret.txt"), outside_secret).expect("write outside secret");
+        let outside_oid = ObjectHash::from_type_and_data(ObjectType::Blob, outside_secret);
+
+        let sub = snapshotter.scope.worktree_root.join("sub");
+        fs::remove_dir_all(&sub).expect("remove real sub directory");
+        create_dir_link_or_junction(&sub, outside.path())
+            .expect("replace sub dir with symlink or junction");
+
+        assert!(
+            path_has_symlink_leading_component(
+                &snapshotter.scope.worktree_root,
+                Path::new("sub/secret.txt")
+            ),
+            "leading directory link/junction must be detected before metadata inspection"
+        );
+
+        let root_dir = crate::utils::beneath::open_root(&snapshotter.scope.worktree_root)
+            .expect("open pinned root");
+        let deadline = Instant::now() + snapshotter.timeout;
+        let lstat_err = lstat_with_reparse_beneath(&root_dir, Path::new("sub/secret.txt"))
+            .err()
+            .expect("lstat through symlink/junction parent must fail");
+        assert!(
+            is_raced_or_symlink_rejection(&lstat_err),
+            "expected no-follow rejection on lstat, got: {lstat_err:?}"
+        );
+        let read_err = snapshotter
+            .read_stable_file(&root_dir, Path::new("sub/secret.txt"), deadline)
+            .expect_err("read_stable_file must reject symlink/junction parent");
+        assert!(
+            matches!(read_err, ScanError::Io(ref error) if is_raced_or_symlink_rejection(error)),
+            "expected no-follow I/O rejection in read_stable_file, got: {read_err:?}"
+        );
+
+        let scan = snapshotter
+            .scan_working_copy()
+            .await
+            .expect("scan must succeed without following sub");
+        assert!(!scan.tracked.contains_key("sub/secret.txt"));
+        assert!(!scan.untracked.contains_key("sub/secret.txt"));
+        assert!(scan.untracked.contains_key("sub"));
+
+        let outcome = snapshotter
+            .capture()
+            .await
+            .expect("capture must succeed without capturing outside secret");
+        assert_eq!(outcome.snapshot.completeness, Completeness::Full);
+        assert!(
+            !storage.exist(&outside_oid),
+            "outside secret content behind symlink/junction must never enter object storage"
+        );
+    }
+
+    /// DEFER-IN-03: dangling symlinks/junctions hash without following, and a
+    /// symlink/reparse `.libra/index` fails closed.
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn defer_in03_dangling_reparse_and_index_reparse_fail_safely() {
+        let (_dir, mut snapshotter, _storage) = defer_in03_snapshot_fixture(&[]).await;
+        let outside = tempfile::tempdir().expect("create outside dir");
+        let worktree = snapshotter.scope.worktree_root.clone();
+        fs::write(worktree.join("ok.txt"), b"ok\n").expect("write ok.txt");
+
+        let dangling_target = outside.path().join("nonexistent-target");
+        create_dir_link_or_junction(&worktree.join("dangling"), &dangling_target)
+            .expect("create dangling symlink/junction");
+
+        let root_dir =
+            crate::utils::beneath::open_root(&worktree).expect("open pinned worktree root");
+        let stat = lstat_with_reparse_beneath(&root_dir, Path::new("dangling"))
+            .expect("dangling link/junction lstat must succeed without following");
+        assert!(stat.is_reparse_point);
+
+        let scan = snapshotter
+            .scan_working_copy()
+            .await
+            .expect("scan must handle dangling link/junction without error");
+        assert_eq!(scan.completeness, Completeness::Full);
+        assert!(scan.untracked.contains_key("ok.txt"));
+        assert!(scan.untracked.contains_key("dangling"));
+
+        let outcome = snapshotter
+            .capture()
+            .await
+            .expect("capture must handle dangling link/junction cleanly");
+        assert_eq!(outcome.snapshot.completeness, Completeness::Full);
+
+        let index_path = snapshotter.scope.gitdir.join("index");
+        fs::remove_file(&index_path).expect("remove regular index");
+        create_dir_link_or_junction(&index_path, outside.path())
+            .expect("replace index with symlink/junction");
+        let idx_err = read_index_nofollow_bounded(&index_path, snapshotter.max_bytes)
+            .expect_err("reparse-point or symlink index must fail closed");
+        assert_eq!(idx_err, IndexReadError::Symlink);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn defer_in03_windows_directory_symlink_and_junction_matrix() {
+        let (_dir, mut snapshotter, storage) = defer_in03_snapshot_fixture(&[]).await;
+        let outside = tempfile::tempdir().expect("create outside directory");
+        let secret = b"WINDOWS_REPARSE_SECRET\n";
+        fs::write(outside.path().join("secret.txt"), secret).expect("write outside secret");
+        let secret_oid = ObjectHash::from_type_and_data(ObjectType::Blob, secret);
+
+        let worktree = snapshotter.scope.worktree_root.clone();
+        // 1. Explicit `cmd /C mklink /J` junction (always unprivileged on Windows).
+        let junction = worktree.join("junc");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(outside.path())
+            .status()
+            .expect("run mklink /J");
+        assert!(status.success(), "mklink /J must succeed");
+
+        // 2. Directory symlink (`symlink_dir`) when Developer Mode / privilege permits.
+        let dir_symlink = worktree.join("dir_sym");
+        let mut tested_dir_symlink = false;
+        match std::os::windows::fs::symlink_dir(outside.path(), &dir_symlink) {
+            Ok(()) => tested_dir_symlink = true,
+            Err(err) if err.raw_os_error() == Some(1314) => {}
+            Err(err) => panic!("unexpected symlink_dir failure: {err:?}"),
+        }
+
+        // 3. Dangling directory symlink (when privilege permits) and dangling junction.
+        let dangling_junc = worktree.join("dangling_junc");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&dangling_junc)
+            .arg(outside.path().join("missing"))
+            .status()
+            .expect("run dangling mklink /J");
+        assert!(status.success(), "dangling mklink /J must succeed");
+
+        let root_dir = crate::utils::beneath::open_root(&worktree).expect("open root");
+        let junc_stat =
+            lstat_with_reparse_beneath(&root_dir, Path::new("junc")).expect("lstat junction");
+        assert!(junc_stat.is_reparse_point);
+
+        let scan = snapshotter
+            .scan_working_copy()
+            .await
+            .expect("scan Windows reparse points");
+        assert_eq!(scan.completeness, Completeness::Full);
+        assert!(scan.untracked.contains_key("junc"));
+        assert!(scan.untracked.contains_key("dangling_junc"));
+        assert!(!scan.untracked.contains_key("junc/secret.txt"));
+        assert!(!scan.untracked.contains_key("dir_sym/secret.txt"));
+        if tested_dir_symlink {
+            assert!(scan.untracked.contains_key("dir_sym"));
+        }
+
+        let outcome = snapshotter
+            .capture()
+            .await
+            .expect("capture Windows reparse points");
+        assert_eq!(outcome.snapshot.completeness, Completeness::Full);
+        assert!(!storage.exist(&secret_oid));
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn defer_in03_raced_or_symlink_rejection_and_stat_short_circuit_guard() {
+        assert!(is_raced_or_symlink_rejection(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing",
+        )));
+        assert!(is_raced_or_symlink_rejection(&io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "not dir",
+        )));
+
+        let (_dir, snapshotter, storage) = defer_in03_snapshot_fixture(&[]).await;
+        let _cwd_guard = ChangeDirGuard::new(&snapshotter.scope.worktree_root);
+        let payload = b"reparse-guard-payload\n";
+        let oid = ObjectHash::from_type_and_data(ObjectType::Blob, payload);
+        storage
+            .put(&oid, payload, ObjectType::Blob)
+            .expect("store payload blob");
+
+        let relative = Path::new("reparse.txt");
+        let full_path = snapshotter.scope.worktree_root.join(relative);
+        fs::write(&full_path, payload).expect("write regular file");
+        let mut index = Index::new();
+        let entry = IndexEntry::new_from_file(relative, oid, &snapshotter.scope.worktree_root)
+            .expect("index entry");
+        index.add(entry);
+
+        let meta = fs::symlink_metadata(&full_path).expect("lstat regular file");
+        let raw = crate::utils::beneath::RawLstat::from_metadata(&meta).expect("raw lstat");
+        let ctx = ShortCircuitCtx {
+            index: &index,
+            index_file_mtime: Some(SystemTime::now() + Duration::from_secs(60)),
+            autocrlf: false,
+            worktree_root: &snapshotter.scope.worktree_root,
+            storage: &storage,
+        };
+
+        // Control check: a clean regular file short-circuits to the stored OID.
+        let clean_stat = NofollowStat {
+            raw: raw.clone(),
+            is_reparse_point: false,
+        };
+        assert_eq!(
+            try_reuse_index_oid_with_stat(&ctx, "reparse.txt", relative, &clean_stat)
+                .expect("clean stat check must not error"),
+            Some(oid),
+            "control regular file should hit the stat short-circuit"
+        );
+
+        // Simulate a non-symlink Windows reparse point (`is_file = true, is_symlink = false`,
+        // `FILE_ATTRIBUTE_REPARSE_POINT` set): stat short-circuit must never reuse the index OID.
+        let reparse_stat = NofollowStat {
+            raw,
+            is_reparse_point: true,
+        };
+        let reused = try_reuse_index_oid_with_stat(&ctx, "reparse.txt", relative, &reparse_stat)
+            .expect("reparse stat guard must not error");
+        assert_eq!(
+            reused, None,
+            "Windows reparse points must never hit the stat short-circuit"
         );
     }
 }
