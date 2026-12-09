@@ -449,7 +449,7 @@ pub(crate) fn normalize_grep_argv(
                 }
 
                 if grep_shorts.get(&ch) == Some(&true) {
-                    if matches!(ch, 'A' | 'B' | 'C') {
+                    if matches!(ch, 'A'..='C') {
                         explicit_context = Some(idx);
                     }
                     // Other value-taking short option (e.g. `-A`, `-B`, `-C`, `-m`).

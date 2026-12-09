@@ -1,11 +1,11 @@
 # Remaining Open Issues & CI Closeout Remediation Plan（2026-12-09）
 
 > **计划日期**：2026-12-09；**基线**：`main@f74c8c8f`（基于 `6887ad8` + competitor audit `f74c8c8f`，`v0.30.806`，承接 `plan-20261205-open-issues-closeout.md` **203/203** 全清后的最后 4 个留置 Open Issues 深度核验结果）。
-> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`）。
+> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07` 与 `R261209-08`）。
 > **明确不支持政策（用户确认，2026-12-09）**：`fetch-pack` 与顶层 `prune` 保持“确定不支持”（维持 `docs/development/gap/grit-gap.md` 与 `issues/481.md` `DEFER-04` 决策，不纳入本计划实现范围）。
 > **执行与关单策略**：全部新任务卡持续在本地开发、双后端（SQLite + pure-Redb）验证、文档与网站同步、Codex `VERDICT: PASS` 审核；待全部任务卡完成（含 `6887ad8` 远端 CI 暴露问题的本地修复）后执行最终提交推送，待 GitHub Actions（`Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality`）100% 全绿并发布 Release（含 `PM-24` 全部 5 条字面声明）后，严格按“正文 + 全部评论均有已完成任务卡”标准调用 `gh issue close` 关闭已完结 Issue，未满足条件者保持开启。
 
-## 任务卡总表（7 张）
+## 任务卡总表（8 张）
 
 | 卡片 | 关联 Issue | 优先级 | 类型 | 依赖 | 状态 | 标题 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -15,7 +15,8 @@
 | `R261209-04` | `#1052` | `P1` | `implementation` | - | `done / locally-accepted` | 新增顶层命令 `libra mktag`（`TC-2931` + 评论 #1 `TC-3025`）与 `libra checkout-index`（`TC-2586`） |
 | `R261209-05` | `#1052` | `P2` | `implementation` | - | `done / locally-accepted` | 新增顶层命令 `libra merge-tree`（`DEFER-01`）、`libra range-diff` 与 `libra show-branch`，并登记 `fetch-pack`/`prune` 明确不支持政策 |
 | `R261209-06` | `#983` | `P1` | `benchmark_or_analysis` | - | `done / locally-accepted` | Memory 评测框架独立隔离 `uv`+`pytest`+`Harbor` 真实运行时 Milestone-1 验证与外部凭据/预算边界核验 |
-| `R261209-07` | CI (`6887ad8`) | `P0` | `ci_fix` | - | `done / locally-accepted` | 定位并本地修复 `6887ad8` GitHub Actions 与双后端全量暴露的全部失败项，等待单次最终推送验证全绿 |
+| `R261209-07` | CI (`6887ad8`) | `P0` | `ci_fix` | - | `done / locally-accepted` | 定位并本地修复 `6887ad8` GitHub Actions 与双后端全量暴露的全部失败项，随 R1–R11 审校通过推送至 `c14dd09b` |
+| `R261209-08` | CI (`c14dd09`) | `P0` | `ci_fix` | `R261209-07` | `done / locally-accepted` | 修复 GitHub Actions Rust 1.100/1.101 `compat-clippy` 阻塞（`snapshot.rs` `needless_bool` 与 `grep/argv.rs` 区间模式）并推送验证全绿 |
 
 ---
 
@@ -157,6 +158,23 @@
     6. **双后端 `storage::`（213/213）与守卫**：`crates/libra-core/src/internal/maintenance_lock.rs` + `crates/libra-core/src/utils/shared_perm.rs`（加锁后改权、`ManifestNotFinalized` 豁免、`sqlite_master` `config_kv` 表类型检查与 `shared_until` 截止时间传递）、`src/storage/migrate.rs`（Linux `/proc/self/smaps` 排除只读 `.text`/`.rodata` 可执行文件映射对齐 64 MiB 堆预算）、`crates/libra-core/src/storage/config_store.rs`（单调测试收据版本）及 `tests/SERIAL_REGISTRY.tsv`（补齐 8 条 `fetch_test` 串行用例）。
     7. **Codex R1–R8 修复与 Clippy**：`ConfigStore::apply_batch` CAS/`RestoreIfEq` 与回滚失败传播、`src/command/fetch.rs`（批量过滤器前置拒绝、`LazyObjectProbe` 存储检查错误传播、`unnecessary_unwrap`、`ensure_tag_plan_targets_commit` 剥离返回、与 pull 专属 `defer_checked_out_branch` 当前工作树分支安全延迟整合）、`src/command/pull.rs`（匿名路径/URL/本地 `.` 无目标上游保持 `FETCH_HEAD`-only、`pre-rebase` 传递 fetched OID、显式 `<src>:<dst>` 解析与解析后源标签展示、checked-out `<dst>` 安全整合）、`src/command/name_rev.rs`（`commit-graph` 上限与损坏对象错误传播）、`src/command/checkout_index.rs`（非空目录拒绝与 `-f` 符号链接替换）、`src/command/merge_tree.rs`（`-X [no-]renormalize`/`merge.renormalize`、`merge.directoryRenames`、`StorageRenameSource` 错误传播、`--stdin` 1,024 记录与 `--json` 按实际分配 `.capacity()` 计入的 32 MiB 批处理堆留存上限与非 JSON 流式输出）、`src/command/range_diff.rs`（8 MiB/64 MiB 补丁、32 MiB 变更 blob、64 父提交与 16 MiB/32 MiB 父提交有界元数据读取、纯内存虚拟 `--remerge-diff` 零写盘）、`src/command/submodule.rs`（`needless_borrow`）。
     8. **匿名/显式 `pull` 回归与文档全量同步**：`tests/command/pull_test.rs`（恢复 `test_pull_repository_path_merges`，更新 `pl01_anonymous_rebase_hook_arg` 为 fetched commit OID + 空 `refs/remotes/*` 断言，并新增 `pull_explicit_branch_src_dst_refspec_{merges,rebases}`、`pull_explicit_checked_out_branch_dst_*` 与 `pull_explicit_full_tag_refspec_*`）、`docs/commands/{,zh-CN/}pull.md`/`docs/development/commands/pull.md`/`COMPATIBILITY.md` 及 `libra-backend` `pull.en.md` 同步（含移除过时的 `remote=.` 拒绝声明与补充 checked-out `<src>:<dst>` 说明），并清理根目录遗留零字节文件 `GitIndexLockGuard`。
-  - [ ] AC2: 全部 7 张卡合入最终推送后，远端 `Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality` 100% 全绿。
+  - [x] AC2: 全部 7 张卡经 R6–R11 终审通过（`VERDICT: PASS`, `P0: 0, P1: 0, P2: 0`）后已签名推送至 `main@c14dd09b`（`libra-backend@24f83f8b`），远端 `CodeQL - Code Quality`（`48239611313`）、`compat-rustfmt`、`compat-redundancy` 与 `security-codeql-actions` 通过；`compat-clippy` 于 CI Rust 1.100 暴露 `snapshot.rs:1306`，转入 `R261209-08` 收口。
 - **验证回执**：
-  - 已完成 Codex R7 全部 4 项发现（2 P1 + 2 P2）的本地修复与文档同步；待 Step 2 全量回归/Clippy/Rustdoc/`libra-backend` 同步与 Codex R8 终审通过后执行单次最终推送。
+  - `main@c14dd09b` 推送后 `48239612099` 中 `compat-rustfmt`/`compat-redundancy` 与 `48239611313`（`CodeQL - Code Quality`）通过，仅 `compat-clippy` 因 CI Runner Rust 1.100 新增 lint 失败；余下远端全绿验证移交 `R261209-08`。
+
+---
+
+### [R261209-08] CI (`c14dd09`): Rust 1.100/1.101 `compat-clippy` lint 修复与远端全绿收口
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P0` | **Kind**: `ci_fix` | **Depends on**: `R261209-07`
+- **触发问题**：
+  - `main@c14dd09b` 触发 `Check, Build and Test`（`48239612099`）中 `compat-clippy` 在 Runner Rust 1.100 上报 `crates/libra-core/src/internal/operation/snapshot.rs:1306:5` `clippy::needless_bool`。
+  - 本地以 `cargo +nightly clippy --all-targets --all-features`（Clippy 0.1.101）全量扫描另检出 `src/command/grep/argv.rs:452`（`matches!(ch, 'A' | 'B' | 'C')` 可写为 `'A'..='C'`）。
+- **修复内容**：
+  - `crates/libra-core/src/internal/operation/snapshot.rs`：重整 `is_symlink_or_reparse_metadata` 的 `#[cfg(windows)]` / `#[cfg(not(windows))]` 布尔表达式，消除早退 `if ... { return true; } ... false` 引发的 `clippy::needless_bool`。
+  - `src/command/grep/argv.rs`：将 `matches!(ch, 'A' | 'B' | 'C')` 改为 `'A'..='C'`。
+- **验收标准**：
+  - [x] AC1: 本地同时通过 `cargo +nightly fmt --all -- --check`、`cargo +nightly clippy --all-targets --all-features -- -D warnings`（Clippy 0.1.101）、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`libra-core` `snapshot::tests::defer_in03_` 与 `grep::argv::` 单测，并重编 SQLite `libra`。
+  - [ ] AC2: 推送后远端 `Check, Build and Test`（全部 9 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806` 且 `Build and Release to R2` 全绿，并按策略关闭已完全解决的 Issue（保持 `#983` OPEN）。
+- **验证回执**：
+  - 本地双版本 Clippy（stable 1.99.1 与 nightly 1.102/Clippy 0.1.101）均零错误零告警通过，待推送验证远端全绿与 Release 发布。
