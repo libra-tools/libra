@@ -1,11 +1,11 @@
 # Remaining Open Issues & CI Closeout Remediation Plan（2026-12-09）
 
 > **计划日期**：2026-12-09；**基线**：`main@f74c8c8f`（基于 `6887ad8` + competitor audit `f74c8c8f`，`v0.30.806`，承接 `plan-20261205-open-issues-closeout.md` **203/203** 全清后的最后 4 个留置 Open Issues 深度核验结果）。
-> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`、`R261209-08`、`R261209-09`、`R261209-10` 与 `R261209-11`）。
+> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`、`R261209-08`、`R261209-09`、`R261209-10`、`R261209-11` 与 `R261209-12`）。
 > **明确不支持政策（用户确认，2026-12-09）**：`fetch-pack` 与顶层 `prune` 保持“确定不支持”（维持 `docs/development/gap/grit-gap.md` 与 `issues/481.md` `DEFER-04` 决策，不纳入本计划实现范围）。
 > **执行与关单策略**：全部新任务卡持续在本地开发、双后端（SQLite + pure-Redb）验证、文档与网站同步、Codex `VERDICT: PASS` 审核；待全部任务卡完成（含远端 CI 暴露问题的本地修复）后执行最终提交推送，待 GitHub Actions（`Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality`）100% 全绿并发布 Release（含 `PM-24` 全部 5 条字面声明）后，严格按“正文 + 全部评论均有已完成任务卡”标准调用 `gh issue close` 关闭已完结 Issue，未满足条件者保持开启。
 
-## 任务卡总表（11 张）
+## 任务卡总表（12 张）
 
 | 卡片 | 关联 Issue | 优先级 | 类型 | 依赖 | 状态 | 标题 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -19,7 +19,8 @@
 | `R261209-08` | CI (`c14dd09`) | `P0` | `ci_fix` | `R261209-07` | `done / locally-accepted` | 修复 GitHub Actions Rust 1.100/1.101 `compat-clippy` 阻塞（`snapshot.rs` `needless_bool` 与 `grep/argv.rs` 区间模式）并推送至 `52cdf202` |
 | `R261209-09` | CI (`52cdf202`) | `P0` | `ci_fix` | `R261209-08` | `done / locally-accepted` | 修复 `compat-offline-core-1/3` 仅剩 2 项并发负载超时（`doctor` replay `2s` 预算与 `managed_cloud_restore` `3s`/`2s` 轮询）并推动 `6e2f26ba` 回归验证通过 |
 | `R261209-10` | CI (`6e2f26ba`) | `P0` | `ci_fix` | `R261209-09` | `done / locally-accepted` | 修复 `RetryBudgetHandle` 累计休眠预算、只读 `lfs`/前置 `push` 校验与失败路径 stderr 污染、测试环境变量隔离，并升级 CI 为 6 分片推动 `2149b8da` 首片通过 3789/3791 |
-| `R261209-11` | CI (`2149b8da`) | `P0` | `ci_fix` | `R261209-10` | `done / locally-accepted` | 放宽 `ls_remote::pkt_line_boundary_tests` 并发磁盘初始化超时预算并补齐直连测试 seeded repair marker 同步对账，收口远端 15-Job 全绿与发布关单 |
+| `R261209-11` | CI (`2149b8da`) | `P0` | `ci_fix` | `R261209-10` | `done / locally-accepted` | 放宽 `ls_remote::pkt_line_boundary_tests` 并发磁盘初始化超时预算并补齐直连测试 seeded repair marker 同步对账，推动 `37599334` 首片通过 3790/3791 |
+| `R261209-12` | CI (`37599334`) | `P0` | `ci_fix` | `R261209-11` | `done / locally-accepted` | 补齐 `agent_push_test::seed_checkpoint_commit` 及全部直连测试夹具 repair marker 同步对账并加固高负载抖动上限，收口远端 15-Job 全绿与发布关单 |
 
 ---
 
@@ -239,6 +240,24 @@
   - `tests/command/agent_clean_test.rs`（`seed_checkpoint_commit`）：将 `10s` `read_dir` 盲等改为先 `spawn_blocking(ClientStorage::wait_for_background_tasks)`、再有界调用 `ClientStorage::repair_pending_object_index_updates(&db_path)` 排空残留标记并断言 `object-index-repair` 目录清零。
 - **验收标准**：
   - [x] AC1: 本地通过 `cargo +nightly fmt --all -- --check`、stable + nightly 双版本 Clippy（`-D warnings`）、SQLite + pure-Redb 双后端 `ls_remote::pkt_line_boundary_tests` / `agent_clean_span_test` / `agent_clean_test`、重编 `libra`，以及 Codex 只读终审 `VERDICT: PASS`。
+  - [x] AC2: 签名提交推送 `main@37599334` 后，`CodeQL Advanced`（`48449482113`）、`CodeQL - Code Quality`（`48449481389`）、`compat-rustfmt`、`compat-clippy` 与 `compat-redundancy` 全部全绿；`compat-offline-core-1/6`（`48449482150` / Job `148826418888`）验证原两项 `R261209-11` 修复均已通过（`3,790/3,791 passed`），仅余 `agent_push_test::seed_checkpoint_commit` 未做同步对账的单一失败转 `R261209-12` 收口。
+- **验证回执**：
+  - `cargo +nightly fmt --all -- --check`、stable/nightly `clippy -D warnings` 与 `cargo build --bin libra` 均退出 0；SQLite（`pkt_line_boundary_tests` `28/28`、`agent_clean_span_test` `1/1`、`command::agent_clean_test::` `16/16`）与 pure-Redb+queue（`pkt_line_boundary_tests` `28/28`、`agent_clean_span_test` `1/1`）全绿；Codex R19 只读终审 `P0: 0 · P1: 0 · P2: 0`（`VERDICT: PASS`）；远端 `main@37599334` 验证 `R261209-11` 两项目标均通过（`3,790/3,791 passed`），余下直连测试对账遗漏与高负载抖动移交 `R261209-12` 闭环。
+
+---
+
+### [R261209-12] CI (`37599334`): 补齐 `agent_push_test` 与全部直连夹具同步对账并加固高负载测试上限收口全绿关单
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P0` | **Kind**: `ci_fix` | **Depends on**: `R261209-11`
+- **触发问题（`48449482150` / Job `148826418888`，`/tmp/ci_48449482150_148826418888.log`，`3,790 passed / 1 failed`）**：
+  - 唯一硬失败（3/3 次）：`libra::command_test command::agent_push_test::agent_push_after_prune_requires_force_rewrite_and_lease_protects`（`tests/command/agent_push_test.rs:274`）：`seed_checkpoint_commit` 经 `HistoryManager` 直连库路径入队后台 `object-index` 写操作后，高并发 SQLite 锁竞争下 `2s` 重试预算耗尽合法保留持久化 repair marker，而 `wait_for_seeded_object_index` 保持只读就绪校验且 `seed_checkpoint_commit` 未像 CLI 前置边界与 `R261209-11`（`agent_clean_test.rs`）那样先调用 `ClientStorage::repair_pending_object_index_updates` 有界回放排空；同理排查出 6 处同类直连夹具（`tests/helpers/reasoning_artifact.rs`、`tests/cloud_storage_backup_test.rs`、`tests/command/agent_checkpoint_export_test.rs`、`tests/command/mega2_traces_live_test.rs`、`tests/agent_review_workflow_test.rs`、`tests/agent_investigate_workflow_test.rs`）在分区 `2/6..6/6` 亦存在相同隐患。
+  - 2 项高负载测试级 `FLAKY 2/3` 抖动：`tests/agent_doctor_repair_test.rs:5454`（`opencode_config_path_type_is_visible`，13 组夹具共 13 次 `init` + 26 次 `doctor` 连续子进程在 CI 高负载下总耗时达 `264.41s`，单次调用偶发超过 `15s` 硬阈值）与 `tests/command/config_test/types.rs:254`（`test_type_expiry_date_matrix`，循环外单一 `now` 跨越 6 次子进程产生 4s 时钟偏移）。
+- **修复内容（纯测试夹具加固，零生产代码改动）**：
+  - `tests/command/agent_push_test.rs`：在 `seed_checkpoint_commit` 调用 `wait_for_seeded_object_index` 前先有界调用 `ClientStorage::wait_for_background_tasks_until(... + 60s)`，再有界（`0..100`）调用 `ClientStorage::repair_pending_object_index_updates(&db_path)` 排空残留 marker；保持 `wait_for_seeded_object_index` 只读不变（维护 `agent_push_seed_readiness_rejects_terminal_marker` 等单测契约）并将等待上限与 `agent_push_seed_drains_object_index_queue` 统一拓宽至 `60s`。
+  - 同类直连夹具统一加固：`tests/helpers/reasoning_artifact.rs`、`tests/cloud_storage_backup_test.rs`、`tests/command/agent_checkpoint_export_test.rs`（新增 `drain_and_reconcile_seeded_object_index` 接入 `seed_checkpoint_with_secret`/`seed_og13_legacy_checkpoint`/`seed_temporary_gc_checkpoint`）、`tests/command/mega2_traces_live_test.rs`、`tests/agent_review_workflow_test.rs`（`findings_retention_manifest` 改用 `wait_for_background_tasks_until(60s)` + 有界对账，及 `fix_rg_scoped_03_infrastructure_error_clean` 有界对账；显式保留 `L1642` 已删库路径不动）与 `tests/agent_investigate_workflow_test.rs`（`findings_retention_manifest` 改用 `wait_for_background_tasks_until(60s)` + 有界对账）。
+  - 测试稳定性阈值修复：`tests/agent_doctor_repair_test.rs` 将 `opencode_config_path_type_is_visible` 单次子进程超时由 `15s` 拓宽至 `90s`；`tests/command/config_test/types.rs` 将 `test_type_expiry_date_matrix` 改为每次 CLI 调用前后即时采样 `[before - delta - 2, after - delta + 2]`。
+- **验收标准**：
+  - [x] AC1: 本地通过 `cargo +nightly fmt --all -- --check`、stable + nightly 双版本 Clippy（`-D warnings`）、SQLite + pure-Redb+queue 双后端受影响测试（及 `--no-run` 全量特性编译）、重编 `libra`，以及 Codex 只读终审 `VERDICT: PASS`。
   - [ ] AC2: 签名提交推送后，远端 `Check, Build and Test`（全部 15 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 项字面量）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
 - **验证回执**：
-  - `cargo +nightly fmt --all -- --check`、stable/nightly `clippy -D warnings` 与 `cargo build --bin libra` 均退出 0；SQLite（`pkt_line_boundary_tests` `28/28`、`agent_clean_span_test` `1/1`、`command::agent_clean_test::` `16/16`）与 pure-Redb+queue（`pkt_line_boundary_tests` `28/28`、`agent_clean_span_test` `1/1`）全绿；Codex R19 只读终审 `P0: 0 · P1: 0 · P2: 0`（`VERDICT: PASS`）。待签名推送与远端 CI/发布/关单完成后勾选 `AC2`。
+  - `cargo +nightly fmt --all -- --check`、stable/nightly `clippy -D warnings` 与 `cargo build --bin libra` 均退出 0；SQLite（`command::agent_push_test::` `8/8`、`command::agent_checkpoint_export_test::` `15/15`、`test_type_expiry_date_matrix` `1/1`、`opencode_config_path_type_is_visible` `1/1`、`agent_review_workflow_test` `findings_retention_manifest` `1/1` + `fix_rg_scoped_03_infrastructure_error_clean` `1/1`、`agent_investigate_workflow_test` `findings_retention_manifest` `1/1`、`cloud_storage_backup_test --all-features --no-run`）与 pure-Redb+queue（`command::agent_push_test::` `6/6`、`test_type_expiry_date_matrix` `1/1`、`opencode_config_path_type_is_visible` `1/1`、`agent_review_workflow_test` `findings_retention_manifest` `1/1`、`agent_investigate_workflow_test` `findings_retention_manifest` `1/1`）全绿；Codex R23 只读终审 `P0: 0 · P1: 0 · P2: 0`（`VERDICT: PASS`）。待签名推送与远端 CI/发布/关单完成后勾选 `AC2`。

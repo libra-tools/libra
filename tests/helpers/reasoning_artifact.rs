@@ -415,13 +415,30 @@ async fn seed_checkpoint(repo: &Path) -> String {
     .await
     .expect("retire seeded checkpoint writer marker");
     // The writer marker is gone. Drain the object-index queue before erase
-    // so a leftover repair marker cannot outlive the checkpoint.
+    // so a leftover repair marker cannot outlive the checkpoint. Under heavy
+    // contention the queue may exhaust its 2s retry budget and leave durable
+    // markers; replay them synchronously before verifying zero markers remain.
     assert!(
         ClientStorage::wait_for_background_tasks_until(
-            std::time::Instant::now() + Duration::from_secs(10),
+            std::time::Instant::now() + Duration::from_secs(60),
         )
         .await,
-        "seeded checkpoint object indexing did not finish within 10 seconds"
+        "seeded checkpoint object indexing did not finish within 60 seconds"
+    );
+    let db_path = repo.join(".libra").join(libra::utils::util::DATABASE);
+    let mut reconciled = false;
+    for _ in 0..100 {
+        let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+            .await
+            .expect("reconcile seeded checkpoint object-index repair markers");
+        if !outcome.remaining {
+            reconciled = true;
+            break;
+        }
+    }
+    assert!(
+        reconciled,
+        "seeded checkpoint object-index repair markers did not reconcile within 100 replay pages"
     );
     let marker_dir = repo.join(".libra").join("object-index-repair");
     let marker_names = match std::fs::read_dir(&marker_dir) {
