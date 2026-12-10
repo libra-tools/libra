@@ -367,3 +367,73 @@ fn test_read_tree_without_merge_clears_flags() {
         "read-tree without -m must clear the extended flags"
     );
 }
+
+#[test]
+fn test_non_sparse_fast_forward_merge_preserves_skip_worktree_and_extended_flag() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("unchanged_s"), "u1\n").expect("write unchanged_s");
+    fs::write(root.join("updated_s"), "v1\n").expect("write updated_s");
+    fs::write(root.join("other"), "o1\n").expect("write other");
+    assert_cli_success(
+        &run_libra_command(&["add", "unchanged_s", "updated_s", "other"], root),
+        "stage initial files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], root),
+        "commit init",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], root),
+        "create side",
+    );
+    fs::write(root.join("updated_s"), "v2\n").expect("update updated_s");
+    fs::write(root.join("side_only.txt"), "side\n").expect("write side_only");
+    assert_cli_success(
+        &run_libra_command(&["add", "updated_s", "side_only.txt"], root),
+        "stage side",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], root),
+        "commit side",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    mark_skip_worktree(root, "unchanged_s");
+    mark_skip_worktree(root, "updated_s");
+
+    let pre = Index::load_with_hash_kind(HashKind::Sha1, index_path(root)).expect("load pre index");
+    for flagged in ["unchanged_s", "updated_s"] {
+        let entry = pre.get(flagged, 0).expect("pre entry");
+        assert!(
+            entry.flags.skip_worktree && entry.flags.extended,
+            "precondition: {flagged} must have skip_worktree and extended"
+        );
+    }
+
+    assert_cli_success(
+        &run_libra_command(&["merge", "side"], root),
+        "non-sparse fast-forward merge",
+    );
+
+    let post =
+        Index::load_with_hash_kind(HashKind::Sha1, index_path(root)).expect("load post index");
+    for flagged in ["unchanged_s", "updated_s"] {
+        let entry = post.get(flagged, 0).expect("post flagged entry");
+        assert!(
+            entry.flags.skip_worktree && entry.flags.extended,
+            "{flagged} must retain both skip_worktree and extended after fast-forward merge"
+        );
+    }
+    for plain in ["other", "side_only.txt"] {
+        let entry = post.get(plain, 0).expect("post plain entry");
+        assert!(
+            !entry.flags.skip_worktree && !entry.flags.extended,
+            "{plain} must not acquire skip_worktree or extended"
+        );
+    }
+}

@@ -239,6 +239,7 @@ pub fn preserve_skip_worktree_from(previous: &Index, rebuilt: &mut Index) {
         let mut entry = IndexEntry::new_from_blob(name, hash, size);
         entry.mode = mode;
         entry.flags.skip_worktree = true;
+        entry.flags.extended = entry.flags.extended_word().is_some();
         rebuilt.update(entry);
     }
 }
@@ -439,5 +440,46 @@ mod tests {
         assert!(index.get("u.txt", 1).is_none());
         assert!(index.get("u.txt", 2).is_none());
         assert!(index.get("u.txt", 3).is_none());
+    }
+
+    #[test]
+    fn preserve_skip_worktree_from_sets_extended_and_roundtrips_through_disk() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut previous = Index::new();
+        let mut prev_s = entry("s.txt", 0x11);
+        prev_s.flags.skip_worktree = true;
+        prev_s.flags.intent_to_add = true;
+        prev_s.flags.extended = true;
+        previous.add(prev_s);
+        previous.add(entry("plain.txt", 0x12));
+
+        let mut rebuilt = Index::new();
+        rebuilt.add(entry("s.txt", 0x22));
+        rebuilt.add(entry("plain.txt", 0x12));
+
+        preserve_skip_worktree_from(&previous, &mut rebuilt);
+
+        let preserved = rebuilt.get("s.txt", 0).expect("s.txt in memory");
+        assert!(preserved.flags.skip_worktree);
+        assert!(preserved.flags.extended);
+        assert!(!preserved.flags.intent_to_add);
+        assert_eq!(preserved.hash, entry("s.txt", 0x22).hash);
+        let plain = rebuilt.get("plain.txt", 0).expect("plain.txt in memory");
+        assert!(!plain.flags.skip_worktree && !plain.flags.extended);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index_path = dir.path().join("index");
+        rebuilt
+            .save_with_hash_kind(HashKind::Sha1, &index_path)
+            .expect("save rebuilt index");
+        let reloaded =
+            Index::load_with_hash_kind(HashKind::Sha1, &index_path).expect("reload index");
+
+        let reloaded_s = reloaded.get("s.txt", 0).expect("s.txt reloaded");
+        assert!(reloaded_s.flags.skip_worktree);
+        assert!(reloaded_s.flags.extended);
+        assert!(!reloaded_s.flags.intent_to_add);
+        let reloaded_plain = reloaded.get("plain.txt", 0).expect("plain.txt reloaded");
+        assert!(!reloaded_plain.flags.skip_worktree && !reloaded_plain.flags.extended);
     }
 }

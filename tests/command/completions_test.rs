@@ -6,6 +6,15 @@ use tempfile::tempdir;
 
 use super::{parse_json_stdout, run_libra_command};
 
+/// True only when `pwsh` both executes and exits cleanly (skipping unconfigured
+/// version-manager shims such as `mise` under an isolated CI `HOME`).
+fn pwsh_available() -> bool {
+    std::process::Command::new("pwsh")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 /// Every supported shell should produce a non-empty completion script and
 /// succeed even outside a repository.
 #[test]
@@ -399,7 +408,7 @@ printf 'WORKTREE:%s\n' "${{COMPREPLY[*]}}"
     }
 
     // PowerShell behavioral fixture (isolated -NoProfile -NonInteractive).
-    if Command::new("pwsh").arg("--version").output().is_ok() {
+    if pwsh_available() {
         let ps_script_out = run_libra_command(&["completions", "powershell"], dir.path());
         assert_eq!(ps_script_out.status.code(), Some(0));
         let script_path = dir.path().join("libra.ps1");
@@ -765,7 +774,7 @@ printf 'CLOUDPROF:%s\n' "${{COMPREPLY[*]}}"
     // Note: clap_complete 4.6's PowerShell AOT backend emits subcommand and
     // parameter-name completions rather than per-option value lists; verify
     // the script loads cleanly and completes the fixed-value option flags.
-    if Command::new("pwsh").arg("--version").output().is_ok() {
+    if pwsh_available() {
         let ps_script_out = run_libra_command(&["completions", "powershell"], dir.path());
         assert_eq!(ps_script_out.status.code(), Some(0));
         let script_path = dir.path().join("libra-values.ps1");
@@ -1116,7 +1125,7 @@ printf 'COMPOPT:%s\n' "$COMPOPT_LOG"
     }
 
     // PowerShell behavioral fixture (isolated -NoProfile -NonInteractive).
-    if Command::new("pwsh").arg("--version").output().is_ok() {
+    if pwsh_available() {
         let ps_script_out = run_libra_command(&["completions", "powershell"], dir.path());
         assert_eq!(ps_script_out.status.code(), Some(0));
         let script_path = dir.path().join("libra-paths.ps1");
@@ -1503,7 +1512,7 @@ printf 'BINFLAG:%s\n' "${COMPREPLY[*]}"
     }
 
     // PowerShell runtime fixture (isolated -NoProfile -NonInteractive): invoke actual `lba`.
-    if Command::new("pwsh").arg("--version").output().is_ok() {
+    if pwsh_available() {
         let probe = r#"
 $ErrorActionPreference = 'Stop'
 $script = (& lba completions powershell --bin-name lba) -join "`n"
@@ -1788,7 +1797,7 @@ fn completions_install_guidance_windows_installer_prints_powershell_syntax_and_n
 
     // If PowerShell (`pwsh`) is installed on this host, validate `install.ps1` parses cleanly
     // AND execute `Write-CompletionGuidance` in an isolated temp HOME to verify zero writes.
-    if Command::new("pwsh").arg("--version").output().is_ok() {
+    if pwsh_available() {
         let dir = tempdir().expect("tempdir pwsh");
         let ps_probe = format!(
             r#"

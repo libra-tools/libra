@@ -1101,21 +1101,19 @@ fn load_archive_attribute_matcher(
         .as_deref()
         .and_then(read_optional_regular_attributes_file);
 
-    // Collect `<git-dir>/info/attributes` (checking both common storage and
-    // current storage for bare repos & linked worktrees, deduplicated, using
-    // pinned no-follow bounded reads).
-    let mut storage_candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(common) = crate::utils::worktree_layout::current_common_storage() {
-        storage_candidates.push(common);
-    }
-    if let Ok(storage) = util::try_get_storage_path(None)
-        && !storage_candidates.contains(&storage)
-    {
-        storage_candidates.push(storage);
-    }
+    // Collect local `<git-dir>/info/attributes` sources via the shared worktree
+    // resolver (covering dual-layout `.libra` + `.git`, linked worktree isolation,
+    // `--git-dir`/`GIT_DIR` overrides, and bare repositories) using pinned
+    // no-follow bounded reads.
+    let active_workdir = crate::utils::attributes::active_attribute_workdir();
+    let info_paths =
+        crate::utils::attributes::repo_info_attributes_paths(active_workdir.as_deref());
     let mut info_buf = Vec::new();
-    for storage_dir in storage_candidates {
-        if let Some(bytes) = read_optional_info_attributes_file(&storage_dir) {
+    for info_path in info_paths {
+        let Some(storage_dir) = info_path.parent().and_then(Path::parent) else {
+            continue;
+        };
+        if let Some(bytes) = read_optional_info_attributes_file(storage_dir) {
             if !info_buf.is_empty() && !info_buf.ends_with(b"\n") {
                 info_buf.push(b'\n');
             }
@@ -1615,23 +1613,9 @@ fn archive_pathspec_set(raw: &[String]) -> Result<PathspecSet, CliError> {
         CliError::fatal(format!("failed to resolve current directory: {error}"))
             .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
-    let has_active_worktree = !util::global_bare_context_active()
-        && util::try_get_storage_path(None)
-            .ok()
-            .is_some_and(|storage| {
-                util::try_working_dir().ok().is_some_and(|dir| {
-                    let explicit_wt = std::env::var_os("GIT_WORK_TREE").is_some()
-                        || std::env::var_os("LIBRA_WORK_TREE").is_some();
-                    (explicit_wt || dir.join(".libra").exists() || dir.join(".git").exists())
-                        && dir != storage
-                        && util::is_sub_path(&current_dir, &dir)
-                })
-            });
-    let workdir = if has_active_worktree {
-        util::try_working_dir().unwrap_or_else(|_| current_dir.clone())
-    } else {
-        current_dir.clone()
-    };
+    let workdir = crate::utils::attributes::active_attribute_workdir()
+        .filter(|dir| util::is_sub_path(&current_dir, dir))
+        .unwrap_or_else(|| current_dir.clone());
     PathspecSet::from_workdir(raw, &current_dir, &workdir)
         .map_err(|error| CliError::command_usage(format!("invalid archive pathspec: {error}")))
 }

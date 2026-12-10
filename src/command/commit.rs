@@ -4110,14 +4110,17 @@ async fn resolve_final_message(
             }
         }
         // Git's `default` cleanup degrades to `whitespace` when no editor
-        // opens. Explicit CLI `--cleanup=scissors` always applies `scissors`
-        // (truncating at the column-0 cut line even on `-F` without `-e`,
-        // CSN-13 / #982), whereas config-only `commit.cleanup=scissors` with
-        // no editor degrades to `whitespace` so `commit --no-edit` preserves
-        // prepared `MERGE_MSG`/`SQUASH_MSG` cut-line blocks (`t7600#17`).
+        // opens. Non-editor `-m` with `--cleanup=scissors` and config-only
+        // `commit.cleanup=scissors` likewise degrade to `whitespace` (so
+        // `commit --no-edit` preserves prepared `MERGE_MSG`/`SQUASH_MSG`
+        // cut-line blocks for `t7600#17`), whereas explicit CLI
+        // `--cleanup=scissors` paired with `-F <file>` applies `scissors`
+        // directly (`CSN-13` / `#982`).
         let effective_mode = match mode {
             CleanupMode::Default => CleanupMode::Whitespace,
-            CleanupMode::Scissors if !cleanup_is_explicit => CleanupMode::Whitespace,
+            CleanupMode::Scissors if !(cleanup_is_explicit && args.file.is_some()) => {
+                CleanupMode::Whitespace
+            }
             other => other,
         };
         cleanup_commit_message_with_comment_char(&prepared_buffer, effective_mode, comment_char)
@@ -4161,7 +4164,9 @@ async fn resolve_final_message(
         } else if needs_editor {
             let effective_mode = match mode {
                 CleanupMode::Default => CleanupMode::Whitespace,
-                CleanupMode::Scissors if !cleanup_is_explicit => CleanupMode::Whitespace,
+                CleanupMode::Scissors if !(cleanup_is_explicit && args.file.is_some()) => {
+                    CleanupMode::Whitespace
+                }
                 other => other,
             };
             let cleaned_template =

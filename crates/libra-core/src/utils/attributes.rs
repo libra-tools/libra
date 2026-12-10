@@ -621,26 +621,30 @@ pub enum AttributeSourceKind<'a> {
     Tree(&'a git_internal::hash::ObjectHash),
 }
 
-/// Collect repository `<git-dir>/info/attributes` paths covering normal
-/// worktrees, linked worktrees, `--git-dir`/`GIT_DIR` overrides, and bare
-/// repositories (deduplicated).
-fn repo_info_attributes_paths(workdir: Option<&Path>) -> Vec<PathBuf> {
-    let mut paths = workdir
-        .map(|dir| util::worktree_info_file_paths(dir, "attributes"))
-        .unwrap_or_default();
-    if let Ok(common) = crate::utils::worktree_layout::current_common_storage() {
-        let candidate = common.join("info").join("attributes");
-        if !paths.contains(&candidate) {
-            paths.push(candidate);
-        }
+/// Collect repository `<local-git-dir>/info/attributes` paths covering normal
+/// worktrees, linked worktrees (W0 §C.4.1.1: strictly worktree-local, never
+/// inheriting main's common storage), dual-layout trees, `--git-dir`/`GIT_DIR`
+/// overrides, and bare repositories (deduplicated).
+pub fn repo_info_attributes_paths(workdir: Option<&Path>) -> Vec<PathBuf> {
+    if let Some(git_dir) = util::global_git_dir_override() {
+        return vec![git_dir.join("info").join("attributes")];
     }
-    if let Ok(storage) = util::try_get_storage_path(None) {
-        let candidate = storage.join("info").join("attributes");
-        if !paths.contains(&candidate) {
-            paths.push(candidate);
+    if let Some(dir) = workdir {
+        let mut paths = util::worktree_info_file_paths(dir, "attributes");
+        if paths.is_empty()
+            && let Ok(gitdir) = util::try_get_worktree_gitdir(Some(dir.to_path_buf()))
+        {
+            let candidate = gitdir.join("info").join("attributes");
+            if !paths.contains(&candidate) {
+                paths.push(candidate);
+            }
         }
+        return paths;
     }
-    paths
+    if let Ok(gitdir) = util::request_worktree_gitdir() {
+        return vec![gitdir.join("info").join("attributes")];
+    }
+    Vec::new()
 }
 
 /// Read an `info/attributes` file safely with pinned-parent no-follow I/O and
@@ -660,27 +664,39 @@ fn parse_info_attributes_no_follow(path: &Path, base: &Path) -> Option<Arc<Vec<A
     Some(Arc::new(parse_attribute_contents(&contents, base)))
 }
 
+fn active_attribute_workdir_and_storage() -> (Option<PathBuf>, Option<PathBuf>) {
+    let workdir_opt = util::try_working_dir().ok();
+    let storage_opt = util::try_get_worktree_gitdir(None)
+        .or_else(|_| util::try_get_storage_path(None))
+        .ok();
+    let active_workdir = match (&workdir_opt, &storage_opt) {
+        (Some(workdir), Some(storage)) => (!util::global_bare_context_active()
+            && workdir != storage
+            && (util::has_explicit_work_tree_override()
+                || std::env::var_os("GIT_WORK_TREE").is_some()
+                || std::env::var_os("LIBRA_WORK_TREE").is_some()
+                || workdir.join(util::ROOT_DIR).exists()
+                || workdir.join(util::GIT_DIR).exists()))
+        .then(|| workdir.clone()),
+        (Some(workdir), None) => (!util::global_bare_context_active()).then(|| workdir.clone()),
+        (None, _) => None,
+    };
+    (active_workdir, storage_opt)
+}
+
+/// Resolve the active working tree root when attributes or archive pathspecs
+/// should anchor against an attached working tree instead of a bare gitdir.
+pub fn active_attribute_workdir() -> Option<PathBuf> {
+    active_attribute_workdir_and_storage().0
+}
+
 /// Resolve the lexical base root and normalized path for attribute matching,
 /// supporting both normal working trees and bare repositories (`--git-dir`).
 fn resolve_attribute_root_and_target(
     path: &Path,
 ) -> Option<(Option<PathBuf>, PathBuf, PathBuf, PathBuf)> {
-    let workdir_opt = util::try_working_dir().ok();
-    let storage_opt = util::try_get_storage_path(None).ok();
-    let is_real_worktree = match (&workdir_opt, &storage_opt) {
-        (Some(workdir), Some(storage)) => {
-            !util::global_bare_context_active()
-                && workdir != storage
-                && (std::env::var_os("GIT_WORK_TREE").is_some()
-                    || std::env::var_os("LIBRA_WORK_TREE").is_some()
-                    || workdir.join(util::ROOT_DIR).exists()
-                    || workdir.join(util::GIT_DIR).exists())
-        }
-        (Some(_), None) => !util::global_bare_context_active(),
-        (None, _) => false,
-    };
-
-    if is_real_worktree && let Some(workdir) = workdir_opt {
+    let (active_workdir, storage_opt) = active_attribute_workdir_and_storage();
+    if let Some(workdir) = active_workdir {
         let absolute = absolute_in_workdir(path, &workdir)?;
         let config_base = workdir.clone();
         return Some((Some(workdir.clone()), workdir, config_base, absolute));
@@ -688,7 +704,7 @@ fn resolve_attribute_root_and_target(
 
     // Bare repository (or explicit `--bare` / `--git-dir` without a worktree):
     // anchor lexical pattern matching against the storage directory root.
-    let base_root = storage_opt.or(workdir_opt)?;
+    let base_root = storage_opt.or_else(|| util::try_working_dir().ok())?;
     let mut normalized_rel = PathBuf::new();
     for component in path.components() {
         match component {

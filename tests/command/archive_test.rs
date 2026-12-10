@@ -5680,3 +5680,119 @@ fn gic09_tc0146_bare_repo_info_attributes_and_attr_source_guard() {
         );
     }
 }
+
+#[test]
+fn archive_dual_layout_reads_local_git_info_attributes_and_isolates_linked_worktree() {
+    let root = tempdir().expect("tempdir");
+    let main_repo = root.path().join("main");
+    fs::create_dir_all(&main_repo).expect("mkdir main");
+    init_repo_via_cli(&main_repo);
+    configure_identity_via_cli(&main_repo);
+
+    fs::write(main_repo.join("a.txt"), "a\n").expect("write a");
+    fs::write(main_repo.join("b.txt"), "b\n").expect("write b");
+    fs::write(main_repo.join("c.txt"), "c\n").expect("write c");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "b.txt", "c.txt"], &main_repo),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &main_repo),
+        "commit",
+    );
+
+    fs::create_dir_all(main_repo.join(".libra/info")).expect("mkdir .libra/info");
+    fs::write(
+        main_repo.join(".libra/info/attributes"),
+        "c.txt export-ignore\n",
+    )
+    .expect("write .libra/info/attributes");
+    fs::create_dir_all(main_repo.join(".git/info")).expect("mkdir .git/info");
+    fs::write(
+        main_repo.join(".git/info/attributes"),
+        "b.txt export-ignore\n",
+    )
+    .expect("write .git/info/attributes");
+
+    let wt = root.path().join("wt");
+    assert_cli_success(
+        &run_libra_command(
+            &["worktree", "add", "wt", "--path", wt.to_str().unwrap()],
+            &main_repo,
+        ),
+        "worktree add",
+    );
+
+    let main_out = run_libra_command(&["archive", "-v", "HEAD"], &main_repo);
+    assert_cli_success(&main_out, "archive main dual layout");
+    let main_stderr = String::from_utf8_lossy(&main_out.stderr);
+    assert!(
+        main_stderr.contains("a.txt")
+            && !main_stderr.contains("b.txt")
+            && !main_stderr.contains("c.txt"),
+        "dual-layout main archive must honor both .libra/info/attributes and .git/info/attributes: {main_stderr}"
+    );
+
+    let wt_out = run_libra_command(&["archive", "-v", "HEAD"], &wt);
+    assert_cli_success(&wt_out, "archive linked worktree");
+    let wt_stderr = String::from_utf8_lossy(&wt_out.stderr);
+    assert!(
+        wt_stderr.contains("a.txt") && wt_stderr.contains("b.txt") && wt_stderr.contains("c.txt"),
+        "linked worktree must NOT inherit main's info/attributes: {wt_stderr}"
+    );
+}
+
+#[test]
+fn archive_explicit_git_dir_and_work_tree_flag_anchors_top_pathspec_from_subdir() {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    fs::create_dir_all(src.join("sub")).expect("mkdir sub");
+    init_repo_via_cli(&src);
+    configure_identity_via_cli(&src);
+
+    fs::write(src.join("root.txt"), "root\n").expect("write root.txt");
+    fs::write(src.join("sub/nested.txt"), "nested\n").expect("write nested.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &src), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &src),
+        "commit",
+    );
+
+    let bare = root.path().join("bare.git");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                src.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "clone --bare",
+    );
+
+    let ext_wt = root.path().join("ext_wt");
+    let ext_sub = ext_wt.join("sub");
+    fs::create_dir_all(&ext_sub).expect("mkdir ext_wt/sub");
+
+    let out = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "--work-tree",
+            ext_wt.to_str().unwrap(),
+            "archive",
+            "-v",
+            "HEAD",
+            ":(top)root.txt",
+        ],
+        &ext_sub,
+    );
+    assert_cli_success(&out, "archive with --git-dir --work-tree :(top)root.txt");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr, "root.txt\n",
+        "expected :(top)root.txt anchored at --work-tree root: {stderr}"
+    );
+}

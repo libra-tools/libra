@@ -2130,6 +2130,7 @@ fn rt03_refs() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn rt03_sqlite() {
     use sea_orm::{ConnectionTrait, Statement};
@@ -2805,6 +2806,7 @@ fn rt04_quiet() {
 // Wave-Q P1 regression tests: remote dry-run zero-write & streaming/spool rollback
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rt03_remote_s3_dry_run_zero_write() {
     use std::{

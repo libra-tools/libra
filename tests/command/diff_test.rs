@@ -1044,7 +1044,7 @@ async fn test_diff_algorithms() {
     // Create a file with some content to make a non-trivial diff
     create_file(
         "file1.txt",
-        "void alpha() {\n    one();\n}\n\nvoid beta() {\n    two();\n}\n",
+        "#include <stdio.h>\n\nvoid alpha() {\n    int i = 0;\n    one();\n    return;\n}\n\nvoid drop_me() {\n    int i = 0;\n    two();\n    return;\n}\n",
     );
 
     add::execute(AddArgs {
@@ -1089,7 +1089,7 @@ async fn test_diff_algorithms() {
     // Make complex changes to test different algorithms
     modify_file(
         "file1.txt",
-        "void beta() {\n    two();\n}\n\nvoid alpha() {\n    one();\n}\n",
+        "#include <stdio.h>\n\nvoid beta() {\n    int i = 0;\n    three();\n    return;\n}\n\nvoid alpha() {\n    int i = 0;\n    four();\n    return;\n}\n",
     );
 
     // Every named backend must execute, and the readability-oriented Patience
