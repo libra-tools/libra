@@ -173,6 +173,22 @@ fn clean_prune_span_carries_required_fields_without_raw_paths() {
     let checkpoint_id = "aa000000-0000-4000-8000-0000000000aa";
     rt.block_on(seed_temporary_checkpoint(&conn, &repo_path, checkpoint_id));
     ClientStorage::wait_for_background_tasks();
+    rt.block_on(async {
+        let mut reconciled = false;
+        for _ in 0..100 {
+            let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+                .await
+                .expect("reconcile seeded checkpoint object-index repair markers");
+            if !outcome.remaining {
+                reconciled = true;
+                break;
+            }
+        }
+        assert!(
+            reconciled,
+            "seeded checkpoint object-index repair markers did not reconcile within 100 replay pages"
+        );
+    });
 
     let captured = capture_spans(|| {
         rt.block_on(async {
