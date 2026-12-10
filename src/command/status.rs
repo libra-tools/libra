@@ -2259,6 +2259,32 @@ pub async fn is_clean() -> bool {
     staged.is_empty() && unstaged.is_empty()
 }
 
+/// Use the canonical status scan as the clean-worktree decision.
+///
+/// This is intentionally separate from [`is_clean`], whose legacy helpers are
+/// used by history-mutating commands. `lfs unlock` must agree with the user's
+/// `libra status` view, including stat-only changes that the canonical scan
+/// refreshes as clean.
+pub async fn is_clean_from_status_scan() -> bool {
+    let mut args = StatusArgs::default();
+    let extras = match apply_status_config_defaults(&mut args).await {
+        Ok(extras) => extras,
+        Err(err) => {
+            tracing::error!("failed to resolve status config for clean check: {err}");
+            return false;
+        }
+    };
+    let mut data = match collect_status_data(&args, extras, &InvocationWarningCtx::empty()).await {
+        Ok(data) => data,
+        Err(err) => {
+            tracing::error!("failed to collect status for clean check: {err}");
+            return false;
+        }
+    };
+    reconcile_df_replaced_blocked_paths(&mut data);
+    !data.is_dirty()
+}
+
 // ---------------------------------------------------------------------------
 // Status computation (public API preserved)
 // ---------------------------------------------------------------------------
