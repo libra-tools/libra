@@ -1887,7 +1887,10 @@ pub fn read_regular_file_beneath(
     read_regular_file_in_dir(&dir, name)
 }
 
-fn read_regular_file_in_dir(dir: &fs::File, name: &std::ffi::OsStr) -> io::Result<Vec<u8>> {
+pub(crate) fn read_regular_file_in_dir(
+    dir: &fs::File,
+    name: &std::ffi::OsStr,
+) -> io::Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::fd::{AsRawFd, FromRawFd};

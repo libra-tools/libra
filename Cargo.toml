@@ -673,6 +673,12 @@ debug = "line-tables-only"
 opt-level = 2
 debug = 0
 
+# Windows GNU rustc 1.99/1.100 can crash with STATUS_ACCESS_VIOLATION while
+# codegen'ing libvault 0.4.0 at opt-level 2. Keep this dependency at level 1
+# for development builds; release builds are unaffected.
+[profile.dev.package.libvault]
+opt-level = 1
+
 [profile.test]
 debug = "line-tables-only"
 
