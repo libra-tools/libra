@@ -55,6 +55,15 @@ pub(super) fn i1062_index_oid(repo: &std::path::Path, path: &str) -> String {
         .to_owned()
 }
 
+fn lfs_object_path_for(repo: &std::path::Path, oid: &str) -> std::path::PathBuf {
+    repo.join(".libra")
+        .join("lfs")
+        .join("objects")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(oid)
+}
+
 #[test]
 fn i1062_explicit_add_normalizes_without_rewriting_worktree() {
     use git_internal::{hash::HashKind, internal::index::Index, utils::HashAlgorithm};
@@ -132,6 +141,73 @@ fn i1062_explicit_rules_preserve_unset_lfs_and_symlinks() {
         i1062_ok(&repo, &["add", "link.ps1"]);
         let oid = i1062_index_oid(&repo, "link.ps1");
         assert_eq!(i1062_ok(&repo, &["cat-file", "-p", &oid]), b"target\r\n");
+    }
+}
+
+#[test]
+fn add_persists_lfs_payload_for_single_file() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    i1062_ok(&repo, &["init"]);
+    fs::write(
+        repo.join(".gitattributes"),
+        "*.prt filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+
+    let payload = b"single LFS payload\n".to_vec();
+    let source = repo.join("asset.prt");
+    fs::write(&source, &payload).unwrap();
+    let oid = libra::utils::lfs::calc_lfs_file_hash(&source).expect("hash LFS payload");
+    let object_path = lfs_object_path_for(&repo, &oid);
+
+    i1062_ok(&repo, &["add", "--dry-run", "asset.prt"]);
+    assert!(
+        !object_path.exists(),
+        "dry-run must not persist an LFS object"
+    );
+
+    i1062_ok(&repo, &["add", "asset.prt"]);
+    assert_eq!(
+        fs::read(&object_path).expect("read persisted LFS object"),
+        payload,
+        "add must persist the original LFS payload",
+    );
+    assert_eq!(fs::read(&source).unwrap(), payload);
+}
+
+#[test]
+fn add_batch_persists_all_lfs_payloads_through_staging_fanout() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    i1062_ok(&repo, &["init"]);
+    fs::write(
+        repo.join(".libra_attributes"),
+        "*.prt filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+
+    let mut expected = Vec::new();
+    // 17 total paths exceed the add batch threshold and exercise the fanout path.
+    for index in 0..16 {
+        let name = format!("part-{index:02}.prt");
+        let payload = format!("batch LFS payload {index}\n").into_bytes();
+        let source = repo.join(&name);
+        fs::write(&source, &payload).unwrap();
+        let oid = libra::utils::lfs::calc_lfs_file_hash(&source).expect("hash LFS payload");
+        expected.push((payload, lfs_object_path_for(&repo, &oid)));
+    }
+
+    i1062_ok(&repo, &["add", "."]);
+
+    for (payload, object_path) in expected {
+        assert_eq!(
+            fs::read(&object_path).expect("read persisted batch LFS object"),
+            payload,
+            "batch add must persist every LFS payload",
+        );
     }
 }
 
