@@ -1,11 +1,11 @@
 # Remaining Open Issues & CI Closeout Remediation Plan（2026-12-09）
 
 > **计划日期**：2026-12-09；**基线**：`main@f74c8c8f`（基于 `6887ad8` + competitor audit `f74c8c8f`，`v0.30.806`，承接 `plan-20261205-open-issues-closeout.md` **203/203** 全清后的最后 4 个留置 Open Issues 深度核验结果）。
-> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`、`R261209-08`、`R261209-09`、`R261209-10`、`R261209-11`、`R261209-12`、`R261209-13`、`R261209-14` 与 `R261209-15`）。
+> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`、`R261209-08`、`R261209-09`、`R261209-10`、`R261209-11`、`R261209-12`、`R261209-13`、`R261209-14`、`R261209-15` 与 `R261209-16`）。
 > **明确不支持政策（用户确认，2026-12-09）**：`fetch-pack` 与顶层 `prune` 保持“确定不支持”（维持 `docs/development/gap/grit-gap.md` 与 `issues/481.md` `DEFER-04` 决策，不纳入本计划实现范围）。
 > **执行与关单策略**：全部新任务卡持续在本地开发、双后端（SQLite + pure-Redb）验证、文档与网站同步、Codex `VERDICT: PASS` 审核；待全部任务卡完成（含远端 CI 暴露问题的本地修复）后执行最终提交推送，待 GitHub Actions（`Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality`）100% 全绿并发布 Release（含 `PM-24` 全部 5 条字面声明）后，严格按“正文 + 全部评论均有已完成任务卡”标准调用 `gh issue close` 关闭已完结 Issue，未满足条件者保持开启。
 
-## 任务卡总表（15 张）
+## 任务卡总表（16 张）
 
 | 卡片 | 关联 Issue | 优先级 | 类型 | 依赖 | 状态 | 标题 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -24,6 +24,7 @@
 | `R261209-13` | CI (`04c7ef48`) | `P0` | `ci_fix` | `R261209-12` | `done / locally-accepted` | 隔离 `agent_roster_test::pi_supported_enable_disable_and_bare_skip` 宿主机 `PATH` 中的 `pi` 可执行文件，推动 `a5f4aeac` 首片 `1/6` 全绿 |
 | `R261209-14` | CI (`a5f4aeac`) | `P0` | `ci_fix` | `R261209-13` | `done / locally-accepted` | 修复 `2/6` 暴露的 `info/attributes` 隔离、非稀疏 FF `skip_worktree` 与 `--cleanup=scissors` 回归，完成全 12 分片 SQLite + pure-Redb 本地全量对齐扫清并收口发布关单 |
 | `R261209-15` | CI (`21d8ff3a`) | `P0` | `ci_fix` | `R261209-14` | `done / locally-accepted` | 同步回放 `operation` 快照/视图的 `object-index` 批量标记、类型化锁竞争分类并锚定 `live_pipeline` 终端宽限测试截止时间，消除双运行器高负载竞态与超时 |
+| `R261209-16` | CI (`d1b28c5a`) | `P0` | `ci_fix` | `R261209-15` | `done / locally-accepted` | 保留持久化修复标记后将 `flush_object_index_batch_replayed` 非忙碌写拒绝归入调用失败计数而非中止前台命令，并跨 `spawn_blocking` 透传活跃 `IndexWorkScope` 与 `RetryBudgetHandle` |
 
 ---
 
@@ -319,8 +320,29 @@
   - `crates/libra-ai/src/coverage_gate.rs`、`crates/libra-ai/src/capture/live_pipeline.rs`、`crates/libra-ai/src/capture/live_checkpoint.rs`、`crates/libra-ai/src/capture/live_pipeline_tests.rs`：在 `#[cfg(test)]` 注入 deadline 锚定的 `with_live_reservation_turn_sleep_until` 与 `delay_live_coverage_after_reservation_past_deadline`，并为 3 个宽限毫秒级测试临时数据库设置 `PRAGMA synchronous = OFF` 消除慢盘 fsync 漂移；生产 `HOOK_TERMINAL_SETTLEMENT_GRACE = 250ms`、`COVERAGE_ABANDONMENT_RECOVERY_GRACE = 250ms` 与 `SqliteSynchronous::Full` 保持不变。
 - **验收标准**：
   - [x] AC1: 本地通过 SQLite + pure-Redb + 双特性 `storage::` 定向全套单测/集成测试、`libra-gui`、`libra-ai`、`compat_agent_architecture_guard`、`compat_matrix_alignment`、`cargo +nightly fmt --all -- --check`、stable + nightly + Redb Clippy（`-D warnings`）、`cargo doc`、`cargo build --bin libra` 及 Codex R31 只读终审 `VERDICT: PASS`。
-  - [ ] AC2: 签名提交推送后，远端 `Check, Build and Test`（全部 15 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 项字面量）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
+  - [x] AC2: 签名提交推送 `main@d1b28c5a` 后，`CodeQL - Code Quality`（`48800191481`）、`Cancel superseded main Actions`（`48800192962`）、`compat-rustfmt`、`compat-clippy` 与 `compat-redundancy` 全部通过；`compat-offline-core-1/6`（Job `150042747653`）暴露了“持久化标记成功后，SQLite 写拒绝触发器导致的回放失败误将 `Err` 向上抛为 `MarkerBatchFlush` / `LBR-IO-002`”语义回归（`commit_with_index_failure_warns_when_cloud_configured` 与 `commit_with_terminal_index_failure_is_repaired_without_recommitting`），已转 `R261209-16` 收口。
 - **验证回执**：
   - `libra-core` SQLite `278/278`、pure-Redb `279/279`、双特性 `storage::` `215/215`、`libra-gui` `--lib` `134/134`、`libra-ai` SQLite `52/52`、`command_test` SQLite `108/108` 与 pure-Redb+queue `108/108`、`compat_agent_architecture_guard` `65/65`、`compat_matrix_alignment` `1/1` 全绿；
   - `cargo +nightly fmt --all -- --check`、`cargo clippy -p libra-core --no-default-features --features storage-redb --all-targets -- -D warnings`、`cargo clippy -p libra --no-deps --no-default-features --features storage-redb,storage-queue --lib --bins -- -D warnings`、workspace stable/nightly `clippy -D warnings`、`RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features` 与 `cargo build --bin libra` 均退出 0；R30 P2 文案修正后复验（`/tmp/r261209_15_r31_precheck.log`）通过 fmt、纯 Redb 定向 `7/7`、双特性 `storage::` `215/215`、Redb+全特性 Clippy 与编译检查；
-  - Codex R31 只读终审（`codex_audit_r31.txt`）返回 `P0: 0 · P1: 0 · P2: 0`（`VERDICT: PASS`）。待签名推送与远端 CI/发布/关单完成后勾选 `AC2`。
+  - Codex R31 只读终审（`codex_audit_r31.txt`）返回 `P0: 0 · P1: 0 · P2: 0`（`VERDICT: PASS`）；推送 `main@d1b28c5a` 后 `1/6` 暴露的后回放契约偏差由 `R261209-16` 修复闭环。
+
+---
+
+### [R261209-16] CI (`d1b28c5a`): 保留持久化修复标记后将同步回放非忙碌失败归入失败计数，并跨 `spawn_blocking` 透传 `IndexWorkScope` 与 `RetryBudgetHandle`
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P0` | **Kind**: `ci_fix` | **Depends on**: `R261209-15`
+- **触发问题（`48800192961` / Job `150042747653`，`compat-offline-core-1/6` 3/3 失败）**：
+  - `command::cloud_test::commit_with_index_failure_warns_when_cloud_configured`（`tests/command/cloud_test.rs:1007`，期望退出码 `9` + `LBR-WARN-001`，实际退出码 `128` + `LBR-IO-002`）与 `command::commit_test::commit_with_terminal_index_failure_is_repaired_without_recommitting`（`tests/command/commit_test.rs:2905` -> `tests/command/mod.rs:535`，期望本地提交完成，实际退出码 `128`）；同类 `cloud_test` 契约亦包含 `commit_with_index_failure_is_quiet_without_cloud_config`、`commit_index_failure_respects_zero_retry_budget` 与 `commit_index_failures_share_one_sleep_budget`。
+  - 根因：按 Libra 既定契约（`src/cli.rs:5235-5298,8691-8737`、`src/command/add.rs`），**修复标记持久化**（`persist_index_repair_marker_batch`）失败必须 fail-closed 返回 `Err`（`LBR-IO-002` / `MarkerBatchFlush`），而**持久化成功之后**的 `object_index` 写库拒绝（如测试触发器 `test object-index write rejection`）不得中止前台 Git/operation 命令（`add`/`commit`/`snapshot`），必须将持久化的修复标记保留在磁盘上并计入当前调用 `background_index_failure_count`，使配置云环境退出 `9` 告警、未配置云环境静默成功、而 `libra cloud sync` 继续 fail-closed 拦截。此外，`load_pending_object_index_updates` 运行在 `tokio::task::spawn_blocking` 阻塞线程上，未继承 `tokio::task_local!` 中的 `ACTIVE_INDEX_WORK_SCOPE` 与 `RetryBudgetHandle`。
+- **修复内容（`crates/libra-core/src/utils/client_storage.rs`）**：
+  - `flush_object_index_batch_replayed`：继续对 `persist_index_repair_marker_batch(&msgs)` fail-closed 返回 `Err` 并保留返回的 `marker_paths`；有界页循环中不再将 `ObjectIndexRepairError::Permanent` 作为命令 `Err` 上抛，而是在 `!completed_all_pages` 时按 `marker_paths`（去重）检查尚未退休的标记（`symlink_metadata` 非 `NotFound`），对每条未修复记录调用一次 `record_index_update_failure(msg)`、按瞬态竞争/非忙碌错误记录结构化 `tracing::warn!` 并返回 `Ok(count)`。
+  - `load_pending_object_index_page` / `load_pending_object_index_updates`：在进入 `tokio::task::spawn_blocking` 前先捕获活跃的 `current_index_work_scope()` 与 `active_or_fresh_retry_budget()` 并传入读取器，保证每个加载出的 `IndexUpdateMsg` 均准确共享调用级 `failure_counter`、`pending_counter` 与 `RetryBudgetHandle`。
+  - 单测加固：`nested_end_object_index_batch_replayed_defers_until_outermost_and_retires_markers`（校验零失败计数）、`flush_object_index_batch_replayed_records_non_busy_replay_failures_without_aborting_command`（校验 `update_failure: true` 记 `+2` 且清障可完整重放、畸形 `broken.json` 共存时记 `+1` 且阻塞式 `repair_pending_object_index_updates` 仍 fail-closed）、以及包裹 `with_background_index_failure_scope` 的 SQLite busy（`+2`）、zero-progress locked shard（仅未修复锁分片 `+1`）与 Redb 独占锁 `DatabaseLocked`（`+2`）失败计数及恢复断言。
+- **验收标准**：
+  - [x] AC1: 本地通过 SQLite + pure-Redb+queue `libra-core` 与完整受影响 `command_test`（含全部 5 项 `cloud_test` / `commit_test` 写拒绝契约用例）、`compat_agent_architecture_guard`、`compat_matrix_alignment`、`cargo +nightly fmt --all -- --check`、Redb/全特性 stable + nightly Clippy（`-D warnings`）、`cargo doc`、`cargo build --bin libra`，以及 Codex R32 只读终审 `VERDICT: PASS`。
+  - [ ] AC2: 签名提交推送后，远端 `Check, Build and Test`（全部 15 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 项字面量）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
+- **验证回执（`/tmp/r261209_16_precheck.log`）**：
+  - `cargo +nightly fmt --all -- --check` PASS；`libra-core` SQLite `278/278`、pure-Redb `279/279` 全绿；
+  - `command_test` 定向（`cloud_test` + `commit_with_terminal_index_failure_is_repaired_without_recommitting` + `hash_object_test` + `agent_clean_test` + `add`/`update_index_test`/`op_test`/`ps02`/`fp10`）：SQLite `676/676`、pure-Redb+queue `646/646` 全绿（其中 `commit_with_index_failure_warns_when_cloud_configured`、`commit_with_terminal_index_failure_is_repaired_without_recommitting`、`commit_with_index_failure_is_quiet_without_cloud_config`、`commit_index_failure_respects_zero_retry_budget` 与 `commit_index_failures_share_one_sleep_budget` 均通过）；
+  - `compat_agent_architecture_guard` `65/65`、`compat_matrix_alignment` `1/1`、`cargo clippy -p libra-core --no-default-features --features storage-redb --all-targets -- -D warnings`、`cargo clippy -p libra --no-deps --no-default-features --features storage-redb,storage-queue --lib --bins -- -D warnings`、workspace stable/nightly `clippy -D warnings`、`RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features` 与 `cargo build --bin libra` 均退出 0；
+  - Codex R32 只读终审（`codex_audit_r32.txt`）返回 `P0: 0 · P1: 0 · P2: 0`（`VERDICT: PASS`）。待签名推送与远端 CI/发布/关单完成后勾选 `AC2`。
