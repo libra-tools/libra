@@ -410,6 +410,15 @@ pub(crate) async fn ingest_fresh_conn() -> (TempDir, DatabaseConnection) {
     (dir, conn)
 }
 
+async fn disable_test_db_fsync(conn: &DatabaseConnection) {
+    conn.execute_raw(Statement::from_string(
+        conn.get_database_backend(),
+        "PRAGMA synchronous = OFF".to_string(),
+    ))
+    .await
+    .expect("disable fsync on temp test db");
+}
+
 pub(crate) fn ingest_envelope(
     hook_event_name: &str,
     session_id: &str,
@@ -1778,6 +1787,7 @@ async fn terminal_deadline_after_primary_reservation_resumes_only_pending_finali
 #[serial(env)]
 async fn terminal_deadline_after_live_coverage_reservation_abandons_claim_and_stays_pending() {
     let (dir, conn) = ingest_fresh_conn().await;
+    disable_test_db_fsync(&conn).await;
     let repo_path = dir
         .path()
         .canonicalize()
@@ -1823,7 +1833,9 @@ async fn terminal_deadline_after_live_coverage_reservation_abandons_claim_and_st
     let _source_boundary = test_support::capture_live_without_deadline();
     // Cross the primary deadline after the reservation, but remain within
     // the fixed 250ms terminal settlement slice.
-    let _delay = test_support::delay_live_coverage_after_reservation(3_020);
+    let _delay = test_support::delay_live_coverage_after_reservation_past_deadline(
+        Duration::from_millis(15),
+    );
     let end = ingest_envelope(
         "SessionEnd",
         session,
@@ -1930,6 +1942,7 @@ async fn terminal_deadline_after_live_coverage_reservation_abandons_claim_and_st
 #[serial(env)]
 async fn terminal_deadline_during_live_coverage_reservation_settles_pending() {
     let (dir, conn) = ingest_fresh_conn().await;
+    disable_test_db_fsync(&conn).await;
     let repo_path = dir
         .path()
         .canonicalize()
@@ -1978,14 +1991,13 @@ async fn terminal_deadline_during_live_coverage_reservation_settles_pending() {
         session,
         json!({"event_id": "coverage-reservation-deadline-terminal-v1"}),
     );
-    let deadline = CaptureDeadline::from_budget_millis(1_000)
+    let deadline = CaptureDeadline::from_budget_millis(2_000)
         .expect("establish paired live-coverage reservation deadline");
     let deadline_millis = deadline.absolute_millis();
-    let result = crate::internal::ai::coverage_gate::with_live_reservation_turn_delay(
-        // The reservation itself passes the primary deadline but the
-        // content-free terminal settlement remains within its fixed grace
-        // window.
-        Duration::from_millis(1_100),
+    let result = crate::internal::ai::coverage_gate::with_live_reservation_turn_sleep_until(
+        // Advance just past the primary deadline while keeping content-free
+        // terminal settlement within its fixed grace window under CI load.
+        deadline.monotonic() + Duration::from_millis(15),
         ingest_agent_traces_payload_with_stable_scope_and_deadline(
             &end,
             ProviderHookCommand::SessionEnd,
@@ -5733,6 +5745,7 @@ mod export_runner_lease {
 
         async fn export_fixture() -> ExportFixture {
             let (dir, conn) = ingest_fresh_conn().await;
+            disable_test_db_fsync(&conn).await;
             let repo = dir
                 .path()
                 .canonicalize()
@@ -6104,7 +6117,9 @@ mod export_runner_lease {
             start_session(&fixture, "deadline-settle").await;
             let lease = FakeExportLease::default();
             {
-                let _delay = test_support::delay_live_coverage_after_reservation(2_030);
+                let _delay = test_support::delay_live_coverage_after_reservation_past_deadline(
+                    Duration::from_millis(15),
+                );
                 deliver(
                     &fixture,
                     &lease,

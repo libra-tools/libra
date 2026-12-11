@@ -668,6 +668,7 @@ where
         }
     }
 
+    let mut pre_batch = ScopedObjectIndexBatch::begin(&storage);
     let mut pre_snapshotter = WorkspaceSnapshotter::new(scope.clone(), pointer.clone());
     let pre = pre_snapshotter
         .capture()
@@ -690,6 +691,8 @@ where
         _repository_lease.is_some(),
     )
     .await?;
+    // Release Redb's read-only `git.redb` handle before synchronous replay opens `git.redb` read-write.
+    drop(git_store_opt.take());
 
     // The pointer records the last captured workspace, so a changed disk
     // state on entry is an external mutation that must become its own DAG
@@ -707,6 +710,7 @@ where
             &pre_refs,
             &heads.head_ids(),
         )?;
+        pre_batch.flush_replayed().await?;
         let external = OperationV2 {
             op_id: external_id.clone(),
             parent_op_ids: heads.head_ids(),
@@ -804,6 +808,7 @@ where
         &pre_refs,
         &heads.head_ids(),
     )?;
+    pre_batch.finish_replayed().await?;
     let operation_id = Uuid::now_v7().to_string();
     let owner = format!("pid-{}", std::process::id());
     let now = now_millis();
@@ -969,10 +974,12 @@ where
         return Err(error);
     }
 
+    let post_batch = ScopedObjectIndexBatch::begin(&storage);
     let mut post_snapshotter = WorkspaceSnapshotter::new(scope.clone(), pointer.clone());
     let post = match post_snapshotter.capture().await {
         Ok(post) => post,
         Err(error) => {
+            drop(post_batch);
             persist_failed_operation(
                 &store,
                 &operation_id,
@@ -987,6 +994,7 @@ where
     };
     txn.observe_post_snapshot(post.snapshot.completeness == Completeness::Full);
     if class == MutationClass::ExternalOrUnknown && !txn.post_snapshot_complete {
+        drop(post_batch);
         persist_failed_operation(
             &store,
             &operation_id,
@@ -1008,6 +1016,8 @@ where
         _repository_lease.is_some(),
     )
     .await?;
+    // Release Redb's read-only `git.redb` handle before synchronous replay opens `git.redb` read-write.
+    drop(git_store_opt.take());
     let full_view_is_unchanged = pre.snapshot.completeness == Completeness::Full
         && post.snapshot.completeness == Completeness::Full
         && pre.content_oid == post.content_oid
@@ -1018,6 +1028,18 @@ where
             MutationClass::WorkspaceMutation | MutationClass::ExternalOrUnknown
         )
     {
+        if let Err(error) = post_batch.finish_replayed().await {
+            persist_failed_operation(
+                &store,
+                &operation_id,
+                &meta,
+                &heads.head_ids(),
+                pre_view_oid,
+                &owner,
+            )
+            .await?;
+            return Err(error);
+        }
         store
             .delete_operation(&operation_id)
             .await
@@ -1040,6 +1062,18 @@ where
         &post_refs,
         &heads.head_ids(),
     )?;
+    if let Err(error) = post_batch.finish_replayed().await {
+        persist_failed_operation(
+            &store,
+            &operation_id,
+            &meta,
+            &heads.head_ids(),
+            pre_view_oid,
+            &owner,
+        )
+        .await?;
+        return Err(error);
+    }
     append_journal(
         &store,
         &operation_id,
@@ -1251,6 +1285,59 @@ fn snapshot_error_to_operation(error: SnapshotError) -> OperationError {
     OperationError::Storage(detail)
 }
 
+struct ScopedObjectIndexBatch<'a> {
+    storage: &'a ClientStorage,
+    active: bool,
+}
+
+impl<'a> ScopedObjectIndexBatch<'a> {
+    fn begin(storage: &'a ClientStorage) -> Self {
+        storage.begin_object_index_batch();
+        Self {
+            storage,
+            active: true,
+        }
+    }
+
+    async fn flush_replayed(&mut self) -> Result<(), OperationError> {
+        let stored_objects = self.storage.pending_object_index_batch_count();
+        self.storage
+            .flush_object_index_batch_replayed()
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                snapshot_error_to_operation(SnapshotError::MarkerBatchFlush {
+                    stored_objects,
+                    message: error.to_string(),
+                })
+            })
+    }
+
+    async fn finish_replayed(mut self) -> Result<(), OperationError> {
+        let stored_objects = self.storage.pending_object_index_batch_count();
+        self.active = false;
+        self.storage
+            .end_object_index_batch_replayed()
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                snapshot_error_to_operation(SnapshotError::MarkerBatchFlush {
+                    stored_objects,
+                    message: error.to_string(),
+                })
+            })
+    }
+}
+
+impl Drop for ScopedObjectIndexBatch<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.storage.abort_object_index_batch();
+        }
+    }
+}
+
+/// Write one view manifest blob to object storage, returning the manifest OID.
 fn write_view(
     store: &OperationStoreV2,
     repo_id: &str,

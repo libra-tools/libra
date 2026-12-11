@@ -90,13 +90,19 @@ use crate::{
 pub(super) mod test_support {
     use std::{cell::Cell, time::Duration};
 
+    #[derive(Clone, Copy)]
+    enum LiveCoverageAfterReservationDelaySpec {
+        DurationMs(u64),
+        PastDeadline(Duration),
+    }
+
     thread_local! {
         static SUBAGENT_DISCOVERY_DEADLINE_OVERRIDE_MS: Cell<Option<u64>> = const { Cell::new(None) };
         static SUBAGENT_CAPTURE_WITHOUT_DEADLINE: Cell<bool> = const { Cell::new(false) };
         static LIVE_CAPTURE_WITHOUT_DEADLINE: Cell<bool> = const { Cell::new(false) };
         static FAIL_AFTER_SUBAGENT_CONTENT_BEFORE_PARENT_CHECKPOINT: Cell<bool> = const { Cell::new(false) };
         static INGRESS_BEFORE_REDACTION_DELAY_MS: Cell<Option<u64>> = const { Cell::new(None) };
-        static LIVE_COVERAGE_AFTER_RESERVATION_DELAY_MS: Cell<Option<u64>> = const { Cell::new(None) };
+        static LIVE_COVERAGE_AFTER_RESERVATION_DELAY: Cell<Option<LiveCoverageAfterReservationDelaySpec>> = const { Cell::new(None) };
     }
 
     tokio::task_local! {
@@ -249,27 +255,56 @@ pub(super) mod test_support {
     /// covered/no-op result. It is task-local test state, not a hook knob.
     #[cfg_attr(windows, allow(dead_code))]
     pub(crate) struct LiveCoverageAfterReservationDelay {
-        prior: Option<u64>,
+        prior: Option<LiveCoverageAfterReservationDelaySpec>,
     }
 
     #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn delay_live_coverage_after_reservation(
         delay_ms: u64,
     ) -> LiveCoverageAfterReservationDelay {
-        let prior = LIVE_COVERAGE_AFTER_RESERVATION_DELAY_MS
-            .with(|delay| delay.replace(Some(delay_ms.max(1))));
+        let prior = LIVE_COVERAGE_AFTER_RESERVATION_DELAY.with(|delay| {
+            delay.replace(Some(LiveCoverageAfterReservationDelaySpec::DurationMs(
+                delay_ms.max(1),
+            )))
+        });
+        LiveCoverageAfterReservationDelay { prior }
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn delay_live_coverage_after_reservation_past_deadline(
+        overshoot: Duration,
+    ) -> LiveCoverageAfterReservationDelay {
+        let prior = LIVE_COVERAGE_AFTER_RESERVATION_DELAY.with(|delay| {
+            delay.replace(Some(LiveCoverageAfterReservationDelaySpec::PastDeadline(
+                overshoot,
+            )))
+        });
         LiveCoverageAfterReservationDelay { prior }
     }
 
     impl Drop for LiveCoverageAfterReservationDelay {
         fn drop(&mut self) {
-            LIVE_COVERAGE_AFTER_RESERVATION_DELAY_MS.with(|delay| delay.set(self.prior));
+            LIVE_COVERAGE_AFTER_RESERVATION_DELAY.with(|delay| delay.set(self.prior));
         }
     }
 
-    pub(crate) fn delay_after_live_coverage_reservation() {
-        if let Some(delay_ms) = LIVE_COVERAGE_AFTER_RESERVATION_DELAY_MS.with(Cell::get) {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+    pub(crate) async fn delay_after_live_coverage_reservation(
+        deadline: Option<super::CaptureCommitDeadline>,
+    ) {
+        let spec = LIVE_COVERAGE_AFTER_RESERVATION_DELAY.with(Cell::get);
+        match spec {
+            Some(LiveCoverageAfterReservationDelaySpec::DurationMs(delay_ms)) => {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Some(LiveCoverageAfterReservationDelaySpec::PastDeadline(overshoot)) => {
+                if let Some(deadline) = deadline {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(
+                        deadline.monotonic() + overshoot,
+                    ))
+                    .await;
+                }
+            }
+            None => {}
         }
     }
 }

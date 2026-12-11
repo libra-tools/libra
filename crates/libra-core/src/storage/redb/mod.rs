@@ -133,7 +133,8 @@ pub fn map_redb_database_err(
 ) -> StorageBackendError {
     match err {
         DatabaseError::Storage(storage_err) => map_redb_storage_err(storage_err, context),
-        DatabaseError::DatabaseAlreadyOpen => StorageBackendError::BackendInternal {
+        DatabaseError::DatabaseAlreadyOpen => StorageBackendError::DatabaseLocked {
+            role,
             detail: format!("{context}: {role} redb database is already open exclusively"),
         },
         DatabaseError::RepairAborted => StorageBackendError::RepairAborted {

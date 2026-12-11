@@ -1,11 +1,11 @@
 # Remaining Open Issues & CI Closeout Remediation Plan（2026-12-09）
 
 > **计划日期**：2026-12-09；**基线**：`main@f74c8c8f`（基于 `6887ad8` + competitor audit `f74c8c8f`，`v0.30.806`，承接 `plan-20261205-open-issues-closeout.md` **203/203** 全清后的最后 4 个留置 Open Issues 深度核验结果）。
-> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`、`R261209-08`、`R261209-09`、`R261209-10`、`R261209-11`、`R261209-12`、`R261209-13` 与 `R261209-14`）。
+> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`、`R261209-08`、`R261209-09`、`R261209-10`、`R261209-11`、`R261209-12`、`R261209-13`、`R261209-14` 与 `R261209-15`）。
 > **明确不支持政策（用户确认，2026-12-09）**：`fetch-pack` 与顶层 `prune` 保持“确定不支持”（维持 `docs/development/gap/grit-gap.md` 与 `issues/481.md` `DEFER-04` 决策，不纳入本计划实现范围）。
 > **执行与关单策略**：全部新任务卡持续在本地开发、双后端（SQLite + pure-Redb）验证、文档与网站同步、Codex `VERDICT: PASS` 审核；待全部任务卡完成（含远端 CI 暴露问题的本地修复）后执行最终提交推送，待 GitHub Actions（`Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality`）100% 全绿并发布 Release（含 `PM-24` 全部 5 条字面声明）后，严格按“正文 + 全部评论均有已完成任务卡”标准调用 `gh issue close` 关闭已完结 Issue，未满足条件者保持开启。
 
-## 任务卡总表（14 张）
+## 任务卡总表（15 张）
 
 | 卡片 | 关联 Issue | 优先级 | 类型 | 依赖 | 状态 | 标题 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -23,6 +23,7 @@
 | `R261209-12` | CI (`37599334`) | `P0` | `ci_fix` | `R261209-11` | `done / locally-accepted` | 补齐 `agent_push_test::seed_checkpoint_commit` 及全部直连测试夹具 repair marker 同步对账并加固高负载抖动上限，推动 `04c7ef48` 首片通过 3790/3791 |
 | `R261209-13` | CI (`04c7ef48`) | `P0` | `ci_fix` | `R261209-12` | `done / locally-accepted` | 隔离 `agent_roster_test::pi_supported_enable_disable_and_bare_skip` 宿主机 `PATH` 中的 `pi` 可执行文件，推动 `a5f4aeac` 首片 `1/6` 全绿 |
 | `R261209-14` | CI (`a5f4aeac`) | `P0` | `ci_fix` | `R261209-13` | `done / locally-accepted` | 修复 `2/6` 暴露的 `info/attributes` 隔离、非稀疏 FF `skip_worktree` 与 `--cleanup=scissors` 回归，完成全 12 分片 SQLite + pure-Redb 本地全量对齐扫清并收口发布关单 |
+| `R261209-15` | CI (`21d8ff3a`) | `P0` | `ci_fix` | `R261209-14` | `done / locally-accepted` | 同步回放 `operation` 快照/视图的 `object-index` 批量标记、类型化锁竞争分类并锚定 `live_pipeline` 终端宽限测试截止时间，消除双运行器高负载竞态与超时 |
 
 ---
 
@@ -294,8 +295,32 @@
   - 测试稳定性与纯 Redb+queue 特性门控补齐：`tests/command/diff_test.rs`（`test_diff_algorithms` 采用重复样板代码区分 Myers 与 Patience）；`tests/command/completions_test.rs`（`pwsh_available()` 校验退出码 0 以跳过未配置 `mise` shim）；`tests/command/reset_patch_test.rs`（`R4` 退出码对齐 `128` + `LBR-CLI-003`）；`tests/command/hash_object_test.rs`（验证部分写入失败保持主错误信封纯净、`marker.is_file()`、`cloud sync` fail-closed `LBR-IO-002` 与后续 `status --short` 修复清理）；`tests/command/rev_list_rl538_test.rs`（3 项 `*_sqlite` 测试）、`tests/command/read_tree_test.rs`（`rt03_sqlite` 与 `rt03_remote_s3_dry_run_zero_write`）及 `tests/repo_hook_policy_test.rs`（2 项 `bridge_commit_still_runs_*` 与桥接 helper/imports）补全 `#[cfg(feature = "storage-sqlite")]` 门控。
 - **验收标准**：
   - [x] AC1: 完成本地全 6 分片 SQLite + 全 6 分片 pure-Redb+queue CI 对齐扫尾及修复后跨后端交叉复验，通过 `cargo +nightly fmt --all -- --check`、stable/nightly `clippy -D warnings`、`RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc`、`compat_matrix_alignment`、重编 `libra`，以及 Codex R27 只读终审 `VERDICT: PASS`。
-  - [ ] AC2: 签名提交推送后，远端 `Check, Build and Test`（全部 15 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 项字面量）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
+  - [x] AC2: 签名提交推送 `main@21d8ff3a` 后，`CodeQL Advanced`（`48629443619`）、`CodeQL - Code Quality`（`48629442518`）、`Cancel superseded main Actions`（`48629443299`）、`compat-rustfmt`、`compat-clippy`、`compat-redundancy` 与 `compat-offline-core-1/6..3/6` 全部全绿（`R261209-14` 修复项验证通过）；`compat-offline-core-4/6`（`149729053395`）双运行器同宿资源竞争暴露的两处高负载竞态与超时根因已移交 `R261209-15` 彻底闭环。
 - **验证回执**：
   - 本地全量 SQLite 对齐扫尾（`p1` `3791/3791`、`p6` `3634/3634`、`backend_lib` `1/1`、`doctest` `12/12` [3 ignored]、`otlp` `2/2`、`keyring` `1/1`、`upgrade` `40/40`，余下 5 类模块经修复后在隔离 CI 环境 `/tmp/local_ci_sqlite_5fixes.log` 验证 `93/93` 全绿）；
   - 本地全量 pure-Redb+queue 对齐扫尾（`p3` `3561/3561`、`p4` `3541/3541`、`redb_stress` `1/1`、`dual_storage_lib` `214/214`、`dual_libra_migrate` `2/2`、`dual_migration_guards` `3/3`、`redb_keyring` `1/1`、`dual_keyring` `1/1`，余下 7 项仅 SQLite 测试补齐特性门控后复验 `--no-deps` Redb `clippy -D warnings`、`repo_hook_policy_test` Redb `6/6` / SQLite `8/8`、`read_tree_test`/`rl538::rl07_` Redb `113/113` / 5 项 SQLite 门控 `5/5` 全绿）；
-  - Codex R25/R26 反馈全部关闭后最终回归与静态门禁：`libra-core` `utils::(attributes|index_ext)` (`16/16`) 与 `utils::index_ext` (`8/8`)、SQLite 与 pure-Redb `command_test` 定向验证（R25 后 `38/38` + `38/38`，R26 后 `7/7` + `7/7`）、`cargo +nightly fmt --all -- --check`、stable/nightly `clippy -D warnings`、`cargo doc`、`compat_matrix_alignment` (`1/1`) 与 `cargo build --bin libra` 均退出 0；Codex R27 只读终审 `P0: 0 · P1: 0 · P2: 0`（`VERDICT: PASS`）。待签名推送与远端 CI/发布/关单完成后勾选 `AC2`。
+  - Codex R25/R26 反馈全部关闭后最终回归与静态门禁：`libra-core` `utils::(attributes|index_ext)` (`16/16`) 与 `utils::index_ext` (`8/8`)、SQLite 与 pure-Redb `command_test` 定向验证（R25 后 `38/38` + `38/38`，R26 后 `7/7` + `7/7`）、`cargo +nightly fmt --all -- --check`、stable/nightly `clippy -D warnings`、`cargo doc`、`compat_matrix_alignment` (`1/1`) 与 `cargo build --bin libra` 均退出 0；Codex R27 只读终审 `P0: 0 · P1: 0 · P2: 0`（`VERDICT: PASS`）；推送 `main@21d8ff3a` 后 `1/6..3/6` 与 `CodeQL`/静态门禁全绿，剩余 `4/6` 竞争根因交 `R261209-15` 收尾。
+
+---
+
+### [R261209-15] CI (`21d8ff3a`): 同步回放 `operation` 快照/视图 `object-index` 批量标记、类型化锁竞争分类并锚定 `live_pipeline` 终端宽限测试截止时间
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P0` | **Kind**: `ci_fix` | **Depends on**: `R261209-14`
+- **触发问题（`48629444901` / Job `149729053395`，`/tmp/ci_48629444901_149729053395.log`，`3,682 passed / 2 failed` + `19 flaky`）**：
+  - 在 `Omarch-Server` / `Omarchy-Server` 同宿自托管节点与 PR `#1109`（`48707998217`）并发负载下，`compat-offline-core-4/6` 暴露 2 项 `3/3` 失败与 19 项后台索引残留 `FLAKY`：
+    1. `command::index_flag_test::add_replays_object_index_markers_in_batches`（`left: 7, right: 0`）及 19 项 SQLite busy（`2/6` 残留 marker）：`operation::middleware` 在前置/后置快照及视图写入时按旧后台队列入队约 6–7 个对象索引更新，随即与后续连续 `synchronous=FULL` `operation_log` 事务争抢 SQLite 写锁并耗尽 `2s` 后台重试预算；Redb 场景下回放前若未释放只读 `git_store_opt` 句柄亦会阻断可写打开，且 `DatabaseError::DatabaseAlreadyOpen` 原被映射为 `BackendInternal` 而非瞬态锁竞争。
+    2. `capture::live_pipeline::live_pipeline_tests::terminal_deadline_during_live_coverage_reservation_settles_pending`：`reserve_capture_catalog_until` 落盘 `synchronous=FULL` 后再固定相对睡眠 `1_100ms`，在慢盘负载（`T_setup >= 150ms`）下突破 `from_budget_millis(1_000) + HOOK_TERMINAL_SETTLEMENT_GRACE(250ms)`，导致无检查点终端结算在启动前即超时失败。
+- **修复内容（11 个修改文件，生产预算/fsync/250ms 宽限常量保持不变）**：
+  - `crates/libra-core/src/storage/error.rs`、`crates/libra-core/src/storage/opener.rs`、`crates/libra-core/src/storage/redb/mod.rs`、`crates/libra-gui/src/data/state.rs`：新增类型化 `StorageBackendError::DatabaseLocked { role, detail }` 与 `StorageBackendError::is_transient_lock_contention()`，将 Redb `DatabaseError::DatabaseAlreadyOpen` 统一映射为 `DatabaseLocked`（中性诊断文案 `"already open or held by another writer"`），并在 `libra-gui` 归类为 `SourceState::Busy`。
+  - `crates/libra-core/src/utils/client_storage.rs`、`crates/libra-core/src/internal/operation/snapshot.rs`、`crates/libra-core/src/internal/operation/middleware.rs`：
+    - 新增 `ClientStorage::end_object_index_batch_replayed` / `flush_object_index_batch_replayed`、类型化 `ObjectIndexRepairError`、共享页面读取辅助 `load_pending_object_index_page`、以及带预算退避的 `retry_sqlite_busy_with_budget`；在无进度（`outcome.repaired == 0`）或遇瞬态 SQLite/Redb/repair-lock 忙碌时立即终止页循环并保留 marker 待预检重放，非忙碌错误严格传播，页数受 `max_pages` 严格上界约束；Redb 修复分支显式使用 `ConfigStore::get` 后立即 `drop(config_store)` 再可写打开 `git_store`。
+    - `WorkspaceSnapshotter::capture` 与 `operation::middleware` 前后置阶段改用 `ScopedObjectIndexBatch`（`Drop` 回滚/丢弃未提交批次）+ 同步页回放，并在前后置 `git_refs` 读取后立即 `drop(git_store_opt.take())` 释放 Redb 只读句柄；生产 `OBJECT_INDEX_RETRY_BUDGET_DEFAULT_MS = 2_000` 与 `STORAGE_CONFIG_BUSY_BUDGET = 5s` 保持不变。
+    - 新增单测覆盖：多层嵌套 `end_object_index_batch_replayed`、非忙碌/畸形 marker 错误传播、SQLite 忙碌延迟、`DatabaseLocked`/零进度 locked shard 即时终止、Redb 独占锁 `DatabaseLocked` 延迟与释放后完整重放、`ObjectIndexRepairError` 分类及 `database_already_open_maps_to_typed_database_locked`。
+  - `crates/libra-ai/src/coverage_gate.rs`、`crates/libra-ai/src/capture/live_pipeline.rs`、`crates/libra-ai/src/capture/live_checkpoint.rs`、`crates/libra-ai/src/capture/live_pipeline_tests.rs`：在 `#[cfg(test)]` 注入 deadline 锚定的 `with_live_reservation_turn_sleep_until` 与 `delay_live_coverage_after_reservation_past_deadline`，并为 3 个宽限毫秒级测试临时数据库设置 `PRAGMA synchronous = OFF` 消除慢盘 fsync 漂移；生产 `HOOK_TERMINAL_SETTLEMENT_GRACE = 250ms`、`COVERAGE_ABANDONMENT_RECOVERY_GRACE = 250ms` 与 `SqliteSynchronous::Full` 保持不变。
+- **验收标准**：
+  - [x] AC1: 本地通过 SQLite + pure-Redb + 双特性 `storage::` 定向全套单测/集成测试、`libra-gui`、`libra-ai`、`compat_agent_architecture_guard`、`compat_matrix_alignment`、`cargo +nightly fmt --all -- --check`、stable + nightly + Redb Clippy（`-D warnings`）、`cargo doc`、`cargo build --bin libra` 及 Codex R31 只读终审 `VERDICT: PASS`。
+  - [ ] AC2: 签名提交推送后，远端 `Check, Build and Test`（全部 15 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 项字面量）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
+- **验证回执**：
+  - `libra-core` SQLite `278/278`、pure-Redb `279/279`、双特性 `storage::` `215/215`、`libra-gui` `--lib` `134/134`、`libra-ai` SQLite `52/52`、`command_test` SQLite `108/108` 与 pure-Redb+queue `108/108`、`compat_agent_architecture_guard` `65/65`、`compat_matrix_alignment` `1/1` 全绿；
+  - `cargo +nightly fmt --all -- --check`、`cargo clippy -p libra-core --no-default-features --features storage-redb --all-targets -- -D warnings`、`cargo clippy -p libra --no-deps --no-default-features --features storage-redb,storage-queue --lib --bins -- -D warnings`、workspace stable/nightly `clippy -D warnings`、`RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features` 与 `cargo build --bin libra` 均退出 0；R30 P2 文案修正后复验（`/tmp/r261209_15_r31_precheck.log`）通过 fmt、纯 Redb 定向 `7/7`、双特性 `storage::` `215/215`、Redb+全特性 Clippy 与编译检查；
+  - Codex R31 只读终审（`codex_audit_r31.txt`）返回 `P0: 0 · P1: 0 · P2: 0`（`VERDICT: PASS`）。待签名推送与远端 CI/发布/关单完成后勾选 `AC2`。

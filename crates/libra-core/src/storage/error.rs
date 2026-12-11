@@ -116,6 +116,10 @@ pub enum StorageBackendError {
     )]
     WriteLockBusy { role: DatabaseRole, waited_ms: u64 },
 
+    /// Database file is already open exclusively or held by another writer.
+    #[error("{role} database is exclusively locked: {detail}")]
+    DatabaseLocked { role: DatabaseRole, detail: String },
+
     /// Committed queue frame, prefix CRC32C, sealed segment boundary, or dual tail metadata failed verification.
     #[error(
         "committed capture queue data failed integrity verification: {detail}; run `libra agent doctor --repair` to inspect before modifying"
@@ -172,6 +176,10 @@ impl StorageBackendError {
             Self::WriteLockBusy {
                 role: DatabaseRole::Capture,
                 ..
+            }
+            | Self::DatabaseLocked {
+                role: DatabaseRole::Capture,
+                ..
             } => StableErrorCode::CaptureDatabaseBusy,
             Self::QueueFull { .. } => StableErrorCode::CaptureQueueFull,
             Self::QueueBusy { .. } => StableErrorCode::CaptureQueueBusy,
@@ -185,6 +193,7 @@ impl StorageBackendError {
             | Self::RepairAborted { .. }
             | Self::RoleMismatch { .. }
             | Self::WriteLockBusy { .. }
+            | Self::DatabaseLocked { .. }
             | Self::CorruptCommittedFrame { .. }
             | Self::NotFound { .. }
             | Self::Io { .. }
@@ -231,6 +240,23 @@ impl StorageBackendError {
             Self::Io { kind, .. } => Some(*kind),
             _ => None,
         }
+    }
+
+    /// Returns `true` when this error represents transient database or queue
+    /// lock contention that callers may safely defer and retry once concurrent
+    /// writers finish.
+    #[must_use]
+    pub const fn is_transient_lock_contention(&self) -> bool {
+        matches!(
+            self,
+            Self::WriteLockBusy { .. }
+                | Self::DatabaseLocked { .. }
+                | Self::QueueBusy { .. }
+                | Self::Io {
+                    kind: io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut,
+                    ..
+                }
+        )
     }
 }
 

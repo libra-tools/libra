@@ -359,6 +359,54 @@ pub struct ObjectIndexRepairOutcome {
     pub remaining: bool,
 }
 
+#[derive(Debug)]
+enum ObjectIndexRepairError {
+    TransientBusy(String),
+    Permanent(String),
+}
+
+impl ObjectIndexRepairError {
+    fn from_storage_error(
+        error: crate::storage::error::StorageBackendError,
+        message: String,
+    ) -> Self {
+        if error.is_transient_lock_contention() {
+            Self::TransientBusy(message)
+        } else {
+            Self::Permanent(message)
+        }
+    }
+
+    fn from_io_error(error: io::Error, message: String) -> Self {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ) {
+            Self::TransientBusy(message)
+        } else {
+            Self::Permanent(message)
+        }
+    }
+
+    fn from_sqlite_message(message: String) -> Self {
+        let lower = message.to_ascii_lowercase();
+        if is_sqlite_busy_message(&lower)
+            || lower.contains("database is busy")
+            || lower.contains("sqlite_busy")
+        {
+            Self::TransientBusy(message)
+        } else {
+            Self::Permanent(message)
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::TransientBusy(message) | Self::Permanent(message) => message,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PendingObjectIndexUpdate {
@@ -2682,6 +2730,26 @@ impl ClientStorage {
         Ok(())
     }
 
+    /// Close the innermost publication batch; at depth 0 persist all
+    /// accumulated markers under one generation lock and replay them
+    /// synchronously in bounded pages without enqueueing background tasks
+    /// that can contend with subsequent foreground database writes.
+    pub async fn end_object_index_batch_replayed(&self) -> io::Result<usize> {
+        if let Some(failure) = self.rejected_failure() {
+            return Err(storage_config_io_error(failure));
+        }
+        if let Some(key) = Self::index_db_path_from_base(&self.base_path) {
+            let done = with_object_index_batch_state(&key, |state| {
+                state.depth = state.depth.saturating_sub(1);
+                state.depth == 0
+            });
+            if done {
+                return self.flush_object_index_batch_replayed().await;
+            }
+        }
+        Ok(0)
+    }
+
     /// Discard the innermost publication batch without publishing. Used on
     /// error paths: nothing was enqueued, so nothing durable is lost; the
     /// stored payloads stay in place and a retry re-registers them via
@@ -2728,14 +2796,27 @@ impl ClientStorage {
         }
         let count = msgs.len();
         persist_index_repair_marker_batch(&msgs).map_err(object_index_marker_registration_error)?;
-        // A transiently locked database is not an `add` failure: the durable
-        // markers remain and the next command's repair preflight retries them.
-        loop {
-            let Ok(outcome) = Self::repair_pending_object_index_updates(&key).await else {
-                break;
-            };
-            if !outcome.remaining {
-                break;
+        // A transiently locked database or contended marker lock is not a
+        // permanent failure: the durable markers remain and the next
+        // command's repair preflight retries them. Stop once all pages finish,
+        // a transient contention error occurs, or a page makes zero progress
+        // (e.g., another writer holds all remaining marker locks), while
+        // propagating non-busy replay errors so callers never treat corrupt
+        // markers or permanent DB failures as completed replay.
+        let max_pages = count
+            .div_ceil(INDEX_REPAIR_BATCH_SIZE)
+            .saturating_add(1_024);
+        for _ in 0..max_pages {
+            match Self::repair_pending_object_index_updates_with_lock_policy(&key, false).await {
+                Ok(Some(outcome)) => {
+                    if !outcome.remaining || outcome.repaired == 0 {
+                        break;
+                    }
+                }
+                Ok(None) | Err(ObjectIndexRepairError::TransientBusy(_)) => break,
+                Err(ObjectIndexRepairError::Permanent(error)) => {
+                    return Err(io::Error::other(error));
+                }
             }
         }
         Ok(count)
@@ -2802,6 +2883,7 @@ impl ClientStorage {
     ) -> Result<ObjectIndexRepairOutcome, String> {
         Self::repair_pending_object_index_updates_with_lock_policy(db_path, false)
             .await
+            .map_err(ObjectIndexRepairError::into_message)
             .map(|page| page.expect("the blocking variant always replays instead of skipping"))
     }
 
@@ -2813,13 +2895,49 @@ impl ClientStorage {
     pub async fn repair_pending_object_index_updates_if_uncontended(
         db_path: &Path,
     ) -> Result<Option<ObjectIndexRepairOutcome>, String> {
-        Self::repair_pending_object_index_updates_with_lock_policy(db_path, true).await
+        Self::repair_pending_object_index_updates_with_lock_policy(db_path, true)
+            .await
+            .map_err(ObjectIndexRepairError::into_message)
+    }
+
+    async fn load_pending_object_index_page(
+        db_path: &Path,
+        expected_oid_len: usize,
+        skip_when_busy: bool,
+    ) -> Result<Option<PendingObjectIndexPage>, ObjectIndexRepairError> {
+        let load_path = db_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let generation_lock = if skip_when_busy {
+                let Some(lock) = try_acquire_index_repair_lock_file(
+                    &index_repair_generation_lock_path(&load_path)?,
+                    "replay",
+                )?
+                else {
+                    return Ok(None);
+                };
+                lock
+            } else {
+                acquire_index_repair_generation_lock(&load_path, "replay")?
+            };
+            load_pending_object_index_updates(&load_path, expected_oid_len, generation_lock)
+                .map(Some)
+        })
+        .await
+        .map_err(|error| {
+            ObjectIndexRepairError::Permanent(format!(
+                "object-index repair marker reader failed: {error}"
+            ))
+        })?
+        .map_err(|error| {
+            let message = format!("failed to read object-index repair markers: {error}");
+            ObjectIndexRepairError::from_io_error(error, message)
+        })
     }
 
     async fn repair_pending_object_index_updates_with_lock_policy(
         db_path: &Path,
         skip_when_busy: bool,
-    ) -> Result<Option<ObjectIndexRepairOutcome>, String> {
+    ) -> Result<Option<ObjectIndexRepairOutcome>, ObjectIndexRepairError> {
         let db_path = db_path.to_path_buf();
         let storage_dir = db_path
             .parent()
@@ -2827,10 +2945,11 @@ impl ClientStorage {
             .unwrap_or_else(|| PathBuf::from("."));
         let backend =
             crate::storage::runtime::detect_repo_backend(&storage_dir).map_err(|err| {
-                format!(
+                let message = format!(
                     "failed to detect repository backend for object index repair at {}: {err}",
                     storage_dir.display()
-                )
+                );
+                ObjectIndexRepairError::from_storage_error(err, message)
             })?;
         match backend {
             crate::storage::StorageBackendKind::Redb => {
@@ -2838,26 +2957,28 @@ impl ClientStorage {
                     crate::storage::runtime::open_repo_config_store_read_only(&storage_dir)
                         .await
                         .map_err(|err| {
-                            format!(
+                            let message = format!(
                                 "failed to open repository config store {} for repair: {err}",
                                 storage_dir.display()
-                            )
+                            );
+                            ObjectIndexRepairError::from_storage_error(err, message)
                         })?;
-                let object_format = crate::internal::config::ConfigKv::get_with_store(
-                    &*config_store,
-                    "core.objectformat",
-                )
-                .await
-                .map_err(|error| {
-                    format!("failed to read core.objectformat for object-index repair: {error}")
-                })?
-                .map(|entry| entry.value)
-                .unwrap_or_else(|| "sha1".to_string());
+                let object_format =
+                    crate::storage::ConfigStore::get(config_store.as_ref(), "core.objectformat")
+                        .await
+                        .map_err(|error| {
+                            let message = format!(
+                                "failed to read core.objectformat for object-index repair: {error}"
+                            );
+                            ObjectIndexRepairError::from_storage_error(error, message)
+                        })?
+                        .map(|entry| entry.value)
+                        .unwrap_or_else(|| "sha1".to_string());
                 let kind = crate::internal::object_format::parse_config_value(object_format.trim())
                     .map_err(|_| {
-                        format!(
+                        ObjectIndexRepairError::Permanent(format!(
                             "unsupported core.objectformat '{object_format}' while validating object-index repair markers"
-                        )
+                        ))
                     })?;
                 let expected_oid_len = match kind {
                     git_internal::hash::HashKind::Sha1 => 40,
@@ -2865,27 +2986,13 @@ impl ClientStorage {
                         64
                     }
                 };
-                let load_path = db_path.clone();
-                let page = tokio::task::spawn_blocking(move || {
-                    let generation_lock = if skip_when_busy {
-                        let Some(lock) = try_acquire_index_repair_lock_file(
-                            &index_repair_generation_lock_path(&load_path)?,
-                            "replay",
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        lock
-                    } else {
-                        acquire_index_repair_generation_lock(&load_path, "replay")?
-                    };
-                    load_pending_object_index_updates(&load_path, expected_oid_len, generation_lock)
-                        .map(Some)
-                })
-                .await
-                .map_err(|error| format!("object-index repair marker reader failed: {error}"))?
-                .map_err(|error| format!("failed to read object-index repair markers: {error}"))?;
-                let Some(page) = page else {
+                let Some(page) = Self::load_pending_object_index_page(
+                    &db_path,
+                    expected_oid_len,
+                    skip_when_busy,
+                )
+                .await?
+                else {
                     return Ok(None);
                 };
                 if page.updates.is_empty() {
@@ -2894,21 +3001,24 @@ impl ClientStorage {
                         remaining: page.has_more,
                     }));
                 }
-                let repo_id = crate::internal::config::ConfigKv::get_with_store(
-                    &*config_store,
-                    "libra.repoid",
-                )
-                .await
-                .map_err(|err| format!("failed to read libra.repoid for repair: {err}"))?
-                .map(|e| e.value)
-                .unwrap_or_else(|| "unknown-repo".to_string());
+                let repo_id =
+                    crate::storage::ConfigStore::get(config_store.as_ref(), "libra.repoid")
+                        .await
+                        .map_err(|err| {
+                            let message = format!("failed to read libra.repoid for repair: {err}");
+                            ObjectIndexRepairError::from_storage_error(err, message)
+                        })?
+                        .map(|e| e.value)
+                        .unwrap_or_else(|| "unknown-repo".to_string());
+                drop(config_store);
                 let git_store = crate::storage::runtime::open_git_store_read_write(&storage_dir)
                     .await
                     .map_err(|err| {
-                        format!(
+                        let message = format!(
                             "failed to open repository git store {} for repair: {err}",
                             storage_dir.display()
-                        )
+                        );
+                        ObjectIndexRepairError::from_storage_error(err, message)
                     })?;
                 let created_at = chrono::Utc::now().timestamp();
                 let records: Vec<crate::storage::git_store::ObjectIndexRecord> = page
@@ -2926,15 +3036,18 @@ impl ClientStorage {
                 git_store
                     .upsert_object_index_batch(&records)
                     .await
-                    .map_err(|err| format!("failed to upsert redb object_index batch: {err}"))?;
+                    .map_err(|err| {
+                        let message = format!("failed to upsert redb object_index batch: {err}");
+                        ObjectIndexRepairError::from_storage_error(err, message)
+                    })?;
                 let mut repaired = 0usize;
                 for entry in &page.updates {
                     if let Some(marker_path) = entry.marker_path.as_deref() {
                         retire_index_repair_marker(&db_path, marker_path).map_err(|err| {
-                            format!(
+                            ObjectIndexRepairError::Permanent(format!(
                                 "failed to retire object-index repair marker '{}': {err}",
                                 marker_path.display()
-                            )
+                            ))
                         })?;
                     }
                     repaired += 1;
@@ -2946,13 +3059,22 @@ impl ClientStorage {
             }
             crate::storage::StorageBackendKind::Sqlite => {
                 let db_path_str = db_path.to_str().ok_or_else(|| {
-                    format!(
+                    ObjectIndexRepairError::Permanent(format!(
                         "database path is not valid UTF-8 for object index repair: {}",
                         db_path.display()
-                    )
+                    ))
                 })?;
-                let db_conn =
-                    establish_connection_with_lock_timeout(db_path_str, Duration::from_millis(200))
+                let connect_budget = active_or_fresh_retry_budget();
+                let (db_conn, expected_oid_len) = retry_sqlite_busy_with_budget(
+                    &db_path,
+                    "connection and schema metadata read during object-index repair",
+                    &connect_budget,
+                    !skip_when_busy,
+                    || async {
+                        let db_conn = establish_connection_with_lock_timeout(
+                            db_path_str,
+                            Duration::from_millis(200),
+                        )
                         .await
                         .map_err(|error| {
                             format!(
@@ -2960,34 +3082,26 @@ impl ClientStorage {
                                 db_path.display()
                             )
                         })?;
-                let expected_oid_len = expected_index_repair_oid_len(&db_conn).await?;
-                let load_path = db_path.clone();
-                let page = tokio::task::spawn_blocking(move || {
-                    let generation_lock = if skip_when_busy {
-                        let Some(lock) = try_acquire_index_repair_lock_file(
-                            &index_repair_generation_lock_path(&load_path)?,
-                            "replay",
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        lock
-                    } else {
-                        acquire_index_repair_generation_lock(&load_path, "replay")?
-                    };
-                    load_pending_object_index_updates(&load_path, expected_oid_len, generation_lock)
-                        .map(Some)
-                })
+                        let expected_oid_len = expected_index_repair_oid_len(&db_conn).await?;
+                        Ok((db_conn, expected_oid_len))
+                    },
+                )
                 .await
-                .map_err(|error| format!("object-index repair marker reader failed: {error}"))?
-                .map_err(|error| format!("failed to read object-index repair markers: {error}"))?;
-                let Some(page) = page else {
+                .map_err(ObjectIndexRepairError::from_sqlite_message)?;
+                let Some(page) = Self::load_pending_object_index_page(
+                    &db_path,
+                    expected_oid_len,
+                    skip_when_busy,
+                )
+                .await?
+                else {
                     // Generation lock busy: this replay was deliberately skipped.
                     return Ok(None);
                 };
                 apply_pending_object_index_page(&db_conn, &db_path, page)
                     .await
                     .map(Some)
+                    .map_err(ObjectIndexRepairError::from_sqlite_message)
             }
         }
     }
@@ -4768,10 +4882,7 @@ async fn read_config_env_value_once(
                     crate::storage::runtime::open_repo_config_store_read_only(parent)
                         .await
                         .map_err(|error| ConfigReadFailure {
-                            busy: matches!(
-                                error,
-                                crate::storage::error::StorageBackendError::WriteLockBusy { .. }
-                            ),
+                            busy: error.is_transient_lock_contention(),
                             message: format!(
                                 "failed to connect to local config '{}': {error}",
                                 db_path.display()
@@ -5013,6 +5124,51 @@ async fn expected_index_repair_oid_len(db_conn: &DatabaseConnection) -> Result<u
     })
 }
 
+async fn retry_sqlite_busy_with_budget<T, F, Fut>(
+    db_path: &Path,
+    stage: &'static str,
+    budget: &RetryBudgetHandle,
+    allow_retry: bool,
+    mut op: F,
+) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut attempt: usize = 0;
+    loop {
+        attempt += 1;
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if !allow_retry || !is_sqlite_busy_message(&error) {
+                    return Err(error);
+                }
+                let remaining = budget.remaining();
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                let delay = compute_object_index_retry_delay(
+                    attempt,
+                    retry_jitter_seed(attempt),
+                    remaining,
+                );
+                tracing::debug!(
+                    db_path = %db_path.display(),
+                    stage,
+                    attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    error = %error,
+                    "Retrying object-index repair step after transient SQLite lock"
+                );
+                let sleep_started = Instant::now();
+                tokio::time::sleep(delay).await;
+                budget.record_sleep(sleep_started.elapsed().max(delay));
+            }
+        }
+    }
+}
+
 /// Apply one loaded replay page to the object index, retiring each durable
 /// marker after its row update commits. Shared by the blocking and the
 /// uncontended preflight variants.
@@ -5031,12 +5187,19 @@ async fn apply_pending_object_index_page(
     if test_object_index_faults(db_path).update_failure {
         return Err("injected object index update failure".to_string());
     }
-    let repo_id = resolve_repo_id_for_index(db_conn).await?;
     let replay_budget = page
         .updates
         .first()
         .map(|msg| msg.retry_budget.clone())
         .unwrap_or_else(active_or_fresh_retry_budget);
+    let repo_id = retry_sqlite_busy_with_budget(
+        db_path,
+        "repo_id resolution during object-index repair",
+        &replay_budget,
+        true,
+        || resolve_repo_id_for_index(db_conn),
+    )
+    .await?;
     let mut repaired = 0;
     for batch in page.updates.chunks(INDEX_REPAIR_BATCH_SIZE) {
         update_object_index_batch_with_budget(db_conn, db_path, &repo_id, batch, &replay_budget)
@@ -10914,5 +11077,496 @@ mod tests {
         assert_eq!(fresh_runner.attempts.get(&msg_b.hash).copied(), Some(2));
         assert!(fresh_a.elapsed() > Duration::ZERO);
         assert!(fresh_b.elapsed() > Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn nested_end_object_index_batch_replayed_defers_until_outermost_and_retires_markers() {
+        let storage = tempdir().expect("create storage dir");
+        let db_path = storage.path().join(crate::utils::util::DATABASE);
+        let db_conn = db::create_database(
+            db_path
+                .to_str()
+                .expect("temporary database path should be UTF-8"),
+        )
+        .await
+        .expect("create database");
+        ConfigKv::set_with_conn(&db_conn, "libra.repoid", "nested-replayed-repo", false)
+            .await
+            .expect("set repo id");
+        let objects = storage.path().join("objects");
+        fs::create_dir_all(&objects).expect("create object directory");
+        let client = ClientStorage::try_init_local(objects).expect("storage");
+
+        let publications_before = super::batched_marker_publication_count(&db_path);
+        ClientStorage::with_background_index_failure_scope(async {
+            client.begin_object_index_batch();
+            client.begin_object_index_batch();
+            let mut oids = Vec::new();
+            for index in 0..5 {
+                let blob = Blob::from_content(&format!("nested replayed payload {index}"));
+                oids.push(blob.id.to_string());
+                client
+                    .put(&blob.id, &blob.data, blob.get_type())
+                    .expect("store object inside nested batch");
+            }
+            let inner = client
+                .end_object_index_batch_replayed()
+                .await
+                .expect("inner batch close returns Ok(0)");
+            assert_eq!(inner, 0, "inner close must defer publication until depth 0");
+            assert_eq!(
+                super::batched_marker_publication_count(&db_path) - publications_before,
+                0,
+                "inner close must not publish markers yet"
+            );
+            assert_eq!(
+                super::count_pending_object_index_repair_markers(storage.path()),
+                0
+            );
+            assert_eq!(
+                object_index::Entity::find()
+                    .filter(object_index::Column::RepoId.eq("nested-replayed-repo"))
+                    .count(&db_conn)
+                    .await
+                    .expect("count rows after inner close"),
+                0
+            );
+            assert_eq!(
+                super::current_index_pending_counter().load(super::Ordering::SeqCst),
+                0,
+                "synchronous replay path must not enqueue background tasks on inner close"
+            );
+
+            let outer = client
+                .end_object_index_batch_replayed()
+                .await
+                .expect("outer batch close publishes and replays synchronously");
+            assert_eq!(outer, 5);
+            assert_eq!(
+                super::batched_marker_publication_count(&db_path) - publications_before,
+                1,
+                "outer close must publish once under one generation lock"
+            );
+            assert_eq!(
+                super::count_pending_object_index_repair_markers(storage.path()),
+                0,
+                "all durable markers must be retired immediately after outer close"
+            );
+            assert_eq!(
+                super::current_index_pending_counter().load(super::Ordering::SeqCst),
+                0,
+                "outer close must not enqueue background index tasks"
+            );
+            for oid in oids {
+                let row = object_index::Entity::find()
+                    .filter(object_index::Column::RepoId.eq("nested-replayed-repo"))
+                    .filter(object_index::Column::OId.eq(&oid))
+                    .one(&db_conn)
+                    .await
+                    .expect("query object_index without waiting for background tasks");
+                assert!(
+                    row.is_some(),
+                    "object {oid} must already be committed synchronously"
+                );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn flush_object_index_batch_replayed_propagates_non_busy_replay_errors() {
+        let storage = tempdir().expect("create storage dir");
+        let db_path = storage.path().join(crate::utils::util::DATABASE);
+        let db_conn = db::create_database(
+            db_path
+                .to_str()
+                .expect("temporary database path should be UTF-8"),
+        )
+        .await
+        .expect("create database");
+        ConfigKv::set_with_conn(&db_conn, "libra.repoid", "non-busy-replay-repo", false)
+            .await
+            .expect("set repo id");
+        let objects = storage.path().join("objects");
+        fs::create_dir_all(&objects).expect("create object directory");
+        let client = ClientStorage::try_init_local(objects).expect("storage");
+
+        // 1. Database/update faults must propagate cleanly while retaining markers for recovery.
+        client.begin_object_index_batch();
+        for index in 0..2 {
+            let blob = Blob::from_content(&format!("faulted replay payload {index}"));
+            client
+                .put(&blob.id, &blob.data, blob.get_type())
+                .expect("store object inside faulted batch");
+        }
+        let err = {
+            let _faults = super::install_test_object_index_faults(
+                &db_path,
+                super::ObjectIndexTestFaults {
+                    update_failure: true,
+                    ..Default::default()
+                },
+            );
+            client
+                .end_object_index_batch_replayed()
+                .await
+                .expect_err("non-busy update failure must propagate instead of returning Ok")
+        };
+        assert!(
+            err.to_string()
+                .contains("injected object index update failure"),
+            "unexpected replay failure: {err}"
+        );
+        assert_eq!(
+            super::count_pending_object_index_repair_markers(storage.path()),
+            2,
+            "durable markers must stay on disk when replay fails"
+        );
+        let recovered = ClientStorage::repair_pending_object_index_updates(&db_path)
+            .await
+            .expect("repair succeeds once fault clears");
+        assert_eq!(recovered.repaired, 2);
+        assert_eq!(
+            super::count_pending_object_index_repair_markers(storage.path()),
+            0
+        );
+
+        // 2. Malformed marker files must also fail closed rather than silently returning Ok.
+        let marker_dir = storage.path().join(super::INDEX_REPAIR_MARKER_DIR);
+        fs::create_dir_all(&marker_dir).expect("create marker dir");
+        let broken_marker = marker_dir.join("broken.json");
+        fs::write(&broken_marker, b"{}").expect("write malformed marker");
+        client.begin_object_index_batch();
+        let blob = Blob::from_content("valid payload alongside broken marker");
+        client
+            .put(&blob.id, &blob.data, blob.get_type())
+            .expect("store valid object");
+        let broken_err = client
+            .end_object_index_batch_replayed()
+            .await
+            .expect_err("malformed repair marker must propagate instead of returning Ok");
+        assert!(
+            broken_err
+                .to_string()
+                .contains("invalid object-index repair marker filename"),
+            "unexpected malformed marker error: {broken_err}"
+        );
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn flush_object_index_batch_replayed_defers_when_sqlite_database_is_busy() {
+        let _retry_budget = ScopedEnvVar::set("LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS", "0");
+        let repo = tempdir().expect("create repo dir");
+        let storage_dir = repo.path().join(".libra");
+        fs::create_dir_all(&storage_dir).expect("create .libra");
+        let db_path = storage_dir.join(crate::utils::util::DATABASE);
+        let db_conn = db::create_database(
+            db_path
+                .to_str()
+                .expect("temporary database path should be UTF-8"),
+        )
+        .await
+        .expect("create database");
+        ConfigKv::set_with_conn(&db_conn, "libra.repoid", "sqlite-busy-replay-repo", false)
+            .await
+            .expect("set repo id");
+        let objects = storage_dir.join("objects");
+        fs::create_dir_all(&objects).expect("create object directory");
+        let client = ClientStorage::try_init_local(objects).expect("storage");
+
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release_clone = Arc::clone(&release);
+        let busy_probe = repo.path().join("busy-probe");
+        fs::create_dir_all(&busy_probe).expect("create busy probe dir");
+        let locker = hold_repository_write_lock(repo.path(), move || {
+            release_clone.load(super::Ordering::SeqCst)
+        });
+
+        client.begin_object_index_batch();
+        let mut oids = Vec::new();
+        for index in 0..2 {
+            let blob = Blob::from_content(&format!("sqlite busy payload {index}"));
+            oids.push(blob.id.to_string());
+            client
+                .put(&blob.id, &blob.data, blob.get_type())
+                .expect("store object while database write lock is held");
+        }
+        let queued = client
+            .end_object_index_batch_replayed()
+            .await
+            .expect("transient SQLite busy must defer cleanly and return Ok(count)");
+        assert_eq!(queued, 2);
+        assert_eq!(
+            super::count_pending_object_index_repair_markers(&storage_dir),
+            2,
+            "transient SQLite busy must retain durable markers for preflight replay"
+        );
+
+        release.store(true, super::Ordering::SeqCst);
+        locker.join().expect("join locker thread");
+        let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+            .await
+            .expect("repair deferred markers once SQLite lock releases");
+        assert_eq!(outcome.repaired, 2);
+        assert_eq!(
+            super::count_pending_object_index_repair_markers(&storage_dir),
+            0
+        );
+        for oid in oids {
+            assert!(
+                object_index::Entity::find()
+                    .filter(object_index::Column::RepoId.eq("sqlite-busy-replay-repo"))
+                    .filter(object_index::Column::OId.eq(&oid))
+                    .one(&db_conn)
+                    .await
+                    .expect("query object_index after deferred replay")
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_object_index_batch_replayed_stops_immediately_on_zero_progress_locked_markers() {
+        let storage = tempdir().expect("create storage dir");
+        let db_path = storage.path().join(crate::utils::util::DATABASE);
+        let db_conn = db::create_database(
+            db_path
+                .to_str()
+                .expect("temporary database path should be UTF-8"),
+        )
+        .await
+        .expect("create database");
+        ConfigKv::set_with_conn(&db_conn, "libra.repoid", "zero-progress-replay-repo", false)
+            .await
+            .expect("set repo id");
+        let objects = storage.path().join("objects");
+        fs::create_dir_all(&objects).expect("create object directory");
+        let client = ClientStorage::try_init_local(objects).expect("storage");
+
+        let locked_blob = Blob::from_content("locked shard payload");
+        let locked_oid = locked_blob.id.to_string();
+        let mut unlocked_index = 0usize;
+        let unlocked_blob = loop {
+            let candidate = Blob::from_content(&format!("unlocked shard payload {unlocked_index}"));
+            let candidate_oid = candidate.id.to_string();
+            if super::index_repair_lock_shard(&candidate_oid).unwrap()
+                != super::index_repair_lock_shard(&locked_oid).unwrap()
+            {
+                break candidate;
+            }
+            unlocked_index += 1;
+        };
+        let unlocked_oid = unlocked_blob.id.to_string();
+
+        let shard_lock = super::acquire_index_repair_lock(&db_path, &locked_oid, "test-writer")
+            .expect("hold shard lock for locked blob");
+
+        let locks_before = super::test_generation_lock_acquisition_count(&db_path);
+        client.begin_object_index_batch();
+        client
+            .put(&locked_blob.id, &locked_blob.data, locked_blob.get_type())
+            .expect("store locked shard object");
+        client
+            .put(
+                &unlocked_blob.id,
+                &unlocked_blob.data,
+                unlocked_blob.get_type(),
+            )
+            .expect("store unlocked shard object");
+        let started = Instant::now();
+        let count = client
+            .end_object_index_batch_replayed()
+            .await
+            .expect("locked shard marker must defer without hanging");
+        assert_eq!(count, 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "zero-progress replay page must break immediately"
+        );
+        let locks_used = super::test_generation_lock_acquisition_count(&db_path) - locks_before;
+        assert!(
+            locks_used <= 3,
+            "must execute at most publish + progress page + single zero-progress stop, used {locks_used} generation locks"
+        );
+        assert!(
+            object_index::Entity::find()
+                .filter(object_index::Column::RepoId.eq("zero-progress-replay-repo"))
+                .filter(object_index::Column::OId.eq(&unlocked_oid))
+                .one(&db_conn)
+                .await
+                .expect("query unlocked row")
+                .is_some(),
+            "unlocked marker must still be repaired before stopping"
+        );
+        assert_eq!(
+            super::count_pending_object_index_repair_markers(storage.path()),
+            1,
+            "only the contended locked marker must remain pending"
+        );
+
+        drop(shard_lock);
+        let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+            .await
+            .expect("repair remaining locked marker once released");
+        assert_eq!(outcome.repaired, 1);
+        assert!(!outcome.remaining);
+        assert_eq!(
+            super::count_pending_object_index_repair_markers(storage.path()),
+            0
+        );
+        assert!(
+            object_index::Entity::find()
+                .filter(object_index::Column::RepoId.eq("zero-progress-replay-repo"))
+                .filter(object_index::Column::OId.eq(&locked_oid))
+                .one(&db_conn)
+                .await
+                .expect("query unlocked locked-oid row")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn object_index_repair_error_classifies_transient_storage_and_io_errors() {
+        let locked = super::ObjectIndexRepairError::from_storage_error(
+            crate::storage::error::StorageBackendError::DatabaseLocked {
+                role: crate::internal::db::schema::DatabaseRole::Repository,
+                detail: "redb exclusively locked".to_string(),
+            },
+            "locked".to_string(),
+        );
+        assert!(matches!(
+            locked,
+            super::ObjectIndexRepairError::TransientBusy(_)
+        ));
+
+        let busy = super::ObjectIndexRepairError::from_storage_error(
+            crate::storage::error::StorageBackendError::WriteLockBusy {
+                role: crate::internal::db::schema::DatabaseRole::Repository,
+                waited_ms: 25,
+            },
+            "busy".to_string(),
+        );
+        assert!(matches!(
+            busy,
+            super::ObjectIndexRepairError::TransientBusy(_)
+        ));
+
+        let internal = super::ObjectIndexRepairError::from_storage_error(
+            crate::storage::error::StorageBackendError::BackendInternal {
+                detail: "corrupt header".to_string(),
+            },
+            "internal".to_string(),
+        );
+        assert!(matches!(
+            internal,
+            super::ObjectIndexRepairError::Permanent(_)
+        ));
+
+        let timed_out = super::ObjectIndexRepairError::from_io_error(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "repair lock timeout"),
+            "timed out".to_string(),
+        );
+        assert!(matches!(
+            timed_out,
+            super::ObjectIndexRepairError::TransientBusy(_)
+        ));
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn flush_object_index_batch_replayed_defers_when_redb_database_is_exclusively_locked() {
+        let storage = tempdir().expect("create storage dir");
+        let paths = crate::storage::runtime::init_redb_repository_storage(storage.path())
+            .await
+            .expect("init redb storage");
+        let config_store =
+            crate::storage::runtime::open_repo_config_store_read_write(storage.path())
+                .await
+                .expect("open redb config store");
+        crate::storage::ConfigStore::set(
+            config_store.as_ref(),
+            "libra.repoid",
+            "redb-locked-replay-repo",
+            false,
+        )
+        .await
+        .expect("set repo id");
+        drop(config_store);
+
+        let objects = storage.path().join("objects");
+        fs::create_dir_all(&objects).expect("create object directory");
+        let client = ClientStorage::try_init_local(objects).expect("storage");
+        let db_path = storage.path().join(crate::utils::util::DATABASE);
+
+        client.begin_object_index_batch();
+        let mut oids = Vec::new();
+        for index in 0..2 {
+            let blob = Blob::from_content(&format!("redb locked payload {index}"));
+            oids.push(blob.id.to_string());
+            client
+                .put(&blob.id, &blob.data, blob.get_type())
+                .expect("store object before redb exclusive lock is acquired");
+        }
+
+        let exclusive_lock = redb::Builder::new()
+            .set_cache_size(16 * 1024 * 1024)
+            .open(&paths.git_db_path)
+            .expect("acquire exclusive redb lock");
+
+        assert!(matches!(
+            crate::storage::runtime::open_repo_config_store_read_only(storage.path()).await,
+            Err(crate::storage::error::StorageBackendError::DatabaseLocked {
+                role: crate::internal::db::schema::DatabaseRole::Repository,
+                ..
+            })
+        ));
+        assert!(matches!(
+            crate::storage::runtime::open_git_store_read_write(storage.path()).await,
+            Err(crate::storage::error::StorageBackendError::DatabaseLocked {
+                role: crate::internal::db::schema::DatabaseRole::Repository,
+                ..
+            })
+        ));
+
+        let queued = client
+            .end_object_index_batch_replayed()
+            .await
+            .expect("exclusive redb lock must defer cleanly and return Ok(count)");
+        assert_eq!(queued, 2);
+        assert_eq!(
+            super::count_pending_object_index_repair_markers(storage.path()),
+            2,
+            "exclusive redb lock must retain durable markers for preflight replay"
+        );
+
+        drop(exclusive_lock);
+        let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+            .await
+            .expect("repair deferred markers once redb lock releases");
+        assert_eq!(outcome.repaired, 2);
+        assert!(!outcome.remaining);
+        assert_eq!(
+            super::count_pending_object_index_repair_markers(storage.path()),
+            0
+        );
+
+        let git_store = crate::storage::runtime::open_git_store_read_only(storage.path())
+            .await
+            .expect("open redb git store");
+        for oid in oids {
+            assert!(
+                crate::storage::GitStore::get_object_index(
+                    git_store.as_ref(),
+                    "redb-locked-replay-repo",
+                    &oid,
+                )
+                .await
+                .expect("read redb object_index row")
+                .is_some(),
+                "deferred object {oid} must exist in redb object_index after replay"
+            );
+        }
     }
 }

@@ -914,7 +914,7 @@ async fn reserve_live_coverage(
     // terminal receipt as pending; specifically do not let an
     // all-covered terminal replay acknowledge after its deadline.
     #[cfg(test)]
-    test_support::delay_after_live_coverage_reservation();
+    test_support::delay_after_live_coverage_reservation(capture_deadline).await;
     if let Some(deadline) = capture_deadline
         && Instant::now() >= deadline.monotonic()
     {
@@ -1670,7 +1670,7 @@ async fn prepare_export_snapshot(
     let covered = reasoning_outcome.covered;
     let outcome = reasoning_outcome.ordinary;
     #[cfg(test)]
-    test_support::delay_after_live_coverage_reservation();
+    test_support::delay_after_live_coverage_reservation(Some(export_deadline)).await;
     // Codex M3 R2 P1-2: a purely in-flight skip (another writer holds
     // the claim lease for every turn, nothing reserved here) must NOT
     // mark this export generation clean. If that writer then crashes, its

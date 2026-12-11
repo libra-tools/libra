@@ -89,9 +89,16 @@ pub const REASONING_IDENTITY_CONFLICT_REASON: &str = "reasoning_identity_changed
 // environment knob: external integration binaries compile this module without
 // `cfg(test)`, so only in-process unit tests can opt into the delay.
 #[cfg(test)]
+#[derive(Clone, Copy)]
+enum LiveReservationTurnDelay {
+    Duration(std::time::Duration),
+    Until(std::time::Instant),
+}
+
+#[cfg(test)]
 tokio::task_local! {
     static TEST_IMPORT_RESERVATION_BATCH_DELAY: Option<std::time::Duration>;
-    static TEST_LIVE_RESERVATION_TURN_DELAY: Option<std::time::Duration>;
+    static TEST_LIVE_RESERVATION_TURN_DELAY: Option<LiveReservationTurnDelay>;
 }
 
 #[cfg(test)]
@@ -127,12 +134,28 @@ where
     F: std::future::Future,
 {
     TEST_LIVE_RESERVATION_TURN_DELAY
-        .scope(Some(delay), future)
+        .scope(Some(LiveReservationTurnDelay::Duration(delay)), future)
+        .await
+}
+
+/// Test-only deadline-anchored sleep after each live reservation decision so
+/// tests can advance past `deadline` cleanly without drifting into fixed grace
+/// windows under load.
+#[cfg(test)]
+pub(crate) async fn with_live_reservation_turn_sleep_until<F>(
+    target: std::time::Instant,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    TEST_LIVE_RESERVATION_TURN_DELAY
+        .scope(Some(LiveReservationTurnDelay::Until(target)), future)
         .await
 }
 
 #[cfg(test)]
-fn live_reservation_turn_test_delay() -> Option<std::time::Duration> {
+fn live_reservation_turn_test_delay() -> Option<LiveReservationTurnDelay> {
     TEST_LIVE_RESERVATION_TURN_DELAY
         .try_with(|delay| *delay)
         .ok()
@@ -2709,7 +2732,12 @@ async fn reserve_turn_claims_with_reasoning_inner_versioned(
         if source_channel == "live"
             && let Some(delay) = live_reservation_turn_test_delay()
         {
-            tokio::time::sleep(delay).await;
+            match delay {
+                LiveReservationTurnDelay::Duration(duration) => tokio::time::sleep(duration).await,
+                LiveReservationTurnDelay::Until(target) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
+                }
+            }
         }
     }
     if let Err(error) = ensure_reservation_deadline(deadline, source_channel) {
