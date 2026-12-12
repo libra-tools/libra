@@ -297,17 +297,23 @@ fn send_raw_http(
         .expect("set write timeout");
 
     let mut has_host = false;
+    let mut has_content_length = false;
     let mut req = format!("{method} {path} HTTP/1.1\r\n");
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("host") {
             has_host = true;
+        }
+        if k.eq_ignore_ascii_case("content-length") {
+            has_content_length = true;
         }
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     if !has_host {
         req.push_str(&format!("Host: {addr}\r\n"));
     }
-    req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    if !has_content_length {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     req.push_str("Connection: close\r\n\r\n");
 
     stream.write_all(req.as_bytes()).expect("write headers");
@@ -967,8 +973,8 @@ fn oversized_body_is_413() {
     let tok = tok_dir.path().join("token");
     let srv = HttpServer::spawn(repo.path(), &[], &[], &tok);
     let auth = format!("Bearer {}", srv.token());
-    let pad = "x".repeat(256 * 1024 + 64);
-    let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"ping","pad":"{pad}"}}"#);
+    let oversized_length = (256 * 1024 + 64).to_string();
+    // The server rejects the advertised length before reading the body.
     let resp = send_raw_http(
         srv.addr,
         "POST",
@@ -977,8 +983,9 @@ fn oversized_body_is_413() {
             ("Authorization", &auth),
             ("Content-Type", "application/json"),
             ("MCP-Protocol-Version", "2025-11-25"),
+            ("Content-Length", &oversized_length),
         ],
-        body.as_bytes(),
+        &[],
     );
     assert_eq!(resp.status, 413);
 }
@@ -992,7 +999,7 @@ fn server_survives_413() {
     let srv = HttpServer::spawn(repo.path(), &[], &[], &tok);
     let token = srv.token();
     let auth = format!("Bearer {token}");
-    let oversized = vec![b'a'; 256 * 1024 + 128];
+    let oversized_length = (256 * 1024 + 128).to_string();
     let resp1 = send_raw_http(
         srv.addr,
         "POST",
@@ -1001,8 +1008,9 @@ fn server_survives_413() {
             ("Authorization", &auth),
             ("Content-Type", "application/json"),
             ("MCP-Protocol-Version", "2025-11-25"),
+            ("Content-Length", &oversized_length),
         ],
-        &oversized,
+        &[],
     );
     assert_eq!(resp1.status, 413);
 

@@ -166,6 +166,11 @@ cargo test --no-run --all-targets --features test-network,test-live-ai,test-live
 cargo test --test compat_matrix_alignment -- --test-threads=1
 ```
 
+CI 的 SQLite 精确预检成功后，full nextest 各分区只排除已预检的
+`compatibility_matrix_matches_cli_commands` 单例。这里的 Wave 0 和 Wave 1
+仍各自运行完整 target，不能用单例预检代替完整 target。纯 Redb CI 的
+`storage_concurrency_stress_test` 由定向步骤执行一次，full nextest 各分区精确排除它。
+
 ### 3.2 Live 测试前置（可选）
 
 ```bash
@@ -248,6 +253,9 @@ cargo test --test compat_checkout_alias_help -- --test-threads=1
 cargo test --test compat_matrix_alignment -- --test-threads=1
 cargo test --test compat_branch_lossy_wrapper_guard -- --test-threads=1
 ```
+
+只有同一连续流程已在相同 feature 和构建配置下通过完整 target，才可省略后一次
+重复调用；不得因 CI 的单例预检通过而跳过这里的完整 target。
 
 通过标准：全部 green，无 skip/fail。
 

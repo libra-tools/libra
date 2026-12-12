@@ -1069,28 +1069,8 @@ fn test_stash_apply_untracked_collision_errors() {
 
 // ── C4 surface tests: `stash show` / `stash branch` / `stash clear` ───────────────────────
 
-/// `libra stash --help` lists the new subcommands plus the EXAMPLES banner.
-#[test]
-fn test_stash_help_lists_show_branch_clear() {
-    let repo = create_committed_repo_via_cli();
-    let output = run_libra_command(&["stash", "--help"], repo.path());
-    assert!(
-        output.status.success(),
-        "stash --help should succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for sub in ["show", "branch", "clear"] {
-        assert!(
-            stdout.contains(sub),
-            "stash --help should list '{sub}', stdout: {stdout}"
-        );
-    }
-    assert!(
-        stdout.contains("EXAMPLES:"),
-        "stash --help should include EXAMPLES, stdout: {stdout}"
-    );
-}
+// The complete subcommand help surface is pinned by
+// tests/compat/stash_subcommand_surface.rs.
 
 /// `stash show` against a stash with a modified file emits a per-file
 /// status entry and the matching JSON envelope.

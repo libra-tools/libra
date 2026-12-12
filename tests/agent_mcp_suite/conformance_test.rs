@@ -304,15 +304,6 @@ fn every_write_tool_schema_and_examples_conform() {
         "{}",
         String::from_utf8_lossy(&commit.stderr)
     );
-    let head_out = isolated_command(&["rev-parse", "HEAD"], repo.path())
-        .output()
-        .expect("rev-parse HEAD");
-    assert!(head_out.status.success());
-    let head_oid = String::from_utf8(head_out.stdout)
-        .expect("utf-8 head")
-        .trim()
-        .to_string();
-
     let run_write_mcp = |body: &str| -> Vec<Value> {
         let mut child = isolated_command(
             &[
@@ -383,7 +374,18 @@ fn every_write_tool_schema_and_examples_conform() {
         if let Some(obj) = success_args.as_object_mut()
             && obj.get("expected_head").and_then(Value::as_str) == Some("__HEAD__")
         {
-            obj.insert("expected_head".to_string(), Value::String(head_oid.clone()));
+            // An earlier write tool may have advanced HEAD. Resolve the fence
+            // immediately before this tool's request instead of reusing the
+            // initial fixture HEAD.
+            let head_out = isolated_command(&["rev-parse", "HEAD"], repo.path())
+                .output()
+                .expect("rev-parse HEAD");
+            assert!(head_out.status.success());
+            let head_oid = String::from_utf8(head_out.stdout)
+                .expect("utf-8 head")
+                .trim()
+                .to_string();
+            obj.insert("expected_head".to_string(), Value::String(head_oid));
         }
         let body = format!(
             "{}\n{}\n{}\n",

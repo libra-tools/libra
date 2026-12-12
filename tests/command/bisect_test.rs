@@ -925,33 +925,8 @@ fn test_bisect_cli_empty_repository_returns_fatal() {
 
 // ── C4 surface tests: `bisect run` / `bisect view` ────────────────────────────────────────
 
-/// `libra bisect --help` lists the new `run` and `view` subcommands plus
-/// the EXAMPLES banner produced by `BISECT_EXAMPLES`.
-#[::std::prelude::rust_2024::test]
-fn test_bisect_help_lists_run_and_view() {
-    let repo = tempdir().unwrap();
-    init_repo_via_cli(repo.path());
-
-    let output = run_libra_command(&["bisect", "--help"], repo.path());
-    assert!(
-        output.status.success(),
-        "bisect --help should succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("run"),
-        "bisect --help should list 'run', stdout: {stdout}"
-    );
-    assert!(
-        stdout.contains("view"),
-        "bisect --help should list 'view', stdout: {stdout}"
-    );
-    assert!(
-        stdout.contains("EXAMPLES:"),
-        "bisect --help should include EXAMPLES, stdout: {stdout}"
-    );
-}
+// The complete subcommand help surface is pinned by
+// tests/compat/bisect_subcommand_surface.rs.
 
 /// `bisect view` outside an active session must return `BisectNotActive`
 /// (LBR-BISECT-001) so callers can distinguish "no bisect" from a transient

@@ -216,7 +216,9 @@ jobs:
           set -euo pipefail
           umask 0022
           cargo nextest run --no-tests=fail --lib -E 'test(/^storage::backend::tests::/)'
-          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:1/6 --no-fail-fast --retries 2
+          # The exact matrix preflight above covers this case for SQLite CI.
+          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:1/6 --no-fail-fast --retries 2 \
+            -E 'not (package(=libra) & binary(=compat_matrix_alignment) & test(=compatibility_matrix_matches_cli_commands))'
 
       - name: Clean up CI scratch
         if: always()
@@ -311,7 +313,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:2/6 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:2/6 --no-fail-fast --retries 2 \
+            -E 'not (package(=libra) & binary(=compat_matrix_alignment) & test(=compatibility_matrix_matches_cli_commands))'
 
       - name: Clean up CI scratch
         if: always()
@@ -406,7 +409,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:3/6 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:3/6 --no-fail-fast --retries 2 \
+            -E 'not (package(=libra) & binary(=compat_matrix_alignment) & test(=compatibility_matrix_matches_cli_commands))'
 
       - name: Clean up CI scratch
         if: always()
@@ -501,7 +505,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:4/6 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:4/6 --no-fail-fast --retries 2 \
+            -E 'not (package(=libra) & binary(=compat_matrix_alignment) & test(=compatibility_matrix_matches_cli_commands))'
 
       - name: Clean up CI scratch
         if: always()
@@ -596,7 +601,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:5/6 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:5/6 --no-fail-fast --retries 2 \
+            -E 'not (package(=libra) & binary(=compat_matrix_alignment) & test(=compatibility_matrix_matches_cli_commands))'
 
       - name: Clean up CI scratch
         if: always()
@@ -708,7 +714,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:6/6 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:6/6 --no-fail-fast --retries 2 \
+            -E 'not (package(=libra) & binary(=compat_matrix_alignment) & test(=compatibility_matrix_matches_cli_commands))'
           cargo test --no-default-features --features storage-sqlite --doc
 
       # REMOVED 2026-08-31 — the "Run Code UI automation scenarios" step is
@@ -854,7 +861,10 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:1/6 --no-fail-fast --retries 2
+          # Exclude the dedicated stress target from every partition; the final
+          # partition's explicit step is its only pure-Redb execution.
+          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:1/6 --no-fail-fast --retries 2 \
+            -E 'not (package(=libra) & binary(=storage_concurrency_stress_test))'
 
       - name: Clean up CI scratch
         if: always()
@@ -940,7 +950,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:2/6 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:2/6 --no-fail-fast --retries 2 \
+            -E 'not (package(=libra) & binary(=storage_concurrency_stress_test))'
 
       - name: Clean up CI scratch
         if: always()
@@ -1026,7 +1037,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:3/6 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:3/6 --no-fail-fast --retries 2 \
+            -E 'not (package(=libra) & binary(=storage_concurrency_stress_test))'
 
       - name: Clean up CI scratch
         if: always()
@@ -1112,7 +1124,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:4/6 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:4/6 --no-fail-fast --retries 2 \
+            -E 'not (package(=libra) & binary(=storage_concurrency_stress_test))'
 
       - name: Clean up CI scratch
         if: always()
@@ -1198,7 +1211,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:5/6 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:5/6 --no-fail-fast --retries 2 \
+            -E 'not (package(=libra) & binary(=storage_concurrency_stress_test))'
 
       - name: Clean up CI scratch
         if: always()
@@ -1285,10 +1299,13 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          # 1. Final partition of full offline core suite on pure storage-redb,storage-queue
-          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:6/6 --no-fail-fast --retries 2
+          # 1. Final partition of full offline core suite on pure storage-redb,storage-queue.
+          # Exclude the stress target from every partition so step 2 is its only pure-Redb execution.
+          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:6/6 --no-fail-fast --retries 2 \
+            -E 'not (package(=libra) & binary(=storage_concurrency_stress_test))'
           cargo test --no-default-features --features storage-redb,storage-queue --doc
-          # 2. Explicit redb-only concurrency stress suite
+          # 2. Explicit redb-only concurrency stress suite. --no-tests=fail
+          # guards against this dedicated selection silently becoming empty.
           cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --test storage_concurrency_stress_test
           # 3. Dual-feature beta-channel storage unit suite, libra-migrate CLI, AST guard, and unlocked bidirectional roundtrip
           cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(/^storage::/)'
