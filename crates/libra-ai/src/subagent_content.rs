@@ -133,6 +133,10 @@ const MAX_SUBAGENT_DIRECTORY_ENTRIES: usize = 2_048;
 #[doc(hidden)]
 pub const MAX_SUBAGENT_SOURCES_PER_CAPTURE: usize = 16;
 const SUBAGENT_PARENT_PERSISTENCE_RESERVE: Duration = Duration::from_secs(20);
+#[cfg(not(test))]
+const UNSPECIFIED_SUBAGENT_CAPTURE_BUDGET: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const UNSPECIFIED_SUBAGENT_CAPTURE_BUDGET: Duration = Duration::from_secs(60);
 const SUBAGENT_RESERVATION_RELEASE_GRACE: Duration = Duration::from_millis(250);
 const SUBAGENT_LIVE_WRITER_RETRY: &str =
     "another writer still owns the subagent content source; retry the capture";
@@ -7435,7 +7439,7 @@ async fn capture_discovered_subagent_contents_inner(
         // This compatibility ingress establishes both clock halves together.
         // Lower layers must never reconstruct the SQLite half from a later
         // monotonic Instant.
-        None => CaptureCommitDeadline::from_budget(Duration::from_secs(5))
+        None => CaptureCommitDeadline::from_budget(UNSPECIFIED_SUBAGENT_CAPTURE_BUDGET)
             .context("compute bounded deadline for subagent content projection")?,
     };
     let projection_deadline = effective_deadline.monotonic();

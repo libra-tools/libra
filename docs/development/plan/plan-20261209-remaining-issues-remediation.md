@@ -1,11 +1,11 @@
 # Remaining Open Issues & CI Closeout Remediation Plan（2026-12-09）
 
 > **计划日期**：2026-12-09；**基线**：`main@f74c8c8f`（基于 `6887ad8` + competitor audit `f74c8c8f`，`v0.30.806`，承接 `plan-20261205-open-issues-closeout.md` **203/203** 全清后的最后 4 个留置 Open Issues 深度核验结果）。
-> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`、`R261209-08`、`R261209-09`、`R261209-10`、`R261209-11`、`R261209-12`、`R261209-13`、`R261209-14`、`R261209-15` 与 `R261209-16`）。
+> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`、`R261209-08`、`R261209-09`、`R261209-10`、`R261209-11`、`R261209-12`、`R261209-13`、`R261209-14`、`R261209-15`、`R261209-16` 与 `R261209-17`）。
 > **明确不支持政策（用户确认，2026-12-09）**：`fetch-pack` 与顶层 `prune` 保持“确定不支持”（维持 `docs/development/gap/grit-gap.md` 与 `issues/481.md` `DEFER-04` 决策，不纳入本计划实现范围）。
 > **执行与关单策略**：全部新任务卡持续在本地开发、双后端（SQLite + pure-Redb）验证、文档与网站同步、Codex `VERDICT: PASS` 审核；待全部任务卡完成（含远端 CI 暴露问题的本地修复）后执行最终提交推送，待 GitHub Actions（`Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality`）100% 全绿并发布 Release（含 `PM-24` 全部 5 条字面声明）后，严格按“正文 + 全部评论均有已完成任务卡”标准调用 `gh issue close` 关闭已完结 Issue，未满足条件者保持开启。
 
-## 任务卡总表（16 张）
+## 任务卡总表（17 张）
 
 | 卡片 | 关联 Issue | 优先级 | 类型 | 依赖 | 状态 | 标题 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -25,6 +25,7 @@
 | `R261209-14` | CI (`a5f4aeac`) | `P0` | `ci_fix` | `R261209-13` | `done / locally-accepted` | 修复 `2/6` 暴露的 `info/attributes` 隔离、非稀疏 FF `skip_worktree` 与 `--cleanup=scissors` 回归，完成全 12 分片 SQLite + pure-Redb 本地全量对齐扫清并收口发布关单 |
 | `R261209-15` | CI (`21d8ff3a`) | `P0` | `ci_fix` | `R261209-14` | `done / locally-accepted` | 同步回放 `operation` 快照/视图的 `object-index` 批量标记、类型化锁竞争分类并锚定 `live_pipeline` 终端宽限测试截止时间，消除双运行器高负载竞态与超时 |
 | `R261209-16` | CI (`d1b28c5a`) | `P0` | `ci_fix` | `R261209-15` | `done / locally-accepted` | 保留持久化修复标记后将 `flush_object_index_batch_replayed` 非忙碌写拒绝归入调用失败计数而非中止前台命令，并跨 `spawn_blocking` 透传活跃 `IndexWorkScope` 与 `RetryBudgetHandle` |
+| `R261209-17` | CI (`6159cc4b`) | `P0` | `ci_fix` | `R261209-16` | `done / locally-accepted` | 放宽饱和运行器下的 `init_conversion` / `lease_tests` / `ignore_tests` 测试看门狗与 `#[cfg(test)]` 子代理未指定截止时间、同步收敛测试 `busy_timeout` 至 60s/30s，并将 `SubagentCaptureDeadline` / `SubagentDiscoveryDeadline` / `TracesMarkerDeadlineExceeded` 纳入 `capture::drain::is_retryable` |
 
 ---
 
@@ -340,9 +341,38 @@
   - 单测加固：`nested_end_object_index_batch_replayed_defers_until_outermost_and_retires_markers`（校验零失败计数）、`flush_object_index_batch_replayed_records_non_busy_replay_failures_without_aborting_command`（校验 `update_failure: true` 记 `+2` 且清障可完整重放、畸形 `broken.json` 共存时记 `+1` 且阻塞式 `repair_pending_object_index_updates` 仍 fail-closed）、以及包裹 `with_background_index_failure_scope` 的 SQLite busy（`+2`）、zero-progress locked shard（仅未修复锁分片 `+1`）与 Redb 独占锁 `DatabaseLocked`（`+2`）失败计数及恢复断言。
 - **验收标准**：
   - [x] AC1: 本地通过 SQLite + pure-Redb+queue `libra-core` 与完整受影响 `command_test`（含全部 5 项 `cloud_test` / `commit_test` 写拒绝契约用例）、`compat_agent_architecture_guard`、`compat_matrix_alignment`、`cargo +nightly fmt --all -- --check`、Redb/全特性 stable + nightly Clippy（`-D warnings`）、`cargo doc`、`cargo build --bin libra`，以及 Codex R32 只读终审 `VERDICT: PASS`。
-  - [ ] AC2: 签名提交推送后，远端 `Check, Build and Test`（全部 15 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 项字面量）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
+  - [x] AC2: 签名提交推送 `main@6159cc4b` 后，`Cancel superseded main Actions`（`48818434018`）、`CodeQL Advanced`（`48818434033`）、`CodeQL - Code Quality`（`48818433144`）、`compat-clippy`、`compat-rustfmt`、`compat-redundancy` 与首片 `compat-offline-core-1/6`（`150108216072`）全部通过（彻底消除 `object-index` 与云同步写拒绝回归）；`compat-offline-core-2/6`（`150263126405`）暴露的高负载饱和超时与 spool 重试分类问题已转 `R261209-17` 收口。
 - **验证回执（`/tmp/r261209_16_precheck.log`）**：
   - `cargo +nightly fmt --all -- --check` PASS；`libra-core` SQLite `278/278`、pure-Redb `279/279` 全绿；
   - `command_test` 定向（`cloud_test` + `commit_with_terminal_index_failure_is_repaired_without_recommitting` + `hash_object_test` + `agent_clean_test` + `add`/`update_index_test`/`op_test`/`ps02`/`fp10`）：SQLite `676/676`、pure-Redb+queue `646/646` 全绿（其中 `commit_with_index_failure_warns_when_cloud_configured`、`commit_with_terminal_index_failure_is_repaired_without_recommitting`、`commit_with_index_failure_is_quiet_without_cloud_config`、`commit_index_failure_respects_zero_retry_budget` 与 `commit_index_failures_share_one_sleep_budget` 均通过）；
   - `compat_agent_architecture_guard` `65/65`、`compat_matrix_alignment` `1/1`、`cargo clippy -p libra-core --no-default-features --features storage-redb --all-targets -- -D warnings`、`cargo clippy -p libra --no-deps --no-default-features --features storage-redb,storage-queue --lib --bins -- -D warnings`、workspace stable/nightly `clippy -D warnings`、`RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features` 与 `cargo build --bin libra` 均退出 0；
-  - Codex R32 只读终审（`codex_audit_r32.txt`）返回 `P0: 0 · P1: 0 · P2: 0`（`VERDICT: PASS`）。待签名推送与远端 CI/发布/关单完成后勾选 `AC2`。
+  - Codex R32 只读终审（`codex_audit_r32.txt`）返回 `P0: 0 · P1: 0 · P2: 0`（`VERDICT: PASS`）；推送 `main@6159cc4b` 后 `1/6` 全绿，`2/6` 饱和超时项移交 `R261209-17` 闭环。
+
+---
+
+### [R261209-17] CI (`6159cc4b`): 放宽饱和运行器下的测试看门狗与测试未指定子代理预算、调高收敛测试 `busy_timeout`，并补全 spool 期限异常重试分类
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P0` | **Kind**: `ci_fix` | **Depends on**: `R261209-16`
+- **触发问题（`48818433944` / Job `150263126405`，`/tmp/ci_48818433944_150263126405.log`，`3,741 passed / 3 failed / 3 flaky`）**：
+  - 在自托管运行器高并发负载下（`Omarch-Server` 并行 PR `#1109` 跑批），`compat-offline-core-2/6` 暴露 3 项 `3/3` 超时失败、3 项 `TRY 1 FAIL -> TRY 2 PASS` 抖动，及同构监督进程看门狗隐患（`ignore_tests.rs`）：
+    1. `command::init_conversion_test::init_conversion_replaced_default_libraignore_restored_on_signal_rollback`（`tests/command/init_conversion_test.rs:1597`，`3/3` 于 `~20.1s` 超时）：命中硬编码 `wait_for_condition(20s)` / `wait_child_with_watchdog(20s)`（同类 `20s`/`30s` 限制亦存在于同文件 `m_fail_f7`、`m_fail_f8`、`m_crash_c7`，且测试专用暂停点 `init_conversion::wait_for_resume_file()` 上限仅 `60s`）。
+    2. `libra-ai` `subagent_content::tests::subagent_content_prune_repoints_current_source_leaf`（`crates/libra-ai/src/subagent_content.rs:11761`，`3/3` 失败）：夹具调用 `capture_discovered_subagent_contents(..., None)` 时落入 `L7438` `Duration::from_secs(5)` 兼容兜底，饱和 I/O 下超过 `5s` 触发 `SubagentCaptureDeadline`。
+    3. `libra-core` `internal::operation::middleware::lease_tests::linked_scope_operation_runs_while_main_scope_is_held`（`crates/libra-core/src/internal/operation/middleware/lease_tests.rs:98`，`ready=false` 于 `30–38.9s` 超时）：子进程执行 `Fixture::open(true)`（80 个 SQLite 迁移）超过 `30s` `startup_deadline`；同类监督测试 `crates/libra-core/src/internal/operation/snapshot/ignore_tests.rs` 亦使用 `30s` / `5s` 紧看门狗。
+    4. `libra::db_migration_test` `branch_convergence::concurrent_config_branch_upgraders_claim_the_copy_and_barrier_once`（`TRY 1` `database is locked`）：`branch_convergence.rs` 使用默认 `5s` `connect(&url)` 而非并发迁移测试要求的 `connect_with_busy_timeout_secs(&url, 60)`。
+    5. `libra-ai` `capture::live_checkpoint::tests::reasoning_partial_outcome_reaches_actual_live_handlers`（`TRY 1` `catalog_transaction` `SQLITE_BUSY`）：直连 `sea_orm::Database::connect`（默认 `5s`）未启用 `60s` `busy_timeout`。
+    6. `libra::agent_subagent_content_test::claude_hook_captures_partial_subagent_content_once_as_unresolved`（`TRY 1` `capture spool drain: 1 queued capture event(s) ... moved to quarantine`）：生产 `capture::drain::is_retryable` 仅匹配 `"exceeded its deadline"` 与 `CaptureCatalogError::DeadlineExceeded` / `CheckpointStoreError::DeadlineExceeded`，遗漏 `capture_deadline_exhausted(error)`（`SubagentCaptureDeadline` 文案为 `"exceeded its command deadline"`）、`SubagentDiscoveryDeadline` 与 `TracesMarkerDeadlineExceeded`，导致瞬态超时误将合法排队事件永久隔离。
+- **修复内容（9 个修改文件，生产预算常量与架构守卫严格保持不变）**：
+  - `tests/command/init_conversion_test.rs` & `src/command/init_conversion.rs`：新增测试常量 `PAUSE_WAIT_TIMEOUT = 120s` 与 `CHILD_WATCHDOG_TIMEOUT = 120s` 覆盖 `m_fail_f7`/`m_fail_f8`/`m_crash_c7`/`replaced_default_libraignore_restored_on_signal_rollback`；将测试专用 failpoint `wait_for_resume_file()` 上限由 `60s` 调高至 `180s`。
+  - `crates/libra-ai/src/subagent_content.rs`：新增 `UNSPECIFIED_SUBAGENT_CAPTURE_BUDGET`（`#[cfg(not(test))]` 严格保持 `5s`，`#[cfg(test)]` 为 `60s`）并在 `capture_discovered_subagent_contents_inner` `None` 分支复用；不改动 `safe_content_projection_until` 调用形态及生产截止时间契约。
+  - `crates/libra-core/src/internal/operation/middleware/lease_tests.rs` & `crates/libra-core/src/internal/operation/snapshot/ignore_tests.rs`：将监督进程看门狗调宽为 `STARTUP_WATCHDOG_TIMEOUT = 120s` 与 `EXECUTION_WATCHDOG_TIMEOUT = 60s`。
+  - `tests/db_migration/branch_convergence.rs` & `tests/db_migration_test.rs`：`concurrent_config_branch_upgraders_claim_the_copy_and_barrier_once` 关闭 setup 连接后以 `connect_with_busy_timeout_secs(&url, 60)` 打开 `left`/`right`（并移除无用 `connect` 导入）；将 `connect_with_busy_timeout` 默认超时从 `5s` 调整至与生产一致的 `30s`。
+  - `crates/libra-ai/src/capture/live_checkpoint.rs`：在 `reasoning_partial_outcome_reaches_actual_live_handlers` 及同文件同类真实回调测试处改用 `establish_connection_with_busy_timeout(..., 60s)`。
+  - `crates/libra-ai/src/capture/drain.rs`：`is_retryable()` 补充 `crate::subagent_content::capture_deadline_exhausted(error)`、`SubagentDiscoveryDeadline`、`TracesMarkerDeadlineExceeded` 及 `"exceeded its command deadline"` 模式，保留 `SPOOL_REPLAY_CAPTURE_BUDGET = 30s` 不变；并在 `capture_spool_treats_deadline_expiration_as_retryable` 新增上述 3 类期限异常及非重试永久错误的否定断言。
+- **验收标准**：
+  - [x] AC1: 本地通过 SQLite + Redb/Redb+queue 目标全套测试、`compat_agent_architecture_guard`（`65/65`）、`compat_matrix_alignment`（`32/32`）、`cargo +nightly fmt --all -- --check`、Redb/全特性 stable + nightly Clippy（`-D warnings`）、`cargo doc`、`cargo build --bin libra`，以及 Codex R33 只读终审（`P0: 0 · P1: 0 · P2: 0 · P3: 0`，`APPROVE`）。
+  - [ ] AC2: 签名提交推送 `main` 后，远端 `Check, Build and Test`（全部 15 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 条字面声明）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
+- **验证回执（`/tmp/r261209_17_precheck.log`、`/tmp/r261209_17_precheck2.log`）**：
+  - SQLite 定向：`command::init_conversion_test::` `29/29`、`subagent_content::tests::subagent_content_prune_repoints_current_source_leaf` `1/1`、`LIBRA_RUN_CAPTURE_TESTS=1 capture::drain::tests::` `4/4`、`reasoning_partial_outcome_reaches_actual_live_handlers` `1/1`、`subagent_content::tests::` `59/59`、`lease_tests::` `13/13`、`ignore_tests::` `12/12`、`db_migration_test branch_convergence::` `7/7`、`db_migration_test concurrent_` `6/6`、`agent_subagent_content_test` `6/6`、`compat_agent_architecture_guard` `65/65`、`compat_matrix_alignment` `32/32` 全绿；
+  - Redb / Redb+queue 定向：`libra-core --features storage-redb` `lease_tests::` `13/13` & `ignore_tests::` `12/12`、`LIBRA_RUN_CAPTURE_TESTS=1 libra-ai --features storage-redb` & `--features storage-redb,storage-queue` `capture::drain::tests::` 各 `4/4`、`libra --features storage-redb,storage-queue` `command::init_conversion_test::` `29/29`、`libra-core` Redb clippy 与 `libra` Redb+queue clippy（`-D warnings`）全绿；
+  - 末次编辑后终验：`cargo +nightly fmt --all -- --check`、`db_migration_test branch_convergence::` `7/7`、`db_migration_test concurrent_` `6/6`、workspace stable/nightly `clippy --all-targets --all-features -- -D warnings`、`RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features` 与 `cargo build --bin libra` 均退出 0；
+  - Codex R33 只读审计（`codex_audit_r33.txt`）返回 `(P0: 0, P1: 0, P2: 0, P3: 0; total: 0) and APPROVE`（末次仅删去 `branch_convergence.rs` 无用 `connect` 导入并完成全量重测/Clippy）。

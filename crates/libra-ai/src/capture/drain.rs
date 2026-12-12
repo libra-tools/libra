@@ -162,6 +162,7 @@ fn note_ready_read(storage: &Path, name: &str) {
 fn is_retryable(error: &anyhow::Error) -> bool {
     if super::scope_binding::active_repository_failure_class(error).is_some()
         || super::live::is_agent_traces_read_deadline(error)
+        || crate::subagent_content::capture_deadline_exhausted(error)
     {
         return true;
     }
@@ -171,6 +172,8 @@ fn is_retryable(error: &anyhow::Error) -> bool {
         // runtime conditions, not an unreadable envelope.
         if cause.is::<CaptureDatabaseBusy>()
             || cause.is::<CaptureSchemaTooNew>()
+            || cause.is::<crate::subagent_content::SubagentDiscoveryDeadline>()
+            || cause.is::<crate::traces::TracesMarkerDeadlineExceeded>()
             || matches!(
                 cause.downcast_ref::<super::catalog::CaptureCatalogError>(),
                 Some(
@@ -197,6 +200,7 @@ fn is_retryable(error: &anyhow::Error) -> bool {
             "deadline expired",
             "deadline elapsed",
             "exceeded its deadline",
+            "exceeded its command deadline",
         ]
         .iter()
         .any(|pattern| text.contains(pattern))
@@ -423,9 +427,17 @@ mod tests {
             anyhow::Error::new(CaptureCatalogError::DeadlineExceeded),
             anyhow::Error::new(CaptureCatalogError::DatabaseBusy),
             anyhow::Error::new(CheckpointStoreError::DeadlineExceeded),
+            anyhow::Error::new(crate::subagent_content::SubagentCaptureDeadline),
+            anyhow::Error::new(crate::subagent_content::SubagentDiscoveryDeadline),
+            anyhow::Error::new(crate::traces::TracesMarkerDeadlineExceeded),
             anyhow!("capture ingress deadline expired before runtime processing"),
         ] {
             assert!(is_retryable(&err), "expected retryable error: {err:#}");
         }
+        let permanent = anyhow!("malformed spool json");
+        assert!(
+            !is_retryable(&permanent),
+            "envelope-specific failures must not be treated as retryable: {permanent:#}"
+        );
     }
 }

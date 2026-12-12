@@ -6,9 +6,7 @@ use libra::internal::db;
 use sea_orm::ConnectionTrait;
 use tokio::sync::Barrier;
 
-use super::{
-    MigrationRunner, all_builtin_runner, builtin_migrations, column_exists, connect, table_exists,
-};
+use super::{MigrationRunner, all_builtin_runner, builtin_migrations, column_exists, table_exists};
 
 #[path = "branch_convergence/fixtures.rs"]
 mod fixtures;
@@ -349,9 +347,11 @@ async fn convergence_barrier_refuses_rollback_below_the_old_binary_tip_atomicall
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_config_branch_upgraders_claim_the_copy_and_barrier_once() {
     // Given two callers that both observed max0601 before either claims 0801.
-    let (_dir, path, left) = branch_database(CONFIG_REPAIR).await;
+    let (_dir, path, setup) = branch_database(CONFIG_REPAIR).await;
+    setup.close().await.unwrap();
     let url = format!("sqlite://{}", path.display());
-    let right = connect(&url).await;
+    let left = super::connect_with_busy_timeout_secs(&url, 60).await;
+    let right = super::connect_with_busy_timeout_secs(&url, 60).await;
     let rendezvous = Arc::new(Barrier::new(2));
     let other = Arc::clone(&rendezvous);
     let first = all_builtin_runner().unwrap();

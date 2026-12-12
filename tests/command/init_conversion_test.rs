@@ -782,6 +782,9 @@ fn git_source_with_ignores(root: &Path) -> std::path::PathBuf {
     source
 }
 
+const PAUSE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const CHILD_WATCHDOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 fn wait_for_condition(timeout: std::time::Duration, mut pred: impl FnMut() -> bool) -> bool {
     let start = std::time::Instant::now();
     while start.elapsed() < timeout {
@@ -1006,7 +1009,7 @@ fn init_conversion_m_fail_f6_f7_unix_signals_roll_back_and_retry() {
         );
         let pid = child.id();
 
-        let reached = wait_for_condition(std::time::Duration::from_secs(20), || {
+        let reached = wait_for_condition(PAUSE_WAIT_TIMEOUT, || {
             let storage = target.join(".libra");
             storage.join("CONVERSION_IN_PROGRESS").exists()
                 && (storage.join("libra.db").exists()
@@ -1025,11 +1028,8 @@ fn init_conversion_m_fail_f6_f7_unix_signals_roll_back_and_retry() {
             .expect("invoke kill");
         assert!(kill_status.success(), "kill {sig_flag} {pid} failed");
 
-        let status = wait_child_with_watchdog(
-            child,
-            std::time::Duration::from_secs(20),
-            &format!("signal {sig_flag}"),
-        );
+        let status =
+            wait_child_with_watchdog(child, CHILD_WATCHDOG_TIMEOUT, &format!("signal {sig_flag}"));
         assert_eq!(
             status.code(),
             Some(expected_exit),
@@ -1083,7 +1083,7 @@ fn init_conversion_m_fail_f8_rollback_failure_keeps_marker_and_original_code() {
     );
 
     let storage = target.join(".libra");
-    let reached = wait_for_condition(std::time::Duration::from_secs(20), || {
+    let reached = wait_for_condition(PAUSE_WAIT_TIMEOUT, || {
         storage.join("CONVERSION_IN_PROGRESS").exists()
             && (storage.join("libra.db").exists() || storage.join("storage-format.json").exists())
     });
@@ -1102,7 +1102,7 @@ fn init_conversion_m_fail_f8_rollback_failure_keeps_marker_and_original_code() {
         if child.try_wait().expect("try_wait").is_some() {
             break;
         }
-        if start.elapsed() >= std::time::Duration::from_secs(30) {
+        if start.elapsed() >= CHILD_WATCHDOG_TIMEOUT {
             let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o700));
             let _ = child.kill();
             panic!("F8 child timed out");
@@ -1303,7 +1303,7 @@ fn init_conversion_m_crash_c7_live_pause_blocks_retry() {
         ],
     );
 
-    let reached = wait_for_condition(std::time::Duration::from_secs(20), || {
+    let reached = wait_for_condition(PAUSE_WAIT_TIMEOUT, || {
         target.join(".libra/CONVERSION_IN_PROGRESS").exists()
             && target.join(".libra/objects/pack").exists()
     });
@@ -1328,7 +1328,7 @@ fn init_conversion_m_crash_c7_live_pause_blocks_retry() {
 
     // Let the first process finish cleanly.
     fs::write(&resume, "go").expect("write resume");
-    let status = wait_child_with_watchdog(child, std::time::Duration::from_secs(30), "C7 first");
+    let status = wait_child_with_watchdog(child, CHILD_WATCHDOG_TIMEOUT, "C7 first");
     assert!(status.success(), "resumed first conversion must succeed");
     assert!(!target.join(".libra/CONVERSION_IN_PROGRESS").exists());
 }
@@ -1587,7 +1587,7 @@ fn init_conversion_replaced_default_libraignore_restored_on_signal_rollback() {
     );
     let pid = child.id();
 
-    let reached = wait_for_condition(std::time::Duration::from_secs(20), || {
+    let reached = wait_for_condition(PAUSE_WAIT_TIMEOUT, || {
         target.join(".libra/CONVERSION_IN_PROGRESS").exists()
             && target.join("nested/.libraignore").exists()
             && fs::read(&root_ignore)
@@ -1606,11 +1606,8 @@ fn init_conversion_replaced_default_libraignore_restored_on_signal_rollback() {
         .expect("invoke kill -INT");
     assert!(kill_status.success(), "kill -INT {pid} failed");
 
-    let status = wait_child_with_watchdog(
-        child,
-        std::time::Duration::from_secs(20),
-        "signal SIGINT after-setup",
-    );
+    let status =
+        wait_child_with_watchdog(child, CHILD_WATCHDOG_TIMEOUT, "signal SIGINT after-setup");
     assert_eq!(status.code(), Some(130));
     assert!(
         !target.join(".libra").exists(),

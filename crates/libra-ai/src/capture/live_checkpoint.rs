@@ -7210,9 +7210,12 @@ pub(crate) mod tests {
             .path()
             .join(crate::utils::util::ROOT_DIR)
             .join(crate::utils::util::DATABASE);
-        let conn = sea_orm::Database::connect(format!("sqlite://{}", db_path.display()))
-            .await
-            .unwrap();
+        let conn = crate::internal::db::establish_connection_with_busy_timeout(
+            db_path.to_str().unwrap(),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
         let repo = dir.path().canonicalize().unwrap();
         let transcript = concat!(
             r#"{"type":"user","uuid":"synthetic-turn-0","message":{"role":"user","content":"ordinary OG16_CANDIDATE_PRIVATE_CANARY"}}"#,
@@ -7351,9 +7354,12 @@ pub(crate) mod tests {
                 .path()
                 .join(crate::utils::util::ROOT_DIR)
                 .join(crate::utils::util::DATABASE);
-            let conn = sea_orm::Database::connect(format!("sqlite://{}", db_path.display()))
-                .await
-                .unwrap();
+            let conn = crate::internal::db::establish_connection_with_busy_timeout(
+                db_path.to_str().unwrap(),
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
             let repo = dir.path().canonicalize().unwrap();
             let transcript = concat!(
                 r#"{"type":"user","uuid":"synthetic-turn-0","message":{"role":"user","content":"ordinary OG21_LIVE_PRIVATE_CANARY"}}"#,
